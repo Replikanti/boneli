@@ -1,0 +1,385 @@
+# ADR-045: The host tests on the kernel floor, in a Debian 12 VM
+
+- Status: proposed
+- Date: 2026-11-28
+
+Implements #144 on the floor of ADR-044 (Linux 6.1). Closes the "read, not
+run" limit of ADR-043 D7 for the floor kernel and runs ADR-007's kernel
+rows on a kernel inside the bpfilter row's range (5.19 to 6.7).
+
+## Context
+
+Both legs of ci.yml's `sandbox` job run Linux 7.0 (`ubuntu-latest`,
+`ubuntu-24.04-arm`) and the dev host runs 7.2. Everything said about the
+floor rests on reading kernel source: ADR-007 D2's sweeps, the bpfilter
+row, the TCP-MD5 and fs-verity parts of two rows, and the minimum kernel
+of ADR-043's notification mechanism. ADR-044 raised the floor to 6.1, the
+oldest maintained longterm line, so the leg runs a maintained 6.1 kernel.
+
+A dry run of the whole flow on the image chosen below (2026-11-28, QEMU
+10.2.2 with KVM, main at 38711d7) found six differences, F1 to F6. This
+ADR records each one with its fix.
+
+**Where the facts come from.** Three kinds, and the text relies on no
+other. *Planning run*: that dry run, its measurements not repeated since
+(F1's 57 ms, F2's errnos by value, F3's ENOTTY, F6 and everything else
+about the cloud flavour, the manifest's package count, the counts of
+Debian's patches, pool versions and old serials, `debian/config` lines). *This PR*: the same
+tooling on the dev host on 2026-11-28, then the CI runs listed under
+"Numbers". *Read*: kernel source lines, checked at the tags named (stable
+tree, 2026-11-30); they say what a kernel would do, not that one ran. No
+kernel from 6.2 to 6.18 was run for this ADR, 6.8 to 6.10 (F3) included.
+
+## Decision
+
+### D1. What the leg runs, and the finding rule
+
+`.github/workflows/floor.yml` boots Debian 12's `generic` cloud image under
+QEMU with KVM on an `ubuntu-22.04` runner, prepares the guest with the
+host-setup block of `CLAUDE.md` as users run it, and runs both boneli-sys
+libtest executables (`boneli_sys`, `boneli_sys_tests`) with `--ignored`
+inside, in one delegated scope with `BONELI_SYS_TEST_CGROUP=self` and the
+leg's gap list. The count of each executable's ignored tests is read on
+the runner (`--list --ignored`); the guest's summary line must be
+`test result: ok. N passed; 0 failed; 0 ignored;` with that N, so a test
+that does not run fails the leg. Before preparation the unprepared guest
+must lack exactly `cgroup-not-delegated` (`probe::reports_expected_missing`),
+which also runs ADR-044's `kernel-floor` check on the floor kernel.
+
+**The finding rule.** A host test that fails on 6.1 for a reason other
+than a listed gap is fixed, not listed: either the runtime is wrong on the
+floor and boneli-sys is fixed, or the test pins behaviour of a newer
+kernel and it accepts the 6.1 outcome only where a baseline on the same
+host shows the cause, citing the 6.1.192 source line. A config gap needs a
+gap id with its measured reason. A fix that changes a design decision
+goes to the operator first (F4 did, D7).
+
+### D2. The image and its kernel
+
+**The image.** Release serial `20261117-2665` of
+`cloud.debian.org/images/cloud/bookworm/`, `debian-12-generic-amd64`:
+448,528,384 bytes, SHA-512 `d597a8b4…0cf99ef4ec` from that serial's
+`SHA512SUMS` (the copy on `cdimage.debian.org` is byte-identical). Its
+kernel is `linux-image-6.1.0-56-amd64` 6.1.192-2, systemd 252.39, glibc
+2.36, cloud-init 22.4.2, and no `dbus-user-session` (the serial's
+manifest, 324 packages).
+
+**No signature.** Debian publishes `SHA512SUMS` only for cloud images,
+with no `.sign` file in any bookworm serial (checked 20230612-1409,
+20261112-2660, 20261117-2665 and `latest/`) and no `SHA256SUMS`; its
+cloud images page says to fetch image and checksums over TLS, from
+DNSSEC-signed names. So the leg does this (operator decision A at #144
+STOP 1):
+
+1. The image is pinned by that SHA-512, checked after the fetch and again
+   before QEMU starts (`floor-vm.sh fetch`, `boot`).
+2. On every run its kernel is checked against Debian's signed archive
+   without booting it (`floor-vm.sh verify-kernel`): the committed key
+   `tools/floor/debian-security-archive-12.asc`, whose primary
+   fingerprint must equal the workflow's `archive-key`
+   (`05AB 9034 0C0C 5E79 7F44 A8C8 254C F3B5 AEC0 A8F0`, the Debian
+   Security Archive Automatic Signing Key (12/bookworm), as
+   ftp-master.debian.org/keys.html lists it, expiring 2031-01-19) →
+   `InRelease` of the snapshot (`gpgv`, a `VALIDSIG` by that primary; the
+   second signature, by the 11/bullseye key, is `ERRSIG`/`NO_PUBKEY` and
+   ignored) → `main/binary-amd64/Packages.xz` by its SHA-256 and size in
+   the signed text only → the one stanza of the package and version →
+   the `.deb` by its SHA-256 and size → every regular file and symlink
+   under `./boot` and `./lib/modules/<release>` of the package byte-equal
+   in the image's root partition, read with `debugfs` at
+   `start × sectorsize` of the one partition with the architecture's root
+   GUID. Measured: 4,029 of 4,029 files equal, 622 extra image files
+   (initramfs, `grub/`, depmod's output), 27 s on the dev host.
+3. The snapshot is `snapshot.debian.org/archive/debian-security/20261116T155657Z`,
+   the package's first appearance. It is permanent, while the live
+   security pool keeps about 10 kernel versions (6.1.172-1 to 6.1.192-3
+   on 2026-11-28) and would drop the pin. Its `InRelease` has an expired
+   `Valid-Until`; gpgv does not read that field, and freshness is not the
+   point of a pinned snapshot.
+
+Weak spot: the other 323 packages (systemd, glibc, sshd, cloud-init)
+rest on TLS and the pin alone; checking them would fetch every `.deb` on
+every run. Rejected: the pin alone, checked against the archive by hand
+when it changes (nothing enforces it); a guest built from the signed
+archive with `mmdebstrap` (signed end to end, but our image, not
+Debian's, and a few hundred lines of tooling); Ubuntu (no 6.1 release);
+virtme-ng (a program in the interpreter ADR-015 D10 keeps out, an init
+that is not systemd, so `systemd-run --user` has no user manager, and the
+runner's userland without 6.1 modules).
+
+**Retention.** On 2026-11-28, 70 release serials were listed, from
+`20230531-1397` to `20261117-2665` (71 on 2026-11-30), and a 2023-06-12
+image still gave HTTP 200; `daily/` keeps a rolling window. So the leg pins a release
+serial. Bookworm is in Debian LTS until 2028-06-30; after that the pin
+still works but the line is unmaintained, which is ADR-044's concern.
+The refresh procedure is in `CLAUDE.md` ("Host tests (boneli-sys)"); the
+workflow prints the newest listed serial on every run.
+
+**`generic`, not `genericcloud`.** Debian's standard kernel flavour with
+the larger config (ATM among what only generic has), and finding F6: the cloud flavour lacks
+`CONFIG_MEMORY_FAILURE`, so `madvise(MADV_HWPOISON)` gives EINVAL instead
+of the census's EPERM, a config difference, not a 6.1 one. Cost: 98 MB
+more to fetch, about 7 s more boot, a 70.5 MB kernel package instead of
+26.7 MB.
+
+**The kernel.** `/boot/config-6.1.0-56-amd64`: Landlock and the BPF LSM
+active (`lockdown,capability,landlock,yama,apparmor,tomoyo,bpf`),
+`# CONFIG_BPFILTER is not set` (Debian's `debian/config/config:6940`,
+every flavour), `SECCOMP_FILTER`, `USER_NS`, `KEYS`, `TCP_MD5SIG` (6.1
+has no TCP-AO), `FS_VERITY`, `FS_ENCRYPTION`, `TLS=m`, `BRIDGE=m`,
+`PACKET`, `HUGETLBFS`, `RTC_DRV_CMOS`, `MEMORY_FAILURE`,
+`SECURITY_DMESG_RESTRICT` and `BLK_DEV_THROTTLING`. None of Debian's 187
+patches touches `kernel/seccomp.c`, `net/bpfilter/`,
+`net/ipv4/ip_sockglue.c`, `security/landlock/`, the seccomp or Landlock
+uapi headers, `kernel/cgroup/`, `mm/memcontrol.c`, `fs/overlayfs/`,
+`fs/namespace.c`, `kernel/kmod.c`, `block/blk-throttle.c` or
+`net/ipv4/tcp.c`; one adds `kernel.unprivileged_userns_clone` (default 1,
+measured 1).
+
+### D3. The VM
+
+- **Runner `ubuntu-22.04`.** Its glibc 2.35 builds binaries that need at
+  most `GLIBC_2.34` (measured, `floor-vm.sh glibc-check` on every run),
+  below the guest's 2.36. A static musl build would change the libc next
+  to the kernel, and the other legs test glibc builds.
+- **QEMU:** `-machine q35,accel=kvm -cpu host -smp 4 -m 8G`, no TCG
+  fallback: `/dev/kvm` must be a character device the user can open for
+  reading and writing before QEMU starts (`setfacl` for the one user).
+  4 vCPUs is the runners' nproc, so the guest has the same CPU-scaled
+  `memory.stat` flush threshold (#54). 8 GiB is half of the runner's
+  memory (the workflow prints both); the guest sees 8,131,252 kB, and its
+  `vm.dirty_ratio` 20 gives about 1.6 GiB, 40 times the 40 MiB the io
+  tests write. The disk is a qcow2 overlay of 8 GiB over the pinned
+  image, which stays read-only.
+- **Seed:** a NoCloud ISO (`genisoimage -volid cidata`): one user,
+  `runner`, with a sudoers rule and no supplementary groups (ADR-007 D1;
+  `features` checks `id -G`), no package update or upgrade, no password
+  login, an ed25519 client key and host key generated per run
+  (`ssh_deletekeys`, no generated host keys), the host key pinned with
+  `StrictHostKeyChecking=yes`. `bootcmd` masks the apt timers and
+  unattended upgrades; `runcmd` loads the matrix's `modules`
+  (`bridge,tls`) so `ioctl-siocgifbr` and the kTLS row are observed.
+- **Network:** the guest gets no package and no network. Its only route
+  in is the SSH forward, `-nic user,...,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22`;
+  NoCloud needs none.
+- **Ready means idle:** after SSH and `uname -r` equal to the matrix's
+  `kernel-release`, `cloud-init status --wait`, `systemctl
+  is-system-running --wait` (running or degraded, failed units printed)
+  and an empty `systemctl list-jobs`.
+- **Copy:** the two executables to the same absolute paths by `tar | ssh`
+  (`CARGO_TARGET_TMPDIR` is compiled in; the guest gets `<target>/tmp`,
+  owned by `runner`). Every value that crosses SSH matches
+  `[A-Za-z0-9._,/-]`, checked before any connection, because ssh joins
+  its arguments into one remote shell command.
+- **Tooling** is POSIX sh, dash-safe, with an offline suite
+  (`tools/test-floor.sh`, the workflow's first step) like ADR-019's. A
+  test-only Rust root would still call qemu-img, qemu-system, genisoimage,
+  ssh, gpgv, debugfs and tar, would need an ADR and an architecture role,
+  and would build on the critical path. The scripts parse only cargo's
+  and sfdisk's JSON (`jq`), `readelf -V`, gpgv's status lines and deb822
+  text read after its signature or digest checked.
+
+### D4. Gaps, expected-missing set, and the findings fixed
+
+**Gap list** (`host-gaps`, 8 ids, each measured): `syslog`
+(`kernel.dmesg_restrict` 1), `shmget-hugetlb` (`vm.hugetlb_shm_group` 0,
+no `CAP_IPC_LOCK`) and `nosys-<name>` for the six `NeedsCap` syscalls
+after 6.1, by `syscall_64.tbl`: `statmount` and `listmount` (6.8),
+`setxattrat` and `removexattrat` (6.13), `open_tree_attr` (6.15),
+`file_setattr` (6.17).
+6.1's last syscall is 450, as in 5.19. Observable on 6.1:
+`hugetlbfs-mount`, `socket-inet-packet`, `ioctl-siocgifbr`,
+`setsockopt-tcp-ao`, `setsockopt-tcp-md5`, `alarm-rtc`, the kTLS row and
+`bpf`. **Expected missing** before preparation: exactly
+`cgroup-not-delegated` (the SSH session's scope is owned by root).
+
+- **F1, the host-setup block.** Debian's cloud images ship no
+  `dbus-user-session`, so `/run/user/<uid>/bus` never appears and the
+  block failed with `no user bus after 30 s`. The user manager's own
+  socket, `systemd/private`, exists (57 ms before `systemctl restart`
+  returned), and `systemd-run --user --scope` connects to it. The block
+  now waits for that socket (`host-setup: no user manager socket after
+  30 s`, 30 tries), pinned by `host_setup::block_waits_for_the_user_manager`.
+  On the Ubuntu legs the D-Bus socket is still there when the block
+  returns (socket units come before `sockets.target`, which
+  `basic.target` waits for); `apparmor_profile_is_narrow` uses it and
+  would fail visibly, never pass silently, if it were not.
+- **F2, the `bpf` row's form.** The zeroed `BPF_MAP_CREATE` gives EPERM
+  on 6.1 without the filter: with `unprivileged_bpf_disabled` set,
+  `__sys_bpf` refuses `BPF_MAP_CREATE` and `BPF_PROG_LOAD` at entry for a
+  caller without `CAP_BPF` (6.1.192 `kernel/bpf/syscall.c:5056`–`5058`),
+  so the row was unobservable. 7.x checks map type 0 first (EINVAL,
+  `:1419`, before the EPERM at `:1455`). The form is now
+  `BPF_MAP_LOOKUP_ELEM` on map fd `u32::MAX`: EBADF on 6.1.192 and 7.2.10
+  (measured). ADR-007 D5's "zeroed `bpf` gives EINVAL" describes the form
+  this replaces; the row itself is unchanged.
+- **F3, `NS_GET_MNTNS_ID`.** `capability_gated_calls_fail` asserted the
+  ioctl that names the host's mount namespace for the `statmount` and
+  `listmount` forms. It came with 6.11; 6.1 answers ENOTTY, and the test
+  stopped before any census form ran. The pure `mntns_id_outcome` now
+  decides from the ioctl and the gap list: an id (6.11 on, census
+  values); ENOTTY with both `nosys-` ids listed (6.1 to 6.7, ENOSYS
+  before the request is read); ENOTTY with neither (6.8 to 6.10, where
+  `struct mnt_id_req` ends at `MNT_ID_REQ_SIZE_VER0` with no
+  `mnt_ns_id`, so no request can name another namespace: both forms keep
+  their 32-byte request with the marker `u64::MAX` and must give E2BIG
+  from `copy_struct_from_user`, `fs/namespace.c:4992` in v6.8, the file
+  byte-identical in v6.9 and v6.10; reported as unreachable). One id
+  listed without the other, another errno, 0 and the marker are errors.
+  No leg runs 6.8 to 6.10, so for that path the unit tables
+  (`mntns_id_requirement`, `foreign_mounts_outcome_table`) are the proof
+  (operator decision C).
+- **F5, TCP-AO.** `setsockopt-tcp-ao` is observable on 6.1: option 38 is
+  unknown, and `do_tcp_setsockopt` answers EINVAL for the probe's
+  `optlen` 0 before its option switch (`net/ipv4/tcp.c:3637`), which
+  differs from the row's ENOPROTOOPT. The fix is the gap list, not code.
+- **F6** settles the image choice (D2).
+
+**`n/a` on 6.1** (pass without testing): the Landlock rows above ABI 2
+(`truncate_r` 3; `tcp_allowed`, `tcp_denied` 4; `kill_outside`,
+`abstract_outside` 6; `unix_outside`, `unix_allowed` 9) and
+`apparmor_profile_is_narrow` (no `apparmor_restrict_unprivileged_userns`).
+The leg prints every `boneli-sys test:` line.
+
+**Not a difference:** the notification tests (#45), the statistics
+keeper (#54), the io throttle tests and the Landlock rows up to ABI 2
+pass on 6.1.192.
+
+### D5. bpfilter on the floor
+
+Debian builds 6.1 without bpfilter (`debian/config/config:6940`), and the
+bpfilter branches of `ip_setsockopt`/`ip_getsockopt` exist only under
+`IS_ENABLED(CONFIG_BPFILTER_UMH)` (`ip_sockglue.c:1457`, `:1812`), so the
+row has no kernel path to show here. #144's third criterion is met in its
+recorded-fallback form: the row stays shown by the interpreter only
+(ADR-007 D2, residual 6), and the leg asserts the absence on every run
+(`floor-guest.sh bpfilter-check`): the exact config line, no bpfilter
+module in `modules.dep` or `modules.builtin` (by basename up to `.ko`,
+compressed or not), `/sys/module/bpfilter` absent before and after, no
+`bpfilter` line in `dmesg`, and the unfiltered
+`getsockopt(udp, IPPROTO_TCP, 64)` (probe action `bpfilter-call`) giving
+EOPNOTSUPP from `do_ip_getsockopt` (`ip_sockglue.c:1560`). A later row
+whose kernel has `CONFIG_BPFILTER_UMH` adds the kernel test and the real
+positive control; until then the script refuses any `bpfilter` value but
+`absent`.
+
+### D6. The notification mechanism on 6.1
+
+`should_sleep_killable` tests `state == SENT` at `v6.1`
+(`kernel/seccomp.c:1093`) and `>= SENT` at `v6.1.192`: mainline
+`cce436aafc2a` (v6.18) was backported as `26243ef29a9f` in 6.1.156 (6.6
+took it between 6.6.110 and 6.6.115, 6.12 between 6.12.50 and 6.12.55).
+So the leg runs 7.2's comparison; 6.1.0 to 6.1.155 keep ADR-043's example
+difference, where a raced reply restarts the call: counted twice, never
+allowed (ADR-043 D4).
+
+### D7. `removexattr` of `security.capability` under the BPF LSM (F4)
+
+On 6.1 `removexattr`, `lremovexattr` and `fremovexattr` of
+`security.capability` gave ENODATA in the sandbox where the census
+expects EPERM from `cap_inode_removexattr`. `security_inode_removexattr`
+calls that check only when the LSM hooks return 1 (6.1.192
+`security/security.c:1427`–`1429`); the BPF LSM registers every hook with
+the default 0 (`include/linux/lsm_hook_defs.h:147`), so with `bpf` in the
+active list the check is skipped. The fix is upstream since 6.11
+(`61df7b828204`, "lsm: fixup the inode xattr capability handling") and
+not in 6.1.192, 6.6.110 or 6.10 (checked). The host's own unfiltered baseline
+shows the same ENODATA.
+
+Decided (operator decision B): `capability_gated_calls_fail` runs
+`caps-xattr-baseline` once on the host (an unfiltered `removexattr` of
+`security.capability` on a file the test owns), and the forms whose
+`returned_by` is `cap_inode_removexattr` go through the pure
+`removexattr_outcome`: baseline EPERM requires EPERM; baseline ENODATA
+requires ENODATA and reports `not capability-checked by this kernel (BPF
+LSM before 6.11)`; every other pair fails, (EPERM, ENODATA) above all:
+the sandbox lost a check the host has.
+
+**Residual.** Under the single id map (ADR-007 D1) a file with an unmapped
+owner fails `xattr_permission` (`HAS_UNMAPPED_ID`) first, so only files
+the runner owns on writable mounts are affected; overlay lower layers are
+copied up before a change, and nothing in the runner reads `security.*`
+attributes. A host that trusts a `security.*` attribute on a
+runner-owned file (an AppArmor profile attached by xattr) is not
+protected. Mitigation on such hosts: a kernel from 6.11, or an `lsm=` list
+without `bpf`. Rejected: `Features::probe` refusing such hosts (it would
+refuse Debian 12, the floor's distribution); the policy denying the
+`*xattr` calls outright (seccomp cannot read the attribute name, so
+`user.*` attributes would break too: tar, `cp -a`).
+
+### D8. Cadence, cost, not required
+
+PRs and main pushes that touch the leg's inputs (boneli-sys, its
+dev-dependency boneli-json, the workspace manifests, `CLAUDE.md`, the
+floor tooling and the shared Host features script), every Monday at 05:47
+UTC (30 minutes after `oci-acceptance`, so a Debian outage and a Docker
+Hub outage show apart) and on dispatch. Not a required check: a Debian or
+snapshot outage must not block a PR, and outside the paths it does not
+run. Minutes are free in this public repository; the cost is wall-clock.
+Measured per run: see the numbers table.
+
+### D9. aarch64
+
+To be measured on this PR: a temporary job prints `/dev/kvm` on `ubuntu-22.04-arm`.
+
+### D10. Tooling language, Host features, the interpreter in the VM
+
+The tooling is sh (D3). The Host features commands of ci.yml's `sandbox`
+job moved into `tools/host-features.sh`, which both that job and the
+guest run, with one change: the `CONFIG_TLS`/`CONFIG_TCP_AO`/
+`CONFIG_TCP_MD5SIG` lines say `absent from config` where the config is
+readable and lacks the option (they said `unreadable`, wrong on 6.1).
+cloud-init in the guest and the package manager's hooks on the runner
+are written in the interpreter ADR-015 D10 keeps out of the repository;
+D10 covers the repository's steps, not the VM's OS or the runner's
+package manager (operator decision 4 at #144 STOP 1). The workflow hides
+the interpreter after the package installs, as ci.yml does, and fails if
+a later step calls it.
+
+### Numbers
+
+| Value | Where it comes from |
+|---|---|
+| SHA-512 `d597a8b4…0cf99ef4ec`, 448,528,384 bytes | `SHA512SUMS` of serial 20261117-2665; fetched and hashed |
+| 70 and 71 release serials, 10 kernel versions in the live pool | the `bookworm/` listing on 2026-11-28 and 2026-11-30, the pool listing on 2026-11-28 |
+| 4,029 files, 622 extra | `verify-kernel` on the pinned image |
+| 27 s for the kernel check | dev host, this PR; CI in the run table |
+| GLIBC 2.34 / 2.35 / 2.36 | `readelf -V` of the built tests / the runner / the guest |
+| 4 vCPUs, 8 GiB, 1.6 GiB dirty limit, 8 GiB disk | D3 |
+| 300 SSH tries, 30 socket tries | hang bounds: boot to SSH took 18 and 19 s here and 26 s in the planning run; the socket appeared before `systemctl restart` returned |
+| `timeout-minutes` 30 | until measured |
+| Monday 05:47 UTC | D8 |
+| 30 + 104 host tests | `--list --ignored` at this PR's head (21 + 86 at 38711d7) |
+| 8 gap ids | D4 |
+
+Run durations: to be measured on this PR.
+
+## Consequences
+
+- Every boneli-sys host test runs on Linux 6.1 on every change to its
+  inputs and every week; ADR-043 D7's "read, not run" holds only for the
+  kernels between the swept tags.
+- The leg tests Debian's distribution kernel, not vanilla 6.1: Debian's
+  patches are listed in D2, and the image's userland (systemd 252, glibc
+  2.36) comes with it.
+- Every run depends on cloud.debian.org and snapshot.debian.org; a fetch
+  failure fails the run and names the URL.
+- `ubuntu-22.04` is on the critical path (as for `release.yml`, ADR-019).
+  When it retires, the build moves into an `ubuntu:22.04` container step
+  (measured: 19 s) and the VM runs on a newer runner.
+- The F4 residual (D7) on hosts with the BPF LSM before 6.11.
+- `KNOWN_GAPS` is unchanged; the leg uses existing ids only.
+
+## Alternatives considered
+
+- **virtme-ng** and **Ubuntu**: D2.
+- **The pin alone**, **an image built with mmdebstrap**: D2.
+- **A Rust harness**: D3.
+- **A required check on every PR**: D8.
+- **Refusing BPF LSM hosts, or denying the xattr calls**: D7.
+
+## Accept when
+
+Three green `floor.yml` runs on the PR with their durations in the
+numbers table, and the arm64 measurement recorded (D9). It is then
+accepted in the PR, as ADR-043 was.

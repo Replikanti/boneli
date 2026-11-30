@@ -20,7 +20,8 @@ use super::probe::{errno, fail, put};
 use crate::census::{CENSUS, Verdict, extract, gated_forms};
 
 /// The variable through which the test passes the host's mount namespace
-/// id, which `statmount` and `listmount` name.
+/// id, which `statmount` and `listmount` name, or `u64::MAX` where the
+/// kernel has no id to give (`capabilities::NO_MNTNS_ID`, before 6.11).
 pub const HOST_MNTNS_VAR: &str = "BONELI_PROBE_HOST_MNTNS";
 
 /// The probe's directory for its own files.
@@ -691,7 +692,8 @@ fn madvise_other() -> i32 {
     r
 }
 
-/// The host's mount namespace id, passed in by the test.
+/// The host's mount namespace id or the marker `u64::MAX`, passed in by
+/// the test; both parse as a `u64`.
 fn host_mntns() -> u64 {
     std::env::var(HOST_MNTNS_VAR)
         .ok()

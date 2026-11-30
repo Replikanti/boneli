@@ -1,0 +1,32 @@
+{
+   "partitiontable": {
+      "label": "gpt",
+      "id": "C356619F-F04B-4BED-A519-05412A227E50",
+      "device": "image.raw",
+      "unit": "sectors",
+      "firstlba": 2048,
+      "lastlba": 6291422,
+      "sectorsize": 512,
+      "partitions": [
+         {
+            "node": "image.raw1",
+            "start": 262144,
+            "size": 6027264,
+            "type": "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+            "uuid": "20B1F05D-0D52-44C3-8EEB-1B6E068C02A2"
+         },{
+            "node": "image.raw14",
+            "start": 2048,
+            "size": 6144,
+            "type": "21686148-6449-6E6F-744E-656564454649",
+            "uuid": "37C42692-13D8-48E0-91D7-6F43CAEABD75"
+         },{
+            "node": "image.raw15",
+            "start": 8192,
+            "size": 253952,
+            "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "uuid": "196E6BA7-42BC-4428-B9C3-F678AFA57CBF"
+         }
+      ]
+   }
+}

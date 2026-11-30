@@ -1,0 +1,222 @@
+#!/bin/sh
+# The guest side of the kernel-floor leg (#144, ADR-045), run as the user
+# `runner` in the VM that tools/floor-vm.sh booted, from
+# /home/runner/floor/ next to host-features.sh and host-setup.sh (the
+# host-setup block of CLAUDE.md). Steps:
+#
+#   features         Host features, plus the facts of the floor kernel
+#   unprepared       probe::reports_expected_missing before the host is prepared
+#   prepare          the host-setup block, as users run it
+#   tests            both executables' host tests in one delegated scope
+#   bpfilter-check   the kernel has no bpfilter, and the unfiltered call shows it
+#
+# Inputs from the environment: FLOOR_EXES (unit and integration test
+# executables, comma-separated), FLOOR_COUNTS (their host test counts),
+# FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_TARGET_DIR, FLOOR_BPFILTER.
+# Exits 2 on a refused input or a failed check, else with the failing
+# command's code. POSIX sh, dash-safe.
+set -eu
+export LC_ALL=C
+
+here=$(cd "$(dirname "$0")" && pwd)
+
+refuse() {
+  echo "floor-guest: $*" >&2
+  exit 2
+}
+
+need() {
+  eval "need_v=\${$1-}"
+  [ -n "$need_v" ] || refuse "$1 is not set"
+}
+
+# --- checks (pure; tools/test-floor.sh calls them through `_t`) ----------------
+
+# Every `test result:` line of the libtest output $1 is
+# `test result: ok. $2 passed; 0 failed; 0 ignored; ...`, and there is one.
+summary_ok() {
+  awk -v want="$2" '
+    /^test result: / {
+      n++
+      if ($0 !~ /^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored; /) bad = 1
+      else { split($0, f, " "); if (f[4] != want) bad = 1 }
+    }
+    END { exit (n >= 1 && !bad) ? 0 : 1 }' "$1"
+}
+
+# Whether the modules.dep or modules.builtin text $1 names a bpfilter
+# module: the basename up to `.ko`, compressed or not, wherever it sits.
+names_bpfilter() {
+  awk '
+    { sub(/\r$/, "") }
+    $0 == "" { next }
+    {
+      p = $0; i = index(p, ":"); if (i) p = substr(p, 1, i - 1)
+      n = split(p, a, "/")
+      if (a[n] ~ /^bpfilter\.ko(\.(xz|zst|gz))?$/) found = 1
+    }
+    END { exit found ? 0 : 1 }' "$1"
+}
+
+# The bpfilter state `absent` (ADR-045 D5) from the kernel config $1, the
+# module lists $2 and $3 and whether /sys/module/bpfilter exists ($4, 0/1).
+bpfilter_absent() {
+  grep -qx '# CONFIG_BPFILTER is not set' "$1" || {
+    echo "floor-guest: the config does not say '# CONFIG_BPFILTER is not set'" >&2
+    return 1
+  }
+  if grep -qE '^CONFIG_BPFILTER(_UMH)?=' "$1"; then
+    echo "floor-guest: the config enables bpfilter" >&2
+    return 1
+  fi
+  for f in "$2" "$3"; do
+    [ -s "$f" ] && [ -r "$f" ] || {
+      echo "floor-guest: $f is empty or cannot be read" >&2
+      return 1
+    }
+    if names_bpfilter "$f"; then
+      echo "floor-guest: $f names a bpfilter module" >&2
+      return 1
+    fi
+  done
+  [ "$4" = 0 ] || {
+    echo "floor-guest: /sys/module/bpfilter exists" >&2
+    return 1
+  }
+}
+
+# The unfiltered bpfilter call's probe output $1 must say errno 95
+# (EOPNOTSUPP): success or any other errno fails.
+bpfilter_call_ok() {
+  [ "$(grep -o 'BONELI_PROBE errno=[0-9-]*' "$1" | tr '\n' ' ')" = "BONELI_PROBE errno=95 " ]
+}
+
+# --- steps -------------------------------------------------------------------
+
+exes() {
+  need FLOOR_EXES
+  unit=${FLOOR_EXES%%,*}
+  integ=${FLOOR_EXES#*,}
+  [ -x "$unit" ] && [ -x "$integ" ] && [ "$unit" != "$integ" ] ||
+    refuse "FLOOR_EXES must name two executables"
+}
+
+step_features() {
+  sh "$here/host-features.sh" "$HOME"
+  echo "kernel: $(cat /proc/version)"
+  echo "kernel package: $(dpkg-query -W -f '${Package} ${Version}' "linux-image-$(uname -r)" 2>/dev/null || echo unknown)"
+  for k in kernel/modules_disabled kernel/unprivileged_userns_clone; do
+    echo "$k = $(cat "/proc/sys/$k" 2>/dev/null || echo absent)"
+  done
+  echo "bpfilter config: $(grep -E '^(# )?CONFIG_BPFILTER(_UMH)?[= ]' "/boot/config-$(uname -r)" | tr '\n' ' ')"
+  echo "bpfilter module: $( [ -e /sys/module/bpfilter ] && echo loaded || echo absent)"
+  echo "groups: $(id -G)"
+  # One user without supplementary groups (ADR-007 D1): the seed sets none.
+  [ "$(id -G)" = "$(id -g)" ] || refuse "the guest user has supplementary groups: $(id)"
+}
+
+step_unprepared() {
+  exes
+  need FLOOR_EXPECT_MISSING
+  rc=0
+  env BONELI_SYS_EXPECT_MISSING="$FLOOR_EXPECT_MISSING" \
+    "$integ" --ignored --exact probe::reports_expected_missing < /dev/null || rc=$?
+  return "$rc"
+}
+
+step_prepare() {
+  need FLOOR_TARGET_DIR
+  start=$(date +%s)
+  rc=0
+  TARGET_DIR=$FLOOR_TARGET_DIR RUN_USER=runner ENABLE_LINGER=1 sh -eu "$here/host-setup.sh" || rc=$?
+  echo "host-setup took $(($(date +%s) - start)) s"
+  return "$rc"
+}
+
+step_tests() {
+  exes
+  need FLOOR_COUNTS
+  need FLOOR_HOST_GAPS
+  out=$(mktemp -d)
+  rc=0
+  XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+    env BONELI_SYS_TEST_CGROUP=self BONELI_SYS_HOST_GAPS="$FLOOR_HOST_GAPS" \
+    sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" < /dev/null || rc=$?
+  [ "$rc" = 0 ] || refuse "the delegated scope failed ($rc)"
+  n=1
+  for exe in "$unit" "$integ"; do
+    case $n in
+      1) want=${FLOOR_COUNTS%%,*} ;;
+      *) want=${FLOOR_COUNTS#*,} ;;
+    esac
+    code=$(cat "$out/$n.rc")
+    [ "$code" = 0 ] || { echo "floor-guest: $exe exited $code" >&2; rc=1; }
+    summary_ok "$out/$n.log" "$want" || {
+      echo "floor-guest: $exe: want 'test result: ok. $want passed; 0 failed; 0 ignored;', got:" >&2
+      grep '^test result: ' "$out/$n.log" >&2 || echo "(no summary line)" >&2
+      rc=1
+    }
+    [ "$rc" != 0 ] || echo "floor-guest: $exe: $want of $want host tests passed"
+    n=$((n + 1))
+  done
+  rm -rf "$out"
+  return "$rc"
+}
+
+# Inside the scope: both executables in turn, each one's output to the
+# terminal and to $1/<n>.log, its exit code to $1/<n>.rc.
+step_both() {
+  out=$1
+  shift
+  n=1
+  for exe in "$@"; do
+    { code=0; "$exe" --ignored < /dev/null 2>&1 || code=$?; echo "$code" > "$out/$n.rc"; } | tee "$out/$n.log"
+    n=$((n + 1))
+  done
+}
+
+step_bpfilter_check() {
+  exes
+  need FLOOR_BPFILTER
+  [ "$FLOOR_BPFILTER" = absent ] ||
+    refuse "FLOOR_BPFILTER must be absent: a kernel with CONFIG_BPFILTER_UMH needs the kernel test first (ADR-045 D5)"
+  rel=$(uname -r)
+  dir=$(mktemp -d)
+  sys=0
+  [ ! -e /sys/module/bpfilter ] || sys=1
+  bpfilter_absent "/boot/config-$rel" "/lib/modules/$rel/modules.dep" \
+    "/lib/modules/$rel/modules.builtin" "$sys" || refuse "the kernel has bpfilter"
+  env -i BONELI_SYS_PROBE=bpfilter-call "$integ" --exact probe --nocapture --quiet \
+    < /dev/null > "$dir/call.out" 2>&1 || true
+  cat "$dir/call.out"
+  bpfilter_call_ok "$dir/call.out" ||
+    refuse "getsockopt(udp, IPPROTO_TCP, 64) without a filter did not give EOPNOTSUPP"
+  [ ! -e /sys/module/bpfilter ] || refuse "/sys/module/bpfilter appeared after the call"
+  sudo dmesg > "$dir/dmesg" || refuse "dmesg cannot be read"
+  [ -s "$dir/dmesg" ] || refuse "dmesg is empty"
+  if grep -i bpfilter "$dir/dmesg"; then
+    refuse "dmesg names bpfilter"
+  fi
+  rm -rf "$dir"
+  echo "floor-guest: bpfilter absent: config, module lists and /sys/module before and after; the unfiltered call gave EOPNOTSUPP"
+}
+
+[ "$#" -ge 1 ] || refuse "usage: $0 <step>"
+step=$1
+shift
+case $step in
+  _t)
+    case ${1-} in
+      summary_ok | names_bpfilter | bpfilter_absent | bpfilter_call_ok) ;;
+      *) refuse "no such check: ${1-}" ;;
+    esac
+    "$@"
+    ;;
+  _both) step_both "$@" ;;
+  features) step_features ;;
+  unprepared) step_unprepared ;;
+  prepare) step_prepare ;;
+  tests) step_tests ;;
+  bpfilter-check) step_bpfilter_check ;;
+  *) refuse "unknown step $step" ;;
+esac

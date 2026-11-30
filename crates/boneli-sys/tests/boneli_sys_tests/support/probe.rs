@@ -124,6 +124,8 @@ pub fn main(action: &str) -> ! {
         "keys" => keys(),
         "features-no-keyrings" => features_no_keyrings(),
         "caps-gated" => super::gated::caps_gated(),
+        "caps-xattr-baseline" => caps_xattr_baseline(),
+        "bpfilter-call" => bpfilter_call(),
         "nosys" => super::gated::nosys(),
         "tcp-serve" => tcp_serve(),
         "tcp-connect" => tcp_connect(),
@@ -1165,11 +1167,19 @@ fn seccomp_rows() {
     row("io-uring-setup", rc_errno(rc));
     close_if(rc);
 
-    // A zeroed BPF_MAP_CREATE attribute: rejected by the kernel's own
-    // checks if the call gets that far.
-    let attr = [0u8; 128];
+    // BPF_MAP_LOOKUP_ELEM (cmd 1) on map fd u32::MAX: EBADF from the
+    // kernel's own fd lookup if the call gets that far, on 6.1 and on 7.x.
+    // Not the zeroed BPF_MAP_CREATE of ADR-007 D5: with
+    // `kernel.unprivileged_bpf_disabled` set, 6.1 refuses BPF_MAP_CREATE
+    // and BPF_PROG_LOAD with EPERM at entry for a caller without CAP_BPF
+    // (6.1.192 `kernel/bpf/syscall.c:5056`-`5058`), the policy's own answer,
+    // so the row was unobservable there; 7.0 checks map type 0 first and
+    // gives EINVAL (`:1419`, before the EPERM at `:1455`). Measured: EBADF
+    // on 6.1.192 and 7.2.10 (#144 F2, ADR-045 D4).
+    let mut attr = [0u8; 128];
+    attr[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
     // SAFETY: attr is valid for its size for the call's duration.
-    let rc = unsafe { libc::syscall(libc::SYS_bpf, 0, attr.as_ptr(), attr.len()) };
+    let rc = unsafe { libc::syscall(libc::SYS_bpf, 1, attr.as_ptr(), attr.len()) };
     row("bpf", rc_errno(rc));
     close_if(rc);
 
@@ -1975,6 +1985,53 @@ pub fn bpfilter_forms() -> Vec<(String, bool, i32, i32)> {
         ));
     }
     forms
+}
+
+/// The directory in which `caps-xattr-baseline` creates its file.
+pub const XATTR_DIR_VAR: &str = "BONELI_PROBE_XATTR_DIR";
+
+/// `caps-xattr-baseline` (#144 F4): creates a file under
+/// [`XATTR_DIR_VAR`] and removes `security.capability` from it without a
+/// filter, as `errno=<n>` (0 on success). EPERM: the host checks
+/// `CAP_SETFCAP` (`cap_inode_removexattr`); ENODATA: the kernel skipped the
+/// check and the file system found no such attribute (the BPF LSM before
+/// Linux 6.11, ADR-045 D7).
+fn caps_xattr_baseline() {
+    let path = format!("{}/caps-baseline", input(XATTR_DIR_VAR));
+    std::fs::write(&path, b"").unwrap_or_else(|e| fail(3, &format!("create {path}: {e}")));
+    let c = c_path(&path);
+    // SAFETY: both arguments are NUL-terminated strings that outlive the
+    // call.
+    let rc = unsafe { libc::removexattr(c.as_ptr(), c"security.capability".as_ptr()) };
+    put("errno", &libc_errno(rc).to_string());
+}
+
+/// `bpfilter-call` (#144, ADR-045 D5): one unfiltered
+/// `getsockopt(udp, IPPROTO_TCP, 64)`, the first bpfilter option, as
+/// `errno=<n>` (0 on success). A UDP socket hands every level but
+/// `SOL_SOCKET` to `ip_getsockopt`; on a kernel built without
+/// `CONFIG_BPFILTER_UMH` its bpfilter branch is not compiled in and
+/// `do_ip_getsockopt` answers EOPNOTSUPP for a level other than `SOL_IP`
+/// (6.1 `net/ipv4/ip_sockglue.c:1560`). Run on the host only, never where
+/// the kernel has bpfilter: there the call would load the module.
+fn bpfilter_call() {
+    // SAFETY: socket takes plain integers.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        fail(
+            3,
+            &format!("socket(AF_INET, SOCK_DGRAM): errno {}", errno()),
+        );
+    }
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: buf and len are valid for the call's duration.
+    let rc =
+        unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 64, buf.as_mut_ptr().cast(), &mut len) };
+    let e = libc_errno(rc);
+    // SAFETY: fd was opened above and nothing else owns it.
+    unsafe { libc::close(fd) };
+    put("errno", &e.to_string());
 }
 
 /// The ceiling forms: `(id, nr)`. 472 is the first number above the
