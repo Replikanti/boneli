@@ -1840,16 +1840,16 @@
    "title": "boneli-sys: keeper_cost_report hit its 30 s bound once under load",
    "epic": null,
    "order": 71,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "6b567d2a",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-11-30T21:33:28+00:00",
+   "note": "",
+   "updated_at": "2026-11-30T21:34:56+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1887,14 +1887,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-27T15:52:08+00:00",
-   "issue": 142,
-   "from": "ready",
-   "to": "claimed",
-   "by": "ae8af796",
-   "note": "dispatched"
-  },
   {
    "at": "2026-11-27T15:56:06+00:00",
    "issue": 142,
@@ -2286,6 +2278,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-11-30T21:34:56+00:00",
+   "issue": 157,
+   "from": "ready",
+   "to": "claimed",
+   "by": "6b567d2a",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2316,7 +2316,7 @@
   157
  ],
  "xopen": [],
- "updated_at": "2026-11-30T21:33:28+00:00",
+ "updated_at": "2026-11-30T21:34:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
