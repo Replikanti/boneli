@@ -1183,10 +1183,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   any depth: its top level, a checkpoint every 64 levels and the level it
   is in, the rest re-opened beneath their checkpoint when the walk
   returns. An export encodes each entry into one output reserved at the
-  byte cap, so it holds its bytes once (review run 1 of part 4). Unit tests on plain host directories for every edge case of
-  D5, among them the exact caps, a 1,900-directory chain whose work is
-  counted, hostile names, modes, specials that never block; one host
-  test mounts a dependency in `unshare -Urm`.
+  byte cap, so it holds its bytes once (review run 1 of part 4). Unit
+  tests on plain host directories for the edge cases of D5, among them
+  the exact caps, a 1,900-directory chain whose work is counted, hostile
+  names, modes, specials that never block; one host test mounts a
+  dependency in `unshare -Urm`.
 - `boneli-sys` (part 4 of #8, ADR-042 D5): `fs::open_beneath` (`openat2`
   with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS |
   RESOLVE_NO_XDEV` always set), `fs::read_link` (`readlinkat(fd, "")`),

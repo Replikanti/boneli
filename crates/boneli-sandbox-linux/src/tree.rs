@@ -737,22 +737,23 @@ impl Child {
 /// walk opens a directory below it, and opened again from the checkpoint
 /// above it, at most 63 components down, when the walk returns to it with
 /// names left. With [`PATH_MAX`] a stack has at most [`DEPTH_MAX`]
-/// levels, so a walk holds at most [`HELD_MAX`] directory descriptors,
+/// levels below its top, so a walk holds at most [`HELD_MAX`] directory descriptors,
 /// whatever the depth. 64 keeps both costs small: 34 descriptors, about 3 %
 /// of the default soft `RLIMIT_NOFILE` of 1,024, and a re-open of at most
 /// 63 lookups per directory the walk returns to; 32 would hold 66, 128
 /// would re-open through 127.
 pub(crate) const CHECKPOINT: usize = 64;
 
-/// The most levels a walk's stack holds: a directory at depth 2,047 of
-/// one-byte names has a path of 4,093 bytes, and a name beneath it makes
-/// 4,095 ([`PATH_MAX`]).
+/// The deepest directory a walk enters, as its index on the stack, where
+/// the top level is 0: 2,048 one-byte names nested make a path of 4,095
+/// bytes ([`PATH_MAX`]). Only an empty directory, or one whose names are
+/// all refused, sits there: a name beneath it makes 4,097 bytes.
 pub(crate) const DEPTH_MAX: usize = PATH_MAX / 2 + 1;
 
-/// The most directory descriptors a walk holds at once: the checkpoints
-/// of a full stack (index 0 to 1,984, 32 of them), the deepest level and,
-/// for a moment, the directory it enters before the deepest level's
-/// descriptor is closed: 34. The walk's other descriptors are one at a
+/// The most directory descriptors a walk holds at once, when it enters the
+/// deepest directory: the checkpoints above its parent (index 0 to 1,984,
+/// 32 of them), the parent, which is closed only after the directory was
+/// listed, and the directory itself: 34. The walk's other descriptors are one at a
 /// time: the name it classifies (and its `fstat` copy) or the file it
 /// reads.
 pub(crate) const HELD_MAX: usize = DEPTH_MAX.div_ceil(CHECKPOINT) + 2;
@@ -863,11 +864,6 @@ impl<'c> Walk<'c> {
             match node {
                 Node::Skipped => {}
                 Node::Directory => {
-                    // Unreachable under PATH_MAX; kept so the descriptor
-                    // bound cannot outgrow its derivation.
-                    if stack.len() >= DEPTH_MAX {
-                        return Err(TreeError::at(&path, Problem::PathTooLong { max: PATH_MAX }));
-                    }
                     let children = self.list(&fd, &mut path)?;
                     self.hold();
                     // The parent stays open only as a checkpoint.

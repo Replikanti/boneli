@@ -705,9 +705,10 @@ drops it.
 
 **Git order.** Siblings are sorted as a git tree sorts them, a directory
 as `name/`, and walked depth first, so the entries come out in the byte
-order of their full paths (`a-b`, `a.txt`, `a/b`, `a0`) and go to
-`Workspace::from_sorted` as they are; an order that is not, a bug of the
-walk, fails there instead of being sorted silently.
+order of their full paths (`a-b`, `a.txt`, `a/b`, `a0`) and are encoded
+as they come, under the checks of `Workspace::from_sorted` (below); an
+order that is not, a bug of the walk, fails there instead of being sorted
+silently.
 
 **`copy_out`.** Nothing at the path, a file as a parent and a directory
 at the path are `NotFound`, as in the in-memory adapter; a symlink at the
@@ -744,8 +745,8 @@ once, without waiting for a writer (`copy_out_fifo_does_not_block`).
 - Path length: 4,095 bytes, `PATH_MAX` without its NUL. The git adapter
   writes every exported path with path-based calls (`materialize`,
   ADR-010 D3), and git does the same; both fail past it, so a longer path
-  could never reach a diff. It also bounds the walk's depth: with
-  one-byte names, 2,048 levels.
+  could never reach a diff. It also bounds the walk's depth: 2,048
+  one-byte names nested make a path of 4,095 bytes.
 
 **Descriptors: at most 34 directories, whatever the depth.** The first
 version held one descriptor per level. Review run 1 of part 4 ran it
@@ -759,16 +760,23 @@ level's descriptor is closed when the walk enters a directory below it,
 and when the walk comes back to it with names left, it opens it again
 from the checkpoint above it: `openat2` beneath that checkpoint by the
 path between them, at most 63 components, with the same four `RESOLVE_*`
-flags, and `fstat` must show the inode it entered. With 2,048 levels at
-most, that is 32 checkpoints, the level it is in, and for a moment the
-directory it enters before the parent's descriptor is closed: 34
-(`HELD_MAX`). Its other descriptors are one at a time: the name it
+flags, and `fstat` must show the inode it entered. With at most 2,048
+levels below the top one, the most is held when the walk enters the
+deepest directory: 32 checkpoints above its parent, the parent, whose
+descriptor is closed only after the directory was listed, and the
+directory: 34 (`HELD_MAX`). That directory's path is 4,095 bytes, so it
+can only be empty (a name in it makes 4,097 bytes and is refused), and
+an empty directory is skipped like any other. A depth guard of the first
+fix refused that tree (review run 2 of part 4);
+`walk_enters_the_deepest_empty_directory` exports it under a soft limit of
+64 and counts exactly 34. Its other descriptors are one at a time: the name it
 classifies with its `fstat` copy, or the file it reads. The seal walks
 the same way. `walk_descriptors_stay_bounded` exports a tree at the path
-cap's depth (2,047 directories, a file next to each, so the walk returns
-to every level) under a soft limit of 1,024 and of 64. It also seals a
-tree of 1,500 levels. Both hold at most 34 directories, counted. The
-mutant that never closes a level fails under both limits. Why 64: the
+cap's depth (2,047 directories with a file next to each but the top one,
+so the walk returns to every level below it) under a soft limit of 1,024 and of 64. It also seals a
+tree of 1,500 levels. Both hold at most 34 directories; a
+debug assertion counts them, and the mutant that never closes a level
+trips it under both limits. Why 64: the
 checkpoints cost 2,048 / 64 = 32 descriptors, about 3 % of a soft limit
 of 1,024, and a re-open costs at most 63 lookups per directory the walk
 returns to, so the walk stays linear. 32 would hold 66, and 128 would

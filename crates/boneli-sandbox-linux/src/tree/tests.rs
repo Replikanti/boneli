@@ -98,17 +98,19 @@ fn remove_tree(dir: &Path) {
 /// longer than the path-based calls of std take is made without a
 /// `chdir`, which would change every test thread's directory.
 fn chain(dir: &Path, name: &str, depth: usize, leaf: &str) {
-    chain_with(dir, name, depth, leaf, None);
+    chain_with(dir, name, depth, Some(leaf), None);
 }
 
 /// [`chain`], with a file `sibling` next to the directory at every level
 /// but the top, which sorts after `name/`, so the walk comes back to every
-/// level for it.
-fn chain_with(dir: &Path, name: &str, depth: usize, leaf: &str, sibling: Option<&str>) {
+/// level for it; without a `leaf`, the deepest directory is empty.
+fn chain_with(dir: &Path, name: &str, depth: usize, leaf: Option<&str>, sibling: Option<&str>) {
     let built = dir.join("chain-built");
     let next = dir.join("chain-next");
     fs::create_dir(&built).expect("mkdir");
-    fs::write(built.join(leaf), b"x").expect("write the leaf");
+    if let Some(leaf) = leaf {
+        fs::write(built.join(leaf), b"x").expect("write the leaf");
+    }
     for _ in 1..depth {
         fs::create_dir(&next).expect("mkdir");
         fs::rename(&built, next.join(name)).expect("move the chain down");
@@ -710,7 +712,7 @@ fn walk_descriptors_stay_bounded() {
     };
     assert_ne!(limit, "none");
     let s = Scratch::new("held");
-    chain_with(&s.0, "d", DEPTH_MAX - 1, "f", Some("e"));
+    chain_with(&s.0, "d", DEPTH_MAX - 1, Some("f"), Some("e"));
     let (encoded, measure) = export_measured(s.fd().as_fd(), &caps()).expect("export");
     let got = decode(&encoded);
     assert_eq!(got.len(), DEPTH_MAX - 1, "2,046 siblings and the leaf");
@@ -735,7 +737,7 @@ fn walk_descriptors_stay_bounded() {
     // the layer's own path plus 3,001 bytes leaves under PATH_MAX; still
     // past the depth where a walk with a descriptor per level failed.
     let s = Scratch::new("held-seal");
-    chain_with(&s.0, "d", 1500, "f", Some("e"));
+    chain_with(&s.0, "d", 1500, Some("f"), Some("e"));
     let target = layer("layer-held");
     copy_tree(s.fd().as_fd(), &[rel("d")], &target.0, &caps()).expect("seal");
     let sealed = decode(&export(target.fd().as_fd(), &caps()).expect("export the layer"));
@@ -743,6 +745,34 @@ fn walk_descriptors_stay_bounded() {
         sealed,
         decode(&export(s.fd().as_fd(), &caps()).expect("export"))
     );
+}
+
+/// Review run 2 of part 4: the deepest directory the path cap admits, 2,048
+/// one-byte levels and itself empty, has a path of 4,095 bytes. It is a
+/// name git skips, not a reason to refuse the tree, and entering it is
+/// where the walk holds exactly `HELD_MAX` directories. A name in it makes
+/// 4,097 bytes and is refused.
+#[test]
+fn walk_enters_the_deepest_empty_directory() {
+    if std::env::var_os(UNDER_LIMIT).is_none() {
+        rerun(
+            "tree::tests::walk_enters_the_deepest_empty_directory",
+            Some(64),
+        );
+        return;
+    }
+    assert_eq!(2 * DEPTH_MAX - 1, PATH_MAX, "the deepest directory's path");
+    let s = Scratch::new("deepest");
+    chain_with(&s.0, "d", DEPTH_MAX, None, Some("e"));
+    let (encoded, measure) = export_measured(s.fd().as_fd(), &caps()).expect("export");
+    let got = decode(&encoded);
+    assert_eq!(got.len(), DEPTH_MAX - 1, "the siblings");
+    assert_eq!(measure.held, HELD_MAX);
+    let s = Scratch::new("deepest-name");
+    chain_with(&s.0, "d", DEPTH_MAX, Some("f"), None);
+    let (at, problem) = refused(export(s.fd().as_fd(), &caps()));
+    assert_eq!(at.len(), PATH_MAX + 2);
+    assert_eq!(problem, Problem::PathTooLong { max: PATH_MAX });
 }
 
 /// A level opened again from its checkpoint must be the inode the walk
