@@ -401,11 +401,11 @@
    "title": "boneli-sandbox-linux: the Sandbox port on our own runtime, pods with a shared network namespace",
    "epic": 23,
    "order": 7,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "9c692a2a",
    "pr": 153,
-   "note": "PRs 1-3/6 merged (#146, #147, #150); PR 4 trees + freeze next",
-   "updated_at": "2026-11-28T16:30:15+00:00",
+   "note": "PRs 1-4/6 merged (#146, #147, #150, #153); PR 5 adapter next, after folding in #45's refusal record",
+   "updated_at": "2026-11-30T20:52:39+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1814,14 +1814,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-27T13:22:04+00:00",
-   "issue": 6,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "c1dbcb12",
-   "note": null
-  },
-  {
    "at": "2026-11-27T14:23:44+00:00",
    "issue": 6,
    "from": "implementing",
@@ -2212,6 +2204,14 @@
    "to": "pr-review",
    "by": "1429a1ef",
    "note": "fix round 1: decision B extended to setting security.* (operator 2026-11-30)"
+  },
+  {
+   "at": "2026-11-30T20:52:39+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "9c692a2a",
+   "note": "PRs 1-4/6 merged (#146, #147, #150, #153); PR 5 adapter next, after folding in #45's refusal record"
   }
  ],
  "open": [
@@ -2239,7 +2239,7 @@
   151
  ],
  "xopen": [],
- "updated_at": "2026-11-30T20:51:39+00:00",
+ "updated_at": "2026-11-30T20:52:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
