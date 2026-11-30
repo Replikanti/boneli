@@ -423,7 +423,7 @@ a later step calls it.
 | 30 socket tries | the block's existing hang bound; the block took 0 to 1 s in CI |
 | `timeout-minutes` 11 | 3 times the slowest of the three measuring runs, 603 s, rounded up |
 | Monday 05:47 UTC | D8 |
-| 30 + 104 host tests | `--list --ignored` at this PR's head (21 + 86 at 38711d7) |
+| 30 + 104 host tests | `--list --ignored` in the measuring runs (21 + 86 at 38711d7; 33 + 104 after the rebase onto part 4 of #8) |
 | 8 gap ids | D4 |
 
 **The measuring runs** (run 46466457126, attempts 1 to 3, 2026-11-30, one
