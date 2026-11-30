@@ -21,8 +21,9 @@ impl Scratch {
             .parent()
             .expect("the test binary's directory")
             .join(format!("bsl-{tag}-{}-{n}", std::process::id()));
-        if dir.exists() {
-            remove_tree(&dir);
+        // A run that was killed may have had this process id.
+        for leftover in leftovers(&dir) {
+            remove_scratch(&leftover).expect("remove a leftover");
         }
         fs::create_dir(&dir).expect("create the scratch directory");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -72,24 +73,120 @@ impl Scratch {
 static COUNTER_SOCK: AtomicU32 = AtomicU32::new(0);
 
 impl Drop for Scratch {
+    /// A tree left behind fails the test that made it: the deepest ones are
+    /// longer than `PATH_MAX`, and `tar --exclude`, which the CI cache is
+    /// saved with, does not finish on them. A test that already failed keeps
+    /// its own message, as a second panic would abort the process.
     fn drop(&mut self) {
-        remove_tree(&self.0);
-    }
-}
-
-/// Removes a tree after making every directory in it readable, writable
-/// and searchable (the unreadable cases leave modes of 0).
-fn remove_tree(dir: &Path) {
-    fn open_up(dir: &Path) {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                open_up(&entry.path());
+        if let Err(e) = remove_scratch(&self.0) {
+            let message = format!("{} left behind: {e}", self.0.display());
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
             }
         }
     }
-    open_up(dir);
-    let _ = fs::remove_dir_all(dir);
+}
+
+/// Removes a scratch tree, whatever its depth and the modes a test left on
+/// it. `fs::remove_dir_all` holds a descriptor per level, too many for the
+/// deepest trees, so every directory is moved next to the scratch
+/// directory before it is read: no path here is more than one name longer
+/// than that, and one directory is open at a time.
+fn remove_scratch(dir: &Path) -> io::Result<()> {
+    let mut moved = 0u32;
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(next) = left.pop() {
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&next)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                // A directory is moved only by who may write to it.
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
+                let mut name = dir.as_os_str().to_os_string();
+                name.push(format!(".rm-{moved}"));
+                moved += 1;
+                fs::rename(entry.path(), &name)?;
+                left.push(PathBuf::from(name));
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_dir(&next)?;
+    }
+    Ok(())
+}
+
+/// What lies in the place of the scratch directory `dir` and of the names
+/// [`remove_scratch`] moves its directories to, the longest names first: the
+/// removal of one takes names that start with its own, which are free then.
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let name = dir.file_name().expect("a name").as_bytes();
+    let moved = [name, b".rm-"].concat();
+    let mut left: Vec<_> = fs::read_dir(dir.parent().expect("a parent"))
+        .expect("read the parent")
+        .map(|e| e.expect("an entry"))
+        .filter(|e| {
+            let n = e.file_name();
+            n.as_bytes() == name || n.as_bytes().starts_with(&moved)
+        })
+        .map(|e| e.path())
+        .collect();
+    left.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    left
+}
+
+/// The scratch directory is gone, and nothing of it lies next to it, after
+/// a tree deeper than `PATH_MAX` bytes with a directory of mode 0.
+#[test]
+fn scratch_leaves_nothing_behind() {
+    let s = Scratch::new("gone");
+    let dir = s.0.clone();
+    chain(&dir, "dd", DEPTH_MAX, "leaf");
+    s.mkdir("shut/inner");
+    s.chmod("shut/inner", 0);
+    s.chmod("shut", 0);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).expect("chmod the top");
+    drop(s);
+    let left = leftovers(&dir);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// What a killed run left under the same name, halfway through a removal,
+/// is removed before the name is used again.
+#[test]
+fn scratch_removes_what_a_killed_run_left() {
+    let s = Scratch::new("killed");
+    s.mkdir("a/b");
+    s.mkdir("c");
+    let mut moved = s.0.clone().into_os_string();
+    moved.push(".rm-0");
+    fs::create_dir_all(Path::new(&moved).join("x/y")).expect("a moved directory");
+    for leftover in leftovers(&s.0) {
+        remove_scratch(&leftover).expect("remove a leftover");
+    }
+    assert!(leftovers(&s.0).is_empty());
+    fs::create_dir(&s.0).expect("make it again for the drop");
+}
+
+/// A removal that fails at its last step says so, not only one that fails
+/// at its first.
+#[test]
+fn scratch_reports_a_failed_removal() {
+    let s = Scratch::new("kept");
+    s.write("shut/inner/f", b"x");
+    s.chmod("shut", 0o500);
+    let e = remove_scratch(&s.path("shut/inner")).expect_err("not removed");
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+}
+
+/// A removal that fails is not silent.
+#[test]
+#[should_panic(expected = "left behind")]
+fn scratch_not_removed_fails_the_test() {
+    let s = Scratch::new("fails");
+    fs::remove_dir(&s.0).expect("remove it first");
 }
 
 /// Makes `<dir>/<name>/<name>/…/<leaf>`, `depth` directories deep, with
