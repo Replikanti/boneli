@@ -523,6 +523,20 @@ impl Supervisor {
     }
 }
 
+#[cfg(any(test, feature = "test-seam"))]
+impl Supervisor {
+    /// Ends the thread as a lost supervisor: the failure is recorded before
+    /// the listener closes, as on a real loss (`supervise`), so a caller
+    /// that got ENOSYS for it finds the record incomplete. Nothing happens
+    /// once it ended.
+    pub(crate) fn lose(&mut self) {
+        if self.thread.is_some() {
+            lock(&self.record).fail(SupervisorFailure::Stopped);
+            self.finish();
+        }
+    }
+}
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.finish();
@@ -1111,6 +1125,13 @@ mod host {
                 let mut rest = Vec::new();
                 let _ = std::io::stdin().read_to_end(&mut rest);
             }
+            // One call, then wait for stdin to end, then another.
+            Some("vsock-wait-vsock") => {
+                put("errno0", &vsock().to_string());
+                let mut rest = Vec::new();
+                let _ = std::io::stdin().read_to_end(&mut rest);
+                put("errno1", &vsock().to_string());
+            }
             Some("signal-after") => put("code", &in_fork(signalled_call).to_string()),
             Some("signal-before") => put("code", &in_fork(timed_call).to_string()),
             _ => put("unknown", "1"),
@@ -1302,6 +1323,65 @@ mod host {
             get(&v, "ms0"),
             get(&v, "ms1")
         ));
+    }
+
+    /// The threads of this process named as the supervisor.
+    fn supervisor_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .expect("list the threads")
+            .flatten()
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("comm"))
+                    .is_ok_and(|c| c.trim_end() == THREAD_NAME)
+            })
+            .count()
+    }
+
+    /// The `test-seam` (ADR-042, D10): as a lost supervisor, the thread is
+    /// gone, the record is incomplete and keeps what it held, and a later
+    /// denied call gets ENOSYS.
+    #[test]
+    #[ignore = "host: user namespaces, cgroup v2 delegation, seccomp user notification"]
+    fn failed_supervisor_seam() {
+        let _host = host_lock();
+        let mut run = start("vsock-wait-vsock", &[], Seam::None);
+        let first = run.await_line("errno0");
+        assert_eq!(first, libc::EAFNOSUPPORT.to_string(), "answered");
+        assert_eq!(run.child.denials().failed(), None);
+        assert_eq!(supervisor_threads(), 1);
+        run.child.fail_supervisor();
+        assert_eq!(
+            run.child.denials().failed(),
+            Some(&SupervisorFailure::Stopped),
+            "while the sandbox runs"
+        );
+        assert_eq!(supervisor_threads(), 0, "the thread ended");
+        let (status, v, denials) = run.finish();
+        assert_eq!(status, ExitStatus::Exited(0), "{v:?}");
+        assert_eq!(
+            get(&v, "errno1"),
+            libc::ENOSYS.to_string(),
+            "a call after the failure"
+        );
+        assert_eq!(denials.failed(), Some(&SupervisorFailure::Stopped));
+        assert_eq!(vsock_count(&denials), 1, "the first call is in the record");
+    }
+
+    /// The seam after the sandbox ended changes nothing: the record was
+    /// complete.
+    #[test]
+    #[ignore = "host: user namespaces, cgroup v2 delegation, seccomp user notification"]
+    fn failed_supervisor_seam_after_the_end() {
+        let _host = host_lock();
+        let mut run = start("vsock-twice", &[], Seam::None);
+        drop(run.stdin.take());
+        run.await_line("errno1");
+        run.child.wait().expect("wait");
+        run.child.fail_supervisor();
+        let denials = run.child.denials();
+        assert_eq!(denials.failed(), None);
+        assert_eq!(vsock_count(&denials), 2);
+        let _ = run._cgroup.destroy();
     }
 
     #[test]

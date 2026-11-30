@@ -180,6 +180,47 @@ fn memory_limit_kills_whole_group() {
     cg.destroy().expect("destroy");
 }
 
+/// `Cgroup::oom_group_kills` counts the group kill, also after a workload
+/// took the file's mode away (ADR-042, D8): 0 before, at least 1 after.
+#[test]
+#[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
+fn oom_count_survives_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
+    l.memory_swap_max = 0;
+    let cg = cgroup::create("oom-count", &l);
+    assert_eq!(cg.oom_group_kills().expect("read the count"), 0);
+    std::fs::set_permissions(
+        cg.path().join("memory.events"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("chmod memory.events");
+    let by_name = std::fs::read(cg.path().join("memory.events"));
+    assert_eq!(
+        by_name.map_err(|e| e.raw_os_error()),
+        Err(Some(libc::EACCES)),
+        "only the held descriptor can read"
+    );
+    let fixture = Fixture::new("oom-count");
+    // A run within the limit kills nothing.
+    let p = run_probe_in("pids", ids(0, 0), &[], fixture.root(), &cg);
+    p.assert_ok();
+    assert_eq!(cg.oom_group_kills().expect("read the count"), 0);
+    let p = run_probe_in(
+        "oom",
+        ids(0, 0),
+        &[("BONELI_PROBE_SIZE", &(64u64 << 20).to_string())],
+        fixture.root(),
+        &cg,
+    );
+    assert_eq!(p.status, ExitStatus::Signaled(libc::SIGKILL), "{}", p.raw);
+    let first = cg.oom_group_kills().expect("read the count");
+    assert!(first >= 1, "{first}");
+    let again = cg.oom_group_kills().expect("read the count again");
+    assert_eq!(again, first, "a read changes nothing");
+    cg.destroy().expect("destroy");
+}
+
 #[test]
 #[ignore = "host: cgroup v2 delegation (pids), user namespaces"]
 fn pids_limit_exact() {

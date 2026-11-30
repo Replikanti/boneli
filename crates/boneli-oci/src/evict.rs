@@ -357,7 +357,7 @@ impl Doomed {
     /// never lists.
     pub(crate) fn remove(self) {
         for tree in &self.0 {
-            let _ = layers::remove_tree_bounded(tree);
+            let _ = boneli_private_dir::remove_tree(tree);
             reached(Step::Removed);
         }
     }
@@ -810,7 +810,7 @@ fn take_over(names: &[PathBuf], dirs: &[PathBuf]) -> (Vec<PathBuf>, bool) {
 /// Removes every path in `names`, each one tried even after a failure.
 fn remove_all(names: &[PathBuf]) {
     for name in names {
-        let _ = layers::remove_tree_bounded(name);
+        let _ = boneli_private_dir::remove_tree(name);
     }
 }
 

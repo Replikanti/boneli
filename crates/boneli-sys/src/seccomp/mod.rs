@@ -21,7 +21,7 @@ pub use bpf::{AsmError, Data, Insn, Outcome, evaluate};
 pub use notify::{Buffers, Decision, Deny, Notification, decide};
 pub use policy::{Policy, Program, Row, errno_action};
 pub use record::{
-    Call, Denial, Denials, Key, Occurrence, Record, Selector, Status, SupervisorFailure,
+    Call, Denial, Denials, Key, Occurrence, Parts, Record, Selector, Status, SupervisorFailure,
     describe_call, escape_comm, parse_status,
 };
 pub use table::{Arch, CEILING};

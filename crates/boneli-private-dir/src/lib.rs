@@ -15,6 +15,10 @@
 //! `mkdir` under its resolved, checked parent, and one that exists is an
 //! error.
 //!
+//! [`remove_tree`] removes a tree of any depth while it holds one directory
+//! descriptor, for the stores' own trees and the sandbox's sealed layers
+//! (ADR-042, D6).
+//!
 //! [`lock`] holds the one file-lock type of the workspace (ADR-030): a
 //! `flock` lock wrapped from the moment it is taken and released by an
 //! explicit unlock, in the process that took it only.
@@ -27,6 +31,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub mod lock;
+mod remove;
+
+pub use remove::remove_tree;
 
 /// Why a root was refused.
 #[derive(Debug)]

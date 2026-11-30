@@ -27,6 +27,7 @@ use crate::child::{
     Action, AnchorPlan, ChildPlan, ExecPlan, FAMILY_IPV4, FAMILY_IPV6, Fault, JoinPlan, Joined,
     Step,
 };
+use crate::collect;
 use crate::error::{Error, ProtocolError, Result, errno};
 use crate::ffi;
 use crate::ids::Ids;
@@ -1137,6 +1138,12 @@ impl Anchor {
     /// its pod (ADR-042, D8).
     pub fn pidfd(&self) -> BorrowedFd<'_> {
         self.pidfd.as_fd()
+    }
+
+    /// Whether the anchor has exited, reaped or not; never waits. An
+    /// anchor never ends by itself, so this means something killed it.
+    pub fn exited(&self) -> Result<bool> {
+        collect::has_exited(&self.pidfd)
     }
 
     /// The loopback families of the pod's network namespace.

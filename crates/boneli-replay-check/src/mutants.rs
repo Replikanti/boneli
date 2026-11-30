@@ -20,10 +20,10 @@ use boneli_app::{
     CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, EventStore,
     Evidence, EvidenceError, ExecResult, ExitStatus, FixRequest, Forge, ForgeRef, Git, GitError,
     Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef,
-    Limits, Phase, PodLimits, PullRequest, Pulled, RelativePath, RepoUrl, ReproductionRequest,
-    RootCauseReport, RootCauseRequest, RootfsRef, RunLog, RunStart, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, SnapshotId, SnapshotSource, StoreError, TreePath, TriageReport,
-    TriageRequest, Verifier, WorkspaceBytes, Written,
+    Limits, Phase, PodLimits, PullRequest, Pulled, Refusal, Refusals, RelativePath, RepoUrl,
+    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunLog, RunStart, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
+    TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
@@ -629,6 +629,70 @@ enum SandboxBug {
     /// Regression (review run 2 of #147): the error output is not capped:
     /// it is cut and returned as whole.
     ErrorOutputUncapped,
+    /// A command runs as long as it likes.
+    IgnoresWallLimit,
+    /// Regression: the wall limit's kill is reported as the signal it was.
+    WallIsSignal,
+    /// Regression: every command is cut off at one wall limit of the
+    /// adapter's own, not at its `wall_ms`.
+    FixedWallLimit,
+    /// A command's refusals are dropped.
+    DropsRefusals,
+    /// Regression: one record per sandbox, so a command's result carries
+    /// the refusals of every command before it.
+    CarriesRefusalsOver,
+    /// Regression: the counts run on over the sandbox's life, so a command
+    /// refused again reports the earlier calls too.
+    CountsRunOn,
+    /// A service's refusals are dropped.
+    DropsServiceRefusals,
+    /// Regression: a read of the service records empties them.
+    DrainsServiceRefusals,
+    /// Regression: all services share one record, under the first one's
+    /// name.
+    MergesServices,
+    /// Regression: what a command was refused is a record among the
+    /// services'.
+    CommandsAreServices,
+    /// Regression: a service's refusals come back with every later
+    /// command's result.
+    ServicesInResults,
+    /// Regression: every service's record names the first container.
+    ServicesOfTheFirst,
+    /// Regression: one list of service records for all sandboxes.
+    SharedServiceRecords,
+    /// Regression: the service records of a destroyed sandbox are empty
+    /// instead of unknown.
+    DestroyedHasNoServices,
+    /// Regression (m15, review run 3 of #147): dependency paths are
+    /// compared for equality only, so nested ones are mounted.
+    EqualPathsOnly,
+    /// Regression: only the first path of each layer is compared with the
+    /// other layers'.
+    OverlapsFirstPathsOnly,
+    /// Regression: any two dependencies are refused.
+    RefusesAnyPair,
+    /// Regression: dependency paths are compared as text, so a sibling with
+    /// a shared prefix overlaps.
+    PrefixOverlaps,
+    /// A dependency is mounted over the workspace's files (m14, review run 3
+    /// of #147).
+    HidesWorkspaceFiles,
+    /// Regression: only a file that the layer holds too is seen as hidden.
+    SeesCollisionsOnly,
+    /// Regression: only the first dependency is compared with the
+    /// workspace's files.
+    SeesFirstMountOnly,
+    /// Regression: only the first path of each layer is compared with the
+    /// workspace's files.
+    SeesFirstPathsOnly,
+    /// Regression: a file at the dependency's path is mounted over.
+    HidesFileAtMount,
+    /// Regression: a file at a parent of the dependency's path is mounted
+    /// over.
+    HidesFileAtParent,
+    /// Regression: no layer is mounted over a workspace that holds files.
+    RefusesTrackedWorkspaces,
 }
 
 /// Limits with room for anything the suite builds.
@@ -650,7 +714,7 @@ const OVERWRITE: &str = "overwrite";
 const OVERWRITTEN: &[u8] = b"overwritten";
 const COPIED: &str = "copied.txt";
 /// The sealed file, as an absolute path in the first container.
-const SEALED_FILE: &str = "/workspace/out/result.txt";
+const SEALED_FILE: &str = "/workspace/out/sub/result.txt";
 /// The fixture-only program `SealFollowsLinks` runs before a seal: it
 /// copies the planted file over the link, as a copier that follows links
 /// would read it.
@@ -672,6 +736,12 @@ struct SandboxMutant {
     /// What a layer the mutant let a write into now holds at the sealed
     /// file.
     overrides: Mutex<Vec<(LayerRef, Vec<u8>)>>,
+    /// The paths of every layer sealed.
+    layer_paths: Mutex<Vec<(LayerRef, Vec<TreePath>)>>,
+    /// Every refusal of a command so far, by sandbox.
+    refused: Mutex<Vec<(SandboxId, Refusal)>>,
+    /// The service records that were read already, by sandbox.
+    drained: Mutex<Vec<SandboxId>>,
 }
 
 impl SandboxMutant {
@@ -736,6 +806,89 @@ impl SandboxMutant {
         command
     }
 
+    /// What the mutant makes of the refusals of a command in `id`.
+    fn change_refusals(&self, id: &SandboxId, refusals: &mut Refusals) {
+        let mut refused = Mutex::lock(&self.refused).expect("not poisoned");
+        refused.extend(refusals.entries.iter().map(|r| (id.clone(), r.clone())));
+        let before = || {
+            refused
+                .iter()
+                .filter(|(i, _)| i == id)
+                .map(|(_, r)| r.clone())
+        };
+        match self.bug {
+            SandboxBug::DropsRefusals => refusals.entries.clear(),
+            SandboxBug::CarriesRefusalsOver => {
+                let mut entries: Vec<Refusal> = Vec::new();
+                for refusal in before() {
+                    if !entries.contains(&refusal) {
+                        entries.push(refusal);
+                    }
+                }
+                refusals.entries = entries;
+            }
+            SandboxBug::CountsRunOn => {
+                for entry in &mut refusals.entries {
+                    entry.count = before()
+                        .filter(|r| r.row == entry.row && r.arguments == entry.arguments)
+                        .map(|r| r.count)
+                        .sum();
+                }
+            }
+            SandboxBug::ServicesInResults => {
+                let services = self.inner.service_refusals(id).unwrap_or_default();
+                refusals
+                    .entries
+                    .extend(services.into_iter().flat_map(|s| s.refusals.entries));
+            }
+            _ => {}
+        }
+    }
+
+    /// The paths `layer` was sealed from.
+    fn paths_of(&self, layer: &LayerRef) -> Vec<TreePath> {
+        let paths = Mutex::lock(&self.layer_paths).expect("not poisoned");
+        paths
+            .iter()
+            .find(|(l, _)| l == layer)
+            .map(|(_, paths)| paths.clone())
+            .unwrap_or_default()
+    }
+
+    /// The first path of each of `spec`'s layers, in order.
+    fn first_paths(&self, spec: &SandboxSpec) -> Vec<TreePath> {
+        spec.dependencies
+            .iter()
+            .filter_map(|layer| self.paths_of(layer).into_iter().next())
+            .collect()
+    }
+
+    /// The dependency paths of `spec`.
+    fn mounts(&self, spec: &SandboxSpec) -> Vec<TreePath> {
+        let paths = Mutex::lock(&self.layer_paths).expect("not poisoned");
+        paths
+            .iter()
+            .filter(|(layer, _)| spec.dependencies.contains(layer))
+            .flat_map(|(_, paths)| paths.iter().cloned())
+            .collect()
+    }
+
+    /// `spec` without the files of its workspace that `hidden` names for one
+    /// of its mounts: what an adapter that mounts over them shows.
+    fn hiding(
+        &self,
+        spec: &SandboxSpec,
+        hidden: impl Fn(&TreePath, &TreePath) -> bool,
+    ) -> SandboxSpec {
+        let mounts = self.mounts(spec);
+        let mut tree = unpack_tree(spec.workspace.as_bytes()).unwrap_or_default();
+        tree.retain(|file, _| !mounts.iter().any(|mount| hidden(file, mount)));
+        SandboxSpec {
+            workspace: WorkspaceBytes::new(pack_tree(&tree)),
+            ..spec.clone()
+        }
+    }
+
     /// Records that a write reached `layer`.
     fn poison(&self, layer: &LayerRef) {
         Mutex::lock(&self.overrides)
@@ -798,6 +951,90 @@ impl Sandbox for SandboxMutant {
             }
             SandboxBug::IgnoresOverlap if given.dependencies.len() > 1 => {
                 given.dependencies.drain(..given.dependencies.len() - 1);
+            }
+            // Nested, not equal: only the last is mounted, over the other.
+            SandboxBug::EqualPathsOnly => {
+                let mounts = self.mounts(&given);
+                let nested = mounts
+                    .iter()
+                    .any(|a| mounts.iter().any(|b| tree_beneath(a, b)));
+                let equal = given.dependencies.iter().enumerate().any(|(k, a)| {
+                    given.dependencies[k + 1..]
+                        .iter()
+                        .any(|b| a == b || self.paths_of(a) == self.paths_of(b))
+                });
+                if nested && !equal {
+                    given.dependencies.drain(..given.dependencies.len() - 1);
+                }
+            }
+            SandboxBug::OverlapsFirstPathsOnly => {
+                let overlap = |paths: &[TreePath]| {
+                    paths.iter().enumerate().any(|(k, a)| {
+                        paths[k + 1..]
+                            .iter()
+                            .any(|b| a == b || tree_beneath(a, b) || tree_beneath(b, a))
+                    })
+                };
+                let firsts = self.first_paths(&given);
+                let mounts: Vec<TreePath> = given
+                    .dependencies
+                    .iter()
+                    .flat_map(|layer| self.paths_of(layer))
+                    .collect();
+                if overlap(&mounts) && !overlap(&firsts) {
+                    given.dependencies.drain(..given.dependencies.len() - 1);
+                }
+            }
+            SandboxBug::RefusesAnyPair if given.dependencies.len() > 1 => {
+                return Err(SandboxError::Failed {
+                    detail: String::from("two dependencies"),
+                });
+            }
+            SandboxBug::PrefixOverlaps => {
+                let mounts = self.mounts(&given);
+                if mounts.iter().enumerate().any(|(k, a)| {
+                    mounts[k + 1..].iter().any(|b| {
+                        a.as_bytes().starts_with(b.as_bytes())
+                            || b.as_bytes().starts_with(a.as_bytes())
+                    })
+                }) {
+                    return Err(SandboxError::Failed {
+                        detail: String::from("the dependency paths overlap"),
+                    });
+                }
+            }
+            SandboxBug::HidesWorkspaceFiles => {
+                given = self.hiding(&given, |file, mount| {
+                    file == mount || tree_beneath(file, mount) || tree_beneath(mount, file)
+                });
+            }
+            SandboxBug::SeesCollisionsOnly => {
+                let sealed = tpath(&SEALED_FILE.as_bytes()[WORKSPACE.len() + 1..]);
+                given = self.hiding(&given, |file, mount| {
+                    tree_beneath(file, mount) && *file != sealed
+                });
+            }
+            SandboxBug::SeesFirstMountOnly | SandboxBug::SeesFirstPathsOnly => {
+                let mut seen = self.first_paths(&given);
+                if self.bug == SandboxBug::SeesFirstMountOnly {
+                    seen.truncate(1);
+                }
+                given = self.hiding(&given, |file, mount| {
+                    tree_beneath(file, mount) && !seen.contains(mount)
+                });
+            }
+            SandboxBug::HidesFileAtMount => {
+                given = self.hiding(&given, |file, mount| file == mount);
+            }
+            SandboxBug::HidesFileAtParent => {
+                given = self.hiding(&given, |file, mount| tree_beneath(mount, file));
+            }
+            SandboxBug::RefusesTrackedWorkspaces
+                if !given.dependencies.is_empty() && !given.workspace.is_empty() =>
+            {
+                return Err(SandboxError::Failed {
+                    detail: String::from("a dependency over a workspace with files"),
+                });
             }
             SandboxBug::MountsAll => {
                 let live = Mutex::lock(&self.sealed_from)
@@ -864,12 +1101,28 @@ impl Sandbox for SandboxMutant {
             result.stdout.truncate(cap);
             result.stderr.truncate(cap);
             result
+        } else if matches!(
+            self.bug,
+            SandboxBug::IgnoresWallLimit | SandboxBug::FixedWallLimit
+        ) {
+            let wall_ms = match self.bug {
+                // More than the fixture's other commands take, less than
+                // the hanging one.
+                SandboxBug::FixedWallLimit => 100,
+                _ => u64::MAX,
+            };
+            self.inner
+                .exec(id, &command, &Limits { wall_ms, ..*limits })?
         } else {
             self.inner.exec(id, &command, limits)?
         };
         if matches!(self.bug, SandboxBug::ReportsSuccess) {
             result.status = ExitStatus::Code(0);
         }
+        if self.bug == SandboxBug::WallIsSignal && result.status == ExitStatus::TimedOut {
+            result.status = ExitStatus::Signal(9);
+        }
+        self.change_refusals(id, &mut result.refusals);
         if command.program == OVERWRITE {
             match self.bug {
                 SandboxBug::LayerWritable => {
@@ -905,6 +1158,68 @@ impl Sandbox for SandboxMutant {
             },
             _ => self.inner.start(id, command),
         }
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        let got = self.inner.service_refusals(id);
+        if self.bug == SandboxBug::DestroyedHasNoServices
+            && got == Err(SandboxError::UnknownSandbox)
+        {
+            return Ok(Vec::new());
+        }
+        let mut services = got?;
+        match self.bug {
+            SandboxBug::DropsServiceRefusals => {
+                for service in &mut services {
+                    service.refusals.entries.clear();
+                }
+            }
+            SandboxBug::DrainsServiceRefusals => {
+                let mut drained = Mutex::lock(&self.drained).expect("not poisoned");
+                if drained.contains(id) {
+                    services.clear();
+                } else if !services.is_empty() {
+                    drained.push(id.clone());
+                }
+            }
+            SandboxBug::MergesServices => {
+                let rest = services.split_off(services.len().min(1));
+                if let Some(first) = services.first_mut() {
+                    first
+                        .refusals
+                        .entries
+                        .extend(rest.into_iter().flat_map(|s| s.refusals.entries));
+                }
+            }
+            SandboxBug::CommandsAreServices => {
+                let refused = Mutex::lock(&self.refused).expect("not poisoned");
+                services.extend(refused.iter().filter(|(i, _)| i == id).map(|(_, refusal)| {
+                    ServiceRefusals {
+                        container: app(),
+                        program: String::from("refused"),
+                        refusals: Refusals {
+                            entries: vec![refusal.clone()],
+                            complete: true,
+                        },
+                    }
+                }));
+            }
+            SandboxBug::ServicesOfTheFirst => {
+                for service in &mut services {
+                    service.container = app();
+                }
+            }
+            SandboxBug::SharedServiceRecords => {
+                let issued = Mutex::lock(&self.issued).expect("not poisoned").clone();
+                services = issued
+                    .iter()
+                    .filter_map(|other| self.inner.service_refusals(other).ok())
+                    .flatten()
+                    .collect();
+            }
+            _ => {}
+        }
+        Ok(services)
     }
 
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
@@ -1005,6 +1320,9 @@ impl Sandbox for SandboxMutant {
             )?;
         }
         let layer = self.inner.seal(id, paths)?;
+        Mutex::lock(&self.layer_paths)
+            .expect("not poisoned")
+            .push((layer.clone(), paths.iter().map(TreePath::from).collect()));
         Mutex::lock(&self.sealed_from)
             .expect("not poisoned")
             .push((layer.clone(), id.clone()));
@@ -1107,6 +1425,10 @@ impl Sandbox for PooledSandbox {
         self.inner.start(&self.inner_of(id)?, command)
     }
 
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.inner.service_refusals(&self.inner_of(id)?)
+    }
+
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
         self.inner.copy_out(&self.inner_of(id)?, path)
     }
@@ -1154,6 +1476,43 @@ fn tpath(bytes: &[u8]) -> TreePath {
     TreePath::parse(bytes).expect("a valid tree path")
 }
 
+/// Whether `inner` lies strictly beneath `outer`.
+fn tree_beneath(inner: &TreePath, outer: &TreePath) -> bool {
+    inner
+        .as_bytes()
+        .strip_prefix(outer.as_bytes())
+        .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// What the fixture's `refused` is refused.
+fn fixture_refusal() -> Refusal {
+    Refusal {
+        row: String::from("NewUserNamespace"),
+        syscall: String::from("unshare"),
+        arguments: String::from("flags=CLONE_NEWUSER"),
+        errno: String::from("EPERM"),
+        count: 1,
+        pid: Some(1),
+        comm: Some(String::from("refused")),
+    }
+}
+
+/// What the fixture's service `serve-refused` is refused.
+fn fixture_service_refusal() -> Refusal {
+    Refusal {
+        pid: Some(2),
+        comm: Some(String::from("serve-refused")),
+        ..fixture_refusal()
+    }
+}
+
+/// A scripted program that exits 0 and was refused one call.
+fn refused_program(name: &str, refusal: Refusal) -> Program {
+    let mut program = sandbox_program(name, 0);
+    program.result.refusals.entries.push(refusal);
+    program
+}
+
 /// A scripted program that ends with `code` and changes nothing.
 fn sandbox_program(name: &str, code: i32) -> Program {
     Program {
@@ -1162,7 +1521,9 @@ fn sandbox_program(name: &str, code: i32) -> Program {
             status: ExitStatus::Code(code),
             stdout: vec![],
             stderr: vec![],
+            refusals: Refusals::none(),
         },
+        runs_ms: 0,
         writes: vec![],
         outside: vec![],
         copies: vec![],
@@ -1174,18 +1535,21 @@ fn sandbox_program(name: &str, code: i32) -> Program {
 fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbox::Workspace<S> {
     let inner = MemorySandbox::new(vec![
         Program {
-            writes: vec![(path("out/result.txt"), Write::File(b"written".to_vec()))],
+            writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
             ..sandbox_program("write", 0)
         },
         sandbox_program("exit-3", 3),
         Program {
-            outside: vec![(String::from("/tmp/planted/result.txt"), b"outside".to_vec())],
+            outside: vec![(
+                String::from("/tmp/planted/sub/result.txt"),
+                b"outside".to_vec(),
+            )],
             ..sandbox_program("plant", 0)
         },
         Program {
             writes: vec![(
-                path("out/result.txt"),
-                Write::Symlink(b"/tmp/planted/result.txt".to_vec()),
+                path("out/sub/result.txt"),
+                Write::Symlink(b"/tmp/planted/sub/result.txt".to_vec()),
             )],
             ..sandbox_program("link", 0)
         },
@@ -1194,19 +1558,25 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
             ..sandbox_program("through", 0)
         },
         Program {
-            copies: vec![(format!("{WORKSPACE}/out/result.txt"), path("copied.txt"))],
+            copies: vec![(
+                format!("{WORKSPACE}/out/sub/result.txt"),
+                path("copied.txt"),
+            )],
             ..sandbox_program("read", 0)
         },
         Program {
-            writes: vec![(path("out/result.txt"), Write::File(b"overwritten".to_vec()))],
+            writes: vec![(
+                path("out/sub/result.txt"),
+                Write::File(b"overwritten".to_vec()),
+            )],
             ..sandbox_program("overwrite", 0)
         },
         Program {
             writes: vec![
                 (path("sentinel.txt"), Write::File(b"outside".to_vec())),
                 (
-                    path("out/result.txt"),
-                    Write::Symlink(b"../sentinel.txt".to_vec()),
+                    path("out/sub/result.txt"),
+                    Write::Symlink(b"../../sentinel.txt".to_vec()),
                 ),
             ],
             ..sandbox_program("relative", 0)
@@ -1216,6 +1586,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 status: ExitStatus::Code(0),
                 stdout: b"printed".to_vec(),
                 stderr: vec![],
+                refusals: Refusals::none(),
             },
             ..sandbox_program("print", 0)
         },
@@ -1224,23 +1595,36 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 status: ExitStatus::Code(0),
                 stdout: vec![],
                 stderr: b"printed".to_vec(),
+                refusals: Refusals::none(),
             },
             ..sandbox_program("print-err", 0)
         },
         Program {
-            writes: vec![(path("out/result.txt"), Write::File(b"written".to_vec()))],
+            writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
             ..sandbox_program("serve", 0)
         },
         sandbox_program("settle", 0),
         Program {
+            runs_ms: 200,
+            ..sandbox_program("hang", 0)
+        },
+        refused_program("refused", fixture_refusal()),
+        Program {
+            writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
+            ..refused_program("serve-refused", fixture_service_refusal())
+        },
+        Program {
             copies: vec![(
-                String::from("/tmp/planted/result.txt"),
-                path("out/result.txt"),
+                String::from("/tmp/planted/sub/result.txt"),
+                path("out/sub/result.txt"),
             )],
             ..sandbox_program(FOLLOW, 0)
         },
         Program {
-            copies: vec![(format!("{WORKSPACE}/sentinel.txt"), path("out/result.txt"))],
+            copies: vec![(
+                format!("{WORKSPACE}/sentinel.txt"),
+                path("out/sub/result.txt"),
+            )],
             ..sandbox_program(FOLLOW_RELATIVE, 0)
         },
     ]);
@@ -1271,7 +1655,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
             output_bytes: 1 << 20,
         },
         write: sandbox_command("write"),
-        path: path("out/result.txt"),
+        path: path("out/sub/result.txt"),
         content: b"written".to_vec(),
         exit: sandbox_command("exit-3"),
         status: ExitStatus::Code(3),
@@ -1288,6 +1672,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
             socket: String::from("/run/brokers/sql.sock"),
         },
         dependency: path("out"),
+        nested: path("out/sub"),
         read: sandbox_command("read"),
         copied: path("copied.txt"),
         overwrite: sandbox_command("overwrite"),
@@ -1298,6 +1683,15 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
         print_err: sandbox_command("print-err"),
         service: sandbox_command("serve"),
         settle: sandbox_command("settle"),
+        hang: sandbox_command("hang"),
+        hang_limits: Limits {
+            wall_ms: 10,
+            output_bytes: 1 << 20,
+        },
+        refused: sandbox_command("refused"),
+        refusal: fixture_refusal(),
+        refused_service: sandbox_command("serve-refused"),
+        service_refusal: fixture_service_refusal(),
     }
 }
 
@@ -1310,6 +1704,9 @@ fn sandbox_workspace(bug: SandboxBug) -> contract::sandbox::Workspace<SandboxMut
         layers: Mutex::new(Vec::new()),
         sealed_from: Mutex::new(Vec::new()),
         overrides: Mutex::new(Vec::new()),
+        layer_paths: Mutex::new(Vec::new()),
+        refused: Mutex::new(Vec::new()),
+        drained: Mutex::new(Vec::new()),
     })
 }
 
@@ -2443,6 +2840,16 @@ pub fn mutants() -> Vec<Mutant> {
         sandbox("dependency-read-only", SandboxBug::LayerWritable),
         sandbox("export-without-mounts", SandboxBug::ExportsMounts),
         sandbox("dependency-overlap-refused", SandboxBug::IgnoresOverlap),
+        sandbox("wall-limit", SandboxBug::IgnoresWallLimit),
+        sandbox("refusals-reported", SandboxBug::DropsRefusals),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::DropsServiceRefusals,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::HidesWorkspaceFiles,
+        ),
         git("read-at-base", GitBug::Truncates),
         git("read-missing", GitBug::MissingIsEmpty),
         git("unknown-commit", GitBug::UnknownIsOk),
@@ -2589,6 +2996,57 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // Review run 2 of #147.
         sandbox("seal-no-symlink", SandboxBug::SealFollowsRelativeLinks),
         sandbox("output-cap", SandboxBug::ErrorOutputUncapped),
+        // Part 5 of #8 (ADR-042, D2 and D10).
+        sandbox("wall-limit", SandboxBug::WallIsSignal),
+        sandbox("wall-limit", SandboxBug::FixedWallLimit),
+        sandbox("refusals-reported", SandboxBug::CarriesRefusalsOver),
+        sandbox("refusals-reported", SandboxBug::CountsRunOn),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::DrainsServiceRefusals,
+        ),
+        sandbox("service-refusals-reported", SandboxBug::MergesServices),
+        sandbox("service-refusals-reported", SandboxBug::CommandsAreServices),
+        sandbox("service-refusals-reported", SandboxBug::ServicesInResults),
+        sandbox("service-refusals-reported", SandboxBug::ServicesOfTheFirst),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::SharedServiceRecords,
+        ),
+        sandbox("destroyed-is-unknown", SandboxBug::DestroyedHasNoServices),
+        // m15, review run 3 of #147, and what the clause it extends and the
+        // clause of m14 would let through without their controls.
+        sandbox("dependency-overlap-refused", SandboxBug::EqualPathsOnly),
+        sandbox(
+            "dependency-overlap-refused",
+            SandboxBug::OverlapsFirstPathsOnly,
+        ),
+        sandbox("dependency-overlap-refused", SandboxBug::RefusesAnyPair),
+        sandbox("dependency-overlap-refused", SandboxBug::PrefixOverlaps),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::SeesCollisionsOnly,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::SeesFirstMountOnly,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::SeesFirstPathsOnly,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::HidesFileAtMount,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::HidesFileAtParent,
+        ),
+        sandbox(
+            "dependency-over-workspace-refused",
+            SandboxBug::RefusesTrackedWorkspaces,
+        ),
     ]
 }
 

@@ -2194,6 +2194,204 @@ fn comm_rendering_escapes_hostile_bytes() {
     assert_eq!(comm_bytes(&[b'x'; 16]), &[b'x'; 16]);
 }
 
+/// Every errno row's parts (ADR-042, D10): printable ASCII, and the
+/// rendered line is made of them.
+#[test]
+fn refusal_parts_match_render() {
+    let arch = Arch::X86_64;
+    let n = &X86_64;
+    // (row, nr, syscall, arguments, errno) for the census form of each row.
+    let table: [(Row, u32, &str, &str, &str); 21] = [
+        (Row::Ceiling, 472, "syscall", "nr=472", "ENOSYS"),
+        (Row::IoUring, 425, "io_uring_setup", "", "EPERM"),
+        (Row::BpfUserfaultfdPerf, 321, "bpf", "", "EPERM"),
+        (Row::Keyring, 250, "keyctl", "", "EPERM"),
+        (Row::Syslog, 103, "syslog", "", "EPERM"),
+        (
+            Row::NewUserNamespace,
+            n.unshare,
+            "unshare",
+            "flags=CLONE_NEWUSER",
+            "EPERM",
+        ),
+        (Row::Clone3, n.clone3, "clone3", "", "ENOSYS"),
+        (
+            Row::SocketFamily,
+            n.socket,
+            "socket",
+            "domain=AF_VSOCK, type=0x0, protocol=0",
+            "EAFNOSUPPORT",
+        ),
+        (
+            Row::SockPacket,
+            n.socket,
+            "socket",
+            "domain=AF_INET, type=SOCK_PACKET, protocol=0",
+            "EAFNOSUPPORT",
+        ),
+        (
+            Row::NetlinkProtocol,
+            n.socket,
+            "socket",
+            "domain=AF_NETLINK, type=0x0, protocol=12",
+            "EPROTONOSUPPORT",
+        ),
+        (
+            Row::InetProtocol,
+            n.socket,
+            "socket",
+            "domain=AF_INET, type=SOCK_STREAM, protocol=132",
+            "EPROTONOSUPPORT",
+        ),
+        (
+            Row::Socketpair,
+            n.socketpair,
+            "socketpair",
+            "domain=AF_INET, type=0x0, protocol=0",
+            "EAFNOSUPPORT",
+        ),
+        (
+            Row::HugetlbMmap,
+            n.mmap,
+            "mmap",
+            "flags=MAP_HUGETLB",
+            "EPERM",
+        ),
+        (
+            Row::HugetlbShmget,
+            n.shmget,
+            "shmget",
+            "shmflg=SHM_HUGETLB",
+            "EPERM",
+        ),
+        (
+            Row::HugetlbMemfd,
+            n.memfd_create,
+            "memfd_create",
+            "flags=MFD_HUGETLB",
+            "EPERM",
+        ),
+        (
+            Row::LineDiscipline,
+            n.ioctl,
+            "ioctl",
+            "cmd=TIOCSETD",
+            "EPERM",
+        ),
+        (Row::ModuleIoctl, n.ioctl, "ioctl", "cmd=SIOCGIFBR", "EPERM"),
+        (
+            Row::Ktls,
+            n.setsockopt,
+            "setsockopt",
+            "level=SOL_TLS, optname=TLS_TX",
+            "ENOPROTOOPT",
+        ),
+        (
+            Row::TcpSignature,
+            n.setsockopt,
+            "setsockopt",
+            "level=SOL_TCP, optname=TCP_AO_ADD_KEY",
+            "ENOPROTOOPT",
+        ),
+        (
+            Row::Bpfilter,
+            n.getsockopt,
+            "getsockopt",
+            "level=SOL_IP, optname=BPFILTER_IPT_SO_GET_INFO",
+            "ENOPROTOOPT",
+        ),
+        (
+            Row::FsCryptoIoctl,
+            n.ioctl,
+            "ioctl",
+            "cmd=FS_IOC_ADD_ENCRYPTION_KEY",
+            "EPERM",
+        ),
+    ];
+    let p = plain(arch);
+    let mut seen = BTreeSet::new();
+    for (row, nr, syscall, arguments, errno) in table {
+        let args = denied_form(row).unwrap_or([0; 6]);
+        let Decision::Deny {
+            errno: raw, key, ..
+        } = decide(arch, &p, &sdata(arch, nr, args))
+        else {
+            panic!("{row:?} is not denied");
+        };
+        for (pid, comm, shown) in [
+            (Some(17), Some(comm16(b"probe")), Some("probe")),
+            (None, None, None),
+            // A line break, a terminal escape, a quote and the UTF-8 bytes
+            // of a bidirectional override (U+202E).
+            (
+                Some(1),
+                Some(comm16(b"a\n\x1b[\"\\\xe2\x80\xae")),
+                Some("a\\x0a\\x1b[\\x22\\x5c\\xe2\\x80\\xae"),
+            ),
+            (Some(u32::MAX), Some([0; 16]), Some("")),
+        ] {
+            let mut rec = Record::new();
+            rec.note(
+                key,
+                Call {
+                    pid,
+                    comm,
+                    errno: raw,
+                    ..call(nr, args, 0)
+                },
+            );
+            let snapshot = rec.snapshot();
+            let denial = &snapshot.entries()[0];
+            let parts = denial.parts(arch);
+            assert_eq!(
+                parts,
+                boneli_sys::seccomp::Parts {
+                    row: format!("{row:?}"),
+                    syscall: syscall.into(),
+                    arguments: arguments.into(),
+                    errno: errno.into(),
+                    pid,
+                    comm: shown.map(String::from),
+                }
+            );
+            for text in [
+                &parts.row,
+                &parts.syscall,
+                &parts.arguments,
+                &parts.errno,
+                parts.comm.as_ref().unwrap_or(&parts.row),
+            ] {
+                assert!(
+                    text.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+                    "{row:?}: {text:?}"
+                );
+            }
+            let line = denial.render(arch);
+            let head = format!(
+                "{syscall}({arguments}) -> {errno}, row {}, 1 call, first at +",
+                parts.row
+            );
+            assert!(line.starts_with(&head), "{line}");
+            let pid = pid.map_or("?".into(), |p| p.to_string());
+            let comm = shown.map_or("?".into(), |c| format!("\"{c}\""));
+            assert!(
+                line.contains(&format!("s, pid {pid}, comm {comm}")),
+                "{line}"
+            );
+            assert_eq!(
+                describe_call(arch, row, nr, &args),
+                format!("{syscall}({arguments})")
+            );
+        }
+        seen.insert(row);
+    }
+    let errno_rows: BTreeSet<Row> = Row::ALL
+        .into_iter()
+        .filter(|r| r.errno().is_some())
+        .collect();
+    assert_eq!(seen, errno_rows);
+}
+
 #[test]
 fn render_one_entry_per_row() {
     let arch = Arch::X86_64;

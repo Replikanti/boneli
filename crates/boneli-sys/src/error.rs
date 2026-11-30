@@ -193,6 +193,9 @@ pub enum Error {
     },
     /// A cgroup still held processes this long after `cgroup.kill`.
     CgroupKillTimeout(Duration),
+    /// A program still ran this long after its SIGKILL
+    /// ([`crate::Child::collect`]); it was not reaped (ADR-042, D8).
+    KillTimeout(Duration),
     /// Tearing a sandbox cgroup down failed in at least one step; every
     /// step was still tried (ADR-007, D8).
     CgroupTeardown {
@@ -398,6 +401,9 @@ impl fmt::Display for Error {
             ),
             Error::CgroupKillTimeout(t) => {
                 write!(f, "the cgroup still had processes {t:?} after cgroup.kill")
+            }
+            Error::KillTimeout(t) => {
+                write!(f, "the program still ran {t:?} after its SIGKILL")
             }
             Error::CgroupTeardown {
                 path,

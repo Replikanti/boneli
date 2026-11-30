@@ -29,7 +29,8 @@ use boneli_app::{
     RunStart, SandboxError, StoreError, TreePath, TriageReport, TriageRequest, Verifier, Written,
 };
 use boneli_app::{
-    BrokerName, ContainerName, LayerRef, LimitProblem, NameProblem, SpecProblem, WorkspaceBytes,
+    BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
+    Refusal, Refusals, ServiceRefusals, SpecProblem, WorkspaceBytes,
 };
 use boneli_domain::{
     Budget, CheckStatus, Citation, CitationStatus, CommitSha, DomainError, EventKind, EvidenceRef,
@@ -836,6 +837,42 @@ pub fn render_app_errors() -> String {
         for problem in specs {
             let _ = writeln!(out, "display app: {problem}\n{problem:?}");
         }
+    }
+    // The record of refused calls (ADR-042, D10): a whole one and one that
+    // is incomplete, with its unknown caller.
+    let refusal = Refusal {
+        row: String::from("NewUserNamespace"),
+        syscall: String::from("unshare"),
+        arguments: String::from("flags=CLONE_NEWUSER"),
+        errno: String::from("EPERM"),
+        count: 2,
+        pid: Some(1),
+        comm: Some(String::from("unshare")),
+    };
+    let result = ExecResult {
+        status: ExitStatus::TimedOut,
+        stdout: b"so far".to_vec(),
+        stderr: Vec::new(),
+        refusals: Refusals {
+            entries: vec![refusal.clone()],
+            complete: true,
+        },
+    };
+    let _ = writeln!(out, "debug app: {result:?}\n{:?}", Refusals::none());
+    if let Ok(container) = ContainerName::parse("db") {
+        let service = ServiceRefusals {
+            container,
+            program: String::from("postgres"),
+            refusals: Refusals {
+                entries: vec![Refusal {
+                    pid: None,
+                    comm: None,
+                    ..refusal
+                }],
+                complete: false,
+            },
+        };
+        let _ = writeln!(out, "debug app: {service:?}");
     }
     let workspace = WorkspaceBytes::new(b"fn main() {}".to_vec());
     let _ = writeln!(out, "debug app: {workspace:?}");

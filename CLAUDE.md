@@ -183,7 +183,7 @@ The tree reader of part 4 of #8 (ADR-042, D5) is tested on plain host
 directories in every `cargo test`. The one case that needs a mount point,
 `export_skips_dependency_mounts`, is `#[ignore = "host: ..."]` and runs
 itself again under `unshare -Urm`, so it needs unprivileged user
-namespaces (`unshare` and `mount` on PATH) and nothing else; part 5 adds
+namespaces (`unshare` and `mount` on PATH) and nothing else; part 6 adds
 the pod's host tests and their CI step.
 
 ```sh

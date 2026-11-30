@@ -5,7 +5,7 @@
 //! filesystem, and the workspace crosses its boundary only in the
 //! workspace format of `boneli-workspace` (ADR-010, D2): copied in when
 //! the pod is created, read back by `export` and `seal`. Part 4 of #8 adds
-//! the reading side, the [`tree`] module; the pod that uses it is part 5.
+//! the reading side, the [`tree`] module; the pod that uses it is part 6.
 //!
 //! - [`tree::read_file`] is `copy_out`: one regular file of the workspace,
 //!   never through a symlink or a mount point.

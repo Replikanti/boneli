@@ -1138,7 +1138,8 @@ pub mod sandbox {
     use crate::path::{RelativePath, TreePath};
     use crate::sandbox::{
         Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits,
-        Phase, Sandbox, SandboxError, SandboxId, SandboxSpec, WorkspaceBytes,
+        Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+        WorkspaceBytes,
     };
 
     const PORT: &str = "Sandbox";
@@ -1146,7 +1147,7 @@ pub mod sandbox {
     /// The clauses, in the order [`run`] checks them. The first seven are
     /// ADR-004's (D11); `isolated`, `fresh-after-destroy` and
     /// `destroyed-is-unknown` are stronger since ADR-042 (D2), which adds
-    /// the other seventeen.
+    /// the other twenty-one, four of them with part 5 of #8 (D2, D10).
     pub const CLAUSES: &[&str] = &[
         "distinct-ids",
         "copy-out-after-write",
@@ -1158,7 +1159,10 @@ pub mod sandbox {
         "unknown-container",
         "limits-checked",
         "output-cap",
+        "wall-limit",
+        "refusals-reported",
         "start-runs",
+        "service-refusals-reported",
         "export-round-trip",
         "export-sees-write",
         "copy-out-no-symlink",
@@ -1168,8 +1172,9 @@ pub mod sandbox {
         "sealed-layer-mounted",
         "dependency-read-only",
         "export-without-mounts",
-        "dependency-overlap-refused",
         "distinct-layers",
+        "dependency-overlap-refused",
+        "dependency-over-workspace-refused",
         "released-layer-unknown",
         "layer-in-use-kept",
     ];
@@ -1226,6 +1231,11 @@ pub mod sandbox {
         /// A directory that [`Workspace::path`] lies beneath, sealed into a
         /// layer after `write`.
         pub dependency: RelativePath,
+        /// A directory strictly beneath [`Workspace::dependency`] that
+        /// [`Workspace::path`] lies beneath, so that a layer sealed from
+        /// it overlaps one sealed from `dependency` without being equal
+        /// to it.
+        pub nested: RelativePath,
         /// A command that copies the file at [`Workspace::path`], which a
         /// mounted dependency provides, to [`Workspace::copied`].
         pub read: Command,
@@ -1252,12 +1262,36 @@ pub mod sandbox {
         /// A command whose error output is [`Workspace::printed`].
         pub print_err: Command,
         /// A service: it writes [`Workspace::content`] to
-        /// [`Workspace::path`] and keeps running.
+        /// [`Workspace::path`] and keeps running. With its container
+        /// changed to [`Workspace::container`], where there is no
+        /// workspace to write to, it keeps running too.
         pub service: Command,
         /// A command that exits once [`Workspace::path`] exists, within
         /// [`Workspace::limits`]: the suite runs it after starting
         /// `service`, so a service that writes late is not a failure.
         pub settle: Command,
+        /// A command that runs longer than [`Workspace::hang_limits`] allow
+        /// and within [`Workspace::limits`], and then ends with `Code(0)`.
+        /// It ends by itself, after 20 times `hang_limits.wall_ms`, so an
+        /// adapter without a wall limit fails the suite instead of hanging
+        /// it.
+        pub hang: Command,
+        /// The limits `hang` is cut off under; their `wall_ms` is long
+        /// enough for `exit`.
+        pub hang_limits: Limits,
+        /// A command that makes exactly one call the sandbox refuses, and
+        /// then ends.
+        pub refused: Command,
+        /// What the sandbox records of it, with nothing left out: a count
+        /// of 1, and no blank field.
+        pub refusal: Refusal,
+        /// A service in the first container that makes exactly one call
+        /// the sandbox refuses, then writes [`Workspace::content`] to
+        /// [`Workspace::path`] and keeps running.
+        pub refused_service: Command,
+        /// What the sandbox records of it, as [`Workspace::refusal`], and
+        /// not equal to it.
+        pub service_refusal: Refusal,
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -1281,7 +1315,10 @@ pub mod sandbox {
         unknown_container(&make())?;
         limits_checked(&make())?;
         output_cap(&make())?;
+        wall_limit(&make())?;
+        refusals_reported(&make())?;
         start_runs(&make())?;
+        service_refusals_reported(&make())?;
         export_round_trip(&make(), &edit)?;
         export_sees_write(&make(), &edit)?;
         copy_out_no_symlink(&make())?;
@@ -1291,8 +1328,9 @@ pub mod sandbox {
         sealed_layer_mounted(&make())?;
         dependency_read_only(&make())?;
         export_without_mounts(&make())?;
-        dependency_overlap_refused(&make())?;
         distinct_layers(&make())?;
+        dependency_overlap_refused(&make(), &edit)?;
+        dependency_over_workspace_refused(&make(), &edit)?;
         released_layer_unknown(&make())?;
         layer_in_use_kept(&make())
     }
@@ -1359,13 +1397,22 @@ pub mod sandbox {
         clause: &'static str,
         id: &SandboxId,
     ) -> Result<LayerRef, Violation> {
+        seal_at(w, clause, id, &w.dependency)
+    }
+
+    fn seal_at<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+        path: &RelativePath,
+    ) -> Result<LayerRef, Violation> {
         w.adapter
-            .seal(id, core::slice::from_ref(&w.dependency))
+            .seal(id, core::slice::from_ref(path))
             .map_err(|error| {
                 violation(
                     PORT,
                     clause,
-                    format!("seal of {:?} in {id:?} failed: {error:?}", w.dependency),
+                    format!("seal of {path:?} in {id:?} failed: {error:?}"),
                 )
             })
     }
@@ -1375,10 +1422,20 @@ pub mod sandbox {
     /// is before the agent's: a layer is the snapshot at the seal, and it
     /// outlives the sandbox it was sealed from.
     fn sealed<S: Sandbox>(w: &Workspace<S>, clause: &'static str) -> Result<LayerRef, Violation> {
+        sealed_at(w, clause, &w.dependency)
+    }
+
+    /// [`sealed`], from `path`, a directory that [`Workspace::path`] lies
+    /// beneath.
+    fn sealed_at<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        path: &RelativePath,
+    ) -> Result<LayerRef, Violation> {
         dependency_fixture(w, clause)?;
         let p = create_from(w, clause, &in_phase(w, Phase::Prepare))?;
         exec(w, clause, &p, &w.write)?;
-        let layer = seal(w, clause, &p)?;
+        let layer = seal_at(w, clause, &p, path)?;
         exec(w, clause, &p, &w.overwrite)?;
         destroy(w, clause, &p)?;
         Ok(layer)
@@ -1410,6 +1467,14 @@ pub mod sandbox {
         })
     }
 
+    /// Whether `inner` lies strictly beneath `outer`.
+    fn lies_beneath(inner: &RelativePath, outer: &RelativePath) -> bool {
+        inner
+            .as_str()
+            .strip_prefix(outer.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     /// `path` lies beneath `dependency`, `copied` does not, and
     /// `overwritten` differs from `content`: otherwise the dependency
     /// clauses would test nothing.
@@ -1425,11 +1490,7 @@ pub mod sandbox {
                 )
             },
         )?;
-        let beneath = |path: &RelativePath| {
-            path.as_str()
-                .strip_prefix(w.dependency.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        };
+        let beneath = |path: &RelativePath| lies_beneath(path, &w.dependency);
         ensure(beneath(&w.path), PORT, clause, || {
             format!(
                 "fixture: the path {:?} is not beneath the dependency {:?}, so a sealed layer \
@@ -1629,6 +1690,7 @@ pub mod sandbox {
         let unknown = Err(SandboxError::UnknownSandbox);
         let ran = w.adapter.exec(&id, &w.write, &w.limits).map(|_| ());
         let started = w.adapter.start(&id, &w.write);
+        let refused = w.adapter.service_refusals(&id).map(|_| ());
         let copied = w.adapter.copy_out(&id, &w.path).map(|_| ());
         let exported = w.adapter.export(&id).map(|_| ());
         let sealed = w
@@ -1637,16 +1699,18 @@ pub mod sandbox {
             .map(|_| ());
         let again = w.adapter.destroy(&id);
         ensure(
-            [&ran, &started, &copied, &exported, &sealed, &again]
-                .iter()
-                .all(|got| **got == unknown),
+            [
+                &ran, &started, &refused, &copied, &exported, &sealed, &again,
+            ]
+            .iter()
+            .all(|got| **got == unknown),
             PORT,
             clause,
             || {
                 format!(
-                    "after destroy, exec gave {ran:?}, start {started:?}, copy_out {copied:?}, \
-                     export {exported:?}, seal {sealed:?} and destroy {again:?}, expected \
-                     UnknownSandbox"
+                    "after destroy, exec gave {ran:?}, start {started:?}, service_refusals \
+                     {refused:?}, copy_out {copied:?}, export {exported:?}, seal {sealed:?} and \
+                     destroy {again:?}, expected UnknownSandbox"
                 )
             },
         )
@@ -1871,17 +1935,244 @@ pub mod sandbox {
         Ok(())
     }
 
+    /// A command that outlives its wall limit is killed and reported as
+    /// `TimedOut`, and the sandbox goes on: the next command ends with its
+    /// own status. The same command ends by itself under limits that leave
+    /// it the time, so an adapter that cuts every command off at a time of
+    /// its own choosing, or calls every long command timed out, fails too.
+    fn wall_limit<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "wall-limit";
+        ensure(
+            w.hang_limits
+                .wall_ms
+                .checked_mul(20)
+                .is_some_and(|runs| runs < w.limits.wall_ms),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: hang runs for 20 times its wall_ms {}, which wall_ms {} of the \
+                     other commands does not leave it",
+                    w.hang_limits.wall_ms, w.limits.wall_ms
+                )
+            },
+        )?;
+        let id = create(w, clause)?;
+        let hung = w.adapter.exec(&id, &w.hang, &w.hang_limits);
+        ensure(
+            hung.as_ref().map(|r| r.status) == Ok(ExitStatus::TimedOut),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "exec of {:?} under wall_ms {} gave {hung:?}, expected it to end TimedOut",
+                    w.hang.program, w.hang_limits.wall_ms
+                )
+            },
+        )?;
+        // Under the same limits: the next command is not the one that is
+        // cut off.
+        let next = w.adapter.exec(&id, &w.exit, &w.hang_limits);
+        ensure(
+            next.as_ref().map(|r| r.status) == Ok(w.status),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "exec of {:?} after a command timed out gave {next:?}, expected it to end \
+                     with {:?}",
+                    w.exit.program, w.status
+                )
+            },
+        )?;
+        let whole = exec(w, clause, &id, &w.hang)?;
+        ensure(whole.status == ExitStatus::Code(0), PORT, clause, || {
+            format!(
+                "exec of {:?} under wall_ms {}, which leaves it the time, ended with {:?}, \
+                     expected Code(0)",
+                w.hang.program, w.limits.wall_ms, whole.status
+            )
+        })
+    }
+
+    /// A fixture refusal that a dropped or made-up field would not match:
+    /// counted once, and every string printable ASCII and not blank.
+    fn refusal_fixture(clause: &'static str, refusal: &Refusal) -> Result<(), Violation> {
+        let solid =
+            |text: &str| !is_blank(text) && text.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        ensure(
+            refusal.count == 1
+                && refusal.pid.is_some()
+                && refusal.comm.as_deref().is_some_and(solid)
+                && [
+                    &refusal.row,
+                    &refusal.syscall,
+                    &refusal.arguments,
+                    &refusal.errno,
+                ]
+                .iter()
+                .all(|text| solid(text)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the refusal {refusal:?} is not counted once or has a field that is \
+                     missing, blank or not printable ASCII"
+                )
+            },
+        )
+    }
+
+    /// The complete record of one refusal.
+    fn exactly(refusal: &Refusal) -> Refusals {
+        Refusals {
+            entries: vec![refusal.clone()],
+            complete: true,
+        }
+    }
+
+    /// A call the sandbox refused a command comes back with that command's
+    /// result, and with no other's: a refusal a caller does not see looks
+    /// like a bug of the application. The record is the command's own, so
+    /// the command after it has none, and the same command run again has
+    /// the same one (ADR-042, D10).
+    fn refusals_reported<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "refusals-reported";
+        refusal_fixture(clause, &w.refusal)?;
+        let id = create(w, clause)?;
+        let steps = [
+            (&w.refused, exactly(&w.refusal)),
+            (&w.exit, Refusals::none()),
+            (&w.refused, exactly(&w.refusal)),
+        ];
+        for (k, (command, expected)) in steps.into_iter().enumerate() {
+            let got = exec(w, clause, &id, command)?.refusals;
+            ensure(got == expected, PORT, clause, || {
+                format!(
+                    "exec {k}, of {:?}, reported {got:?}, expected {expected:?}",
+                    command.program
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The records of the pod's services.
+    fn services<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+    ) -> Result<Vec<ServiceRefusals>, Violation> {
+        w.adapter.service_refusals(id).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("service_refusals of {id:?} failed: {error:?}"),
+            )
+        })
+    }
+
+    fn start<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+        service: &Command,
+    ) -> Result<(), Violation> {
+        w.adapter.start(id, service).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("start of {:?} failed: {error:?}", service.program),
+            )
+        })
+    }
+
+    /// A call the sandbox refused a service is in the sandbox's service
+    /// records, and only there: a service has no result that could carry
+    /// it, and one that a command's result carried would be read as the
+    /// command's. The records are each service's own, in the order of the
+    /// starts, are not used up by a read, and hold nothing of the commands
+    /// (ADR-042, D10). Another sandbox has none of them.
+    fn service_refusals_reported<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "service-refusals-reported";
+        refusal_fixture(clause, &w.refusal)?;
+        refusal_fixture(clause, &w.service_refusal)?;
+        ensure(w.refusal != w.service_refusal, PORT, clause, || {
+            String::from(
+                "fixture: the service's refusal equals the command's, so the two could not be \
+                 told apart",
+            )
+        })?;
+        let spec = two_containers(w, clause)?;
+        let id = create_from(w, clause, &spec)?;
+        let other = create(w, clause)?;
+        // A command's refusal is no service's: the list stays empty.
+        exec(w, clause, &id, &w.refused)?;
+        let before = services(w, clause, &id)?;
+        ensure(before.is_empty(), PORT, clause, || {
+            format!("a sandbox without services has the service records {before:?}")
+        })?;
+        start(w, clause, &id, &w.refused_service)?;
+        exec(w, clause, &id, &w.settle)?;
+        let expected = ServiceRefusals {
+            container: w.refused_service.container.clone(),
+            program: w.refused_service.program.clone(),
+            refusals: exactly(&w.service_refusal),
+        };
+        for read in ["first", "second"] {
+            let got = services(w, clause, &id)?;
+            ensure(got == [expected.clone()], PORT, clause, || {
+                format!(
+                    "the {read} read of the service records gave {got:?}, expected exactly \
+                     {expected:?}"
+                )
+            })?;
+        }
+        let after = exec(w, clause, &id, &w.exit)?.refusals;
+        ensure(after == Refusals::none(), PORT, clause, || {
+            format!(
+                "exec of {:?} next to a service that was refused a call reported {after:?}, \
+                 expected none",
+                w.exit.program
+            )
+        })?;
+        // A second service has a record of its own, after the first's and
+        // under its own container.
+        let second = Command {
+            container: w.container.name.clone(),
+            ..w.service.clone()
+        };
+        start(w, clause, &id, &second)?;
+        let both = services(w, clause, &id)?;
+        ensure(
+            both.len() == 2
+                && both[0] == expected
+                && both[1].container == second.container
+                && both[1].program == second.program
+                && both[1].refusals.complete
+                && !both[1].refusals.entries.contains(&w.service_refusal),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "after a second service, {:?} in {:?}, the service records are {both:?}, \
+                     expected {expected:?} and then the second's own",
+                    second.program,
+                    second.container.as_str()
+                )
+            },
+        )?;
+        let elsewhere = services(w, clause, &other)?;
+        ensure(elsewhere.is_empty(), PORT, clause, || {
+            format!("another sandbox, without services, has the service records {elsewhere:?}")
+        })
+    }
+
     /// A started service runs: what it writes is in the workspace.
     fn start_runs<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "start-runs";
         let id = create(w, clause)?;
-        w.adapter.start(&id, &w.service).map_err(|error| {
-            violation(
-                PORT,
-                clause,
-                format!("start of {:?} failed: {error:?}", w.service.program),
-            )
-        })?;
+        start(w, clause, &id, &w.service)?;
         exec(w, clause, &id, &w.settle)?;
         let got = w.adapter.copy_out(&id, &w.path);
         ensure(got.as_ref() == Ok(&w.content), PORT, clause, || {
@@ -2128,28 +2419,200 @@ pub mod sandbox {
         export_unchanged(w, clause, &id, "which mounts a layer")
     }
 
+    /// A path with `suffix` appended to its last component.
+    fn suffixed(
+        clause: &'static str,
+        path: &RelativePath,
+        suffix: &str,
+    ) -> Result<RelativePath, Violation> {
+        RelativePath::parse(&format!("{}{suffix}", path.as_str())).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("fixture: {path:?} with {suffix:?} appended is no path: {error:?}"),
+            )
+        })
+    }
+
+    /// Two layers sealed with a directory next to the dependency, whose name
+    /// shares a prefix with it: one of that directory alone, and one of it
+    /// and then the dependency.
+    fn siblings<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(LayerRef, LayerRef), Violation> {
+        let sibling = suffixed(clause, &w.dependency, "-sibling")?;
+        let file = suffixed(clause, &sibling, "/file")?;
+        let base = w.spec.workspace.as_bytes();
+        let prepare = SandboxSpec {
+            workspace: WorkspaceBytes::new(edit(base, &TreePath::from(&file), Some(&w.content))),
+            ..in_phase(w, Phase::Prepare)
+        };
+        let p = create_from(w, clause, &prepare)?;
+        exec(w, clause, &p, &w.write)?;
+        let beside = seal_at(w, clause, &p, &sibling)?;
+        let paths = [sibling, w.dependency.clone()];
+        let two = w.adapter.seal(&p, &paths).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("seal of {paths:?} in {p:?} failed: {error:?}"),
+            )
+        })?;
+        destroy(w, clause, &p)?;
+        Ok((beside, two))
+    }
+
     /// Dependencies that overlap are refused at `create`: a layer listed
-    /// twice, and two layers sealed from the same directory. Mounted
+    /// twice, two layers sealed from the same directory, and two where one
+    /// directory lies in the other, in either order and also as a layer's
+    /// second directory (ADR-042, D6). Mounted
     /// together, one would hide the other, and what the gates read would
-    /// depend on the mount order (ADR-042, D6).
-    fn dependency_overlap_refused<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+    /// depend on the mount order. Each of the layers alone is mounted, and
+    /// so are two of sibling directories whose names share a prefix, so an
+    /// adapter that refuses any pair, or compares paths as text, fails too.
+    fn dependency_overlap_refused<S: Sandbox>(
+        w: &Workspace<S>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
         let clause = "dependency-overlap-refused";
+        ensure(
+            lies_beneath(&w.nested, &w.dependency) && lies_beneath(&w.path, &w.nested),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: {:?} does not lie between the dependency {:?} and the path {:?}",
+                    w.nested, w.dependency, w.path
+                )
+            },
+        )?;
         let a = sealed(w, clause)?;
         let b = sealed(w, clause)?;
+        let inner = sealed_at(w, clause, &w.nested)?;
+        let (beside, two) = siblings(w, clause, edit)?;
+        let with = |dependencies| SandboxSpec {
+            dependencies,
+            ..w.spec.clone()
+        };
+        for dependencies in [
+            vec![a.clone()],
+            vec![inner.clone()],
+            vec![a.clone(), beside.clone()],
+            vec![beside, inner.clone()],
+            vec![two.clone()],
+        ] {
+            let id = create_from(w, clause, &with(dependencies))?;
+            expect_read(w, clause, &id)?;
+        }
         for (what, dependencies) in [
             ("one layer listed twice", vec![a.clone(), a.clone()]),
-            ("two layers sealed from one directory", vec![a, b]),
+            ("two layers sealed from one directory", vec![a.clone(), b]),
+            (
+                "a layer sealed from a directory and one from a directory in it",
+                vec![a.clone(), inner.clone()],
+            ),
+            (
+                "a layer sealed from a directory in the next one's",
+                vec![inner.clone(), a],
+            ),
+            (
+                "a layer whose second directory holds the next one's",
+                vec![two, inner],
+            ),
         ] {
             expect_failed(
                 clause,
                 &format!("create with {what}"),
-                w.adapter.create(&SandboxSpec {
-                    dependencies,
-                    ..w.spec.clone()
-                }),
+                w.adapter.create(&with(dependencies)),
             )?;
         }
         Ok(())
+    }
+
+    /// A dependency that would hide a file of the workspace is refused at
+    /// `create` (ADR-042, D6): mounted over it, the gates would read the
+    /// layer's file instead of the tracked one, the export would skip the
+    /// tracked one, and the diff would delete it. The file may lie beneath
+    /// the dependency's path, also where the layer holds nothing, or at
+    /// it; a file at a parent of the path leaves no place for the mount
+    /// point. It may be the second layer's path, or a layer's second. Each
+    /// such workspace is created without the layer, and the
+    /// layer is mounted over one whose file only shares the path's prefix,
+    /// so an adapter that refuses the workspaces as such, or every layer
+    /// over a workspace with files, fails too.
+    fn dependency_over_workspace_refused<S: Sandbox>(
+        w: &Workspace<S>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
+        let clause = "dependency-over-workspace-refused";
+        ensure(lies_beneath(&w.nested, &w.dependency), PORT, clause, || {
+            format!(
+                "fixture: {:?} does not lie beneath the dependency {:?}",
+                w.nested, w.dependency
+            )
+        })?;
+        let outer = sealed(w, clause)?;
+        let inner = sealed_at(w, clause, &w.nested)?;
+        let base = w.spec.workspace.as_bytes();
+        let holding = |path: &RelativePath| -> Result<WorkspaceBytes, Violation> {
+            let bytes = edit(base, &TreePath::from(path), Some(&w.content));
+            ensure(bytes != base, PORT, clause, || {
+                String::from("fixture: edit did not change the workspace")
+            })?;
+            Ok(WorkspaceBytes::new(bytes))
+        };
+        let with = |workspace: &WorkspaceBytes, dependencies| SandboxSpec {
+            workspace: workspace.clone(),
+            dependencies,
+            ..w.spec.clone()
+        };
+        let (beside, two) = siblings(w, clause, edit)?;
+        let beneath = suffixed(clause, &w.dependency, "/tracked")?;
+        for (what, file, layers) in [
+            (
+                "a file the layer holds too",
+                w.path.clone(),
+                vec![outer.clone()],
+            ),
+            (
+                "a file beneath the dependency that the layer does not hold",
+                beneath.clone(),
+                vec![outer.clone()],
+            ),
+            (
+                "a file at the dependency",
+                w.dependency.clone(),
+                vec![outer.clone()],
+            ),
+            (
+                "a file at a parent of the dependency",
+                w.dependency.clone(),
+                vec![inner],
+            ),
+            (
+                "a file beneath the second dependency",
+                beneath.clone(),
+                vec![beside, outer.clone()],
+            ),
+            (
+                "a file beneath the layer's second directory",
+                beneath,
+                vec![two],
+            ),
+        ] {
+            let workspace = holding(&file)?;
+            create_from(w, clause, &with(&workspace, vec![]))?;
+            expect_failed(
+                clause,
+                &format!("create with a dependency over a workspace with {what}"),
+                w.adapter.create(&with(&workspace, layers)),
+            )?;
+        }
+        let prefixed = holding(&suffixed(clause, &w.dependency, "-tracked")?)?;
+        let id = create_from(w, clause, &with(&prefixed, vec![outer]))?;
+        expect_read(w, clause, &id)
     }
 
     /// Two seals give two handles, even of the same content: a reused

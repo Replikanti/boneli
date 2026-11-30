@@ -18,8 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use boneli_app::{
-    Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, RelativePath, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, TreePath, overlapping_paths,
+    Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, Refusals,
+    RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, TreePath,
+    overlapping_paths,
 };
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -43,8 +44,13 @@ pub enum Write {
 pub struct Program {
     /// The name a [`Command`] calls it by.
     pub name: String,
-    /// What a run returns.
+    /// What a run returns; its refusals are what a service's record holds
+    /// from the start on.
     pub result: ExecResult,
+    /// How long a run takes, in milliseconds. Nothing sleeps: an `exec`
+    /// whose `wall_ms` is below it ends `TimedOut`, with the rest of
+    /// [`Program::result`] and every effect as scripted.
+    pub runs_ms: u64,
     /// What a run writes into the workspace, in order; a later write to
     /// the same path replaces the earlier one. Only a run in the first
     /// container reaches the workspace, and a write beneath a mounted
@@ -69,6 +75,8 @@ struct Pod {
     outside: BTreeMap<(ContainerName, String), Vec<u8>>,
     /// The mounted dependency paths.
     mounts: Vec<TreePath>,
+    /// The record of every service, in the order of the starts.
+    services: Vec<ServiceRefusals>,
 }
 
 /// A sealed layer: its paths and what lay beneath them.
@@ -95,8 +103,9 @@ struct State {
 /// does not name exits with code 127 and the error output `program not
 /// found`, as a shell does. It checks what needs no real process: the spec
 /// through [`SandboxSpec::check`], the workspace format, the layers and
-/// their paths, the workspace's inodes, the phase of a seal and the output
-/// cap of an exec. The wall limit is not checked: nothing runs.
+/// their paths, the workspace's inodes, the phase of a seal, and the output
+/// cap and the wall limit of an exec, the latter against
+/// [`Program::runs_ms`].
 #[derive(Debug, Default)]
 pub struct MemorySandbox {
     programs: BTreeMap<String, Program>,
@@ -232,9 +241,9 @@ impl MemorySandbox {
         pod.lookup(&state.layers, pod.first(), path)
     }
 
-    /// Runs a program's effects and returns its result, for `exec` and
-    /// `start`; `None` for a program the script does not name.
-    fn run(&self, state: &mut State, id: &SandboxId, command: &Command) -> Option<ExecResult> {
+    /// Runs a program's effects and returns it, for `exec` and `start`;
+    /// `None` for a program the script does not name.
+    fn run(&self, state: &mut State, id: &SandboxId, command: &Command) -> Option<&Program> {
         let program = self.programs.get(&command.program)?;
         let State {
             sandboxes, layers, ..
@@ -253,7 +262,7 @@ impl MemorySandbox {
                 pod.write(container, TreePath::from(target), Write::File(content));
             }
         }
-        Some(program.result.clone())
+        Some(program)
     }
 
     /// The live pod and the command's container, or why not.
@@ -366,6 +375,7 @@ impl Sandbox for MemorySandbox {
                 workspace,
                 outside: BTreeMap::new(),
                 mounts,
+                services: Vec::new(),
             },
         );
         Ok(id)
@@ -379,13 +389,19 @@ impl Sandbox for MemorySandbox {
     ) -> Result<ExecResult, SandboxError> {
         let mut state = lock(&self.state);
         Self::check_command(&state, id, command)?;
-        let result = self
-            .run(&mut state, id, command)
-            .unwrap_or_else(|| ExecResult {
+        let result = match self.run(&mut state, id, command) {
+            Some(program) if program.runs_ms > limits.wall_ms => ExecResult {
+                status: ExitStatus::TimedOut,
+                ..program.result.clone()
+            },
+            Some(program) => program.result.clone(),
+            None => ExecResult {
                 status: ExitStatus::Code(127),
                 stdout: Vec::new(),
                 stderr: b"program not found".to_vec(),
-            });
+                refusals: Refusals::none(),
+            },
+        };
         state.commands.push((id.clone(), command.clone()));
         match over_cap(&result, limits.output_bytes) {
             Some(stream) => Err(failed(format!(
@@ -401,13 +417,30 @@ impl Sandbox for MemorySandbox {
         Self::check_command(&state, id, command)?;
         let ran = self.run(&mut state, id, command);
         state.commands.push((id.clone(), command.clone()));
-        match ran {
-            Some(_) => Ok(()),
-            None => Err(failed(format!(
+        let Some(program) = ran else {
+            return Err(failed(format!(
                 "the service {:?} exited at once: program not found",
                 command.program
-            ))),
-        }
+            )));
+        };
+        let pod = state
+            .sandboxes
+            .get_mut(id)
+            .ok_or(SandboxError::UnknownSandbox)?;
+        pod.services.push(ServiceRefusals {
+            container: command.container.clone(),
+            program: command.program.clone(),
+            refusals: program.result.refusals.clone(),
+        });
+        Ok(())
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        lock(&self.state)
+            .sandboxes
+            .get(id)
+            .map(|pod| pod.services.clone())
+            .ok_or(SandboxError::UnknownSandbox)
     }
 
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
