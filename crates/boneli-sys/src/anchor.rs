@@ -384,7 +384,7 @@ std::thread_local! {
 
 /// How often [`run_on`] looks whether a thread whose join failed is gone.
 /// The thread runs only [`launch`], a clone and a few descriptor calls that
-/// wait for nothing, so it ends within microseconds of its start.
+/// wait for nothing, so it ends without the sandbox's doing.
 const GONE_POLL: Duration = Duration::from_millis(1);
 
 /// [`FreshStack::launch`]: the launch's result once the thread was joined.

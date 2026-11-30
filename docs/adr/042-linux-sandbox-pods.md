@@ -450,8 +450,8 @@ thread records its kernel thread id first, and the runner polls
 the kernel gives once it has released the thread, after its last write
 to user memory (the clear of its tid word at exit included). The thread
 runs only the clone and a few descriptor calls that wait for nothing, so
-the wait ends within microseconds of its start. Then it detaches the
-thread, which frees the C library's record of an ended joinable thread
+the wait does not depend on the sandbox. Its length was not measured.
+Then it detaches the thread, which frees the C library's record of an ended joinable thread
 (glibc keeps that record in a list, on the fresh stack itself, until a
 join or a detach; unmapped without it, the list would point into freed
 memory), kills and reaps what the thread launched, unmaps the stack and
