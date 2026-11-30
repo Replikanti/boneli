@@ -1488,6 +1488,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` host tests (#151): `destroy_lifts_cpu_throttle` no longer
+  throttles its own setup and fails with `SetupTimeout` on a loaded host.
+  Its cgroup starts at one CPU, the test asserts that the setup was not
+  throttled and lowers `cpu.max` after `spawn`; that `destroy` lifts the
+  limit is read back from `cpu.max`, not judged by a 200 ms wall time.
+  `destroy_kills_all_and_removes`, unchanged, failed with it: the throttled
+  child held a copy of its sleepers' report pipe.
 - `boneli-sys` host tests (#142): `keeper_reads_its_own_sandbox` no
   longer fails on a loaded host. It checks wiring and liveness (each
   keeper reads its own `memory.stat` in at least 5 of 20 slots, the
