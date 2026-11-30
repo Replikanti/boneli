@@ -518,19 +518,31 @@ EOF
     run env PATH="$fakes:$PATH" FAKE_UP="$1" FLOOR_KVM=/dev/null FLOOR_WORK="$tmp/boot" FLOOR_ARCH=x86_64 \
       FLOOR_IMAGE_SHA512="$pin" FLOOR_KERNEL_RELEASE=6.1.0-56-amd64 sh "$vm" boot
   }
-  boot 300
+  boot 260
   want_rc 0 || return 1
-  has "$out" "SSH up after 300 tries" || return 1
+  has "$out" "SSH up after 260 tries" || return 1
   has "$out" "the guest runs 6.1.0-56-amd64" || return 1
-  boot 301
+  boot 261
   want_rc 1 || return 1
-  has "$err" "no SSH after 300 tries" || return 1
-  [ "$(cat "$tmp/boot/tries")" = 300 ] || fail_msg "$(cat "$tmp/boot/tries") tries, want 300" || return 1
+  has "$err" "no SSH after 260 tries" || return 1
+  [ "$(cat "$tmp/boot/tries")" = 260 ] || fail_msg "$(cat "$tmp/boot/tries") tries, want 260" || return 1
   # Another kernel is refused.
   sed -i 's/echo 6.1.0-56-amd64/echo 6.1.0-56-cloud-amd64/' "$fakes/ssh"
   boot 1
   want_rc 2 || return 1
-  has "$err" "want 6.1.0-56-amd64"
+  has "$err" "want 6.1.0-56-amd64" || return 1
+  # The same bound in seconds: every reading of this clock is 10 s after the
+  # one before. The wait's 26th failed try reads 260 s after its start.
+  printf '#!/bin/sh\nn=$(cat "%s")\nn=$((n + 10))\necho "$n" > "%s"\necho "$n"\n' "$tmp/boot/clock" "$tmp/boot/clock" > "$fakes/date"
+  chmod +x "$fakes/date"
+  sed -i 's/echo 6.1.0-56-cloud-amd64/echo 6.1.0-56-amd64/' "$fakes/ssh"
+  echo 0 > "$tmp/boot/clock"
+  boot 26
+  want_rc 0 || return 1
+  echo 0 > "$tmp/boot/clock"
+  boot 27
+  want_rc 1 || return 1
+  has "$err" "no SSH after 26 tries and 260 s"
 }
 
 no_kvm_refuses() {

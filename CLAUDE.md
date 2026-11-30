@@ -146,7 +146,8 @@ systemd-run --user --scope -q -p Delegate=yes \
   host lacks af_packet (no `/proc/net/packet`) or the bridge module (no
   `/sys/module/bridge`), so the test does not try that row, which would
   load the module; `setsockopt-tcp-ao` and `setsockopt-tcp-md5`: the
-  kernel lacks the option; `nosys-<name>`: the host kernel lacks the `NeedsCap` census
+  kernel answers ENOPROTOOPT for the option already (6.1 lacks TCP-AO but
+  answers EINVAL first, so the row is observable there, ADR-045); `nosys-<name>`: the host kernel lacks the `NeedsCap` census
   syscall `<name>`; `alarm-rtc`: the host has no RTC alarm device, so
   `timer_create` and `clock_nanosleep` on an alarm clock answer
   EOPNOTSUPP before their capability check; `hugetlbfs-mount`: the host

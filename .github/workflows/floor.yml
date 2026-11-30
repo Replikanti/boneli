@@ -61,7 +61,8 @@ jobs:
   floor:
     name: floor (${{ matrix.line }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Three times the slowest measuring run (ADR-045, Numbers).
+    timeout-minutes: 11
     strategy:
       fail-fast: false
       matrix:
@@ -240,17 +241,3 @@ jobs:
             exit 1
           fi
           echo "OK: no step called Python"
-
-  # Temporary (#144, ADR-045 D9): whether the arm64 hosted runners have
-  # KVM. Removed before merge; its output goes into the ADR.
-  arm64-kvm:
-    runs-on: ubuntu-22.04-arm
-    timeout-minutes: 5
-    steps:
-      - name: KVM on ubuntu-22.04-arm
-        run: |
-          uname -srm
-          nproc
-          ls -l /dev/kvm || echo "no /dev/kvm"
-          grep -c -E '^(Features|flags)' /proc/cpuinfo || true
-          dmesg 2>/dev/null | grep -i kvm || sudo dmesg | grep -i kvm || echo "no kvm lines in dmesg"

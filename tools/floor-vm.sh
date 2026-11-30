@@ -34,11 +34,11 @@ export LC_ALL=C
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 # The KVM device (a variable for tools/test-floor.sh only), the SSH port
-# forwarded to the guest, and the SSH wait: 300 tries of about a second
-# (ADR-045, numbers table).
+# forwarded to the guest, and the SSH wait: 260 tries a second apart
+# and 260 s, whichever ends first (ADR-045, numbers table).
 kvm=${FLOOR_KVM:-/dev/kvm}
 port=2222
-boot_tries=300
+boot_tries=260
 
 die() {
   echo "floor-vm: $*" >&2
@@ -393,9 +393,12 @@ serial_tail() {
   fi
 }
 
-# Up to $boot_tries tries, one second apart, while QEMU runs.
+# Up to $boot_tries tries, one second apart, and as many seconds, while QEMU
+# runs. A try can cost several seconds: the forwarded port takes the
+# connection before the guest's sshd answers on it.
 wait_ssh() {
   i=1
+  wait_start=$(date +%s)
   while [ "$i" -le "$boot_tries" ]; do
     if vm_ssh true < /dev/null 2> /dev/null; then
       echo "floor-vm: SSH up after $i tries"
@@ -404,6 +407,11 @@ wait_ssh() {
     if ! kill -0 "$(cat "$work/qemu.pid" 2>/dev/null || echo none)" 2> /dev/null; then
       serial_tail
       die "QEMU is not running"
+    fi
+    waited=$(($(date +%s) - wait_start))
+    if [ "$waited" -ge "$boot_tries" ]; then
+      serial_tail
+      die "no SSH after $i tries and $waited s"
     fi
     sleep 1
     i=$((i + 1))

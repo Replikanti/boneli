@@ -1,6 +1,6 @@
 # ADR-045: The host tests on the kernel floor, in a Debian 12 VM
 
-- Status: proposed
+- Status: accepted (2026-11-30, with #144)
 - Date: 2026-11-28
 
 Implements #144 on the floor of ADR-044 (Linux 6.1). Closes the "read, not
@@ -25,7 +25,7 @@ other. *Planning run*: that dry run, its measurements not repeated since
 (F1's 57 ms, F2's errnos by value, F3's ENOTTY, F6 and everything else
 about the cloud flavour, the manifest's package count, the counts of
 Debian's patches, pool versions and old serials, `debian/config` lines). *This PR*: the same
-tooling on the dev host on 2026-11-28, then the CI runs listed under
+tooling on the dev host on 2026-11-28, then the CI runs under
 "Numbers". *Read*: kernel source lines, checked at the tags named (stable
 tree, 2026-11-30); they say what a kernel would do, not that one ran. No
 kernel from 6.2 to 6.18 was run for this ADR, 6.8 to 6.10 (F3) included.
@@ -148,8 +148,8 @@ measured 1).
   4 vCPUs is the runners' nproc, so the guest has the same CPU-scaled
   `memory.stat` flush threshold (#54). 8 GiB is half of the runner's
   memory (the workflow prints both); the guest sees 8,131,252 kB, and its
-  `vm.dirty_ratio` 20 gives about 1.6 GiB, 40 times the 40 MiB the io
-  tests write. The disk is a qcow2 overlay of 8 GiB over the pinned
+  `vm.dirty_ratio` 20 gives about 1.6 GiB, three times the 512 MiB the
+  largest io test writes. The disk is a qcow2 overlay of 8 GiB over the pinned
   image, which stays read-only.
 - **Seed:** a NoCloud ISO (`genisoimage -volid cidata`): one user,
   `runner`, with a sudoers rule and no supplementary groups (ADR-007 D1;
@@ -320,7 +320,14 @@ Measured per run: see the numbers table.
 
 ### D9. aarch64
 
-To be measured on this PR: a temporary job prints `/dev/kvm` on `ubuntu-22.04-arm`.
+Not feasible on hosted runners. A temporary job of this PR on
+`ubuntu-22.04-arm` (Linux 6.8.0-1073-azure, 4 CPUs, run 46466457126)
+found no `/dev/kvm`, and its `dmesg` says `kvm [1]: HYP mode not
+available`. QEMU's TCG is no substitute: it would slow the time-bounded
+tests by a factor nobody measured (`CADENCE_STALL` 3 s, the probe's 10 s
+and the test sandboxes' 10 s setup timeouts). The job is removed. Should
+arm64 runners get KVM, a row would also need UEFI firmware
+(`qemu-efi-aarch64`), its own image pin and its own gap list.
 
 ### D10. Tooling language, Host features, the interpreter in the VM
 
@@ -343,16 +350,39 @@ a later step calls it.
 | SHA-512 `d597a8b4…0cf99ef4ec`, 448,528,384 bytes | `SHA512SUMS` of serial 20261117-2665; fetched and hashed |
 | 70 and 71 release serials, 10 kernel versions in the live pool | the `bookworm/` listing on 2026-11-28 and 2026-11-30, the pool listing on 2026-11-28 |
 | 4,029 files, 622 extra | `verify-kernel` on the pinned image |
-| 27 s for the kernel check | dev host, this PR; CI in the run table |
+| 27 s for the kernel check | dev host, this PR; 17 to 21 s in CI |
 | GLIBC 2.34 / 2.35 / 2.36 | `readelf -V` of the built tests / the runner / the guest |
-| 4 vCPUs, 8 GiB, 1.6 GiB dirty limit, 8 GiB disk | D3 |
-| 300 SSH tries, 30 socket tries | hang bounds: boot to SSH took 18 and 19 s here and 26 s in the planning run; the socket appeared before `systemctl restart` returned |
-| `timeout-minutes` 30 | until measured |
+| 4 vCPUs, 8 GiB, 1.6 GiB dirty limit, 8 GiB disk | D3; the runner has nproc 4 and MemTotal 16,372,436 kB (run 46466457126) |
+| 260 SSH tries and 260 s | a hang bound, 10 times the slowest measured boot to SSH: 26 s in the planning run (18 and 19 s on the dev host, 12 s in each CI run). Seconds as well as tries, because a try against a guest that takes the connection and stays silent costs its 5 s connect timeout |
+| 30 socket tries | the block's existing hang bound; the block took 0 to 1 s in CI |
+| `timeout-minutes` 11 | 3 times the slowest of the three measuring runs, 603 s, rounded up |
 | Monday 05:47 UTC | D8 |
 | 30 + 104 host tests | `--list --ignored` at this PR's head (21 + 86 at 38711d7) |
 | 8 gap ids | D4 |
 
-Run durations: to be measured on this PR.
+**The measuring runs** (run 46466457126, attempts 1 to 3, 2026-11-30, one
+commit; seconds, the whole job and its larger steps):
+
+| | 1 | 2 | 3 |
+|---|---|---|---|
+| job | 178 | 201 | 192 |
+| `test-floor.sh` | 5 | 11 | 5 |
+| QEMU install | 20 | 29 | 25 |
+| image fetch and pin | 18 | 22 | 23 |
+| kernel against the archive | 17 | 21 | 20 |
+| build | 7 | 7 | 8 |
+| seed, boot to idle, copy | 15 | 15 | 15 |
+| host tests | 78 | 77 | 75 |
+| largest `keeper_cost_report` read average (bound 500 µs) | 57.7 µs | 46.3 µs | 71.3 µs |
+
+So a run costs 3.0 to 3.4 minutes of wall-clock. All three passed 30 + 104
+host tests, and no fetch failed in them. How often snapshot.debian.org or
+cloud.debian.org fails a fetch, and whether every x86_64 runner has
+`/dev/kvm`, three runs cannot say. The runner had QEMU 6.2.0 and e2fsprogs
+1.46.5, whose `debugfs` reads `image?offset=N`. On the Ubuntu legs the
+`sandbox` runs of the same commit (Linux 7.0.0-1020) passed with the new
+socket wait, `apparmor_profile_is_narrow`, `seccomp_rows` and
+`capability_gated_calls_fail` among them.
 
 ## Consequences
 
@@ -380,6 +410,5 @@ Run durations: to be measured on this PR.
 
 ## Accept when
 
-Three green `floor.yml` runs on the PR with their durations in the
-numbers table, and the arm64 measurement recorded (D9). It is then
-accepted in the PR, as ADR-043 was.
+Met on the PR: three green `floor.yml` runs with their durations above, and
+the arm64 measurement recorded (D9).
