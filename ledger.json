@@ -1749,8 +1749,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 154,
-   "note": "fix round 1: decision B extended to setting security.* (operator 2026-11-30)",
-   "updated_at": "2026-11-30T20:51:39+00:00",
+   "note": "fix round 1b (smaps_rollup flake on 6.1); check blocked by #153's test leftovers hanging rust-cache tar, fix in #8's PR 5 worktree",
+   "updated_at": "2026-11-30T22:44:25+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1887,14 +1887,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-27T17:22:55+00:00",
-   "issue": 142,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "ae8af796",
-   "note": "plan blocked by measurement: keeper bounds cannot separate honest load from K3; re-plan decision"
-  },
   {
    "at": "2026-11-27T17:32:55+00:00",
    "issue": 142,
@@ -2286,6 +2278,14 @@
    "to": "claimed",
    "by": "6b567d2a",
    "note": "re-planning: new evidence (btrfs stall via an io.max-limited cgroup)"
+  },
+  {
+   "at": "2026-11-30T22:44:25+00:00",
+   "issue": 144,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "1429a1ef",
+   "note": "fix round 1b (smaps_rollup flake on 6.1); check blocked by #153's test leftovers hanging rust-cache tar, fix in #8's PR 5 worktree"
   }
  ],
  "open": [
@@ -2316,7 +2316,7 @@
   157
  ],
  "xopen": [],
- "updated_at": "2026-11-30T22:42:26+00:00",
+ "updated_at": "2026-11-30T22:44:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
