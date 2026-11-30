@@ -21,8 +21,9 @@ impl Scratch {
             .parent()
             .expect("the test binary's directory")
             .join(format!("bsl-{tag}-{}-{n}", std::process::id()));
-        if dir.exists() {
-            remove_scratch(&dir).expect("remove a leftover");
+        // A run that was killed may have had this process id.
+        for leftover in leftovers(&dir) {
+            remove_scratch(&leftover).expect("remove a leftover");
         }
         fs::create_dir(&dir).expect("create the scratch directory");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -117,6 +118,25 @@ fn remove_scratch(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What lies in the place of the scratch directory `dir` and of the names
+/// [`remove_scratch`] moves its directories to, the longest names first: the
+/// removal of one takes names that start with its own, which are free then.
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let name = dir.file_name().expect("a name").as_bytes();
+    let moved = [name, b".rm-"].concat();
+    let mut left: Vec<_> = fs::read_dir(dir.parent().expect("a parent"))
+        .expect("read the parent")
+        .map(|e| e.expect("an entry"))
+        .filter(|e| {
+            let n = e.file_name();
+            n.as_bytes() == name || n.as_bytes().starts_with(&moved)
+        })
+        .map(|e| e.path())
+        .collect();
+    left.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    left
+}
+
 /// The scratch directory is gone, and nothing of it lies next to it, after
 /// a tree deeper than `PATH_MAX` bytes with a directory of mode 0.
 #[test]
@@ -127,18 +147,38 @@ fn scratch_leaves_nothing_behind() {
     s.mkdir("shut/inner");
     s.chmod("shut/inner", 0);
     s.chmod("shut", 0);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).expect("chmod the top");
     drop(s);
-    let name = dir.file_name().expect("a name").to_owned();
-    let left: Vec<_> = fs::read_dir(dir.parent().expect("a parent"))
-        .expect("read the parent")
-        .map(|e| e.expect("an entry").file_name())
-        .filter(|n| {
-            n == &name
-                || n.as_bytes()
-                    .starts_with(&[name.as_bytes(), b".rm-"].concat())
-        })
-        .collect();
+    let left = leftovers(&dir);
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// What a killed run left under the same name, halfway through a removal,
+/// is removed before the name is used again.
+#[test]
+fn scratch_removes_what_a_killed_run_left() {
+    let s = Scratch::new("killed");
+    s.mkdir("a/b");
+    s.mkdir("c");
+    let mut moved = s.0.clone().into_os_string();
+    moved.push(".rm-0");
+    fs::create_dir_all(Path::new(&moved).join("x/y")).expect("a moved directory");
+    for leftover in leftovers(&s.0) {
+        remove_scratch(&leftover).expect("remove a leftover");
+    }
+    assert!(leftovers(&s.0).is_empty());
+    fs::create_dir(&s.0).expect("make it again for the drop");
+}
+
+/// A removal that fails at its last step says so, not only one that fails
+/// at its first.
+#[test]
+fn scratch_reports_a_failed_removal() {
+    let s = Scratch::new("kept");
+    s.write("shut/inner/f", b"x");
+    s.chmod("shut", 0o500);
+    let e = remove_scratch(&s.path("shut/inner")).expect_err("not removed");
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
 }
 
 /// A removal that fails is not silent.
