@@ -1840,7 +1840,7 @@
    "title": "boneli-sys: keeper_cost_report hit its 30 s bound once under load",
    "epic": null,
    "order": 71,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "6b567d2a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1849,7 +1849,7 @@
    "parked": null,
    "pr": null,
    "note": "re-planning: new evidence (btrfs stall via an io.max-limited cgroup)",
-   "updated_at": "2026-11-30T22:42:26+00:00",
+   "updated_at": "2026-11-30T23:08:57+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1887,14 +1887,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-27T17:32:55+00:00",
-   "issue": 142,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "ae8af796",
-   "note": null
-  },
   {
    "at": "2026-11-27T17:47:30+00:00",
    "issue": 8,
@@ -2286,6 +2278,14 @@
    "to": "pr-review",
    "by": "1429a1ef",
    "note": "fix round 1b (smaps_rollup flake on 6.1); check blocked by #153's test leftovers hanging rust-cache tar, fix in #8's PR 5 worktree"
+  },
+  {
+   "at": "2026-11-30T23:08:57+00:00",
+   "issue": 157,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "6b567d2a",
+   "note": null
   }
  ],
  "open": [
@@ -2316,7 +2316,7 @@
   157
  ],
  "xopen": [],
- "updated_at": "2026-11-30T22:44:25+00:00",
+ "updated_at": "2026-11-30T23:08:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
