@@ -404,8 +404,8 @@
    "state": "implementing",
    "owner": "9c692a2a",
    "pr": 153,
-   "note": "PRs 1-4/6 merged (#146, #147, #150, #153); PR 5 adapter next, after folding in #45's refusal record",
-   "updated_at": "2026-11-30T20:52:39+00:00",
+   "note": "PRs 1-4 merged; re-plan: 7 PRs, PR 5 port record + contract in progress",
+   "updated_at": "2026-11-30T21:32:35+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1839,14 +1839,6 @@
  "log": [
   {
    "at": "2026-11-27T15:51:46+00:00",
-   "issue": 8,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-11-27T15:51:46+00:00",
    "issue": 45,
    "from": "blocked",
    "to": "ready",
@@ -2236,6 +2228,14 @@
    "to": "implementing",
    "by": "734ee990",
    "note": null
+  },
+  {
+   "at": "2026-11-30T21:32:35+00:00",
+   "issue": 8,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "9c692a2a",
+   "note": "PRs 1-4 merged; re-plan: 7 PRs, PR 5 port record + contract in progress"
   }
  ],
  "open": [
@@ -2264,7 +2264,7 @@
   155
  ],
  "xopen": [],
- "updated_at": "2026-11-30T21:32:19+00:00",
+ "updated_at": "2026-11-30T21:32:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
