@@ -1792,7 +1792,7 @@
    "title": "boneli-sys: destroy_lifts_cpu_throttle flakes with SetupTimeout under a loaded host",
    "epic": null,
    "order": 69,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "734ee990",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1801,7 +1801,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-28T15:48:53+00:00",
+   "updated_at": "2026-11-30T21:32:19+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1837,14 +1837,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-27T15:51:46+00:00",
-   "issue": 142,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-11-27T15:51:46+00:00",
    "issue": 8,
@@ -2236,6 +2228,14 @@
    "to": "claimed",
    "by": "802731bd",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-11-30T21:32:19+00:00",
+   "issue": 151,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "734ee990",
+   "note": null
   }
  ],
  "open": [
@@ -2264,7 +2264,7 @@
   155
  ],
  "xopen": [],
- "updated_at": "2026-11-30T20:58:44+00:00",
+ "updated_at": "2026-11-30T21:32:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
