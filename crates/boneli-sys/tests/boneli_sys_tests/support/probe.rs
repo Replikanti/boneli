@@ -1990,20 +1990,37 @@ pub fn bpfilter_forms() -> Vec<(String, bool, i32, i32)> {
 /// The directory in which `caps-xattr-baseline` creates its file.
 pub const XATTR_DIR_VAR: &str = "BONELI_PROBE_XATTR_DIR";
 
-/// `caps-xattr-baseline` (#144 F4): creates a file under
-/// [`XATTR_DIR_VAR`] and removes `security.capability` from it without a
-/// filter, as `errno=<n>` (0 on success). EPERM: the host checks
-/// `CAP_SETFCAP` (`cap_inode_removexattr`); ENODATA: the kernel skipped the
-/// check and the file system found no such attribute (the BPF LSM before
-/// Linux 6.11, ADR-045 D7).
+/// The unfiltered baselines of `caps-xattr-baseline`, sorted: the key it
+/// prints, the xattr's name, and whether it is set or removed.
+pub const XATTR_BASELINES: [(&str, &std::ffi::CStr, bool); 3] = [
+    ("remove:security.apparmor", c"security.apparmor", false),
+    ("remove:security.capability", c"security.capability", false),
+    ("set:security.apparmor", c"security.apparmor", true),
+];
+
+/// `caps-xattr-baseline` (#144 F4): sets or removes each xattr of
+/// [`XATTR_BASELINES`] on a fresh file under [`XATTR_DIR_VAR`] without a
+/// filter, as `xattr:<key>=<errno>` (0 on success). EPERM: the host checks
+/// the capability (`cap_inode_setxattr`, `cap_inode_removexattr`). ENODATA
+/// from a removal, or a set that succeeds: the kernel skipped the check
+/// (the BPF LSM before Linux 6.11, ADR-045 D7).
 fn caps_xattr_baseline() {
-    let path = format!("{}/caps-baseline", input(XATTR_DIR_VAR));
-    std::fs::write(&path, b"").unwrap_or_else(|e| fail(3, &format!("create {path}: {e}")));
-    let c = c_path(&path);
-    // SAFETY: both arguments are NUL-terminated strings that outlive the
-    // call.
-    let rc = unsafe { libc::removexattr(c.as_ptr(), c"security.capability".as_ptr()) };
-    put("errno", &libc_errno(rc).to_string());
+    let dir = input(XATTR_DIR_VAR);
+    for (i, (key, name, set)) in XATTR_BASELINES.into_iter().enumerate() {
+        let path = format!("{dir}/xattr-{i}");
+        std::fs::write(&path, b"").unwrap_or_else(|e| fail(3, &format!("create {path}: {e}")));
+        let c = c_path(&path);
+        let rc = if set {
+            // SAFETY: the strings are NUL-terminated and the value is one
+            // byte long; all outlive the call.
+            unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), b"x".as_ptr().cast(), 1, 0) }
+        } else {
+            // SAFETY: both arguments are NUL-terminated strings that
+            // outlive the call.
+            unsafe { libc::removexattr(c.as_ptr(), name.as_ptr()) }
+        };
+        put(&format!("xattr:{key}"), &libc_errno(rc).to_string());
+    }
 }
 
 /// `bpfilter-call` (#144, ADR-045 D5): one unfiltered

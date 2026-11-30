@@ -38,6 +38,9 @@ const MNT: &CStr = c"/tmp/cap/mnt";
 const CHR: &CStr = c"/tmp/cap/chr";
 /// The name of the capability xattr.
 const CAPS_XATTR: &CStr = c"security.capability";
+/// Another `security.*` name, which no LSM of the floor guest owns a hook
+/// for.
+const LABEL_XATTR: &CStr = c"security.apparmor";
 
 /// The numbers of the build's architecture, by name.
 fn table() -> &'static crate::census::Extract {
@@ -548,6 +551,51 @@ fn remove_caps_xattr(name: &str) -> i32 {
     }
 }
 
+/// Creates an empty file of the probe's own under [`DIR`] for one xattr
+/// form: a set that succeeds leaves its attribute behind, and no other
+/// form may meet it.
+fn fresh_file(call: &str) -> std::ffi::CString {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::ffi::CString::new(format!("/tmp/cap/x-{call}-{n}"))
+        .unwrap_or_else(|_| fail(2, "path with NUL"));
+    // SAFETY: the path is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    must("create an xattr file", libc::c_long::from(fd));
+    // SAFETY: fd was opened here and nothing else owns it.
+    unsafe { libc::close(fd) };
+    path
+}
+
+/// Sets or removes `security.apparmor`, a `security.*` name without a
+/// check of its own outside the capability hook (#144 F4, ADR-045 D7), on
+/// a fresh file.
+fn label_xattr(call: &str) -> i32 {
+    let file = fresh_file(call);
+    let path = p(file.as_ptr());
+    let name = p(LABEL_XATTR.as_ptr());
+    let value = p(b"x".as_ptr());
+    let cwd = libc::c_long::from(libc::AT_FDCWD);
+    match call {
+        "setxattr" | "lsetxattr" => sc(call, &[path, name, value, 1, 0]),
+        "fsetxattr" => sc(call, &[open(&file, libc::O_RDONLY), name, value, 1, 0]),
+        "setxattrat" => {
+            // struct xattr_args: value (u64), size (u32), flags (u32).
+            let args: [u64; 2] = [b"x".as_ptr() as u64, 1];
+            sc(call, &[cwd, path, 0, name, p(&args), 16])
+        }
+        "removexattr" | "lremovexattr" => sc(call, &[path, name]),
+        "fremovexattr" => sc(call, &[open(&file, libc::O_RDONLY), name]),
+        _ => sc("removexattrat", &[cwd, path, 0, name]),
+    }
+}
+
 /// `CLOCK_REALTIME_ALARM`.
 const REALTIME_ALARM: libc::c_long = 8;
 
@@ -898,20 +946,36 @@ pub const GATED_FORMS: &[GatedForm] = &[
     ("setxattr", "security.capability", || {
         set_caps_xattr("setxattr")
     }),
+    ("setxattr", "security.apparmor", || label_xattr("setxattr")),
     ("lsetxattr", "security.capability", || {
         set_caps_xattr("lsetxattr")
+    }),
+    ("lsetxattr", "security.apparmor", || {
+        label_xattr("lsetxattr")
     }),
     ("fsetxattr", "security.capability", || {
         set_caps_xattr("fsetxattr")
     }),
+    ("fsetxattr", "security.apparmor", || {
+        label_xattr("fsetxattr")
+    }),
     ("removexattr", "security.capability", || {
         remove_caps_xattr("removexattr")
+    }),
+    ("removexattr", "security.apparmor", || {
+        label_xattr("removexattr")
     }),
     ("lremovexattr", "security.capability", || {
         remove_caps_xattr("lremovexattr")
     }),
+    ("lremovexattr", "security.apparmor", || {
+        label_xattr("lremovexattr")
+    }),
     ("fremovexattr", "security.capability", || {
         remove_caps_xattr("fremovexattr")
+    }),
+    ("fremovexattr", "security.apparmor", || {
+        label_xattr("fremovexattr")
     }),
     ("lookup_dcookie", "null", || {
         sc("lookup_dcookie", &[0, 0, 0])
@@ -1008,8 +1072,14 @@ pub const GATED_FORMS: &[GatedForm] = &[
     ("setxattrat", "security.capability", || {
         set_caps_xattr("setxattrat")
     }),
+    ("setxattrat", "security.apparmor", || {
+        label_xattr("setxattrat")
+    }),
     ("removexattrat", "security.capability", || {
         remove_caps_xattr("removexattrat")
+    }),
+    ("removexattrat", "security.apparmor", || {
+        label_xattr("removexattrat")
     }),
     ("open_tree_attr", "OPEN_TREE_CLONE", || {
         let [d, f] = at(c"/tmp");

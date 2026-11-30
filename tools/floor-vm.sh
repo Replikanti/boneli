@@ -312,8 +312,11 @@ root_partition() {
 
 # Compares the kernel files of the package tree $1 with the image tree $2
 # for release $3: every regular file under boot/ and lib/modules/$3/ of the
-# package must be byte-equal in the image, symlinks equal by target. Extra
-# image files (depmod's output, the initramfs) are counted, not compared.
+# package must be byte-equal in the image, symlinks equal by target. What
+# could be loaded instead is refused: an extra vmlinuz*, an extra module
+# (*.ko or *.ko.<compression>) and any extra symlink (depmod walks a linked
+# directory). Other extra image files (depmod's output, the initramfs, the
+# boot loader's) are counted, not compared: they rest on the image's pin.
 compare_trees() {
   cmp_list=$(mktemp)
   for sub in boot "lib/modules/$3"; do
@@ -351,9 +354,24 @@ compare_trees() {
   done < "$cmp_list"
   grep -qx "boot/vmlinuz-$3" "$cmp_list" || { echo "floor-vm: the package has no boot/vmlinuz-$3" >&2; cmp_bad=$((cmp_bad + 1)); }
   grep -qE '\.ko(\.(xz|zst|gz))?$' "$cmp_list" || { echo "floor-vm: the package has no module" >&2; cmp_bad=$((cmp_bad + 1)); }
-  cmp_extra=$( (cd "$2" && find boot "lib/modules/$3" ! -type d -print 2>/dev/null) | sort | comm -13 "$cmp_list" - | wc -l | tr -d ' ')
-  rm -f "$cmp_list"
-  [ "$cmp_bad" = 0 ] || { echo "floor-vm: $cmp_bad of $cmp_n kernel files differ" >&2; return 1; }
+  (cd "$2" && find boot "lib/modules/$3" ! -type d -print 2>/dev/null) | sort | comm -13 "$cmp_list" - > "$cmp_list.extra"
+  cmp_extra=$(wc -l < "$cmp_list.extra" | tr -d ' ')
+  while IFS= read -r p; do
+    cmp_kind=""
+    case $p in
+      boot/*vmlinuz*) case ${p##*/} in vmlinuz*) cmp_kind=kernel ;; esac ;;
+    esac
+    case ${p##*/} in
+      *.ko | *.ko.*) cmp_kind=module ;;
+    esac
+    [ ! -L "$2/$p" ] || cmp_kind=symlink
+    if [ -n "$cmp_kind" ]; then
+      echo "floor-vm: extra $cmp_kind in the image: $p" >&2
+      cmp_bad=$((cmp_bad + 1))
+    fi
+  done < "$cmp_list.extra"
+  rm -f "$cmp_list" "$cmp_list.extra"
+  [ "$cmp_bad" = 0 ] || { echo "floor-vm: $cmp_bad findings over $cmp_n kernel files of the package" >&2; return 1; }
   echo "floor-vm: $cmp_n kernel files of the package equal in the image, $cmp_extra extra image files"
 }
 

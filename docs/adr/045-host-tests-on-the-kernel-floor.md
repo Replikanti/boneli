@@ -28,7 +28,8 @@ Debian's patches, pool versions and old serials, `debian/config` lines). *This P
 tooling on the dev host on 2026-11-28, then the CI runs under
 "Numbers". *Read*: kernel source lines, checked at the tags named (stable
 tree, 2026-11-30); they say what a kernel would do, not that one ran. No
-kernel from 6.2 to 6.18 was run for this ADR, 6.8 to 6.10 (F3) included.
+kernel from 6.2 to 6.18 was run for this ADR by its author; the review of
+this PR ran 6.8.0-147 once, named where it is used (F3, D7).
 
 ## Decision
 
@@ -43,8 +44,9 @@ leg's gap list. The count of each executable's ignored tests is read on
 the runner (`--list --ignored`); the guest's summary line must be
 `test result: ok. N passed; 0 failed; 0 ignored;` with that N, so a test
 that does not run fails the leg. Before preparation the unprepared guest
-must lack exactly `cgroup-not-delegated` (`probe::reports_expected_missing`),
-which also runs ADR-044's `kernel-floor` check on the floor kernel.
+must lack exactly `cgroup-not-delegated` (`probe::reports_expected_missing`,
+and the summary must say that one test ran: a filter that matches nothing
+exits 0), which also runs ADR-044's `kernel-floor` check on the floor kernel.
 
 **The finding rule.** A host test that fails on 6.1 for a reason other
 than a listed gap is fixed, not listed: either the runtime is wrong on the
@@ -89,7 +91,11 @@ STOP 1):
    in the image's root partition, read with `debugfs` at
    `start × sectorsize` of the one partition with the architecture's root
    GUID. Measured: 4,029 of 4,029 files equal, 622 extra image files
-   (initramfs, `grub/`, depmod's output), 27 s on the dev host.
+   (initramfs, `grub/`, depmod's output), 27 s on the dev host. Extra
+   files that could be loaded instead are refused: a `vmlinuz*` under
+   `/boot`, a `*.ko` or compressed module under the release's directory,
+   and any symlink in either (depmod walks a linked directory). The
+   pinned image has none.
 3. The snapshot is `snapshot.debian.org/archive/debian-security/20261116T155657Z`,
    the package's first appearance. It is permanent, while the live
    security pool keeps about 10 kernel versions (6.1.172-1 to 6.1.192-3
@@ -97,10 +103,15 @@ STOP 1):
    `Valid-Until`; gpgv does not read that field, and freshness is not the
    point of a pinned snapshot.
 
-Weak spot: the other 323 packages (systemd, glibc, sshd, cloud-init)
-rest on TLS and the pin alone; checking them would fetch every `.deb` on
-every run. Rejected: the pin alone, checked against the archive by hand
-when it changes (nothing enforces it); a guest built from the signed
+Weak spot: the check says which kernel files the image has, not what
+boots. These rest on TLS and the pin alone: the boot loader with
+`grub.cfg` (which file it boots, under whatever name, and the kernel
+command line), the initramfs (generated on the image, with modules of its
+own), `modules.dep` and depmod's other output, and the other 323 packages
+(systemd, glibc, sshd, cloud-init). Checking those packages would fetch
+every `.deb` on every run; the generated files are in none. `uname -r` in
+the guest is compared, but a different kernel can report the same string. Rejected: the pin alone, checked against the
+archive by hand when it changes (nothing enforces it); a guest built from the signed
 archive with `mmdebstrap` (signed end to end, but our image, not
 Debian's, and a few hundred lines of tooling); Ubuntu (no 6.1 release);
 virtme-ng (a program in the interpreter ADR-015 D10 keeps out, an init
@@ -158,7 +169,11 @@ measured 1).
   (`ssh_deletekeys`, no generated host keys), the host key pinned with
   `StrictHostKeyChecking=yes`. `bootcmd` masks the apt timers and
   unattended upgrades; `runcmd` loads the matrix's `modules`
-  (`bridge,tls`) so `ioctl-siocgifbr` and the kTLS row are observed.
+  (`bridge,tls`) so `ioctl-siocgifbr` and the kTLS row are observed;
+  `features` requires every entry in `/sys/module`, and `tls` in
+  `tcp_available_ulp`, because cloud-init drops the result of every
+  `runcmd` line but the last and the kTLS row passes unobserved without
+  the ULP.
 - **Network:** the guest gets no package and no network. Its only route
   in is the SSH forward, `-nic user,...,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22`;
   NoCloud needs none.
@@ -226,9 +241,11 @@ after 6.1, by `syscall_64.tbl`: `statmount` and `listmount` (6.8),
   from `copy_struct_from_user`, `fs/namespace.c:4992` in v6.8, the file
   byte-identical in v6.9 and v6.10; reported as unreachable). One id
   listed without the other, another errno, 0 and the marker are errors.
-  No leg runs 6.8 to 6.10, so for that path the unit tables
-  (`mntns_id_requirement`, `foreign_mounts_outcome_table`) are the proof
-  (operator decision C).
+  No leg runs 6.8 to 6.10 (operator decision C): on every run the unit
+  tables (`mntns_id_requirement`, `foreign_mounts_outcome_table`) hold that
+  path. The review of this PR ran it once, on Ubuntu 24.04's 6.8.0-147:
+  both forms gave E2BIG and the test passed (the review's run, not
+  repeated here).
 - **F5, TCP-AO.** `setsockopt-tcp-ao` is observable on 6.1: option 38 is
   unknown, and `do_tcp_setsockopt` answers EINVAL for the probe's
   `optlen` 0 before its option switch (`net/ipv4/tcp.c:3637`), which
@@ -273,35 +290,84 @@ So the leg runs 7.2's comparison; 6.1.0 to 6.1.155 keep ADR-043's example
 difference, where a raced reply restarts the call: counted twice, never
 allowed (ADR-043 D4).
 
-### D7. `removexattr` of `security.capability` under the BPF LSM (F4)
+### D7. `security.*` attributes under the BPF LSM (F4)
 
-On 6.1 `removexattr`, `lremovexattr` and `fremovexattr` of
-`security.capability` gave ENODATA in the sandbox where the census
-expects EPERM from `cap_inode_removexattr`. `security_inode_removexattr`
-calls that check only when the LSM hooks return 1 (6.1.192
-`security/security.c:1427`–`1429`); the BPF LSM registers every hook with
-the default 0 (`include/linux/lsm_hook_defs.h:147`), so with `bpf` in the
-active list the check is skipped. The fix is upstream since 6.11
-(`61df7b828204`, "lsm: fixup the inode xattr capability handling") and
-not in 6.1.192, 6.6.110 or 6.10 (checked). The host's own unfiltered baseline
-shows the same ENODATA.
+**The kernel.** On 6.1 `security_inode_setxattr` and
+`security_inode_removexattr` call the capability checks
+(`cap_inode_setxattr`, `cap_inode_removexattr`) only when the LSM hooks
+return 1 (6.1.192 `security/security.c:1380`–`1384` and `:1427`–`1429`);
+the BPF LSM registers every hook with the default 0
+(`include/linux/lsm_hook_defs.h:147`), so with `bpf` in the active list
+both checks are skipped. The fix is upstream since 6.11 (`61df7b828204`,
+"lsm: fixup the inode xattr capability handling") and not in 6.1.192,
+6.6.110 or 6.10 (checked).
 
-Decided (operator decision B): `capability_gated_calls_fail` runs
-`caps-xattr-baseline` once on the host (an unfiltered `removexattr` of
-`security.capability` on a file the test owns), and the forms whose
-`returned_by` is `cap_inode_removexattr` go through the pure
-`removexattr_outcome`: baseline EPERM requires EPERM; baseline ENODATA
-requires ENODATA and reports `not capability-checked by this kernel (BPF
-LSM before 6.11)`; every other pair fails, (EPERM, ENODATA) above all:
-the sandbox lost a check the host has.
+**What it lets through**, measured on 6.1.192 as the unprivileged guest
+user without a filter (2026-11-30; `lockdown,capability,landlock,yama,apparmor,tomoyo,bpf`):
 
-**Residual.** Under the single id map (ADR-007 D1) a file with an unmapped
-owner fails `xattr_permission` (`HAS_UNMAPPED_ID`) first, so only files
-the runner owns on writable mounts are affected; overlay lower layers are
-copied up before a change, and nothing in the runner reads `security.*`
-attributes. A host that trusts a `security.*` attribute on a
-runner-owned file (an AppArmor profile attached by xattr) is not
-protected. Mitigation on such hosts: a kernel from 6.11, or an `lsm=` list
+| Name | Set | Remove |
+|---|---|---|
+| `security.foo`, `.apparmor`, `.selinux`, `.SMACK64`, `.SMACK64EXEC` | succeeds | succeeds |
+| `security.capability` | refused (`cap_convert_nscap`, the census form's EPERM) | not checked: ENODATA where absent |
+| `security.ima`, `security.evm`, `trusted.x` | EPERM | EPERM |
+
+Nor does the file's mode or owner hold it back: `xattr_permission` leaves
+`security.*` to the security modules (`fs/xattr.c`), and the same user set
+`security.apparmor` on a root-owned file of mode 0600. Inside the sandbox
+the leg measures `security.capability` (removal) and `security.apparmor`
+(set and removal), for inside ids 0 and 999. On 7.2.10 with SELinux and
+the BPF LSM (the dev host) every form and baseline is EPERM; the review
+of this PR found none of eight names settable there and on 6.8.0-147
+without the BPF LSM. Not run: 6.1 with SELinux or Smack active, whose own
+hooks make the capability call (the comment at `:1376`).
+
+**Decided** (operator decision B, STOP 1 of #144, on the removal of
+`security.capability`; extended by the operator on 2026-11-30, after the
+review found it, to setting and removing other `security.*` names): the
+test accepts the kernel's outcome only where the host's own unfiltered
+baseline shows the skip. `capability_gated_calls_fail` runs
+`caps-xattr-baseline` once on the host, which answers each operation and
+name on a fresh file: remove `security.capability`, remove and set
+`security.apparmor`. `security.apparmor` stands for the other names: no
+module of the floor guest owns a hook for it (AppArmor registers neither
+`inode_setxattr` nor `inode_removexattr` in 6.1.192), so the capability
+check is the only one, and AppArmor reads the attribute, so it is a label
+that can matter. The forms whose `returned_by` is `cap_inode_setxattr` or
+`cap_inode_removexattr`, each on a file of its own, go through the pure
+`setxattr_outcome` and `removexattr_outcome`: baseline EPERM requires
+EPERM; a baseline that shows the skip (a set that succeeds, a removal that
+gives ENODATA) requires the same and reports `not capability-checked by
+this kernel (BPF LSM before 6.11)`; every other pair fails, above all the
+one where the host refuses and the sandbox does not.
+
+**Residual: reach.** A file with an unmapped owner or group fails
+`xattr_permission` first (`HAS_UNMAPPED_ID`), and under the single id map
+(ADR-007 D1) only the runner's own ids are mapped, so from the sandbox
+only files the runner owns are in reach; a read-only mount refuses every
+attribute change, and the image's layers are mounted read-only (both
+read, not run). On such a host the kernel lets every local user do the
+same without Boneli, and to files of any owner.
+
+**Residual: what it means.** Two things, not one. A sandboxed process can
+take a label *away* from such a file, so a policy keyed on it no longer
+applies, and it can *plant* one, which stays on the host's file after the
+sandbox and which a security module that trusts the name takes for the
+administrator's. Concretely (read, not run): AppArmor matches the
+attributes a profile names when a program is executed
+(`aa_xattrs_match`, `security/apparmor/domain.c:311`), so a planted value
+can choose the profile of a workspace file that is executed, in the
+sandbox or on the host; SELinux and Smack labels take effect when a kernel
+with that module active sees the file, after a boot into it or a copy
+that keeps attributes. A planted `security.capability` would be a
+privilege, and is refused (above). Boneli itself is not steered by a
+label: the runner's one xattr read is `boneli_sys::user_xattr`, which
+refuses every name outside `user.*`, the layer unpacker ignores
+attributes in archives, the overlay reads `user.overlay.*`
+(`userxattr`), and no code of the runner names a `security.*` attribute
+(checked on 2026-11-30). Only the host's security module acts on one.
+
+A host that trusts `security.*` attributes on runner-owned files is not
+protected. Mitigation there: a kernel from 6.11, or an `lsm=` list
 without `bpf`. Rejected: `Features::probe` refusing such hosts (it would
 refuse Debian 12, the floor's distribution); the policy denying the
 `*xattr` calls outright (seccomp cannot read the attribute name, so
@@ -397,7 +463,9 @@ socket wait, `apparmor_profile_is_narrow`, `seccomp_rows` and
 - `ubuntu-22.04` is on the critical path (as for `release.yml`, ADR-019).
   When it retires, the build moves into an `ubuntu:22.04` container step
   (measured: 19 s) and the VM runs on a newer runner.
-- The F4 residual (D7) on hosts with the BPF LSM before 6.11.
+- The F4 residual (D7) on hosts with the BPF LSM before 6.11: a sandboxed
+  process can set and remove `security.*` labels on runner-owned files in
+  writable mounts.
 - `KNOWN_GAPS` is unchanged; the leg uses existing ids only.
 
 ## Alternatives considered

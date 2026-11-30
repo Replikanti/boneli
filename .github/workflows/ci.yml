@@ -391,7 +391,14 @@ jobs:
       - name: Unprepared runner
         env:
           BONELI_SYS_EXPECT_MISSING: ${{ matrix.expect-missing }}
-        run: cargo test -p boneli-sys --test boneli_sys_tests -- --ignored --exact probe::reports_expected_missing
+        run: |
+          out="$RUNNER_TEMP/unprepared.out"
+          code=0
+          cargo test -p boneli-sys --test boneli_sys_tests -- --ignored --exact probe::reports_expected_missing > "$out" 2>&1 || code=$?
+          cat "$out"
+          test "$code" = 0
+          # A filter that matches nothing passes 0 tests and exits 0.
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; ' "$out"
       - name: Prepare the runner host
         run: |
           awk '/^<!-- host-setup:begin -->$/ { m = 1; next }

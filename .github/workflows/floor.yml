@@ -202,7 +202,7 @@ jobs:
           sh tools/floor-vm.sh boot
           sh tools/floor-vm.sh copy "$GITHUB_WORKSPACE/target"
       - name: Guest host features
-        run: sh tools/floor-vm.sh run features
+        run: sh tools/floor-vm.sh run features "FLOOR_MODULES=$FLOOR_MODULES"
       # The error a user gets on an unprepared 6.1 host, asserted exactly.
       - name: Unprepared guest
         run: |

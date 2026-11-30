@@ -12,7 +12,8 @@
 #
 # Inputs from the environment: FLOOR_EXES (unit and integration test
 # executables, comma-separated), FLOOR_COUNTS (their host test counts),
-# FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_TARGET_DIR, FLOOR_BPFILTER.
+# FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_TARGET_DIR, FLOOR_BPFILTER,
+# FLOOR_MODULES.
 # Exits 2 on a refused input or a failed check, else with the failing
 # command's code. POSIX sh, dash-safe.
 set -eu
@@ -42,6 +43,26 @@ summary_ok() {
       else { split($0, f, " "); if (f[4] != want) bad = 1 }
     }
     END { exit (n >= 1 && !bad) ? 0 : 1 }' "$1"
+}
+
+# Every module of the comma-separated list $1 is loaded: a directory of its
+# name under $2 (/sys/module), and `tls` also a word of the ULP list $3
+# (tcp_available_ulp). cloud-init reports a failed modprobe of the last
+# runcmd line at most, so this is the check.
+modules_loaded() {
+  case ,$1, in
+    *,,*) echo "floor-guest: empty module name in '$1'" >&2; return 1 ;;
+  esac
+  for m in $(printf '%s\n' "$1" | tr ',' ' '); do
+    [ -d "$2/$(printf '%s\n' "$m" | tr - _)" ] || {
+      echo "floor-guest: module $m is not loaded" >&2
+      return 1
+    }
+    if [ "$m" = tls ] && ! tr ' \t' '\n\n' < "$3" | grep -qx tls; then
+      echo "floor-guest: tls is not in $3" >&2
+      return 1
+    fi
+  done
 }
 
 # Whether the modules.dep or modules.builtin text $1 names a bpfilter
@@ -102,6 +123,7 @@ exes() {
 }
 
 step_features() {
+  need FLOOR_MODULES
   sh "$here/host-features.sh" "$HOME"
   echo "kernel: $(cat /proc/version)"
   echo "kernel package: $(dpkg-query -W -f '${Package} ${Version}' "linux-image-$(uname -r)" 2>/dev/null || echo unknown)"
@@ -110,6 +132,9 @@ step_features() {
   done
   echo "bpfilter config: $(grep -E '^(# )?CONFIG_BPFILTER(_UMH)?[= ]' "/boot/config-$(uname -r)" | tr '\n' ' ')"
   echo "bpfilter module: $( [ -e /sys/module/bpfilter ] && echo loaded || echo absent)"
+  modules_loaded "$FLOOR_MODULES" /sys/module /proc/sys/net/ipv4/tcp_available_ulp ||
+    refuse "the seed's modules are not all loaded: $FLOOR_MODULES"
+  echo "modules loaded: $FLOOR_MODULES"
   echo "groups: $(id -G)"
   # One user without supplementary groups (ADR-007 D1): the seed sets none.
   [ "$(id -G)" = "$(id -g)" ] || refuse "the guest user has supplementary groups: $(id)"
@@ -118,10 +143,15 @@ step_features() {
 step_unprepared() {
   exes
   need FLOOR_EXPECT_MISSING
+  log=$(mktemp)
   rc=0
   env BONELI_SYS_EXPECT_MISSING="$FLOOR_EXPECT_MISSING" \
-    "$integ" --ignored --exact probe::reports_expected_missing < /dev/null || rc=$?
-  return "$rc"
+    "$integ" --ignored --exact probe::reports_expected_missing < /dev/null > "$log" 2>&1 || rc=$?
+  cat "$log"
+  [ "$rc" = 0 ] || return "$rc"
+  # A filter that matches nothing passes 0 tests and exits 0.
+  summary_ok "$log" 1 || refuse "probe::reports_expected_missing is not the one test that ran"
+  rm -f "$log"
 }
 
 step_prepare() {
@@ -207,7 +237,7 @@ shift
 case $step in
   _t)
     case ${1-} in
-      summary_ok | names_bpfilter | bpfilter_absent | bpfilter_call_ok) ;;
+      summary_ok | modules_loaded | names_bpfilter | bpfilter_absent | bpfilter_call_ok) ;;
       *) refuse "no such check: ${1-}" ;;
     esac
     "$@"

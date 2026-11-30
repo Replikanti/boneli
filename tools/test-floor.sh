@@ -140,6 +140,54 @@ both_records_exit_codes() {
   has "$tmp/both/2.log" second
 }
 
+unprepared_runs_exactly_one_test() {
+  # A renamed test matches no filter: libtest prints `0 passed` and exits 0.
+  mkdir -p "$tmp/unprep"
+  unprep() {
+    printf '#!/bin/sh\nprintf "test result: %s; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n"\nexit %s\n' "$1" "$2" > "$tmp/unprep/integ"
+    chmod +x "$tmp/unprep/integ"
+    run env FLOOR_EXES="/bin/true,$tmp/unprep/integ" FLOOR_EXPECT_MISSING=cgroup-not-delegated sh "$guest" unprepared
+  }
+  unprep 'ok. 1 passed' 0
+  want_rc 0 || return 1
+  unprep 'ok. 0 passed' 0
+  [ "$rc" != 0 ] || fail_msg "a filter that matched nothing accepted" || return 1
+  unprep 'ok. 2 passed' 0
+  [ "$rc" != 0 ] || fail_msg "two tests accepted" || return 1
+  unprep 'ok. 1 passed' 101
+  want_rc 101 || return 1
+  # The sandbox legs assert the same in ci.yml.
+  awk '/^      - name: Unprepared runner$/ { f = 1; next } f && /^      - / { exit } f' "$root/.github/workflows/ci.yml" > "$tmp/unprep/ci"
+  has "$tmp/unprep/ci" "grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; '"
+}
+
+modules_are_loaded() {
+  mkdir -p "$tmp/mods/sys/bridge" "$tmp/mods/sys/tls" "$tmp/mods/sys/nf_tables"
+  printf 'espintcp mptcp tls\n' > "$tmp/mods/ulp"
+  ml() { g modules_loaded "$1" "$tmp/mods/sys" "$tmp/mods/ulp"; }
+  ml bridge,tls
+  want_rc 0 || return 1
+  ml nf-tables
+  want_rc 0 || return 1
+  # Any missing entry fails, the first, a middle one and the last.
+  for bad in nope,bridge,tls bridge,nope,tls bridge,tls,nope bridg tls2 '' ',' bridge,,tls; do
+    ml "$bad"
+    [ "$rc" != 0 ] || fail_msg "accepted: $bad" || return 1
+  done
+  # tls loaded but not registered as a ULP, also by a look-alike.
+  for ulp in 'espintcp mptcp' 'xtls tls2' ''; do
+    printf '%s\n' "$ulp" > "$tmp/mods/ulp"
+    ml bridge,tls
+    [ "$rc" != 0 ] || fail_msg "ulp list accepted: $ulp" || return 1
+    ml bridge
+    want_rc 0 || return 1
+  done
+  g modules_loaded tls "$tmp/mods/sys" "$tmp/mods/no-such"
+  [ "$rc" != 0 ] || fail_msg "no ULP list accepted" || return 1
+  # floor.yml hands the list to the step.
+  has "$root/.github/workflows/floor.yml" 'run features "FLOOR_MODULES=$FLOOR_MODULES"'
+}
+
 glibc_version_order() {
   for pair in "2.4 2.34" "2.34 2.36" "2.4 2.36" "2.36 2.36" "2.2.5 2.3" "2.34 2.34.0"; do
     # shellcheck disable=SC2086 # two words
@@ -412,6 +460,28 @@ kernel_files_compare() {
   trees
   mkfifo "$tmp/pkg/boot/fifo"
   reject compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64 || return 1
+  # Anything extra that could be what boots: a kernel, a module, or a
+  # symlink (depmod walks a linked directory).
+  for extra in boot/vmlinuz-zz boot/vmlinuz boot/grub/vmlinuz-6.1.0-56-amd64 \
+               lib/modules/6.1.0-56-amd64/updates/a.ko lib/modules/6.1.0-56-amd64/updates/a.ko.xz \
+               lib/modules/6.1.0-56-amd64/kernel/fs/b.ko.zst lib/modules/6.1.0-56-amd64/c.ko.gz; do
+    trees
+    mkdir -p "$(dirname "$tmp/img/$extra")"
+    printf 'x\n' > "$tmp/img/$extra"
+    reject compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64 || return 1
+    has "$err" "$extra" || return 1
+  done
+  for link in boot/vmlinuz-link lib/modules/6.1.0-56-amd64/updates; do
+    trees
+    ln -s /opt/elsewhere "$tmp/img/$link"
+    reject compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64 || return 1
+    has "$err" "$link" || return 1
+  done
+  # Generated files beside them are fine, also with a module-like name.
+  trees
+  printf 'x\n' > "$tmp/img/lib/modules/6.1.0-56-amd64/modules.builtin.ko_names"
+  printf 'x\n' > "$tmp/img/boot/grub.cfg"
+  accept compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64 || return 1
   # No vmlinuz or no module in the package.
   trees
   rm "$tmp/pkg/boot/vmlinuz-6.1.0-56-amd64"
@@ -635,6 +705,8 @@ bpfilter_call_errno() {
 check two_test_executables
 check test_count_parse
 check both_records_exit_codes
+check unprepared_runs_exactly_one_test
+check modules_are_loaded
 check glibc_version_order
 check glibc_too_new_refused
 check pin_format
