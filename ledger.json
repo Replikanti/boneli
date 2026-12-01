@@ -1890,16 +1890,16 @@
    "title": "boneli-https: four request-deadline tests (CRL, OCSP, TLS read, proxy) flake under a loaded host",
    "epic": null,
    "order": 73,
-   "state": "pr-review",
-   "owner": "af37c023",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 167,
    "note": "",
-   "updated_at": "2026-12-01T09:09:54+00:00",
+   "updated_at": "2026-12-01T10:02:57+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1938,7 +1938,7 @@
    "title": "boneli-https: two stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback) flake under a loaded host",
    "epic": null,
    "order": 75,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -1947,7 +1947,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-01T08:19:29+00:00",
+   "updated_at": "2026-12-01T10:02:59+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -1985,22 +1985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T16:43:56+00:00",
-   "issue": 144,
-   "from": "ready",
-   "to": "claimed",
-   "by": "1429a1ef",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-11-28T16:45:45+00:00",
-   "issue": 144,
-   "from": "claimed",
-   "to": "implementing",
-   "by": "1429a1ef",
-   "note": null
-  },
   {
    "at": "2026-11-30T16:54:17+00:00",
    "issue": 144,
@@ -2384,6 +2368,22 @@
    "to": "pr-review",
    "by": "af37c023",
    "note": null
+  },
+  {
+   "at": "2026-12-01T10:02:57+00:00",
+   "issue": 161,
+   "from": "pr-review",
+   "to": "done",
+   "by": "af37c023",
+   "note": null
+  },
+  {
+   "at": "2026-12-01T10:02:59+00:00",
+   "issue": 166,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2408,13 +2408,12 @@
   49,
   69,
   156,
-  161,
   162,
   165,
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T09:09:54+00:00",
+ "updated_at": "2026-12-01T10:02:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
