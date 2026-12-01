@@ -4,6 +4,7 @@
 pub mod alloc_guard;
 pub mod bpf;
 pub mod cgroup;
+pub mod domain;
 pub mod gated;
 pub mod probe;
 pub mod rootfs;

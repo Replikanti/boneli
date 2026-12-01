@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use boneli_sys::{
-    Cgroup, CpuMax, ExitStatus, Hostname, Ids, InsidePath, IoLimits, Limits, Mount, Parent, Root,
-    Spec, Stdio, spawn,
+    Cgroup, CpuMax, ExitStatus, Hostname, Ids, InsidePath, Limits, Mount, Parent, Root, Spec,
+    Stdio, spawn,
 };
 
 /// Set to `self` when the run has a delegated scope of its own (CLAUDE.md,
@@ -90,7 +90,7 @@ pub fn parent() -> &'static Parent {
     })
 }
 
-/// A cgroup for one run, with the limits above, one CPU and no IO limit.
+/// A cgroup for one run, with the limits above and one CPU.
 pub fn cgroup(tag: &str) -> Cgroup {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -103,7 +103,6 @@ pub fn cgroup(tag: &str) -> Cgroup {
             quota_us: 100_000,
             period_us: 100_000,
         },
-        io: IoLimits::none(),
     };
     Cgroup::create(parent(), &name, &limits).unwrap_or_else(|e| panic!("cgroup {name}: {e}"))
 }

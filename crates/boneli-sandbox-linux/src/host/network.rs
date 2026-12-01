@@ -261,6 +261,32 @@ fn user_and_group_are_the_specs() {
     }
 }
 
+/// Every container's root is an overlay with the pod's own layer on top, also
+/// for an image of one layer (ADR-047, known limits).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn roots_are_overlays_of_two_layers_at_least() {
+    let _runs = shared();
+    let host = Host::with_images("one-layer", |_, mut images| {
+        images.insert(String::from("one"), vec![PathBuf::from("/usr")]);
+        images
+    });
+    let id = host.pod(&SandboxSpec {
+        containers: vec![container("app", "one"), container("db", "rootfs-2")],
+        ..spec()
+    });
+    for container in ["app", "db"] {
+        let root = host.sh_in(&id, container, "grep ' / / ' /proc/self/mountinfo");
+        assert!(root.contains(" - overlay "), "{container}: {root}");
+        // The image's own files and the pod's mount points are there.
+        host.sh_in(
+            &id,
+            container,
+            "[ -x /bin/sh ] && [ -d /proc/1 ] && [ -e /etc/hosts ]",
+        );
+    }
+}
+
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn localhost_resolves_inside() {

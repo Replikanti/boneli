@@ -26,7 +26,7 @@ use boneli_app::{
 use boneli_sys::seccomp::Denials;
 use boneli_sys::{
     Anchor, AnchorSpec, Cgroup, Child, CpuMax, End, ExecSpec, Families, Hostname, Ids, InsidePath,
-    IoLimits, Mount, Parent, Root, Stdio, Stream,
+    Mount, Parent, Root, Stdio, Stream,
 };
 use boneli_workspace::{DEFAULT_MAX_NODES, Metadata, materialize};
 
@@ -314,6 +314,18 @@ pub(crate) fn mounts(c: &ContainerMounts<'_>) -> Result<(Vec<Mount>, usize), bon
     Ok((out, fill_at))
 }
 
+/// The layers of a container's root, bottom first: the image's and the
+/// pod's own on top. So a root always has two at least and is an overlay,
+/// whose root is an inode of its own: the Landlock rule of every program is
+/// on that inode, where on a root of one layer, a bind of a host directory,
+/// it would name the host's directory and every host file beneath it
+/// (ADR-047, known limits).
+fn root_layers(image: Vec<PathBuf>, top: PathBuf) -> Vec<PathBuf> {
+    let mut layers = image;
+    layers.push(top);
+    layers
+}
+
 /// A layer list of a lease, checked: the kernel resolves the paths without
 /// following a symlink, and an error there would name a setup step.
 fn check_layers(layers: &[PathBuf]) -> Result<(), String> {
@@ -380,8 +392,6 @@ impl Builder<'_> {
                 quota_us: u64::from(spec.limits.cpu_millis) * 100,
                 period_us: 100_000,
             },
-            // ADR-042, D4: a limit on a task is a limit on the host.
-            io: IoLimits::none(),
         };
         let cgroup = Cgroup::create(self.parent, &self.cgroup, &limits)
             .map_err(|e| format!("the pod's cgroup: {e}"))?;
@@ -398,8 +408,7 @@ impl Builder<'_> {
                 brokers: &spec.brokers,
             })
             .map_err(sys)?;
-            let mut layers = layers;
-            layers.push(dir.join("top"));
+            let layers = root_layers(layers, dir.join("top"));
             let anchor = AnchorSpec {
                 ids,
                 root: Root {
@@ -1102,6 +1111,19 @@ mod tests {
             targets(&other[fill_at..]),
             ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
         );
+    }
+
+    #[test]
+    fn container_roots_have_two_layers_at_least() {
+        let top = PathBuf::from("/pods/1/c0/top");
+        for image in [
+            vec![PathBuf::from("/usr")],
+            vec![PathBuf::from("/a"), PathBuf::from("/b")],
+        ] {
+            let layers = root_layers(image.clone(), top.clone());
+            assert_eq!(layers.len(), image.len() + 1);
+            assert_eq!(layers.last(), Some(&top), "the pod's own on top");
+        }
     }
 
     #[test]

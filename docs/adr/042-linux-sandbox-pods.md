@@ -756,6 +756,25 @@ whose leg runs boneli-sys's host suite with the anchor tests; the kernels
 between stay unswept, as ADR-007 says. The adapter's own suite joins that
 leg in part 7.
 
+**No program runs the runner's binary** (ADR-047, from review run 1 of
+part 6). Until its `execve` a program is a clone of the runner, so a
+program path, a symlink, a `#!` line or an ELF interpreter that names
+`/proc/self/exe` made the runner's binary the program, through the host's
+writable mount (the class of CVE-2019-5736). Every program now runs in a
+Landlock domain that allows execution beneath its root only; the pod's
+cases are refused with EACCES, an exec `Failed` and a start without a
+service, in each container, as root and as a user, and the host binary
+keeps its mode and times (`the_runners_binary_never_runs`). A debugger
+inside one program, and renames and links across directories, work as
+before (`a_debugger_works_inside_one_exec`,
+`renames_and_links_across_directories`). ADR-047's known limits hold for
+pods as they are: a host interpreter registered in binfmt_misc with the
+flag `F` still runs for files of its magic (the runner's view of the
+host, not the pod's choice); a pod has no root of one layer (D7); and no
+process of a pod with the runner's `exe_file` shares a PID namespace with
+a program: anchors and first stages are in PID namespaces of their own,
+and the second stage is the program itself.
+
 ### D4. Writable storage is tmpfs only (part 6)
 
 `/workspace` (the first container only: `workspace_bytes`, `nr_inodes` =
@@ -1128,7 +1147,16 @@ what a symlink there leads to, and the tree behind the link would go
 
 Each container's root gets a generated top layer: the mount points, so an
 image needs none of them, and empty `etc/hosts`, `etc/hostname` and
-`etc/resolv.conf`. With it the root is always an overlay, so an image has
+`etc/resolv.conf`. With it the root is always an overlay, never the bind
+of one directory that `boneli-sys` makes of a root of one layer. That
+matters for ADR-047 (a requirement on #8 from it): every program runs in a
+Landlock domain that allows execution only beneath its root, and the root
+of a bind is a host directory, beneath which every host file would be
+allowed, the runner's binary through `/proc/self/exe` included where it
+lies there. An overlay's root is an inode of its own
+(`container_roots_have_two_layers_at_least`,
+`roots_are_overlays_of_two_layers_at_least`, also for an image of one
+layer). So an image has
 at most 162 layers (ADR-007 D7's 163 minus one; ADR-025's `MAX_LAYERS` of
 128 fits); more, or none, is refused before anything is mounted, and so is
 a layer path that is relative or has a symlink, with its index

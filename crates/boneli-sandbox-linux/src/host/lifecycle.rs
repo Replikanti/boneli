@@ -643,3 +643,50 @@ fn tmpfs_modes_inside() {
         assert_eq!(writable, "/dev/shm /tmp /workspace ");
     }
 }
+
+/// The disk the root file system is on, as `major:minor`, from
+/// `/proc/self/mountinfo` and, for a partition, its disk in `/sys`.
+fn root_disk() -> String {
+    let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
+    let device = info
+        .lines()
+        .find_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            (f.get(4) == Some(&"/")).then(|| f[2].to_string())
+        })
+        .expect("a mount at /");
+    let sys = PathBuf::from(format!("/sys/dev/block/{device}"));
+    if sys.join("partition").exists() {
+        let disk = sys.canonicalize().expect("resolve").join("../dev");
+        fs::read_to_string(disk)
+            .expect("the disk's dev")
+            .trim()
+            .to_string()
+    } else {
+        device
+    }
+}
+
+/// A pod is not created under a cgroup with an `io.max` limit, which would
+/// let it hold the host's `fsync` (ADR-046): `create` is `Failed` with
+/// `boneli-sys`'s remedy, the systemd properties to remove.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn no_pod_under_an_io_limit() {
+    if !isolated("host::lifecycle::no_pod_under_an_io_limit") {
+        return;
+    }
+    let host = Host::new("io-limit");
+    let parent = parent();
+    let io = parent.path().join("io.max");
+    let disk = root_disk();
+    fs::write(&io, format!("{disk} rbps=1000000000")).expect("set io.max");
+    let why = detail(host.adapter.create(&spec()));
+    fs::write(&io, format!("{disk} rbps=max")).expect("lift io.max");
+    assert!(
+        why.contains("io.max") && why.contains("IOReadBandwidthMax="),
+        "{why}"
+    );
+    assert_eq!(host.pod_dirs(), 0);
+    host.pod(&spec());
+}

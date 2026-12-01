@@ -1226,7 +1226,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for `destroy` and `service_refusals`. `destroy` ends a running command
   instead of waiting for it. A pod slow to die is kept and ended by a later
   call. Standard descriptors are pipes or the container's own `/dev/null`,
-  never a file of the host, and a pod has no `io.max`. `LinuxSandbox::new` sets the runner's own
+  never a file of the host, and a pod has no `io.max`. Every container root
+  has the pod's own layer on top, so it is an overlay and the Landlock
+  domain of ADR-047 allows execution beneath the container's root only. `LinuxSandbox::new` sets the runner's own
   `memory.swap.max` to 0 and refuses to start where it cannot, with the
   reported override `allow_runner_swap`. Host tests run the port's
   contract suite on it, and CI runs them on both architectures; the
@@ -1558,9 +1560,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   starts a program that cannot be started (fixture field `unstartable`,
   regression mutant `ListsUnexecutedStarts`) and requires the fixture's
   `end` command, where it ran, to end with `Code(0)`.
+- `boneli-sys` (part 1 of #162, ADR-046 proposed): no sandbox has an
+  `io.max` limit, and none runs under one. What a sandbox queues under such
+  a limit keeps its file system locks for size / rate, and through them
+  every `fsync` of the host: measured 11 to 25 s on ext4 under a read limit
+  alone. Removed: `Limits::io`, `IoLimits`, `IoMax`, `DeviceNumber`,
+  `block_device_of`, `Error::NoBlockDevice` and
+  `Error::MultiDeviceFilesystem`. `Parent::open`,
+  `Parent::vacate_and_delegate` and `Cgroup::create` refuse a parent that
+  has an `io.max` limit on it or on any cgroup above it
+  (`Error::AncestorIoLimit`, which names the cgroup and the systemd
+  properties to remove), fail when a cgroup on the way cannot be checked
+  (`Error::IoLimitUnknown`), and refuse a path on a cgroup2 mount that shows
+  only a part of the hierarchy (`Error::PartialCgroupMount`).
+  `Cgroup::destroy` lifts `cpu.max` only. The host tests that set an
+  `io.max` limit and measured or lifted it are gone;
+  `buffered_writes_at_floor_are_not_killed` takes over the statistics
+  keeper's floor (64 MiB), without a limit.
 
 ### Fixed
 
+- `boneli-sys` (ADR-046 D7): `Parent::vacate_and_delegate` retries EBUSY
+  every millisecond for up to 1 s, not 3 times at once. An exiting thread of
+  a moved process keeps the cgroup busy for up to 3 ms, so 1.5 % of the
+  boneli-oci host test runs on arm64 failed.
 - `boneli-sys` host tests (#151): `destroy_lifts_cpu_throttle` no longer
   throttles its own setup and fails with `SetupTimeout` on a loaded host.
   Its cgroup starts at a quota its tasks cannot reach; the test asserts
@@ -1598,6 +1621,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the order of events at the peer instead of by wall-clock bounds, and an
   attempt whose connection and handshake used the deadline up is repeated
   with twice the deadline, up to 6 attempts.
+- `boneli-sys` (an extra part of #8, ADR-047): a program is never the
+  runner's own binary (known limits in the ADR: a root of exactly one
+  layer that holds it; a host interpreter of a binfmt_misc entry with the
+  flag `F` still runs). The child puts every program, through `spawn` and
+  `Anchor::exec`, into a Landlock domain that allows execution, and renames
+  and links into another directory, beneath its root only
+  (`Step::ExecDomain`, `exec-domain`); any failure fails the spawn. Until
+  its `execve` the child is a clone of the runner, so a program path, a
+  `#!` line or an ELF interpreter could name the runner's binary. Anchors
+  have no domain. No new host requirement: Landlock ABI 2 was required
+  already. `AccessFs::REFER` is new.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed

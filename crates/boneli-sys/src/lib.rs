@@ -19,6 +19,9 @@
 //! joined to it, each PID 1 of a PID namespace of its own (ADR-042, D3);
 //! the runner is the parent of all of them, so nothing else in its
 //! process may reap with `waitpid(-1)` or ignore `SIGCHLD`.
+//! Every program runs in a Landlock domain that allows execution beneath
+//! its root only, so it is never the runner's own binary unless that root
+//! is a single layer which holds it (ADR-047, known limits).
 //! [`Child::collect`] runs a command to its end within a wall and an output
 //! limit (ADR-042, D8). It applies
 //! Landlock to the calling process ([`Ruleset`], ADR-007 D10), and it
@@ -60,10 +63,7 @@ mod spawn;
 mod thread;
 
 pub use anchor::{Anchor, AnchorSpec, ExecSpec, Families, Fill};
-pub use cgroup::{
-    Cgroup, CpuMax, DeviceNumber, Frozen, IoLimits, IoMax, Limits, OomKills, Parent,
-    block_device_of, leaked_cgroups,
-};
+pub use cgroup::{Cgroup, CpuMax, Frozen, Limits, OomKills, Parent, leaked_cgroups};
 pub use child::Step;
 pub use collect::{Collected, End, Stream};
 pub use error::{Error, ListenerError, ProtocolError, Result};

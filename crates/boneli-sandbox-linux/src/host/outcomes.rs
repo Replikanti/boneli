@@ -399,3 +399,109 @@ fn hostile_comm_is_escaped() {
     let comm = out.refusals.entries[0].comm.clone().expect("a comm");
     assert_eq!(comm, "a\\x0ab\\x1b[31m\\xe2\\x80\\xae");
 }
+
+/// The host's binary behind this process, which the pod's programs are
+/// clones of until their `execve`: its mode and times. A change of an
+/// attribute changes its ctime too.
+fn host_binary() -> (u32, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(std::env::current_exe().expect("current_exe")).expect("stat");
+    (
+        m.mode(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+/// A program, a symlink or a `#!` line that names `/proc/self/exe` would run
+/// the runner's own binary, through the host's mount (review run 1 of part
+/// 6, the class of CVE-2019-5736). Every program runs in a Landlock domain
+/// that allows execution beneath its root only (ADR-047): an exec of any of
+/// them is `Failed` and a start starts nothing, in each container, as root
+/// and as a user, and the host binary is as it was.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn the_runners_binary_never_runs() {
+    let _runs = shared();
+    let host = Host::new("own-binary");
+    let before = host_binary();
+    for user in [0, 1000] {
+        let id = host.pod(&SandboxSpec { user, ..two() });
+        for (container, dir) in [("app", "/workspace"), ("db", "/tmp")] {
+            host.sh_in(
+                &id,
+                container,
+                &format!(
+                    "ln -s /proc/self/exe {dir}/run && printf '#!/proc/self/exe\\n' > {dir}/s.sh && \
+                     chmod 755 {dir}/s.sh && ln -s /proc/1/exe {dir}/one"
+                ),
+            );
+            for program in [
+                String::from("/proc/self/exe"),
+                format!("{dir}/run"),
+                format!("{dir}/s.sh"),
+                format!("{dir}/one"),
+            ] {
+                // The reviewer's repro preloads a library into what runs.
+                let mut command = command(&program, &[]);
+                command.container = name(container);
+                command
+                    .environment
+                    .push((String::from("LD_PRELOAD"), format!("{dir}/e.so")));
+                let why = detail(host.adapter.exec(&id, &command, &limits()));
+                assert!(why.contains("Permission denied"), "{program}: {why}");
+                let why = detail(host.adapter.start(&id, &command));
+                assert!(why.contains("Permission denied"), "{program}: {why}");
+            }
+        }
+        // Neither failed the sandbox, and no service was started.
+        assert_eq!(host.adapter.service_refusals(&id), Ok(vec![]));
+        host.sh(&id, ":");
+        host.adapter.destroy(&id).expect("destroy");
+    }
+    assert_eq!(host_binary(), before, "the host binary is unchanged");
+}
+
+/// A debugger inside one program works as without the domain: a child of it
+/// is traced, its memory read (ADR-047; ADR-042 D3).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_debugger_works_inside_one_exec() {
+    let _runs = shared();
+    let host = Host::new("debugger");
+    let id = host.pod(&spec());
+    // PTRACE_ATTACH, then PTRACE_PEEKDATA through /proc/<pid>/mem, then
+    // PTRACE_DETACH; the call numbers are the architecture's.
+    let script = "my $nr = { x86_64 => 101, aarch64 => 117 }->{(POSIX::uname())[4]} // die; \
+        my $pid = fork() // die; if (!$pid) { sleep 30; exit 0; } \
+        syscall($nr, 16, $pid, 0, 0) == 0 or die \"attach: $!\"; waitpid($pid, 0); \
+        open(my $m, '<', \"/proc/$pid/mem\") or die \"mem: $!\"; \
+        syscall($nr, 17, $pid, 0, 0) == 0 or die \"detach: $!\"; kill 9, $pid; print 'traced';";
+    let out = host.run(&id, &command("/usr/bin/perl", &["-MPOSIX", "-e", script]));
+    assert_eq!(
+        (out.status, out.stdout.as_slice()),
+        (ExitStatus::Code(0), &b"traced"[..]),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Renames and hard links across directories work as without the domain,
+/// which handles them so as not to refuse them (ADR-047); between two file
+/// systems the kernel refuses them as always, and `mv` copies instead.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn renames_and_links_across_directories() {
+    let _runs = shared();
+    let host = Host::new("renames");
+    let id = host.pod(&spec());
+    host.sh(
+        &id,
+        "mkdir -p a b /tmp/a /tmp/b && echo x > a/f && mv a/f b/f && ln b/f a/g && \
+         mkdir a/d && mv a/d b/d && echo y > /tmp/a/f && mv /tmp/a/f /tmp/b/f && \
+         ln /tmp/b/f /tmp/a/g && ! ln /tmp/b/f a/h 2>/dev/null && mv /tmp/b/f a/h && \
+         [ \"$(cat a/g a/h)\" = \"$(printf 'x\\ny')\" ] && [ -d b/d ]",
+    );
+}

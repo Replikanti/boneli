@@ -3,15 +3,15 @@
 //! sandbox's cgroup, and cleanup.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use boneli_sys::{
-    Cgroup, CpuMax, Error, ExitStatus, IoLimits, IoMax, KeeperReport, Limits, Mount, OomKills,
-    Parent, Root, STATS_KEEPER_PERIOD, Spec, Stdio, Step, block_device_of, spawn,
+    Cgroup, CpuMax, Error, ExitStatus, KeeperReport, Limits, Mount, OomKills, Parent, Root,
+    STATS_KEEPER_PERIOD, Spec, Stdio, Step, spawn,
 };
 
-use crate::support::cgroup::{self, keyed, read};
+use crate::support::cgroup::{self, highest_wbytes, highest_wbytes_of, keyed, read};
 use crate::support::rootfs::{Fixture, inside};
 use crate::support::{self, dev_null, ids, report, run_probe_in, wait_bounded};
 
@@ -42,7 +42,7 @@ fn spec<'a>(root: Root, cgroup: &'a Cgroup, program: &str, args: &[&str]) -> Spe
     }
 }
 
-fn limits(memory_max: u64, pids_max: u64, cpu: (u64, u64), io: IoLimits) -> Limits {
+fn limits(memory_max: u64, pids_max: u64, cpu: (u64, u64)) -> Limits {
     Limits {
         memory_max,
         memory_swap_max: 0,
@@ -51,7 +51,6 @@ fn limits(memory_max: u64, pids_max: u64, cpu: (u64, u64), io: IoLimits) -> Limi
             quota_us: cpu.0,
             period_us: cpu.1,
         },
-        io,
     }
 }
 
@@ -64,51 +63,18 @@ fn populated(cg: &Cgroup) -> u64 {
 fn limit_files_render_and_read_back() {
     // 33554433 is one byte over 32 MiB: the kernel rounds memory limits
     // down to a page, and create's read-back accepts exactly that.
-    let cg = cgroup::create(
-        "render",
-        &limits(33_554_433, 7, (50_000, 100_000), IoLimits::none()),
-    );
+    let cg = cgroup::create("render", &limits(33_554_433, 7, (50_000, 100_000)));
     assert_eq!(read(&cg, "memory.max").trim(), "33554432");
     assert_eq!(read(&cg, "cpu.max").trim(), "50000 100000");
     assert_eq!(read(&cg, "pids.max").trim(), "7");
-    cg.destroy().expect("destroy");
-    // The IO line, on the device behind the target dir, in the kernel's
-    // own rendering (unset fields are `max`).
-    let tree = crate::support::rootfs::Tree::new("render-io");
-    let dev = block_device_of(tree.path()).expect("a block device behind the target dir");
-    let io = IoLimits::new(vec![IoMax {
-        dev,
-        rbps: None,
-        wbps: Some(4_194_304),
-        riops: None,
-        wiops: None,
-    }])
-    .expect("one device");
-    let cg = cgroup::create("render-io", &limits(64 << 20, 8, (100_000, 100_000), io));
-    assert_eq!(
-        read(&cg, "io.max").trim(),
-        format!(
-            "{}:{} rbps=max wbps=4194304 riops=max wiops=max",
-            dev.major, dev.minor
-        )
-    );
+    assert_eq!(read(&cg, "io.max"), "", "no IO limit (ADR-046)");
     cg.destroy().expect("destroy");
 }
 
 #[test]
 #[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces"]
 fn limits_written_before_entry() {
-    let tree = crate::support::rootfs::Tree::new("before-entry");
-    let dev = block_device_of(tree.path()).expect("a block device behind the target dir");
-    let io = IoLimits::new(vec![IoMax {
-        dev,
-        rbps: Some(10_485_760),
-        wbps: Some(5_242_880),
-        riops: None,
-        wiops: Some(1000),
-    }])
-    .expect("one device");
-    let mut l = limits(48 << 20, 17, (30_000, 60_000), io);
+    let mut l = limits(48 << 20, 17, (30_000, 60_000));
     l.memory_swap_max = 1 << 20;
     let cg = cgroup::create("before-entry", &l);
     // Nothing has entered yet, and every limit is already in place.
@@ -124,13 +90,7 @@ fn limits_written_before_entry() {
     assert_eq!(read(&cg, "cgroup.max.depth").trim(), "0");
     assert_eq!(read(&cg, "pids.max").trim(), "17");
     assert_eq!(read(&cg, "cpu.max").trim(), "30000 60000");
-    assert_eq!(
-        read(&cg, "io.max").trim(),
-        format!(
-            "{}:{} rbps=10485760 wbps=5242880 riops=max wiops=1000",
-            dev.major, dev.minor
-        )
-    );
+    assert_eq!(read(&cg, "io.max"), "", "no IO limit (ADR-046)");
     // And the workload starts inside them: the probe reads its own view.
     let fixture = Fixture::new("before-entry");
     let p = run_probe_in(
@@ -157,7 +117,7 @@ fn memory_limit_kills_whole_group() {
     // that touches 64 MiB (twice the limit) one byte per page and waits.
     // With memory.oom.group the OOM kill takes PID 1 too; without it only
     // the child would die and PID 1 would exit 0.
-    let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
+    let mut l = limits(32 << 20, 16, (100_000, 100_000));
     l.memory_swap_max = 0;
     let cg = cgroup::create("oom", &l);
     let fixture = Fixture::new("oom");
@@ -186,7 +146,7 @@ fn memory_limit_kills_whole_group() {
 #[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
 fn oom_count_survives_chmod() {
     use std::os::unix::fs::PermissionsExt;
-    let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
+    let mut l = limits(32 << 20, 16, (100_000, 100_000));
     l.memory_swap_max = 0;
     let cg = cgroup::create("oom-count", &l);
     let none = OomKills {
@@ -232,7 +192,7 @@ fn oom_count_survives_chmod() {
 #[test]
 #[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
 fn oom_kill_without_the_group_is_seen() {
-    let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
+    let mut l = limits(32 << 20, 16, (100_000, 100_000));
     l.memory_swap_max = 0;
     let cg = cgroup::create("oom-no-group", &l);
     let before = cg.oom_kills().expect("read the counts");
@@ -257,10 +217,7 @@ fn oom_kill_without_the_group_is_seen() {
 #[test]
 #[ignore = "host: cgroup v2 delegation (pids), user namespaces"]
 fn pids_limit_exact() {
-    let cg = cgroup::create(
-        "pids",
-        &limits(256 << 20, 8, (100_000, 100_000), IoLimits::none()),
-    );
+    let cg = cgroup::create("pids", &limits(256 << 20, 8, (100_000, 100_000)));
     let fixture = Fixture::new("pids");
     let p = run_probe_in("pids", ids(0, 0), &[], fixture.root(), &cg);
     p.assert_ok();
@@ -294,10 +251,7 @@ fn cpu_limit_throttles() {
     // attempts fail with that reason, never pass. Any other run decides.
     // The run excludes the other sandbox runs of this binary.
     let _alone = support::exclusive();
-    let cg = cgroup::create(
-        "cpu",
-        &limits(256 << 20, 16, (50_000, 100_000), IoLimits::none()),
-    );
+    let cg = cgroup::create("cpu", &limits(256 << 20, 16, (50_000, 100_000)));
     let fixture = Fixture::new("cpu");
     let mut starved = Vec::new();
     for attempt in 1..=CPU_ATTEMPTS {
@@ -380,191 +334,128 @@ fn cpu_verdicts() {
 }
 
 #[test]
-#[ignore = "host: cgroup v2 delegation (io), a block device behind the target dir; timing"]
-fn io_limit_throttles_writes() {
-    // wbps 4 MiB/s; the probe writes 8 MiB to /workspace. 8 MiB / 4 MiB/s
-    // = 2.0 s; one 100 ms throttle slice (0.4 MiB) may pass early, leaving
-    // 1.9 s; 1.5 s leaves 0.4 s for timer granularity. The run excludes
-    // the other sandbox runs of this binary.
+#[ignore = "host: cgroup v2 delegation (memory), a block device behind the target dir"]
+fn buffered_writes_at_floor_are_not_killed() {
+    // The keeper's floor F = 64 MiB, the smallest memory.max its period
+    // protects (ADR-007 D8), 2F written, retried like the test below.
     let _alone = support::exclusive();
-    let fixture = Fixture::new("io");
-    let dev = block_device_of(&fixture.workspace).unwrap_or_else(|e| {
-        panic!(
-            "io_limit_throttles_writes needs a block device behind {}: {e}",
-            fixture.workspace.display()
-        )
+    buffered_assert_retrying("buffered_writes_at_floor_are_not_killed", || {
+        buffered_case(KEEPER_FLOOR, 2 * KEEPER_FLOOR)
     });
-    let io = IoLimits::new(vec![IoMax {
-        dev,
-        rbps: None,
-        wbps: Some(4_194_304),
-        riops: None,
-        wiops: None,
-    }])
-    .expect("one device");
-    let cg = cgroup::create("io", &limits(256 << 20, 16, (100_000, 100_000), io));
-    let p = run_probe_in(
-        "io-write",
-        ids(0, 0),
-        &[
-            ("BONELI_PROBE_FILE", "/workspace/io-test"),
-            ("BONELI_PROBE_SIZE", "8388608"),
-        ],
-        fixture.root(),
-        &cg,
-    );
-    p.assert_ok();
-    let ms: u64 = p.get("elapsed_ms").parse().expect("elapsed_ms");
-    let stat = read(&cg, "io.stat");
-    let key = format!("{}:{} ", dev.major, dev.minor);
-    let line = stat
-        .lines()
-        .find(|l| l.starts_with(&key))
-        .unwrap_or_else(|| panic!("no io.stat line for {key}: {stat:?}"));
-    let wbytes: u64 = line
-        .split_whitespace()
-        .find_map(|f| f.strip_prefix("wbytes="))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| panic!("no wbytes in {line:?}"));
-    report(&format!(
-        "io_limit_throttles_writes: {ms} ms for 8 MiB (bound 1500, margin {} ms), direct={}, wbytes {wbytes}",
-        ms as i64 - 1500,
-        p.get("direct")
-    ));
-    assert!(ms >= 1500, "{}", p.raw);
-    assert!(wbytes >= 8_388_608, "{line}");
-    // The keeper cost report asserts the opposite through this reader; here
-    // it has to see the bytes.
-    let highest = crate::keeper::highest_wbytes_of(&cg);
-    assert!(highest >= 8_388_608, "{highest}: {stat:?}");
-    cg.destroy().expect("destroy");
-}
-
-#[test]
-#[ignore = "host: cgroup v2 delegation (io, memory), a block device behind the target dir; timing"]
-fn io_limit_holds_buffered_writes() {
-    // A buffered write is limited at its writeback, not in write(2)
-    // (#52). The probe writes S = 512 MiB without O_DIRECT and without a
-    // sync in its loop into a cgroup with memory.max M = 256 MiB and wbps
-    // W = 32 MiB/s. Without the sandbox's statistics keeper the 7.0
-    // kernels of CI OOM-killed it in 53 of 54 runs, because dirty
-    // throttling judged it by stale memcg statistics (#54, ADR-007 D8).
-    // With it the writer is slowed: at the loop's end at most M of the
-    // file waits in the page cache, so at least S - M passed the throttle
-    // (loop >= 8,000 - 500 ms), and the whole S passed it by the end of
-    // the final fdatasync (elapsed >= 16,000 - 500 ms); buffered_bounds.
-    let _alone = support::exclusive();
-    let f = buffered_case(
-        "io_limit_holds_buffered_writes",
-        IO_BUF_MEMORY_MAX,
-        Some(IO_BUF_WBPS),
-        IO_BUF_SIZE,
-    );
-    buffered_assert("io_limit_holds_buffered_writes", &f);
-}
-
-#[test]
-#[ignore = "host: cgroup v2 delegation (io, memory), a block device behind the target dir; timing"]
-fn io_limit_holds_buffered_writes_at_floor() {
-    // The same at the keeper's floor F = 64 MiB, the smallest memory.max
-    // its period protects (ADR-007 D8): wbps F / 8 s = 8 MiB/s, 2F
-    // written, so the bounds are the same 7,500 and 15,500 ms. Without
-    // the keeper this size was OOM-killed in every CI run and on the dev
-    // host (#54, K0 in M2a, the trace round and M3).
-    let _alone = support::exclusive();
-    let f = buffered_case(
-        "io_limit_holds_buffered_writes_at_floor",
-        KEEPER_FLOOR,
-        Some(KEEPER_FLOOR / 8),
-        2 * KEEPER_FLOOR,
-    );
-    buffered_assert("io_limit_holds_buffered_writes_at_floor", &f);
 }
 
 #[test]
 #[ignore = "host: cgroup v2 delegation (memory), a block device behind the target dir"]
 fn buffered_writes_without_io_max_are_not_killed() {
-    // 256 MiB, no io.max, 512 MiB buffered: the keeper protects every
-    // sandbox, not only those with a write limit (#54, STOP 1 decision 2).
-    // Without reads the 7.0 kernels of CI killed it in 47 of 54 runs (M1,
-    // N0). No time bound: nothing limits the rate.
-    // Without a rate the write can drain before the loop's statistics are
-    // read, which makes a run inconclusive ([`buffered_inconclusive`]), so
-    // it is retried with a fresh cgroup and keeper (#142).
+    // 256 MiB, 512 MiB buffered. The probe writes without a sync in its
+    // loop, so only the kernel writes the data back. Without reads of
+    // memory.stat the 7.0 kernels of CI killed it in 47 of 54 runs, because
+    // dirty throttling judged it by stale memcg statistics (#54, ADR-007
+    // D8: M1, N0); the sandbox's statistics keeper keeps them fresh. The
+    // name is from when a sandbox could have an io.max limit (ADR-007 cites
+    // it); none has now (ADR-046). Nothing limits the rate, so there is no
+    // time bound, and the write can drain before the loop's statistics are
+    // read, which makes a run inconclusive ([`buffered_inconclusive`]); it
+    // is then retried with a fresh cgroup and keeper (#142).
     let _alone = support::exclusive();
     buffered_assert_retrying("buffered_writes_without_io_max_are_not_killed", || {
-        buffered_case(
-            "buffered_writes_without_io_max_are_not_killed",
-            IO_BUF_MEMORY_MAX,
-            None,
-            IO_BUF_SIZE,
-        )
+        buffered_case(IO_BUF_MEMORY_MAX, IO_BUF_SIZE)
     });
 }
 
-/// What `io_limit_holds_buffered_writes` writes: 512 MiB.
+/// What `buffered_writes_without_io_max_are_not_killed` writes: 512 MiB.
 const IO_BUF_SIZE: u64 = 512 << 20;
 /// Its `memory.max`: 256 MiB, the harness's `MEMORY_MAX`.
 const IO_BUF_MEMORY_MAX: u64 = 256 << 20;
-/// Its `wbps`: 32 MiB/s, so the run takes about 16 s.
-const IO_BUF_WBPS: u64 = 32 << 20;
 /// The smallest `memory.max` the statistics keeper protects (ADR-007 D8,
 /// #54 M3, rule R-S1).
 const KEEPER_FLOOR: u64 = 64 << 20;
-/// One 100 ms throttle slice plus 400 ms of timer and scheduling slack.
-const IO_BUF_SLACK_MS: u64 = 500;
-/// Hang bound of the buffered writer: about 7 times its 17 s run.
+/// Hang bound of the buffered writer: more than 20 times its slowest
+/// measured run (5 s, [`BUFFERED_ATTEMPTS`]).
 const IO_BUF_HANG: Duration = Duration::from_secs(120);
 
-/// Runs the buffered writer in a cgroup with `memory_max` and, if set,
-/// `wbps` on the workspace's device, and gathers the facts.
-fn buffered_case(name: &str, memory_max: u64, wbps: Option<u64>, size: u64) -> BufferedFacts {
+/// Whether files in `dir` are written back to a disk, else why not: on
+/// tmpfs they are memory the sandbox is charged for, and the writer is
+/// OOM-killed whatever the keeper does.
+fn on_a_disk(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .dev();
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).expect("no NUL");
+    // SAFETY: c is NUL-terminated and st is storage for one statfs.
+    let rc = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("statfs {}: {e}", dir.display()));
+    }
+    // SAFETY: statfs succeeded, so it filled st.
+    let magic = unsafe { st.assume_init() }.f_type as u64;
+    if disk_backed(libc::major(dev), magic) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is on device {}:{} with file system type {magic:#x}",
+            dir.display(),
+            libc::major(dev),
+            libc::minor(dev)
+        ))
+    }
+}
+
+/// `BTRFS_SUPER_MAGIC`, `include/uapi/linux/magic.h`.
+const BTRFS_MAGIC: u64 = 0x9123_683E;
+
+/// A file system on a block device has that device's number; one with an
+/// anonymous number (major 0) is on none, btrfs excepted.
+fn disk_backed(major: u32, magic: u64) -> bool {
+    major != 0 || magic == BTRFS_MAGIC
+}
+
+#[test]
+fn buffered_tests_need_a_disk() {
+    const TMPFS: u64 = 0x0102_1994;
+    const EXT4: u64 = 0xEF53;
+    assert!(disk_backed(8, EXT4));
+    assert!(disk_backed(259, EXT4));
+    assert!(disk_backed(0, BTRFS_MAGIC));
+    assert!(!disk_backed(0, TMPFS));
+    assert!(!disk_backed(0, EXT4));
+    // procfs is on no disk anywhere.
+    let why = on_a_disk(Path::new("/proc/self")).expect_err("no disk");
+    assert!(why.contains("/proc/self is on device 0:"), "{why}");
+    assert!(why.contains("file system type 0x9fa0"), "{why}");
+    assert!(on_a_disk(Path::new("/no-such-dir")).is_err());
+}
+
+/// Runs the buffered writer in a cgroup with `memory_max` and gathers the
+/// facts.
+fn buffered_case(memory_max: u64, size: u64) -> BufferedFacts {
     let fixture = Fixture::new("io-buffered");
-    let dev = block_device_of(&fixture.workspace).unwrap_or_else(|e| {
-        panic!(
-            "{name} needs a block device behind {}: {e}",
-            fixture.workspace.display()
-        )
-    });
-    let io = match wbps {
-        Some(w) => IoLimits::new(vec![IoMax {
-            dev,
-            rbps: None,
-            wbps: Some(w),
-            riops: None,
-            wiops: None,
-        }])
-        .expect("one device"),
-        None => IoLimits::none(),
-    };
-    let cg = cgroup::create(
-        "io-buffered",
-        &limits(memory_max, 16, (100_000, 100_000), io),
-    );
+    if let Err(why) = on_a_disk(&fixture.workspace) {
+        panic!("the buffered write tests need a target directory on a disk: {why}");
+    }
+    let cg = cgroup::create("io-buffered", &limits(memory_max, 16, (100_000, 100_000)));
     let run = buffered_writer_run(&fixture, &cg, size);
     let events = read(&cg, "memory.events");
-    let stat = read(&cg, "io.stat");
     let f = buffered_facts(
         &run,
-        BufferedSetup {
-            dev: (dev.major, dev.minor),
-            size,
-            memory_max,
-            wbps: wbps.unwrap_or(0),
-        },
+        BufferedSetup { size, memory_max },
         keyed(&events, "oom_kill"),
         keyed(&events, "max"),
-        &stat,
+        &read(&cg, "io.stat"),
+        highest_wbytes_of(&cg),
     );
     let _ = cg.destroy();
     f
 }
 
-/// Attempts of `buffered_writes_without_io_max_are_not_killed` while its
-/// runs are inconclusive. Without `io.max` nothing slows the writeback, so
-/// the last MiB can drain between the loop's end and its statistics read
+/// Attempts of a buffered write test while its runs are inconclusive.
+/// Nothing slows the writeback, so the last MiB can drain between the loop's end and its statistics read
 /// (one run on the dev host left 1 MiB dirty, #142), which reads as
-/// [`BufferedHold::NotBuffered`]. 0 of 24 loaded runs were inconclusive,
+/// [`BufferedHold::NotBuffered`]. 0 of 24 loaded runs of
+/// `buffered_writes_without_io_max_are_not_killed` were inconclusive,
 /// so the chance per run is under 3 / 24 = 12.5 % (rule of three, 95 %),
 /// and five inconclusive runs in a row under 0.125^5, about 3 in 10^5.
 /// Five runs of 1.3 to 5 s stay far under [`IO_BUF_HANG`] each. The
@@ -609,13 +500,6 @@ fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) 
         "{name}: inconclusive in all {inconclusive} attempts: {}",
         buffered_failure(v, &f)
     );
-}
-
-/// Reports the facts and fails the test unless they are [`BufferedHold::Held`].
-fn buffered_assert(name: &str, f: &BufferedFacts) {
-    let v = buffered_verdict(f);
-    report(&format!("{name}: {v:?}: {}", buffered_text(f)));
-    assert!(v == BufferedHold::Held, "{}", buffered_failure(v, f));
 }
 
 /// One run of the buffered writer: its output, the keeper's report before
@@ -688,7 +572,6 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
         (support::probe::ACTION_VAR, "io-write"),
         ("BONELI_PROBE_FILE", "/workspace/buffered"),
         ("BONELI_PROBE_SIZE", size.as_str()),
-        ("BONELI_PROBE_DIRECT", "never"),
     ]
     .iter()
     .map(|(k, v)| (OsString::from(k), OsString::from(v)))
@@ -752,11 +635,8 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
 /// A buffered case's sizes.
 #[derive(Debug, Clone, Copy)]
 struct BufferedSetup {
-    dev: (u32, u32),
     size: u64,
     memory_max: u64,
-    /// 0: no `io.max` line.
-    wbps: u64,
 }
 
 /// What a buffered case measured.
@@ -776,6 +656,7 @@ struct BufferedFacts {
     loop_file_writeback: u64,
     /// The cgroup's `io.stat` after the run, every line.
     io_stat: String,
+    /// The most bytes any disk counted ([`highest_wbytes`]), after the run.
     wbytes: u64,
     keeper_before: KeeperReport,
     keeper_at_loop_end: Option<KeeperReport>,
@@ -791,13 +672,15 @@ struct BufferedFacts {
 }
 
 /// The facts from the probe's keys (a missing number reads 0, a missing
-/// time `None`), the keeper's reports and the cgroup's files.
+/// time `None`), the keeper's reports, the cgroup's files and the bytes
+/// written by the end.
 fn buffered_facts(
     run: &BufferedRun,
     setup: BufferedSetup,
     oom_kill: u64,
     max_events: u64,
     io_stat: &str,
+    wbytes: u64,
 ) -> BufferedFacts {
     let p = &run.probe;
     let time = |k: &str| p.values.get(k).and_then(|v| v.parse().ok());
@@ -818,11 +701,11 @@ fn buffered_facts(
         loop_ms: time("loop_ms"),
         elapsed_ms: time("elapsed_ms"),
         last_progress: p.values.get("progress").cloned(),
-        loop_wbytes: io_stat_wbytes(&loop_stat, setup.dev.0, setup.dev.1),
+        loop_wbytes: highest_wbytes(&loop_stat),
         loop_file_dirty: number("loop_file_dirty"),
         loop_file_writeback: number("loop_file_writeback"),
         io_stat: io_stat.to_string(),
-        wbytes: io_stat_wbytes(io_stat, setup.dev.0, setup.dev.1),
+        wbytes,
         keeper_before: run.keeper_before,
         keeper_at_loop_end: run.keeper_at_loop_end,
         keeper_after: run.keeper_after,
@@ -851,35 +734,18 @@ enum BufferedHold {
     /// The writer did not exit 0 or printed no `loop_start`, `loop_ms` or
     /// `elapsed_ms`.
     WriterFailed,
-    /// No dirty data at the loop's end, or the device had counted every
+    /// No dirty data at the loop's end, or a disk had counted every
     /// byte by then: not a buffered write. A buffered loop leaves at least
     /// its last write in the page cache when it ends; a loop that synced
     /// every write showed `file_writeback` 1 MiB in statistics read right
     /// after it (mutant MD, dev host), so dirty data alone does not tell.
     NotBuffered,
-    /// The loop or the whole write finished under its bound: io.max did
-    /// not hold.
-    Escaped,
-    /// The limited device did not see every byte.
+    /// No disk saw every byte.
     OffDevice,
     /// The keeper did not read at least once per 10 periods of the loop.
     KeeperIdle,
-    /// Slowed, not killed, every bound met.
+    /// Written through the page cache, not killed.
     Held,
-}
-
-/// The least loop time and the least whole-write time in ms that `wbps`
-/// allows: (S - M) and S over the rate, each minus [`IO_BUF_SLACK_MS`];
-/// (0, 0) without a rate. Floors, so it errs low.
-fn buffered_bounds_ms(size: u64, memory_max: u64, wbps: u64) -> (u64, u64) {
-    let over = |bytes: u64| {
-        bytes
-            .saturating_mul(1000)
-            .checked_div(wbps)
-            .unwrap_or(0)
-            .saturating_sub(IO_BUF_SLACK_MS)
-    };
-    (over(size.saturating_sub(memory_max)), over(size))
 }
 
 /// The keeper's reads from before the spawn to the loop's end, and the
@@ -946,19 +812,15 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
             BufferedHold::OomKilled
         };
     }
-    let (Some(loop_ms), Some(elapsed_ms), true, ExitStatus::Exited(0)) =
+    let (Some(_), Some(_), true, ExitStatus::Exited(0)) =
         (f.loop_ms, f.elapsed_ms, f.loop_start, f.status)
     else {
         return BufferedHold::WriterFailed;
     };
-    let (loop_bound, elapsed_bound) =
-        buffered_bounds_ms(f.setup.size, f.setup.memory_max, f.setup.wbps);
     let (done, need) = keeper_reads(f);
     if f.loop_file_dirty.saturating_add(f.loop_file_writeback) == 0 || f.loop_wbytes >= f.setup.size
     {
         BufferedHold::NotBuffered
-    } else if loop_ms < loop_bound || elapsed_ms < elapsed_bound {
-        BufferedHold::Escaped
     } else if f.wbytes < f.setup.size {
         BufferedHold::OffDevice
     } else if done < need {
@@ -983,21 +845,17 @@ fn keeper_text(r: Option<KeeperReport>) -> String {
 
 /// The facts of a buffered case, for its report line and every message.
 fn buffered_text(f: &BufferedFacts) -> String {
-    let (loop_bound, elapsed_bound) =
-        buffered_bounds_ms(f.setup.size, f.setup.memory_max, f.setup.wbps);
     let (done, need) = keeper_reads(f);
     let (run_done, run_need) = keeper_run_reads(f);
     format!(
-        "kernel {}, device {}:{}, status {:?}, oom_kill {}, memory.events max {}, \
-         loop_start {}, loop_ms {} (bound {loop_bound}), elapsed_ms {} (bound {elapsed_bound}), \
+        "kernel {}, status {:?}, oom_kill {}, memory.events max {}, \
+         loop_start {}, loop_ms {}, elapsed_ms {}, \
          last progress {}, loop wbytes {}, loop file_dirty {}, loop file_writeback {}, \
-         wbytes {} after fdatasync, io.stat [{}], size {}, memory.max {}, wbps {}, \
+         wbytes {} after fdatasync, io.stat [{}], size {}, memory.max {}, \
          keeper reads in the loop {done} (need {need}), in the run {run_done} (need {run_need}) \
          over run_ms {}, keeper before [{}], at the loop's end [{}], after the run [{}], \
          next read after the run {}, settled [{}], period {:?}",
         f.kernel,
-        f.setup.dev.0,
-        f.setup.dev.1,
         f.status,
         f.oom_kill,
         f.max_events,
@@ -1012,7 +870,6 @@ fn buffered_text(f: &BufferedFacts) -> String {
         f.io_stat.lines().collect::<Vec<_>>().join("; "),
         f.setup.size,
         f.setup.memory_max,
-        f.setup.wbps,
         f.run_ms,
         keeper_text(Some(f.keeper_before)),
         keeper_text(f.keeper_at_loop_end),
@@ -1032,8 +889,6 @@ fn resumed_text(ms: Option<u64>) -> String {
 }
 
 fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
-    let (loop_bound, elapsed_bound) =
-        buffered_bounds_ms(f.setup.size, f.setup.memory_max, f.setup.wbps);
     let why = match v {
         BufferedHold::KeeperFailed => format!(
             "the sandbox's memory statistics keeper failed (errno {}), so nothing kept the \
@@ -1073,23 +928,15 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
         }
         BufferedHold::WriterFailed => "the buffered writer failed".to_string(),
         BufferedHold::NotBuffered => format!(
-            "the write loop left no dirty data, or the workspace's device had counted all {} bytes \
+            "the write loop left no dirty data, or a disk had counted all {} bytes \
              ({} by the loop's end), so it was not a buffered write and the test did not \
              cover the kernel's writeback",
             f.setup.size, f.loop_wbytes
         ),
-        BufferedHold::Escaped => format!(
-            "io.max did not hold the buffered write: the loop took {} ms (bound {loop_bound}) \
-             and the whole write {} ms (bound {elapsed_bound}) at wbps {} with memory.max {}",
-            opt_ms(f.loop_ms),
-            opt_ms(f.elapsed_ms),
-            f.setup.wbps,
-            f.setup.memory_max
-        ),
         BufferedHold::OffDevice => format!(
-            "the buffered bytes did not reach the limited device: wbytes {} on {}:{} after \
-             fdatasync, under the {} bytes written",
-            f.wbytes, f.setup.dev.0, f.setup.dev.1, f.setup.size
+            "the buffered bytes reached no disk: {} after fdatasync on the io.stat line with \
+             the most, under the {} bytes written",
+            f.wbytes, f.setup.size
         ),
         BufferedHold::KeeperIdle => {
             let (done, need) = keeper_reads(f);
@@ -1103,9 +950,9 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
     format!("{why}: {}", buffered_text(f))
 }
 
-/// A held run at 512 MiB, 256 MiB, 32 MiB/s with `loop_ms` (measured
-/// shape: M1's A3 runs); the run takes 200 ms more than the whole write,
-/// or 470 ms without a loop time.
+/// A held run at 512 MiB and 256 MiB with `loop_ms` (measured shape: M1's
+/// A3 runs); the run takes 200 ms more than the whole write, or 470 ms
+/// without a loop time.
 fn buffered_facts_for(loop_ms: Option<u64>) -> BufferedFacts {
     let run_ms = loop_ms.map_or(470, |l| l + 1_700);
     let keeper = |reads: u64| KeeperReport {
@@ -1118,10 +965,8 @@ fn buffered_facts_for(loop_ms: Option<u64>) -> BufferedFacts {
     };
     BufferedFacts {
         setup: BufferedSetup {
-            dev: (259, 0),
             size: IO_BUF_SIZE,
             memory_max: IO_BUF_MEMORY_MAX,
-            wbps: IO_BUF_WBPS,
         },
         kernel: "7.0.0-1019-azure".to_string(),
         status: ExitStatus::Exited(0),
@@ -1148,48 +993,9 @@ fn buffered_facts_for(loop_ms: Option<u64>) -> BufferedFacts {
 }
 
 #[test]
-fn buffered_bounds() {
-    // The three sizes of the keeper's measurement: M / 8 s, 2M written.
-    for m in [64u64 << 20, 128 << 20, 256 << 20] {
-        assert_eq!(buffered_bounds_ms(2 * m, m, m / 8), (7500, 15_500), "{m}");
-    }
-    // At F = 64 MiB, written out.
-    assert_eq!((134_217_728u64 - 67_108_864) * 1000 / 8_388_608 - 500, 7500);
-    assert_eq!(134_217_728u64 * 1000 / 8_388_608 - 500, 15_500);
-    assert_eq!(
-        buffered_bounds_ms(536_870_912, 268_435_456, 33_554_433),
-        (7499, 15_499)
-    );
-    // S <= M: no loop bound, saturating.
-    assert_eq!(
-        buffered_bounds_ms(268_435_456, 268_435_456, 33_554_432).0,
-        0
-    );
-    assert_eq!(buffered_bounds_ms(1, 268_435_456, 33_554_432), (0, 0));
-    // No rate: no bounds and no division by zero.
-    assert_eq!(buffered_bounds_ms(536_870_912, 268_435_456, 0), (0, 0));
-    assert_eq!(
-        buffered_bounds_ms(u64::MAX, 0, 1),
-        (18_446_744_073_709_551_115, 18_446_744_073_709_551_115)
-    );
-}
-
-#[test]
 fn buffered_verdicts() {
     let f = buffered_facts_for;
     assert_eq!(buffered_verdict(&f(Some(14_600))), BufferedHold::Held);
-    // The loop bound is inclusive.
-    let mut g = f(Some(7500));
-    g.elapsed_ms = Some(16_000);
-    assert_eq!(buffered_verdict(&g), BufferedHold::Held);
-    g.loop_ms = Some(7499);
-    assert_eq!(buffered_verdict(&g), BufferedHold::Escaped);
-    // The elapsed bound is inclusive.
-    let mut g = f(Some(14_000));
-    g.elapsed_ms = Some(15_500);
-    assert_eq!(buffered_verdict(&g), BufferedHold::Held);
-    g.elapsed_ms = Some(15_499);
-    assert_eq!(buffered_verdict(&g), BufferedHold::Escaped);
     // wbytes, inclusive.
     let mut g = f(Some(14_600));
     g.wbytes = 536_870_911;
@@ -1216,7 +1022,6 @@ fn buffered_verdicts() {
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
     // A 40 ms loop needs 1.
     let mut g = f(Some(40));
-    g.setup.wbps = 0;
     let mut at_end = g.keeper_before;
     g.keeper_at_loop_end = Some(at_end);
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
@@ -1228,8 +1033,8 @@ fn buffered_verdicts() {
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
 
     // Precedence: KeeperFailed > KeeperStalled > OomKilled > WriterFailed >
-    // NotBuffered > Escaped > OffDevice > KeeperIdle > Held, each over
-    // everything after.
+    // NotBuffered > OffDevice > KeeperIdle > Held, each over everything
+    // after.
     let mut all = f(None);
     all.status = ExitStatus::Signaled(9);
     all.oom_kill = 1;
@@ -1290,13 +1095,10 @@ fn buffered_verdicts() {
     g.keeper_at_loop_end = None;
     assert_eq!(buffered_verdict(&g), BufferedHold::NotBuffered);
     g.loop_file_writeback = 4096;
-    assert_eq!(buffered_verdict(&g), BufferedHold::Escaped);
-    g.loop_ms = Some(7500);
-    g.elapsed_ms = Some(15_500);
     assert_eq!(buffered_verdict(&g), BufferedHold::OffDevice);
     g.wbytes = IO_BUF_SIZE;
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
-    // The device counted every byte by the loop's end: the loop synced
+    // A disk counted every byte by the loop's end: the loop synced
     // (mutant MD), whatever the statistics still show. One byte short is
     // still buffered.
     let mut g = f(Some(14_600));
@@ -1366,9 +1168,6 @@ fn buffered_retry() {
     // Every other verdict fails on the first attempt, without a rerun.
     let mut idle = held();
     idle.keeper_at_loop_end = None;
-    let mut escaped = held();
-    escaped.loop_ms = Some(7499);
-    escaped.elapsed_ms = Some(16_000);
     let mut off = held();
     off.wbytes = IO_BUF_SIZE - 1;
     let mut stalled = held();
@@ -1380,7 +1179,6 @@ fn buffered_retry() {
     writer.status = ExitStatus::Exited(101);
     for (g, v) in [
         (idle, BufferedHold::KeeperIdle),
-        (escaped, BufferedHold::Escaped),
         (off, BufferedHold::OffDevice),
         (stalled, BufferedHold::KeeperStalled),
         (failed, BufferedHold::KeeperFailed),
@@ -1398,7 +1196,6 @@ fn buffered_retry() {
         BufferedHold::KeeperStalled,
         BufferedHold::OomKilled,
         BufferedHold::WriterFailed,
-        BufferedHold::Escaped,
         BufferedHold::OffDevice,
         BufferedHold::KeeperIdle,
         BufferedHold::Held,
@@ -1539,6 +1336,7 @@ fn buffered_failure_messages() {
         1,
         80,
         "259:0 rbytes=0 wbytes=1572864 rios=0 wios=12 dbytes=0 dios=0",
+        1_572_864,
     );
     oom.kernel = "7.0.0-1019-azure".to_string();
     assert!(oom.loop_start);
@@ -1587,14 +1385,9 @@ fn buffered_failure_messages() {
             "the write loop left no dirty data",
         ),
         (
-            BufferedHold::Escaped,
-            &f(Some(3004)),
-            "io.max did not hold the buffered write: the loop took 3004 ms (bound 7500) and the whole write 4504 ms (bound 15500) at wbps 33554432 with memory.max 268435456",
-        ),
-        (
             BufferedHold::OffDevice,
             &off,
-            "the buffered bytes did not reach the limited device: wbytes 4096 on 259:0 after fdatasync, under the 536870912 bytes written",
+            "the buffered bytes reached no disk: 4096 after fdatasync on the io.stat line with the most, under the 536870912 bytes written",
         ),
         (BufferedHold::KeeperIdle, &idle, idle_prefix.as_str()),
     ];
@@ -1603,7 +1396,6 @@ fn buffered_failure_messages() {
         assert!(m.starts_with(prefix), "{v:?}: {m}");
         for part in [
             "kernel 7.0.0-1019-azure".to_string(),
-            "device 259:0".to_string(),
             format!("status {:?}", facts.status),
             format!("oom_kill {}", facts.oom_kill),
             format!("loop_start {}", facts.loop_start),
@@ -1618,7 +1410,6 @@ fn buffered_failure_messages() {
             format!("wbytes {} after fdatasync", facts.wbytes),
             "size 536870912".to_string(),
             "memory.max 268435456".to_string(),
-            "wbps 33554432".to_string(),
             format!("keeper before [{}]", keeper_text(Some(facts.keeper_before))),
             format!(
                 "at the loop's end [{}]",
@@ -1659,43 +1450,30 @@ fn buffered_failure_messages() {
 }
 
 #[test]
-fn io_write_plan_forms() {
-    use crate::support::probe::{IoDirect, io_write_plan};
-    let plan = |size: &str, chunk: Option<&str>, direct: Option<&str>| {
-        io_write_plan(size, chunk, direct).map(|p| (p.size, p.chunk, p.direct))
-    };
-    assert_eq!(
-        plan("8388608", None, None),
-        Ok((8_388_608, 1 << 20, IoDirect::Auto))
-    );
-    assert_eq!(8_388_608 / (1 << 20), 8);
-    assert_eq!(
-        plan("536870912", None, Some("never")),
-        Ok((536_870_912, 1 << 20, IoDirect::Never))
-    );
-    assert_eq!(
-        plan("41943040", Some("41943040"), Some("require")),
-        Ok((41_943_040, 41_943_040, IoDirect::Require))
-    );
-    for chunk in ["0", "4097", "", "abc", " 4096", "+4096"] {
-        assert!(
-            plan("8388608", Some(chunk), None).is_err(),
-            "chunk {chunk:?}"
-        );
-    }
-    assert!(plan("8388608", Some("3145728"), None).is_err(), "remainder");
-    assert!(
-        plan("1048576", Some("2097152"), None).is_err(),
-        "chunk over size"
-    );
-    assert!(plan("abc", None, None).is_err(), "size");
-    for direct in [
-        "Require", "require ", "Never", "NEVER", " never", "never ", "auto", "1", "",
+fn io_write_size_forms() {
+    use crate::support::probe::{IO_WRITE_CHUNK, io_write_size};
+    assert_eq!(IO_WRITE_CHUNK, 1_048_576);
+    for (size, want) in [
+        ("1048576", 1 << 20),
+        ("16777216", 16 << 20),
+        ("536870912", 512 << 20),
     ] {
-        assert!(
-            plan("8388608", None, Some(direct)).is_err(),
-            "direct {direct:?}"
-        );
+        assert_eq!(io_write_size(size), Ok(want), "{size}");
+    }
+    // Whole writes only, and a plain number.
+    for size in [
+        "0",
+        "1",
+        "1048575",
+        "1048577",
+        "",
+        "abc",
+        " 1048576",
+        "+1048576",
+        "-1048576",
+        "18446744073709551616",
+    ] {
+        assert!(io_write_size(size).is_err(), "size {size:?}");
     }
 }
 
@@ -1710,10 +1488,7 @@ fn cgroup_namespace_root_is_sandbox_cgroup() {
     // together with CLONE_INTO_CGROUP is rooted at the sandbox's cgroup too
     // on the dev host's kernel (measured, ADR-007 D8), so this test cannot
     // tell the two orders apart there; `spawn_clone_flags` pins the order.
-    let cg = cgroup::create(
-        "cgns",
-        &limits(40 << 20, 16, (100_000, 100_000), IoLimits::none()),
-    );
+    let cg = cgroup::create("cgns", &limits(40 << 20, 16, (100_000, 100_000)));
     let fixture = Fixture::new("cgns");
     let p = run_probe_in(
         "read",
@@ -1779,7 +1554,12 @@ struct SubParent {
 
 impl SubParent {
     fn new(tag: &str, controllers: &[&str]) -> SubParent {
-        let path = cgroup::parent().path().join(cgroup::unique_name(tag));
+        SubParent::under(cgroup::parent().path(), tag, controllers)
+    }
+
+    /// The same below `dir`; dropped before the one it is in.
+    fn under(dir: &Path, tag: &str, controllers: &[&str]) -> SubParent {
+        let path = dir.join(cgroup::unique_name(tag));
         std::fs::create_dir(&path).expect("mkdir a sub-cgroup");
         let sp = SubParent { path };
         let enable: Vec<String> = controllers.iter().map(|c| format!("+{c}")).collect();
@@ -1801,7 +1581,7 @@ impl Drop for SubParent {
 #[test]
 #[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids)"]
 fn parent_without_controllers_rejected() {
-    let all = ["cpu", "io", "memory", "pids"];
+    let all = ALL_CONTROLLERS;
     // Only pids: the first missing one in the order cpu, io, memory, pids.
     let sp = SubParent::new("ctl-pids", &["pids"]);
     assert!(
@@ -1829,6 +1609,423 @@ fn parent_without_controllers_rejected() {
         "{:?}",
         Parent::open(tree.path())
     );
+}
+
+/// The four controllers every sandbox parent has.
+const ALL_CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
+
+/// Limits no disk reaches, so they hold nothing back: 2^40 bytes per
+/// second, and 2^31 operations, since the kernel keeps operations in 32
+/// bits, where 2^32 - 1 is no limit (`tg_set_limit`).
+const UNREACHED: [&str; 4] = [
+    "rbps=1099511627776",
+    "riops=2147483648",
+    "wbps=1099511627776",
+    "wiops=2147483648",
+];
+
+/// An `io.max` line on a cgroup without processes, the only kind of
+/// cgroup a test sets one on (ADR-046, D5).
+struct IoMaxLine {
+    file: PathBuf,
+    dev: String,
+}
+
+impl IoMaxLine {
+    /// Sets `limit` on the first whole disk that takes it, the smallest
+    /// disk first: that one is the least likely to be in use.
+    fn set(cgroup: &Path, limit: &str) -> IoMaxLine {
+        let procs = std::fs::read_to_string(cgroup.join("cgroup.procs")).expect("cgroup.procs");
+        assert_eq!(procs, "", "a limit on a cgroup with processes");
+        let file = cgroup.join("io.max");
+        let mut disks: Vec<(u64, String)> = std::fs::read_dir("/sys/block")
+            .expect("list /sys/block")
+            .filter_map(|d| {
+                let d = d.ok()?.path();
+                let number = |f: &str| std::fs::read_to_string(d.join(f)).ok();
+                let size = number("size")?.trim().parse().ok()?;
+                Some((size, number("dev")?.trim().to_string()))
+            })
+            .collect();
+        disks.sort();
+        for (_, dev) in &disks {
+            if std::fs::write(&file, format!("{dev} {limit}")).is_ok() {
+                let set = IoMaxLine {
+                    file,
+                    dev: dev.clone(),
+                };
+                let line = set.read();
+                assert!(
+                    line.starts_with(&format!("{dev} ")) && line.contains(limit),
+                    "{line:?}"
+                );
+                return set;
+            }
+        }
+        panic!("no disk takes {limit} in {}: {disks:?}", file.display());
+    }
+
+    fn read(&self) -> String {
+        std::fs::read_to_string(&self.file).expect("read io.max")
+    }
+
+    fn lift(self) {
+        let none = format!("{} rbps=max wbps=max riops=max wiops=max", self.dev);
+        std::fs::write(&self.file, none).expect("lift the limit");
+        assert_eq!(self.read().trim(), "", "lifted");
+    }
+
+    /// Fails unless `result` refuses exactly this limit.
+    fn assert_refused<T: std::fmt::Debug>(&self, what: &str, result: Result<T, Error>) {
+        match result {
+            Err(Error::AncestorIoLimit { path, line }) => {
+                assert_eq!(path.join("io.max"), self.file, "{what}");
+                assert_eq!(line, self.read().trim_end(), "{what}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces"]
+fn sandbox_cgroup_has_no_io_limit() {
+    // A limit on a sandbox is a lever on the host: what the sandbox queues
+    // under it keeps its file system locks for size / rate (ADR-046).
+    let cg = cgroup::sandbox("no-io-limit");
+    assert_eq!(read(&cg, "io.max"), "");
+    let fixture = Fixture::new("no-io-limit");
+    let p = run_probe_in(
+        "read",
+        ids(0, 0),
+        &[("BONELI_PROBE_FILES", "/sys/fs/cgroup/io.max")],
+        root_with_cgroup(&fixture),
+        &cg,
+    );
+    p.assert_ok();
+    assert_eq!(p.get("file:/sys/fs/cgroup/io.max"), "", "{}", p.raw);
+    cg.destroy().expect("destroy");
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), a disk in /sys/block"]
+fn parent_under_an_io_limit_rejected() {
+    // On the parent itself and on its parent, each field alone: refused
+    // before anything is moved, and accepted again once lifted.
+    let top = SubParent::new("io-top", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-sub", &ALL_CONTROLLERS);
+    let fresh = SubParent::under(&top.path, "io-fresh", &[]);
+    for (parent, at) in [(&sub, &sub), (&sub, &top), (&fresh, &fresh), (&fresh, &top)] {
+        for limit in UNREACHED {
+            let set = IoMaxLine::set(&at.path, limit);
+            if parent.path == sub.path {
+                set.assert_refused(&format!("open, {limit}"), Parent::open(&parent.path));
+            }
+            set.assert_refused(
+                &format!("vacate, {limit}"),
+                Parent::vacate_and_delegate(&parent.path),
+            );
+            assert!(
+                !parent.path.join("leaf").exists(),
+                "{limit}: vacate changed the cgroup before the check"
+            );
+            set.lift();
+        }
+    }
+    Parent::open(&sub.path).expect("no limit left");
+    Parent::vacate_and_delegate(&fresh.path).expect("no limit left");
+    assert!(fresh.path.join("leaf").exists());
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), a disk in /sys/block"]
+fn create_under_a_later_io_limit_rejected() {
+    // A limit set while the runner holds its parent open, as `systemctl
+    // set-property` does, stops the next sandbox.
+    let top = SubParent::new("io-later", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-later-sub", &ALL_CONTROLLERS);
+    let parent = Parent::open(&sub.path).expect("open before the limit");
+    let path = sub.path.join("sandbox");
+    for at in [&sub, &top] {
+        let set = IoMaxLine::set(&at.path, UNREACHED[0]);
+        set.assert_refused(
+            "create",
+            Cgroup::create(&parent, "sandbox", &cgroup::default_limits()),
+        );
+        assert!(!path.exists(), "{} was made", path.display());
+        assert!(!boneli_sys::leaked_cgroups().contains(&path));
+        set.lift();
+        Cgroup::create(&parent, "sandbox", &cgroup::default_limits())
+            .expect("create once lifted")
+            .destroy()
+            .expect("destroy");
+    }
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids)"]
+fn unreadable_io_max_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let top = SubParent::new("io-unread", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-unread-sub", &ALL_CONTROLLERS);
+    let parent = Parent::open(&sub.path).expect("open while readable");
+    for at in [&sub, &top] {
+        let file = at.path.join("io.max");
+        let mode = |m: u32| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).expect("chmod");
+        };
+        mode(0o000);
+        for (what, result) in [
+            ("open", Parent::open(&sub.path).map(drop)),
+            ("vacate", Parent::vacate_and_delegate(&sub.path).map(drop)),
+            (
+                "create",
+                Cgroup::create(&parent, "sandbox", &cgroup::default_limits()).map(drop),
+            ),
+        ] {
+            match result {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, at.path, "{what}");
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::CgroupFile {
+                                file: "io.max",
+                                errno: libc::EACCES
+                            }
+                        ),
+                        "{what}: {error:?}"
+                    );
+                }
+                other => panic!("{what}, {}: {other:?}", file.display()),
+            }
+        }
+        assert!(!sub.path.join("leaf").exists());
+        assert!(!sub.path.join("sandbox").exists());
+        mode(0o644);
+    }
+    Parent::open(&sub.path).expect("readable again");
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), a disk in /sys/block"]
+fn search_only_ancestor_is_passed() {
+    // An ancestor that can be passed but not listed refuses nobody, and its
+    // limit is still seen; one that cannot be searched hides its io.max, so
+    // it is an error with its path, also for a parent held open.
+    use std::os::unix::fs::PermissionsExt;
+    let top = SubParent::new("io-search", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-search-sub", &ALL_CONTROLLERS);
+    let parent = Parent::open(&sub.path).expect("open while listable");
+    let mode = |m: u32| {
+        std::fs::set_permissions(&top.path, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    let set = IoMaxLine::set(&top.path, UNREACHED[0]);
+    mode(0o311);
+    let limited = Parent::open(&sub.path);
+    mode(0o755);
+    set.assert_refused("search-only with a limit", limited);
+    set.lift();
+    mode(0o311);
+    let opened = Parent::open(&sub.path);
+    mode(0o600);
+    let hidden = Cgroup::create(&parent, "sandbox", &cgroup::default_limits());
+    mode(0o755);
+    assert!(opened.is_ok(), "{opened:?}");
+    match hidden {
+        Err(Error::IoLimitUnknown { path, error }) => {
+            assert_eq!(path, top.path);
+            assert!(
+                matches!(
+                    *error,
+                    Error::CgroupFile {
+                        file: "io.max",
+                        errno: libc::EACCES
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Runs `setup` (a shell snippet over `$1`, `$2` and `$3`) in
+/// `unshare <flags>`, started in the cgroup `enter` (of the run where
+/// `None`), and then the probe's `action` with `env`.
+fn probe_in_namespaces(
+    flags: &str,
+    enter: Option<&Path>,
+    setup: &str,
+    args: [&Path; 3],
+    action: &str,
+    env: &[(&str, &str)],
+) -> support::Probe {
+    // Before anything is forked: the harness moves the run's processes once.
+    cgroup::parent();
+    let script = format!("set -e; {setup}; exec \"$0\" --exact probe --nocapture --quiet");
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "[ -z \"$0\" ] || echo $$ > \"$0/cgroup.procs\"; exec \"$@\"",
+        ])
+        .arg(enter.unwrap_or(Path::new("")))
+        .args(["unshare", flags, "sh", "-c", &script])
+        .arg(std::env::current_exe().expect("current_exe"))
+        .args(args)
+        .env(support::probe::ACTION_VAR, action)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run unshare");
+    let p = support::parse_probe(support::Output {
+        status: match out.status.code() {
+            Some(c) => ExitStatus::Exited(c),
+            None => ExitStatus::Signaled(-1),
+        },
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        denials: Default::default(),
+    });
+    p.assert_ok();
+    p
+}
+
+/// [`probe_in_namespaces`] with `parent-open`: what it printed for each of
+/// `paths`.
+fn parent_open_in(
+    flags: &str,
+    enter: Option<&Path>,
+    setup: &str,
+    args: [&Path; 3],
+    paths: &[&Path],
+) -> Vec<String> {
+    let names: Vec<&str> = paths.iter().map(|p| p.to_str().expect("utf-8")).collect();
+    let joined = names.join(",");
+    let env = [("BONELI_PROBE_FILES", joined.as_str())];
+    let p = probe_in_namespaces(flags, enter, setup, args, "parent-open", &env);
+    names
+        .iter()
+        .map(|path| p.get(&format!("open:{path}")).to_string())
+        .collect()
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount"]
+fn covered_ancestor_is_no_end() {
+    // Something mounted over an ancestor after the parent was opened leads
+    // `..` out of the hierarchy, short of the root of the cgroup's mount:
+    // create refuses, and works again once it is gone.
+    let top = SubParent::new("io-cover", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-cover-sub", &ALL_CONTROLLERS);
+    let other = SubParent::new("io-cover-other", &[]);
+    let args = [&*sub.path; 3];
+    let env = [
+        ("BONELI_PROBE_FILES", sub.path.to_str().expect("utf-8")),
+        ("BONELI_PROBE_FILE", other.path.to_str().expect("utf-8")),
+    ];
+    let p = probe_in_namespaces("-Urm", None, ":", args, "create-covered", &env);
+    assert_eq!(p.get("clear"), "ok", "{}", p.raw);
+    for key in ["tmpfs", "bind"] {
+        let text = p.get(key);
+        assert!(
+            text.starts_with("IoLimitUnknown") && text.contains("reaching the root"),
+            "{key}: {text}"
+        );
+    }
+    assert_eq!(p.get("clear_again"), "ok", "{}", p.raw);
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount"]
+fn bind_above_the_namespace_is_partial() {
+    // In a cgroup namespace rooted at top/sub/x, a bind of top/sub shows as
+    // `/..`, like the host's mount does as `/../..`; only the host's is the
+    // root of the hierarchy.
+    let top = SubParent::new("io-above", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-above-sub", &ALL_CONTROLLERS);
+    let x = SubParent::under(&sub.path, "x", &[]);
+    let tree = crate::support::rootfs::Tree::new("io-above");
+    let part = tree.dir("part");
+    let seen = parent_open_in(
+        "-UrmC",
+        Some(&x.path),
+        "mount --bind \"$1\" \"$2\"",
+        [&sub.path, &part, &part],
+        &[&part, &sub.path],
+    );
+    assert!(
+        seen[0].starts_with("PartialCgroupMount") && seen[0].contains("root: \"/..\""),
+        "{seen:?}"
+    );
+    assert_eq!(seen[1], "ok", "{seen:?}");
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount, a disk in /sys/block"]
+fn partial_cgroup_mounts_are_refused() {
+    // A bind of one cgroup shows no ancestor of it, so a limit up there
+    // cannot be seen: refused, whether it sits outside cgroup2 or on a
+    // cgroup that is not its parent. A bind onto itself (what systemd's
+    // ReadWritePaths= makes) and a bind of the whole hierarchy are passed,
+    // and a limit above is found through both. The same in another cgroup
+    // namespace, where the host's mounts show as `/..`.
+    let top = SubParent::new("io-bind", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-bind-sub", &ALL_CONTROLLERS);
+    let other = SubParent::new("io-bind-other", &ALL_CONTROLLERS);
+    let spot = SubParent::under(&other.path, "spot", &[]);
+    let tree = crate::support::rootfs::Tree::new("io-bind");
+    let (part, whole) = (tree.dir("part"), tree.dir("whole"));
+    let rel = sub.path.strip_prefix("/sys/fs/cgroup").expect("cgroup2");
+    let through_whole = whole.join(rel);
+    let setup = "mount --bind \"$1\" \"$2/part\"; mount --bind \"$1\" \"$3\"; \
+                 mount --rbind /sys/fs/cgroup \"$2/whole\"; mount --bind \"$1\" \"$1\"";
+    let paths = [&*part, &*spot.path, &*sub.path, &*through_whole];
+    let open = |flags: &str| {
+        parent_open_in(
+            flags,
+            None,
+            setup,
+            [&sub.path, tree.path(), &spot.path],
+            &paths,
+        )
+    };
+    let refused = |flags: &str, seen: &[String]| {
+        let leaf = sub
+            .path
+            .file_name()
+            .expect("a name")
+            .to_str()
+            .expect("utf-8");
+        for (path, text) in paths.iter().zip(seen).take(2) {
+            assert!(
+                text.starts_with("PartialCgroupMount") && text.contains(leaf),
+                "{flags} {}: {text}",
+                path.display()
+            );
+        }
+    };
+    for flags in ["-Urm", "-UrmC"] {
+        let seen = open(flags);
+        refused(flags, &seen);
+        assert_eq!(seen[2..], ["ok", "ok"], "{flags}");
+        let set = IoMaxLine::set(&top.path, UNREACHED[0]);
+        let seen = open(flags);
+        set.lift();
+        refused(flags, &seen);
+        for text in &seen[2..] {
+            assert!(
+                text.starts_with("AncestorIoLimit")
+                    && text.contains(
+                        top.path
+                            .file_name()
+                            .expect("a name")
+                            .to_str()
+                            .expect("utf-8")
+                    ),
+                "{flags}: {text}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1899,6 +2096,57 @@ fn vacate_moves_every_process() {
 }
 
 #[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user and PID namespaces, unshare"]
+fn vacate_gives_up_on_a_busy_cgroup() {
+    // A process of another PID namespace is in the cgroup: it reads as pid
+    // 0 there, so it cannot be moved from inside, and the cgroup stays busy
+    // for as long as it lives. Vacating keeps trying for its 1 s and
+    // returns the kernel's EBUSY; it does not give up at once, as it did on
+    // a thread that took 3 ms to exit. A process that enters meanwhile is
+    // moved too.
+    let sp = SubParent::new("vacate-busy", &[]);
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("start a sleeper");
+    let moved = std::fs::write(sp.path.join("cgroup.procs"), sleeper.id().to_string());
+    let path = sp.path.to_str().expect("utf-8");
+    let p = probe_in_namespaces(
+        "-Urpf",
+        None,
+        ":",
+        [&*sp.path; 3],
+        "vacate",
+        &[("BONELI_PROBE_FILE", path)],
+    );
+    let procs = read_procs(&sp.path);
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    moved.expect("move the sleeper into the sub-cgroup");
+    assert_eq!(procs.trim(), sleeper.id().to_string(), "still there");
+    assert_eq!(
+        p.get("vacate"),
+        format!(
+            "CgroupFile {{ file: \"cgroup.subtree_control\", errno: {} }}",
+            libc::EBUSY
+        ),
+        "{}",
+        p.raw
+    );
+    let ms: u64 = p.get("vacate_ms").parse().expect("vacate_ms");
+    report(&format!("vacate_gives_up_on_a_busy_cgroup: {ms} ms"));
+    assert!(ms >= 1000, "{}", p.raw);
+    assert_eq!(p.get("late_moved"), "true", "{}", p.raw);
+    // Free again, it is vacated.
+    Parent::vacate_and_delegate(&sp.path).expect("vacate once the sleeper is gone");
+}
+
+/// `cgroup.procs` of the cgroup at `path`.
+fn read_procs(path: &Path) -> String {
+    std::fs::read_to_string(path.join("cgroup.procs")).expect("read cgroup.procs")
+}
+
+#[test]
 #[ignore = "host: cgroup v2 delegation, user namespaces"]
 fn failed_spawn_leaves_no_cgroup_process() {
     let fixture = Fixture::new("failed-spawn");
@@ -1939,1610 +2187,6 @@ fn failed_spawn_leaves_no_cgroup_process() {
         cg.destroy().expect("destroy");
         assert!(!path.exists(), "{}", path.display());
     }
-}
-
-#[test]
-#[ignore = "host: cgroup v2 delegation (io), a block device behind the target dir"]
-fn destroy_lifts_io_throttle() {
-    // Review of PR 3: a task in one large O_DIRECT write at wbps 1 MiB/s
-    // waits uninterruptibly for its queued bios, so cgroup.kill cannot end
-    // it before they drain at the throttled rate. destroy lifts io.max
-    // after the kill, so the bios drain at once (the reviewer measured
-    // 97 ms with the lift).
-    //
-    // The writer is the probe (#52): one 41,943,040-byte O_DIRECT write
-    // from a 4096-aligned buffer, never dd, whose write path depends on
-    // the image (on AWS runners dd's 40 MiB returned within the 2 s). A
-    // held write needs at least (41,943,040 - 104,858) / 1 MiB/s = 39.9 s
-    // (one 100 ms slice may pass early), so at the check about 38 MiB
-    // are still queued; without the lift that takes past KILL_BOUND
-    // (10 s) to drain. The dev host measured the writer inside its write
-    // 263-872 ms after the spawn, wchar 38 while held. Before the kill the
-    // test checks that io.max holds the writer inside that one write: the
-    // cgroup is populated, a task is in write(2) with the 40 MiB count
-    // (/proc/<pid>/task/<tid>/syscall), and wchar is under 40 MiB
-    // (/proc/<pid>/io adds a write only when it returns). Where the runner
-    // refuses those files (EACCES, EPERM), a task in D decides instead,
-    // and the report line names the fallback. wbytes on the io.max
-    // device must be above 0 (review of PR 53: a limit on a device the
-    // bios do not pass plus a slow device would read as held), with no
-    // upper bound: where io.stat counts depends on the write path. The
-    // first count comes when the first bio is dispatched, about 1 s after
-    // the writer enters its write, so the check reads again every 100 ms
-    // until the device counts or IO_HOLD_DEADLINE_MS (review round 2 of
-    // PR 53: a writer that entered at ~1.2 s read wbytes 0 at 2 s). It
-    // also reads again while no task is seen in the write and nothing of
-    // it has returned (wchar under IO_ENTRY_WCHAR; #54: under a load
-    // average of about 19 the writer was still in futex at 2,014 ms), and
-    // fails only when the writer left the write early or the deadline
-    // passes.
-    let _alone = support::exclusive();
-    let fixture = Fixture::new("io-kill");
-    let dev = block_device_of(&fixture.workspace).expect("a block device behind /workspace");
-    let io = IoLimits::new(vec![IoMax {
-        dev,
-        rbps: None,
-        wbps: Some(IO_KILL_WBPS),
-        riops: None,
-        wiops: None,
-    }])
-    .expect("one device");
-    // Declared before the cgroup, so a panic before the destroy drops the
-    // cgroup first: its drop kills and lifts io.max, then Child::drop
-    // reaps at once instead of waiting ~38 s for the throttled bios
-    // (review of PR 53; a panic injected after the check ended the test
-    // after 2.06 s, and after 40.29 s with the old order, on the dev host).
-    let mut writer = None;
-    let cg = cgroup::create("io-kill", &limits(256 << 20, 16, (100_000, 100_000), io));
-    let size = IO_KILL_SIZE.to_string();
-    let mut s = spec(
-        fixture.root(),
-        &cg,
-        crate::support::rootfs::PROBE,
-        &["--exact", "probe", "--nocapture", "--quiet"],
-    );
-    s.env = [
-        (support::probe::ACTION_VAR, "io-write"),
-        ("BONELI_PROBE_FILE", "/workspace/big"),
-        ("BONELI_PROBE_SIZE", size.as_str()),
-        ("BONELI_PROBE_CHUNK", size.as_str()),
-        ("BONELI_PROBE_DIRECT", "require"),
-    ]
-    .iter()
-    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-    .collect();
-    let start = Instant::now();
-    let child = writer.insert(spawn(&s).expect("spawn the writer"));
-    drop(s);
-    let pid = child.pid();
-    // Let the writer fill its buffer and block in the throttled write,
-    // then wait for the io.max device to count its first bio. Each read
-    // takes the device's count first and the writer's own files after it.
-    std::thread::sleep(Duration::from_secs(2));
-    let (verdict, facts) = poll_io_hold(
-        || {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let wbytes = io_stat_wbytes(&read(&cg, "io.stat"), dev.major, dev.minor);
-            let populated_now = populated(&cg);
-            let check = hold_check(pid);
-            let states = task_states(pid);
-            let memory = read(&cg, "memory.stat");
-            let buffer = buffer_mapping(pid, &check);
-            IoFacts {
-                dev: (dev.major, dev.minor),
-                elapsed_ms,
-                populated: populated_now,
-                check,
-                states,
-                wbytes,
-                file_dirty: keyed(&memory, "file_dirty"),
-                file_writeback: keyed(&memory, "file_writeback"),
-                reads: 0,
-                waited: Vec::new(),
-                buffer,
-            }
-        },
-        || std::thread::sleep(IO_HOLD_POLL),
-    );
-    report(&format!(
-        "destroy_lifts_io_throttle: {}",
-        io_hold_text(verdict, &facts)
-    ));
-    let path = cg.path().to_path_buf();
-    if verdict != IoHold::Held {
-        let _ = cg.destroy();
-        let status = wait_bounded(child, Duration::from_secs(120));
-        if path.exists() {
-            let _ = std::fs::write(path.join("cgroup.kill"), "1");
-            let _ = std::fs::remove_dir(&path);
-        }
-        panic!("{}", io_hold_failure(verdict, status, &facts));
-    }
-    let start = Instant::now();
-    let result = cg.destroy();
-    let took = start.elapsed();
-    report(&format!(
-        "destroy_lifts_io_throttle: destroy took {took:?}: {result:?}"
-    ));
-    let status = wait_bounded(child, Duration::from_secs(120));
-    if path.exists() {
-        // Leave nothing behind when the assertion below fails.
-        let _ = std::fs::write(path.join("cgroup.kill"), "1");
-        let _ = std::fs::remove_dir(&path);
-    }
-    assert!(result.is_ok(), "{result:?} after {took:?}");
-    assert!(took < Duration::from_secs(5), "destroy took {took:?}");
-    assert_eq!(status, ExitStatus::Signaled(libc::SIGKILL));
-}
-
-/// The one write of `destroy_lifts_io_throttle`: 40 MiB.
-const IO_KILL_SIZE: u64 = 40 << 20;
-/// Its `wbps`: 1 MiB/s.
-const IO_KILL_WBPS: u64 = 1 << 20;
-
-/// One task's `/proc/<pid>/task/<tid>/syscall`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TaskSyscall {
-    /// `running`: the task was on a CPU.
-    Running,
-    /// A negative number, sp and pc: asleep, not in a syscall (an exited
-    /// task reads `-1 0x0 0x0`, measured).
-    Blocked,
-    /// In syscall `nr` with these six arguments.
-    In { nr: libc::c_long, args: [u64; 6] },
-}
-
-/// ASCII digits with at most a leading `-`; `str::parse` would also take
-/// a leading `+`.
-fn is_decimal(s: &str) -> bool {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// `0x` and at least one ASCII hex digit, within u64; `from_str_radix`
-/// would also take a leading `+`.
-fn hex_field(s: &str) -> Option<u64> {
-    let digits = s.strip_prefix("0x")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u64::from_str_radix(digits, 16).ok()
-}
-
-/// Parses one `syscall` file; anything but the kernel's three forms
-/// panics with the line quoted, never reads as held.
-fn parse_syscall(line: &str) -> TaskSyscall {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let fields: Vec<&str> = body.split_ascii_whitespace().collect();
-    if fields == ["running"] {
-        return TaskSyscall::Running;
-    }
-    let bad = || -> ! { panic!("unexpected syscall line {line:?}") };
-    let Some((first, rest)) = fields.split_first() else {
-        bad()
-    };
-    if !is_decimal(first) {
-        bad();
-    }
-    let nr: libc::c_long = first.parse().unwrap_or_else(|_| bad());
-    let hex: Vec<u64> = rest
-        .iter()
-        .map(|f| hex_field(f).unwrap_or_else(|| bad()))
-        .collect();
-    match (nr < 0, hex.len()) {
-        (true, 2) => TaskSyscall::Blocked,
-        (false, 8) => {
-            let mut args = [0; 6];
-            args.copy_from_slice(&hex[..6]);
-            TaskSyscall::In { nr, args }
-        }
-        _ => bad(),
-    }
-}
-
-/// One task of the writer as the hold check read it.
-#[derive(Debug, Clone)]
-struct TaskLine {
-    tid: String,
-    /// The `syscall` file without its newline, for the report.
-    raw: String,
-    call: TaskSyscall,
-}
-
-/// What the hold check read.
-#[derive(Debug)]
-enum HoldCheck {
-    /// Every task's `syscall` line, then `wchar` from `/proc/<pid>/io`.
-    Syscall { tasks: Vec<TaskLine>, wchar: u64 },
-    /// One of those files was refused (`syscall: EACCES`, `io: EPERM`):
-    /// the task states decide.
-    DState { refused: String },
-}
-
-/// `wchar` of a `/proc/<pid>/io` text: the first line that starts with
-/// `wchar: `, its value ASCII digits within u64; anything else panics
-/// with the text or the line quoted.
-fn proc_io_wchar(text: &str) -> u64 {
-    let Some(line) = text.lines().find(|l| l.starts_with("wchar: ")) else {
-        panic!("no wchar line in {text:?}")
-    };
-    let value = &line["wchar: ".len()..];
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        panic!("unexpected wchar line {line:?}");
-    }
-    value
-        .parse()
-        .unwrap_or_else(|_| panic!("wchar out of range in {line:?}"))
-}
-
-/// A refusal of a `/proc` file (the fallback's trigger), else `None`.
-fn proc_refusal(e: &std::io::Error) -> Option<&'static str> {
-    match e.raw_os_error() {
-        Some(libc::EACCES) => Some("EACCES"),
-        Some(libc::EPERM) => Some("EPERM"),
-        _ => None,
-    }
-}
-
-/// Reads every task's `syscall` file of `pid`, then its `wchar`; a refused
-/// file switches to the `D`-state fallback. A task that exited in between
-/// (ENOENT, ESRCH) is skipped. The writer is not reaped before
-/// `wait_bounded`, so its files stay readable after it exits.
-fn hold_check(pid: i32) -> HoldCheck {
-    let dir = format!("/proc/{pid}/task");
-    let tids: Vec<String> = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    let mut tasks = Vec::new();
-    for tid in tids {
-        match std::fs::read_to_string(format!("{dir}/{tid}/syscall")) {
-            Ok(text) => tasks.push(TaskLine {
-                call: parse_syscall(&text),
-                raw: text.strip_suffix('\n').unwrap_or(&text).to_string(),
-                tid,
-            }),
-            Err(e) => {
-                if let Some(r) = proc_refusal(&e) {
-                    return HoldCheck::DState {
-                        refused: format!("syscall: {r}"),
-                    };
-                }
-            }
-        }
-    }
-    let io = format!("/proc/{pid}/io");
-    match std::fs::read_to_string(&io) {
-        Ok(text) => HoldCheck::Syscall {
-            tasks,
-            wchar: proc_io_wchar(&text),
-        },
-        Err(e) => match proc_refusal(&e) {
-            Some(r) => HoldCheck::DState {
-                refused: format!("io: {r}"),
-            },
-            None => panic!("read {io}: {e}"),
-        },
-    }
-}
-
-/// `syscall`, or `d-state (<refused file>: <errno>)`.
-fn hold_check_label(c: &HoldCheck) -> String {
-    match c {
-        HoldCheck::Syscall { .. } => "syscall".to_string(),
-        HoldCheck::DState { refused } => format!("d-state ({refused})"),
-    }
-}
-
-/// What `destroy_lifts_io_throttle` read at the check.
-#[derive(Debug)]
-struct IoFacts {
-    dev: (u32, u32),
-    elapsed_ms: u64,
-    populated: u64,
-    check: HoldCheck,
-    states: Vec<char>,
-    wbytes: u64,
-    file_dirty: u64,
-    file_writeback: u64,
-    reads: u32,
-    /// The reads before this one, which did not end the wait, as runs of
-    /// consecutive reads with the same verdict, in order: the verdict, the
-    /// run's reads and the time of its first read since the spawn (ms).
-    waited: Vec<(IoHold, u32, u64)>,
-    buffer: String,
-}
-
-/// How long after the spawn `destroy_lifts_io_throttle` waits for the
-/// `io.max` device to count a write of the held writer. The first count
-/// comes when blk-throttle dispatches the first bio, about its size ÷
-/// `wbps` after the writer enters its write: 1 MiB bios (the probe's
-/// buffer is `MADV_NOHUGEPAGE`) and an entry up to 872 ms after the spawn
-/// measured put it near 1.9 s, so one read at 2 s could miss it (review
-/// round 2 of PR 53). At 10 s at most 10 MiB plus one 100 ms slice has
-/// drained, so at least 29.9 MiB are still queued, more than `KILL_BOUND`
-/// (10 s) drains at 1 MiB/s, and the test still proves the lift (ADR-007,
-/// "The timing tests"). The same deadline bounds the wait for a late
-/// entry into the write (#54): it covers an entry up to 8,900 ms after
-/// the spawn, one 1 MiB bio at the rate and one slice before it.
-const IO_HOLD_DEADLINE_MS: u64 = 10_000;
-/// The pause between two reads while the poll waits: one 100 ms throttle
-/// slice, the step in which blk-throttle dispatches.
-const IO_HOLD_POLL: Duration = Duration::from_millis(100);
-/// `wchar` under this means nothing of the 40 MiB write has returned: an
-/// `O_DIRECT` write returns only multiples of the logical block size, at
-/// least 512 bytes on every Linux block device, and the probe writes 38
-/// bytes before its write (measured on every CI class and the dev host).
-const IO_ENTRY_WCHAR: u64 = 512;
-/// The latest entry into the write whose first count the deadline still
-/// covers: one 1 MiB bio at `IO_KILL_WBPS` (1,000 ms) and one 100 ms
-/// slice before [`IO_HOLD_DEADLINE_MS`], 8,900 ms after the spawn. A
-/// writer first seen in its write later and not counted by the deadline
-/// started too late; it says nothing about the device.
-const IO_LATEST_ENTRY_MS: u64 = IO_HOLD_DEADLINE_MS - (1 << 20) * 1000 / IO_KILL_WBPS - 100;
-
-/// Reads the facts until a read is anything but `NotOnDevice` or
-/// `NotEntered`, or until a read taken at or past [`IO_HOLD_DEADLINE_MS`]
-/// after the spawn; returns the last verdict and its facts, `reads` and
-/// `waited` set. Only the device's count and the writer's entry into its
-/// write are waited for (#54: under load the writer was still outside it
-/// at the first read at 2 s): a read that finds the writer gone, its write
-/// returned or left early ends the poll with that verdict, so `Held`
-/// always means the writer was inside its write when the count was seen.
-fn poll_io_hold(mut read: impl FnMut() -> IoFacts, mut pause: impl FnMut()) -> (IoHold, IoFacts) {
-    let mut reads = 0;
-    let mut waited: Vec<(IoHold, u32, u64)> = Vec::new();
-    loop {
-        let mut f = read();
-        reads += 1;
-        f.reads = reads;
-        let v = io_hold_verdict(&f);
-        if !io_hold_waits(v) || f.elapsed_ms >= IO_HOLD_DEADLINE_MS {
-            f.waited = waited;
-            return (v, f);
-        }
-        match waited.last_mut() {
-            Some((w, n, _)) if *w == v => *n += 1,
-            _ => waited.push((v, 1, f.elapsed_ms)),
-        }
-        pause();
-    }
-}
-
-/// Whether a read with this verdict before the deadline makes the poll
-/// read again.
-fn io_hold_waits(v: IoHold) -> bool {
-    matches!(v, IoHold::NotOnDevice | IoHold::NotEntered)
-}
-
-/// The mapping that holds `addr` in a `/proc/<pid>/smaps` text, for the
-/// report: its size, whether its `VmFlags` carry `nh` (`MADV_NOHUGEPAGE`)
-/// and its `AnonHugePages`.
-fn smaps_buffer(text: &str, addr: u64) -> String {
-    // A mapping starts with its address range, `<hex>-<hex>`, end exclusive.
-    let range = |l: &str| -> Option<(u64, u64)> {
-        let (a, b) = l.split_ascii_whitespace().next()?.split_once('-')?;
-        Some((hex_field(&format!("0x{a}"))?, hex_field(&format!("0x{b}"))?))
-    };
-    let kb = |l: &str, key: &str| -> Option<u64> {
-        l.strip_prefix(key)?
-            .trim()
-            .strip_suffix(" kB")?
-            .parse()
-            .ok()
-    };
-    let mut lines = text.lines();
-    if !lines
-        .by_ref()
-        .any(|l| range(l).is_some_and(|(a, b)| a <= addr && addr < b))
-    {
-        return format!("no mapping at {addr:#x}");
-    }
-    let block: Vec<&str> = lines.take_while(|l| range(l).is_none()).collect();
-    let size = block.iter().find_map(|l| kb(l, "Size:")).unwrap_or(0);
-    let huge = block
-        .iter()
-        .find_map(|l| kb(l, "AnonHugePages:"))
-        .unwrap_or(0);
-    let nh = block.iter().any(|l| {
-        l.strip_prefix("VmFlags:")
-            .is_some_and(|f| f.split_ascii_whitespace().any(|x| x == "nh"))
-    });
-    let nh = if nh { "nh" } else { "no nh" };
-    format!("{size} kB {nh} AnonHugePages {huge} kB")
-}
-
-/// The buffer address of the 40 MiB write, if a task of the hold check
-/// is inside it.
-fn write_buffer(check: &HoldCheck) -> Option<u64> {
-    let HoldCheck::Syscall { tasks, .. } = check else {
-        return None;
-    };
-    tasks.iter().find_map(|t| match t.call {
-        TaskSyscall::In { nr, args } if nr == libc::SYS_write && args[2] == IO_KILL_SIZE => {
-            Some(args[1])
-        }
-        _ => None,
-    })
-}
-
-/// [`smaps_buffer`] of `pid` at the write's buffer, or why not.
-fn buffer_mapping(pid: i32, check: &HoldCheck) -> String {
-    let Some(addr) = write_buffer(check) else {
-        return "unknown (not in the write)".to_string();
-    };
-    match std::fs::read_to_string(format!("/proc/{pid}/smaps")) {
-        Ok(text) => smaps_buffer(&text, addr),
-        Err(e) => format!("smaps unread: {e}"),
-    }
-}
-
-/// Whether io.max held the writer at the check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IoHold {
-    /// Alive and inside its 40 MiB write (or in `D` in the fallback), with
-    /// a write counted on the `io.max` device.
-    Held,
-    /// The cgroup was empty: the writer had ended.
-    Finished,
-    /// Alive, but `wchar` counts the whole write: it returned.
-    Returned,
-    /// Alive, no task seen inside the 40 MiB write, and `wchar` under
-    /// [`IO_ENTRY_WCHAR`]: nothing of the write has returned. Most likely
-    /// the writer has not entered it yet (#54: futex at 2,014 ms under
-    /// load), but the facts also fit a runnable task inside the write
-    /// (`syscall` reads `running` for any runnable task) and a write that
-    /// failed (an error adds nothing to `wchar`), so the messages state
-    /// only what was read. Final only at [`IO_HOLD_DEADLINE_MS`]; before it
-    /// the poll reads again.
-    NotEntered,
-    /// Alive, no task inside the 40 MiB write, and `wchar` from
-    /// [`IO_ENTRY_WCHAR`] up to the write's size: the writer was inside
-    /// and left early (a partial return).
-    NotInWrite,
-    /// Fallback only: no task in `D`.
-    NotBlocked,
-    /// Held otherwise, but the `io.max` device's `io.stat` line counted no
-    /// write: the limit may sit on a device the bios do not pass, so a slow
-    /// device and not `io.max` could be what holds the writer. Final only
-    /// at [`IO_HOLD_DEADLINE_MS`]; before it the poll reads again.
-    NotOnDevice,
-}
-
-/// `Held` also needs `wbytes` above 0 on the `io.max` device's line, a
-/// lower bound only: where `io.stat` counts depends on the write path, and
-/// some lines count above the rate (ADR-007, "The timing tests"), so no
-/// upper bound.
-fn io_hold_verdict(f: &IoFacts) -> IoHold {
-    if f.populated == 0 {
-        return IoHold::Finished;
-    }
-    let held = match &f.check {
-        HoldCheck::Syscall { tasks, wchar } => {
-            if *wchar >= IO_KILL_SIZE {
-                IoHold::Returned
-            } else if tasks.iter().any(|t| {
-                matches!(t.call, TaskSyscall::In { nr, args }
-                    if nr == libc::SYS_write && args[2] == IO_KILL_SIZE)
-            }) {
-                IoHold::Held
-            } else if *wchar < IO_ENTRY_WCHAR {
-                IoHold::NotEntered
-            } else {
-                IoHold::NotInWrite
-            }
-        }
-        HoldCheck::DState { .. } => {
-            if f.states.contains(&'D') {
-                IoHold::Held
-            } else {
-                IoHold::NotBlocked
-            }
-        }
-    };
-    if held == IoHold::Held && f.wbytes == 0 {
-        IoHold::NotOnDevice
-    } else {
-        held
-    }
-}
-
-/// The report line's text, also the details of every failure message.
-fn io_hold_text(v: IoHold, f: &IoFacts) -> String {
-    let (tasks, wchar) = match &f.check {
-        HoldCheck::Syscall { tasks, wchar } => (
-            tasks
-                .iter()
-                .map(|t| format!("{} {:?}", t.tid, t.raw))
-                .collect::<Vec<_>>()
-                .join(", "),
-            wchar.to_string(),
-        ),
-        HoldCheck::DState { refused } => (format!("refused {refused}"), "not read".to_string()),
-    };
-    let waited = f
-        .waited
-        .iter()
-        .map(|(w, n, ms)| format!("{w:?} x{n} from {ms} ms"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let ended = if io_hold_waits(v) && f.elapsed_ms >= IO_HOLD_DEADLINE_MS {
-        "the deadline".to_string()
-    } else {
-        format!("{v:?}")
-    };
-    format!(
-        "at {} ms (read {}) hold-check={} verdict {v:?}, waited [{waited}], ended by {ended}, \
-         tasks [{tasks}], wchar {wchar}, states {:?}, device {}:{} wbytes {} file_dirty {} \
-         file_writeback {}, buffer {}",
-        f.elapsed_ms,
-        f.reads,
-        hold_check_label(&f.check),
-        f.states,
-        f.dev.0,
-        f.dev.1,
-        f.wbytes,
-        f.file_dirty,
-        f.file_writeback,
-        f.buffer
-    )
-}
-
-fn io_hold_failure(v: IoHold, status: ExitStatus, f: &IoFacts) -> String {
-    // No count with the writer in its write points at the device only when
-    // its last stretch in the write began early enough for the first bio
-    // to be counted by the deadline (review of PR 76).
-    let in_write_since = match f.waited.last() {
-        Some(&(IoHold::NotOnDevice, _, from)) => from,
-        _ => f.elapsed_ms,
-    };
-    let off_device = if in_write_since > IO_LATEST_ENTRY_MS {
-        format!(
-            "the writer was seen in its 40 MiB write only from {in_write_since} ms, after the \
-             latest entry the {IO_HOLD_DEADLINE_MS} ms deadline covers ({IO_LATEST_ENTRY_MS} \
-             ms): it started too late for the io.max device to count a write, which says \
-             nothing about the device"
-        )
-    } else {
-        format!(
-            "the io.max device counted no write within {IO_HOLD_DEADLINE_MS} ms of the spawn: \
-             the writer's bios may not pass the limited device"
-        )
-    };
-    let not_entered = format!(
-        "no task of the writer was seen in its 40 MiB write and nothing of the write \
-         returned (wchar under {IO_ENTRY_WCHAR}) within {IO_HOLD_DEADLINE_MS} ms of the spawn"
-    );
-    let why = match v {
-        IoHold::Finished if status == ExitStatus::Exited(0) => {
-            "io.max did not hold the writer: it finished its 40 MiB write before the check"
-        }
-        IoHold::Finished => "the writer failed before the kill",
-        IoHold::Returned => {
-            "io.max did not hold the writer: its 40 MiB write returned before the check"
-        }
-        IoHold::NotEntered => not_entered.as_str(),
-        IoHold::NotInWrite => "the writer was not inside its 40 MiB write",
-        IoHold::NotBlocked => "the writer was not blocked in its write",
-        IoHold::NotOnDevice => off_device.as_str(),
-        IoHold::Held => "the writer was held",
-    };
-    format!("{why}: {}, status {status:?}", io_hold_text(v, f))
-}
-
-/// `wbytes` of the device's line in an `io.stat` text; no line yet means
-/// nothing was submitted (0). The kernel prints the six byte and IO
-/// counters together and only when one of them is non-zero (CI: a line
-/// `259:0 ` after a killed writer), so a line without any of them is 0
-/// too. A line with some counters but no parseable `wbytes=` panics with
-/// the line quoted.
-fn io_stat_wbytes(stat: &str, major: u32, minor: u32) -> u64 {
-    const COUNTERS: [&str; 6] = ["rbytes=", "wbytes=", "rios=", "wios=", "dbytes=", "dios="];
-    let key = format!("{major}:{minor} ");
-    let Some(line) = stat.lines().find(|l| l.starts_with(&key)) else {
-        return 0;
-    };
-    let fields: Vec<&str> = line.split_whitespace().skip(1).collect();
-    if !fields
-        .iter()
-        .any(|f| COUNTERS.iter().any(|c| f.starts_with(c)))
-    {
-        return 0;
-    }
-    fields
-        .iter()
-        .find_map(|f| f.strip_prefix("wbytes="))
-        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| panic!("no wbytes in io.stat line {line:?}"))
-}
-
-/// The state of a `/proc/.../stat` line: the first non-space character
-/// after the last `)` (the name may hold `)` and spaces).
-fn stat_state(line: &str) -> Option<char> {
-    let pos = line.rfind(')')?;
-    line[pos + 1..].chars().find(|c| !c.is_ascii_whitespace())
-}
-
-/// The state of every task of `pid`; unreadable entries are skipped.
-fn task_states(pid: i32) -> Vec<char> {
-    let dir = format!("/proc/{pid}/task");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
-        .filter_map(|s| stat_state(&s))
-        .collect()
-}
-
-/// A task line of the hold check, for the pure tests.
-fn task(tid: &str, raw: &str) -> TaskLine {
-    TaskLine {
-        tid: tid.to_string(),
-        raw: raw.to_string(),
-        call: parse_syscall(raw),
-    }
-}
-
-/// The measured main thread: in `futex`, state `S`.
-fn futex_task() -> TaskLine {
-    task(
-        "4100",
-        &format!(
-            "{} 0x7f3a1652c910 0x80 0x0 0x0 0x0 0x0 0x7ffc0 0x7f3a1",
-            libc::SYS_futex
-        ),
-    )
-}
-
-/// A task in `write(2)` with the given count in the given argument.
-fn write_task(count: u64, arg: usize) -> TaskLine {
-    let mut args = ["0x3", "0x7f3a0d7ff000", "0x0", "0x0", "0x0", "0x0"].map(String::from);
-    args[2] = "0x0".to_string();
-    args[arg] = format!("{count:#x}");
-    task(
-        "4101",
-        &format!(
-            "{} {} 0x7f3a164aad28 0x7f3a1652b352",
-            libc::SYS_write,
-            args.join(" ")
-        ),
-    )
-}
-
-fn io_facts(populated: u64, check: HoldCheck, states: &[char]) -> IoFacts {
-    IoFacts {
-        dev: (259, 0),
-        elapsed_ms: 2004,
-        populated,
-        check,
-        states: states.to_vec(),
-        wbytes: 1_048_576,
-        file_dirty: 0,
-        file_writeback: 41_418_752,
-        reads: 1,
-        waited: Vec::new(),
-        buffer: "40960 kB nh AnonHugePages 0 kB".to_string(),
-    }
-}
-
-fn syscall_check(tasks: Vec<TaskLine>, wchar: u64) -> HoldCheck {
-    HoldCheck::Syscall { tasks, wchar }
-}
-
-/// `wchar` after a partial return: the probe's 38 bytes plus 1 MiB of the
-/// write.
-const PARTIAL_WCHAR: u64 = 38 + 1_048_576;
-
-#[test]
-fn io_hold_verdicts() {
-    let w = || write_task(IO_KILL_SIZE, 2);
-    // Precedence: an unpopulated cgroup finished, whatever the tasks say.
-    assert_eq!(
-        io_hold_verdict(&io_facts(0, syscall_check(vec![w()], 38), &['D'])),
-        IoHold::Finished
-    );
-    // wchar first: a returned write is never Held (the bound is inclusive).
-    for wchar in [IO_KILL_SIZE, 41_943_130] {
-        assert_eq!(
-            io_hold_verdict(&io_facts(1, syscall_check(vec![w()], wchar), &['D'])),
-            IoHold::Returned,
-            "wchar {wchar}"
-        );
-    }
-    for wchar in [IO_KILL_SIZE - 1, 38] {
-        let mut f = io_facts(1, syscall_check(vec![w()], wchar), &['D']);
-        assert_eq!(io_hold_verdict(&f), IoHold::Held, "wchar {wchar}");
-        // wbytes has a lower bound only: some io.stat lines count above
-        // the rate (ADR-007), so a large count is still Held.
-        for wbytes in [1, IO_KILL_SIZE] {
-            f.wbytes = wbytes;
-            assert_eq!(io_hold_verdict(&f), IoHold::Held, "wchar {wchar}, {wbytes}");
-        }
-        // Nothing counted on the io.max device: the limit may sit on a
-        // device the bios do not pass (review of PR 53).
-        f.wbytes = 0;
-        assert_eq!(io_hold_verdict(&f), IoHold::NotOnDevice, "wchar {wchar}");
-    }
-    // The device check comes last: every other verdict wins over it.
-    let zero = |populated, check, states: &[char]| {
-        let mut f = io_facts(populated, check, states);
-        f.wbytes = 0;
-        io_hold_verdict(&f)
-    };
-    assert_eq!(
-        zero(0, syscall_check(vec![w()], 38), &['D']),
-        IoHold::Finished
-    );
-    assert_eq!(
-        zero(1, syscall_check(vec![w()], IO_KILL_SIZE), &['D']),
-        IoHold::Returned
-    );
-    assert_eq!(
-        zero(1, syscall_check(vec![futex_task()], 38), &['S', 'D']),
-        IoHold::NotEntered
-    );
-    assert_eq!(
-        zero(
-            1,
-            syscall_check(vec![futex_task()], PARTIAL_WCHAR),
-            &['S', 'D']
-        ),
-        IoHold::NotInWrite
-    );
-    let eperm = || HoldCheck::DState {
-        refused: "io: EPERM".to_string(),
-    };
-    assert_eq!(zero(1, eperm(), &['S']), IoHold::NotBlocked);
-    // The fallback's D needs a counted write too.
-    assert_eq!(zero(1, eperm(), &['S', 'D']), IoHold::NotOnDevice);
-    assert_eq!(zero(0, eperm(), &['D']), IoHold::Finished);
-    // The measured layout: the futex main thread plus the writer, in
-    // either order; the futex task alone is not in the write.
-    for tasks in [vec![futex_task(), w()], vec![w(), futex_task()]] {
-        assert_eq!(
-            io_hold_verdict(&io_facts(1, syscall_check(tasks, 38), &['S', 'D'])),
-            IoHold::Held
-        );
-    }
-    // #54: the futex task alone with the 38 bytes the probe writes before
-    // its write has not entered it yet (the QA failure at 2,014 ms).
-    assert_eq!(
-        io_hold_verdict(&io_facts(1, syscall_check(vec![futex_task()], 38), &['S'])),
-        IoHold::NotEntered
-    );
-    // wchar decides between not yet entered and left early, both bounds
-    // inclusive: under IO_ENTRY_WCHAR nothing of the write has returned,
-    // from it up to the write's size a part has; the whole size returned.
-    for (wchar, want) in [
-        (0, IoHold::NotEntered),
-        (IO_ENTRY_WCHAR - 1, IoHold::NotEntered),
-        (IO_ENTRY_WCHAR, IoHold::NotInWrite),
-        (PARTIAL_WCHAR, IoHold::NotInWrite),
-        (IO_KILL_SIZE - 1, IoHold::NotInWrite),
-        (IO_KILL_SIZE, IoHold::Returned),
-    ] {
-        let f = io_facts(1, syscall_check(vec![futex_task()], wchar), &['S', 'R']);
-        assert_eq!(io_hold_verdict(&f), want, "wchar {wchar}");
-    }
-    assert_eq!((IO_ENTRY_WCHAR, PARTIAL_WCHAR), (512, 1_048_614));
-    // Not in the write.
-    let fdatasync = task(
-        "4101",
-        &format!(
-            "{} 0x3 0x0 0x0 0x0 0x0 0x0 0x7ffc0 0x7f3a1",
-            libc::SYS_fdatasync
-        ),
-    );
-    let not_in_write: Vec<Vec<TaskLine>> = vec![
-        vec![task("4100", "running\n"), task("4101", "running")],
-        vec![
-            task("4100", "-1 0x7ffc0 0x7f3a1"),
-            task("4101", "-1 0x0 0x0"),
-        ],
-        vec![],
-        vec![futex_task(), fdatasync],
-        vec![futex_task(), write_task(IO_KILL_SIZE - 1, 2)],
-        vec![futex_task(), write_task(IO_KILL_SIZE + 1, 2)],
-        vec![futex_task(), write_task(1_048_576, 2)],
-        vec![futex_task(), write_task(IO_KILL_SIZE, 0)],
-        vec![futex_task(), write_task(IO_KILL_SIZE, 1)],
-    ];
-    for tasks in not_in_write {
-        let raws: Vec<String> = tasks.iter().map(|t| t.raw.clone()).collect();
-        // A task in D outside the write does not count when the syscall
-        // check ran. With nothing returned yet (a task in another write
-        // included) the writer has not entered: the poll waits and fails
-        // at the deadline, it never passes; after a partial return it left.
-        assert_eq!(
-            io_hold_verdict(&io_facts(1, syscall_check(tasks.clone(), 38), &['S', 'D'])),
-            IoHold::NotEntered,
-            "{raws:?}"
-        );
-        assert_eq!(
-            io_hold_verdict(&io_facts(
-                1,
-                syscall_check(tasks, PARTIAL_WCHAR),
-                &['S', 'D']
-            )),
-            IoHold::NotInWrite,
-            "{raws:?}"
-        );
-    }
-    // The fallback decides by the task states.
-    let refused = || HoldCheck::DState {
-        refused: "syscall: EACCES".to_string(),
-    };
-    assert_eq!(
-        io_hold_verdict(&io_facts(1, refused(), &['S', 'D'])),
-        IoHold::Held
-    );
-    for states in [&['S', 'R'][..], &[]] {
-        assert_eq!(
-            io_hold_verdict(&io_facts(1, refused(), states)),
-            IoHold::NotBlocked,
-            "{states:?}"
-        );
-    }
-    assert_eq!(
-        io_hold_verdict(&io_facts(0, refused(), &['D'])),
-        IoHold::Finished
-    );
-    assert_eq!(hold_check_label(&refused()), "d-state (syscall: EACCES)");
-    assert_eq!(hold_check_label(&syscall_check(vec![], 38)), "syscall");
-}
-
-#[test]
-fn io_hold_failure_messages() {
-    let w = write_task(IO_KILL_SIZE, 2);
-    let f = io_facts(
-        1,
-        syscall_check(vec![futex_task(), w.clone()], 38),
-        &['S', 'D'],
-    );
-    let finished = io_facts(0, syscall_check(vec![w.clone()], 41_943_130), &[]);
-    let returned = io_facts(1, syscall_check(vec![w.clone()], 41_943_130), &['S']);
-    let not_in = io_facts(1, syscall_check(vec![futex_task()], PARTIAL_WCHAR), &['S']);
-    // Both waiting verdicts end a failed run only at the deadline.
-    let mut not_entered = io_facts(1, syscall_check(vec![futex_task()], 38), &['S', 'R']);
-    not_entered.elapsed_ms = IO_HOLD_DEADLINE_MS + 3;
-    not_entered.reads = 81;
-    not_entered.waited = vec![(IoHold::NotEntered, 80, 2004)];
-    let refused = io_facts(
-        1,
-        HoldCheck::DState {
-            refused: "io: EPERM".to_string(),
-        },
-        &['S', 'R'],
-    );
-    let mut off_device = io_facts(
-        1,
-        syscall_check(vec![futex_task(), w.clone()], 38),
-        &['S', 'D'],
-    );
-    off_device.wbytes = 0;
-    off_device.elapsed_ms = IO_HOLD_DEADLINE_MS + 35;
-    off_device.reads = 81;
-    off_device.waited = vec![
-        (IoHold::NotEntered, 3, 2004),
-        (IoHold::NotOnDevice, 77, 2304),
-    ];
-    let cases = [
-        (
-            IoHold::Finished,
-            ExitStatus::Exited(0),
-            &finished,
-            "io.max did not hold the writer",
-        ),
-        (
-            IoHold::Returned,
-            ExitStatus::Signaled(9),
-            &returned,
-            "io.max did not hold the writer: its 40 MiB write returned before the check",
-        ),
-        (
-            IoHold::Finished,
-            ExitStatus::Exited(3),
-            &finished,
-            "the writer failed before the kill",
-        ),
-        (
-            IoHold::Finished,
-            ExitStatus::Exited(2),
-            &finished,
-            "the writer failed before the kill",
-        ),
-        (
-            IoHold::NotInWrite,
-            ExitStatus::Signaled(9),
-            &not_in,
-            "the writer was not inside its 40 MiB write",
-        ),
-        (
-            IoHold::NotEntered,
-            ExitStatus::Signaled(9),
-            &not_entered,
-            "no task of the writer was seen in its 40 MiB write and nothing of the write \
-             returned (wchar under 512) within 10000 ms of the spawn",
-        ),
-        (
-            IoHold::NotBlocked,
-            ExitStatus::Signaled(9),
-            &refused,
-            "the writer was not blocked in its write",
-        ),
-        (
-            IoHold::NotOnDevice,
-            ExitStatus::Signaled(9),
-            &off_device,
-            "the io.max device counted no write within 10000 ms of the spawn",
-        ),
-    ];
-    for (v, status, facts, prefix) in cases {
-        let m = io_hold_failure(v, status, facts);
-        assert!(m.starts_with(prefix), "{v:?} {status:?}: {m}");
-        if prefix.starts_with("the writer failed") {
-            assert!(!m.contains("io.max did not"), "{m}");
-        }
-        for part in [
-            hold_check_label(&facts.check).as_str(),
-            "259:0",
-            &format!("at {} ms (read {})", facts.elapsed_ms, facts.reads),
-            &format!("wbytes {}", facts.wbytes),
-            "buffer 40960 kB nh AnonHugePages 0 kB",
-            "file_dirty 0",
-            "file_writeback 41418752",
-            &format!("{status:?}"),
-            &format!("{:?}", facts.states),
-        ] {
-            assert!(m.contains(part), "{v:?}: {part:?} missing in {m}");
-        }
-        match &facts.check {
-            HoldCheck::Syscall { tasks, wchar } => {
-                assert!(m.contains(&format!("wchar {wchar}")), "{m}");
-                for t in tasks {
-                    assert!(m.contains(&format!("{} {:?}", t.tid, t.raw)), "{m}");
-                }
-            }
-            HoldCheck::DState { refused } => {
-                assert!(m.contains("wchar not read"), "{m}");
-                assert!(m.contains(refused.as_str()), "{m}");
-            }
-        }
-    }
-    // The held facts render too (the report line uses the same text).
-    assert!(io_hold_failure(IoHold::Held, ExitStatus::Signaled(9), &f).contains("4101"));
-    // The report line names what the wait read and which case ended it:
-    // a waiting verdict at or past the deadline ends it by the deadline.
-    for (v, facts, want) in [
-        (
-            IoHold::NotEntered,
-            &not_entered,
-            "verdict NotEntered, waited [NotEntered x80 from 2004 ms], ended by the deadline,",
-        ),
-        (
-            IoHold::NotOnDevice,
-            &off_device,
-            "verdict NotOnDevice, waited [NotEntered x3 from 2004 ms, \
-             NotOnDevice x77 from 2304 ms], ended by the deadline,",
-        ),
-        (IoHold::Held, &f, "verdict Held, waited [], ended by Held,"),
-    ] {
-        let text = io_hold_text(v, facts);
-        assert!(text.contains(want), "{want:?} missing in {text}");
-    }
-    // Any other read ends it by its own verdict (the QA case of #54 and
-    // the mixed wait, Held at the third read).
-    let mut late = io_facts(
-        1,
-        syscall_check(vec![futex_task(), w.clone()], 38),
-        &['S', 'D'],
-    );
-    late.elapsed_ms = 2216;
-    late.reads = 3;
-    for (waited, want) in [
-        (
-            vec![(IoHold::NotEntered, 2, 2014)],
-            "at 2216 ms (read 3) hold-check=syscall verdict Held, \
-             waited [NotEntered x2 from 2014 ms], ended by Held, tasks [",
-        ),
-        (
-            vec![
-                (IoHold::NotEntered, 1, 2014),
-                (IoHold::NotOnDevice, 1, 2115),
-            ],
-            "verdict Held, waited [NotEntered x1 from 2014 ms, NotOnDevice x1 from 2115 ms], \
-             ended by Held,",
-        ),
-    ] {
-        late.waited = waited;
-        let text = io_hold_text(IoHold::Held, &late);
-        assert!(text.contains(want), "{want:?} missing in {text}");
-    }
-    let mut left = io_facts(1, syscall_check(vec![futex_task()], PARTIAL_WCHAR), &['S']);
-    left.waited = vec![(IoHold::NotEntered, 4, 2004)];
-    let m = io_hold_failure(IoHold::NotInWrite, ExitStatus::Signaled(9), &left);
-    assert!(
-        m.contains("verdict NotInWrite, waited [NotEntered x4 from 2004 ms], ended by NotInWrite,"),
-        "{m}"
-    );
-}
-
-/// The facts of one poll read: `verdict` picks the shape, `ms` the time
-/// since the spawn.
-fn poll_read(verdict: IoHold, ms: u64) -> IoFacts {
-    let w = || write_task(IO_KILL_SIZE, 2);
-    let mut f = match verdict {
-        IoHold::Held | IoHold::NotOnDevice => {
-            io_facts(1, syscall_check(vec![futex_task(), w()], 38), &['S', 'D'])
-        }
-        IoHold::Finished => io_facts(0, syscall_check(vec![w()], 41_943_130), &['Z']),
-        IoHold::Returned => io_facts(1, syscall_check(vec![w()], 41_943_130), &['S']),
-        // The measured QA failure: futex plus running, wchar 38.
-        IoHold::NotEntered => io_facts(1, syscall_check(vec![futex_task()], 38), &['S', 'R']),
-        IoHold::NotInWrite => io_facts(1, syscall_check(vec![futex_task()], PARTIAL_WCHAR), &['S']),
-        IoHold::NotBlocked => io_facts(
-            1,
-            HoldCheck::DState {
-                refused: "io: EPERM".to_string(),
-            },
-            &['S'],
-        ),
-    };
-    if verdict == IoHold::NotOnDevice {
-        f.wbytes = 0;
-    }
-    f.elapsed_ms = ms;
-    assert_eq!(io_hold_verdict(&f), verdict, "fixture for {verdict:?}");
-    f
-}
-
-/// Runs the poll over `reads` and returns its verdict, the time of the
-/// read it ended on, the reads it took and the pauses between them.
-fn run_poll(reads: Vec<IoFacts>) -> (IoHold, u64, u32, usize) {
-    let (v, f, pauses) = poll_facts(reads);
-    (v, f.elapsed_ms, f.reads, pauses)
-}
-
-/// [`run_poll`] with the facts of the last read and the pauses.
-fn poll_facts(reads: Vec<IoFacts>) -> (IoHold, IoFacts, usize) {
-    let mut queue = reads.into_iter();
-    let mut pauses = 0;
-    let (v, f) = poll_io_hold(
-        || queue.next().expect("the poll read past the fixture"),
-        || pauses += 1,
-    );
-    (v, f, pauses)
-}
-
-/// Reads of `verdict` every 100 ms from 2,004 ms after the spawn up to the
-/// deadline: one at `IO_HOLD_DEADLINE_MS - 1` and the last at the deadline.
-fn reads_to_deadline(verdict: IoHold) -> Vec<IoFacts> {
-    let mut reads: Vec<IoFacts> = (0..80)
-        .map(|i| poll_read(verdict, 2004 + i * 100))
-        .filter(|f| f.elapsed_ms < IO_HOLD_DEADLINE_MS)
-        .collect();
-    reads.push(poll_read(verdict, IO_HOLD_DEADLINE_MS - 1));
-    reads.push(poll_read(verdict, IO_HOLD_DEADLINE_MS));
-    reads
-}
-
-#[test]
-fn io_hold_polls() {
-    use IoHold::*;
-    // Held at the first read: no pause, no second read.
-    assert_eq!(run_poll(vec![poll_read(Held, 2004)]), (Held, 2004, 1, 0));
-    // Review round 2 of PR 53: a writer that entered its write at ~1.2 s
-    // read wbytes 0 at 2,007 ms and was first counted at 2,528 ms. The
-    // poll waits for the count and the writer still inside its write.
-    assert_eq!(
-        run_poll(vec![
-            poll_read(NotOnDevice, 2007),
-            poll_read(NotOnDevice, 2108),
-            poll_read(NotOnDevice, 2209),
-            poll_read(NotOnDevice, 2310),
-            poll_read(NotOnDevice, 2411),
-            poll_read(Held, 2528),
-        ]),
-        (Held, 2528, 6, 5)
-    );
-    // The count came, but the writer had left its write by then: the
-    // other verdicts end the poll as they would end the single read.
-    for late in [Finished, Returned, NotInWrite, NotBlocked] {
-        assert_eq!(
-            run_poll(vec![poll_read(NotOnDevice, 2004), poll_read(late, 2105)]),
-            (late, 2105, 2, 1),
-            "{late:?}"
-        );
-        assert_eq!(run_poll(vec![poll_read(late, 2004)]), (late, 2004, 1, 0));
-    }
-    // No count by the deadline: NotOnDevice, and no read after the one at
-    // the deadline (inclusive); one millisecond before it still waits.
-    let reads = reads_to_deadline(NotOnDevice);
-    let n = reads.len() as u32;
-    let (v, f, pauses) = poll_facts(reads);
-    assert_eq!(
-        (v, f.elapsed_ms, f.reads, pauses),
-        (NotOnDevice, IO_HOLD_DEADLINE_MS, n, n as usize - 1)
-    );
-    assert_eq!(f.waited, vec![(NotOnDevice, n - 1, 2004)]);
-    // #54, QA of PR 58: under load the writer had not entered its write at
-    // the first read (futex, wchar 38, 2,014 ms). The poll waits for the
-    // entry as it waits for the count.
-    let (v, f, pauses) = poll_facts(vec![
-        poll_read(NotEntered, 2014),
-        poll_read(NotEntered, 2115),
-        poll_read(Held, 2216),
-    ]);
-    assert_eq!((v, f.elapsed_ms, f.reads, pauses), (Held, 2216, 3, 2));
-    assert_eq!(f.waited, vec![(NotEntered, 2, 2014)]);
-    // Entered, then waited for the count: both waits in one poll, in the
-    // order they came.
-    let (v, f, pauses) = poll_facts(vec![
-        poll_read(NotEntered, 2014),
-        poll_read(NotOnDevice, 2115),
-        poll_read(Held, 2216),
-    ]);
-    assert_eq!((v, f.elapsed_ms, f.reads, pauses), (Held, 2216, 3, 2));
-    assert_eq!(
-        f.waited,
-        vec![(NotEntered, 1, 2014), (NotOnDevice, 1, 2115)]
-    );
-    // Runs of reads in order: a writer seen in its write and then not
-    // (a runnable task reads `running`) shows each change.
-    let (v, f, _) = poll_facts(vec![
-        poll_read(NotOnDevice, 2014),
-        poll_read(NotEntered, 2115),
-        poll_read(NotOnDevice, 2216),
-        poll_read(Held, 2317),
-    ]);
-    assert_eq!((v, f.reads), (Held, 4));
-    assert_eq!(
-        f.waited,
-        vec![
-            (NotOnDevice, 1, 2014),
-            (NotEntered, 1, 2115),
-            (NotOnDevice, 1, 2216)
-        ]
-    );
-    // Any final verdict after a wait for the entry ends the poll with it:
-    // a writer that failed before its write is Finished, one that entered
-    // and left is NotInWrite.
-    for late in [Finished, Returned, NotInWrite, NotBlocked] {
-        let (v, f, pauses) = poll_facts(vec![
-            poll_read(NotEntered, 2004),
-            poll_read(NotEntered, 2105),
-            poll_read(late, 2206),
-        ]);
-        assert_eq!((v, f.elapsed_ms, f.reads, pauses), (late, 2206, 3, 2));
-        assert_eq!(f.waited, vec![(NotEntered, 2, 2004)], "{late:?}");
-    }
-    // Never entered by the deadline: NotEntered, final at the deadline
-    // (inclusive), still waiting one millisecond before it.
-    let reads = reads_to_deadline(NotEntered);
-    let n = reads.len() as u32;
-    let (v, f, pauses) = poll_facts(reads);
-    assert_eq!(
-        (v, f.elapsed_ms, f.reads, pauses),
-        (NotEntered, IO_HOLD_DEADLINE_MS, n, n as usize - 1)
-    );
-    assert_eq!(f.waited, vec![(NotEntered, n - 1, 2004)]);
-    // A task in another write (a 1 MiB count) with nothing returned reads
-    // as not entered: it waits and fails at the deadline, it never passes.
-    let other = |ms| {
-        let mut f = io_facts(
-            1,
-            syscall_check(vec![futex_task(), write_task(1_048_576, 2)], 38),
-            &['S', 'D'],
-        );
-        f.elapsed_ms = ms;
-        f
-    };
-    let (v, f, _) = poll_facts(vec![
-        other(2004),
-        other(IO_HOLD_DEADLINE_MS - 1),
-        other(IO_HOLD_DEADLINE_MS),
-    ]);
-    assert_eq!(
-        (v, f.elapsed_ms, f.reads),
-        (NotEntered, IO_HOLD_DEADLINE_MS, 3)
-    );
-    // A first read past the deadline that has not entered is final too.
-    assert_eq!(
-        run_poll(vec![poll_read(NotEntered, IO_HOLD_DEADLINE_MS + 50)]),
-        (NotEntered, IO_HOLD_DEADLINE_MS + 50, 1, 0)
-    );
-    // The D-state fallback cannot tell not yet from left: NotBlocked at
-    // the first read stays final.
-    let (v, f, pauses) = poll_facts(vec![poll_read(NotBlocked, 2004)]);
-    assert_eq!((v, f.reads, pauses), (NotBlocked, 1, 0));
-    assert!(f.waited.is_empty());
-    // A first read already past the deadline still decides by its facts.
-    assert_eq!(
-        run_poll(vec![poll_read(NotOnDevice, IO_HOLD_DEADLINE_MS + 50)]),
-        (NotOnDevice, IO_HOLD_DEADLINE_MS + 50, 1, 0)
-    );
-    assert_eq!(
-        run_poll(vec![poll_read(Held, IO_HOLD_DEADLINE_MS + 50)]),
-        (Held, IO_HOLD_DEADLINE_MS + 50, 1, 0)
-    );
-}
-
-/// Poll reads of a writer first seen in its write at `ms`: `NotEntered`
-/// every 100 ms from 2,004 ms before it, then `NotOnDevice` (no count)
-/// from `ms` every 100 ms and once at the deadline.
-fn seen_in_write_at(ms: u64) -> Vec<IoFacts> {
-    let mut reads: Vec<IoFacts> = (2004..ms)
-        .step_by(100)
-        .map(|t| poll_read(IoHold::NotEntered, t))
-        .collect();
-    reads.extend(
-        (ms..IO_HOLD_DEADLINE_MS)
-            .step_by(100)
-            .map(|t| poll_read(IoHold::NotOnDevice, t)),
-    );
-    reads.push(poll_read(IoHold::NotOnDevice, IO_HOLD_DEADLINE_MS));
-    reads
-}
-
-#[test]
-fn io_hold_late_entry_headline() {
-    // Review of PR 76: a writer seen in its write only after the latest
-    // entry the deadline covers fails as NotOnDevice at the deadline. The
-    // verdict stays (fail closed); the headline names the late start, not
-    // a device the bios may not pass.
-    let device = "the io.max device counted no write within 10000 ms of the spawn: \
-                  the writer's bios may not pass the limited device";
-    let late = |since: u64| {
-        format!(
-            "the writer was seen in its 40 MiB write only from {since} ms, after the latest \
-             entry the 10000 ms deadline covers (8900 ms): it started too late for the io.max \
-             device to count a write, which says nothing about the device"
-        )
-    };
-    let fail = |reads: Vec<IoFacts>| {
-        let (v, f, _) = poll_facts(reads);
-        assert_eq!(
-            (v, f.elapsed_ms),
-            (IoHold::NotOnDevice, IO_HOLD_DEADLINE_MS)
-        );
-        (io_hold_failure(v, ExitStatus::Signaled(9), &f), f)
-    };
-    // The reviewer's case: not entered at every read, in the write without
-    // a count only at the deadline read.
-    let (m, f) = fail(seen_in_write_at(IO_HOLD_DEADLINE_MS));
-    assert_eq!(f.waited, vec![(IoHold::NotEntered, 80, 2004)]);
-    assert!(m.starts_with(&late(IO_HOLD_DEADLINE_MS)), "{m}");
-    assert!(!m.contains("may not pass"), "{m}");
-    assert!(
-        m.contains("waited [NotEntered x80 from 2004 ms], ended by the deadline,"),
-        "{m}"
-    );
-    // The bound is inclusive: an entry at 8,900 ms is covered, so no count
-    // by the deadline still points at the device; one millisecond later
-    // it does not.
-    let (m, _) = fail(seen_in_write_at(IO_LATEST_ENTRY_MS));
-    assert!(m.starts_with(device), "{m}");
-    let (m, _) = fail(seen_in_write_at(IO_LATEST_ENTRY_MS + 1));
-    assert!(m.starts_with(&late(8_901)), "{m}");
-    // An early entry with no count is the device case.
-    let (m, _) = fail(seen_in_write_at(2_304));
-    assert!(m.starts_with(device), "{m}");
-    // Only the last stretch in the write counts: seen in it early, then
-    // not (a runnable task inside the write reads `running`), then in it
-    // again from 9,500 ms.
-    let mut reads = vec![
-        poll_read(IoHold::NotOnDevice, 2004),
-        poll_read(IoHold::NotEntered, 2105),
-    ];
-    reads.extend(seen_in_write_at(9_500).into_iter().skip(1));
-    let (m, f) = fail(reads);
-    assert_eq!(f.waited.first(), Some(&(IoHold::NotOnDevice, 1, 2004)));
-    assert_eq!(
-        f.waited.last().map(|w| (w.0, w.2)),
-        Some((IoHold::NotOnDevice, 9_500))
-    );
-    assert!(m.starts_with(&late(9_500)), "{m}");
-    // The fallback never reads NotEntered: D without a count all along is
-    // the device case.
-    let mut reads = reads_to_deadline(IoHold::NotOnDevice);
-    for r in &mut reads {
-        r.check = HoldCheck::DState {
-            refused: "io: EPERM".to_string(),
-        };
-    }
-    let (m, _) = fail(reads);
-    assert!(m.starts_with(device), "{m}");
-}
-
-#[test]
-fn io_hold_deadline_keeps_the_lift_proven() {
-    // ADR-007, "The timing tests": by the deadline at most one slice more
-    // than the rate allows has drained, and what is still queued must
-    // take longer than KILL_BOUND (10 s) to drain at the rate, or a
-    // destroy without the lift would pass too (mutant MA).
-    let slice = IO_KILL_WBPS / 10;
-    let drained = IO_KILL_WBPS * IO_HOLD_DEADLINE_MS / 1000 + slice;
-    let queued = IO_KILL_SIZE - drained;
-    assert_eq!(queued, 31_352_423);
-    assert!(queued >= 10 * IO_KILL_WBPS, "{queued}");
-    // And the deadline covers the measured case: the latest entry into the
-    // write (872 ms after the spawn) plus a first 1 MiB bio at the rate.
-    let first_count_ms = 872 + 1_048_576 * 1000 / IO_KILL_WBPS;
-    assert_eq!(first_count_ms, 1_872);
-    assert!(first_count_ms < IO_HOLD_DEADLINE_MS, "{first_count_ms} ms");
-    // #54: the poll also waits for a late entry. The latest entry it
-    // covers leaves one 1 MiB bio at the rate and one slice before the
-    // deadline; the QA failure's writer was still outside at 2,014 ms.
-    // A later entry only leaves more queued at the deadline, so the lift
-    // proof above holds for every entry the wait covers.
-    let latest_entry_ms = IO_HOLD_DEADLINE_MS - 1_048_576 * 1000 / IO_KILL_WBPS - 100;
-    assert_eq!((latest_entry_ms, IO_LATEST_ENTRY_MS), (8_900, 8_900));
-    assert!(2_014 < latest_entry_ms, "{latest_entry_ms} ms");
-    assert_eq!(10 * IO_KILL_WBPS, 10_485_760);
-    assert!(queued > 10 * IO_KILL_WBPS, "{queued}");
-}
-
-/// One `/proc/<pid>/smaps` mapping for the pure tests.
-fn smaps_block(range: &str, size_kb: u64, anon_huge_kb: u64, flags: &str) -> String {
-    format!(
-        "{range} rw-p 00000000 00:00 0 \n\
-         Size:           {size_kb:>8} kB\n\
-         KernelPageSize:        4 kB\n\
-         Rss:            {size_kb:>8} kB\n\
-         AnonHugePages:  {anon_huge_kb:>8} kB\n\
-         VmFlags: {flags}\n"
-    )
-}
-
-#[test]
-fn smaps_buffer_parses() {
-    // Measured layout: a 64 MiB malloc arena (65404 kB) before the buffer,
-    // so the buffer is found by the write's address, not by its size.
-    let heap = smaps_block("55d0c000-55d2d000", 132, 0, "rd wr mr mw me ac");
-    let arena = smaps_block("7f3a04000000-7f3a07fdf000", 65_404, 0, "rd wr mr mw me ac");
-    let buffer = smaps_block(
-        "7f3a0d800000-7f3a10000000",
-        40_960,
-        0,
-        "rd wr mr mw me ac nh",
-    );
-    let thp = smaps_block(
-        "7f3a0d800000-7f3a10000000",
-        40_960,
-        34_816,
-        "rd wr mr mw me ac hg",
-    );
-    let text = format!("{heap}{arena}{buffer}");
-    for addr in [0x7f3a_0d80_0000, 0x7f3a_0fff_ffff] {
-        assert_eq!(
-            smaps_buffer(&text, addr),
-            "40960 kB nh AnonHugePages 0 kB",
-            "{addr:#x}"
-        );
-    }
-    assert_eq!(
-        smaps_buffer(&format!("{heap}{thp}{arena}"), 0x7f3a_0e00_0000),
-        "40960 kB no nh AnonHugePages 34816 kB"
-    );
-    assert_eq!(
-        smaps_buffer(&text, 0x7f3a_0400_1000),
-        "65404 kB no nh AnonHugePages 0 kB"
-    );
-    // The end is exclusive; an address in no mapping, or no text.
-    assert_eq!(
-        smaps_buffer(&text, 0x7f3a_1000_0000),
-        "no mapping at 0x7f3a10000000"
-    );
-    assert_eq!(smaps_buffer("", 0x1000), "no mapping at 0x1000");
-    // The write's address comes from the task inside the 40 MiB write.
-    let w = write_task(IO_KILL_SIZE, 2);
-    assert_eq!(
-        write_buffer(&syscall_check(vec![futex_task(), w], 38)),
-        Some(0x7f3a_0d7f_f000)
-    );
-    for check in [
-        syscall_check(vec![futex_task()], 38),
-        syscall_check(vec![futex_task(), write_task(1_048_576, 2)], 38),
-        HoldCheck::DState {
-            refused: "io: EPERM".to_string(),
-        },
-    ] {
-        assert_eq!(write_buffer(&check), None, "{check:?}");
-    }
-}
-
-#[test]
-fn parse_syscall_forms() {
-    assert_eq!(parse_syscall("running\n"), TaskSyscall::Running);
-    assert_eq!(parse_syscall("running"), TaskSyscall::Running);
-    assert_eq!(parse_syscall("-1 0x0 0x0"), TaskSyscall::Blocked);
-    assert_eq!(parse_syscall("-1 0x7ffc0 0x7f3a1\n"), TaskSyscall::Blocked);
-    let measured = TaskSyscall::In {
-        nr: 1,
-        args: [3, 0x7f3a_0d7f_f000, 41_943_040, 0, 0, 0],
-    };
-    assert_eq!(
-        parse_syscall("1 0x3 0x7f3a0d7ff000 0x2800000 0x0 0x0 0x0 0x7f3a164aad28 0x7f3a1652b352\n"),
-        measured
-    );
-    assert_eq!(
-        parse_syscall("1 0x3 0x7f3a0d7ff000 0x02800000 0x0 0x0 0x0 0x7f3a164aad28 0x7f3a1652b352"),
-        measured
-    );
-    assert_eq!(
-        parse_syscall("1\t0x3 0x7F3A0D7FF000 0x2800000 0x0 0x0 0x0 0x7F3A164AAD28 0x7f3a1652b352"),
-        measured
-    );
-}
-
-/// Runs `f` and returns its panic message; fails when it does not panic.
-fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
-    match std::panic::catch_unwind(f) {
-        Ok(()) => panic!("no panic"),
-        Err(e) => e
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default(),
-    }
-}
-
-#[test]
-fn parse_syscall_rejects() {
-    let nine = |nr: &str, hex: &[&str]| format!("{nr} {}", hex.join(" "));
-    let ok8 = [
-        "0x3",
-        "0x0",
-        "0x2800000",
-        "0x0",
-        "0x0",
-        "0x0",
-        "0x7ffc0",
-        "0x7f3a1",
-    ];
-    let mut cases: Vec<String> = [
-        "",
-        "running 1",
-        "Running",
-        "-1 0x0",
-        "-1 0x0 0x0 0x0",
-        "running\u{200b}",
-        "-1\u{a0}0x0 0x0",
-        "-1 0x0 0x\u{200b}0",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    cases.push(nine("1", &ok8[..7]));
-    cases.push(format!("{} 0x0", nine("1", &ok8)));
-    cases.push(nine("+1", &ok8));
-    cases.push(nine("\u{ff11}", &ok8));
-    for bad in ["3", "0X3", "0x", "0x+3", "0xg", "0x10000000000000000"] {
-        let mut f = ok8;
-        f[0] = bad;
-        cases.push(nine("1", &f));
-    }
-    for line in cases {
-        let l = line.clone();
-        let m = panic_message(move || {
-            let _ = parse_syscall(&l);
-        });
-        assert!(m.contains(&format!("{line:?}")), "{line:?}: {m}");
-    }
-}
-
-#[test]
-fn proc_io_wchar_parses() {
-    let io = |wchar: &str| {
-        format!(
-            "rchar: 4096\nwchar: {wchar}\nsyscr: 2\nsyscw: 4\nread_bytes: 0\nwrite_bytes: 41943040\ncancelled_write_bytes: 0\n"
-        )
-    };
-    assert_eq!(proc_io_wchar(&io("38")), 38);
-    assert_eq!(proc_io_wchar(&io("41943130")), 41_943_130);
-    assert_eq!(proc_io_wchar("xwchar: 1\nwchar: 2\n"), 2);
-    assert_eq!(proc_io_wchar(&io("18446744073709551615")), u64::MAX);
-}
-
-#[test]
-fn proc_io_wchar_rejects() {
-    // No line with the key: the whole text is quoted.
-    for text in ["rchar: 1\nsyscw: 4\n", "wchar:38\n"] {
-        let t = text.to_string();
-        let m = panic_message(move || {
-            let _ = proc_io_wchar(&t);
-        });
-        assert!(m.contains(&format!("{text:?}")), "{text:?}: {m}");
-    }
-    // A line with the key and a bad value: the line is quoted.
-    for value in [
-        "",
-        "+38",
-        "-1",
-        "3 8",
-        "18446744073709551616",
-        "\u{ff13}\u{ff18}",
-    ] {
-        let line = format!("wchar: {value}");
-        let t = format!("rchar: 1\n{line}\nsyscr: 2\n");
-        let m = panic_message(move || {
-            let _ = proc_io_wchar(&t);
-        });
-        assert!(m.contains(&format!("{line:?}")), "{line:?}: {m}");
-    }
-}
-
-#[test]
-fn proc_refusal_classes() {
-    let e = std::io::Error::from_raw_os_error;
-    assert_eq!(proc_refusal(&e(libc::EACCES)), Some("EACCES"));
-    assert_eq!(proc_refusal(&e(libc::EPERM)), Some("EPERM"));
-    assert_eq!(proc_refusal(&e(libc::ENOENT)), None);
-    assert_eq!(proc_refusal(&e(libc::ESRCH)), None);
-}
-
-#[test]
-fn io_stat_wbytes_parses() {
-    let stat = "8:16 rbytes=1 wbytes=999 rios=1 wios=1 dbytes=0 dios=0\n\
-                8:1 rbytes=0 wbytes=4096 rios=0 wios=1 dbytes=0 dios=0\n";
-    // No line for the device yet: nothing submitted.
-    assert_eq!(io_stat_wbytes(stat, 259, 0), 0);
-    assert_eq!(io_stat_wbytes("", 8, 1), 0);
-    // The key ends in a space, so 8:1 never reads the 8:16 line.
-    assert_eq!(io_stat_wbytes(stat, 8, 1), 4096);
-    assert_eq!(io_stat_wbytes(stat, 8, 16), 999);
-    // The probe's loop_io_stat round trip.
-    let joined = crate::support::probe::joined_lines(stat);
-    assert_eq!(joined.matches(';').count(), 1, "{joined}");
-    let back = joined.replace(';', "\n");
-    for (major, minor) in [(8, 1), (8, 16), (259, 0)] {
-        assert_eq!(
-            io_stat_wbytes(&back, major, minor),
-            io_stat_wbytes(stat, major, minor)
-        );
-    }
-    // A line without counters (all zero, measured on CI) reads 0, also
-    // with another policy's keys on it.
-    assert_eq!(io_stat_wbytes("259:0 \n", 259, 0), 0);
-    assert_eq!(
-        io_stat_wbytes("259:0", 259, 0),
-        0,
-        "no key without the space"
-    );
-    assert_eq!(io_stat_wbytes("259:0 cost.usage=5\n", 259, 0), 0);
-    for bad in [
-        "8:1 rbytes=0 wios=1",
-        "8:1 wbytes=x rbytes=0",
-        "8:1 wbytes= rios=0",
-        "8:1 wbytes=+5",
-    ] {
-        let b = bad.to_string();
-        let m = panic_message(move || {
-            let _ = io_stat_wbytes(&b, 8, 1);
-        });
-        assert!(m.contains(&format!("{bad:?}")), "{bad:?}: {m}");
-    }
-}
-
-#[test]
-#[should_panic(expected = "8:1 rbytes=0 wios=1")]
-fn io_stat_wbytes_rejects_line_without_wbytes() {
-    let _ = io_stat_wbytes("8:1 rbytes=0 wios=1\n", 8, 1);
-}
-
-#[test]
-fn stat_state_parses() {
-    assert_eq!(stat_state("77 (a) D (b) S 1 2"), Some('S'));
-    assert_eq!(stat_state("4101 (probe) D 4100 4100 0 0\n"), Some('D'));
-    assert_eq!(stat_state("77 probe S 1 2"), None);
-    assert_eq!(stat_state("77 (probe)"), None);
-    assert_eq!(stat_state("77 (probe)  \n"), None);
 }
 
 /// Hang bound of each wait in `destroy_lifts_cpu_throttle`.
@@ -3612,17 +2256,12 @@ fn destroy_lifts_cpu_throttle() {
     const PERIOD_US: u64 = 1_000_000;
     const SPINNERS: usize = 4;
     let _alone = support::exclusive();
-    // Declared before the cgroup, as in destroy_lifts_io_throttle: a panic
-    // drops the cgroup first, which lifts cpu.max, then reaps the child.
+    // Declared before the cgroup: a panic drops the cgroup first, which
+    // lifts cpu.max, then reaps the child.
     let mut spinner = None;
     let cg = cgroup::create(
         "cpu-kill",
-        &limits(
-            256 << 20,
-            PIDS_MAX,
-            (PIDS_MAX * PERIOD_US, PERIOD_US),
-            IoLimits::none(),
-        ),
+        &limits(256 << 20, PIDS_MAX, (PIDS_MAX * PERIOD_US, PERIOD_US)),
     );
     let fixture = Fixture::new("cpu-kill");
     // stdout stays /dev/null: a closed pipe there made libtest in the probe
@@ -3821,30 +2460,17 @@ fn drop_reports_a_cgroup_it_cannot_remove() {
 }
 
 #[test]
-#[ignore = "host: cgroup v2 delegation (io)"]
+#[ignore = "host: cgroup v2 delegation (pids)"]
 fn failed_create_removes_its_cgroup() {
-    // Re-review of PR 3: a refused io.max line (an unknown device, ENODEV)
-    // made the teardown write the same line again, fail, and skip the
-    // removal. Only accepted lines are lifted now, and every teardown
-    // step runs.
-    let bad = boneli_sys::DeviceNumber {
-        major: 259,
-        minor: 65000,
-    };
-    let io = IoLimits::new(vec![IoMax {
-        dev: bad,
-        rbps: None,
-        wbps: Some(1 << 20),
-        riops: None,
-        wiops: None,
-    }])
-    .expect("one device");
-    let name = cgroup::unique_name("bad-io");
+    // Re-review of PR 3: a limit the kernel refuses, after the directory
+    // exists, must not leave it behind. pids.max takes at most the kernel's
+    // largest pid, far under 2^40.
+    let name = cgroup::unique_name("bad-pids");
     let path = cgroup::parent().path().join(&name);
     let result = Cgroup::create(
         cgroup::parent(),
         &name,
-        &limits(64 << 20, 16, (100_000, 100_000), io),
+        &limits(64 << 20, 1 << 40, (100_000, 100_000)),
     );
     let left = path.exists();
     let leaked = boneli_sys::leaked_cgroups();
@@ -3853,8 +2479,8 @@ fn failed_create_removes_its_cgroup() {
         matches!(
             result,
             Err(Error::CgroupFile {
-                file: "io.max",
-                errno: libc::ENODEV
+                file: "pids.max",
+                errno: libc::EINVAL
             })
         ),
         "{result:?}"
@@ -3962,8 +2588,9 @@ fn cgroup_view_stays_read_only() {
     // capabilities (sandbox_cannot_create_sub_cgroups,
     // kill_survives_chmod): since the privilege drop (ADR-007, D9) every
     // way to get a writable cgroup2 is refused by the missing
-    // CAP_SYS_ADMIN alone. Seccomp has no mount row and Landlock is not
-    // applied here. The functions are Linux 7.2's:
+    // CAP_SYS_ADMIN. Seccomp has no mount row; the program's Landlock
+    // domain (ADR-047) gives mount(2) the same EPERM, from the hook before
+    // may_mount(). The functions are Linux 7.2's:
     // - mount(2), both remounts and the new cgroup2: path_mount() returns
     //   EPERM when may_mount() fails (fs/namespace.c);
     // - mount_setattr: wants_mount_setattr() checks may_mount() before it
