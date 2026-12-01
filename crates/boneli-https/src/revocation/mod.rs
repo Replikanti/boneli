@@ -1185,6 +1185,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// A source that records the deadline of each fetch and fails at once.
+    struct Recording(Mutex<Vec<Instant>>);
+
+    impl CrlSource for Recording {
+        fn fetch(&self, _url: &CrlUrl, deadline: Instant) -> Reply {
+            self.0.lock().expect("deadlines").push(deadline);
+            Err(CrlFetchError::TimedOut)
+        }
+    }
+
+    /// Every CA fetch gets the request's deadline even when it has already
+    /// passed: no fetch is left a minimum time, and a passed deadline is
+    /// not taken as none. `tests/intermediates.rs` dials under a deadline
+    /// far ahead, where a minimum would not show.
+    #[test]
+    fn ca_fetches_keep_a_passed_request_deadline() {
+        let sent = [
+            include_bytes!("../../tests/data/chain-leaf-ca2.pem").as_slice(),
+            include_bytes!("../../tests/data/chain-ca2.pem"),
+            include_bytes!("../../tests/data/chain-ca1.pem"),
+        ];
+        let certs: Vec<_> = sent.into_iter().flat_map(chain).collect();
+        let mut store = RootCertStore::empty();
+        for root in chain(include_bytes!("../../tests/data/chain-root.pem")) {
+            store.add(root).expect("root");
+        }
+        let source = Arc::new(Recording(Mutex::new(Vec::new())));
+        let r = Revocation::on(
+            Arc::new(store),
+            provider(),
+            source.clone(),
+            Arc::new(NoOcsp),
+        );
+        let outer = Instant::now();
+        let result = r.check_chain_at(&certs, &name(), Some(outer), time(T0 + 3_600));
+        assert!(
+            matches!(result, Err(Error::RevocationUnknown(_))),
+            "{:?}",
+            result.err()
+        );
+        let seen = source.0.lock().expect("deadlines").clone();
+        assert!(seen.len() > 1, "{seen:?}");
+        assert!(seen.iter().all(|d| *d == outer), "{seen:?}, not {outer:?}");
+    }
+
     #[test]
     fn cache_refetches_at_next_update_and_not_before() {
         let script = Script::new(vec![ok(WEEK1), ok(DAY2)]);

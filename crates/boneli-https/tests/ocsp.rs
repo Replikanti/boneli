@@ -25,7 +25,7 @@ use boneli_http::{
     Transport, connect_tunnel,
 };
 use boneli_https::{
-    ConnectOptions, CrlFetchError, CrlSource, CrlUrl, Dial, Error, OcspSource,
+    ConnectOptions, CrlFetchError, CrlSource, CrlUrl, Dial, Error, OCSP_CHECK_DEADLINE, OcspSource,
     RevocationFailureKind, RevocationStatus, Roots, TlsConfig, TlsDial, TlsStream, connect,
     connect_over,
 };
@@ -49,8 +49,10 @@ const GOOD_REQ: &[u8] = include_bytes!("data/ocsp-good.req");
 const URL: &str = "http://ocsp.boneli.test/";
 
 /// Bounds every blocking read in these tests, so that a bug ends in a
-/// failure instead of a hang; far above any local delivery time.
-const GUARD: Duration = Duration::from_secs(10);
+/// failure instead of a hang; far above any local delivery time, and no
+/// shorter than the longest deadline a test dials under, so a loaded host
+/// does not end a handshake before that deadline does.
+const GUARD: Duration = OCSP_CHECK_DEADLINE;
 
 // ------------------------------------------------------------- helpers
 
@@ -533,22 +535,22 @@ fn ocsp_check_over_connect_tunnel() {
 
 // ------------------------------------------------- deadlines, defaults
 
-/// A source that records the deadline it was given and waits for it.
-struct Waiting {
+/// A source that records the deadline it was given and fails at once: the
+/// test checks the deadline passed on, not how long anything takes.
+struct Recording {
     deadlines: Mutex<Vec<Instant>>,
 }
 
-impl OcspSource for Waiting {
+impl OcspSource for Recording {
     fn fetch(&self, _responder: &CrlUrl, _request: &[u8], deadline: Instant) -> Reply {
         self.deadlines.lock().expect("deadlines").push(deadline);
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
         Err(CrlFetchError::TimedOut)
     }
 }
 
 #[test]
 fn tls_dial_deadline_bounds_ocsp_fetch() {
-    let source = Arc::new(Waiting {
+    let source = Arc::new(Recording {
         deadlines: Mutex::new(Vec::new()),
     });
     let config = TlsConfig::new(roots())
@@ -556,25 +558,23 @@ fn tls_dial_deadline_bounds_ocsp_fetch() {
         .with_ocsp_source(source.clone());
     let addr = serve(GOOD);
     let dial = TlsDial::new(config, options());
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(300);
+    // The latest deadline still before the check's own, which ends
+    // `OCSP_CHECK_DEADLINE` after the handshake: it leaves a loaded host
+    // the most time for the handshake, and only the dial's deadline can be
+    // the one the source is given.
+    let deadline = Instant::now() + OCSP_CHECK_DEADLINE;
     let error = match dial.dial("localhost", addr.port(), deadline) {
         Ok(_) => panic!("the dial passed"),
         Err(e) => e,
     };
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
     let inner = error
         .get_ref()
         .and_then(|e| e.downcast_ref::<Error>())
-        .expect("the TLS client's error");
+        .unwrap_or_else(|| panic!("not the TLS client's error: {error:?}"));
     assert!(matches!(inner, Error::RevocationUnknown(_)), "{inner:?}");
     let seen = source.deadlines.lock().expect("deadlines").clone();
     assert!(!seen.is_empty());
-    assert!(seen.iter().all(|d| *d <= deadline), "{seen:?}");
+    assert!(seen.iter().all(|d| *d == deadline), "{seen:?}");
 }
 
 #[test]
