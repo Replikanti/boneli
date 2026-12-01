@@ -99,8 +99,9 @@ layer on tmpfs, inside ids 0 and 999):
   Controls: the same file kinds that name a program of the container run,
   an interpreter that is absent gives ENOENT, and the binary itself runs
   where it is bound read-only, and gives EROFS for both calls. Without the
-  step, 72 of the 72 combinations started the runner's binary, and `chmod`
-  and `setxattr` succeeded in the 60 where it ran (the ELF interpreter
+  step, 72 of the 72 combinations started the runner's binary on 7.2.10, on
+  both CI architectures and on 6.1.192, and on 7.2.10 `chmod` and
+  `setxattr` succeeded in the 60 where it ran (as an ELF interpreter it
   crashes, after it was opened).
 - `the_containers_own_programs_run`: programs, scripts and the loader from
   the layer, the bind of `/usr`, the tmpfs, the workspace and the writable
