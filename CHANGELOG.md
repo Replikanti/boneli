@@ -1535,6 +1535,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   limit, and every `fsync` on the file system for the commit). The writers
   write to the fixture's tmpfs `/tmp`, and the test asserts from `io.stat`
   that their files reached no disk.
+- `boneli-https` tests (#161): four request-deadline tests
+  (`crl_lookup_stops_at_the_request_deadline`,
+  `ocsp_lookup_stops_at_the_request_deadline`,
+  `tls_read_stops_at_the_deadline`,
+  `proxy_silent_after_accept_fails_at_the_deadline`) no longer fail on a
+  loaded host. They prove the cut by the number of name queries and by
+  the order of events at the peer instead of by wall-clock bounds, and an
+  attempt whose connection and handshake used the deadline up is repeated
+  with twice the deadline, up to 6 attempts.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed

@@ -689,32 +689,99 @@ fn proxy_head_limits_inclusive() {
     }
 }
 
-/// A proxy that accepts and never answers fails the dial at the request
-/// deadline, within one `io` of it, not at `io` alone; a deadline already
-/// past dials nothing.
+/// A proxy on `listener` for one connection: reads the request head, sends
+/// the `200` at `deadline` or stays silent, then waits for what the client
+/// does next, until `GUARD` after `deadline`. Returns the head and how many
+/// bytes one read got after it, 0 for a client that closed.
+fn holding_proxy(
+    listener: &TcpListener,
+    deadline: Instant,
+    answers: bool,
+) -> thread::JoinHandle<io::Result<(String, usize)>> {
+    let listener = listener.try_clone().expect("listener");
+    thread::spawn(move || {
+        let (mut client, _) = listener.accept()?;
+        let guard = GUARD + deadline.saturating_duration_since(Instant::now());
+        client.set_read_timeout(Some(guard))?;
+        client.set_write_timeout(Some(GUARD))?;
+        let head = String::from_utf8_lossy(&read_head(&mut client)).into_owned();
+        if answers {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            // The client may have left already.
+            let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        }
+        match client.read(&mut [0u8; 1024]) {
+            Ok(n) => Ok((head, n)),
+            // Closed with the late answer unread.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok((head, 0)),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+/// The test's own connection to `listener`, closed for writing. The accept
+/// queue is first in, first out, so an accept that returns it shows that
+/// nothing else is left in the queue; it also ends an accept that the dial
+/// never reached.
+fn own_connection(listener: &TcpListener) -> TcpStream {
+    let own = TcpStream::connect(listener.local_addr().expect("addr")).expect("own connection");
+    own.shutdown(Shutdown::Write).expect("shutdown");
+    own
+}
+
+/// The next connection of `listener` is `own`.
+fn assert_next_is(listener: &TcpListener, own: &TcpStream, what: &str) {
+    let (_, next) = listener.accept().expect("accept");
+    assert_eq!(next, own.local_addr().expect("addr"), "{what}");
+}
+
+/// The request deadline ends the wait for the proxy's answer to `CONNECT`,
+/// not `io` alone: against a proxy that answers once the deadline has
+/// passed nothing follows the `CONNECT`, a silent one fails the dial the
+/// same way, and a deadline already past dials nothing.
 #[test]
 fn proxy_silent_after_accept_fails_at_the_deadline() {
-    let proxy = FakeProxy::start(OnConnect::Silent, vec![]);
-    let config = TlsConfig::new(roots(CA))
-        .expect("config")
-        .with_proxy(proxy.proxy());
-    // `io` far above the deadline: only the deadline can end the wait.
-    let dial = TlsDial::new(
-        config,
-        ConnectOptions::new(GUARD, GUARD, Duration::from_secs(30)).expect("options"),
-    );
-    let start = Instant::now();
-    let err = dial_err(&dial, "localhost", 443, start + Duration::from_millis(300));
-    let elapsed = start.elapsed();
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
-    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
-    assert_eq!(proxy.connections(), 1);
+    let target = || {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let config = TlsConfig::new(roots(CA))
+            .expect("config")
+            .with_proxy(Proxy::new("127.0.0.1", port).expect("proxy"));
+        // `io` far above the deadline, and above what `holding_proxy`
+        // waits: only the deadline can end the wait with `TimedOut`.
+        let options = ConnectOptions::new(GUARD, GUARD, GUARD * 3).expect("options");
+        (listener, TlsDial::new(config, options))
+    };
+    for answers in [true, false] {
+        common::until_conclusive(|budget| {
+            let (listener, dial) = target();
+            let deadline = Instant::now() + budget;
+            let proxy = holding_proxy(&listener, deadline, answers);
+            let err = dial_err(&dial, "localhost", 443, deadline);
+            assert!(Instant::now() >= deadline, "before the deadline: {err:?}");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+            let own = own_connection(&listener);
+            let (head, after) = proxy.join().expect("proxy thread").expect("proxy");
+            assert_eq!(after, 0, "bytes after the CONNECT");
+            if head.is_empty() {
+                // The deadline passed before the CONNECT was sent, or
+                // before the dial connected; then the proxy took `own`.
+                return false;
+            }
+            assert_eq!(
+                head,
+                "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n"
+            );
+            assert_next_is(&listener, &own, "a second connection");
+            true
+        });
+    }
 
+    let (listener, dial) = target();
     let err = dial_err(&dial, "localhost", 443, Instant::now());
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(proxy.connections(), 1, "dialed past the deadline");
+    let own = own_connection(&listener);
+    assert_next_is(&listener, &own, "dialed past the deadline");
 }
 
 // ------------------------------------------------------------- revocation

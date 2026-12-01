@@ -1,7 +1,8 @@
 //! Name servers on 127.0.0.1 for the tests that go through a call site
 //! (ADR-022): one that receives every query and never answers, as in
 //! ADR-006's measurement, and one that answers every A query with
-//! 127.0.0.1.
+//! 127.0.0.1. Also [`until_conclusive`], for the tests of a request
+//! deadline in real time.
 #![allow(dead_code)]
 
 use std::io::ErrorKind;
@@ -15,6 +16,34 @@ use boneli_https::{Resolver, ResolverConfig};
 
 /// How often the answering server looks at its stop flag.
 const POLL: Duration = Duration::from_millis(5);
+
+/// The first budget of [`until_conclusive`] and how many attempts it
+/// makes, each with twice the budget of the one before: 300 ms to 9.6 s,
+/// the last doubling below 10 s, the shortest handshake timeout its tests
+/// dial with, which would end a longer attempt before its deadline does.
+const FIRST_BUDGET: Duration = Duration::from_millis(300);
+const ATTEMPTS: u32 = 6;
+
+/// Runs `attempt`, the test of an operation under a deadline `budget`
+/// from now, until it returns true: the operation began before the
+/// deadline, so what the attempt asserted is about the cut. On a loaded
+/// host the connection and the handshake in front of the operation can
+/// use the deadline up; such an attempt returns false and is repeated
+/// with twice the budget, never passed. An attempt makes its assertions
+/// before it returns false.
+pub fn until_conclusive(mut attempt: impl FnMut(Duration) -> bool) {
+    let mut budget = FIRST_BUDGET;
+    for _ in 1..ATTEMPTS {
+        if attempt(budget) {
+            return;
+        }
+        budget *= 2;
+    }
+    assert!(
+        attempt(budget),
+        "the operation never began before its deadline, the last {budget:?} away"
+    );
+}
 
 /// A resolver that asks `server` only, `attempts` rounds of `try_timeout`.
 pub fn resolver_for(server: SocketAddr, try_timeout: Duration, attempts: u8) -> Resolver {
