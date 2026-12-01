@@ -149,6 +149,13 @@ pub enum Mount {
         /// Where it appears.
         target: InsidePath,
         /// Whether the sandbox may write through it.
+        ///
+        /// Bind a directory writable only if the sandbox may change every
+        /// file in it, whoever owns it. On kernels before 6.11 with the BPF
+        /// LSM active (Debian 12's among them) a sandboxed process can set
+        /// and remove `security.*` attributes on files of any owner and
+        /// mode there: the kernel skips the capability check and compares
+        /// no owner (ADR-045, D7). This crate does not check it.
         writable: bool,
     },
     /// A tmpfs, `nosuid,nodev`.

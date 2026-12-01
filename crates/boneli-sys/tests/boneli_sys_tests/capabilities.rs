@@ -372,7 +372,7 @@ pub fn setxattr_outcome(baseline: i32, got: i32) -> Result<CapOutcome, String> {
 
 /// The host's unfiltered answers of `caps-xattr-baseline`, by
 /// [`xattr_baseline_key`].
-fn caps_xattr_baselines() -> std::collections::BTreeMap<String, i32> {
+pub fn caps_xattr_baselines() -> std::collections::BTreeMap<String, i32> {
     let dir = TempDir::new("caps-xattr");
     let dir_s = dir.path().to_str().expect("a UTF-8 temp dir");
     let p = run_probe_host("caps-xattr-baseline", &[(XATTR_DIR_VAR, dir_s)]);

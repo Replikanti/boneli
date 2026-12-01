@@ -126,6 +126,7 @@ pub fn main(action: &str) -> ! {
         "caps-gated" => super::gated::caps_gated(),
         "caps-xattr-baseline" => caps_xattr_baseline(),
         "bpfilter-call" => bpfilter_call(),
+        "label-xattrs" => label_xattrs(),
         "nosys" => super::gated::nosys(),
         "tcp-serve" => tcp_serve(),
         "tcp-connect" => tcp_connect(),
@@ -2020,6 +2021,52 @@ fn caps_xattr_baseline() {
             unsafe { libc::removexattr(c.as_ptr(), name.as_ptr()) }
         };
         put(&format!("xattr:{key}"), &libc_errno(rc).to_string());
+    }
+}
+
+/// The calls of `label-xattrs`, in order: the removals first, while the
+/// file has no such attribute.
+pub const LABEL_CALLS: [&str; 6] = [
+    "removexattr",
+    "lremovexattr",
+    "fremovexattr",
+    "setxattr",
+    "lsetxattr",
+    "fsetxattr",
+];
+
+/// `label-xattrs` (ADR-045, D7): creates `BONELI_PROBE_FILE`, then removes
+/// and sets `security.apparmor` on each of `BONELI_PROBE_FILES` by every
+/// call of [`LABEL_CALLS`], as `label:<file>:<call>=<errno>`.
+fn label_xattrs() {
+    use std::os::fd::AsRawFd;
+    let own = input("BONELI_PROBE_FILE");
+    std::fs::write(&own, b"x").unwrap_or_else(|e| fail(3, &format!("create {own}: {e}")));
+    let name = c"security.apparmor";
+    for path in input("BONELI_PROBE_FILES").split(',') {
+        let c = c_path(path);
+        let file =
+            std::fs::File::open(path).unwrap_or_else(|e| fail(3, &format!("open {path}: {e}")));
+        let fd = file.as_raw_fd();
+        let value: *const libc::c_void = b"x".as_ptr().cast();
+        for call in LABEL_CALLS {
+            let rc = match call {
+                // SAFETY: both strings are NUL-terminated.
+                "removexattr" => unsafe { libc::removexattr(c.as_ptr(), name.as_ptr()) },
+                // SAFETY: as above.
+                "lremovexattr" => unsafe { libc::lremovexattr(c.as_ptr(), name.as_ptr()) },
+                // SAFETY: fd is open; the name is NUL-terminated.
+                "fremovexattr" => unsafe { libc::fremovexattr(fd, name.as_ptr()) },
+                // SAFETY: both strings are NUL-terminated, the value is one
+                // byte long.
+                "setxattr" => unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), value, 1, 0) },
+                // SAFETY: as above.
+                "lsetxattr" => unsafe { libc::lsetxattr(c.as_ptr(), name.as_ptr(), value, 1, 0) },
+                // SAFETY: fd is open; the name and value as above.
+                _ => unsafe { libc::fsetxattr(fd, name.as_ptr(), value, 1, 0) },
+            };
+            put(&format!("label:{path}:{call}"), &libc_errno(rc).to_string());
+        }
     }
 }
 

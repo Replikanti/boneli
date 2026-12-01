@@ -246,6 +246,24 @@ after 6.1, by `syscall_64.tbl`: `statmount` and `listmount` (6.8),
   path. The review of this PR ran it once, on Ubuntu 24.04's 6.8.0-147:
   both forms gave E2BIG and the test passed (the review's run, not
   repeated here).
+- **smaps_rollup** (found on the branch, 2026-11-30):
+  `anchor_releases_runner_memory` failed in 1 of 5 local guest runs with
+  `the buffer is not counted: 812 kB`. `show_smaps_rollup` on 6.1 loses a
+  mapping when another thread wants the address space during the read: it
+  drops the lock, `mas_find` then returns the next mapping, and `continue`
+  runs the loop's own `mas_find` past it (6.1.192
+  `fs/proc/task_mmu.c:965`–`979`; 7.0 gathers that mapping first). The
+  test process has other threads. `smaps` resumes at the address of the
+  first mapping not shown (`m_start`, `:141`). With three threads mapping
+  and unmapping, readings of a process with 256 MiB of dirty memory fell
+  below 256 MiB in 562 of 1,000 (an earlier run: 345) for `smaps_rollup`
+  and in 0 of 1,000 for the sum over `smaps`, in the 6.1.192 guest; quiet,
+  0 of 300 for both. The anchors tests now sum `smaps`
+  (`anonymous_is_summed_over_every_mapping`). They still fail when the
+  release keeps the heap: a release that skips mappings of 200 MiB and
+  more fails `anchor_releases_runner_memory` on 6.1.192 (three runs of
+  three, 262,724 kB kept) and 7.2.10. No production code reads either
+  file.
 - **F5, TCP-AO.** `setsockopt-tcp-ao` is observable on 6.1: option 38 is
   unknown, and `do_tcp_setsockopt` answers EINVAL for the probe's
   `optlen` 0 before its option switch (`net/ipv4/tcp.c:3637`), which
@@ -311,9 +329,9 @@ user without a filter (2026-11-30; `lockdown,capability,landlock,yama,apparmor,t
 | `security.capability` | refused (`cap_convert_nscap`, the census form's EPERM) | not checked: ENODATA where absent |
 | `security.ima`, `security.evm`, `trusted.x` | EPERM | EPERM |
 
-Nor does the file's mode or owner hold it back: `xattr_permission` leaves
-`security.*` to the security modules (`fs/xattr.c`), and the same user set
-`security.apparmor` on a root-owned file of mode 0600. Inside the sandbox
+Neither the file's mode nor its owner holds it back: the same user set
+`security.apparmor` on a root-owned file of mode 0600, on the host,
+without Boneli. Inside the sandbox
 the leg measures `security.capability` (removal) and `security.apparmor`
 (set and removal), for inside ids 0 and 999. On 7.2.10 with SELinux and
 the BPF LSM (the dev host) every form and baseline is EPERM; the review
@@ -340,13 +358,50 @@ gives ENODATA) requires the same and reports `not capability-checked by
 this kernel (BPF LSM before 6.11)`; every other pair fails, above all the
 one where the host refuses and the sandbox does not.
 
-**Residual: reach.** A file with an unmapped owner or group fails
-`xattr_permission` first (`HAS_UNMAPPED_ID`), and under the single id map
-(ADR-007 D1) only the runner's own ids are mapped, so from the sandbox
-only files the runner owns are in reach; a read-only mount refuses every
-attribute change, and the image's layers are mounted read-only (both
-read, not run). On such a host the kernel lets every local user do the
-same without Boneli, and to files of any owner.
+**Residual: reach.** From inside the sandbox too, files of *any* owner and
+mode in a directory bound writable. Measured on 6.1.192 on 2026-12-01 (a
+guest run by hand with a temporary test, not part of the leg, because
+making the files takes root): files owned 0:0, 1000:0, 0:1000 and
+1000:1000 (the runner), each with modes 0666 and 0600 and an attribute
+set by root beforehand, inside ids 0 and 999.
+
+| Mount | Foreign-owned (uid or gid unmapped) | The runner's own |
+|---|---|---|
+| writable `Mount::Bind` (ext4) | set and remove succeed; root's attribute was gone on the host | succeed |
+| writable `Mount::Overlay` (file in the lower directory) | EOVERFLOW from set and remove (`fs/overlayfs/copy_up.c:986`–`988`), the lower file unchanged | succeed, the lower file unchanged |
+| `Mount::Tmpfs` | a sandbox has no such file there | succeed |
+| read-only `Mount::Bind`, read-only root | EROFS (below) | EROFS |
+
+`setxattr`, `lsetxattr` and `removexattr` gave these on every file,
+`fsetxattr` and `fremovexattr` on every file the sandbox could open (a
+0600 file of another uid it could not). Nothing else checks:
+`xattr_permission` (`fs/xattr.c:88`) refuses only read-only and immutable
+targets and inodes with an unmapped id, and leaves `security.*` to the
+security modules (`:111`); its `HAS_UNMAPPED_ID` (`:103`,
+`include/linux/fs.h:2411`) maps the ids through the *mount's* user
+namespace, which for a bind of a host directory is the initial one, where
+every id is mapped, not through the caller's. An earlier text of this
+section said that only files the runner owns were in reach; it was read
+from the source, not run, and it was wrong.
+
+A read-only mount does hold: `mnt_want_write` comes before every other
+check (`fs/xattr.c:634`, `:671`, `:890`, `:923`).
+`mounts::read_only_mounts_keep_security_labels`, on every leg, requires
+EROFS from all six calls through a read-only `Mount::Bind`, on a one-layer
+root and on a root of two layers, for inside ids 0 and 999, and holds the
+writable bind, overlay and tmpfs of the same run to the host's baselines.
+A mount that is in fact writable gives 0 or ENODATA on 6.1 and EPERM on
+7.2, so it fails on both (shown by mutation: a read-only bind made
+writable in the test and in `mount.rs`, and a root without its read-only
+attribute, on 6.1.192 and 7.2.10).
+
+**Decided** (operator, 2026-12-01): the wider residual is stated, not
+enforced in boneli-sys; `Features::probe` and the syscall policy stay as
+they are. `Mount::Bind`'s `writable` says what binding a directory
+writable means, and no pod of #8 mounts a writable `Mount::Bind` (a
+requirement on #8, to be pinned by a test there). No production code builds
+one today, and ADR-042 says every writable file system of a pod is a
+tmpfs, which holds only files the sandbox made.
 
 **Residual: what it means.** Two things, not one. A sandboxed process can
 take a label *away* from such a file, so a policy keyed on it no longer
@@ -366,8 +421,9 @@ attributes in archives, the overlay reads `user.overlay.*`
 (`userxattr`), and no code of the runner names a `security.*` attribute
 (checked on 2026-11-30). Only the host's security module acts on one.
 
-A host that trusts `security.*` attributes on runner-owned files is not
-protected. Mitigation there: a kernel from 6.11, or an `lsm=` list
+A host that trusts `security.*` attributes on files in a directory bound
+writable, whoever owns them, is not protected; nor is one whose other
+local users reach the files. Mitigation there: a kernel from 6.11, or an `lsm=` list
 without `bpf`. Rejected: `Features::probe` refusing such hosts (it would
 refuse Debian 12, the floor's distribution); the policy denying the
 `*xattr` calls outright (seccomp cannot read the attribute name, so
@@ -423,7 +479,7 @@ a later step calls it.
 | 30 socket tries | the block's existing hang bound; the block took 0 to 1 s in CI |
 | `timeout-minutes` 11 | 3 times the slowest of the three measuring runs, 603 s, rounded up |
 | Monday 05:47 UTC | D8 |
-| 30 + 104 host tests | `--list --ignored` in the measuring runs (21 + 86 at 38711d7; 33 + 104 after the rebase onto part 4 of #8) |
+| 30 + 104 host tests | `--list --ignored` in the measuring runs (21 + 86 at 38711d7; 33 + 105 after the rebase onto part 4 of #8 and with `read_only_mounts_keep_security_labels`) |
 | 8 gap ids | D4 |
 
 **The measuring runs** (run 46466457126, attempts 1 to 3, 2026-11-30, one
@@ -464,8 +520,8 @@ socket wait, `apparmor_profile_is_narrow`, `seccomp_rows` and
   When it retires, the build moves into an `ubuntu:22.04` container step
   (measured: 19 s) and the VM runs on a newer runner.
 - The F4 residual (D7) on hosts with the BPF LSM before 6.11: a sandboxed
-  process can set and remove `security.*` labels on runner-owned files in
-  writable mounts.
+  process can set and remove `security.*` labels on files of any owner in a
+  directory bound writable. No production code binds one today.
 - `KNOWN_GAPS` is unchanged; the leg uses existing ids only.
 
 ## Alternatives considered

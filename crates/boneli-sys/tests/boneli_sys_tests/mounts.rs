@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use boneli_sys::{DEV_ENTRIES, Error, Mount, Root, Spec, Stdio, Step, spawn};
 
+use crate::capabilities::{caps_xattr_baselines, removexattr_outcome, setxattr_outcome};
+use crate::support::probe::LABEL_CALLS;
 use crate::support::rootfs::{Fixture, inside};
 use crate::support::{self, Probe, TempDir, dev_null, ids, report, run_probe_on};
 
@@ -158,6 +160,106 @@ fn root_is_read_only() {
         !fixture.layer.join("etc/x").exists() && !fixture.layer.join("new").exists(),
         "the layer was written"
     );
+}
+
+/// `security.*` attributes before Linux 6.11 with the BPF LSM (ADR-045,
+/// D7): the kernel checks neither capability, mode nor owner, so a
+/// read-only mount is what keeps a host file's labels. Set and remove of
+/// `security.apparmor` through a read-only bind, on a one-layer root and on
+/// a root of two layers give EROFS on every kernel, before any other check
+/// (`mnt_want_write`). A mount that is in fact writable gives 0 or ENODATA
+/// (6.1) or EPERM (7.x), so EROFS is exact both ways; the writable bind,
+/// tmpfs and overlay of the same run are the controls.
+#[test]
+#[ignore = "host: unprivileged user namespaces, overlayfs, Linux 6.1"]
+fn read_only_mounts_keep_security_labels() {
+    let baselines = caps_xattr_baselines();
+    let set_base = baselines["set:security.apparmor"];
+    let remove_base = baselines["remove:security.apparmor"];
+    let erofs = libc::EROFS.to_string();
+    let mut failures = Vec::new();
+    for inside_id in [0, 999] {
+        for layers in [1, 2] {
+            let fixture = Fixture::new("labels");
+            let ro = fixture.tree().dir("ro-bind");
+            let lower = fixture.tree().dir("ov-lower");
+            let top = fixture.tree().dir("layers/top");
+            std::fs::create_dir_all(fixture.layer.join("label")).expect("mkdir label");
+            std::fs::create_dir_all(top.join("label")).expect("mkdir top label");
+            for file in [
+                ro.join("f"),
+                lower.join("f"),
+                fixture.workspace.join("f"),
+                fixture.layer.join("label/bottom"),
+                top.join("label/top"),
+            ] {
+                std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            }
+            let mut mounts = fixture.mounts();
+            mounts.push(Mount::Bind {
+                source: ro,
+                target: inside("/shm-ro"),
+                writable: false,
+            });
+            mounts.push(Mount::Overlay {
+                lower,
+                upper: fixture.tree().dir("ov-upper"),
+                work: fixture.tree().dir("ov-work"),
+                target: inside("/work2"),
+            });
+            let mut roots = vec![fixture.layer.clone()];
+            let mut read_only = vec!["/shm-ro/f", "/label/bottom"];
+            if layers == 2 {
+                roots.push(top);
+                read_only.push("/label/top");
+            }
+            let writable = ["/workspace/f", "/work2/f", "/tmp/f"];
+            let files: Vec<&str> = read_only.iter().chain(&writable).copied().collect();
+            let p = run_probe_on(
+                "label-xattrs",
+                ids(inside_id, inside_id),
+                &[
+                    ("BONELI_PROBE_FILE", "/tmp/f"),
+                    ("BONELI_PROBE_FILES", &files.join(",")),
+                ],
+                fixture.root_with(roots, mounts),
+            );
+            p.assert_ok();
+            for call in LABEL_CALLS {
+                for file in &read_only {
+                    let got = p.get(&format!("label:{file}:{call}"));
+                    if got != erofs {
+                        failures.push(format!(
+                            "inside {inside_id}, {layers} layers: {call} on {file}: errno {got}, \
+                             a read-only mount gives {erofs}"
+                        ));
+                    }
+                }
+                for file in writable {
+                    let got: i32 = p
+                        .get(&format!("label:{file}:{call}"))
+                        .parse()
+                        .expect("an errno");
+                    let outcome = if call.contains("remove") {
+                        removexattr_outcome(remove_base, got)
+                    } else {
+                        setxattr_outcome(set_base, got)
+                    };
+                    match outcome {
+                        Ok(o) if inside_id == 0 && layers == 1 => report(&format!(
+                            "read_only_mounts_keep_security_labels: writable {file}: {call} \
+                             errno {got} ({o:?})"
+                        )),
+                        Ok(_) => {}
+                        Err(e) => failures.push(format!(
+                            "inside {inside_id}, {layers} layers: {call} on writable {file}: {e}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) {

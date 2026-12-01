@@ -1214,7 +1214,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or removing a `security.*` attribute is held to the host's own
   unfiltered answer, since the BPF LSM before 6.11 makes the kernel skip
   the capability check, so that a sandboxed process can plant or drop such
-  a label on a runner-owned file there (a residual, ADR-045 D7).
+  a label on a file of any owner in a directory bound writable there (a
+  residual, ADR-045 D7, stated on `Mount::Bind`).
 - The kernel floor is Linux 6.1 (was 5.19), ADR-044, amending ADR-007 D3:
   `Features::probe` refuses a kernel whose cgroup has the pids
   controller's `pids.max` but not `pids.peak` (added in 6.1) with the new
