@@ -38,6 +38,8 @@ pub(crate) enum Fault {
     /// A name file of the pod's last container is gone before its anchor
     /// resumes.
     LastResume,
+    /// A drop does not wait for pods that were left.
+    ZeroLeftoverBound,
     /// A thaw reports a failure after it thawed.
     ThawFails,
     /// The kill of an exec at its wall limit reports that it did not end it
@@ -106,6 +108,14 @@ impl Faults {
         }
     }
 
+    pub(crate) fn leftover_bound(&self, bound: Duration) -> Duration {
+        if self.has(Fault::ZeroLeftoverBound) {
+            Duration::ZERO
+        } else {
+            bound
+        }
+    }
+
     pub(crate) fn collected(
         &self,
         got: Result<Collected, boneli_sys::Error>,
@@ -147,6 +157,10 @@ impl Faults {
     pub(crate) fn service_started(&self, _: &Child) {}
 
     pub(crate) fn freeze_bound(&self, bound: Duration) -> Duration {
+        bound
+    }
+
+    pub(crate) fn leftover_bound(&self, bound: Duration) -> Duration {
         bound
     }
 

@@ -81,7 +81,7 @@ fn assert_back(host: &Host, before: &Held, after: &str) {
     );
 }
 
-/// D10's formula: n containers and s services hold 8 + 2n + 4s descriptors
+/// D10's formula: n containers and s services hold 8 + 3n + 4s descriptors
 /// and 1 + s threads at rest, a running exec 6 descriptors (two of them the
 /// read ends of its output) and a thread more; a destroy gives all back.
 #[test]
@@ -95,7 +95,7 @@ fn runner_resources_are_accounted() {
     let id = host.pod(&two());
     let at_rest = held_soon(&host, |now| now.threads == before.threads + 1);
     assert_eq!(at_rest.cgroups.len(), before.cgroups.len() + 1);
-    assert_eq!(at_rest.descriptors, before.descriptors + 8 + 2 * 2);
+    assert_eq!(at_rest.descriptors, before.descriptors + 8 + 3 * 2);
     assert_eq!(at_rest.threads, before.threads + 1);
     assert_eq!((at_rest.pod_dirs, at_rest.leases), (1, 2));
     host.adapter.start(&id, &sleeper()).expect("start");
@@ -412,15 +412,9 @@ fn service_refusals_answer_during_an_exec() {
     assert_eq!(records[0].refusals.entries.len(), 1);
 }
 
-/// A cgroup that cannot be removed: the pod's processes may run, so what
-/// they may have mounted stays, and nothing waits for them.
-#[test]
-#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
-fn leaked_cgroup_keeps_what_it_may_hold() {
-    if !isolated("host::lifecycle::leaked_cgroup_keeps_what_it_may_hold") {
-        return;
-    }
-    let host = Host::new("leak");
+/// A pod whose cgroup cannot be removed when it is destroyed, kept by a child
+/// cgroup as only the host can make one, and the layer it mounts.
+fn leftover(host: &Host) -> (PathBuf, boneli_app::LayerRef) {
     let prepare = host.pod(&SandboxSpec {
         phase: Phase::Prepare,
         ..spec()
@@ -432,8 +426,8 @@ fn leaked_cgroup_keeps_what_it_may_hold() {
         dependencies: vec![layer.clone()],
         ..spec()
     });
+    host.adapter.start(&id, &sleeper()).expect("start");
     let cgroup = host.cgroup(&id);
-    // A child cgroup, as only the host can make one, keeps it.
     for file in ["cgroup.max.depth", "cgroup.max.descendants"] {
         fs::write(cgroup.join(file), "1").expect("allow a child");
     }
@@ -443,19 +437,115 @@ fn leaked_cgroup_keeps_what_it_may_hold() {
         why.contains(cgroup.to_str().expect("UTF-8")),
         "the cgroup is named: {why}"
     );
-    assert_eq!(leaked_cgroups(), std::slice::from_ref(&cgroup));
     assert_eq!(host.adapter.destroy(&id), Err(SandboxError::UnknownSandbox));
-    assert_eq!(leases(&host.leases).live, 1, "the lease is kept");
-    assert_eq!(host.pod_dirs(), 1, "the pod's directory stays");
-    detail(host.adapter.release(&layer));
-    assert_eq!(host.layer_dirs(), 1, "its layer counts as mounted");
-    let Host {
-        adapter, scratch, ..
-    } = host;
-    drop(adapter);
-    assert!(scratch.path("root/pods").exists(), "the root stays");
-    fs::remove_dir(cgroup.join("child")).expect("remove the child");
-    fs::remove_dir(&cgroup).expect("remove the cgroup");
+    assert_eq!(leaked_cgroups(), std::slice::from_ref(&cgroup));
+    (cgroup, layer)
+}
+
+/// What a pod that could not be ended may have mounted stays, and goes with
+/// the next operation that finds its cgroup removable: a host that is slow to
+/// let a task die leaks nothing for good.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_pod_slow_to_end_is_ended_later() {
+    for (test, ends_it) in ["create", "destroy", "release"].iter().zip(0..) {
+        let name = "host::lifecycle::a_pod_slow_to_end_is_ended_later";
+        if !isolated_as(name, test) {
+            continue;
+        }
+        let host = Host::new("slow");
+        let before = Held::now(&host);
+        let live = host.pod(&spec());
+        let (cgroup, layer) = leftover(&host);
+        let kept = || {
+            (
+                leases(&host.leases).live,
+                host.pod_dirs(),
+                host.layer_dirs(),
+            )
+        };
+        // Every operation that tries fails to, and keeps all of it.
+        detail(host.adapter.release(&layer));
+        let other = host.pod(&spec());
+        host.adapter.destroy(&other).expect("destroy");
+        assert_eq!(kept(), (2, 2, 1), "the lease, the directory, the layer");
+        fs::remove_dir(cgroup.join("child")).expect("remove the child");
+        match ends_it {
+            0 => {
+                let id = host.pod(&spec());
+                host.adapter.destroy(&id).expect("destroy");
+            }
+            1 => host.adapter.destroy(&live).expect("destroy"),
+            _ => {}
+        }
+        // The last of the three ends it and then finds the layer free.
+        host.adapter.release(&layer).expect("release");
+        assert!(!cgroup.exists());
+        let _ = host.adapter.destroy(&live);
+        assert_eq!(kept(), (0, 0, 0));
+        assert_back(&host, &before, "the pod that was left");
+    }
+}
+
+/// A drop waits for a pod that was left, and past its bound leaves it and the
+/// root as they are.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_drop_ends_a_pod_that_was_left() {
+    let name = "host::lifecycle::a_drop_ends_a_pod_that_was_left";
+    if isolated_as(name, "ends") {
+        let host = Host::new("drop-ends");
+        let (cgroup, _) = leftover(&host);
+        let child = cgroup.join("child");
+        let Host {
+            adapter,
+            scratch,
+            leases: shared,
+            ..
+        } = host;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                fs::remove_dir(&child).expect("remove the child");
+            });
+            drop(adapter);
+        });
+        assert!(!cgroup.exists());
+        assert!(!scratch.path("root").exists(), "the root is gone");
+        assert_eq!(leases(&shared).live, 0);
+    }
+    if isolated_as(name, "leaves") {
+        let host = Host::new("drop-leaves");
+        let (cgroup, _) = leftover(&host);
+        host.adapter.faults.inject(Fault::ZeroLeftoverBound);
+        let Host {
+            adapter,
+            scratch,
+            leases: shared,
+            ..
+        } = host;
+        drop(adapter);
+        assert!(scratch.path("root/pods").exists(), "the root stays");
+        assert_eq!(leases(&shared).live, 1, "the lease is kept");
+        fs::remove_dir(cgroup.join("child")).expect("remove the child");
+        fs::remove_dir(&cgroup).expect("remove the cgroup");
+    }
+}
+
+/// A read of the records that lost the race with a `destroy` finds no
+/// sandbox; an empty list would say that no service was refused anything.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn records_of_a_destroyed_pod_are_unknown() {
+    let _runs = shared();
+    let host = Host::new("records-race");
+    let id = host.pod(&spec());
+    host.adapter.start(&id, &sleeper()).expect("start");
+    // As the reader holds it that was between the map and the list.
+    let pod = host.adapter.pod(&id).expect("a live pod");
+    assert_eq!(pod.service_refusals().map(|r| r.len()), Ok(1));
+    host.adapter.destroy(&id).expect("destroy");
+    assert_eq!(pod.service_refusals(), Err(SandboxError::UnknownSandbox));
 }
 
 #[test]
@@ -484,7 +574,6 @@ fn runner_swap_refused_without_override() {
                 images: BTreeMap::new(),
                 leases: SharedLeases::default(),
             }),
-            io: IoLimits::none(),
             host: HostOverrides { allow_runner_swap },
         };
         LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")))

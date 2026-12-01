@@ -457,8 +457,7 @@ mount, UTS and IPC namespaces and holds its pins as open descriptors.
   its fill point which loopback addresses exist (`/etc/hosts` lists
   `::1` only where `lo` has it, D7).
 - **A later anchor** (`Anchor::join`) and **every command**
-  (`Anchor::exec`, and `Anchor::start` for a service, whose three
-  standard descriptors are `/dev/null`) start in two stages. Stage 1 is
+  (`Anchor::exec`, for a service too) start in two stages. Stage 1 is
   cloned into the pod's cgroup with no namespace. It calls `setns` on
   the anchor's pidfd and then `unshare`, then clones stage 2 with
   `CLONE_PARENT | CLONE_PARENT_SETTID`, records its pid and exits:
@@ -764,14 +763,22 @@ leg in part 7.
 target), `/tmp` and `/dev/shm` of each container are tmpfs of the sizes
 the spec gives; the root stays read-only. Nothing a workload writes
 reaches the host's disk except through `seal`, which is bounded (D6), and
-a pod ends with its memory: no file outlives it, ADR-007 D8's
-buffered-writeback OOM and the release of `O_DIRECT` bios after the lift
-cannot arise, because the pod has no block device to write to.
-`memory.swap.max` of the pod is 0, because swap would move its tmpfs
-pages onto the disk. `io.max` stays, as `LinuxSandboxConfig::io`,
-explicit and without a default, for reads of the layers. PostgreSQL keeps
-its data and its socket directory under `/tmp`, which is the command line
-of #13 and #31.
+a pod ends with its memory: no file outlives it, and it has no file on a
+host file system to write, so ADR-007 D8's buffered-writeback OOM and the
+release of `O_DIRECT` bios after the lift have nothing to arise from. That
+is not the same as no block-device write: `sync(2)` in a pod runs the host
+file system's own writeback in the pod's task (#157), and part 2 of #162
+denies it. `memory.swap.max` of the pod is 0, because swap would move its
+tmpfs pages onto the disk. PostgreSQL keeps its data and its socket
+directory under `/tmp`, which is the command line of #13 and #31.
+
+**No `io.max`, for reads either** (requirements from #157 and #162,
+operator 2026-12-01; the plan had a `LinuxSandboxConfig::io` for reads of
+the layers). A limit on a task is a limit on whatever that task carries for
+the host: beside a pod at `wbps` 8 MiB/s a host `fdatasync` took 2.8 and
+4.3 s instead of 0.05 to 0.10 s (btrfs), and beside a read limit alone
+11.3 to 12.6 s instead of 0.2 to 0.9 s (ext4; both measured in those
+issues). So the adapter sets none, and no `memory.max` is sized from one.
 
 **One function builds every mount list** (`pod::mounts`), and it has one
 place that makes a bind, read-only. A requirement from #144: before Linux
@@ -779,7 +786,11 @@ place that makes a bind, read-only. A requirement from #144: before Linux
 in a writable bind (ADR-045, D7). `no_pod_mount_is_a_writable_bind` takes
 the list of every container, with and without dependencies and brokers
 (the phase changes nothing else), and fails on a writable bind or
-overlay. The host tests need no bind of the host either: a container's
+overlay. The overlay is a requirement of its own, from #165: the last
+unmount of a writable overlay syncs the whole file system of its `upper`,
+also from a process that exits with it. An exec and a service have no list
+but the procfs mounts of a joined process
+(`joined_operations_mount_procfs_alone`). The host tests need no bind of the host either: a container's
 root there is the host's `/usr` as a read-only layer, so the test-only
 host binds the plan had are gone.
 
@@ -1181,11 +1192,32 @@ then closes the workspace's descriptor, which alone would keep the tmpfs,
 then drops children and anchors, then the leases, whose layers they had
 mounted (`pins_live_until_destroy_returns`), then removes the pod's
 directory. If the cgroup could not be removed, something may run in it: the
-children, the anchors and the leases are forgotten instead of waited for,
-the directory stays, the layers stay counted as mounted, and the error
-names the cgroup, which is in `leaked_cgroups` for #33
-(`leaked_cgroup_keeps_what_it_may_hold`). Dropping the adapter destroys
-every live pod and removes its root, unless a pod left its directory.
+children, the anchors and the leases are kept instead of waited for, the
+directory stays, the layers count as mounted, and the error names the
+cgroup.
+
+**A pod that is slow to end.** `Cgroup::destroy` waits 10 s for an empty
+cgroup (ADR-007, D8), which is outside the rule below; a host slow enough
+for a 23.7 s setup can be slow enough for that. Past it `destroy` is
+`Failed` and the handle unknown, and the pod is kept as above. It is not
+lost: every later `create`, `destroy` and `release` kills what is left in
+the cgroup again, tries to remove it, and then ends the rest of the pod
+(`a_pod_slow_to_end_is_ended_later`). Dropping the adapter destroys every
+live pod, then tries the kept ones every 20 ms until they are gone or the
+kill bound has passed, and removes its root; only a pod that outlives that
+stays, with its cgroup, its directory and the root, for #33
+(`a_drop_ends_a_pod_that_was_left`). Rejected: a longer wait in `destroy`,
+which would hold the caller that ends a run over its budget.
+
+**Standard descriptors.** What a process holds a descriptor of, it can
+change through the mount that was opened on: `utime` on the host's
+`/dev/null` as an exec's input moved the host's times (review run 1 of part
+6), and before Linux 6.11 the same reaches `security.*` (ADR-045, D7). So
+an exec gets pipes, its input one that is at its end, and a service an
+ended pipe and the container's own `/dev/null`, opened through the
+container's `/dev` on its read-only mount, once per descriptor. No host
+file is a `Stdio` (`stdio_reaches_no_host_inode`), and `boneli-sys` has no
+call that opens one: `Anchor::start`, which did, is gone.
 
 One teardown ends a failed `create` and a `destroy`: after a failure at
 the second lease, at the second container's mounts, at the copy-in, at a
@@ -1216,11 +1248,12 @@ what its bound is for. The slowest of each:
 | CI arm64, 50 runs: 32 spinners | 75.2 ms | 33.0 ms | 28.1 ms | 9.1 ms |
 | dev host, shared: 50 runs idle | 66.3 ms | 49.9 ms | 51.8 ms | 29.9 ms |
 | dev host, shared: 3 runs floor | 23,683.7 ms | 20,806.2 ms | 15,697.8 ms | 8,597.6 ms |
+| dev host, shared: 1 run floor (review of part 6) | 28.7 s | | | |
 
 The dev host's rows are not those of an idle host: it ran other builds in
 the same 300 % slice, which is also why its floor has 3 runs and its
 spinner condition none. They are the slowest all the same, so they set the
-bounds: 237 s for a setup (the create's time, whose four phases are each
+bounds: 287 s for a setup (the create's time, whose four phases are each
 bounded), 157 s for a kill and 86 s for a freeze. The factor 10 is over
 the worst case measured, on a host that was loaded while it was measured.
 Copy-in time is not counted, because the anchor waits at its fill point
@@ -1371,10 +1404,11 @@ the list of services, also on a failed pod.
 
 **The runner's resources** (item 5), pinned by
 `runner_resources_are_accounted` in a process of its own: a pod of n
-containers and s services holds 8 + 2n + 4s descriptors at rest. Seven are
+containers and s services holds 8 + 3n + 4s descriptors at rest. Seven are
 the cgroup's (its directory, its parent, `cgroup.kill`, `cgroup.events`,
 `cgroup.freeze`, `memory.events` and the keeper's `memory.stat`), one is
-the workspace's root, two are each anchor's (pidfd, cgroup) and four each
+the workspace's root, three are each container's (its anchor's pidfd and
+cgroup, and its `/dev`, for the standard descriptors of services) and four each
 service's (pidfd, listener, both ends of the supervisor's stop pipe). A
 running exec adds those four and the read ends of its two pipes, and a
 lease what the store holds (`boneli-oci`: one per distinct layer). Threads:
@@ -1431,6 +1465,11 @@ Rejected:
   crate forbids.
 - Every user inside gets a group id equal to its user id: the port has no
   group, and one id is mapped (ADR-007, D1).
+- `nsdelegate` is checked when the parent cgroup is opened, not at each
+  `create`: a host that remounts cgroup2 without it under a running adapter
+  is not noticed until part 7's preflight, which runs the host's features at
+  every `create` (D9). What it guards is the second layer: a pod has no
+  cgroup2 mount and no capability to make one.
 - A runner that is killed leaves its pods' anchors, cgroups, the adapter's
   root and the sealed layers behind (#33).
 - The in-memory adapter cannot export a symlink: its snapshot format

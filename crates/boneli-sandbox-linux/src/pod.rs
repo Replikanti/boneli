@@ -61,6 +61,17 @@ pub(crate) struct Service {
     child: Child,
 }
 
+/// A container of the pod.
+pub(crate) struct Container {
+    name: ContainerName,
+    anchor: Anchor,
+    /// Its `/dev`, opened at the fill point: a service's standard
+    /// descriptors are opened there, on the container's own read-only
+    /// mounts, so that what the workload does to them reaches no inode of
+    /// the host (ADR-045, D7).
+    dev: OwnedFd,
+}
+
 /// Everything a pod holds, from the first piece `create` makes on, so that
 /// one teardown ends a failed `create` and a `destroy` alike. The fields
 /// are declared in the order of the teardown, which a drop then follows.
@@ -76,12 +87,19 @@ pub(crate) struct Parts {
     /// failed. They stay until the teardown, because dropping one waits for
     /// it without a bound.
     pub stuck: Vec<Child>,
-    /// In the order of the spec's containers.
-    pub anchors: Vec<(ContainerName, Anchor)>,
+    /// In the order of the spec's.
+    pub containers: Vec<Container>,
     pub leases: Vec<Box<dyn LeasedRootfs>>,
     pub dir: Option<PathBuf>,
     /// The layers counted as mounted.
     pub layers: Vec<LayerRef>,
+}
+
+/// A teardown that did not end as it should.
+pub(crate) struct Torn {
+    pub why: String,
+    /// What the pod left, for [`Leftover::retry`].
+    pub left: Option<Box<Leftover>>,
 }
 
 impl Parts {
@@ -91,49 +109,90 @@ impl Parts {
     ///
     /// While the cgroup could not be removed, something may run in it, and
     /// dropping a child or an anchor would wait for it without a bound. So
-    /// the children, the anchors and the leases are forgotten, the
-    /// directory stays, and the layers stay counted: what still runs may
-    /// have them mounted. The error names the cgroup.
-    pub(crate) fn teardown(mut self, layers: &Layers) -> Result<(), String> {
+    /// all of it stays as it is, the layers count as mounted, the error
+    /// names the cgroup, and the caller tries again later.
+    pub(crate) fn teardown(mut self, layers: &Layers) -> Result<(), Torn> {
         let mut problems = Vec::new();
-        let mut dead = true;
-        if let Some(cgroup) = self.cgroup.take()
-            && let Err(e) = cgroup.destroy()
-        {
-            dead = matches!(e, boneli_sys::Error::CgroupTeardown { removed: true, .. });
-            problems.push(e.to_string());
+        if let Some(cgroup) = self.cgroup.take() {
+            let path = cgroup.path().to_path_buf();
+            if let Err(e) = cgroup.destroy() {
+                problems.push(e.to_string());
+                if !matches!(e, boneli_sys::Error::CgroupTeardown { removed: true, .. }) {
+                    return Err(Torn {
+                        why: problems.join("; "),
+                        left: Some(Box::new(Leftover {
+                            cgroup: path,
+                            parts: self,
+                        })),
+                    });
+                }
+            }
         }
-        // The descriptor alone keeps the tmpfs and what was written to it.
-        drop(self.workspace.take());
-        if !dead {
-            std::mem::forget(std::mem::take(&mut self.services));
-            std::mem::forget(std::mem::take(&mut self.stuck));
-            std::mem::forget(std::mem::take(&mut self.anchors));
-            std::mem::forget(std::mem::take(&mut self.leases));
-            return Err(problems.join("; "));
-        }
-        self.services.clear();
-        self.stuck.clear();
-        self.anchors.clear();
-        self.leases.clear();
-        if let Some(dir) = &self.dir
-            && let Err(e) = remove(dir)
-        {
-            problems.push(e);
-        }
-        layers.unmount(&self.layers);
+        problems.extend(self.finish(layers));
         if problems.is_empty() {
             Ok(())
         } else {
-            Err(problems.join("; "))
+            Err(Torn {
+                why: problems.join("; "),
+                left: None,
+            })
         }
+    }
+
+    /// The rest of the teardown, once nothing of the pod runs.
+    fn finish(mut self, layers: &Layers) -> Option<String> {
+        // The descriptor alone keeps the tmpfs and what was written to it.
+        drop(self.workspace.take());
+        self.services.clear();
+        self.stuck.clear();
+        self.containers.clear();
+        self.leases.clear();
+        let problem = self.dir.as_ref().and_then(|dir| remove(dir).err());
+        layers.unmount(&self.layers);
+        problem
+    }
+}
+
+/// A pod whose cgroup could not be removed: a task that is slow to die keeps
+/// it, and `Cgroup::destroy` waits 10 s for that.
+pub(crate) struct Leftover {
+    cgroup: PathBuf,
+    parts: Parts,
+}
+
+impl Leftover {
+    /// Kills what is left in the cgroup and removes it, and then everything
+    /// else of the pod; false if the cgroup is still there. By path: the
+    /// name is this adapter's alone, and the descriptors went with the first
+    /// try.
+    pub(crate) fn retry(&mut self, layers: &Layers) -> bool {
+        // Fails where the cgroup is gone, which the removal shows.
+        let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
+        match std::fs::remove_dir(&self.cgroup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        if let Some(problem) = std::mem::take(&mut self.parts).finish(layers) {
+            eprintln!("boneli-sandbox-linux: {problem}");
+        }
+        true
+    }
+
+    /// Gives up on it, at the end of the adapter: its processes may run, so
+    /// nothing waits for them, and what they may have mounted stays.
+    pub(crate) fn forget(self) {
+        eprintln!(
+            "boneli-sandbox-linux: {} is left behind",
+            self.cgroup.display()
+        );
+        std::mem::forget(self);
     }
 }
 
 /// What `create` builds a pod from.
 pub(crate) struct Builder<'a> {
     pub parent: &'a Parent,
-    pub io: &'a IoLimits,
     pub rootfs: &'a dyn Rootfs,
     pub faults: &'a Faults,
     /// The pod's directory, which does not exist yet.
@@ -200,7 +259,11 @@ pub(crate) struct ContainerMounts<'a> {
 /// tmpfs, sized by the spec (D4); every host path is bound read-only, with
 /// no way to say otherwise, because before Linux 6.11 a sandboxed process
 /// can change `security.*` attributes of any file in a writable bind
-/// (ADR-045, D7; `no_pod_mount_is_a_writable_bind`).
+/// (ADR-045, D7), and there is no writable overlay, whose last unmount syncs
+/// the file system of its upper directory (#165)
+/// (`no_pod_mount_is_a_writable_bind`). An exec or a service has no list of
+/// its own: it works on a copy of its container's mounts with a procfs of
+/// its own (`boneli-sys`, `plan_joined`).
 pub(crate) fn mounts(c: &ContainerMounts<'_>) -> Result<(Vec<Mount>, usize), boneli_sys::Error> {
     let mut out = Vec::new();
     if c.first {
@@ -317,7 +380,8 @@ impl Builder<'_> {
                 quota_us: u64::from(spec.limits.cpu_millis) * 100,
                 period_us: 100_000,
             },
-            io: self.io.clone(),
+            // ADR-042, D4: a limit on a task is a limit on the host.
+            io: IoLimits::none(),
         };
         let cgroup = Cgroup::create(self.parent, &self.cgroup, &limits)
             .map_err(|e| format!("the pod's cgroup: {e}"))?;
@@ -352,12 +416,15 @@ impl Builder<'_> {
                 cgroup,
                 setup_timeout: SETUP_BOUND,
             };
-            let mut anchor = match parts.anchors.first() {
+            let mut anchor = match parts.containers.first() {
                 None => Anchor::create(&anchor),
-                Some((_, first)) => first.join(&anchor),
+                Some(first) => first.anchor.join(&anchor),
             }
             .map_err(sys)?;
             let fill = anchor.fill().map_err(sys)?;
+            let dev = fill
+                .open(&InsidePath::new("/dev").map_err(sys)?)
+                .map_err(sys)?;
             if k == 0 {
                 let root = fill
                     .open(&InsidePath::new(WORKSPACE).map_err(sys)?)
@@ -370,7 +437,11 @@ impl Builder<'_> {
             self.faults
                 .before_resume(k + 1 == spec.containers.len(), &dir);
             fill.resume().map_err(sys)?;
-            parts.anchors.push((container.name.clone(), anchor));
+            parts.containers.push(Container {
+                name: container.name.clone(),
+                anchor,
+                dev,
+            });
         }
         Ok(())
     }
@@ -464,7 +535,8 @@ pub(crate) struct Pod {
     /// `None` once the pod is destroyed.
     state: Mutex<Option<State>>,
     cgroup: RwLock<Option<Cgroup>>,
-    services: Mutex<Vec<Service>>,
+    /// `None` once the pod is destroyed.
+    services: Mutex<Option<Vec<Service>>>,
 }
 
 impl Pod {
@@ -476,7 +548,7 @@ impl Pod {
             caps,
             destroying: AtomicBool::new(false),
             cgroup: RwLock::new(parts.cgroup.take()),
-            services: Mutex::new(std::mem::take(&mut parts.services)),
+            services: Mutex::new(Some(std::mem::take(&mut parts.services))),
             state: Mutex::new(Some(State {
                 parts,
                 failed: None,
@@ -567,7 +639,7 @@ impl Pod {
         }
         hits.extend(exec.and_then(|d| outcome::supervisor_hit("the command", d)));
         let services = lock(&self.services);
-        for service in &*services {
+        for service in services.iter().flatten() {
             let who = format!(
                 "the service {:?} of container {:?}",
                 service.program,
@@ -576,9 +648,9 @@ impl Pod {
             hits.extend(outcome::supervisor_hit(&who, &service.child.denials()));
             hits.extend(outcome::exited_hit(&who, service.child.exited()));
         }
-        for (name, anchor) in &state.parts.anchors {
-            let who = format!("the anchor of container {:?}", name.as_str());
-            hits.extend(outcome::exited_hit(&who, anchor.exited()));
+        for container in &state.parts.containers {
+            let who = format!("the anchor of container {:?}", container.name.as_str());
+            hits.extend(outcome::exited_hit(&who, container.anchor.exited()));
         }
         hits
     }
@@ -605,24 +677,21 @@ impl Pod {
         faults: &Faults,
     ) -> Ran<ExecResult> {
         let at = |e: String| failed(format!("exec of {:?}: {e}", command.program));
-        let (anchor, spec) = match locate(state, command) {
+        let (container, spec) = match locate(state, command) {
             Ok(found) => found,
             Err(e) => return Ran::new(Err(at(e))),
         };
-        let pipes = || -> io::Result<_> {
-            let stdin = File::open("/dev/null")?;
-            Ok((stdin, io::pipe()?, io::pipe()?))
-        };
+        let pipes = || io::Result::Ok((ended()?, io::pipe()?, io::pipe()?));
         let (stdin, (out, out_child), (err, err_child)) = match pipes() {
             Ok(pipes) => pipes,
             Err(e) => return Ran::new(Err(at(e.to_string()))),
         };
         let stdio = Stdio {
-            stdin: stdin.into(),
+            stdin,
             stdout: out_child.into(),
             stderr: err_child.into(),
         };
-        let mut child = match anchor.exec(&spec, stdio) {
+        let mut child = match container.anchor.exec(&spec, stdio) {
             Ok(child) => child,
             Err(e) => return Ran::new(Err(at(e.to_string()))),
         };
@@ -689,11 +758,22 @@ impl Pod {
         self.operate_then(
             |state| {
                 let at = |e: String| failed(format!("start of {:?}: {e}", command.program));
-                let (anchor, spec) = match locate(state, command) {
+                let (container, spec) = match locate(state, command) {
                     Ok(found) => found,
                     Err(e) => return Ran::new(Err(at(e))),
                 };
-                match anchor.start(&spec) {
+                let stdio = || {
+                    io::Result::Ok(Stdio {
+                        stdin: ended()?,
+                        stdout: container.null()?,
+                        stderr: container.null()?,
+                    })
+                };
+                let stdio = match stdio() {
+                    Ok(stdio) => stdio,
+                    Err(e) => return Ran::new(Err(at(e.to_string()))),
+                };
+                match container.anchor.exec(&spec, stdio) {
                     Err(e) => Ran::new(Err(at(e.to_string()))),
                     Ok(child) => {
                         faults.service_started(&child);
@@ -703,8 +783,11 @@ impl Pod {
                 }
             },
             |state| {
-                if let Some(child) = state.parts.stuck.pop() {
-                    lock(&self.services).push(Service {
+                // The list is there as long as the state is.
+                if let Some(services) = lock(&self.services).as_mut()
+                    && let Some(child) = state.parts.stuck.pop()
+                {
+                    services.push(Service {
                         container: command.container.clone(),
                         program: command.program.clone(),
                         child,
@@ -715,15 +798,17 @@ impl Pod {
     }
 
     /// The services' records, from the list of services alone.
-    pub(crate) fn service_refusals(&self) -> Vec<ServiceRefusals> {
-        lock(&self.services)
+    pub(crate) fn service_refusals(&self) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        Ok(lock(&self.services)
+            .as_ref()
+            .ok_or(SandboxError::UnknownSandbox)?
             .iter()
             .map(|service| ServiceRefusals {
                 container: service.container.clone(),
                 program: service.program.clone(),
                 refusals: outcome::refusals(&service.child.denials()),
             })
-            .collect()
+            .collect())
     }
 
     /// Reads the workspace with the pod frozen (D5). The pod is thawed on
@@ -758,7 +843,7 @@ impl Pod {
     /// ends now and not at its wall limit, and takes the pod's lock only
     /// then (D5). The caller has taken the id out of its map, so this runs
     /// once.
-    pub(crate) fn destroy(&self, layers: &Layers) -> Result<(), String> {
+    pub(crate) fn destroy(&self, layers: &Layers) -> Result<(), Torn> {
         self.destroying.store(true, Ordering::SeqCst);
         // A kill that fails is tried again, and reported, by the teardown.
         self.cgroup(|c| c.kill().is_ok());
@@ -771,21 +856,37 @@ impl Pod {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        parts.services = std::mem::take(&mut *lock(&self.services));
+        parts.services = lock(&self.services).take().unwrap_or_default();
         parts.teardown(layers)
     }
 }
 
-/// The anchor of the command's container, and the exec's spec: in the first
-/// container the workspace is the working directory.
-fn locate<'a>(state: &'a State, command: &Command) -> Result<(&'a Anchor, ExecSpec), String> {
-    let (k, anchor) = state
+/// A standard input at its end: the read end of a pipe nothing writes to.
+fn ended() -> io::Result<OwnedFd> {
+    let (read, _) = io::pipe()?;
+    Ok(read.into())
+}
+
+impl Container {
+    /// The container's `/dev/null`, opened on the container's own mount of
+    /// it, which is read-only: a device opens for writing all the same, and
+    /// nothing else of it can be changed (ADR-045, D7). Opened anew for
+    /// every descriptor, so that two services share nothing of it.
+    fn null(&self) -> io::Result<OwnedFd> {
+        let path = format!("/proc/self/fd/{}/null", self.dev.as_raw_fd());
+        Ok(File::options().write(true).open(path)?.into())
+    }
+}
+
+/// The command's container, and the exec's spec: in the first container the
+/// workspace is the working directory.
+fn locate<'a>(state: &'a State, command: &Command) -> Result<(&'a Container, ExecSpec), String> {
+    let (k, container) = state
         .parts
-        .anchors
+        .containers
         .iter()
         .enumerate()
-        .find(|(_, (name, _))| *name == command.container)
-        .map(|(k, (_, anchor))| (k, anchor))
+        .find(|(_, c)| c.name == command.container)
         .ok_or_else(|| {
             format!(
                 "the pod has no container named {:?}",
@@ -808,7 +909,7 @@ fn locate<'a>(state: &'a State, command: &Command) -> Result<(&'a Anchor, ExecSp
         cwd,
         setup_timeout: SETUP_BOUND,
     };
-    Ok((anchor, spec))
+    Ok((container, spec))
 }
 
 #[cfg(test)]
@@ -823,16 +924,16 @@ impl Pod {
         lock(&self.state).as_ref().map_or_else(Vec::new, |state| {
             state
                 .parts
-                .anchors
+                .containers
                 .iter()
-                .map(|(_, anchor)| anchor.pid())
+                .map(|container| container.anchor.pid())
                 .collect()
         })
     }
 
     /// Makes the supervisors of the services fail, as lost ones do.
     pub(crate) fn lose_service_supervisors(&self) {
-        for service in &mut *lock(&self.services) {
+        for service in lock(&self.services).iter_mut().flatten() {
             service.child.fail_supervisor();
         }
     }
@@ -898,9 +999,14 @@ mod tests {
         lists
     }
 
-    /// Before Linux 6.11 a sandboxed process can change `security.*`
-    /// attributes of any file in a writable bind (ADR-045, D7), so a pod has
-    /// none: its writable storage is tmpfs only (D4).
+    /// Two requirements on #8. Before Linux 6.11 a sandboxed process can
+    /// change `security.*` attributes of any file in a writable bind
+    /// (ADR-045, D7; from #144), and the last unmount of a writable overlay
+    /// with its upper directory on a host file system syncs all of that file
+    /// system, also from a process that exits with it (from #165). So a pod
+    /// has neither: its writable storage is tmpfs only (D4). These are the
+    /// lists of every container's anchor; an exec and a service add procfs
+    /// mounts alone (`joined_operations_mount_procfs_alone` in boneli-sys).
     #[test]
     fn no_pod_mount_is_a_writable_bind() {
         let mut binds = 0;

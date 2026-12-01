@@ -1224,7 +1224,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counters, the statistics keeper, the seccomp supervisors, the services
   and the anchors are checked, and a hit fails the pod for good, except
   for `destroy` and `service_refusals`. `destroy` ends a running command
-  instead of waiting for it. `LinuxSandbox::new` sets the runner's own
+  instead of waiting for it. A pod slow to die is kept and ended by a later
+  call. Standard descriptors are pipes or the container's own `/dev/null`,
+  never a file of the host, and a pod has no `io.max`. `LinuxSandbox::new` sets the runner's own
   `memory.swap.max` to 0 and refuses to start where it cannot, with the
   reported override `allow_runner_swap`. Host tests run the port's
   contract suite on it, and CI runs them on both architectures; the
@@ -1549,6 +1551,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
   regression mutants. `MemorySandbox`'s programs have arguments, say how
   long they run and can provoke refusals of services or end them.
+- `boneli-sys` (part 6 of #8): `Anchor::start` is removed; it opened the
+  host's `/dev/null`, and a service is `Anchor::exec` with the caller's
+  descriptors.
 - `Sandbox` contract (part 6 of #8): `service-refusals-reported` also
   starts a program that cannot be started (fixture field `unstartable`,
   regression mutant `ListsUnexecutedStarts`) and requires the fixture's

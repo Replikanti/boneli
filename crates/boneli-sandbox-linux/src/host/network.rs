@@ -228,6 +228,39 @@ fn containers_have_their_own_roots() {
     }
 }
 
+/// The user and the group inside are the spec's user: one id is mapped, and a
+/// group 0 would own what the image keeps for root's.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn user_and_group_are_the_specs() {
+    let _runs = shared();
+    let host = Host::new("ids");
+    for user in [0, 999, 4_294_967_294] {
+        let id = host.pod(&SandboxSpec { user, ..two() });
+        for container in ["app", "db"] {
+            let status = host.sh_in(&id, container, "cat /proc/self/status");
+            let ids = |key: &str| -> Vec<String> {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("no {key} in {status}"))
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect()
+            };
+            let all = vec![user.to_string(); 4];
+            assert_eq!(ids("Uid:"), all, "{container}");
+            assert_eq!(ids("Gid:"), all, "{container}");
+        }
+        // What it makes is its own.
+        assert_eq!(
+            host.sh(&id, "touch f && stat -c '%u %g' f").trim(),
+            format!("{user} {user}")
+        );
+        host.adapter.destroy(&id).expect("destroy");
+    }
+}
+
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn localhost_resolves_inside() {

@@ -29,7 +29,7 @@ use boneli_app::{
     ServiceRefusals, TreePath, WorkspaceBytes,
 };
 use boneli_private_dir::remove_tree;
-use boneli_sys::{IoLimits, Parent};
+use boneli_sys::Parent;
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC};
 
 use crate::tree::Workspace;
@@ -116,8 +116,21 @@ fn isolated(name: &str) -> bool {
 
 /// [`isolated`], after the shell command `before` in that process.
 fn isolated_with(name: &str, before: &str) -> bool {
-    if std::env::var(ISOLATED_VAR).is_ok_and(|v| v == name) {
-        return true;
+    isolated_in(name, name, before)
+}
+
+/// [`isolated`] for one `case` of a test, which runs its cases in processes
+/// of their own, one after another.
+fn isolated_as(name: &str, case: &str) -> bool {
+    isolated_in(name, &format!("{name} {case}"), ":")
+}
+
+fn isolated_in(name: &str, marker: &str, before: &str) -> bool {
+    match std::env::var(ISOLATED_VAR) {
+        Ok(case) if case == marker => return true,
+        // Another case's process.
+        Ok(case) if case.split(' ').next() == Some(name) => return false,
+        _ => {}
     }
     // Before the child, which would otherwise move this process's cgroup.
     drop(parent());
@@ -132,7 +145,7 @@ fn isolated_with(name: &str, before: &str) -> bool {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(ISOLATED_VAR, name)
+        .env(ISOLATED_VAR, marker)
         .output()
         .expect("run the test alone");
     let text = format!(
@@ -338,7 +351,6 @@ impl Host {
                 images,
                 leases: Arc::clone(&shared),
             }),
-            io: IoLimits::none(),
             host: HostOverrides::default(),
         })
         .unwrap_or_else(|e| panic!("new: {e}"));

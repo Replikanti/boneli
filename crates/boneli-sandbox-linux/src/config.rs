@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use boneli_app::RootfsRef;
-use boneli_sys::{IoLimits, Parent};
+use boneli_sys::Parent;
 
 /// Why a [`Rootfs`] could not do what was asked, in its own words.
 pub type RootfsError = Box<dyn StdError + Send + Sync>;
@@ -67,10 +67,6 @@ pub struct LinuxSandboxConfig {
     pub root: PathBuf,
     /// Where the containers' root filesystems come from.
     pub rootfs: Box<dyn Rootfs>,
-    /// The IO limits of every pod's cgroup; [`IoLimits::none`] says none.
-    /// A pod writes to no block device, so they limit reads of the layers
-    /// (ADR-042, D4).
-    pub io: IoLimits,
     /// The host requirements the operator overrides.
     pub host: HostOverrides,
 }
@@ -80,7 +76,6 @@ impl fmt::Debug for LinuxSandboxConfig {
         f.debug_struct("LinuxSandboxConfig")
             .field("parent", &self.parent)
             .field("root", &self.root)
-            .field("io", &self.io)
             .field("host", &self.host)
             .finish_non_exhaustive()
     }

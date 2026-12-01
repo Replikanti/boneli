@@ -7,13 +7,13 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boneli_app::{
     Broker, Command, ExecResult, LayerRef, Limits, Phase, RelativePath, Sandbox, SandboxError,
     SandboxId, SandboxSpec, ServiceRefusals,
 };
-use boneli_sys::{IoLimits, Parent};
+use boneli_sys::Parent;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use crate::config::{
@@ -21,19 +21,23 @@ use crate::config::{
 };
 use crate::faults::Faults;
 use crate::layers::{Layers, conflict, inodes, remove};
-use crate::pod::{Builder, Parts, Pod, failed, lock};
+use crate::outcome::KILL_BOUND;
+use crate::pod::{Builder, Leftover, Parts, Pod, Torn, failed, lock};
 use crate::tree::{self, Caps, Workspace};
 
 /// The `Sandbox` port on the Linux runtime: pods of containers in one
 /// cgroup and one `lo`-only network namespace (ADR-042).
 ///
-/// Dropping it destroys every live pod and removes its root, sealed layers
-/// included; a pod that could not be ended, then or before, leaves the root
-/// in place and its cgroup in `boneli_sys::leaked_cgroups`.
+/// A pod whose processes take longer to die than `Cgroup::destroy` waits
+/// (10 s) is `Failed` by its `destroy` and kept as it is; every later
+/// `create`, `destroy` and `release` tries to end it again. Dropping the
+/// adapter destroys every live pod, tries the kept ones until they are gone
+/// or the kill bound (ADR-042, D8) has passed, and removes its root, sealed
+/// layers included, unless one is still there.
 ///
 /// The runner's process is the parent of every program, so nothing else in
 /// it may reap with `waitpid(-1)` or ignore `SIGCHLD`. A pod at rest holds
-/// 8 + 2n + 4s descriptors for n containers and s services, plus what its
+/// 8 + 3n + 4s descriptors for n containers and s services, plus what its
 /// leases hold, and one thread plus one per service; a running exec adds 6
 /// descriptors and a thread. What a pod's workspace was created with stays
 /// charged to the runner's memory (ADR-042, D4).
@@ -41,7 +45,6 @@ pub struct LinuxSandbox {
     parent: Parent,
     root: PathBuf,
     rootfs: Box<dyn Rootfs>,
-    io: IoLimits,
     overridden: Vec<Overridden>,
     /// The prefix of every cgroup name of this adapter.
     prefix: String,
@@ -49,6 +52,8 @@ pub struct LinuxSandbox {
     next: AtomicU64,
     pods: Mutex<BTreeMap<SandboxId, Arc<Pod>>>,
     layers: Layers,
+    /// Pods whose cgroup could not be removed yet.
+    leftovers: Mutex<Vec<Leftover>>,
     pub(crate) faults: Faults,
 }
 
@@ -57,11 +62,14 @@ impl fmt::Debug for LinuxSandbox {
         f.debug_struct("LinuxSandbox")
             .field("parent", &self.parent)
             .field("root", &self.root)
-            .field("io", &self.io)
             .field("overridden", &self.overridden)
             .finish_non_exhaustive()
     }
 }
+
+/// How often a drop looks whether a pod that was left has ended: often next
+/// to the kill bound, and idle between two looks.
+const LEFTOVER_POLL: Duration = Duration::from_millis(20);
 
 /// A prefix no other adapter's cgroups below one parent have, also not those
 /// a runner left behind that had this process id: the process id, the time
@@ -112,11 +120,11 @@ impl LinuxSandbox {
             layers: Layers::new(layers_dir(&root)),
             root,
             rootfs: config.rootfs,
-            io: config.io,
             overridden: overridden.into_iter().collect(),
             prefix: prefix(),
             next: AtomicU64::new(1),
             pods: Mutex::new(BTreeMap::new()),
+            leftovers: Mutex::new(Vec::new()),
             faults: Faults::default(),
         })
     }
@@ -125,6 +133,24 @@ impl LinuxSandbox {
     /// the configuration, for the operator's log.
     pub fn overridden(&self) -> &[Overridden] {
         &self.overridden
+    }
+
+    /// The result of a teardown, with what the pod left kept for
+    /// [`LinuxSandbox::sweep`].
+    fn keep(&self, torn: Result<(), Torn>) -> Result<(), String> {
+        torn.map_err(|torn| {
+            if let Some(left) = torn.left {
+                lock(&self.leftovers).push(*left);
+            }
+            torn.why
+        })
+    }
+
+    /// Tries again to end the pods that were left, and whether none is left.
+    fn sweep(&self) -> bool {
+        let mut leftovers = lock(&self.leftovers);
+        leftovers.retain_mut(|left| !left.retry(&self.layers));
+        leftovers.is_empty()
     }
 
     pub(crate) fn pod(&self, id: &SandboxId) -> Result<Arc<Pod>, SandboxError> {
@@ -171,7 +197,6 @@ impl LinuxSandbox {
         let (workspace, caps, dependencies) = self.admit(spec, parts)?;
         let builder = Builder {
             parent: &self.parent,
-            io: &self.io,
             rootfs: &*self.rootfs,
             faults: &self.faults,
             dir: pods_dir(&self.root).join(n.to_string()),
@@ -200,12 +225,13 @@ fn check_broker(broker: &Broker) -> Result<(), String> {
 
 impl Sandbox for LinuxSandbox {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.sweep();
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let mut parts = Parts::default();
         let pod = match self.build(spec, n, &mut parts) {
             Ok(caps) => Pod::new(spec, caps, parts),
             Err(why) => {
-                return Err(failed(match parts.teardown(&self.layers) {
+                return Err(failed(match self.keep(parts.teardown(&self.layers)) {
                     Ok(()) => why,
                     Err(also) => format!("{why}; its cleanup: {also}"),
                 }));
@@ -213,7 +239,7 @@ impl Sandbox for LinuxSandbox {
         };
         self.faults.created(&pod);
         if let Err(error) = pod.verify() {
-            return Err(match pod.destroy(&self.layers) {
+            return Err(match self.keep(pod.destroy(&self.layers)) {
                 Ok(()) => error,
                 Err(also) => failed(format!("{error}; its cleanup: {also}")),
             });
@@ -237,7 +263,7 @@ impl Sandbox for LinuxSandbox {
     }
 
     fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
-        Ok(self.pod(id)?.service_refusals())
+        self.pod(id)?.service_refusals()
     }
 
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
@@ -283,6 +309,7 @@ impl Sandbox for LinuxSandbox {
     }
 
     fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.sweep();
         self.layers.release(layer).map_err(failed)
     }
 
@@ -290,7 +317,11 @@ impl Sandbox for LinuxSandbox {
         let pod = lock(&self.pods)
             .remove(id)
             .ok_or(SandboxError::UnknownSandbox)?;
-        pod.destroy(&self.layers).map_err(failed)
+        let destroyed = self.keep(pod.destroy(&self.layers)).map_err(failed);
+        if destroyed.is_ok() {
+            self.sweep();
+        }
+        destroyed
     }
 }
 
@@ -299,14 +330,18 @@ impl Drop for LinuxSandbox {
     /// `boneli-sys` does for a cgroup it could not remove.
     fn drop(&mut self) {
         for (id, pod) in std::mem::take(&mut *lock(&self.pods)) {
-            if let Err(e) = pod.destroy(&self.layers) {
+            if let Err(e) = self.keep(pod.destroy(&self.layers)) {
                 eprintln!("boneli-sandbox-linux: destroy {}: {e}", id.as_str());
             }
         }
-        // A pod that could not be ended, now or earlier, left its directory;
-        // it may still have that and a sealed layer mounted.
-        let left = fs::read_dir(pods_dir(&self.root)).map_or(true, |mut d| d.next().is_some());
-        if left {
+        let deadline = Instant::now() + self.faults.leftover_bound(KILL_BOUND);
+        while !self.sweep() && Instant::now() < deadline {
+            std::thread::sleep(LEFTOVER_POLL);
+        }
+        let left = std::mem::take(&mut *lock(&self.leftovers));
+        if !left.is_empty() {
+            // It may have a layer of the root mounted.
+            left.into_iter().for_each(Leftover::forget);
             return;
         }
         if let Err(e) = remove(&self.root) {
