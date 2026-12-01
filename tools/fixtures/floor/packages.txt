@@ -1,0 +1,30 @@
+Package: linux-image-6.1.0-56-amd64-dbg
+Source: linux
+Version: 6.1.192-2
+Architecture: amd64
+Section: debug
+Priority: optional
+Filename: pool/updates/main/l/linux/linux-image-6.1.0-56-amd64-dbg_6.1.192-2_amd64.deb
+Size: 858383044
+SHA256: e481662ac62dbecc5fa23cc8eff199d140aea356e411ee80f8d9e34c455da7ce
+
+Package: linux-image-6.1.0-56-amd64-unsigned
+Source: linux
+Version: 6.1.192-2
+Architecture: amd64
+Section: kernel
+Priority: optional
+Filename: pool/updates/main/l/linux/linux-image-6.1.0-56-amd64-unsigned_6.1.192-2_amd64.deb
+Size: 70560688
+SHA256: 530631662c9ad84758eca2d7609cf40623309afd4bccbeb563f33e9c7f220bdf
+
+Package: linux-image-6.1.0-56-amd64
+Source: linux-signed-amd64 (6.1.192+2)
+Version: 6.1.192-2
+Architecture: amd64
+Section: kernel
+Priority: optional
+Filename: pool/updates/main/l/linux-signed-amd64/linux-image-6.1.0-56-amd64_6.1.192-2_amd64.deb
+Size: 70550672
+SHA256: a86e2049672f52354c4536a089203b6c82639420424d31c91cf31a181fd4d8f1
+

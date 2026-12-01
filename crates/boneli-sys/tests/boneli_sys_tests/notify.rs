@@ -35,7 +35,7 @@ fn form_call(id: &str) -> Option<(u32, [u64; 6])> {
     let two_mib = 2u64 << 20;
     let call = match id {
         "io-uring-setup" => (n.io_uring_setup, [1, 0, 0, 0, 0, 0]),
-        "bpf" => (n.bpf, [0; 6]),
+        "bpf" => (n.bpf, [1, 0, 0, 0, 0, 0]),
         "userfaultfd" => (n.userfaultfd, [0; 6]),
         "perf-event-open" => (n.perf_event_open, [0; 6]),
         "keyctl" => (n.keyctl, [0; 6]),

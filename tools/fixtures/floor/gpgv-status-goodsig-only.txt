@@ -1,0 +1,2 @@
+[GNUPG:] NEWSIG
+[GNUPG:] GOODSIG BDE6D2B9216EC7A8 Debian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>
