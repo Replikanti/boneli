@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 169,
-   "note": "PR 6 of 7 (#169): review run 1 of 3 = request changes (3 must-fix: /proc/self/exe reaches the runner binary, io setting, host /dev/null as Stdio), fix round running; host lost cgroup2 nsdelegate",
-   "updated_at": "2026-12-01T20:32:53+00:00",
+   "note": "PR 6 of 7 (#169): fix round 1 pushed (f4f155f, CI green), QA running; /proc/self/exe fix goes into its own boneli-sys PR (Landlock in the child) before #169, implementation running",
+   "updated_at": "2026-12-01T21:20:30+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1987,14 +1987,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-30T22:40:06+00:00",
-   "issue": 157,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "6b567d2a",
-   "note": null
-  },
-  {
    "at": "2026-11-30T22:42:26+00:00",
    "issue": 157,
    "from": "plan-review",
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "2943ca4d",
    "note": "host tests wait for cgroup2 remount (nsdelegate lost 21:28)"
+  },
+  {
+   "at": "2026-12-01T21:20:30+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 6 of 7 (#169): fix round 1 pushed (f4f155f, CI green), QA running; /proc/self/exe fix goes into its own boneli-sys PR (Landlock in the child) before #169, implementation running"
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T20:55:29+00:00",
+ "updated_at": "2026-12-01T21:20:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
