@@ -1932,33 +1932,59 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 166,
+   "title": "boneli-https: two stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback) flake under a loaded host",
+   "epic": null,
+   "order": 75,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-01T08:19:29+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    161
+   ],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 165,
+   "title": "boneli-sys: three tests flake under a loaded host (cpu_limit_throttles, io_limit_holds_buffered_writes_at_floor, allocation_guard)",
+   "epic": null,
+   "order": 76,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-01T08:19:29+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T15:30:29+00:00",
-   "issue": 149,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "a0b0e5e8",
-   "note": null
-  },
-  {
-   "at": "2026-11-28T15:48:30+00:00",
-   "issue": 144,
-   "from": "plan-review",
-   "to": "blocked",
-   "by": "7a384e70",
-   "note": "plan approved at STOP 1 2026-11-28 (comment 7233860439); waits on #149 (floor 6.1), then implement"
-  },
-  {
-   "at": "2026-11-28T15:48:53+00:00",
-   "issue": 151,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "734ee990",
-   "note": null
-  },
   {
    "at": "2026-11-28T16:08:55+00:00",
    "issue": 149,
@@ -2334,6 +2360,30 @@
    "to": "implementing",
    "by": "af37c023",
    "note": null
+  },
+  {
+   "at": "2026-12-01T08:19:29+00:00",
+   "issue": 166,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-01T08:19:29+00:00",
+   "issue": 165,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-01T08:19:29+00:00",
+   "issue": 166,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2360,10 +2410,12 @@
   151,
   156,
   161,
-  162
+  162,
+  165,
+  166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T08:18:13+00:00",
+ "updated_at": "2026-12-01T08:19:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
