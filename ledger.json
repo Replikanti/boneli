@@ -1840,7 +1840,7 @@
    "title": "boneli-sys: keeper_cost_report hit its 30 s bound once under load",
    "epic": null,
    "order": 71,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "6b567d2a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1849,7 +1849,7 @@
    "parked": null,
    "pr": null,
    "note": "re-planning: new evidence (btrfs stall via an io.max-limited cgroup)",
-   "updated_at": "2026-11-30T23:08:57+00:00",
+   "updated_at": "2026-12-01T00:18:16+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1911,14 +1911,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T00:03:38+00:00",
-   "issue": 8,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "9c692a2a",
-   "note": null
-  },
   {
    "at": "2026-11-28T00:53:01+00:00",
    "issue": 142,
@@ -2310,6 +2302,14 @@
    "to": "claimed",
    "by": "af37c023",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-01T00:18:16+00:00",
+   "issue": 157,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "6b567d2a",
+   "note": null
   }
  ],
  "open": [
@@ -2341,7 +2341,7 @@
   161
  ],
  "xopen": [],
- "updated_at": "2026-12-01T00:18:00+00:00",
+ "updated_at": "2026-12-01T00:18:16+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
