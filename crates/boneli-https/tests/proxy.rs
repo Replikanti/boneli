@@ -719,11 +719,18 @@ fn holding_proxy(
     })
 }
 
-/// The test's own connection to `listener`, closed for writing. The accept
-/// queue is first in, first out, so an accept that returns it shows that
-/// nothing else is left in the queue; it also ends an accept that the dial
-/// never reached.
+/// How long `own_connection` waits for a connection opened after the dial
+/// returned. A window for absence: load can shorten what it sees, never
+/// fail it.
+const CONNECT_WINDOW: Duration = Duration::from_millis(100);
+
+/// The test's own connection to `listener`, opened `CONNECT_WINDOW` after
+/// the dial returned and closed for writing. The accept queue is first in,
+/// first out, so an accept that returns it shows that nothing connected
+/// before it, in the dial or in that window; it also ends an accept that
+/// the dial never reached.
 fn own_connection(listener: &TcpListener) -> TcpStream {
+    thread::sleep(CONNECT_WINDOW);
     let own = TcpStream::connect(listener.local_addr().expect("addr")).expect("own connection");
     own.shutdown(Shutdown::Write).expect("shutdown");
     own

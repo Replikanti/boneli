@@ -24,6 +24,11 @@ const POLL: Duration = Duration::from_millis(5);
 const FIRST_BUDGET: Duration = Duration::from_millis(300);
 const ATTEMPTS: u32 = 6;
 
+/// How long, at least, the lookup tests watch for a query after the dial
+/// returned. A window for absence: load can shorten what it sees, never
+/// fail it.
+pub const QUERY_WINDOW: Duration = Duration::from_millis(600);
+
 /// Runs `attempt`, the test of an operation under a deadline `budget`
 /// from now, until it returns true: the operation began before the
 /// deadline, so what the attempt asserted is about the cut. On a loaded

@@ -638,7 +638,7 @@ fn ocsp_lookup_stops_at_the_request_deadline() {
         assert_eq!(sent, 2, "one try is the A and the AAAA query");
         // A lookup that outlived the dial would send its second try one
         // budget after its first, which came before the deadline.
-        thread::sleep(budget);
+        thread::sleep(budget.max(common::QUERY_WINDOW));
         assert_eq!(stalled.take(), 0, "a query after the dial returned");
         true
     });
