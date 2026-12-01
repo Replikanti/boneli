@@ -1989,7 +1989,7 @@
    "title": "boneli-sys: failed_spawn_leaves_no_cgroup_process can see a populated cgroup after the child was reaped",
    "epic": null,
    "order": 77,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "fca723df",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1998,7 +1998,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-01T23:15:16+00:00",
+   "updated_at": "2026-12-01T23:56:45+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2010,14 +2010,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:18:16+00:00",
-   "issue": 157,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "6b567d2a",
-   "note": null
-  },
   {
    "at": "2026-12-01T00:27:45+00:00",
    "issue": 162,
@@ -2409,6 +2401,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PRs 1-5 + extra #172 (ADR-047 exec domain) merged; PR 6 of 7 (#169) being rebased over #170 and #172, then QA recheck and review run 2 of 3"
+  },
+  {
+   "at": "2026-12-01T23:56:45+00:00",
+   "issue": 173,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "fca723df",
+   "note": null
   }
  ],
  "open": [
@@ -2439,7 +2439,7 @@
   173
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:48:11+00:00",
+ "updated_at": "2026-12-01T23:56:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
