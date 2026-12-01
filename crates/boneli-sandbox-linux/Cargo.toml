@@ -13,7 +13,7 @@ workspace = true
 
 # Adapter crate: the application and two support crates (ADR-042). No
 # external edge. Part 4 of #8 holds only the tree module, which reads the
-# trees a pod wrote (ADR-042, D5 and D6); the pod itself is part 5.
+# trees a pod wrote (ADR-042, D5 and D6); the pod itself is part 6.
 [dependencies]
 # `TreePath`, the path rule of the workspace format (ADR-018), and
 # `RelativePath` with `overlapping_paths`, the paths `copy_out` and `seal`

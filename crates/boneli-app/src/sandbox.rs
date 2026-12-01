@@ -568,6 +568,81 @@ pub enum ExitStatus {
     TimedOut,
 }
 
+/// One kind of call the sandbox refused a process, and how often: a rule
+/// and, where the rule covers several, the value it tells them apart by,
+/// such as the syscall's number or the socket's family (ADR-043, D6), make
+/// the kind. So a process that retries a refused call adds to one entry's
+/// count, and so does one whose call differs only in what the kind does not
+/// hold: the syscall, the arguments, the errno, the pid and the comm are
+/// the first call's, not every call's (ADR-042, D10; the record of ADR-043
+/// without its runtime types and its times).
+///
+/// Every string is printable ASCII. A workload chooses its own comm, and
+/// the record reaches reports and terminals, so an adapter escapes what it
+/// does not choose itself (ADR-043, D6).
+///
+/// Nearly every threaded glibc program has one entry of row `Clone3`:
+/// `pthread_create` tries `clone3`, is told it does not exist, and falls
+/// back to `clone`, whose flags the sandbox can check (ADR-043, D1). It is
+/// no sign of a problem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The rule that refused it, such as `NewUserNamespace`.
+    pub row: String,
+    /// The call, such as `unshare`.
+    pub syscall: String,
+    /// The arguments of the first call that the rule looked at, decoded,
+    /// such as `flags=CLONE_NEWUSER`; a later call of the kind may have had
+    /// others. Empty for a rule that refuses the call whatever its
+    /// arguments.
+    pub arguments: String,
+    /// What the call returned, such as `EPERM`.
+    pub errno: String,
+    /// How many calls of this kind were refused.
+    pub count: u64,
+    /// The pid of the first caller inside the sandbox, where it is known.
+    pub pid: Option<u32>,
+    /// The comm of the first caller, where it is known.
+    pub comm: Option<String>,
+}
+
+/// The calls the sandbox refused one command and everything it started
+/// (ADR-042, D10): what a later reader needs to tell a bug of the
+/// application from a call the sandbox does not let it make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusals {
+    /// One entry per kind, in the order the kinds were first seen; at most
+    /// 723 for the Linux adapter (ADR-043, D6).
+    pub entries: Vec<Refusal>,
+    /// Whether the record holds every refused call. `false` when the
+    /// recorder stopped early: the calls stayed refused, and the entries
+    /// are what it saw until then. An adapter that fails such an exec never
+    /// returns it from one; [`Sandbox::service_refusals`] still reports it,
+    /// also when the sandbox has failed for it.
+    pub complete: bool,
+}
+
+impl Refusals {
+    /// The complete record of a command that was refused nothing.
+    pub fn none() -> Refusals {
+        Refusals {
+            entries: Vec::new(),
+            complete: true,
+        }
+    }
+}
+
+/// What the sandbox refused one service ([`Sandbox::service_refusals`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRefusals {
+    /// The container the service was started in.
+    pub container: ContainerName,
+    /// The program it was started with, as the [`Command`] named it.
+    pub program: String,
+    /// The calls refused it since its start.
+    pub refusals: Refusals,
+}
+
 /// What a command did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecResult {
@@ -577,6 +652,9 @@ pub struct ExecResult {
     pub stdout: Vec<u8>,
     /// Its error output.
     pub stderr: Vec<u8>,
+    /// The calls the sandbox refused this command and what it started, and
+    /// no other command's or service's.
+    pub refusals: Refusals,
 }
 
 /// Why the sandbox did not do what was asked. A command that ran and
@@ -613,13 +691,15 @@ pub trait Sandbox {
     /// Creates a pod from the spec, copies the workspace in and mounts the
     /// dependencies, and returns a handle never issued before. A spec that
     /// [`SandboxSpec::check`] refuses, a malformed workspace, an unknown
-    /// or released layer, and a dependency path that overlaps another or
-    /// lies at or above a file of the workspace are `Failed`, before any
-    /// process runs.
+    /// or released layer, and a dependency path that is equal to, beneath
+    /// or above another or lies at, above or beneath a file of the
+    /// workspace are `Failed`, before any process runs.
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError>;
 
     /// Runs a command inside the sandbox, in its container, within the
-    /// limits. A container the pod does not have is `Failed`.
+    /// limits, and reports the calls the sandbox refused it
+    /// ([`ExecResult::refusals`]). A container the pod does not have is
+    /// `Failed`.
     fn exec(
         &self,
         id: &SandboxId,
@@ -630,6 +710,16 @@ pub trait Sandbox {
     /// Starts a service: the command runs until the sandbox is destroyed,
     /// and its output is discarded.
     fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError>;
+
+    /// The calls the sandbox refused its services so far: one record per
+    /// [`Sandbox::start`] that returned `Ok`, in that order, each counted
+    /// since the service's start and not reset by a read (ADR-042, D10).
+    /// No command's refusals are in it. Empty for a sandbox without
+    /// services. It answers at any time of the sandbox's life, also while a
+    /// command runs and also on a sandbox that has failed: a service that
+    /// died of a refused call fails the pod, and then this is the only
+    /// place its record can come from.
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError>;
 
     /// The content of a file in the sandbox's workspace. The path is a
     /// [`RelativePath`], so it cannot leave the workspace lexically (no

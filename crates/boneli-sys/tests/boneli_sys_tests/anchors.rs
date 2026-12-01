@@ -9,8 +9,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use boneli_sys::seccomp::{Arch, Parts};
 use boneli_sys::{
-    Anchor, AnchorSpec, Cgroup, Error, ExecSpec, ExitStatus, Hostname, InsidePath, Stdio, Step,
+    Anchor, AnchorSpec, Cgroup, Child, Collected, End, Error, ExecSpec, ExitStatus, Hostname,
+    InsidePath, Stdio, Step, Stream,
 };
 
 use crate::support::rootfs::{self, Fixture, inside};
@@ -393,6 +395,253 @@ fn exec_is_pid1_and_takes_its_children() {
         [anchor.pid().to_string()],
         "the orphaned sleep outlived its exec"
     );
+    drop(anchor);
+    cg.destroy().expect("destroy the cgroup");
+}
+
+/// Whether the read end of a pipe holds something within `bound`.
+fn readable(read: &OwnedFd, bound: Duration) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd is one valid pollfd for the call's duration.
+    let rc = unsafe { libc::poll(&mut pfd, 1, bound.as_millis() as i32) };
+    rc > 0 && pfd.revents & libc::POLLIN != 0
+}
+
+/// Starts a program in `anchor`'s container and runs it to its end through
+/// [`Child::collect`] (ADR-042, D8); with a wall limit of 0, once it has
+/// written something.
+fn collect(
+    anchor: &Anchor,
+    program: &str,
+    args: &[&str],
+    wall: Duration,
+    output_bytes: u64,
+) -> (Child, Collected) {
+    let _runs = support::shared();
+    let (out_r, out_w) = pipe();
+    let (err_r, err_w) = pipe();
+    let stdio = Stdio {
+        stdin: dev_null(),
+        stdout: out_w,
+        stderr: err_w,
+    };
+    let mut child = anchor
+        .exec(&exec_spec(program, args, &[]), stdio)
+        .unwrap_or_else(|e| panic!("exec {program}: {e}"));
+    if wall.is_zero() {
+        // The deadline passes at once, so first something to collect.
+        assert!(
+            readable(&out_r, support::PROBE_HANG_BOUND),
+            "{program} wrote nothing"
+        );
+    }
+    let got = child
+        .collect(out_r, err_r, wall, output_bytes, support::PROBE_HANG_BOUND)
+        .unwrap_or_else(|e| panic!("collect {program}: {e}"));
+    (child, got)
+}
+
+/// Fails the test unless the pod's cgroup holds nothing but its anchor.
+fn only_the_anchor(cg: &Cgroup, anchor: &Anchor, when: &str) {
+    let procs = cgroup::read(cg, "cgroup.procs");
+    assert_eq!(
+        procs.split_whitespace().collect::<Vec<_>>(),
+        [anchor.pid().to_string()],
+        "{when}"
+    );
+}
+
+/// A refused call comes back with the command that made it, in parts
+/// (ADR-042, D10): exactly the one call `unshare -U` makes, and none for
+/// the command after it.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, /usr/bin/unshare"]
+fn collected_exec_has_its_own_refusals() {
+    let fixture = Fixture::new("anchor-refused");
+    let cg = cgroup::sandbox("anchor-refused");
+    let anchor = pod(&fixture, &cg, "refused", Vec::new());
+    for _ in 0..2 {
+        let (child, got) = collect(
+            &anchor,
+            "/usr/bin/unshare",
+            &["-U", "/bin/true"],
+            support::PROBE_HANG_BOUND,
+            1 << 20,
+        );
+        assert!(
+            matches!(got.end, End::Exited(ExitStatus::Exited(code)) if code != 0),
+            "{got:?}"
+        );
+        let denials = child.denials();
+        assert_eq!(denials.failed(), None);
+        let parts: Vec<(Parts, u64)> = denials
+            .entries()
+            .iter()
+            .map(|d| (d.parts(Arch::NATIVE), d.count))
+            .collect();
+        let expected = Parts {
+            row: "NewUserNamespace".into(),
+            syscall: "unshare".into(),
+            arguments: "flags=CLONE_NEWUSER".into(),
+            errno: "EPERM".into(),
+            pid: Some(1),
+            comm: Some("unshare".into()),
+        };
+        assert_eq!(parts, [(expected, 1)]);
+        let (child, got) = collect(
+            &anchor,
+            "/bin/sh",
+            &["-c", "exit 3"],
+            support::PROBE_HANG_BOUND,
+            0,
+        );
+        assert_eq!(got.end, End::Exited(ExitStatus::Exited(3)));
+        assert!(
+            child.denials().entries().is_empty(),
+            "{:?}",
+            child.denials()
+        );
+    }
+    drop(anchor);
+    cg.destroy().expect("destroy the cgroup");
+}
+
+/// The wall limit and the output limit end a command with everything it
+/// started, and the pod goes on (ADR-042, D8).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn collect_ends_a_command_and_its_children() {
+    let fixture = Fixture::new("anchor-collect");
+    let cg = cgroup::sandbox("anchor-collect");
+    let anchor = pod(&fixture, &cg, "collect", Vec::new());
+    let (mut child, got) = collect(
+        &anchor,
+        "/bin/sh",
+        &["-c", "sleep 600 & setsid sleep 600 & echo up; wait"],
+        Duration::ZERO,
+        16,
+    );
+    assert_eq!(got.end, End::TimedOut);
+    assert_eq!(got.stdout, b"up\n");
+    assert!(matches!(child.wait(), Err(Error::AlreadyWaited)), "reaped");
+    assert_eq!(child.denials().failed(), None);
+    only_the_anchor(&cg, &anchor, "after the wall limit");
+    let (_, got) = collect(
+        &anchor,
+        "/bin/sh",
+        &["-c", "sleep 600 & head -c 8388608 /dev/zero >&2; wait"],
+        support::PROBE_HANG_BOUND,
+        100_000,
+    );
+    assert_eq!(got.end, End::OverCap(Stream::Stderr));
+    assert_eq!((got.stdout.len(), got.stderr.len()), (0, 100_000));
+    only_the_anchor(&cg, &anchor, "after the output limit");
+    let (_, got) = collect(
+        &anchor,
+        "/bin/sh",
+        &["-c", "echo on; exit 4"],
+        support::PROBE_HANG_BOUND,
+        3,
+    );
+    assert_eq!(got.end, End::Exited(ExitStatus::Exited(4)));
+    assert_eq!(got.stdout, b"on\n");
+    drop(anchor);
+    cg.destroy().expect("destroy the cgroup");
+}
+
+/// Waits until `exited` says so.
+fn await_exited(what: &str, exited: impl Fn() -> bool) {
+    let deadline = Instant::now() + support::PROBE_HANG_BOUND;
+    while !exited() {
+        assert!(Instant::now() < deadline, "{what} still runs");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `exited` of a service and of an anchor: false while it runs, true once it
+/// was killed, before and after its reap, and no wait for it.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn exited_sees_exec_and_anchor() {
+    let fixture = Fixture::new("anchor-exited");
+    let cg = cgroup::sandbox("anchor-exited");
+    let anchor = pod(&fixture, &cg, "exited", Vec::new());
+    let mut service = anchor
+        .start(&exec_spec("/bin/sleep", &["600"], &[]))
+        .expect("start a service");
+    let mut short = anchor
+        .start(&exec_spec("/bin/sh", &["-c", "exit 5"], &[]))
+        .expect("start a service that ends");
+    await_exited("the short service", || short.exited().expect("poll"));
+    assert_eq!(short.wait().expect("reap it"), ExitStatus::Exited(5));
+    assert!(short.exited().expect("poll"), "also once reaped");
+    assert!(!service.exited().expect("poll"));
+    assert!(!anchor.exited().expect("poll"));
+    service.kill().expect("kill the service");
+    await_exited("the service", || service.exited().expect("poll"));
+    assert_eq!(
+        service.wait().expect("reap it"),
+        ExitStatus::Signaled(libc::SIGKILL)
+    );
+    assert!(service.exited().expect("poll"), "also once reaped");
+    assert!(!anchor.exited().expect("poll"), "the anchor runs on");
+    cg.kill().expect("kill the pod");
+    await_exited("the anchor", || anchor.exited().expect("poll"));
+    drop(anchor);
+    cg.destroy().expect("destroy the cgroup");
+}
+
+/// `Cgroup::kill` ends a frozen pod, also when a workload took the file's
+/// mode away, and leaves everything else in place (ADR-042, D5): the
+/// limits, the keeper, the directory; a second kill, of an empty cgroup,
+/// is no error.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn kill_ends_a_frozen_pod() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("anchor-kill");
+    let cg = cgroup::sandbox("anchor-kill");
+    let anchor = pod(&fixture, &cg, "kill", Vec::new());
+    let mut service = anchor
+        .start(&exec_spec("/bin/sleep", &["600"], &[]))
+        .expect("start a service");
+    let limits =
+        |cg: &Cgroup| ["memory.max", "pids.max", "cpu.max"].map(|file| cgroup::read(cg, file));
+    let before = limits(&cg);
+    std::fs::set_permissions(
+        cg.path().join("cgroup.kill"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("chmod cgroup.kill");
+    let by_name = std::fs::write(cg.path().join("cgroup.kill"), "1");
+    assert_eq!(
+        by_name.map_err(|e| e.raw_os_error()),
+        Err(Some(libc::EACCES)),
+        "only the held descriptor can kill"
+    );
+    let frozen = cg.freeze(support::PROBE_HANG_BOUND).expect("freeze");
+    assert!(!service.exited().expect("poll"));
+    cg.kill().expect("kill the frozen pod");
+    await_exited("the service", || service.exited().expect("poll"));
+    await_exited("the anchor", || anchor.exited().expect("poll"));
+    frozen.thaw().expect("thaw");
+    assert_eq!(
+        service.wait().expect("reap it"),
+        ExitStatus::Signaled(libc::SIGKILL)
+    );
+    assert_eq!(limits(&cg), before, "the limits stay");
+    let reads = cg.stats_keeper().reads;
+    let deadline = Instant::now() + support::PROBE_HANG_BOUND;
+    while cg.stats_keeper().reads == reads {
+        assert!(Instant::now() < deadline, "the keeper stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(cg.stats_keeper().failed, None);
+    cg.kill().expect("a second kill");
     drop(anchor);
     cg.destroy().expect("destroy the cgroup");
 }

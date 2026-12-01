@@ -1,6 +1,6 @@
 [package]
 name = "boneli-private-dir"
-description = "Boneli support crate: the store-root rules that file-backed adapters share, a private root under ancestors no one else can rename (ADR-021), the new root of the git adapter (ADR-024), and the one file-lock type (ADR-030)."
+description = "Boneli support crate: the store-root rules that file-backed adapters share, a private root under ancestors no one else can rename (ADR-021), the new root of the git adapter (ADR-024), the one file-lock type (ADR-030), and the tree remover of stores and sealed layers (ADR-042)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

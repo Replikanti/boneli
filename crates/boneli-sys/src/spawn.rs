@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
 use crate::child::{self, Action, ChildPlan, ExecPlan, Fault};
+use crate::collect;
 use crate::error::{Error, ListenerError, ProtocolError, Result, errno};
 use crate::ffi;
 use crate::ids::Ids;
@@ -110,6 +111,36 @@ impl Child {
         if let Some(s) = self.supervisor.as_mut() {
             s.finish();
         }
+    }
+
+    /// Makes the supervisor fail as a lost one does (ADR-043, D4): it
+    /// records [`crate::seccomp::SupervisorFailure::Stopped`], ends the
+    /// thread and closes the listener, so the kernel answers every later
+    /// denied call with ENOSYS. For the adapter's tests of its fail-closed
+    /// outcome (ADR-042, D8 and D10); built only for this crate's tests and,
+    /// through the `test-seam` feature, which only `[dev-dependencies]`
+    /// enable, for other crates' tests.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn fail_supervisor(&mut self) {
+        if let Some(s) = self.supervisor.as_mut() {
+            s.lose();
+        }
+    }
+
+    /// Whether the child was reaped already.
+    pub(crate) fn is_waited(&self) -> bool {
+        self.waited
+    }
+
+    /// The pidfd, for this crate's calls on it.
+    pub(crate) fn owned_pidfd(&self) -> &OwnedFd {
+        &self.pidfd
+    }
+
+    /// Whether the child has exited, reaped or not; never waits. For a
+    /// service, whose death fails its pod (ADR-042, D8).
+    pub fn exited(&self) -> Result<bool> {
+        collect::has_exited(&self.pidfd)
     }
 
     /// The child's pid in the caller's pid namespace.

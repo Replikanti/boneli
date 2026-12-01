@@ -920,7 +920,7 @@ fn encoder_keeps_the_format_rules() {
         (&[&b"b"[..], b"a"][..], &b"a"[..]),
         (&[b"a", b"a"], b"a"),
         (&[b"a", b"a-b", b"a/x"], b"a/x"),
-        (&[b"x", b"x "], b"x "),
+        (&[b"x", b"x\x00"], b"x\x00"),
     ] {
         let (path, problem) = refused(begin(paths));
         assert_eq!(path, at, "{paths:?}");

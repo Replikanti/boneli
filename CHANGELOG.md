@@ -1196,6 +1196,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cgroup.freeze` descriptor `create` holds open
   (`Error::CgroupFreezeTimeout`); feature `test-seam` with
   `Cgroup::fail_stats_keeper`.
+- `boneli-sys` (part 5 of #8, ADR-042 D8): `Child::collect` runs a
+  command to its end under a wall and an output limit in one poll loop
+  over its pidfd and both pipes, never waiting for the end of a stream or
+  for an empty pipe
+  (`Collected`, `End`, `Stream`, `Error::KillTimeout`); `Child::exited`
+  and `Anchor::exited`; `Cgroup::kill` (the kill alone) and
+  `Cgroup::oom_kills` (`OomKills`), the latter through a `memory.events`
+  descriptor `create` holds open and with a strict parser;
+  `Denial::parts` (`seccomp::Parts`), of which `render` is made;
+  `Child::fail_supervisor` under feature `test-seam`.
+- `boneli_private_dir::remove_tree` (part 5 of #8, ADR-042 D6):
+  `boneli-oci`'s remover of deep trees, which holds one directory
+  descriptor whatever the depth; it now refuses a path that ends in `/`,
+  `.` or `..`, which would follow a symlink. Part 6 removes sealed layers
+  with it.
 
 ### Changed
 
@@ -1504,6 +1519,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and commands that run in the container they name. `MemorySandbox`
   keeps files and symlinks, files outside the workspace and sealed
   layers, and checks the spec, the layers and the output cap.
+- `Sandbox` port (part 5 of #8, ADR-042 D2 and D10, still proposed):
+  `ExecResult` carries the calls the sandbox refused the command
+  (`Refusals`, `Refusal`, with a flag for an incomplete record), and
+  `service_refusals` the ones it refused each service
+  (`ServiceRefusals`). The contract suite grows from 24 to 28 clauses,
+  one mutant each (83 clauses, 100 mutant cases): `wall-limit`,
+  `refusals-reported`, `service-refusals-reported` and
+  `dependency-over-workspace-refused`; `dependency-overlap-refused` also
+  requires nested dependency paths to be refused and disjoint ones to be
+  mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
+  regression mutants. `MemorySandbox`'s programs have arguments, say how
+  long they run and can provoke refusals of services or end them.
 
 ### Fixed
 

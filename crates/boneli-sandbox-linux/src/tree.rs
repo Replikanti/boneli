@@ -36,7 +36,7 @@
 //! The pod is frozen (`Cgroup::freeze`) while any of this runs, so the tree
 //! does not change under the walk; the inode checks catch a tree that
 //! changed anyway, and every function fails closed on what it does not
-//! expect. Freezing and the per-pod lock are the pod's (part 5).
+//! expect. Freezing and the per-pod lock are the pod's (part 6).
 
 use std::ffi::OsStr;
 use std::fmt;

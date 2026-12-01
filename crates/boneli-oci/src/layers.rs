@@ -22,10 +22,9 @@
 //! [`LayerPin`], a shared lock on `<root>/locks/sha256/<hex>` that keeps
 //! the layer from being removed while it is in use (D2).
 
-use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -806,69 +805,7 @@ fn kernel_lacks_time_namespaces(ns: &Path) -> bool {
 /// Best effort; the store removes what is left of dead processes when it
 /// opens.
 fn remove_tree(path: &Path) {
-    let _ = remove_tree_bounded(path);
-}
-
-/// One directory on the way down: its path and the subdirectories still
-/// to remove.
-struct Level {
-    path: PathBuf,
-    subdirs: Vec<OsString>,
-}
-
-impl Level {
-    /// Gives `path` `u+rwx` (final modes may be 0), lists it once, removes
-    /// every entry that is not a directory, and keeps the names of the
-    /// subdirectories. The listing's descriptor is closed when this
-    /// returns.
-    fn open(path: PathBuf) -> io::Result<Level> {
-        let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o7777;
-        if mode & 0o700 != 0o700 {
-            fs::set_permissions(&path, Permissions::from_mode(mode | 0o700))?;
-        }
-        let mut subdirs = Vec::new();
-        for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                subdirs.push(entry.file_name());
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(Level { path, subdirs })
-    }
-}
-
-/// Removes `top` and everything under it and returns how many directories
-/// it listed. It holds at most one directory descriptor at any time,
-/// whatever the depth (std's `remove_dir_all` holds one per level), and
-/// lists every directory exactly once, so a wide tree costs one pass. The
-/// names of the subdirectories still to visit are kept in memory instead,
-/// at most the tree's entry count. Paths are used throughout: every path
-/// the unpacker created fits `PATH_MAX`.
-pub(crate) fn remove_tree_bounded(top: &Path) -> io::Result<u64> {
-    match fs::symlink_metadata(top) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return fs::remove_file(top).map(|()| 0),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    }
-    let mut listings = 1;
-    let mut chain = vec![Level::open(top.to_path_buf())?];
-    while let Some(level) = chain.last_mut() {
-        match level.subdirs.pop() {
-            Some(name) => {
-                let next = level.path.join(name);
-                chain.push(Level::open(next)?);
-                listings += 1;
-            }
-            None => {
-                fs::remove_dir(&level.path)?;
-                chain.pop();
-            }
-        }
-    }
-    Ok(listings)
+    let _ = boneli_private_dir::remove_tree(path);
 }
 
 #[cfg(test)]
@@ -1364,27 +1301,6 @@ mod tests {
         };
         assert_eq!(me.liveness(&blind), Liveness::Unknown);
         assert_eq!(fallback.liveness(&blind), Liveness::Alive);
-    }
-
-    /// Every directory is listed once, so removing a wide tree is linear:
-    /// 1,000 sibling directories take 1,001 listings, not one listing of
-    /// the parent per child (review measured 28 s for 80,000).
-    #[test]
-    fn removal_lists_each_directory_once() {
-        use std::os::unix::fs::PermissionsExt;
-        let scratch = crate::scratch::ScratchDir::new("remove");
-        let root = scratch.path().join("tree");
-        std::fs::create_dir(&root).expect("root");
-        for i in 0..1000 {
-            let d = root.join(format!("d{i}"));
-            std::fs::create_dir(&d).expect("dir");
-            std::fs::write(d.join("f"), b"x").expect("file");
-        }
-        std::fs::set_permissions(root.join("d7"), std::fs::Permissions::from_mode(0o000))
-            .expect("chmod");
-        let listings = super::remove_tree_bounded(&root).expect("removed");
-        assert_eq!(listings, 1001);
-        assert!(!root.exists());
     }
 
     #[test]

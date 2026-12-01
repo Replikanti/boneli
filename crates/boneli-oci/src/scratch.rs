@@ -25,7 +25,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = crate::layers::remove_tree_bounded(&self.0);
+        let _ = boneli_private_dir::remove_tree(&self.0);
     }
 }
 

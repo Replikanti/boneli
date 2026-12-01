@@ -40,6 +40,9 @@ const VACATE_RETRIES: usize = 3;
 /// the kill is synchronous in the kernel and exits take milliseconds.
 const KILL_BOUND: Duration = Duration::from_secs(10);
 
+/// The file [`Cgroup::oom_kills`] reads.
+const MEMORY_EVENTS: &str = "memory.events";
+
 /// The kernel's bounds of `cpu.max` in microseconds (`tg_set_cfs_bandwidth`:
 /// quota and period at least 1 ms, period at most 1 s; measured).
 const CPU_MIN_US: u64 = 1000;
@@ -354,6 +357,31 @@ fn read_fd(fd: &OwnedFd, file: &'static str) -> Result<String> {
     })
 }
 
+/// The one count `key` of a `memory.events` text: a line of the key, one
+/// space and 1 to 20 decimal digits (a `u64`'s at most) that fit a `u64`.
+/// `None` for anything else: no such line, two, a sign, a blank, more
+/// digits.
+pub(crate) fn parse_event(text: &str, key: &str) -> Option<u64> {
+    let mut lines = text
+        .split('\n')
+        .filter(|l| l.split_ascii_whitespace().next() == Some(key));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return None;
+    };
+    let digits = line.strip_prefix(key)?.strip_prefix(' ')?;
+    let plain = (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+/// Both OOM counts of a `memory.events` text; `None` unless each is there
+/// exactly once and well formed.
+pub(crate) fn parse_oom_kills(text: &str) -> Option<OomKills> {
+    Some(OomKills {
+        processes: parse_event(text, "oom_kill")?,
+        groups: parse_event(text, "oom_group_kill")?,
+    })
+}
+
 fn read_file(dir: &OwnedFd, file: &'static str) -> Result<String> {
     let fd = open_file(dir, file, libc::O_RDONLY)?;
     read_fd(&fd, file)
@@ -495,11 +523,24 @@ pub struct Cgroup {
     /// `cgroup.freeze` (write), opened with the two above and for the same
     /// reason: a workload cannot keep [`Cgroup::freeze`] from thawing it.
     freeze: Option<OwnedFd>,
+    /// `memory.events` (read), opened with the others and for the same
+    /// reason: a workload cannot take it from [`Cgroup::oom_kills`] by the
+    /// file's mode.
+    memory_events: Option<OwnedFd>,
     live: bool,
     /// The sandbox's statistics keeper, started as the last step of
     /// `create` and stopped once the sandbox is killed (ADR-007, D8).
     /// `None` only in `unplaced()` and while `create` runs.
     keeper: Option<StatsKeeper>,
+}
+
+/// What the OOM killer killed in a cgroup ([`Cgroup::oom_kills`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OomKills {
+    /// The processes (`oom_kill`), those of a group kill included.
+    pub processes: u64,
+    /// The times it killed the cgroup as a group (`oom_group_kill`).
+    pub groups: u64,
 }
 
 /// The cgroups a [`Cgroup`] drop could not remove, for the runner (#8) to
@@ -578,6 +619,7 @@ impl Cgroup {
             kill: None,
             events: None,
             freeze: None,
+            memory_events: None,
             live: true,
             keeper: None,
         };
@@ -588,6 +630,7 @@ impl Cgroup {
         cg.kill = Some(open_file(&cg.dir, "cgroup.kill", libc::O_WRONLY)?);
         cg.events = Some(open_file(&cg.dir, "cgroup.events", libc::O_RDONLY)?);
         cg.freeze = Some(open_file(&cg.dir, "cgroup.freeze", libc::O_WRONLY)?);
+        cg.memory_events = Some(open_file(&cg.dir, MEMORY_EVENTS, libc::O_RDONLY)?);
         // Last, so that a failure drops `cg` and removes the directory.
         cg.keeper = Some(StatsKeeper::start(&cg.dir)?);
         Ok(cg)
@@ -677,6 +720,41 @@ impl Cgroup {
         self.keeper
             .as_ref()
             .map_or_else(KeeperReport::default, StatsKeeper::report)
+    }
+
+    /// Kills every process in the cgroup (`cgroup.kill`) and nothing else:
+    /// the limits, the statistics keeper and the directory stay, and it
+    /// does not wait for the exits, so a caller that must not block on the
+    /// teardown can cut a running command off and then call
+    /// [`Cgroup::destroy`] (ADR-042, D5). Through the descriptor `create`
+    /// held open, so a workload cannot keep it from landing; frozen
+    /// processes die too. Killing an empty cgroup is no error.
+    pub fn kill(&self) -> Result<()> {
+        self.write_kill()
+    }
+
+    /// What the OOM killer has killed in this cgroup so far
+    /// (`memory.events`). Both counts go up only; a caller compares them
+    /// with what it read before, and any difference is an OOM kill
+    /// (ADR-042, D8). The processes count too, not the group kills alone:
+    /// `memory.oom.group` is 1 from `create` on, but a workload with a
+    /// writable cgroup2 mount of its own could set it to 0, and then a kill
+    /// takes one process and counts no group (review run 1 of part 5). Such
+    /// a workload can neither lower the counts, which the kernel keeps in a
+    /// read-only file, nor keep this from reading them by the file's mode,
+    /// because `create` holds the descriptor open. A file without exactly
+    /// one well-formed line of each count is [`Error::CgroupFile`] with
+    /// `EBADMSG`, never 0: a count that cannot be read is no evidence that
+    /// nothing was killed.
+    pub fn oom_kills(&self) -> Result<OomKills> {
+        let text = match &self.memory_events {
+            Some(fd) => read_fd(fd, MEMORY_EVENTS)?,
+            None => read_file(&self.dir, MEMORY_EVENTS)?,
+        };
+        parse_oom_kills(&text).ok_or(Error::CgroupFile {
+            file: MEMORY_EVENTS,
+            errno: libc::EBADMSG,
+        })
     }
 
     /// Kills every process in the cgroup (`cgroup.kill`), lifts the IO and
@@ -935,6 +1013,7 @@ impl Cgroup {
             kill: None,
             events: None,
             freeze: None,
+            memory_events: None,
             live: false,
             keeper: None,
         }
@@ -1442,6 +1521,58 @@ mod tests {
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(libc::SIGKILL)
         );
+    }
+
+    /// Each OOM count is one line, exactly (ADR-042, D8): anything else
+    /// is no count, and so a failed check.
+    #[test]
+    fn parse_oom_group_kill_forms() {
+        let file = |line: &str| format!("low 0\nhigh 0\nmax 7\noom 1\noom_kill 2\n{line}");
+        for (line, want) in [
+            ("oom_group_kill 0\n", 0),
+            ("oom_group_kill 1\n", 1),
+            ("oom_group_kill 1", 1),
+            ("oom_group_kill 007\n", 7),
+            ("oom_group_kill 18446744073709551615\n", u64::MAX),
+            ("oom_group_kill 3\noom_group_killed 9\n", 3),
+        ] {
+            let kills = OomKills {
+                processes: 2,
+                groups: want,
+            };
+            assert_eq!(parse_oom_kills(&file(line)), Some(kills), "{line:?}");
+        }
+        for line in [
+            "",
+            "oom_group_killer 1\n",
+            "oom_group_kill\n",
+            "oom_group_kill \n",
+            "oom_group_kill 1\noom_group_kill 1\n",
+            "oom_group_kill 1\n oom_group_kill 1\n",
+            "oom_group_kill +1\n",
+            "oom_group_kill -1\n",
+            "oom_group_kill  1\n",
+            "oom_group_kill\t1\n",
+            " oom_group_kill 1\n",
+            "oom_group_kill 1 \n",
+            "oom_group_kill 1 2\n",
+            "oom_group_kill 1\r\n",
+            "oom_group_kill 0x1\n",
+            "oom_group_kill max\n",
+            "oom_group_kill \u{661}\n",
+            "oom_group_kill 18446744073709551616\n",
+            "oom_group_kill 000000000000000000001\n",
+            "OOM_GROUP_KILL 1\n",
+        ] {
+            assert_eq!(parse_oom_kills(&file(line)), None, "{line:?}");
+            // The same for the processes.
+            let other = line.replace("oom_group_kill", "oom_kill");
+            let text = format!("oom 1\noom_group_kill 1\n{other}");
+            assert_eq!(parse_oom_kills(&text), None, "{text:?}");
+        }
+        assert_eq!(parse_oom_kills(""), None);
+        assert_eq!(parse_oom_kills("oom_group_kill 1\n"), None);
+        assert_eq!(parse_oom_kills("oom_kill 1\n"), None);
     }
 
     /// The test seam: the keeper reports the errno and stops reading.

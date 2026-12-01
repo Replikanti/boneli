@@ -18,7 +18,9 @@
 //! container's namespaces and holds its layer pins, and runs commands
 //! joined to it, each PID 1 of a PID namespace of its own (ADR-042, D3);
 //! the runner is the parent of all of them, so nothing else in its
-//! process may reap with `waitpid(-1)` or ignore `SIGCHLD`. It applies
+//! process may reap with `waitpid(-1)` or ignore `SIGCHLD`.
+//! [`Child::collect`] runs a command to its end within a wall and an output
+//! limit (ADR-042, D8). It applies
 //! Landlock to the calling process ([`Ruleset`], ADR-007 D10), and it
 //! checks that a host has what the runtime needs ([`Features::probe`],
 //! ADR-007 D3, the floor Linux 6.1 by ADR-044). For tests that need a
@@ -40,6 +42,7 @@ compile_error!("boneli-sys supports only little-endian Linux on x86_64 and aarch
 mod anchor;
 mod cgroup;
 mod child;
+mod collect;
 mod error;
 mod ffi;
 pub mod fs;
@@ -58,10 +61,11 @@ mod thread;
 
 pub use anchor::{Anchor, AnchorSpec, ExecSpec, Families, Fill};
 pub use cgroup::{
-    Cgroup, CpuMax, DeviceNumber, Frozen, IoLimits, IoMax, Limits, Parent, block_device_of,
-    leaked_cgroups,
+    Cgroup, CpuMax, DeviceNumber, Frozen, IoLimits, IoMax, Limits, OomKills, Parent,
+    block_device_of, leaked_cgroups,
 };
 pub use child::Step;
+pub use collect::{Collected, End, Stream};
 pub use error::{Error, ListenerError, ProtocolError, Result};
 pub use host::{Features, Missing, MissingId, NotifyGap};
 pub use ids::Ids;

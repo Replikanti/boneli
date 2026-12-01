@@ -952,32 +952,40 @@ pub fn syscall_name(arch: Arch, nr: u32) -> Option<&'static str> {
     lookup(&names, nr)
 }
 
-/// The call with the arguments `row` tests, decoded: names from the
-/// tables above, other values as numbers, flags with the unknown
-/// remainder in hex. Pointer arguments are never shown or read.
+/// The call with the arguments `row` tests, decoded, as one text
+/// ([`call_parts`]): `unshare(flags=CLONE_NEWUSER)`.
 pub fn describe_call(arch: Arch, row: Row, nr: u32, args: &[u64; 6]) -> String {
+    let (name, arguments) = call_parts(arch, row, nr, args);
+    format!("{name}({arguments})")
+}
+
+/// The call's name and the arguments `row` tests, decoded: names from the
+/// tables above, other values as numbers, flags with the unknown
+/// remainder in hex; no arguments for a row that tests none. Pointer
+/// arguments are never shown or read.
+fn call_parts(arch: Arch, row: Row, nr: u32, args: &[u64; 6]) -> (&'static str, String) {
     let name = syscall_name(arch, nr).unwrap_or("syscall");
     let a = |i: usize| low(args, i);
-    match row {
-        Row::ForeignArch | Row::Ceiling => format!("syscall(nr={})", nr as i32),
+    let arguments = match row {
+        Row::ForeignArch | Row::Ceiling => return ("syscall", format!("nr={}", nr as i32)),
         Row::IoUring | Row::BpfUserfaultfdPerf | Row::Keyring | Row::Syslog | Row::Clone3 => {
-            format!("{name}()")
+            String::new()
         }
         Row::NewUserNamespace => {
-            format!("{name}(flags={})", flags(args[0], &CLONE_NAMESPACES, None))
+            format!("flags={}", flags(args[0], &CLONE_NAMESPACES, None))
         }
         Row::SocketFamily
         | Row::SockPacket
         | Row::NetlinkProtocol
         | Row::InetProtocol
         | Row::Socketpair => format!(
-            "{name}(domain={}, type={}, protocol={})",
+            "domain={}, type={}, protocol={}",
             family(a(0)),
             socket_type(a(1)),
             a(2) as i32
         ),
         Row::HugetlbMmap => format!(
-            "{name}(flags={})",
+            "flags={}",
             flags(
                 args[3],
                 &[(MAP_HUGETLB.into(), "MAP_HUGETLB")],
@@ -985,7 +993,7 @@ pub fn describe_call(arch: Arch, row: Row, nr: u32, args: &[u64; 6]) -> String {
             )
         ),
         Row::HugetlbShmget => format!(
-            "{name}(shmflg={})",
+            "shmflg={}",
             flags(
                 args[2],
                 &[(SHM_HUGETLB.into(), "SHM_HUGETLB")],
@@ -993,7 +1001,7 @@ pub fn describe_call(arch: Arch, row: Row, nr: u32, args: &[u64; 6]) -> String {
             )
         ),
         Row::HugetlbMemfd => format!(
-            "{name}(flags={})",
+            "flags={}",
             flags(
                 args[1],
                 &[(MFD_HUGETLB.into(), "MFD_HUGETLB")],
@@ -1003,35 +1011,74 @@ pub fn describe_call(arch: Arch, row: Row, nr: u32, args: &[u64; 6]) -> String {
         Row::LineDiscipline | Row::ModuleIoctl | Row::FsCryptoIoctl => {
             let cmd = a(1);
             let cmd = lookup(&IOCTLS, cmd).map_or_else(|| format!("{cmd:#x}"), str::to_string);
-            format!("{name}(cmd={cmd})")
+            format!("cmd={cmd}")
         }
         Row::Ktls | Row::TcpSignature | Row::Bpfilter => {
             let setsockopt = nr == arch.syscalls().setsockopt;
             format!(
-                "{name}(level={}, optname={})",
+                "level={}, optname={}",
                 int_arg(&LEVELS, a(1)),
                 option(a(1), a(2), setsockopt)
             )
         }
-    }
+    };
+    (name, arguments)
+}
+
+/// The parts of a [`Denial`] as text, for a report outside this crate
+/// (ADR-042, D10): every string is printable ASCII.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parts {
+    /// The row's name, such as `NewUserNamespace`.
+    pub row: String,
+    /// The call's name, `syscall` for one above the table.
+    pub syscall: String,
+    /// The arguments the row tests, decoded; empty for a row that tests
+    /// none.
+    pub arguments: String,
+    /// The errno's name.
+    pub errno: String,
+    /// The pid inside the sandbox of the first caller, where it is known.
+    pub pid: Option<u32>,
+    /// The comm of the first caller, escaped ([`escape_comm`]), where it is
+    /// known.
+    pub comm: Option<String>,
 }
 
 impl Denial {
+    /// The call, the row and the errno, and the first occurrence's pid and
+    /// comm, each on its own.
+    pub fn parts(&self, arch: Arch) -> Parts {
+        let call = &self.first.call;
+        let (syscall, arguments) = call_parts(arch, self.row, call.nr, &call.args);
+        Parts {
+            row: format!("{:?}", self.row),
+            syscall: syscall.to_string(),
+            arguments,
+            errno: errno_name(call.errno),
+            pid: call.pid,
+            comm: call.comm.as_ref().map(|c| escape_comm(comm_bytes(c))),
+        }
+    }
+
     /// One ASCII line: the call, the errno and row, the count, and the
     /// first occurrence's time, pid and comm (`?` where unknown).
     pub fn render(&self, arch: Arch) -> String {
         let call = &self.first.call;
         let t = call.since_spawn;
-        let pid = call.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
-        let comm = call.comm.as_ref().map_or_else(
-            || "?".to_string(),
-            |c| format!("\"{}\"", escape_comm(comm_bytes(c))),
-        );
+        let Parts {
+            row,
+            syscall,
+            arguments,
+            errno,
+            pid,
+            comm,
+        } = self.parts(arch);
+        let pid = pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+        let comm = comm.map_or_else(|| "?".to_string(), |c| format!("\"{c}\""));
         let mut line = format!(
-            "{} -> {}, row {:?}, {} call{}, first at +{}.{:03}s, pid {pid}, comm {comm}",
-            describe_call(arch, self.row, call.nr, &call.args),
-            errno_name(call.errno),
-            self.row,
+            "{syscall}({arguments}) -> {errno}, row {row}, {} call{}, first at +{}.{:03}s, \
+             pid {pid}, comm {comm}",
             self.count,
             if self.count == 1 { "" } else { "s" },
             t.as_secs(),
