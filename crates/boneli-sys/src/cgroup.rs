@@ -35,10 +35,15 @@ pub(crate) const CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
 /// The child cgroup `Parent::vacate_and_delegate` moves processes into.
 const LEAF: &CStr = c"leaf";
 
-/// How often `vacate_and_delegate` retries enabling the controllers after
-/// a process forked into the cgroup between the moves and the write
-/// (EBUSY, the no-internal-process rule).
-const VACATE_RETRIES: usize = 3;
+/// How long `vacate_and_delegate` retries while the cgroup is busy (EBUSY,
+/// the no-internal-process rule). 71 waits measured on CI took at most
+/// 2.9 ms (median 0.8 ms); a starved host can freeze the exiting thread for
+/// tens of milliseconds, and a cgroup that stays busy gets its error this
+/// much later (ADR-046, D7).
+const VACATE_BOUND: Duration = Duration::from_secs(1);
+
+/// The pause between two of those attempts: about the median wait.
+const VACATE_PAUSE: Duration = Duration::from_millis(1);
 
 /// Hang bound of `destroy`'s wait for an empty cgroup after `cgroup.kill`:
 /// the kill is synchronous in the kernel and exits take milliseconds.
@@ -583,6 +588,28 @@ fn check_no_io_limit(dir: &OwnedFd, path: &Path, mountinfo: &[u8]) -> Result<()>
 // ---------------------------------------------------------------------------
 // The parent.
 
+/// The file that enables controllers for a cgroup's children.
+const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
+
+/// Runs `attempt` until it is no longer refused with EBUSY on
+/// `cgroup.subtree_control`, pausing [`VACATE_PAUSE`] between two attempts;
+/// the first one that is refused at or past [`VACATE_BOUND`] is the result.
+fn while_busy(
+    mut attempt: impl FnMut() -> Result<()>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    loop {
+        match attempt() {
+            Err(Error::CgroupFile {
+                file: SUBTREE_CONTROL,
+                errno: libc::EBUSY,
+            }) if elapsed() < VACATE_BOUND => pause(VACATE_PAUSE),
+            result => return result,
+        }
+    }
+}
+
 /// A delegated cgroup v2 directory that has the cpu, io, memory and pids
 /// controllers enabled for its children; sandbox cgroups are created in
 /// it. Held open: everything below goes through this descriptor.
@@ -611,7 +638,7 @@ impl Parent {
         let dir = open_dir_path(path)?;
         check_cgroup2(&dir, path)?;
         check_no_io_limit(&dir, path, mountinfo)?;
-        check_controllers(&dir, "cgroup.subtree_control")?;
+        check_controllers(&dir, SUBTREE_CONTROL)?;
         Ok(Parent {
             dir,
             path: path.to_path_buf(),
@@ -622,8 +649,11 @@ impl Parent {
     /// its `cgroup.procs` into `path/leaf` (created if missing), then
     /// enables the four controllers for its children, which the kernel
     /// allows only in a cgroup without processes (the no-internal-process
-    /// rule). A process forked into `path` between the moves and the write
-    /// makes the write fail with EBUSY; the moves are retried up to 3 times.
+    /// rule). The write fails with EBUSY while a task is left there: one
+    /// forked into `path` between the moves and the write, or a thread of a
+    /// moved process that is exiting, which the kernel leaves behind and
+    /// counts until its exit is done. The moves and the write are repeated
+    /// every millisecond for up to 1 s, then that EBUSY is returned.
     /// Like [`Parent::open`] it refuses a cgroup under an `io.max` limit,
     /// before anything is moved.
     ///
@@ -651,27 +681,25 @@ impl Parent {
         let leaf = open_dir_at(&dir, LEAF)?;
         check_cgroup2(&leaf, &path.join("leaf"))?;
         let control = CONTROLLERS.map(|c| format!("+{c}")).join(" ");
-        let mut attempt = 0;
-        loop {
-            for pid in read_file(&dir, "cgroup.procs")?.split_whitespace() {
-                match write_file(&leaf, "cgroup.procs", pid.as_bytes()) {
-                    Ok(()) => {}
-                    // The process exited since the read.
-                    Err(Error::CgroupFile {
-                        errno: libc::ESRCH, ..
-                    }) => {}
-                    Err(e) => return Err(e),
+        let start = Instant::now();
+        while_busy(
+            || {
+                for pid in read_file(&dir, "cgroup.procs")?.split_whitespace() {
+                    match write_file(&leaf, "cgroup.procs", pid.as_bytes()) {
+                        Ok(()) => {}
+                        // The process exited since the read.
+                        Err(Error::CgroupFile {
+                            errno: libc::ESRCH, ..
+                        }) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
-            }
-            match write_file(&dir, "cgroup.subtree_control", control.as_bytes()) {
-                Ok(()) => break,
-                Err(Error::CgroupFile {
-                    errno: libc::EBUSY, ..
-                }) if attempt < VACATE_RETRIES => attempt += 1,
-                Err(e) => return Err(e),
-            }
-        }
-        check_controllers(&dir, "cgroup.subtree_control")?;
+                write_file(&dir, SUBTREE_CONTROL, control.as_bytes())
+            },
+            || start.elapsed(),
+            std::thread::sleep,
+        )?;
+        check_controllers(&dir, SUBTREE_CONTROL)?;
         Ok(Parent {
             dir,
             path: path.to_path_buf(),
@@ -2275,6 +2303,77 @@ mod tests {
         assert_eq!(memory_read_back(page + 1, page), page);
         assert_eq!(memory_read_back(33_554_433, 4096), 33_554_432);
         assert_eq!(memory_read_back(0, 4096), 0);
+    }
+
+    /// [`while_busy`] on a fake clock that only a pause and each attempt
+    /// (`cost`) advance; `results` is one errno and file per attempt, the
+    /// last one for every later attempt too. Returns the result, the
+    /// attempts and the pauses.
+    fn busy(
+        results: &[std::result::Result<(), (&'static str, i32)>],
+        cost: Duration,
+    ) -> (Result<()>, usize, Vec<Duration>) {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let result = while_busy(
+            || {
+                let r = results[attempts.min(results.len() - 1)];
+                attempts += 1;
+                assert!(attempts <= 5000, "the retry does not end");
+                now.set(now.get() + cost);
+                r.map_err(|(file, errno)| Error::CgroupFile { file, errno })
+            },
+            || now.get(),
+            |d| {
+                pauses.push(d);
+                now.set(now.get() + d);
+            },
+        );
+        (result, attempts, pauses)
+    }
+
+    #[test]
+    fn vacate_retry_is_bounded() {
+        let ebusy = Err((SUBTREE_CONTROL, libc::EBUSY));
+        let free = Duration::ZERO;
+        let is = |r: &Result<()>, f: &str, e: i32| matches!(r, Err(Error::CgroupFile { file, errno }) if *file == f && *errno == e);
+        // At once, and after some refusals: one pause each.
+        assert!(matches!(busy(&[Ok(())], free), (Ok(()), 1, p) if p.is_empty()));
+        for n in [1, 3, 4, 999, 1000] {
+            let mut script = vec![ebusy; n];
+            script.push(Ok(()));
+            let (r, attempts, pauses) = busy(&script, free);
+            assert!(r.is_ok(), "{n}: {r:?}");
+            assert_eq!(attempts, n + 1);
+            assert_eq!(pauses, vec![Duration::from_millis(1); n]);
+        }
+        // Busy for good: an attempt every millisecond through the bound,
+        // the last one at it, and its own error.
+        let (r, attempts, pauses) = busy(&[ebusy], free);
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!((attempts, pauses.len()), (1001, 1000));
+        // The bound is of time, not of attempts.
+        let (r, attempts, _) = busy(&[ebusy], Duration::from_millis(9));
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!(attempts, 101);
+        let (r, attempts, pauses) = busy(&[ebusy], Duration::from_secs(1));
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!((attempts, pauses.len()), (1, 0));
+        // Anything else is the result at once, also after a refusal.
+        for other in [
+            (SUBTREE_CONTROL, libc::EACCES),
+            (SUBTREE_CONTROL, libc::ENOENT),
+            ("cgroup.procs", libc::EBUSY),
+            ("cgroup.procs", libc::EACCES),
+        ] {
+            let (r, attempts, _) = busy(&[Err(other), Ok(())], free);
+            assert!(is(&r, other.0, other.1), "{r:?}");
+            assert_eq!(attempts, 1);
+            let (r, attempts, _) = busy(&[ebusy, Err(other), Ok(())], free);
+            assert!(is(&r, other.0, other.1), "{r:?}");
+            assert_eq!(attempts, 2);
+        }
     }
 
     #[test]

@@ -313,6 +313,50 @@ blamed the keeper (review of this PR).
   of #162.
 - Who is charged for a btrfs commit (C) is not known.
 
+### D7. Vacating retries for a second while the cgroup is busy
+
+Not about block IO: this PR's CI failed on it. `Parent::vacate_and_delegate`
+moves every process into `leaf` and then enables the controllers, which the
+kernel refuses (EBUSY) while a task is left in the cgroup. ADR-007 D8
+retried that 3 times at once, for a process forked in between; the four
+attempts took 30 to 70 µs.
+
+What is left, measured on GitHub runners (2026-12-01): **an exiting thread
+of a process that was moved.** The kernel moves no task that is already
+exiting (`cgroup_migrate_add_task`, read) and counts it in its old cgroup
+until its exit is done. `cgroup.procs` is empty then, so there is nothing
+left to move, and `cgroup.events` says `populated 1`. In 71 refusals
+`cgroup.procs` was empty every time and `cgroup.threads` named one task in
+67. The 65 of those that could still be looked at were all threads of the
+calling process itself, with the name of the test that started them, and
+the flags of 64 were read, each with `PF_EXITING`. Cargo's children and
+systemd were not among them.
+
+How long it lasts: 71 waits from the first refusal to the first write that
+passed (66 on arm64, 5 on x86_64, of 3,000 runs each) took 0.1 to 2.9 ms,
+median 0.8 ms. With the old retry 36 of 2,339 runs of the
+boneli-oci host step on arm64 failed (1.5 %) and 2 of 1,800 on x86_64, at
+the same rate on main before this PR (13 of 779 on arm64) as on two commits
+of it (11 and 12 of 780), so this PR did not cause it. A runner that ends a
+thread while it vacates would meet the same.
+
+So EBUSY on `cgroup.subtree_control` is retried every 1 ms for up to 1 s,
+each time with the moves first, and then returned as it is.
+
+- 1 ms: about the median wait, so one or two retries are usual; a shorter
+  pause only adds writes.
+- 1 s: 346 times the longest wait, because an exiting thread needs CPU to
+  finish and a starved host froze threads for 50 to 70 ms here (the
+  keeper's largest gap, ADR-007 D8). At the old 40 µs the failures above
+  come back; a longer bound only delays the error of a cgroup that is busy
+  for good, such as one a process keeps forking into.
+
+Only that file's EBUSY is retried: any other error, and EBUSY of a move,
+ends it at once. `vacate_retry_is_bounded` pins pause, bound and that rule
+on a fake clock; `vacate_gives_up_on_a_busy_cgroup` pins the bound, the
+error and the moves at each attempt on the host, with a process of another
+PID namespace that cannot be moved.
+
 ## Consequences
 
 - A sandbox's queued IO is never held back by a limit, so it holds nobody
@@ -346,6 +390,9 @@ blamed the keeper (review of this PR).
   the directory: in another cgroup namespace the kernel prints the same
   place in two ways (`/../..` from the common ancestor), which would refuse
   a `ReadWritePaths=` bind there.
+- **For D7: waiting for `populated 0` in `cgroup.events`.** It does not say
+  when the controllers can be enabled, since a moved-away cgroup is
+  populated through `leaf`; the write itself is the test.
 - **A timing test** ("`sync` inside, `fdatasync` outside under x ms"): it
   would need the stall it guards against, and the runs above show what a
   loaded host does to such a bound.

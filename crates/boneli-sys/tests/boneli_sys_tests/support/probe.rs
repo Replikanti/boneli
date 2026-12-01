@@ -110,6 +110,7 @@ pub fn main(action: &str) -> ! {
         "oom-adj-spawn" => oom_adj_spawn(),
         "parent-open" => parent_open(),
         "create-covered" => create_covered(),
+        "vacate" => vacate(),
         "seccomp-rows" => seccomp_rows(),
         "int80" => int80(),
         "caps" => caps(),
@@ -1069,6 +1070,39 @@ fn create_covered() {
     create("bind");
     run("umount", &[above.as_os_str()]);
     create("clear_again");
+}
+
+/// `Parent::vacate_and_delegate` of `BONELI_PROBE_FILE`, outside any
+/// sandbox, while a child of this process enters that cgroup 100 ms later:
+/// `vacate` is `ok` or the error's `Debug`, `vacate_ms` how long it took,
+/// `late_moved` whether the child was moved on to `leaf`.
+fn vacate() {
+    let path = std::path::PathBuf::from(input("BONELI_PROBE_FILE"));
+    let mut late = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap_or_else(|e| fail(3, &format!("start a sleeper: {e}")));
+    let pid = late.id().to_string();
+    let start = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::write(path.join("cgroup.procs"), &pid)
+                .unwrap_or_else(|e| fail(3, &format!("enter the cgroup: {e}")));
+        });
+        let result = boneli_sys::Parent::vacate_and_delegate(&path);
+        put("vacate_ms", &start.elapsed().as_millis().to_string());
+        result
+    });
+    let leaf = std::fs::read_to_string(path.join("leaf/cgroup.procs"))
+        .unwrap_or_else(|e| fail(3, &format!("read leaf: {e}")));
+    let _ = late.kill();
+    let _ = late.wait();
+    put("late_moved", &leaf.lines().any(|l| l == pid).to_string());
+    put(
+        "vacate",
+        &result.map_or_else(|e| format!("{e:?}"), |_| "ok".to_string()),
+    );
 }
 
 /// The errno of a raw syscall result: 0 when it succeeded.

@@ -1551,6 +1551,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` (ADR-046 D7): `Parent::vacate_and_delegate` retries EBUSY
+  every millisecond for up to 1 s, not 3 times at once. An exiting thread of
+  a moved process keeps the cgroup busy for up to 3 ms, so 1.5 % of the
+  boneli-oci host test runs on arm64 failed.
 - `boneli-sys` host tests (#151): `destroy_lifts_cpu_throttle` no longer
   throttles its own setup and fails with `SetupTimeout` on a loaded host.
   Its cgroup starts at a quota its tasks cannot reach; the test asserts

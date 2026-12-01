@@ -2096,6 +2096,57 @@ fn vacate_moves_every_process() {
 }
 
 #[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user and PID namespaces, unshare"]
+fn vacate_gives_up_on_a_busy_cgroup() {
+    // A process of another PID namespace is in the cgroup: it reads as pid
+    // 0 there, so it cannot be moved from inside, and the cgroup stays busy
+    // for as long as it lives. Vacating keeps trying for its 1 s and
+    // returns the kernel's EBUSY; it does not give up at once, as it did on
+    // a thread that took 3 ms to exit. A process that enters meanwhile is
+    // moved too.
+    let sp = SubParent::new("vacate-busy", &[]);
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("start a sleeper");
+    let moved = std::fs::write(sp.path.join("cgroup.procs"), sleeper.id().to_string());
+    let path = sp.path.to_str().expect("utf-8");
+    let p = probe_in_namespaces(
+        "-Urpf",
+        None,
+        ":",
+        [&*sp.path; 3],
+        "vacate",
+        &[("BONELI_PROBE_FILE", path)],
+    );
+    let procs = read_procs(&sp.path);
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    moved.expect("move the sleeper into the sub-cgroup");
+    assert_eq!(procs.trim(), sleeper.id().to_string(), "still there");
+    assert_eq!(
+        p.get("vacate"),
+        format!(
+            "CgroupFile {{ file: \"cgroup.subtree_control\", errno: {} }}",
+            libc::EBUSY
+        ),
+        "{}",
+        p.raw
+    );
+    let ms: u64 = p.get("vacate_ms").parse().expect("vacate_ms");
+    report(&format!("vacate_gives_up_on_a_busy_cgroup: {ms} ms"));
+    assert!(ms >= 1000, "{}", p.raw);
+    assert_eq!(p.get("late_moved"), "true", "{}", p.raw);
+    // Free again, it is vacated.
+    Parent::vacate_and_delegate(&sp.path).expect("vacate once the sleeper is gone");
+}
+
+/// `cgroup.procs` of the cgroup at `path`.
+fn read_procs(path: &Path) -> String {
+    std::fs::read_to_string(path.join("cgroup.procs")).expect("read cgroup.procs")
+}
+
+#[test]
 #[ignore = "host: cgroup v2 delegation, user namespaces"]
 fn failed_spawn_leaves_no_cgroup_process() {
     let fixture = Fixture::new("failed-spawn");
