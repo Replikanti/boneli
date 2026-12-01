@@ -299,8 +299,9 @@ impl Builder<'_> {
             images.push(layers);
         }
         let io = |e: io::Error| format!("{}: {e}", self.dir.display());
-        make_dir(&self.dir, 0o700).map_err(io)?;
+        // Before it is made, so that a half-made one is removed too.
         parts.dir = Some(self.dir.clone());
+        make_dir(&self.dir, 0o700).map_err(io)?;
         for k in 0..spec.containers.len() {
             let dir = container_dir(&self.dir, k);
             make_dir(&dir, 0o700).map_err(io)?;

@@ -58,6 +58,29 @@ impl Held {
     }
 }
 
+/// What `host` holds, once it is `expected`, or after 10 s, for the caller to
+/// assert: a thread that was joined stays in `/proc/self/task` until the
+/// kernel has released it, shortly after the join returned.
+fn held_soon(host: &Host, expected: impl Fn(&Held) -> bool) -> Held {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = Held::now(host);
+        if expected(&now) || Instant::now() >= deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `host` holds what it did `before`, or does shortly.
+fn assert_back(host: &Host, before: &Held, after: &str) {
+    assert_eq!(
+        held_soon(host, |now| now == before),
+        *before,
+        "after {after}"
+    );
+}
+
 /// D10's formula: n containers and s services hold 8 + 2n + 4s descriptors
 /// and 1 + s threads at rest, a running exec 6 descriptors (two of them the
 /// read ends of its output) and a thread more; a destroy gives all back.
@@ -70,13 +93,13 @@ fn runner_resources_are_accounted() {
     let host = Host::new("resources");
     let before = Held::now(&host);
     let id = host.pod(&two());
-    let at_rest = Held::now(&host);
+    let at_rest = held_soon(&host, |now| now.threads == before.threads + 1);
     assert_eq!(at_rest.cgroups.len(), before.cgroups.len() + 1);
     assert_eq!(at_rest.descriptors, before.descriptors + 8 + 2 * 2);
     assert_eq!(at_rest.threads, before.threads + 1);
     assert_eq!((at_rest.pod_dirs, at_rest.leases), (1, 2));
     host.adapter.start(&id, &sleeper()).expect("start");
-    let served = Held::now(&host);
+    let served = held_soon(&host, |now| now.threads == at_rest.threads + 1);
     assert_eq!(served.descriptors, at_rest.descriptors + 4);
     assert_eq!(served.threads, at_rest.threads + 1);
     std::thread::scope(|s| {
@@ -89,7 +112,7 @@ fn runner_resources_are_accounted() {
         assert_eq!(host.adapter.destroy(&id), Ok(()));
         detail(exec.join().expect("no panic"));
     });
-    assert_eq!(Held::now(&host), before);
+    assert_back(&host, &before, "the destroy");
 }
 
 /// A failure anywhere in a `create` leaves the cgroup parent, the pod
@@ -129,10 +152,13 @@ fn partial_create_cleans_up() {
         ("a broker that is no socket", brokered, "not a Unix socket"),
         ("the last resume", two(), "\"db\""),
     ];
-    // A first pod, for what the process keeps from any.
+    // The test's own thread and the main one.
+    let before = held_soon(&host, |now| now.threads == 2);
+    assert_eq!(before.threads, 2);
+    // A pod that comes and goes leaves nothing either.
     let id = host.pod(&two());
     host.adapter.destroy(&id).expect("destroy");
-    let before = Held::now(&host);
+    assert_back(&host, &before, "a pod");
     for (what, spec, named) in cases {
         if what == "the last resume" {
             host.adapter.faults.inject(Fault::LastResume);
@@ -140,7 +166,7 @@ fn partial_create_cleans_up() {
         let why = detail(host.adapter.create(&spec));
         assert!(why.contains(named), "{what}: {why}");
         assert!(!why.contains("cleanup"), "{what}: {why}");
-        assert_eq!(Held::now(&host), before, "after {what}");
+        assert_back(&host, &before, what);
         host.adapter.faults.clear();
     }
     assert_eq!(leaked_cgroups(), Vec::<PathBuf>::new());
@@ -161,7 +187,8 @@ fn failed_create_leaves_nothing() {
     host.sh(&id, "mkdir d && printf x > d/f");
     let layer = host.adapter.seal(&id, &[path("d")]).expect("seal");
     host.adapter.destroy(&id).expect("destroy");
-    let before = Held::now(&host);
+    let before = held_soon(&host, |now| now.threads == 2);
+    assert_eq!(before.threads, 2, "the test's own thread and the main one");
     let layers = host.layer_dirs();
     // Too little memory for an anchor: the kernel kills it in its setup,
     // after the dependency was counted.
@@ -178,7 +205,7 @@ fn failed_create_leaves_nothing() {
     };
     let why = detail(host.adapter.create(&spec));
     assert!(!why.trim().is_empty());
-    assert_eq!(Held::now(&host), before);
+    assert_back(&host, &before, "an anchor that was killed");
     assert_eq!(host.layer_dirs(), layers);
     // A pod that fails its first check, all its pieces in place.
     host.adapter.faults.inject(Fault::KeeperFailsInCreate);
@@ -188,7 +215,7 @@ fn failed_create_leaves_nothing() {
     }));
     assert!(why.contains("statistics keeper"), "{why}");
     host.adapter.faults.clear();
-    assert_eq!(Held::now(&host), before);
+    assert_back(&host, &before, "a first check that hit");
     // The layer does not count as mounted.
     host.adapter.release(&layer).expect("release");
 }
