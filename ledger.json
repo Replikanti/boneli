@@ -1840,16 +1840,16 @@
    "title": "boneli-sys: keeper_cost_report hit its 30 s bound once under load",
    "epic": null,
    "order": 71,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "6b567d2a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 163,
    "note": "re-planning: new evidence (btrfs stall via an io.max-limited cgroup)",
-   "updated_at": "2026-12-01T00:18:16+00:00",
+   "updated_at": "2026-12-01T04:01:22+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T03:45:53+00:00",
-   "issue": 144,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-11-28T03:46:06+00:00",
    "issue": 144,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "1429a1ef",
    "note": "round 2 fixed (143c6df, CI green); reviewer run 3 of 3 + QA recheck running"
+  },
+  {
+   "at": "2026-12-01T04:01:22+00:00",
+   "issue": 157,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "6b567d2a",
+   "note": null
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T03:40:41+00:00",
+ "updated_at": "2026-12-01T04:01:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
