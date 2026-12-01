@@ -1,12 +1,16 @@
 //! cgroups v2 (ADR-007, D8).
 //!
 //! A sandbox runs in a cgroup of its own under a delegated parent, with a
-//! memory, swap, task, CPU and IO limit that are all written and read back
+//! memory, swap, task and CPU limit that are all written and read back
 //! before any process enters; `spawn` then places the child there at the
 //! clone (`CLONE_INTO_CGROUP`). The parent and every sandbox cgroup are
 //! opened once, and every file is reached relative to those descriptors
 //! (`openat`, `mkdirat`, `unlinkat`), so no path is checked and then used
 //! by name (ADR-007, D8).
+//!
+//! No sandbox runs under an `io.max` limit, its own or one further up: what
+//! it queues under one holds file system locks, and through them every
+//! `fsync` of the host, for size / rate (ADR-046).
 //!
 //! Every sandbox cgroup runs a statistics keeper (`crate::keeper`) from the
 //! end of [`Cgroup::create`] until it is killed: a thread that reads the
@@ -31,10 +35,15 @@ pub(crate) const CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
 /// The child cgroup `Parent::vacate_and_delegate` moves processes into.
 const LEAF: &CStr = c"leaf";
 
-/// How often `vacate_and_delegate` retries enabling the controllers after
-/// a process forked into the cgroup between the moves and the write
-/// (EBUSY, the no-internal-process rule).
-const VACATE_RETRIES: usize = 3;
+/// How long `vacate_and_delegate` retries while the cgroup is busy (EBUSY,
+/// the no-internal-process rule). 71 waits measured on CI took at most
+/// 2.9 ms (median 0.8 ms); a starved host can freeze the exiting thread for
+/// tens of milliseconds, and a cgroup that stays busy gets its error this
+/// much later (ADR-046, D7).
+const VACATE_BOUND: Duration = Duration::from_secs(1);
+
+/// The pause between two of those attempts: about the median wait.
+const VACATE_PAUSE: Duration = Duration::from_millis(1);
 
 /// Hang bound of `destroy`'s wait for an empty cgroup after `cgroup.kill`:
 /// the kill is synchronous in the kernel and exits take milliseconds.
@@ -56,15 +65,6 @@ pub(crate) fn page_size() -> u64 {
     if n > 0 { n as u64 } else { 4096 }
 }
 
-/// A device number, `major:minor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DeviceNumber {
-    /// The major number.
-    pub major: u32,
-    /// The minor number.
-    pub minor: u32,
-}
-
 /// `cpu.max`: `quota_us` of CPU time per `period_us`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuMax {
@@ -74,64 +74,9 @@ pub struct CpuMax {
     pub period_us: u64,
 }
 
-/// One line of `io.max`: the limits of one whole disk. `None` is `max`
-/// (unlimited); at least one field is set, and none is zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IoMax {
-    /// The disk (not a partition: the kernel throttles per disk and gives
-    /// ENODEV for a partition, measured); see [`block_device_of`].
-    pub dev: DeviceNumber,
-    /// Read bytes per second.
-    pub rbps: Option<u64>,
-    /// Written bytes per second.
-    pub wbps: Option<u64>,
-    /// Read operations per second.
-    pub riops: Option<u64>,
-    /// Write operations per second.
-    pub wiops: Option<u64>,
-}
-
-/// The IO limits of a sandbox: at most one [`IoMax`] per device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IoLimits(Vec<IoMax>);
-
-impl IoLimits {
-    /// No IO limit, said explicitly: a sandbox whose files live on tmpfs has
-    /// no block device to limit (#8 decides when a limit is required).
-    pub fn none() -> IoLimits {
-        IoLimits(Vec::new())
-    }
-
-    /// Limits for these devices: no device twice, every entry sets a field,
-    /// and no field is zero (the kernel answers ERANGE, measured).
-    pub fn new(entries: Vec<IoMax>) -> Result<IoLimits> {
-        for (i, e) in entries.iter().enumerate() {
-            let fields = [e.rbps, e.wbps, e.riops, e.wiops];
-            if fields.iter().all(Option::is_none) {
-                return Err(Error::InvalidLimits(
-                    "an io.max entry sets no field; leave the device out instead",
-                ));
-            }
-            if fields.contains(&Some(0)) {
-                return Err(Error::InvalidLimits(
-                    "an io.max field is 0, which the kernel refuses (ERANGE)",
-                ));
-            }
-            if entries[..i].iter().any(|o| o.dev == e.dev) {
-                return Err(Error::InvalidLimits("an io.max device appears twice"));
-            }
-        }
-        Ok(IoLimits(entries))
-    }
-
-    /// The entries.
-    pub fn entries(&self) -> &[IoMax] {
-        &self.0
-    }
-}
-
 /// The limits of a sandbox's cgroup. No `Default`: the caller (#8) sizes
-/// every one, and a sandbox never runs without all of them.
+/// every one, and a sandbox never runs without all of them. There is no
+/// block IO limit, and none belongs here (ADR-046, D1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// `memory.max` in bytes, at least one page; the kernel rounds it down
@@ -143,8 +88,6 @@ pub struct Limits {
     pub pids_max: u64,
     /// `cpu.max`.
     pub cpu: CpuMax,
-    /// `io.max`.
-    pub io: IoLimits,
 }
 
 impl Limits {
@@ -179,23 +122,6 @@ pub(crate) fn render_number(n: u64) -> String {
 
 pub(crate) fn render_cpu(cpu: &CpuMax) -> String {
     format!("{} {}", cpu.quota_us, cpu.period_us)
-}
-
-/// One `io.max` line with every field, unset ones as `max`, in the order
-/// the kernel prints them; a write sets all four, so no earlier value of
-/// the device survives (the kernel merges a partial line with the old one,
-/// measured).
-pub(crate) fn render_io(io: &IoMax) -> String {
-    let f = |v: Option<u64>| v.map_or_else(|| "max".to_string(), |n| n.to_string());
-    format!(
-        "{}:{} rbps={} wbps={} riops={} wiops={}",
-        io.dev.major,
-        io.dev.minor,
-        f(io.rbps),
-        f(io.wbps),
-        f(io.riops),
-        f(io.wiops)
-    )
 }
 
 /// What a memory limit of `bytes` reads back as: rounded down to a page.
@@ -399,7 +325,290 @@ fn check_controllers(dir: &OwnedFd, file: &'static str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// No io.max above a sandbox (ADR-046, D2).
+
+/// The file that limits a cgroup's block IO.
+const IO_MAX: &str = "io.max";
+
+/// The first limit an `io.max` text holds; every line that is not blank is
+/// one, whatever it says, since the kernel prints no line for a device
+/// without a limit.
+fn first_io_limit(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+/// Which directory a level of the walk is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LevelId {
+    /// On a cgroup v2 file system.
+    cgroup2: bool,
+    /// The mount it was reached through.
+    mount: u64,
+    /// Its inode.
+    ino: u64,
+    /// The kernel says that it is the root of that mount.
+    mount_root: bool,
+}
+
+/// One directory of the walk from a cgroup to the root of its mount.
+trait IoLevel: Sized {
+    fn id(&self) -> Result<LevelId>;
+    /// The text of its `io.max`; `None` if it has none.
+    fn io_max(&self) -> Result<Option<String>>;
+    /// Its `..`.
+    fn up(&self) -> Result<Self>;
+    /// Whether it has an entry with inode `ino`.
+    fn holds(&self, ino: u64) -> Result<bool>;
+    /// Whether it has a `cgroup.events`, which every cgroup has but the
+    /// root of the hierarchy.
+    fn has_events(&self) -> Result<bool>;
+}
+
+/// The `STATX_ATTR_MOUNT_ROOT` of a statx answer, only where the kernel and
+/// the file system say that they report it.
+fn mount_root(attributes: u64, reported: u64) -> bool {
+    attributes & reported & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
+}
+
+impl IoLevel for OwnedFd {
+    fn id(&self) -> Result<LevelId> {
+        // SAFETY: an all-zero statfs is valid storage for fstatfs to fill.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fs is valid storage; self is an open descriptor.
+        if unsafe { libc::fstatfs(self.as_raw_fd(), &mut fs) } < 0 {
+            return Err(Error::last("fstatfs"));
+        }
+        // SAFETY: an all-zero statx is valid storage for statx to fill.
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        let want = libc::STATX_INO | libc::STATX_MNT_ID;
+        // SAFETY: the path is NUL-terminated, stx is valid storage and self
+        // is an open descriptor.
+        let rc = unsafe {
+            libc::statx(
+                self.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                want,
+                &mut stx,
+            )
+        };
+        if rc < 0 {
+            return Err(Error::last("statx"));
+        }
+        if stx.stx_mask & want != want {
+            return Err(Error::Sys {
+                call: "statx(STATX_MNT_ID)",
+                errno: libc::ENOSYS,
+            });
+        }
+        Ok(LevelId {
+            cgroup2: fs.f_type as u64 == libc::CGROUP2_SUPER_MAGIC as u64,
+            mount: stx.stx_mnt_id,
+            ino: stx.stx_ino,
+            mount_root: mount_root(stx.stx_attributes, stx.stx_attributes_mask),
+        })
+    }
+
+    fn io_max(&self) -> Result<Option<String>> {
+        match read_file(self, IO_MAX) {
+            Ok(text) => Ok(Some(text)),
+            // The root of the hierarchy has no io.max, and neither has a
+            // cgroup its parent enables no io controller for.
+            Err(Error::CgroupFile {
+                errno: libc::ENOENT,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn up(&self) -> Result<OwnedFd> {
+        // O_PATH: the walk needs to pass the directory, not to list it, so
+        // one that is search-only, or the directory the mount sits in,
+        // refuses nobody.
+        // SAFETY: the name is NUL-terminated; self is an open directory.
+        let fd = unsafe {
+            libc::openat(
+                self.as_raw_fd(),
+                c"..".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last("openat(..)"));
+        }
+        // SAFETY: openat returned a new descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn holds(&self, ino: u64) -> Result<bool> {
+        use std::os::unix::fs::DirEntryExt;
+        // Through the descriptor's link: an O_PATH one cannot be listed.
+        let list = std::fs::read_dir(format!("/proc/self/fd/{}", self.as_raw_fd()));
+        let failed = |e: std::io::Error| Error::Sys {
+            call: "list the directory above a mount",
+            errno: e.raw_os_error().unwrap_or(libc::EIO),
+        };
+        for entry in list.map_err(failed)? {
+            // The entry's own inode, not that of what is mounted on it.
+            if entry.map_err(failed)?.ino() == ino {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_events(&self) -> Result<bool> {
+        match open_file(self, "cgroup.events", libc::O_PATH) {
+            Ok(_) => Ok(true),
+            Err(Error::CgroupFile {
+                errno: libc::ENOENT,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Whether `here` is the last level: its `..` leaves cgroup2 (the root of
+/// the mount), or is itself (the root of the file system tree the process
+/// sees). The mount counts, not the inode alone: a cgroup bind-mounted
+/// below itself is its own `..` by inode, and the walk must go on there.
+fn is_top(here: LevelId, up: LevelId) -> bool {
+    !up.cgroup2 || here == up
+}
+
+/// Whether a mountinfo root field is that of a cgroup above the reader's
+/// cgroup namespace: `/..`, `/../..`, as the host's mount shows inside one.
+fn above_namespace(root: &[u8]) -> bool {
+    root.strip_prefix(b"/")
+        .is_some_and(|r| r.split(|&b| b == b'/').all(|c| c == b".."))
+}
+
+/// The path `levels` above `path`, for a message: without the last
+/// components where the path has only plain ones, else with `..`.
+fn path_above(path: &Path, levels: usize) -> PathBuf {
+    use std::path::Component;
+    let plain = path
+        .components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    match path.ancestors().nth(levels) {
+        Some(above) if plain && !above.as_os_str().is_empty() => above.to_path_buf(),
+        _ => {
+            let mut above = path.to_path_buf();
+            above.extend(std::iter::repeat_n("..", levels));
+            above
+        }
+    }
+}
+
+/// [`check_no_io_limit`] over any levels.
+fn walk_io_limits<L: IoLevel>(start: L, path: &Path, mounts: &[MountEntry]) -> Result<()> {
+    let unknown = |levels: usize| {
+        move |e: Error| Error::IoLimitUnknown {
+            path: path_above(path, levels),
+            error: Box::new(e),
+        }
+    };
+    let partial = |levels: usize, mount: u64| {
+        let root = mounts.iter().find(|m| m.mount_id == mount);
+        Error::PartialCgroupMount {
+            path: path_above(path, levels),
+            root: root.map_or_else(
+                || "(not in mountinfo)".to_string(),
+                |m| String::from_utf8_lossy(&m.root).into_owned(),
+            ),
+        }
+    };
+    let (mut id, mut here, mut levels) = (start.id().map_err(unknown(0))?, start, 0);
+    loop {
+        let text = here.io_max().map_err(unknown(levels))?;
+        if let Some(line) = text.as_deref().and_then(first_io_limit) {
+            return Err(Error::AncestorIoLimit {
+                path: path_above(path, levels),
+                line: line.to_string(),
+            });
+        }
+        let up = here.up().map_err(unknown(levels))?;
+        let up_id = up.id().map_err(unknown(levels))?;
+        // Over the edge of a mount that sits on cgroup2, the directory there
+        // is the ancestor only if it really holds this cgroup (a bind onto
+        // itself), or is this cgroup again. Else the mount ends there, as
+        // one whose `..` leaves cgroup2 does.
+        let ends = is_top(id, up_id)
+            || (up_id.mount != id.mount
+                && up_id.ino != id.ino
+                && !up.holds(id.ino).map_err(unknown(levels))?);
+        if ends {
+            // Short of its mount's root, something mounted over an ancestor
+            // since the cgroup was opened hides the rest.
+            if !id.mount_root {
+                return Err(unknown(levels)(Error::Sys {
+                    call: "reaching the root of the cgroup's mount",
+                    errno: libc::EXDEV,
+                }));
+            }
+            // Nothing may be left out above it: the root of the namespace,
+            // or the real root of the hierarchy, which the mount of a host
+            // is inside one. Any other root is a part of the hierarchy.
+            let root = mounts.iter().find(|m| m.mount_id == id.mount);
+            let whole = match root.map(|m| m.root.as_slice()) {
+                Some(b"/") => true,
+                Some(r) if above_namespace(r) => !here.has_events().map_err(unknown(levels))?,
+                _ => false,
+            };
+            return if whole {
+                Ok(())
+            } else {
+                Err(partial(levels, id.mount))
+            };
+        }
+        (id, here, levels) = (up_id, up, levels + 1);
+    }
+}
+
+/// Fails with [`Error::AncestorIoLimit`] if the cgroup `dir` (opened at
+/// `path`) or one above it, up to the root of its mount, has an `io.max`
+/// limit: a sandbox below it is held by that limit as by one of its own
+/// (ADR-046, D2). Every level is needed, so an `io.max` that cannot be read
+/// and a `..` that cannot be passed fail with [`Error::IoLimitUnknown`],
+/// never as no limit, and a mount that shows only a part of the hierarchy
+/// with [`Error::PartialCgroupMount`]. The walk goes through `..` of held
+/// descriptors, so no directory is checked under one name and used under
+/// another; where a later mount covers an ancestor, the walk ends short of
+/// its mount's root and fails.
+fn check_no_io_limit(dir: &OwnedFd, path: &Path, mountinfo: &[u8]) -> Result<()> {
+    let start = dir.try_clone().map_err(|e| Error::Sys {
+        call: "fcntl(F_DUPFD_CLOEXEC)",
+        errno: e.raw_os_error().unwrap_or(libc::EIO),
+    })?;
+    walk_io_limits(start, path, &parse_mountinfo(mountinfo))
+}
+
+// ---------------------------------------------------------------------------
 // The parent.
+
+/// The file that enables controllers for a cgroup's children.
+const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
+
+/// Runs `attempt` until it is no longer refused with EBUSY on
+/// `cgroup.subtree_control`, pausing [`VACATE_PAUSE`] between two attempts;
+/// the first one that is refused at or past [`VACATE_BOUND`] is the result.
+fn while_busy(
+    mut attempt: impl FnMut() -> Result<()>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    loop {
+        match attempt() {
+            Err(Error::CgroupFile {
+                file: SUBTREE_CONTROL,
+                errno: libc::EBUSY,
+            }) if elapsed() < VACATE_BOUND => pause(VACATE_PAUSE),
+            result => return result,
+        }
+    }
+}
 
 /// A delegated cgroup v2 directory that has the cpu, io, memory and pids
 /// controllers enabled for its children; sandbox cgroups are created in
@@ -414,7 +623,11 @@ impl Parent {
     /// Opens `path` (resolved without following any symlink, so callers
     /// pass a canonical path) and checks that it is on cgroup v2 and that
     /// its `cgroup.subtree_control` holds cpu, io, memory and pids, else
-    /// [`Error::ControllerMissing`]: no sandbox runs without a limit.
+    /// [`Error::ControllerMissing`]: no sandbox runs without a limit. A
+    /// cgroup that is, or sits below, one with an `io.max` limit is refused
+    /// with [`Error::AncestorIoLimit`], and one whose ancestors cannot all
+    /// be checked with [`Error::IoLimitUnknown`] or
+    /// [`Error::PartialCgroupMount`] (ADR-046, D2).
     pub fn open(path: &Path) -> Result<Parent> {
         Parent::open_checked(path, &read_mountinfo()?)
     }
@@ -424,7 +637,8 @@ impl Parent {
         check_nsdelegate(mountinfo)?;
         let dir = open_dir_path(path)?;
         check_cgroup2(&dir, path)?;
-        check_controllers(&dir, "cgroup.subtree_control")?;
+        check_no_io_limit(&dir, path, mountinfo)?;
+        check_controllers(&dir, SUBTREE_CONTROL)?;
         Ok(Parent {
             dir,
             path: path.to_path_buf(),
@@ -435,8 +649,13 @@ impl Parent {
     /// its `cgroup.procs` into `path/leaf` (created if missing), then
     /// enables the four controllers for its children, which the kernel
     /// allows only in a cgroup without processes (the no-internal-process
-    /// rule). A process forked into `path` between the moves and the write
-    /// makes the write fail with EBUSY; the moves are retried up to 3 times.
+    /// rule). The write fails with EBUSY while a task is left there: one
+    /// forked into `path` between the moves and the write, or a thread of a
+    /// moved process that is exiting, which the kernel leaves behind and
+    /// counts until its exit is done. The moves and the write are repeated
+    /// every millisecond for up to 1 s, then that EBUSY is returned.
+    /// Like [`Parent::open`] it refuses a cgroup under an `io.max` limit,
+    /// before anything is moved.
     ///
     /// A production runner calls this once, in its own `Delegate=yes`
     /// service; the test harness only with `BONELI_SYS_TEST_CGROUP=self`,
@@ -446,11 +665,12 @@ impl Parent {
     }
 
     /// [`Parent::vacate_and_delegate`] against this mountinfo text; the
-    /// check comes before anything is moved.
+    /// checks come before anything is moved.
     pub(crate) fn vacate_checked(path: &Path, mountinfo: &[u8]) -> Result<Parent> {
         check_nsdelegate(mountinfo)?;
         let dir = open_dir_path(path)?;
         check_cgroup2(&dir, path)?;
+        check_no_io_limit(&dir, path, mountinfo)?;
         check_controllers(&dir, "cgroup.controllers")?;
         // SAFETY: LEAF is NUL-terminated; dir is an open directory.
         if unsafe { libc::mkdirat(dir.as_raw_fd(), LEAF.as_ptr(), 0o755) } < 0
@@ -461,27 +681,25 @@ impl Parent {
         let leaf = open_dir_at(&dir, LEAF)?;
         check_cgroup2(&leaf, &path.join("leaf"))?;
         let control = CONTROLLERS.map(|c| format!("+{c}")).join(" ");
-        let mut attempt = 0;
-        loop {
-            for pid in read_file(&dir, "cgroup.procs")?.split_whitespace() {
-                match write_file(&leaf, "cgroup.procs", pid.as_bytes()) {
-                    Ok(()) => {}
-                    // The process exited since the read.
-                    Err(Error::CgroupFile {
-                        errno: libc::ESRCH, ..
-                    }) => {}
-                    Err(e) => return Err(e),
+        let start = Instant::now();
+        while_busy(
+            || {
+                for pid in read_file(&dir, "cgroup.procs")?.split_whitespace() {
+                    match write_file(&leaf, "cgroup.procs", pid.as_bytes()) {
+                        Ok(()) => {}
+                        // The process exited since the read.
+                        Err(Error::CgroupFile {
+                            errno: libc::ESRCH, ..
+                        }) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
-            }
-            match write_file(&dir, "cgroup.subtree_control", control.as_bytes()) {
-                Ok(()) => break,
-                Err(Error::CgroupFile {
-                    errno: libc::EBUSY, ..
-                }) if attempt < VACATE_RETRIES => attempt += 1,
-                Err(e) => return Err(e),
-            }
-        }
-        check_controllers(&dir, "cgroup.subtree_control")?;
+                write_file(&dir, SUBTREE_CONTROL, control.as_bytes())
+            },
+            || start.elapsed(),
+            std::thread::sleep,
+        )?;
+        check_controllers(&dir, SUBTREE_CONTROL)?;
         Ok(Parent {
             dir,
             path: path.to_path_buf(),
@@ -507,8 +725,6 @@ pub struct Cgroup {
     parent: OwnedFd,
     name: CString,
     path: PathBuf,
-    /// The devices with an `io.max` line, lifted again at the kill.
-    io_devices: Vec<DeviceNumber>,
     /// The CPU period, for lifting the quota at the kill.
     cpu_period_us: u64,
     /// `cgroup.kill` (write) and `cgroup.events` (read), opened by
@@ -561,8 +777,11 @@ impl Cgroup {
     /// Creates the cgroup `name` under `parent` and writes every limit,
     /// then reads each back (memory rounded down to a page) before any
     /// process can enter: `memory.oom.group` 1, `memory.swap.max`,
-    /// `memory.max`, `pids.max`, `cpu.max`, one `io.max` line per device,
-    /// and `cgroup.max.descendants` and `cgroup.max.depth` 0.
+    /// `memory.max`, `pids.max`, `cpu.max`, and `cgroup.max.descendants` and
+    /// `cgroup.max.depth` 0. `io.max` is not written and must read empty
+    /// (ADR-046, D1). Before the directory is made, the parent is checked
+    /// again for an `io.max` limit on it or above it, which may have been
+    /// set since it was opened ([`Error::AncestorIoLimit`], ADR-046, D2).
     /// `memory.oom.group` is always 1, because a partial OOM kill leaves a
     /// half-dead pod whose test results mislead; the sandbox may create no
     /// cgroup below its own, because one would keep `destroy` from removing
@@ -578,6 +797,7 @@ impl Cgroup {
     pub fn create(parent: &Parent, name: &str, limits: &Limits) -> Result<Cgroup> {
         limits.validate()?;
         check_name(name)?;
+        check_no_io_limit(&parent.dir, &parent.path, &read_mountinfo()?)?;
         let cname = c_name(name);
         // SAFETY: cname is NUL-terminated; the parent is an open directory.
         if unsafe { libc::mkdirat(parent.dir.as_raw_fd(), cname.as_ptr(), 0o755) } < 0 {
@@ -612,9 +832,6 @@ impl Cgroup {
             parent: parent_fd,
             name: cname,
             path: parent.path.join(name),
-            // Filled by write_limits as each io.max line is accepted, so
-            // teardown never rewrites a line the kernel refused.
-            io_devices: Vec::new(),
             cpu_period_us: limits.cpu.period_us,
             kill: None,
             events: None,
@@ -636,7 +853,7 @@ impl Cgroup {
         Ok(cg)
     }
 
-    fn write_limits(&mut self, l: &Limits) -> Result<()> {
+    fn write_limits(&self, l: &Limits) -> Result<()> {
         write_file(&self.dir, "cgroup.max.descendants", b"0")?;
         write_file(&self.dir, "cgroup.max.depth", b"0")?;
         write_file(&self.dir, "memory.oom.group", b"1")?;
@@ -651,13 +868,7 @@ impl Cgroup {
             render_number(l.memory_max).as_bytes(),
         )?;
         write_file(&self.dir, "pids.max", render_number(l.pids_max).as_bytes())?;
-        write_file(&self.dir, "cpu.max", render_cpu(&l.cpu).as_bytes())?;
-        for io in l.io.entries() {
-            write_file(&self.dir, "io.max", render_io(io).as_bytes())?;
-            // Only a line the kernel accepted is lifted again at the kill.
-            self.io_devices.push(io.dev);
-        }
-        Ok(())
+        write_file(&self.dir, "cpu.max", render_cpu(&l.cpu).as_bytes())
     }
 
     fn check_limits(&self, l: &Limits) -> Result<()> {
@@ -687,19 +898,8 @@ impl Cgroup {
         )?;
         expect("pids.max", render_number(l.pids_max))?;
         expect("cpu.max", render_cpu(&l.cpu))?;
-        let mut want: Vec<String> = l.io.entries().iter().map(render_io).collect();
-        want.sort();
-        let text = read_file(&self.dir, "io.max")?;
-        let mut found: Vec<&str> = text.lines().collect();
-        found.sort_unstable();
-        if found != want {
-            return Err(Error::CgroupReadBack {
-                file: "io.max",
-                expected: want.join("; "),
-                found: found.join("; "),
-            });
-        }
-        Ok(())
+        // No limit on block IO (ADR-046, D1).
+        expect(IO_MAX, String::new())
     }
 
     /// The cgroup's directory descriptor, which `clone3` takes.
@@ -757,11 +957,10 @@ impl Cgroup {
         })
     }
 
-    /// Kills every process in the cgroup (`cgroup.kill`), lifts the IO and
-    /// CPU limits so that killed tasks are not held back while they exit
-    /// (a task waiting for throttled IO cannot die before its queued bios
-    /// drain, review of PR 3), waits until the cgroup is empty
-    /// (`populated 0` in `cgroup.events`, at most 10 s), and removes it.
+    /// Kills every process in the cgroup (`cgroup.kill`), lifts the CPU
+    /// limit so that killed tasks are not held back while they exit, waits
+    /// until the cgroup is empty (`populated 0` in `cgroup.events`, at most
+    /// 10 s), and removes it.
     /// A killed child that was not reaped yet does not keep it populated
     /// (measured); its [`crate::Child`] still reaps it.
     ///
@@ -769,8 +968,8 @@ impl Cgroup {
     /// open, so the workload cannot block it by changing the file's mode.
     /// The statistics keeper is stopped and joined right after a
     /// successful kill (ADR-007, D8), and on a drop otherwise.
-    /// The limits are lifted only after the kill succeeded; if it failed,
-    /// they stay, there is no wait (nothing would empty the cgroup), and
+    /// The CPU limit is lifted only after the kill succeeded; if it failed,
+    /// it stays, there is no wait (nothing would empty the cgroup), and
     /// the removal is still tried. A failed lift never skips the wait or
     /// the removal. Any failure is returned as
     /// [`Error::CgroupTeardown`] with the path, whether the directory is
@@ -791,16 +990,17 @@ impl Cgroup {
         let mut errors = Vec::new();
         match self.write_kill() {
             Ok(()) => {
-                // Killed: no task returns to user space, so none can start
-                // new IO or use the CPU it gets now; what is left is in the
-                // kernel. Only now are the limits lifted. Nothing in the
-                // cgroup dirties pages any more either, so its keeper stops
+                // Killed: no task returns to user space, so none can use the
+                // CPU it gets now; what is left is in the kernel. Only now
+                // is the CPU limit lifted. Nothing in the cgroup dirties pages any more either, so its keeper stops
                 // first, before the lift, the wait and the removal; after a
                 // failed kill it runs on until the drop (ADR-007, D8).
                 if let Some(k) = &self.keeper {
                     k.stop();
                 }
-                self.lift_throttles(&mut errors);
+                if let Err(e) = self.lift_cpu_max() {
+                    errors.push(e);
+                }
                 if let Err(e) = self.wait_unpopulated() {
                     errors.push(e);
                 }
@@ -912,23 +1112,10 @@ impl Cgroup {
         }
     }
 
-    /// Lifts every limit that can hold back a killed task: each accepted
-    /// `io.max` line and the CPU quota. Best effort: every lift is tried,
-    /// and each failure is added to `errors`.
-    fn lift_throttles(&self, errors: &mut Vec<Error>) {
-        for d in &self.io_devices {
-            let line = format!(
-                "{}:{} rbps=max wbps=max riops=max wiops=max",
-                d.major, d.minor
-            );
-            if let Err(e) = write_file(&self.dir, "io.max", line.as_bytes()) {
-                errors.push(e);
-            }
-        }
+    /// Lifts the CPU quota, the one limit that can hold back a killed task.
+    fn lift_cpu_max(&self) -> Result<()> {
         let cpu = format!("max {}", self.cpu_period_us);
-        if let Err(e) = write_file(&self.dir, "cpu.max", cpu.as_bytes()) {
-            errors.push(e);
-        }
+        write_file(&self.dir, "cpu.max", cpu.as_bytes())
     }
 
     /// Freezes every process of the cgroup (ADR-042, D5): writes `1` to
@@ -1008,7 +1195,6 @@ impl Cgroup {
             parent,
             name: c"unplaced".to_owned(),
             path: PathBuf::from("/"),
-            io_devices: Vec::new(),
             cpu_period_us: 100_000,
             kill: None,
             events: None,
@@ -1085,21 +1271,21 @@ fn record_leak(path: &Path) {
 }
 
 // ---------------------------------------------------------------------------
-// Which disk a path lives on.
+// The cgroup2 mount.
 
 /// One line of `/proc/self/mountinfo`, the fields used here.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct MountEntry {
-    pub mount_id: u64,
-    pub mount_point: Vec<u8>,
-    pub fstype: Vec<u8>,
-    pub source: Vec<u8>,
-    pub super_options: Vec<u8>,
+struct MountEntry {
+    mount_id: u64,
+    root: Vec<u8>,
+    mount_point: Vec<u8>,
+    fstype: Vec<u8>,
+    super_options: Vec<u8>,
 }
 
 /// Decodes the kernel's `\ooo` escapes of mountinfo (space `\040`, tab
 /// `\011`, newline `\012`, backslash `\134`); anything else stays as it is.
-pub(crate) fn unescape(field: &[u8]) -> Vec<u8> {
+fn unescape(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut i = 0;
     while i < field.len() {
@@ -1120,7 +1306,7 @@ pub(crate) fn unescape(field: &[u8]) -> Vec<u8> {
 
 /// The lines of a mountinfo text, as bytes: mount paths may hold any byte
 /// but NUL, so the text need not be UTF-8. Malformed lines are skipped.
-pub(crate) fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
+fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
     let mut out = Vec::new();
     for line in text.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
@@ -1137,19 +1323,16 @@ pub(crate) fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
             .first()
             .and_then(|f| std::str::from_utf8(f).ok())
             .and_then(|f| f.parse().ok());
-        let (Some(id), Some(point), Some(fstype), Some(source)) = (
-            id,
-            fields.get(4),
-            fields.get(dash + 1),
-            fields.get(dash + 2),
-        ) else {
+        let (Some(id), Some(root), Some(point), Some(fstype)) =
+            (id, fields.get(3), fields.get(4), fields.get(dash + 1))
+        else {
             continue;
         };
         out.push(MountEntry {
             mount_id: id,
+            root: unescape(root),
             mount_point: unescape(point),
             fstype: unescape(fstype),
-            source: unescape(source),
             super_options: fields
                 .get(dash + 3)
                 .map(|o| unescape(o))
@@ -1206,202 +1389,6 @@ pub(crate) fn cgroup2_nsdelegate(mountinfo: &[u8]) -> std::result::Result<(), St
     }
 }
 
-/// What [`resolve_device`] asks the host, so the mapping is testable on
-/// fixture text.
-pub(crate) trait BlockLookup {
-    /// Whether `/sys/dev/block/<d>` exists.
-    fn is_block(&self, d: DeviceNumber) -> bool;
-    /// The whole disk of a block device: itself, or for a partition its
-    /// parent's number.
-    fn disk_of(&self, d: DeviceNumber) -> Option<DeviceNumber>;
-    /// The device number of a block device node at an absolute path.
-    fn node(&self, source: &[u8]) -> Option<DeviceNumber>;
-    /// How many devices the btrfs file system of the path spans
-    /// (`BTRFS_IOC_FS_INFO` `num_devices`); `None` if that cannot be read.
-    fn btrfs_devices(&self) -> Option<u64>;
-}
-
-/// Why [`resolve_device`] found no disk to limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unresolved {
-    /// No block device holds the file system (tmpfs, overlay), or the
-    /// mount was not found.
-    NoDevice,
-    /// The file system spans this many devices (0: the count could not be
-    /// read); one `io.max` line would limit only one of them.
-    MultiDevice(u64),
-}
-
-/// The disk behind a file with `st_dev` on the mount `mount_id`: `st_dev`
-/// itself if it is a block device, else (an anonymous device, as btrfs
-/// gives) the mount's source node from mountinfo; either mapped from a
-/// partition to its disk. A btrfs file system that spans more than one
-/// device fails closed: its mountinfo source names one member only, and a
-/// limit on it would leave writes to the others unthrottled.
-pub(crate) fn resolve_device(
-    st_dev: DeviceNumber,
-    mount_id: u64,
-    mountinfo: &[u8],
-    sys: &dyn BlockLookup,
-) -> std::result::Result<DeviceNumber, Unresolved> {
-    let entries = parse_mountinfo(mountinfo);
-    let entry = entries
-        .iter()
-        .find(|e| e.mount_id == mount_id)
-        .ok_or(Unresolved::NoDevice)?;
-    if entry.fstype == b"btrfs" {
-        match sys.btrfs_devices() {
-            Some(1) => {}
-            Some(n) => return Err(Unresolved::MultiDevice(n)),
-            None => return Err(Unresolved::MultiDevice(0)),
-        }
-    }
-    if sys.is_block(st_dev) {
-        return sys.disk_of(st_dev).ok_or(Unresolved::NoDevice);
-    }
-    if entry.source.first() != Some(&b'/') {
-        return Err(Unresolved::NoDevice);
-    }
-    let node = sys.node(&entry.source).ok_or(Unresolved::NoDevice)?;
-    if !sys.is_block(node) {
-        return Err(Unresolved::NoDevice);
-    }
-    sys.disk_of(node).ok_or(Unresolved::NoDevice)
-}
-
-/// The host's sysfs and `/dev`, for the file at `path`.
-struct HostBlocks<'a> {
-    path: &'a CStr,
-}
-
-/// `struct btrfs_ioctl_fs_info_args`, `include/uapi/linux/btrfs.h`: 1024
-/// bytes; `num_devices` is the second `__u64`.
-#[repr(C)]
-struct BtrfsFsInfo {
-    max_id: u64,
-    num_devices: u64,
-    rest: [u8; 1008],
-}
-
-const _: () = assert!(std::mem::size_of::<BtrfsFsInfo>() == 1024);
-
-/// `BTRFS_IOC_FS_INFO`, `include/uapi/linux/btrfs.h`:
-/// `_IOR(BTRFS_IOCTL_MAGIC 0x94, 31, struct btrfs_ioctl_fs_info_args)`, the
-/// generic ioctl encoding on x86_64 and arm64: read (2 << 30), size 1024
-/// << 16, type 0x94 << 8, number 31.
-const BTRFS_IOC_FS_INFO: u64 = (2 << 30) | (1024 << 16) | (0x94 << 8) | 31;
-
-fn sys_path(d: DeviceNumber) -> PathBuf {
-    PathBuf::from(format!("/sys/dev/block/{}:{}", d.major, d.minor))
-}
-
-fn parse_dev(text: &str) -> Option<DeviceNumber> {
-    let (major, minor) = text.trim().split_once(':')?;
-    Some(DeviceNumber {
-        major: major.parse().ok()?,
-        minor: minor.parse().ok()?,
-    })
-}
-
-impl BlockLookup for HostBlocks<'_> {
-    fn is_block(&self, d: DeviceNumber) -> bool {
-        sys_path(d).exists()
-    }
-
-    fn disk_of(&self, d: DeviceNumber) -> Option<DeviceNumber> {
-        let at = sys_path(d);
-        if !at.join("partition").exists() {
-            return Some(d);
-        }
-        // /sys/dev/block/M:m is a link into the disk's directory; `..`
-        // from there is the disk (the kernel resolves `..` after the link).
-        parse_dev(&std::fs::read_to_string(at.join("../dev")).ok()?)
-    }
-
-    fn node(&self, source: &[u8]) -> Option<DeviceNumber> {
-        let c = CString::new(source).ok()?;
-        // SAFETY: an all-zero stat is valid storage for stat to fill.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: c is NUL-terminated and st is valid storage.
-        if unsafe { libc::stat(c.as_ptr(), &mut st) } < 0 {
-            return None;
-        }
-        if st.st_mode & libc::S_IFMT != libc::S_IFBLK {
-            return None;
-        }
-        Some(DeviceNumber {
-            major: libc::major(st.st_rdev),
-            minor: libc::minor(st.st_rdev),
-        })
-    }
-
-    fn btrfs_devices(&self) -> Option<u64> {
-        // SAFETY: path is NUL-terminated; the descriptor is closed below.
-        let fd = unsafe {
-            libc::open(
-                self.path.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: open returned a new descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut info = BtrfsFsInfo {
-            max_id: 0,
-            num_devices: 0,
-            rest: [0; 1008],
-        };
-        // SAFETY: info is valid storage of the 1024 bytes the request names.
-        let rc = unsafe {
-            libc::ioctl(
-                fd.as_raw_fd(),
-                BTRFS_IOC_FS_INFO as _,
-                &mut info as *mut BtrfsFsInfo,
-            )
-        };
-        if rc < 0 { None } else { Some(info.num_devices) }
-    }
-}
-
-/// The disk a path lives on, for [`IoMax::dev`]: the file system's device
-/// if it is a block device, else the mount's source device (btrfs and
-/// other file systems with anonymous device numbers), a partition mapped
-/// to its disk; [`Error::NoBlockDevice`] for tmpfs and anything else
-/// without one. The mount is found by its id (`statx` `STATX_MNT_ID`), not
-/// by `st_dev`, which a nested btrfs subvolume does not share with any
-/// mountinfo line. A lookup only: nothing found here is mounted.
-pub fn block_device_of(path: &Path) -> Result<DeviceNumber> {
-    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Nul("the path"))?;
-    // SAFETY: an all-zero statx is valid storage for statx to fill.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: c is NUL-terminated and stx is valid storage.
-    let rc = unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_MNT_ID, &mut stx) };
-    if rc < 0 {
-        return Err(Error::last("statx"));
-    }
-    if stx.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(Error::Sys {
-            call: "statx(STATX_MNT_ID)",
-            errno: libc::ENOSYS,
-        });
-    }
-    let mountinfo = read_mountinfo()?;
-    let st_dev = DeviceNumber {
-        major: stx.stx_dev_major,
-        minor: stx.stx_dev_minor,
-    };
-    let sys = HostBlocks { path: &c };
-    resolve_device(st_dev, stx.stx_mnt_id, &mountinfo, &sys).map_err(|u| match u {
-        Unresolved::NoDevice => Error::NoBlockDevice(path.to_path_buf()),
-        Unresolved::MultiDevice(devices) => Error::MultiDeviceFilesystem {
-            path: path.to_path_buf(),
-            devices,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,22 +1406,523 @@ mod tests {
             memory_swap_max: 0,
             pids_max: 16,
             cpu: cpu(100_000, 100_000),
-            io: IoLimits::none(),
         }
     }
 
-    fn dev(major: u32, minor: u32) -> DeviceNumber {
-        DeviceNumber { major, minor }
+    /// Every part of [`Limits`], without `..`: a new field, an IO limit
+    /// above all (ADR-046, D1), fails to compile here.
+    #[test]
+    fn limits_have_exactly_four_parts() {
+        let Limits {
+            memory_max,
+            memory_swap_max,
+            pids_max,
+            cpu: CpuMax {
+                quota_us,
+                period_us,
+            },
+        } = base();
+        assert_eq!((memory_max, memory_swap_max, pids_max), (64 << 20, 0, 16));
+        assert_eq!((quota_us, period_us), (100_000, 100_000));
     }
 
-    fn io(dev: DeviceNumber, wbps: Option<u64>) -> IoMax {
-        IoMax {
-            dev,
-            rbps: None,
-            wbps,
-            riops: None,
-            wiops: None,
+    #[test]
+    fn io_limit_line_forms() {
+        let line = "8:0 rbps=max wbps=1048576 riops=max wiops=max";
+        for none in ["", "\n", "  \n\t\n"] {
+            assert_eq!(first_io_limit(none), None, "{none:?}");
         }
+        for text in [
+            line.to_string(),
+            format!("{line}\n"),
+            format!("\n \n{line}\n"),
+            format!("{line}\n259:0 rbps=1 wbps=max riops=max wiops=max\n"),
+        ] {
+            assert_eq!(first_io_limit(&text), Some(line), "{text:?}");
+        }
+        // Any line counts, whatever it says.
+        for one in [
+            "8:0 rbps=1 wbps=max riops=max wiops=max",
+            "8:0 rbps=max wbps=max riops=1 wiops=max",
+            "8:0 rbps=max wbps=max riops=max wiops=1",
+            "8:0 rbps=max wbps=max riops=max wiops=max",
+            "8:0 ",
+            "?",
+        ] {
+            assert_eq!(first_io_limit(&format!("{one}\n")), Some(one.trim()));
+        }
+    }
+
+    /// A hierarchy for the walk, level 0 first; the `..` of the last level
+    /// is itself, and more than 100 steps are a loop. A directory holds the
+    /// level below it unless `stranger` names it; the `..` of `stuck` cannot
+    /// be opened.
+    struct FakeTree {
+        levels: Vec<(LevelId, std::result::Result<Option<&'static str>, i32>)>,
+        steps: std::cell::Cell<usize>,
+        stranger: Option<usize>,
+        stuck: Option<usize>,
+        events: Result<bool>,
+    }
+
+    struct FakeLevel<'a> {
+        tree: &'a FakeTree,
+        at: usize,
+    }
+
+    impl IoLevel for FakeLevel<'_> {
+        fn id(&self) -> Result<LevelId> {
+            Ok(self.tree.levels[self.at].0)
+        }
+        fn io_max(&self) -> Result<Option<String>> {
+            match self.tree.levels[self.at].1 {
+                Ok(text) => Ok(text.map(str::to_string)),
+                Err(errno) => Err(Error::CgroupFile {
+                    file: IO_MAX,
+                    errno,
+                }),
+            }
+        }
+        fn up(&self) -> Result<Self> {
+            let steps = self.tree.steps.get() + 1;
+            assert!(steps <= 100, "the walk does not end");
+            self.tree.steps.set(steps);
+            if self.tree.stuck == Some(self.at) {
+                return Err(Error::Sys {
+                    call: "openat(..)",
+                    errno: libc::EACCES,
+                });
+            }
+            Ok(FakeLevel {
+                tree: self.tree,
+                at: (self.at + 1).min(self.tree.levels.len() - 1),
+            })
+        }
+        fn holds(&self, ino: u64) -> Result<bool> {
+            let below = self.tree.levels[self.at - 1].0;
+            Ok(below.ino == ino && self.tree.stranger != Some(self.at))
+        }
+        fn has_events(&self) -> Result<bool> {
+            match &self.tree.events {
+                Ok(events) => Ok(*events),
+                Err(_) => Err(Error::CgroupFile {
+                    file: "cgroup.events",
+                    errno: libc::EACCES,
+                }),
+            }
+        }
+    }
+
+    fn level(cgroup2: bool, mount: u64, ino: u64) -> LevelId {
+        LevelId {
+            cgroup2,
+            mount,
+            ino,
+            mount_root: true,
+        }
+    }
+
+    type FakeLevels = [(LevelId, std::result::Result<Option<&'static str>, i32>)];
+
+    fn mount(mount_id: u64, root: &str) -> MountEntry {
+        MountEntry {
+            mount_id,
+            root: root.as_bytes().to_vec(),
+            mount_point: Vec::new(),
+            fstype: b"cgroup2".to_vec(),
+            super_options: Vec::new(),
+        }
+    }
+
+    /// Walks the fake tree from level 0, opened at `/cg/a/b`; the result
+    /// and how many `..` it took.
+    fn walk_on(
+        levels: &FakeLevels,
+        stranger: Option<usize>,
+        mounts: &[MountEntry],
+    ) -> (Result<()>, usize) {
+        walk_with(levels, stranger, mounts, Ok(false))
+    }
+
+    /// [`walk_on`] with what [`IoLevel::has_events`] says.
+    fn walk_with(
+        levels: &FakeLevels,
+        stranger: Option<usize>,
+        mounts: &[MountEntry],
+        events: Result<bool>,
+    ) -> (Result<()>, usize) {
+        let tree = FakeTree {
+            levels: levels.to_vec(),
+            steps: std::cell::Cell::new(0),
+            stranger,
+            stuck: None,
+            events,
+        };
+        let start = FakeLevel { tree: &tree, at: 0 };
+        let result = walk_io_limits(start, Path::new("/cg/a/b"), mounts);
+        (result, tree.steps.get())
+    }
+
+    /// [`walk_on`] a host whose mount 30 is the whole hierarchy.
+    fn walk(levels: &FakeLevels) -> (Result<()>, usize) {
+        walk_on(levels, None, &[mount(29, "/x"), mount(30, "/")])
+    }
+
+    #[test]
+    fn above_namespace_forms() {
+        for above in ["/..", "/../..", "/../../.."] {
+            assert!(above_namespace(above.as_bytes()), "{above}");
+        }
+        for part in [
+            "",
+            "/",
+            "..",
+            "/a",
+            "/..a",
+            "/a/..",
+            "/../a",
+            "/...",
+            "/../",
+            "//",
+            "/. .",
+            "/a//deleted",
+            "/..//deleted",
+        ] {
+            assert!(!above_namespace(part.as_bytes()), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn mount_root_attribute_forms() {
+        let root = libc::STATX_ATTR_MOUNT_ROOT as u64;
+        assert!(mount_root(root, root));
+        assert!(mount_root(u64::MAX, u64::MAX));
+        assert!(!mount_root(0, root));
+        // Not reported: no answer, whatever the bit says.
+        assert!(!mount_root(root, 0));
+        assert!(!mount_root(root, !root));
+        assert!(!mount_root(!root, root));
+    }
+
+    /// A walk that leaves cgroup2, or meets a stranger, short of its mount's
+    /// root was led there by a mount over an ancestor: never the end.
+    #[test]
+    fn io_limit_walk_covered() {
+        let cg = |m, ino, mount_root| {
+            let id = LevelId {
+                mount_root,
+                ..level(true, m, ino)
+            };
+            (id, Ok(Some("")))
+        };
+        let outside = (level(false, 29, 9), Ok(None));
+        let mounts = [mount(30, "/"), mount(31, "/")];
+        let covered = [
+            [cg(30, 3, false), cg(30, 2, false), outside],
+            [cg(30, 3, false), cg(30, 2, false), cg(31, 7, true)],
+        ];
+        for levels in &covered {
+            match walk_on(levels, Some(2), &mounts).0 {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, Path::new("/cg/a"));
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::Sys {
+                                errno: libc::EXDEV,
+                                ..
+                            }
+                        ),
+                        "{error:?}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Levels below the end need not be roots.
+        let whole = [cg(30, 3, false), cg(30, 2, true), outside];
+        assert!(walk_on(&whole, None, &mounts).0.is_ok());
+    }
+
+    /// A `..` that cannot be opened is an error with its level, never the
+    /// end of the walk.
+    #[test]
+    fn io_limit_walk_stuck() {
+        let cg = |ino| (level(true, 30, ino), Ok(Some("")));
+        for at in 0..2 {
+            let tree = FakeTree {
+                levels: vec![cg(3), cg(2), cg(1), (level(false, 29, 9), Ok(None))],
+                steps: std::cell::Cell::new(0),
+                stranger: None,
+                stuck: Some(at),
+                events: Ok(false),
+            };
+            let start = FakeLevel { tree: &tree, at: 0 };
+            match walk_io_limits(start, Path::new("/cg/a/b"), &[mount(30, "/")]) {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, Path::new(["/cg/a/b", "/cg/a"][at]));
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::Sys {
+                                call: "openat(..)",
+                                ..
+                            }
+                        ),
+                        "{error:?}"
+                    );
+                }
+                other => panic!("level {at}: {other:?}"),
+            }
+        }
+    }
+
+    /// The end of the walk must be a mount of the whole hierarchy, and an
+    /// edge between two mounts must be one of the hierarchy too.
+    #[test]
+    fn io_limit_walk_mounts() {
+        let cg = |m, ino| (level(true, m, ino), Ok(Some("")));
+        let outside = (level(false, 29, 9), Ok(None));
+        let partial = |r: Result<()>, at: &str, want: &str| match r {
+            Err(Error::PartialCgroupMount { path, root }) => {
+                assert_eq!(path, Path::new(at));
+                assert_eq!(root, want);
+            }
+            other => panic!("{at} {want}: {other:?}"),
+        };
+        let levels = [cg(31, 3), cg(31, 2), outside];
+        for root in ["/", "/..", "/../.."] {
+            let r = walk_on(&levels, None, &[mount(31, root)]).0;
+            assert!(r.is_ok(), "{root}: {r:?}");
+        }
+        for root in ["/top", "/../other"] {
+            partial(walk_on(&levels, None, &[mount(31, root)]).0, "/cg/a", root);
+            // Also where `..` is itself.
+            let r = walk_on(&levels[..2], None, &[mount(31, root)]).0;
+            partial(r, "/cg/a", root);
+        }
+        // Above the namespace only the root of the hierarchy is whole; the
+        // root of the namespace is, whatever it is in the hierarchy.
+        let events = |root, e| walk_with(&levels, None, &[mount(31, root)], e).0;
+        partial(events("/..", Ok(true)), "/cg/a", "/..");
+        partial(events("/../..", Ok(true)), "/cg/a", "/../..");
+        assert!(events("/", Ok(true)).is_ok());
+        for root in ["/..", "/../.."] {
+            let r = events(root, Err(Error::NotCgroup2(PathBuf::new())));
+            assert!(
+                matches!(&r, Err(Error::IoLimitUnknown { path, .. }) if path == Path::new("/cg/a")),
+                "{r:?}"
+            );
+        }
+        // The mount of the last level counts, and it must be known.
+        partial(
+            walk_on(&levels, None, &[mount(30, "/")]).0,
+            "/cg/a",
+            "(not in mountinfo)",
+        );
+        // A bind of a cgroup onto itself, as ReadWritePaths= makes: its
+        // `..` holds it, and the mount below is the one that counts.
+        let mounts = [mount(30, "/"), mount(31, "/top/sub")];
+        let nested = [cg(31, 3), cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&nested, None, &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
+        // On a directory that does not hold it: not its ancestor.
+        partial(walk_on(&nested, Some(1), &mounts).0, "/cg/a/b", "/top/sub");
+        // A mount of the whole hierarchy on some cgroup ends there.
+        let whole = [mount(30, "/"), mount(31, "/")];
+        let (r, steps) = walk_on(&nested, Some(1), &whole);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(steps, 1);
+        // But one whose `..` holds it is followed, whatever its root says.
+        let mut limited = nested;
+        limited[1].1 = Ok(Some("8:0 rbps=1 wbps=max riops=max wiops=max\n"));
+        let r = walk_on(&limited, None, &whole).0;
+        assert!(matches!(r, Err(Error::AncestorIoLimit { .. })), "{r:?}");
+        // Below itself: the same cgroup again.
+        let below = [cg(31, 2), cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&below, Some(1), &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
+        // Within one mount nothing is asked.
+        let plain = [cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&plain, Some(1), &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn io_limit_walk_forms() {
+        let cg = |ino| level(true, 30, ino);
+        let outside = (level(false, 29, 9), Err(libc::EACCES));
+        let limit = "8:0 rbps=1 wbps=max riops=max wiops=max\n";
+        // The root of the mount: `..` is another file system, whose files
+        // are not read.
+        let clean = [
+            (cg(3), Ok(Some(""))),
+            (cg(2), Ok(Some("\n"))),
+            (cg(1), Ok(None)),
+            outside,
+        ];
+        let (result, steps) = walk(&clean);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(steps, 3);
+        // cgroup2 as the root of everything: `..` is itself.
+        let (result, steps) = walk(&clean[..3]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(steps, 3);
+        let (result, steps) = walk(&clean[2..3]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(steps, 1);
+        // A level without io.max does not end the walk, and each level's
+        // limit is found and named.
+        for (at, path) in ["/cg/a/b", "/cg/a", "/cg"].into_iter().enumerate() {
+            let mut levels = [
+                (cg(3), Ok(None)),
+                (cg(2), Ok(None)),
+                (cg(1), Ok(None)),
+                outside,
+            ];
+            levels[at].1 = Ok(Some(limit));
+            match walk(&levels).0 {
+                Err(Error::AncestorIoLimit { path: p, line }) => {
+                    assert_eq!(p, Path::new(path));
+                    assert_eq!(line, limit.trim_end());
+                }
+                other => panic!("level {at}: {other:?}"),
+            }
+        }
+        // The lowest limit is the one named.
+        let both = [(cg(2), Ok(Some(limit))), (cg(1), Ok(Some(limit)))];
+        match walk(&both).0 {
+            Err(Error::AncestorIoLimit { path, .. }) => assert_eq!(path, Path::new("/cg/a/b")),
+            other => panic!("{other:?}"),
+        }
+        // Unreadable is an error on every level, never no limit.
+        for at in 0..2 {
+            for errno in [libc::EACCES, libc::EIO, libc::ENODEV] {
+                let mut levels = [(cg(2), Ok(None)), (cg(1), Ok(None))];
+                levels[at].1 = Err(errno);
+                match walk(&levels).0 {
+                    Err(Error::IoLimitUnknown { path, error }) => {
+                        assert_eq!(path, Path::new(["/cg/a/b", "/cg/a"][at]));
+                        assert!(
+                            matches!(*error, Error::CgroupFile { file: "io.max", errno: e } if e == errno),
+                            "{error:?}"
+                        );
+                    }
+                    other => panic!("level {at}, errno {errno}: {other:?}"),
+                }
+            }
+        }
+        // A cgroup bind-mounted below itself: the same inode through
+        // another mount is not the top.
+        let bound = [
+            (level(true, 31, 2), Ok(Some(""))),
+            (level(true, 30, 2), Ok(Some(""))),
+            (cg(1), Ok(Some(limit))),
+            outside,
+        ];
+        assert!(
+            matches!(walk(&bound).0, Err(Error::AncestorIoLimit { .. })),
+            "{:?}",
+            walk(&bound).0
+        );
+    }
+
+    #[test]
+    fn io_limit_walk_top() {
+        let here = level(true, 30, 2);
+        assert!(is_top(here, here));
+        assert!(is_top(here, level(false, 29, 1)));
+        assert!(is_top(here, level(false, 30, 2)));
+        assert!(!is_top(here, level(true, 30, 1)));
+        assert!(!is_top(here, level(true, 31, 2)));
+    }
+
+    #[test]
+    fn ancestor_io_limit_names_the_remedy() {
+        let text = Error::AncestorIoLimit {
+            path: PathBuf::from("/cg/a"),
+            line: "8:0 rbps=1 wbps=max riops=max wiops=max".to_string(),
+        }
+        .to_string();
+        for part in [
+            "/cg/a",
+            "8:0 rbps=1 wbps=max riops=max wiops=max",
+            "IOReadBandwidthMax=",
+            "IOWriteBandwidthMax=",
+            "IOReadIOPSMax=",
+            "IOWriteIOPSMax=",
+        ] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+    }
+
+    #[test]
+    fn unchecked_ancestors_say_where() {
+        let text = Error::IoLimitUnknown {
+            path: PathBuf::from("/cg/a"),
+            error: Box::new(Error::CgroupFile {
+                file: IO_MAX,
+                errno: libc::EACCES,
+            }),
+        }
+        .to_string();
+        for part in ["/cg/a", "io.max", "Permission denied"] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+        let text = Error::PartialCgroupMount {
+            path: PathBuf::from("/elsewhere/cg"),
+            root: "/top/sub".to_string(),
+        }
+        .to_string();
+        for part in ["/elsewhere/cg", "/top/sub", "/sys/fs/cgroup"] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+    }
+
+    #[test]
+    fn io_limit_paths() {
+        for (path, levels, want) in [
+            ("/cg/a/b", 0, "/cg/a/b"),
+            ("/cg/a/b", 1, "/cg/a"),
+            ("/cg/a/b", 3, "/"),
+            ("/cg/a/b/", 1, "/cg/a"),
+            // Not plain, or not deep enough: `..` as the walk takes it.
+            ("/cg/a/b", 4, "/cg/a/b/../../../.."),
+            ("a", 0, "a"),
+            ("a", 1, "a/.."),
+            ("/cg/a/..", 1, "/cg/a/../.."),
+            (".", 1, "./.."),
+        ] {
+            let above = path_above(Path::new(path), levels);
+            assert_eq!(above.as_os_str(), want, "{path} {levels}");
+        }
+    }
+
+    #[test]
+    #[ignore = "host: cgroup v2 at /sys/fs/cgroup"]
+    fn io_limit_walk_stops_at_the_root() {
+        // The root of the hierarchy has no io.max and its `..` is not on
+        // cgroup2: accepted, and the walk ends.
+        let root = Path::new("/sys/fs/cgroup");
+        let dir = open_dir_path(root).expect("open the root");
+        assert!(dir.io_max().expect("read io.max").is_none());
+        let up = dir.up().expect("the root's ..");
+        assert!(!up.id().expect("id").cgroup2);
+        let mountinfo = read_mountinfo().expect("mountinfo");
+        check_no_io_limit(&dir, root, &mountinfo).expect("the root has no limit");
+        // From a cgroup below it, `..` is the root itself, so the walk
+        // passes every level up to it.
+        let sub = std::fs::read_dir(root)
+            .expect("list the root")
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .expect("a cgroup below the root")
+            .path();
+        let sub = open_dir_path(&sub).expect("open a cgroup below the root");
+        assert_eq!(
+            sub.up().expect("..").id().expect("id"),
+            dir.id().expect("id")
+        );
     }
 
     /// Whether `cgroup.events` says `frozen 1`.
@@ -1591,17 +2079,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host: cgroup v2 delegation"]
+    #[ignore = "host: cgroup v2 delegation (cpu)"]
     fn teardown_continues_after_a_failed_lift() {
-        // A lift that fails (here a device that never had a line) must not
-        // skip the wait or the removal; its error is still returned.
+        // A lift that fails (here cpu.max cannot be opened for writing)
+        // must not skip the wait or the removal; its error is still
+        // returned.
         let _host = crate::test_guard::host_lock();
-        let mut cg = crate::test_guard::sandbox_cgroup("lift-fails");
-        cg.io_devices.push(DeviceNumber {
-            major: 259,
-            minor: 65000,
-        });
+        let cg = crate::test_guard::sandbox_cgroup("lift-fails");
         let path = cg.path().to_path_buf();
+        std::fs::set_permissions(
+            path.join("cpu.max"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o444),
+        )
+        .expect("chmod cpu.max");
         let result = cg.destroy();
         let exists = path.exists();
         let _ = std::fs::remove_dir(&path);
@@ -1616,8 +2106,8 @@ mod tests {
                     matches!(
                         errors.as_slice(),
                         [Error::CgroupFile {
-                            file: "io.max",
-                            errno: libc::ENODEV
+                            file: "cpu.max",
+                            errno: libc::EACCES
                         }]
                     ),
                     "{errors:?}"
@@ -1737,30 +2227,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host: cgroup v2 delegation (io)"]
-    fn refused_io_line_is_not_lifted() {
-        // Only an io.max line the kernel accepted is lifted at the kill, so
-        // a refused one (an unknown device, ENODEV) leaves a clean teardown.
-        let _host = crate::test_guard::host_lock();
-        let mut cg = crate::test_guard::sandbox_cgroup("refused-io");
-        let mut limits = base();
-        limits.io = IoLimits::new(vec![io(dev(259, 65000), Some(1 << 20))]).expect("io");
-        assert!(
-            matches!(
-                cg.write_limits(&limits),
-                Err(Error::CgroupFile {
-                    file: "io.max",
-                    errno: libc::ENODEV
-                })
-            ),
-            "the kernel refuses the line"
-        );
-        assert!(cg.io_devices.is_empty(), "{:?}", cg.io_devices);
-        let result = cg.destroy();
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[test]
     #[ignore = "host: cgroup v2 delegation"]
     fn parent_requires_nsdelegate() {
         // Parent::open and vacate_and_delegate check nsdelegate themselves,
@@ -1826,56 +2292,88 @@ mod tests {
             Err(Error::InvalidLimits(_))
         ));
         assert!(with(&|l| l.memory_swap_max = 0).is_ok());
-
-        // IO: one entry per device, at least one field, no zero rate (the
-        // kernel answers ERANGE, measured).
-        assert!(IoLimits::new(vec![io(dev(8, 0), Some(1))]).is_ok());
-        assert!(matches!(
-            IoLimits::new(vec![io(dev(8, 0), Some(1)), io(dev(8, 0), Some(2))]),
-            Err(Error::InvalidLimits(_))
-        ));
-        assert!(
-            IoLimits::new(vec![io(dev(8, 0), Some(1)), io(dev(8, 16), Some(2))]).is_ok(),
-            "two devices"
-        );
-        assert!(matches!(
-            IoLimits::new(vec![io(dev(8, 0), None)]),
-            Err(Error::InvalidLimits(_))
-        ));
-        assert!(matches!(
-            IoLimits::new(vec![io(dev(8, 0), Some(0))]),
-            Err(Error::InvalidLimits(_))
-        ));
-        let mut zero_riops = io(dev(8, 0), None);
-        zero_riops.riops = Some(0);
-        assert!(matches!(
-            IoLimits::new(vec![zero_riops]),
-            Err(Error::InvalidLimits(_))
-        ));
-        assert!(IoLimits::none().entries().is_empty());
     }
 
     #[test]
     fn limit_files_render() {
         assert_eq!(render_number(33_554_432), "33554432");
         assert_eq!(render_cpu(&cpu(50_000, 100_000)), "50000 100000");
-        assert_eq!(
-            render_io(&io(dev(8, 0), Some(4_194_304))),
-            "8:0 rbps=max wbps=4194304 riops=max wiops=max"
-        );
-        let all = IoMax {
-            dev: dev(252, 3),
-            rbps: Some(1),
-            wbps: Some(2),
-            riops: Some(3),
-            wiops: Some(4),
-        };
-        assert_eq!(render_io(&all), "252:3 rbps=1 wbps=2 riops=3 wiops=4");
         // The kernel rounds memory limits down to a page.
         let page = page_size();
         assert_eq!(memory_read_back(page + 1, page), page);
         assert_eq!(memory_read_back(33_554_433, 4096), 33_554_432);
         assert_eq!(memory_read_back(0, 4096), 0);
+    }
+
+    /// [`while_busy`] on a fake clock that only a pause and each attempt
+    /// (`cost`) advance; `results` is one errno and file per attempt, the
+    /// last one for every later attempt too. Returns the result, the
+    /// attempts and the pauses.
+    fn busy(
+        results: &[std::result::Result<(), (&'static str, i32)>],
+        cost: Duration,
+    ) -> (Result<()>, usize, Vec<Duration>) {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let result = while_busy(
+            || {
+                let r = results[attempts.min(results.len() - 1)];
+                attempts += 1;
+                assert!(attempts <= 5000, "the retry does not end");
+                now.set(now.get() + cost);
+                r.map_err(|(file, errno)| Error::CgroupFile { file, errno })
+            },
+            || now.get(),
+            |d| {
+                pauses.push(d);
+                now.set(now.get() + d);
+            },
+        );
+        (result, attempts, pauses)
+    }
+
+    #[test]
+    fn vacate_retry_is_bounded() {
+        let ebusy = Err((SUBTREE_CONTROL, libc::EBUSY));
+        let free = Duration::ZERO;
+        let is = |r: &Result<()>, f: &str, e: i32| matches!(r, Err(Error::CgroupFile { file, errno }) if *file == f && *errno == e);
+        // At once, and after some refusals: one pause each.
+        assert!(matches!(busy(&[Ok(())], free), (Ok(()), 1, p) if p.is_empty()));
+        for n in [1, 3, 4, 999, 1000] {
+            let mut script = vec![ebusy; n];
+            script.push(Ok(()));
+            let (r, attempts, pauses) = busy(&script, free);
+            assert!(r.is_ok(), "{n}: {r:?}");
+            assert_eq!(attempts, n + 1);
+            assert_eq!(pauses, vec![Duration::from_millis(1); n]);
+        }
+        // Busy for good: an attempt every millisecond through the bound,
+        // the last one at it, and its own error.
+        let (r, attempts, pauses) = busy(&[ebusy], free);
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!((attempts, pauses.len()), (1001, 1000));
+        // The bound is of time, not of attempts.
+        let (r, attempts, _) = busy(&[ebusy], Duration::from_millis(9));
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!(attempts, 101);
+        let (r, attempts, pauses) = busy(&[ebusy], Duration::from_secs(1));
+        assert!(is(&r, SUBTREE_CONTROL, libc::EBUSY), "{r:?}");
+        assert_eq!((attempts, pauses.len()), (1, 0));
+        // Anything else is the result at once, also after a refusal.
+        for other in [
+            (SUBTREE_CONTROL, libc::EACCES),
+            (SUBTREE_CONTROL, libc::ENOENT),
+            ("cgroup.procs", libc::EBUSY),
+            ("cgroup.procs", libc::EACCES),
+        ] {
+            let (r, attempts, _) = busy(&[Err(other), Ok(())], free);
+            assert!(is(&r, other.0, other.1), "{r:?}");
+            assert_eq!(attempts, 1);
+            let (r, attempts, _) = busy(&[ebusy, Err(other), Ok(())], free);
+            assert!(is(&r, other.0, other.1), "{r:?}");
+            assert_eq!(attempts, 2);
+        }
     }
 
     #[test]
@@ -1918,36 +2416,6 @@ mod tests {
         out
     }
 
-    struct FakeSys {
-        block: Vec<DeviceNumber>,
-        partitions: Vec<(DeviceNumber, DeviceNumber)>,
-        nodes: Vec<(Vec<u8>, DeviceNumber)>,
-        btrfs_devices: Option<u64>,
-    }
-
-    impl BlockLookup for FakeSys {
-        fn is_block(&self, d: DeviceNumber) -> bool {
-            self.block.contains(&d)
-        }
-        fn disk_of(&self, d: DeviceNumber) -> Option<DeviceNumber> {
-            Some(
-                self.partitions
-                    .iter()
-                    .find(|(p, _)| *p == d)
-                    .map_or(d, |(_, disk)| *disk),
-            )
-        }
-        fn node(&self, source: &[u8]) -> Option<DeviceNumber> {
-            self.nodes
-                .iter()
-                .find(|(s, _)| s == source)
-                .map(|(_, d)| *d)
-        }
-        fn btrfs_devices(&self) -> Option<u64> {
-            self.btrfs_devices
-        }
-    }
-
     const MOUNTINFO: &[u8] = b"\
 22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw
 25 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
@@ -1958,7 +2426,7 @@ mod tests {
 ";
 
     #[test]
-    fn mountinfo_and_device_mapping() {
+    fn mountinfo_parses() {
         // Decoding: exact for the escapes the kernel writes.
         assert_eq!(
             unescape(b"/dev/mapper/luks\\040disk\\134x"),
@@ -1976,81 +2444,29 @@ mod tests {
 
         let entries = parse_mountinfo(MOUNTINFO);
         assert_eq!(entries.len(), 6, "a mount path need not be UTF-8");
-        let home = entries.iter().find(|e| e.mount_id == 40).expect("40");
-        assert_eq!(home.fstype, b"btrfs");
-        assert_eq!(home.source, b"/dev/mapper/luks disk\\x");
-        let tmp = entries.iter().find(|e| e.mount_id == 41).expect("41");
-        assert_eq!(tmp.fstype, b"tmpfs", "optional fields skipped");
-
-        let sys = FakeSys {
-            block: vec![dev(8, 0), dev(8, 1), dev(252, 0)],
-            partitions: vec![(dev(8, 1), dev(8, 0))],
-            nodes: vec![
-                (b"/dev/mapper/luks disk\\x".to_vec(), dev(252, 0)),
-                (b"/dev/sda1".to_vec(), dev(8, 1)),
-            ],
-            btrfs_devices: Some(1),
+        let at = |point: &[u8]| {
+            entries
+                .iter()
+                .find(|e| e.mount_point == point)
+                .unwrap_or_else(|| panic!("no {}", String::from_utf8_lossy(point)))
         };
-        // ext4 on a partition: st_dev is the partition, mapped to its disk.
-        assert_eq!(
-            resolve_device(dev(8, 1), 25, MOUNTINFO, &sys),
-            Ok(dev(8, 0))
-        );
-        // btrfs: an anonymous st_dev; the mount's source node is the device.
-        assert_eq!(
-            resolve_device(dev(0, 43), 40, MOUNTINFO, &sys),
-            Ok(dev(252, 0))
-        );
-        // A nested btrfs subvolume has an st_dev no line carries; the mount
-        // id still finds the mount.
-        assert_eq!(
-            resolve_device(dev(0, 77), 40, MOUNTINFO, &sys),
-            Ok(dev(252, 0))
-        );
-        // tmpfs: no block device.
-        let none = Err(Unresolved::NoDevice);
-        assert_eq!(resolve_device(dev(0, 44), 41, MOUNTINFO, &sys), none);
-        // A source without a device node, and an unknown mount.
-        assert_eq!(resolve_device(dev(0, 45), 42, MOUNTINFO, &sys), none);
-        assert_eq!(resolve_device(dev(0, 99), 99, MOUNTINFO, &sys), none);
-    }
-
-    #[test]
-    fn multi_device_btrfs_rejected() {
-        // The mountinfo source of a multi-device btrfs names one member
-        // only, so the mapping fails closed instead of limiting that one.
-        let sys = |btrfs_devices| FakeSys {
-            block: vec![dev(252, 0)],
-            partitions: vec![],
-            nodes: vec![(b"/dev/mapper/luks disk\\x".to_vec(), dev(252, 0))],
-            btrfs_devices,
-        };
-        assert_eq!(
-            resolve_device(dev(0, 43), 40, MOUNTINFO, &sys(Some(1))),
-            Ok(dev(252, 0))
-        );
-        for n in [2, 4] {
-            assert_eq!(
-                resolve_device(dev(0, 43), 40, MOUNTINFO, &sys(Some(n))),
-                Err(Unresolved::MultiDevice(n))
-            );
+        assert_eq!(at(b"/home").fstype, b"btrfs");
+        assert_eq!(at(b"/home").mount_id, 40);
+        assert_eq!(at(b"/home").root, b"/home");
+        assert_eq!(at(b"/tmp").root, b"/");
+        assert_eq!(at(b"/home").super_options, b"rw,seclabel");
+        assert_eq!(at(b"/tmp").fstype, b"tmpfs", "optional fields skipped");
+        assert_eq!(at(b"/weird mount").fstype, b"btrfs");
+        assert_eq!(at(b"/not-utf8-\xff").super_options, b"rw");
+        // A line without the dash, without anything after it or without a
+        // mount id is skipped.
+        for line in [
+            b"1 2 3:4 / /x rw tmpfs tmpfs rw".as_slice(),
+            b"x 2 3:4 / /x rw - tmpfs tmpfs rw",
+            b"1 2 3:4 / /x rw -",
+        ] {
+            assert_eq!(parse_mountinfo(line), [], "{line:?}");
         }
-        // An unreadable count fails closed too.
-        assert_eq!(
-            resolve_device(dev(0, 43), 40, MOUNTINFO, &sys(None)),
-            Err(Unresolved::MultiDevice(0))
-        );
-        // Not btrfs: the count is not asked.
-        let ext4 = FakeSys {
-            block: vec![dev(8, 0), dev(8, 1)],
-            partitions: vec![(dev(8, 1), dev(8, 0))],
-            nodes: vec![],
-            btrfs_devices: Some(3),
-        };
-        assert_eq!(
-            resolve_device(dev(8, 1), 25, MOUNTINFO, &ext4),
-            Ok(dev(8, 0))
-        );
     }
 
     #[test]
