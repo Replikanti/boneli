@@ -1189,7 +1189,8 @@ pub mod sandbox {
         /// [`Workspace::refusal`].
         pub refusal: Refusal,
         /// A command in the service's container that exits, within
-        /// [`Workspace::limits`], once the service has made its call.
+        /// [`Workspace::limits`], once the service has made its call; it is
+        /// refused nothing itself.
         pub settled: Command,
     }
 
@@ -1328,7 +1329,7 @@ pub mod sandbox {
         pub refused_services: [RefusedService; 2],
         /// A command that makes the first of `refused_services`, running in
         /// the first container, make calls the sandbox refuses again, and
-        /// exits once it has.
+        /// exits once it has; it is refused nothing itself.
         pub again: Command,
         /// The entries of that service's record after `again`: all of them,
         /// the first call's included, as [`Workspace::kinds`].
@@ -2156,6 +2157,29 @@ pub mod sandbox {
         Ok(())
     }
 
+    /// `refused_hang` in `id` times out with its refusal.
+    fn expect_hung<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+    ) -> Result<(), Violation> {
+        let hung = w.adapter.exec(id, &w.refused_hang, &w.hang_limits);
+        ensure(
+            hung.as_ref().is_ok_and(|r| {
+                r.status == ExitStatus::TimedOut && r.refusals == exactly(&w.hang_refusal)
+            }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "exec of {:?} under wall_ms {} gave {hung:?}, expected it to end TimedOut with \
+                     {:?}",
+                    w.refused_hang.program, w.hang_limits.wall_ms, w.hang_refusal
+                )
+            },
+        )
+    }
+
     /// [`refusals_reported`] in one sandbox.
     fn refusals_of<S: Sandbox>(
         w: &Workspace<S>,
@@ -2198,21 +2222,7 @@ pub mod sandbox {
                 )
             })?;
         }
-        let hung = w.adapter.exec(id, &w.refused_hang, &w.hang_limits);
-        ensure(
-            hung.as_ref().is_ok_and(|r| {
-                r.status == ExitStatus::TimedOut && r.refusals == exactly(&w.hang_refusal)
-            }),
-            PORT,
-            clause,
-            || {
-                format!(
-                    "exec of {:?} under wall_ms {} gave {hung:?}, expected it to end TimedOut with \
-                     {:?}",
-                    w.refused_hang.program, w.hang_limits.wall_ms, w.hang_refusal
-                )
-            },
-        )?;
+        expect_hung(w, clause, id)?;
         // The killed command's record stays with it.
         let got = exec(w, clause, id, &w.exit)?.refusals;
         ensure(got == Refusals::none(), PORT, clause, || {
@@ -2281,7 +2291,8 @@ pub mod sandbox {
     /// command's. There is one record per start, in the order of the starts,
     /// also for two services of one program in one container and for one in
     /// another container; a record goes on after it was read, is not used up
-    /// by a read, and holds nothing of the commands. Another sandbox has
+    /// by a read, and holds nothing of the commands, which keep their own
+    /// refusals also next to running services. Another sandbox has
     /// none of them. Once its recorder stopped early, a record keeps what it
     /// held and says that it is incomplete, also after the sandbox has
     /// failed for it, if the adapter fails it; the record of a service that
@@ -2363,6 +2374,23 @@ pub mod sandbox {
         }
     }
 
+    /// Runs a command of the fixture that is refused nothing, which is what
+    /// its result says: no service's refusals come back with it.
+    fn exec_unrefused<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+        command: &Command,
+    ) -> Result<(), Violation> {
+        let got = exec(w, clause, id, command)?.refusals;
+        ensure(got == Refusals::none(), PORT, clause, || {
+            format!(
+                "exec of {:?} next to services reported {got:?}, expected none",
+                command.program
+            )
+        })
+    }
+
     /// [`service_refusals_reported`] with services that run on.
     fn services_running<S: Sandbox>(
         w: &Workspace<S>,
@@ -2388,38 +2416,45 @@ pub mod sandbox {
         };
         failed_start("after a start that failed", &[])?;
         start(w, clause, &id, &a.command)?;
-        exec(w, clause, &id, &a.settled)?;
+        exec_unrefused(w, clause, &id, &a.settled)?;
         let first = record(&a.command, core::slice::from_ref(&a.refusal));
         for when in ["at the first read", "at the second read"] {
             expect_services(w, clause, &id, when, core::slice::from_ref(&first))?;
         }
-        exec(w, clause, &id, &w.again)?;
+        exec_unrefused(w, clause, &id, &w.again)?;
         let first = record(&a.command, &w.after_again);
         let when = "after a read and further refusals";
         expect_services(w, clause, &id, when, core::slice::from_ref(&first))?;
         let when = "after a service and then a start that failed";
         failed_start(when, core::slice::from_ref(&first))?;
-        let after = exec(w, clause, &id, &w.exit)?.refusals;
-        ensure(after == Refusals::none(), PORT, clause, || {
-            format!(
-                "exec of {:?} next to a service that was refused a call reported {after:?}, \
-                 expected none",
-                w.exit.program
-            )
-        })?;
+        exec_unrefused(w, clause, &id, &w.exit)?;
         start(w, clause, &id, &b.command)?;
-        exec(w, clause, &id, &b.settled)?;
+        exec_unrefused(w, clause, &id, &b.settled)?;
         let second = record(&b.command, core::slice::from_ref(&b.refusal));
         let mut all = vec![first, second];
         let when = "with a second service of the same program and container";
         expect_services(w, clause, &id, when, &all)?;
         let command = elsewhere(&a.command, &w.container.name);
         start(w, clause, &id, &command)?;
-        exec(w, clause, &id, &elsewhere(&a.settled, &w.container.name))?;
+        exec_unrefused(w, clause, &id, &elsewhere(&a.settled, &w.container.name))?;
         all.push(record(&command, core::slice::from_ref(&a.refusal)));
         let when = "with a third service in the second container";
         expect_services(w, clause, &id, when, &all)?;
         expect_services(w, clause, &other, "of another sandbox", &[])?;
+        // Commands next to the services keep their refusals to themselves,
+        // and change no service's record, whether they end or time out.
+        let got = exec(w, clause, &id, &w.refused)?.refusals;
+        ensure(got == exactly(&w.refusal), PORT, clause, || {
+            format!(
+                "exec of {:?} next to running services reported {got:?}, expected {:?}",
+                w.refused.program, w.refusal
+            )
+        })?;
+        let when = "after a command next to them was refused a call";
+        expect_services(w, clause, &id, when, &all)?;
+        expect_hung(w, clause, &id)?;
+        let when = "after a command next to them timed out";
+        expect_services(w, clause, &id, when, &all)?;
         lose(&w.adapter, &id);
         for record in &mut all {
             record.refusals.complete = false;
@@ -2449,7 +2484,7 @@ pub mod sandbox {
         let ending = &w.ending_service;
         let id = create_from(w, clause, spec)?;
         start(w, clause, &id, &ending.command)?;
-        exec(w, clause, &id, &ending.settled)?;
+        exec_unrefused(w, clause, &id, &ending.settled)?;
         let record = record(&ending.command, core::slice::from_ref(&ending.refusal));
         let record = core::slice::from_ref(&record);
         expect_services(w, clause, &id, "of a service that is to end", record)?;

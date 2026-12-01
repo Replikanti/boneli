@@ -1528,7 +1528,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `refusals-reported`, `service-refusals-reported` and
   `dependency-over-workspace-refused`; `dependency-overlap-refused` also
   requires nested dependency paths to be refused and disjoint ones to be
-  mounted, and `destroyed-is-unknown` covers `service_refusals`. 54
+  mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
   regression mutants. `MemorySandbox`'s programs have arguments, say how
   long they run and can provoke refusals of services or end them.
 

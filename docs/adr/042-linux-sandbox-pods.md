@@ -248,7 +248,7 @@ clauses, 100 mutant cases over all ports):
 | `wall-limit` (part 5) | a command that runs for 20 times its `wall_ms` ends `TimedOut`, the next one under the same limits ends with its own status, and the first one under limits that leave it the time ends `Code(0)` | `IgnoresWallLimit` |
 | `refusals-reported` (part 5) | in each phase: a command that is refused one call reports exactly that refusal, complete, in the first container and in the second, whether it ends with a code, with `Code(0)` or by a signal; the command after it reports none; the first one again reports the same, counted once; a command refused two kinds, one of them three times, reports both in the order first seen; one that hangs after a refused call ends `TimedOut` with that refusal, and the command after it reports none | `DropsRefusals` |
 | `start-runs` | what a started service writes is in the workspace once the fixture's `settle` command returns | `StartIgnored`: runs nothing |
-| `service-refusals-reported` (part 5) | in each phase: no service record without a service, also after a command was refused a call and after a start that failed; with a service that is refused one call, exactly one record of that service and refusal, on two reads; after it was refused further calls, all of them, in the order first seen; the command next to it reports none; a second service of the same program in the same container, and a third in the second container, add a record of their own; another sandbox has none; once the recorders stopped early, the same records, incomplete, also after a command ran or failed for it, and `destroy` is Ok; a service that ended keeps its record, complete, also after a command ran or failed for it | `DropsServiceRefusals` |
+| `service-refusals-reported` (part 5) | in each phase: no service record without a service, also after a command was refused a call and after a start that failed; with a service that is refused one call, exactly one record of that service and refusal, on two reads; after it was refused further calls, all of them, in the order first seen; `settled`, `again` and the command next to it report none; a second service of the same program in the same container, and a third in the second container, add a record of their own; another sandbox has none; a command that is refused a call next to them reports exactly that, also one that times out, and leaves the records as they were; once the recorders stopped early, the same records, incomplete, also after a command ran or failed for it, and `destroy` is Ok; a service that ended keeps its record, complete, also after a command ran or failed for it | `DropsServiceRefusals` |
 | `export-round-trip` | a sandbox created from a workspace holds its file and exports that workspace byte for byte | `ExportEmpty` |
 | `export-sees-write` | after `write`, the export is the workspace with the file set | `ExportStale`: exports the workspace it was created from |
 | `copy-out-no-symlink` | `copy_out` through a symlink at the path or at a parent, each to a planted file outside the workspace, and through a link at the path with a relative target inside the workspace, is `Failed` | `FollowsLinks` |
@@ -339,7 +339,11 @@ after one that timed out), `CapsCounts` (at 2), `RefusalsInVerifyOnly` and
 `ServiceSortsKinds`, `ServiceCapsCounts`, `ServiceRefusalsInVerifyOnly`,
 `ForgetsEndedServices` and `EndedIsIncomplete`; and to
 `dependency-overlap-refused`, `OverlapsWithFirstOnly`,
-`OverlapsWithLastOnly` and `MissesSecondPaths`.
+`OverlapsWithLastOnly` and `MissesSecondPaths`. Run 3 added, to
+`service-refusals-reported`, `CommandsReachServices`,
+`LosesRefusalsNextToServices`, `AgainCarriesServices`,
+`SettledCarriesServices` and `TimeoutClearsServices`: no refused command
+had run next to a service.
 
 `copy-out-no-symlink` closes what ADR-004 (D11) left to #8. It requires
 `Failed`, not `NotFound`: an adapter cannot report a refused symlink as a

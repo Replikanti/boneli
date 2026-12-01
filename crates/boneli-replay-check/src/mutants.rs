@@ -729,6 +729,21 @@ enum SandboxBug {
     ForgetsEndedServices,
     /// Regression: the record of a service that ended is incomplete.
     EndedIsIncomplete,
+    /// Regression (review run 3 of #160): the refusals of a command next to
+    /// a running service are added to the service's record.
+    CommandsReachServices,
+    /// Regression (review run 3 of #160): a command next to a running
+    /// service reports no refusals.
+    LosesRefusalsNextToServices,
+    /// Regression (review run 3 of #160): the command that makes a service
+    /// be refused again reports the service's refusals.
+    AgainCarriesServices,
+    /// Regression (review run 3 of #160): the command that waits for a
+    /// service reports the service's refusals.
+    SettledCarriesServices,
+    /// Regression (review run 3 of #160): a command that timed out empties
+    /// the service records.
+    TimeoutClearsServices,
     /// Regression: one list of service records for all sandboxes.
     SharedServiceRecords,
     /// Regression: the service records of a destroyed sandbox are empty
@@ -803,6 +818,10 @@ const SEALED_FILE: &str = "/workspace/out/sub/result.txt";
 /// The fixture's service that ends, and the command that ends it.
 const ENDING: &str = "serve-ending";
 const END: &str = "end";
+/// The fixture's command that waits for a service's call, and the one that
+/// makes a service be refused again.
+const SETTLED: &str = "settled";
+const AGAIN: &str = "again";
 /// The fixture-only program `SealFollowsLinks` runs before a seal: it
 /// copies the planted file over the link, as a copier that follows links
 /// would read it.
@@ -833,6 +852,8 @@ struct SandboxMutant {
     drained: Mutex<Vec<SandboxId>>,
     /// The records of commands the wall limit cut off, for the next one.
     killed: Mutex<Vec<(SandboxId, Vec<Refusal>)>>,
+    /// The refusals of commands that ran next to a service.
+    next_to_services: Mutex<Vec<(SandboxId, Refusal)>>,
     /// The starts that failed.
     failed_starts: Mutex<Vec<(SandboxId, SandboxCommand)>>,
     /// The service records as they were first read, by sandbox and place.
@@ -901,6 +922,14 @@ impl SandboxMutant {
         command
     }
 
+    /// Adds the refusals of `id`'s services to a command's.
+    fn add_services(&self, id: &SandboxId, refusals: &mut Refusals) {
+        let services = self.inner.service_refusals(id).unwrap_or_default();
+        refusals
+            .entries
+            .extend(services.into_iter().flat_map(|s| s.refusals.entries));
+    }
+
     /// What the mutant makes of the refusals of a command in `id`.
     fn change_refusals(&self, id: &SandboxId, refusals: &mut Refusals) {
         let mut refused = Mutex::lock(&self.refused).expect("not poisoned");
@@ -930,12 +959,7 @@ impl SandboxMutant {
                         .sum();
                 }
             }
-            SandboxBug::ServicesInResults => {
-                let services = self.inner.service_refusals(id).unwrap_or_default();
-                refusals
-                    .entries
-                    .extend(services.into_iter().flat_map(|s| s.refusals.entries));
-            }
+            SandboxBug::ServicesInResults => self.add_services(id, refusals),
             _ => {}
         }
     }
@@ -1270,6 +1294,32 @@ impl Sandbox for SandboxMutant {
             SandboxBug::DropsTimedOutRefusals if result.status == ExitStatus::TimedOut => {
                 result.refusals.entries.clear();
             }
+            SandboxBug::CommandsReachServices | SandboxBug::LosesRefusalsNextToServices
+                if !self
+                    .inner
+                    .service_refusals(id)
+                    .unwrap_or_default()
+                    .is_empty() =>
+            {
+                let entries = result.refusals.entries.clone();
+                if self.bug == SandboxBug::LosesRefusalsNextToServices {
+                    result.refusals.entries.clear();
+                }
+                Mutex::lock(&self.next_to_services)
+                    .expect("not poisoned")
+                    .extend(entries.into_iter().map(|r| (id.clone(), r)));
+            }
+            SandboxBug::AgainCarriesServices if command.program == AGAIN => {
+                self.add_services(id, &mut result.refusals);
+            }
+            SandboxBug::SettledCarriesServices if command.program == SETTLED => {
+                self.add_services(id, &mut result.refusals);
+            }
+            SandboxBug::TimeoutClearsServices if result.status == ExitStatus::TimedOut => {
+                Mutex::lock(&self.drained)
+                    .expect("not poisoned")
+                    .push(id.clone());
+            }
             SandboxBug::CountsOne => count_once(&mut result.refusals),
             SandboxBug::CapsCounts => cap_counts(&mut result.refusals),
             SandboxBug::SortsKinds => sort_kinds(&mut result.refusals),
@@ -1395,6 +1445,27 @@ impl Sandbox for SandboxMutant {
                         },
                     }
                 }));
+            }
+            SandboxBug::CommandsReachServices => {
+                let reached = Mutex::lock(&self.next_to_services).expect("not poisoned");
+                if let Some(first) = services.first_mut() {
+                    first.refusals.entries.extend(
+                        reached
+                            .iter()
+                            .filter(|(i, _)| i == id)
+                            .map(|(_, r)| r.clone()),
+                    );
+                }
+            }
+            SandboxBug::TimeoutClearsServices => {
+                if Mutex::lock(&self.drained)
+                    .expect("not poisoned")
+                    .contains(id)
+                {
+                    for service in &mut services {
+                        service.refusals.entries.clear();
+                    }
+                }
             }
             SandboxBug::ListsFailedStarts => {
                 let failed = Mutex::lock(&self.failed_starts).expect("not poisoned");
@@ -1992,14 +2063,14 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
         },
         refused_program("serve-refused", Some("a"), vec![fixture_service_refusal()]),
         refused_program("serve-refused", Some("b"), vec![fixture_other_refusal()]),
-        sandbox_program("settled", 0),
+        sandbox_program(SETTLED, 0),
         Program {
             provokes: vec![(
                 String::from("serve-refused"),
                 vec![String::from("a")],
                 fixture_after_again(),
             )],
-            ..sandbox_program("again", 0)
+            ..sandbox_program(AGAIN, 0)
         },
         Program {
             copies: vec![(
@@ -2091,7 +2162,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                     ..sandbox_command("serve-refused")
                 },
                 refusal: fixture_service_refusal(),
-                settled: sandbox_command("settled"),
+                settled: sandbox_command(SETTLED),
             },
             contract::sandbox::RefusedService {
                 command: SandboxCommand {
@@ -2099,15 +2170,15 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                     ..sandbox_command("serve-refused")
                 },
                 refusal: fixture_other_refusal(),
-                settled: sandbox_command("settled"),
+                settled: sandbox_command(SETTLED),
             },
         ],
-        again: sandbox_command("again"),
+        again: sandbox_command(AGAIN),
         after_again: fixture_after_again(),
         ending_service: contract::sandbox::RefusedService {
             command: sandbox_command(ENDING),
             refusal: fixture_refusal(),
-            settled: sandbox_command("settled"),
+            settled: sandbox_command(SETTLED),
         },
         end: sandbox_command(END),
     }
@@ -2127,6 +2198,7 @@ fn sandbox_workspace(bug: SandboxBug) -> contract::sandbox::Workspace<SandboxMut
         drained: Mutex::new(Vec::new()),
         frozen: Mutex::new(Vec::new()),
         killed: Mutex::new(Vec::new()),
+        next_to_services: Mutex::new(Vec::new()),
         failed_starts: Mutex::new(Vec::new()),
     })
 }
@@ -3513,6 +3585,27 @@ pub fn regression_mutants() -> Vec<Mutant> {
             SandboxBug::ForgetsEndedServices,
         ),
         sandbox("service-refusals-reported", SandboxBug::EndedIsIncomplete),
+        // Review run 3 of #160.
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::CommandsReachServices,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::LosesRefusalsNextToServices,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::AgainCarriesServices,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::SettledCarriesServices,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::TimeoutClearsServices,
+        ),
         sandbox(
             "service-refusals-reported",
             SandboxBug::SharedServiceRecords,
