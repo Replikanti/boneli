@@ -616,3 +616,30 @@ fn pod_limits_reach_the_cgroup() {
     let inodes = host.sh(&id, "df --output=itotal /workspace | tail -1");
     assert_eq!(inodes.trim(), "1000");
 }
+
+/// The modes of the pod's writable file systems and of the directories its
+/// read-only root makes mount points of.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn tmpfs_modes_inside() {
+    let _runs = shared();
+    let host = Host::new("modes");
+    for user in [0, 1000] {
+        let id = host.pod(&SandboxSpec { user, ..two() });
+        let modes = |container: &str, paths: &str| {
+            host.sh_in(&id, container, &format!("stat -c %a {paths} | tr '\n' ' '"))
+        };
+        assert_eq!(modes("app", "/workspace /tmp /dev/shm"), "700 1777 1777 ");
+        assert_eq!(modes("db", "/tmp /dev/shm"), "1777 1777 ");
+        for container in ["app", "db"] {
+            assert_eq!(modes(container, "/ /etc /etc/hosts"), "755 755 644 ");
+        }
+        // Nothing else is a tmpfs anyone can write to: `/run` is the root's.
+        let writable = host.sh(
+            &id,
+            "while read -r _ at kind options _; do [ $kind = tmpfs ] && case $options in \
+             rw*) echo $at;; esac; done < /proc/mounts | sort | tr '\n' ' '",
+        );
+        assert_eq!(writable, "/dev/shm /tmp /workspace ");
+    }
+}

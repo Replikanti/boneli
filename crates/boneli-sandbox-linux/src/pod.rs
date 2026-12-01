@@ -1071,6 +1071,23 @@ mod tests {
                 mode: 0o700,
             }
         );
+        // Every user of the pod may write to `/tmp`, and remove only its own
+        // there: the sticky bit, as on any host. `/dev/shm` is
+        // `Mount::Dev`'s, checked inside (`tmpfs_modes_inside`).
+        let tmp = Mount::Tmpfs {
+            target: InsidePath::new("/tmp").expect("a path"),
+            size_bytes: 2 << 20,
+            inodes: None,
+            mode: 0o1777,
+        };
+        assert_eq!(full[1], tmp);
+        assert_eq!(
+            full[3],
+            Mount::Dev {
+                target: InsidePath::new("/dev").expect("a path"),
+                shm_size_bytes: 3 << 20,
+            }
+        );
         let (other, fill_at) = mounts(&ContainerMounts {
             first: false,
             limits: &limits(),
@@ -1080,6 +1097,7 @@ mod tests {
         })
         .expect("a list");
         assert_eq!(targets(&other[..fill_at]), ["/tmp", "/proc", "/dev"]);
+        assert_eq!(other[0], tmp);
         assert_eq!(
             targets(&other[fill_at..]),
             ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
