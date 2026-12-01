@@ -1890,7 +1890,7 @@
    "title": "boneli-https: four request-deadline tests (CRL, OCSP, TLS read, proxy) flake under a loaded host",
    "epic": null,
    "order": 73,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "af37c023",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1899,7 +1899,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-01T00:17:31+00:00",
+   "updated_at": "2026-12-01T02:18:48+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T02:05:29+00:00",
-   "issue": 45,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #148 open"
-  },
   {
    "at": "2026-11-28T02:05:48+00:00",
    "issue": 8,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "1429a1ef",
    "note": "round 2: run 2 of 3 found 5 (device nodes of Mount::Dev writable on 6.1 + glue tests), being fixed; then QA recheck and reviewer run 3 of 3"
+  },
+  {
+   "at": "2026-12-01T02:18:48+00:00",
+   "issue": 161,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "af37c023",
+   "note": null
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T02:09:08+00:00",
+ "updated_at": "2026-12-01T02:18:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
