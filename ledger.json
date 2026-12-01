@@ -1973,8 +1973,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 168,
-   "note": "PR #168 open",
-   "updated_at": "2026-12-01T18:21:16+00:00",
+   "note": "host tests wait for cgroup2 remount (nsdelegate lost 21:28)",
+   "updated_at": "2026-12-01T20:55:29+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1986,14 +1986,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T21:46:35+00:00",
-   "issue": 155,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "802731bd",
-   "note": null
-  },
   {
    "at": "2026-11-30T22:40:06+00:00",
    "issue": 157,
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 6 of 7 (#169): review run 1 of 3 = request changes (3 must-fix: /proc/self/exe reaches the runner binary, io setting, host /dev/null as Stdio), fix round running; host lost cgroup2 nsdelegate"
+  },
+  {
+   "at": "2026-12-01T20:55:29+00:00",
+   "issue": 165,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "2943ca4d",
+   "note": "host tests wait for cgroup2 remount (nsdelegate lost 21:28)"
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T20:32:53+00:00",
+ "updated_at": "2026-12-01T20:55:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
