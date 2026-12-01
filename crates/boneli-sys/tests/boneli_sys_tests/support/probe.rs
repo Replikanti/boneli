@@ -124,6 +124,9 @@ pub fn main(action: &str) -> ! {
         "keys" => keys(),
         "features-no-keyrings" => features_no_keyrings(),
         "caps-gated" => super::gated::caps_gated(),
+        "caps-xattr-baseline" => caps_xattr_baseline(),
+        "bpfilter-call" => bpfilter_call(),
+        "label-xattrs" => label_xattrs(),
         "nosys" => super::gated::nosys(),
         "tcp-serve" => tcp_serve(),
         "tcp-connect" => tcp_connect(),
@@ -604,11 +607,8 @@ fn dev() {
         let used = (st.f_blocks - st.f_bfree) as u64 * st.f_frsize as u64;
         put("used_bytes", &used.to_string());
     }
-    let null = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/null")
-        .and_then(|mut f| f.write_all(b"discarded"));
-    put("null_errno", &code(&null));
+    put("ctty_errno", &controlling_tty().to_string());
+    device_nodes();
     put("create_errno", &code(&std::fs::write("/dev/x", b"x")));
     // SAFETY: posix_openpt takes flags; the descriptor is closed below.
     let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -618,6 +618,104 @@ fn dev() {
         put("openpt_errno", "0");
     } else {
         put("openpt_errno", &errno().to_string());
+    }
+}
+
+/// Gives this process a controlling terminal on a new pty, so that
+/// `/dev/tty` opens: a session leader gets it by opening the replica
+/// without `O_NOCTTY`. The descriptors stay open until the probe ends.
+fn controlling_tty() -> i32 {
+    // SAFETY: posix_openpt takes flags.
+    let pty = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if pty < 0 {
+        return errno();
+    }
+    // SAFETY: pty is an open pty.
+    if unsafe { libc::unlockpt(pty) } != 0 {
+        return errno();
+    }
+    let mut name = [0 as libc::c_char; 64];
+    // SAFETY: name is writable for its length.
+    let rc = unsafe { libc::ptsname_r(pty, name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        return rc;
+    }
+    // SAFETY: ptsname_r wrote a NUL-terminated path.
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 { errno() } else { 0 }
+}
+
+/// Opens and uses every device node of the minimal `/dev`, as
+/// `node:<name>:<what>=<errno>`: the opens programs make (a shell's
+/// redirection among them), a write, a read of 16 bytes, a shared writable
+/// mapping of `zero` and an update of the times.
+fn device_nodes() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let path = format!("/dev/{name}");
+        let key = |what: &str| format!("node:{name}:{what}");
+        let open = |flags: i32, read: bool, write: bool| {
+            std::fs::OpenOptions::new()
+                .read(read)
+                .write(write)
+                .custom_flags(flags | libc::O_NOCTTY)
+                .open(&path)
+        };
+        put(&key("rdonly"), &code(&open(0, true, false)));
+        put(&key("wronly"), &code(&open(0, false, true)));
+        put(&key("rdwr"), &code(&open(0, true, true)));
+        put(&key("append"), &code(&open(libc::O_APPEND, false, true)));
+        put(
+            &key("redirect"),
+            &code(&open(libc::O_CREAT | libc::O_TRUNC, false, true)),
+        );
+        // A write without a buffer of its own: File writes straight through.
+        put(
+            &key("write"),
+            &code(&open(0, false, true).and_then(|mut f| f.write(b"16 bytes, please").map(|_| ()))),
+        );
+        if name != "tty" {
+            // The terminal would wait for a line.
+            let mut buf = [0xffu8; 16];
+            let n = open(0, true, false).and_then(|mut f| f.read(&mut buf));
+            put(
+                &key("read"),
+                &match n {
+                    Ok(n) if n == 16 && buf == [0; 16] => "zeros".to_string(),
+                    Ok(n) => n.to_string(),
+                    Err(e) => format!("errno={}", e.raw_os_error().unwrap_or(-1)),
+                },
+            );
+        }
+        let c = c_path(&path);
+        // SAFETY: the path is NUL-terminated; null times mean now.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) };
+        put(&key("touch"), &libc_errno(rc).to_string());
+    }
+    let zero = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/zero")
+        .unwrap_or_else(|e| fail(3, &format!("open /dev/zero: {e}")));
+    use std::os::fd::AsRawFd;
+    // SAFETY: a new shared mapping of one page with no address hint.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            zero.as_raw_fd(),
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        put("node:zero:mmap", &errno().to_string());
+    } else {
+        // SAFETY: p is one writable page of this process.
+        unsafe { p.cast::<u8>().write_volatile(1) };
+        put("node:zero:mmap", "0");
     }
 }
 
@@ -1165,11 +1263,19 @@ fn seccomp_rows() {
     row("io-uring-setup", rc_errno(rc));
     close_if(rc);
 
-    // A zeroed BPF_MAP_CREATE attribute: rejected by the kernel's own
-    // checks if the call gets that far.
-    let attr = [0u8; 128];
+    // BPF_MAP_LOOKUP_ELEM (cmd 1) on map fd u32::MAX: EBADF from the
+    // kernel's own fd lookup if the call gets that far, on 6.1 and on 7.x.
+    // Not the zeroed BPF_MAP_CREATE of ADR-007 D5: with
+    // `kernel.unprivileged_bpf_disabled` set, 6.1 refuses BPF_MAP_CREATE
+    // and BPF_PROG_LOAD with EPERM at entry for a caller without CAP_BPF
+    // (6.1.192 `kernel/bpf/syscall.c:5056`-`5058`), the policy's own answer,
+    // so the row was unobservable there; 7.0 checks map type 0 first and
+    // gives EINVAL (`:1419`, before the EPERM at `:1455`). Measured: EBADF
+    // on 6.1.192 and 7.2.10 (#144 F2, ADR-045 D4).
+    let mut attr = [0u8; 128];
+    attr[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
     // SAFETY: attr is valid for its size for the call's duration.
-    let rc = unsafe { libc::syscall(libc::SYS_bpf, 0, attr.as_ptr(), attr.len()) };
+    let rc = unsafe { libc::syscall(libc::SYS_bpf, 1, attr.as_ptr(), attr.len()) };
     row("bpf", rc_errno(rc));
     close_if(rc);
 
@@ -1975,6 +2081,121 @@ pub fn bpfilter_forms() -> Vec<(String, bool, i32, i32)> {
         ));
     }
     forms
+}
+
+/// The directory in which `caps-xattr-baseline` creates its file.
+pub const XATTR_DIR_VAR: &str = "BONELI_PROBE_XATTR_DIR";
+
+/// The unfiltered baselines of `caps-xattr-baseline`, sorted: the key it
+/// prints, the xattr's name, and whether it is set or removed.
+pub const XATTR_BASELINES: [(&str, &std::ffi::CStr, bool); 3] = [
+    ("remove:security.apparmor", c"security.apparmor", false),
+    ("remove:security.capability", c"security.capability", false),
+    ("set:security.apparmor", c"security.apparmor", true),
+];
+
+/// `caps-xattr-baseline` (#144 F4): sets or removes each xattr of
+/// [`XATTR_BASELINES`] on a fresh file under [`XATTR_DIR_VAR`] without a
+/// filter, as `xattr:<key>=<errno>` (0 on success). EPERM: the host checks
+/// the capability (`cap_inode_setxattr`, `cap_inode_removexattr`). ENODATA
+/// from a removal, or a set that succeeds: the kernel skipped the check
+/// (the BPF LSM before Linux 6.11, ADR-045 D7).
+fn caps_xattr_baseline() {
+    let dir = input(XATTR_DIR_VAR);
+    for (i, (key, name, set)) in XATTR_BASELINES.into_iter().enumerate() {
+        let path = format!("{dir}/xattr-{i}");
+        std::fs::write(&path, b"").unwrap_or_else(|e| fail(3, &format!("create {path}: {e}")));
+        let c = c_path(&path);
+        let rc = if set {
+            // SAFETY: the strings are NUL-terminated and the value is one
+            // byte long; all outlive the call.
+            unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), b"x".as_ptr().cast(), 1, 0) }
+        } else {
+            // SAFETY: both arguments are NUL-terminated strings that
+            // outlive the call.
+            unsafe { libc::removexattr(c.as_ptr(), name.as_ptr()) }
+        };
+        put(&format!("xattr:{key}"), &libc_errno(rc).to_string());
+    }
+}
+
+/// The calls of `label-xattrs`, in order: the removals first, while the
+/// file has no such attribute.
+pub const LABEL_CALLS: [&str; 6] = [
+    "removexattr",
+    "lremovexattr",
+    "fremovexattr",
+    "setxattr",
+    "lsetxattr",
+    "fsetxattr",
+];
+
+/// `label-xattrs` (ADR-045, D7): creates `BONELI_PROBE_FILE`, then removes
+/// and sets `security.apparmor` on each of `BONELI_PROBE_FILES` by every
+/// call of [`LABEL_CALLS`], as `label:<file>:<call>=<errno>`.
+fn label_xattrs() {
+    use std::os::fd::AsRawFd;
+    let own = input("BONELI_PROBE_FILE");
+    std::fs::write(&own, b"x").unwrap_or_else(|e| fail(3, &format!("create {own}: {e}")));
+    // /dev/tty opens only with a controlling terminal.
+    let e = controlling_tty();
+    if e != 0 {
+        fail(3, &format!("controlling terminal: errno {e}"));
+    }
+    let name = c"security.apparmor";
+    for path in input("BONELI_PROBE_FILES").split(',') {
+        let c = c_path(path);
+        let file =
+            std::fs::File::open(path).unwrap_or_else(|e| fail(3, &format!("open {path}: {e}")));
+        let fd = file.as_raw_fd();
+        let value: *const libc::c_void = b"x".as_ptr().cast();
+        for call in LABEL_CALLS {
+            let rc = match call {
+                // SAFETY: both strings are NUL-terminated.
+                "removexattr" => unsafe { libc::removexattr(c.as_ptr(), name.as_ptr()) },
+                // SAFETY: as above.
+                "lremovexattr" => unsafe { libc::lremovexattr(c.as_ptr(), name.as_ptr()) },
+                // SAFETY: fd is open; the name is NUL-terminated.
+                "fremovexattr" => unsafe { libc::fremovexattr(fd, name.as_ptr()) },
+                // SAFETY: both strings are NUL-terminated, the value is one
+                // byte long.
+                "setxattr" => unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), value, 1, 0) },
+                // SAFETY: as above.
+                "lsetxattr" => unsafe { libc::lsetxattr(c.as_ptr(), name.as_ptr(), value, 1, 0) },
+                // SAFETY: fd is open; the name and value as above.
+                _ => unsafe { libc::fsetxattr(fd, name.as_ptr(), value, 1, 0) },
+            };
+            put(&format!("label:{path}:{call}"), &libc_errno(rc).to_string());
+        }
+    }
+}
+
+/// `bpfilter-call` (#144, ADR-045 D5): one unfiltered
+/// `getsockopt(udp, IPPROTO_TCP, 64)`, the first bpfilter option, as
+/// `errno=<n>` (0 on success). A UDP socket hands every level but
+/// `SOL_SOCKET` to `ip_getsockopt`; on a kernel built without
+/// `CONFIG_BPFILTER_UMH` its bpfilter branch is not compiled in and
+/// `do_ip_getsockopt` answers EOPNOTSUPP for a level other than `SOL_IP`
+/// (6.1 `net/ipv4/ip_sockglue.c:1560`). Run on the host only, never where
+/// the kernel has bpfilter: there the call would load the module.
+fn bpfilter_call() {
+    // SAFETY: socket takes plain integers.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        fail(
+            3,
+            &format!("socket(AF_INET, SOCK_DGRAM): errno {}", errno()),
+        );
+    }
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: buf and len are valid for the call's duration.
+    let rc =
+        unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, 64, buf.as_mut_ptr().cast(), &mut len) };
+    let e = libc_errno(rc);
+    // SAFETY: fd was opened above and nothing else owns it.
+    unsafe { libc::close(fd) };
+    put("errno", &e.to_string());
 }
 
 /// The ceiling forms: `(id, nr)`. 472 is the first number above the

@@ -1,0 +1,7 @@
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-json#0.0.0","manifest_path":"/w/crates/boneli-json/Cargo.toml","target":{"kind":["lib"],"name":"boneli_json"},"profile":{"test":false},"executable":null}
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-sys#0.0.0","manifest_path":"/w/crates/boneli-sys/Cargo.toml","target":{"kind":["lib"],"name":"boneli_sys"},"profile":{"test":false},"executable":null}
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-sys#0.0.0","manifest_path":"/w/crates/boneli-sys/Cargo.toml","target":{"kind":["test"],"name":"boneli_sys_tests"},"profile":{"test":true},"executable":"/w/target/debug/deps/boneli_sys_tests-2b"}
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-sys#0.0.0","manifest_path":"/w/crates/boneli-sys/Cargo.toml","target":{"kind":["test"],"name":"exit_main_thread"},"profile":{"test":true},"executable":"/w/target/debug/deps/exit_main_thread-3c"}
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-sys#0.0.0","manifest_path":"/w/crates/boneli-sys/Cargo.toml","target":{"kind":["lib"],"name":"boneli_sys"},"profile":{"test":true},"executable":"/w/target/debug/deps/boneli_sys-1a"}
+{"reason":"build-finished","success":true}
+{"reason":"compiler-artifact","package_id":"path+file:///w/crates/boneli-sys#0.0.0","manifest_path":"/w/crates/boneli-sys/Cargo.toml","target":{"kind":["lib"],"name":"boneli_sys"},"profile":{"test":true},"executable":"/w/target/debug/build/boneli-sys/5e/out/boneli_sys-5e"}
