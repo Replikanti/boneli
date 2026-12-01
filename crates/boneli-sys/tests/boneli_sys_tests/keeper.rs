@@ -389,18 +389,128 @@ fn root_with_cgroup(fixture: &Fixture) -> Root {
     fixture.root_with(vec![fixture.layer.clone()], mounts)
 }
 
-/// The buffered writers of the cost report: 16 MiB each, `never` mode.
-const COST_WRITE: &str = "16777216";
+/// What each buffered writer of the cost report writes: 16 MiB, `never`
+/// mode.
+const COST_WRITE: u64 = 16 << 20;
+
+/// Where the writers write: the fixture's tmpfs `/tmp`, where the final
+/// `fdatasync` has nothing to wait for. On btrfs, where it was measured, a
+/// synced file on the host file system waits for any commit some cgroup's
+/// `io.max` holds, for as long as that limit takes (#157).
+const COST_FILE: &str = "/tmp/cost";
+
+// The file fits the tmpfs it is written to.
+const _: () = assert!(COST_WRITE <= crate::support::rootfs::TMP_SIZE);
 
 /// How long the cost report watches the keepers per count.
 const COST_WINDOW: Duration = Duration::from_secs(3);
 
-/// Runs `n` buffered writers, each in its own cgroup, for [`COST_WINDOW`]
-/// and returns each keeper's report at its end and how many writers
-/// exited 0.
-fn cost_window(n: usize) -> (Vec<KeeperReport>, usize) {
+/// The largest `wbytes=` of any line of an `io.stat` text, 0 without one.
+/// Stacked devices (dm and the disk below it) count the same bytes once
+/// each, so lines are not added up. A `wbytes=` that is no count panics
+/// with the line quoted.
+fn highest_wbytes(io_stat: &str) -> u64 {
+    io_stat
+        .lines()
+        .flat_map(|line| line.split_whitespace().map(move |field| (line, field)))
+        .filter_map(|(line, field)| Some((line, field.strip_prefix("wbytes=")?)))
+        .map(|(line, count)| {
+            Some(count)
+                .filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or_else(|| panic!("no wbytes in io.stat line {line:?}"))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// [`highest_wbytes`] of the cgroup's own `io.stat`. The write limit test
+/// asserts it on a cgroup known to write to a disk, so a read that finds
+/// no bytes fails there.
+pub fn highest_wbytes_of(cg: &Cgroup) -> u64 {
+    highest_wbytes(&cgroup::read(cg, "io.stat"))
+}
+
+/// Whether a writer whose cgroup wrote `wbytes` to a disk left its file
+/// off it: a file on one disk is incompressible and synced, so it costs
+/// at least [`COST_WRITE`] on that disk's line. A file system that stripes
+/// its data over several disks itself (btrfs raid0) splits the bytes over
+/// their lines, and there a file on it can pass as off it.
+fn stayed_off_disk(wbytes: u64) -> bool {
+    wbytes < COST_WRITE
+}
+
+#[test]
+fn highest_wbytes_without_devices_is_zero() {
+    for stat in [
+        "",
+        "\n",
+        "251:0 \n",
+        "251:0 \n259:0 \n",
+        "251:0 rbytes=4096 rios=1\n259:0\n",
+    ] {
+        assert_eq!(highest_wbytes(stat), 0, "{stat:?}");
+    }
+}
+
+#[test]
+fn highest_wbytes_takes_the_highest_line() {
+    let line = |dev: &str, wbytes: u64| {
+        format!("{dev} rbytes=0 wbytes={wbytes} rios=0 wios=1 dbytes=0 dios=0")
+    };
+    let (high, low) = (line("251:0", 8192), line("259:0", 4096));
+    let cases = [
+        format!("{high}\n{low}\n"),
+        format!("{high}\n{low}"),
+        format!("{low}\n{high}\n"),
+        format!("{low}\n{high}"),
+        format!("252:0 \n{high}\n{high}\n253:0 \n"),
+    ];
+    for stat in cases {
+        assert_eq!(highest_wbytes(&stat), 8192, "{stat:?}");
+    }
+    let max = line("259:0", u64::MAX);
+    assert_eq!(highest_wbytes(&format!("{high}\n{max}\n")), u64::MAX);
+}
+
+#[test]
+fn highest_wbytes_reads_only_wbytes() {
+    let stat =
+        "259:0 rbytes=999999 wbytes=4096 rios=999999 wios=999999 dbytes=999999 dios=999999\n";
+    assert_eq!(highest_wbytes(stat), 4096);
+    // Any field order, and no field that only ends in the name.
+    let stat = "259:0 dbytes=999999 xwbytes=999999 wios=999999 wbytes=4096 rbytes=999999\n";
+    assert_eq!(highest_wbytes(stat), 4096);
+}
+
+#[test]
+fn highest_wbytes_rejects_a_malformed_count() {
+    for count in ["", "x", "-1", "+1", "1x", "18446744073709551616"] {
+        let line = format!("259:0 rbytes=0 wbytes={count} rios=0");
+        let stat = format!("251:0 rbytes=0 wbytes=7 rios=0\n{line}\n");
+        let panic = std::panic::catch_unwind(|| highest_wbytes(&stat))
+            .expect_err(&format!("{stat:?} was read"));
+        let message = panic.downcast_ref::<String>().expect("a panic message");
+        assert!(message.contains(&format!("{line:?}")), "{message}");
+    }
+}
+
+#[test]
+fn stayed_off_disk_boundary() {
+    assert!(stayed_off_disk(0));
+    assert!(stayed_off_disk(16_777_215));
+    assert!(!stayed_off_disk(16_777_216));
+}
+
+/// Runs `n` buffered writers, each in its own cgroup, watches the keepers
+/// for [`COST_WINDOW`] and returns each keeper's report at its end, how
+/// many writers exited 0 and the [`highest_wbytes_of`] each of their
+/// cgroups. A writer writes [`COST_WRITE`] to [`COST_FILE`] and exits, so
+/// the writers run only at the start of the window.
+fn cost_window(n: usize) -> (Vec<KeeperReport>, usize, Vec<u64>) {
     let fixtures: Vec<Fixture> = (0..n).map(|_| Fixture::new("keeper-cost")).collect();
     let cgs: Vec<Cgroup> = (0..n).map(|_| cgroup::sandbox("keeper-cost")).collect();
+    let size = COST_WRITE.to_string();
     let start = Instant::now();
     let mut children = Vec::new();
     for (f, cg) in fixtures.iter().zip(&cgs) {
@@ -412,8 +522,8 @@ fn cost_window(n: usize) -> (Vec<KeeperReport>, usize) {
                 .collect(),
             env: [
                 (support::probe::ACTION_VAR, "io-write"),
-                ("BONELI_PROBE_FILE", "/workspace/cost"),
-                ("BONELI_PROBE_SIZE", COST_WRITE),
+                ("BONELI_PROBE_FILE", COST_FILE),
+                ("BONELI_PROBE_SIZE", &size),
                 ("BONELI_PROBE_DIRECT", "never"),
             ]
             .iter()
@@ -440,17 +550,19 @@ fn cost_window(n: usize) -> (Vec<KeeperReport>, usize) {
         .count();
     std::thread::sleep(COST_WINDOW.saturating_sub(start.elapsed()));
     let reports = cgs.iter().map(Cgroup::stats_keeper).collect();
+    let wbytes = cgs.iter().map(highest_wbytes_of).collect();
     for cg in cgs {
         cg.destroy().expect("destroy");
     }
     drop(fixtures);
-    (reports, ok)
+    (reports, ok, wbytes)
 }
 
 #[test]
 #[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids); cost report"]
 fn keeper_cost_report() {
-    // Each keeper's CPU per read with 1 and 8 sandboxes writing. The CPU
+    // Each keeper's CPU per read with 1 and 8 sandboxes, whose writers run
+    // only at the start of the window (`cost_window`). The CPU
     // is the keeper thread's whole CPU time, so its wake-ups count; CPU
     // time, not wall time, because a busy runner stretches wall time by
     // preemption, not the CPU a read takes. The bound is a tenth of the
@@ -458,8 +570,16 @@ fn keeper_cost_report() {
     let _alone = support::exclusive();
     let bound = STATS_KEEPER_PERIOD / 10;
     for n in [1, 8] {
-        let (reports, ok) = cost_window(n);
+        let (reports, ok, wbytes) = cost_window(n);
         assert_eq!(ok, n, "a writer failed");
+        assert_eq!(wbytes.len(), n, "a writer's io.stat was not read");
+        for wbytes in wbytes {
+            assert!(
+                stayed_off_disk(wbytes),
+                "a writer's cgroup wrote {wbytes} bytes to a disk, its {COST_WRITE} bytes to \
+                 {COST_FILE} belong on a tmpfs"
+            );
+        }
         let mut per_read_max = Duration::ZERO;
         let mut cpu_total = Duration::ZERO;
         let mut late = 0;
