@@ -1749,8 +1749,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 154,
-   "note": "round 2: run 2 of 3 found 5 (device nodes of Mount::Dev writable on 6.1 + glue tests), being fixed; then QA recheck and reviewer run 3 of 3",
-   "updated_at": "2026-12-01T02:09:08+00:00",
+   "note": "round 2 fixed (143c6df, CI green); reviewer run 3 of 3 + QA recheck running",
+   "updated_at": "2026-12-01T03:40:41+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T03:45:51+00:00",
-   "issue": 45,
-   "from": "pr-review",
-   "to": "done",
-   "by": "909fb540",
-   "note": null
-  },
   {
    "at": "2026-11-28T03:45:53+00:00",
    "issue": 144,
@@ -2334,6 +2326,14 @@
    "to": "plan-review",
    "by": "1e5b8ccb",
    "note": null
+  },
+  {
+   "at": "2026-12-01T03:40:41+00:00",
+   "issue": 144,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "1429a1ef",
+   "note": "round 2 fixed (143c6df, CI green); reviewer run 3 of 3 + QA recheck running"
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T02:27:46+00:00",
+ "updated_at": "2026-12-01T03:40:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
