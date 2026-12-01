@@ -1989,7 +1989,7 @@
    "title": "boneli-sys: failed_spawn_leaves_no_cgroup_process can see a populated cgroup after the child was reaped",
    "epic": null,
    "order": 77,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "fca723df",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1998,7 +1998,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-01T23:07:19+00:00",
+   "updated_at": "2026-12-01T23:15:16+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2010,14 +2010,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:15:08+00:00",
-   "issue": 8,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PRs 1-4 + #158 merged; PR 5 of 7 = #160 in QA + review"
-  },
   {
    "at": "2026-12-01T00:17:31+00:00",
    "issue": 161,
@@ -2409,6 +2401,14 @@
    "to": "claimed",
    "by": "fca723df",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-01T23:15:16+00:00",
+   "issue": 173,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "fca723df",
+   "note": null
   }
  ],
  "open": [
@@ -2439,7 +2439,7 @@
   173
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:07:56+00:00",
+ "updated_at": "2026-12-01T23:15:16+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
