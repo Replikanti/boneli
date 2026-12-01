@@ -266,3 +266,28 @@ fn resolves_and_rejects_target_dirs() {
         );
     }
 }
+
+#[test]
+fn block_waits_for_the_user_manager() {
+    // Step 3 waits for the socket `systemd-run --user --scope` connects to,
+    // the user manager's own, not for the D-Bus user bus: hosts without
+    // dbus-user-session (Debian's cloud images) never get `bus` (#144 F1).
+    let text = block(&claude_md());
+    let waits: Vec<&str> = text.lines().filter(|l| l.contains("until [ -S ")).collect();
+    assert_eq!(waits.len(), 1, "one socket wait in the block: {waits:?}");
+    assert!(
+        waits[0].contains(r#"until [ -S "/run/user/$(id -u "$RUN_USER")/systemd/private" ]"#),
+        "the wait is not for the user manager's socket: {}",
+        waits[0]
+    );
+    assert!(
+        text.contains(r#"[ "$i" -le 30 ] || { echo "host-setup: no user manager socket after 30 s" >&2; exit 1; }"#),
+        "the 30-try bound or its message changed"
+    );
+    for line in text.lines() {
+        assert!(
+            !line.contains("/bus\"") && !line.contains("/bus ") && !line.ends_with("/bus"),
+            "the block names a D-Bus socket path: {line}"
+        );
+    }
+}

@@ -1199,6 +1199,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The host tests run on the kernel floor (#144, ADR-045): the workflow
+  `floor` boots Debian 12's cloud image (Linux 6.1) under QEMU with KVM on
+  PRs that touch its inputs, weekly and on dispatch, and runs every
+  boneli-sys host test inside. The image is pinned by SHA-512 and its
+  kernel files are checked against Debian's signed archive on every run.
+  New: `tools/floor-vm.sh`, `tools/floor-guest.sh`, `tools/test-floor.sh`
+  and `tools/host-features.sh`, which ci.yml's `sandbox` job runs too.
+  What 6.1 showed: the host-setup block waits for the user manager's
+  `systemd/private` socket, since a host without `dbus-user-session` never
+  gets the D-Bus one; the host tests' `bpf` form is a map lookup on a bad
+  descriptor; the `statmount` and `listmount` forms accept a kernel
+  without `NS_GET_MNTNS_ID` (before 6.11); and setting
+  or removing a `security.*` attribute is held to the host's own
+  unfiltered answer, since the BPF LSM before 6.11 makes the kernel skip
+  the capability check, so that a sandboxed process can plant or drop such
+  a label on a file of any owner in a directory bound writable there (a
+  residual, ADR-045 D7, stated on `Mount::Bind`). `Mount::Dev` binds its
+  six device nodes read-only, so a sandbox cannot change the attributes or
+  times of the host's nodes; using them is unchanged.
 - The kernel floor is Linux 6.1 (was 5.19), ADR-044, amending ADR-007 D3:
   `Features::probe` refuses a kernel whose cgroup has the pids
   controller's `pids.max` but not `pids.peak` (added in 6.1) with the new
