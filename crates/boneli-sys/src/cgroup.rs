@@ -1395,12 +1395,13 @@ mod tests {
 
     /// A hierarchy for the walk, level 0 first; the `..` of the last level
     /// is itself, and more than 100 steps are a loop. A directory holds the
-    /// level below it unless `stranger` names it. Mount 30 is the whole
-    /// hierarchy.
+    /// level below it unless `stranger` names it; the `..` of `stuck` cannot
+    /// be opened.
     struct FakeTree {
         levels: Vec<(LevelId, std::result::Result<Option<&'static str>, i32>)>,
         steps: std::cell::Cell<usize>,
         stranger: Option<usize>,
+        stuck: Option<usize>,
     }
 
     struct FakeLevel<'a> {
@@ -1425,6 +1426,12 @@ mod tests {
             let steps = self.tree.steps.get() + 1;
             assert!(steps <= 100, "the walk does not end");
             self.tree.steps.set(steps);
+            if self.tree.stuck == Some(self.at) {
+                return Err(Error::Sys {
+                    call: "openat(..)",
+                    errno: libc::EACCES,
+                });
+            }
             Ok(FakeLevel {
                 tree: self.tree,
                 at: (self.at + 1).min(self.tree.levels.len() - 1),
@@ -1467,6 +1474,7 @@ mod tests {
             levels: levels.to_vec(),
             steps: std::cell::Cell::new(0),
             stranger,
+            stuck: None,
         };
         let start = FakeLevel { tree: &tree, at: 0 };
         let result = walk_io_limits(start, Path::new("/cg/a/b"), mounts);
@@ -1498,6 +1506,38 @@ mod tests {
             "/..//deleted",
         ] {
             assert!(!whole_root(part.as_bytes()), "{part:?}");
+        }
+    }
+
+    /// A `..` that cannot be opened is an error with its level, never the
+    /// end of the walk.
+    #[test]
+    fn io_limit_walk_stuck() {
+        let cg = |ino| (level(true, 30, ino), Ok(Some("")));
+        for at in 0..2 {
+            let tree = FakeTree {
+                levels: vec![cg(3), cg(2), cg(1), (level(false, 29, 9), Ok(None))],
+                steps: std::cell::Cell::new(0),
+                stranger: None,
+                stuck: Some(at),
+            };
+            let start = FakeLevel { tree: &tree, at: 0 };
+            match walk_io_limits(start, Path::new("/cg/a/b"), &[mount(30, "/")]) {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, Path::new(["/cg/a/b", "/cg/a"][at]));
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::Sys {
+                                call: "openat(..)",
+                                ..
+                            }
+                        ),
+                        "{error:?}"
+                    );
+                }
+                other => panic!("level {at}: {other:?}"),
+            }
         }
     }
 
