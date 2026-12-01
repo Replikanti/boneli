@@ -208,7 +208,7 @@ rule.
   overlay, whose root is an inode of its own: both are refused (measured).
   Nothing in production calls `spawn` with one layer, and a pod's root
   always has at least two, the pod's own on top: a requirement on part 6
-  of #8, pinned there by a test.
+  of #8, to be pinned there by a test.
 
 ## Alternatives considered
 

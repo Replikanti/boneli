@@ -1593,7 +1593,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   attempt whose connection and handshake used the deadline up is repeated
   with twice the deadline, up to 6 attempts.
 - `boneli-sys` (an extra part of #8, ADR-047): a program is never the
-  runner's own binary. The child puts every program, through `spawn` and
+  runner's own binary (known limits in the ADR: a root of exactly one
+  layer that holds it; a host interpreter of a binfmt_misc entry with the
+  flag `F` still runs). The child puts every program, through `spawn` and
   `Anchor::exec`, into a Landlock domain that allows execution, and renames
   and links into another directory, beneath its root only
   (`Step::ExecDomain`, `exec-domain`); any failure fails the spawn. Until
