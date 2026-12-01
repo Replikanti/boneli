@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 160,
-   "note": "PR 5 of 7 = #160: run 2 findings fixed, main (#154) merged in (e7d1229); QA recheck + review run 3 of 3 running",
-   "updated_at": "2026-12-01T05:52:17+00:00",
+   "note": "PR 5 of 7 = #160: review capped (3 of 3); finding 1 being fixed, then targeted check; findings 2-4 -> STOP 2 as part 6 follow-ups; QA recheck of e7d1229 running",
+   "updated_at": "2026-12-01T06:00:40+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1936,14 +1936,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-28T12:02:10+00:00",
-   "issue": 149,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "a0b0e5e8",
-   "note": null
-  },
-  {
    "at": "2026-11-28T15:25:07+00:00",
    "issue": 8,
    "from": "pr-review",
@@ -2334,6 +2326,14 @@
    "to": "done",
    "by": "802731bd",
    "note": null
+  },
+  {
+   "at": "2026-12-01T06:00:40+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 5 of 7 = #160: review capped (3 of 3); finding 1 being fixed, then targeted check; findings 2-4 -> STOP 2 as part 6 follow-ups; QA recheck of e7d1229 running"
   }
  ],
  "open": [
@@ -2364,7 +2364,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T05:58:23+00:00",
+ "updated_at": "2026-12-01T06:00:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
