@@ -403,9 +403,9 @@
    "order": 7,
    "state": "pr-review",
    "owner": "9c692a2a",
-   "pr": 172,
-   "note": "PR 6 of 7 (#169) fixed after round 1 (2e863d0, CI green), waits for #172 (Landlock exec domain, extra part before it), which is in QA and review run 1",
-   "updated_at": "2026-12-01T22:52:53+00:00",
+   "pr": 169,
+   "note": "PRs 1-5 + extra #172 (ADR-047 exec domain) merged; PR 6 of 7 (#169) being rebased over #170 and #172, then QA recheck and review run 2 of 3",
+   "updated_at": "2026-12-01T23:48:11+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2011,14 +2011,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T00:17:31+00:00",
-   "issue": 161,
-   "from": "ready",
-   "to": "claimed",
-   "by": "af37c023",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-01T00:18:16+00:00",
    "issue": 157,
    "from": "plan-review",
@@ -2409,6 +2401,14 @@
    "to": "pr-review",
    "by": "1e5b8ccb",
    "note": "PR 2 of 2"
+  },
+  {
+   "at": "2026-12-01T23:48:11+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PRs 1-5 + extra #172 (ADR-047 exec domain) merged; PR 6 of 7 (#169) being rebased over #170 and #172, then QA recheck and review run 2 of 3"
   }
  ],
  "open": [
@@ -2439,7 +2439,7 @@
   173
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:44:26+00:00",
+ "updated_at": "2026-12-01T23:48:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
