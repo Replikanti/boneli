@@ -1938,7 +1938,7 @@
    "title": "boneli-https: two stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback) flake under a loaded host",
    "epic": null,
    "order": 75,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "5508e62c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1947,7 +1947,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-01T11:01:52+00:00",
+   "updated_at": "2026-12-01T16:45:39+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -1985,14 +1985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T20:58:19+00:00",
-   "issue": 155,
-   "from": "ready",
-   "to": "claimed",
-   "by": "802731bd",
-   "note": "dispatched"
-  },
   {
    "at": "2026-11-30T21:32:19+00:00",
    "issue": 151,
@@ -2384,6 +2376,14 @@
    "to": "implementing",
    "by": "9c692a2a",
    "note": "PRs 1-5 merged (#146 #147 #150 #153 #160, plus #158); PR 6 of 7 (the adapter) in progress"
+  },
+  {
+   "at": "2026-12-01T16:45:39+00:00",
+   "issue": 166,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "5508e62c",
+   "note": null
   }
  ],
  "open": [
@@ -2413,7 +2413,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T16:41:26+00:00",
+ "updated_at": "2026-12-01T16:45:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
