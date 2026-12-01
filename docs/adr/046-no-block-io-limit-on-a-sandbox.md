@@ -166,14 +166,31 @@ needs read permission on a directory. systemd's `ReadWritePaths=` on a
 cgroup makes such an edge (a bind of the cgroup onto itself), and there the
 walk goes on.
 
+The last level must be the root of its mount (`STATX_ATTR_MOUNT_ROOT`, Linux
+5.8, taken as missing where the kernel does not report it), else the result
+is `Error::IoLimitUnknown`. Every end above is one, unless something was
+mounted over an ancestor after the parent was opened: then `..` of the held
+descriptor leads into that mount, and the rest of the ancestry is hidden
+(review of this PR, round 2).
+
 **A mount that shows only a part of the hierarchy** hides the cgroups above
 that part (found by the review: a bind of `top/sub` was accepted under a
 limit on `top`). The last mount of the walk must therefore be whole: its
-root field in mountinfo is `/`, or only `..` components, which is how a
-mount made outside the reader's cgroup namespace shows. Any other root, or a
-mount that is not in mountinfo, is `Error::PartialCgroupMount { path, root
-}`. The kernel prints the root relative to the reader's cgroup namespace, so
-this says what is whole for the reader, not more (D6).
+root field in mountinfo is `/`, the root of the reader's cgroup namespace,
+or it is only `..` components, which is how a mount made outside that
+namespace shows, and the directory is the real root of the hierarchy, the
+one cgroup without a `cgroup.events`. Any other root, or a mount that is not
+in mountinfo, is `Error::PartialCgroupMount { path, root }`. The kernel
+prints the root relative to the reader's cgroup namespace, so `/` says what
+is whole for the reader, not more (D6).
+
+The `/../..` forms in the table are the host's own mount at
+`/sys/fs/cgroup`, so the real root: no setup in it is refused (by reading;
+in the podman and docker rows the directory was seen to have no `io.max`,
+which only the root lacks). A namespace made inside a container with a
+private one (`unshare -C` or bwrap there) shows the container's mount as
+`/..`, and it is not the real root: refused (by reading), because the
+container's ancestors are on no mount there either.
 
 That no ordinary host is refused was checked on one host (Linux 7.2.10,
 2026-12-01) by reading mountinfo inside each setup:
@@ -276,17 +293,14 @@ blamed the keeper (review of this PR).
 - A limit set on an ancestor while a sandbox runs holds that sandbox; the
   next `create` refuses.
 - An ancestor outside the runner's cgroup namespace that its mount does not
-  show. Blind are exactly the setups whose mount root is the namespace's
-  root (`/` inside the namespace): a container with a private cgroup
-  namespace, `ProtectControlGroups=private`, a cgroup2 mounted inside a
-  namespace. What is above the namespace's root there (the unit, pod or
+  show. Blind are exactly the mounts whose root is the namespace's root and
+  so shows as `/`: in a container with a private cgroup namespace, under
+  `ProtectControlGroups=private`, any cgroup2 mounted inside a namespace,
+  and a bind of the namespace's root cgroup. What is above the namespace's root there (the unit, pod or
   slice the container sits in) is not seen. The limit a container engine
   sets on the container itself is on the namespace's root, which is read:
   `io.max` is there in podman's and docker's private namespaces (measured),
   and it is a limited container's own (review of this PR, podman with crun).
-- A bind of a part of the hierarchy whose root is the reader's namespace
-  root, or above it, shows as `/` or `/..` and counts as whole. It hides
-  what is above it like the namespace does.
 - A cgroup that is no ancestor of the sandboxes, such as the `leaf` the
   runner's own processes sit in, is not looked at. A limit there holds the
   runner's IO, not a sandbox's.

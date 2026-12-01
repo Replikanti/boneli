@@ -341,6 +341,8 @@ struct LevelId {
     mount: u64,
     /// Its inode.
     ino: u64,
+    /// The kernel says that it is the root of that mount.
+    mount_root: bool,
 }
 
 /// One directory of the walk from a cgroup to the root of its mount.
@@ -352,6 +354,15 @@ trait IoLevel: Sized {
     fn up(&self) -> Result<Self>;
     /// Whether it has an entry with inode `ino`.
     fn holds(&self, ino: u64) -> Result<bool>;
+    /// Whether it has a `cgroup.events`, which every cgroup has but the
+    /// root of the hierarchy.
+    fn has_events(&self) -> Result<bool>;
+}
+
+/// The `STATX_ATTR_MOUNT_ROOT` of a statx answer, only where the kernel and
+/// the file system say that they report it.
+fn mount_root(attributes: u64, reported: u64) -> bool {
+    attributes & reported & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
 }
 
 impl IoLevel for OwnedFd {
@@ -389,6 +400,7 @@ impl IoLevel for OwnedFd {
             cgroup2: fs.f_type as u64 == libc::CGROUP2_SUPER_MAGIC as u64,
             mount: stx.stx_mnt_id,
             ino: stx.stx_ino,
+            mount_root: mount_root(stx.stx_attributes, stx.stx_attributes_mask),
         })
     }
 
@@ -440,6 +452,17 @@ impl IoLevel for OwnedFd {
         }
         Ok(false)
     }
+
+    fn has_events(&self) -> Result<bool> {
+        match open_file(self, "cgroup.events", libc::O_PATH) {
+            Ok(_) => Ok(true),
+            Err(Error::CgroupFile {
+                errno: libc::ENOENT,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Whether `here` is the last level: its `..` leaves cgroup2 (the root of
@@ -450,16 +473,11 @@ fn is_top(here: LevelId, up: LevelId) -> bool {
     !up.cgroup2 || here == up
 }
 
-/// Whether a mountinfo root field is that of a mount with nothing left out
-/// above it: `/`, the root of the reader's cgroup namespace, or a cgroup
-/// above that (`/..`, `/../..`), as the host's mount shows inside a
-/// namespace. Any other root is a part of the hierarchy whose ancestors the
-/// walk cannot reach.
-fn whole_root(root: &[u8]) -> bool {
-    root == b"/"
-        || root
-            .strip_prefix(b"/")
-            .is_some_and(|r| r.split(|&b| b == b'/').all(|c| c == b".."))
+/// Whether a mountinfo root field is that of a cgroup above the reader's
+/// cgroup namespace: `/..`, `/../..`, as the host's mount shows inside one.
+fn above_namespace(root: &[u8]) -> bool {
+    root.strip_prefix(b"/")
+        .is_some_and(|r| r.split(|&b| b == b'/').all(|c| c == b".."))
 }
 
 /// The path `levels` above `path`, for a message: without the last
@@ -517,10 +535,23 @@ fn walk_io_limits<L: IoLevel>(start: L, path: &Path, mounts: &[MountEntry]) -> R
                 && up_id.ino != id.ino
                 && !up.holds(id.ino).map_err(unknown(levels))?);
         if ends {
-            // Nothing may be left out above it.
-            let whole = mounts
-                .iter()
-                .any(|m| m.mount_id == id.mount && whole_root(&m.root));
+            // Short of its mount's root, something mounted over an ancestor
+            // since the cgroup was opened hides the rest.
+            if !id.mount_root {
+                return Err(unknown(levels)(Error::Sys {
+                    call: "reaching the root of the cgroup's mount",
+                    errno: libc::EXDEV,
+                }));
+            }
+            // Nothing may be left out above it: the root of the namespace,
+            // or the real root of the hierarchy, which the mount of a host
+            // is inside one. Any other root is a part of the hierarchy.
+            let root = mounts.iter().find(|m| m.mount_id == id.mount);
+            let whole = match root.map(|m| m.root.as_slice()) {
+                Some(b"/") => true,
+                Some(r) if above_namespace(r) => !here.has_events().map_err(unknown(levels))?,
+                _ => false,
+            };
             return if whole {
                 Ok(())
             } else {
@@ -539,7 +570,8 @@ fn walk_io_limits<L: IoLevel>(start: L, path: &Path, mounts: &[MountEntry]) -> R
 /// never as no limit, and a mount that shows only a part of the hierarchy
 /// with [`Error::PartialCgroupMount`]. The walk goes through `..` of held
 /// descriptors, so no directory is checked under one name and used under
-/// another.
+/// another; where a later mount covers an ancestor, the walk ends short of
+/// its mount's root and fails.
 fn check_no_io_limit(dir: &OwnedFd, path: &Path, mountinfo: &[u8]) -> Result<()> {
     let start = dir.try_clone().map_err(|e| Error::Sys {
         call: "fcntl(F_DUPFD_CLOEXEC)",
@@ -1402,6 +1434,7 @@ mod tests {
         steps: std::cell::Cell<usize>,
         stranger: Option<usize>,
         stuck: Option<usize>,
+        events: Result<bool>,
     }
 
     struct FakeLevel<'a> {
@@ -1441,6 +1474,15 @@ mod tests {
             let below = self.tree.levels[self.at - 1].0;
             Ok(below.ino == ino && self.tree.stranger != Some(self.at))
         }
+        fn has_events(&self) -> Result<bool> {
+            match &self.tree.events {
+                Ok(events) => Ok(*events),
+                Err(_) => Err(Error::CgroupFile {
+                    file: "cgroup.events",
+                    errno: libc::EACCES,
+                }),
+            }
+        }
     }
 
     fn level(cgroup2: bool, mount: u64, ino: u64) -> LevelId {
@@ -1448,6 +1490,7 @@ mod tests {
             cgroup2,
             mount,
             ino,
+            mount_root: true,
         }
     }
 
@@ -1470,11 +1513,22 @@ mod tests {
         stranger: Option<usize>,
         mounts: &[MountEntry],
     ) -> (Result<()>, usize) {
+        walk_with(levels, stranger, mounts, Ok(false))
+    }
+
+    /// [`walk_on`] with what [`IoLevel::has_events`] says.
+    fn walk_with(
+        levels: &FakeLevels,
+        stranger: Option<usize>,
+        mounts: &[MountEntry],
+        events: Result<bool>,
+    ) -> (Result<()>, usize) {
         let tree = FakeTree {
             levels: levels.to_vec(),
             steps: std::cell::Cell::new(0),
             stranger,
             stuck: None,
+            events,
         };
         let start = FakeLevel { tree: &tree, at: 0 };
         let result = walk_io_limits(start, Path::new("/cg/a/b"), mounts);
@@ -1487,12 +1541,13 @@ mod tests {
     }
 
     #[test]
-    fn whole_root_forms() {
-        for whole in ["/", "/..", "/../..", "/../../.."] {
-            assert!(whole_root(whole.as_bytes()), "{whole}");
+    fn above_namespace_forms() {
+        for above in ["/..", "/../..", "/../../.."] {
+            assert!(above_namespace(above.as_bytes()), "{above}");
         }
         for part in [
             "",
+            "/",
             "..",
             "/a",
             "/..a",
@@ -1505,8 +1560,60 @@ mod tests {
             "/a//deleted",
             "/..//deleted",
         ] {
-            assert!(!whole_root(part.as_bytes()), "{part:?}");
+            assert!(!above_namespace(part.as_bytes()), "{part:?}");
         }
+    }
+
+    #[test]
+    fn mount_root_attribute_forms() {
+        let root = libc::STATX_ATTR_MOUNT_ROOT as u64;
+        assert!(mount_root(root, root));
+        assert!(mount_root(u64::MAX, u64::MAX));
+        assert!(!mount_root(0, root));
+        // Not reported: no answer, whatever the bit says.
+        assert!(!mount_root(root, 0));
+        assert!(!mount_root(root, !root));
+        assert!(!mount_root(!root, root));
+    }
+
+    /// A walk that leaves cgroup2, or meets a stranger, short of its mount's
+    /// root was led there by a mount over an ancestor: never the end.
+    #[test]
+    fn io_limit_walk_covered() {
+        let cg = |m, ino, mount_root| {
+            let id = LevelId {
+                mount_root,
+                ..level(true, m, ino)
+            };
+            (id, Ok(Some("")))
+        };
+        let outside = (level(false, 29, 9), Ok(None));
+        let mounts = [mount(30, "/"), mount(31, "/")];
+        let covered = [
+            [cg(30, 3, false), cg(30, 2, false), outside],
+            [cg(30, 3, false), cg(30, 2, false), cg(31, 7, true)],
+        ];
+        for levels in &covered {
+            match walk_on(levels, Some(2), &mounts).0 {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, Path::new("/cg/a"));
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::Sys {
+                                errno: libc::EXDEV,
+                                ..
+                            }
+                        ),
+                        "{error:?}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Levels below the end need not be roots.
+        let whole = [cg(30, 3, false), cg(30, 2, true), outside];
+        assert!(walk_on(&whole, None, &mounts).0.is_ok());
     }
 
     /// A `..` that cannot be opened is an error with its level, never the
@@ -1520,6 +1627,7 @@ mod tests {
                 steps: std::cell::Cell::new(0),
                 stranger: None,
                 stuck: Some(at),
+                events: Ok(false),
             };
             let start = FakeLevel { tree: &tree, at: 0 };
             match walk_io_limits(start, Path::new("/cg/a/b"), &[mount(30, "/")]) {
@@ -1564,6 +1672,19 @@ mod tests {
             // Also where `..` is itself.
             let r = walk_on(&levels[..2], None, &[mount(31, root)]).0;
             partial(r, "/cg/a", root);
+        }
+        // Above the namespace only the root of the hierarchy is whole; the
+        // root of the namespace is, whatever it is in the hierarchy.
+        let events = |root, e| walk_with(&levels, None, &[mount(31, root)], e).0;
+        partial(events("/..", Ok(true)), "/cg/a", "/..");
+        partial(events("/../..", Ok(true)), "/cg/a", "/../..");
+        assert!(events("/", Ok(true)).is_ok());
+        for root in ["/..", "/../.."] {
+            let r = events(root, Err(Error::NotCgroup2(PathBuf::new())));
+            assert!(
+                matches!(&r, Err(Error::IoLimitUnknown { path, .. }) if path == Path::new("/cg/a")),
+                "{r:?}"
+            );
         }
         // The mount of the last level counts, and it must be known.
         partial(

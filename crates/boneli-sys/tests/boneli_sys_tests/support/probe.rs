@@ -109,6 +109,7 @@ pub fn main(action: &str) -> ! {
         "io-write" => io_write(),
         "oom-adj-spawn" => oom_adj_spawn(),
         "parent-open" => parent_open(),
+        "create-covered" => create_covered(),
         "seccomp-rows" => seccomp_rows(),
         "int80" => int80(),
         "caps" => caps(),
@@ -992,19 +993,6 @@ fn io_write() {
 /// Not sandboxed: raises this process's own `oom_score_adj` to
 /// `BONELI_PROBE_VALUE`, then starts a probe sandbox that reads its own
 /// value, and prints it as `inside`.
-/// `Parent::open` of each path of `BONELI_PROBE_FILES`, outside any sandbox
-/// (the caller's own mounts and namespaces): `open:<path>` is `ok` or the
-/// error's `Debug`.
-fn parent_open() {
-    for path in input("BONELI_PROBE_FILES").split(',') {
-        let value = match boneli_sys::Parent::open(std::path::Path::new(path)) {
-            Ok(_) => "ok".to_string(),
-            Err(e) => format!("{e:?}"),
-        };
-        put(&format!("open:{path}"), &value);
-    }
-}
-
 fn oom_adj_spawn() {
     let value = input("BONELI_PROBE_VALUE");
     if let Err(e) = std::fs::write("/proc/self/oom_score_adj", &value) {
@@ -1024,6 +1012,63 @@ fn oom_adj_spawn() {
             .get("file:/proc/self/oom_score_adj")
             .map_or("missing", |v| v.trim()),
     );
+}
+
+/// `Parent::open` of each path of `BONELI_PROBE_FILES`, outside any sandbox
+/// (the caller's own mounts and namespaces): `open:<path>` is `ok` or the
+/// error's `Debug`.
+fn parent_open() {
+    for path in input("BONELI_PROBE_FILES").split(',') {
+        let value = match boneli_sys::Parent::open(std::path::Path::new(path)) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        put(&format!("open:{path}"), &value);
+    }
+}
+
+/// `Cgroup::create` below the parent of `BONELI_PROBE_FILES`, held open
+/// while something is mounted over the cgroup above it: nothing (`clear`),
+/// a tmpfs (`tmpfs`) and the cgroup `BONELI_PROBE_FILE` (`bind`), each `ok`
+/// or the error's `Debug`. In a user and mount namespace of its own.
+fn create_covered() {
+    let path = input("BONELI_PROBE_FILES");
+    let other = input("BONELI_PROBE_FILE");
+    let path = std::path::Path::new(&path);
+    let above = path
+        .parent()
+        .unwrap_or_else(|| fail(2, "no directory above"));
+    let parent = boneli_sys::Parent::open(path).unwrap_or_else(|e| fail(3, &e.to_string()));
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let done = std::process::Command::new(program).args(args).status();
+        if !done.as_ref().is_ok_and(|s| s.success()) {
+            fail(3, &format!("{program} {args:?}: {done:?}"));
+        }
+    };
+    let limits = crate::support::cgroup::default_limits();
+    let create = |key: &str| {
+        let value = match boneli_sys::Cgroup::create(&parent, "covered", &limits) {
+            Ok(cg) => cg
+                .destroy()
+                .map_or_else(|e| format!("{e:?}"), |()| "ok".to_string()),
+            Err(e) => format!("{e:?}"),
+        };
+        put(key, &value);
+    };
+    create("clear");
+    let tmpfs = ["-t", "tmpfs", "none"].map(std::ffi::OsStr::new);
+    run("mount", &[&tmpfs[..], &[above.as_os_str()]].concat());
+    create("tmpfs");
+    run("umount", &[above.as_os_str()]);
+    let bind = [
+        std::ffi::OsStr::new("--bind"),
+        other.as_ref(),
+        above.as_os_str(),
+    ];
+    run("mount", &bind);
+    create("bind");
+    run("umount", &[above.as_os_str()]);
+    create("clear_again");
 }
 
 /// The errno of a raw syscall result: 0 when it succeeded.

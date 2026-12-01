@@ -1851,19 +1851,30 @@ fn search_only_ancestor_is_passed() {
 }
 
 /// Runs `setup` (a shell snippet over `$1`, `$2` and `$3`) in
-/// `unshare <flags>` and then the probe's `parent-open` of `paths`; returns
-/// what it printed for each.
-fn parent_open_in(flags: &str, setup: &str, args: [&Path; 3], paths: &[&Path]) -> Vec<String> {
+/// `unshare <flags>`, started in the cgroup `enter` (of the run where
+/// `None`), and then the probe's `action` with `env`.
+fn probe_in_namespaces(
+    flags: &str,
+    enter: Option<&Path>,
+    setup: &str,
+    args: [&Path; 3],
+    action: &str,
+    env: &[(&str, &str)],
+) -> support::Probe {
     // Before anything is forked: the harness moves the run's processes once.
     cgroup::parent();
-    let joined: Vec<&str> = paths.iter().map(|p| p.to_str().expect("utf-8")).collect();
     let script = format!("set -e; {setup}; exec \"$0\" --exact probe --nocapture --quiet");
-    let out = std::process::Command::new("unshare")
-        .args([flags, "sh", "-c", &script])
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "[ -z \"$0\" ] || echo $$ > \"$0/cgroup.procs\"; exec \"$@\"",
+        ])
+        .arg(enter.unwrap_or(Path::new("")))
+        .args(["unshare", flags, "sh", "-c", &script])
         .arg(std::env::current_exe().expect("current_exe"))
         .args(args)
-        .env(support::probe::ACTION_VAR, "parent-open")
-        .env("BONELI_PROBE_FILES", joined.join(","))
+        .env(support::probe::ACTION_VAR, action)
+        .envs(env.iter().copied())
         .output()
         .expect("run unshare");
     let p = support::parse_probe(support::Output {
@@ -1876,10 +1887,77 @@ fn parent_open_in(flags: &str, setup: &str, args: [&Path; 3], paths: &[&Path]) -
         denials: Default::default(),
     });
     p.assert_ok();
-    joined
+    p
+}
+
+/// [`probe_in_namespaces`] with `parent-open`: what it printed for each of
+/// `paths`.
+fn parent_open_in(
+    flags: &str,
+    enter: Option<&Path>,
+    setup: &str,
+    args: [&Path; 3],
+    paths: &[&Path],
+) -> Vec<String> {
+    let names: Vec<&str> = paths.iter().map(|p| p.to_str().expect("utf-8")).collect();
+    let joined = names.join(",");
+    let env = [("BONELI_PROBE_FILES", joined.as_str())];
+    let p = probe_in_namespaces(flags, enter, setup, args, "parent-open", &env);
+    names
         .iter()
         .map(|path| p.get(&format!("open:{path}")).to_string())
         .collect()
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount"]
+fn covered_ancestor_is_no_end() {
+    // Something mounted over an ancestor after the parent was opened leads
+    // `..` out of the hierarchy, short of the root of the cgroup's mount:
+    // create refuses, and works again once it is gone.
+    let top = SubParent::new("io-cover", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-cover-sub", &ALL_CONTROLLERS);
+    let other = SubParent::new("io-cover-other", &[]);
+    let args = [&*sub.path; 3];
+    let env = [
+        ("BONELI_PROBE_FILES", sub.path.to_str().expect("utf-8")),
+        ("BONELI_PROBE_FILE", other.path.to_str().expect("utf-8")),
+    ];
+    let p = probe_in_namespaces("-Urm", None, ":", args, "create-covered", &env);
+    assert_eq!(p.get("clear"), "ok", "{}", p.raw);
+    for key in ["tmpfs", "bind"] {
+        let text = p.get(key);
+        assert!(
+            text.starts_with("IoLimitUnknown") && text.contains("reaching the root"),
+            "{key}: {text}"
+        );
+    }
+    assert_eq!(p.get("clear_again"), "ok", "{}", p.raw);
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount"]
+fn bind_above_the_namespace_is_partial() {
+    // In a cgroup namespace rooted at top/sub/x, a bind of top/sub shows as
+    // `/..`, like the host's mount does as `/../..`; only the host's is the
+    // root of the hierarchy.
+    let top = SubParent::new("io-above", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-above-sub", &ALL_CONTROLLERS);
+    let x = SubParent::under(&sub.path, "x", &[]);
+    let tree = crate::support::rootfs::Tree::new("io-above");
+    let part = tree.dir("part");
+    let seen = parent_open_in(
+        "-UrmC",
+        Some(&x.path),
+        "mount --bind \"$1\" \"$2\"",
+        [&sub.path, &part, &part],
+        &[&part, &sub.path],
+    );
+    assert!(
+        seen[0].starts_with("PartialCgroupMount") && seen[0].contains("root: \"/..\""),
+        "{seen:?}"
+    );
+    assert_eq!(seen[1], "ok", "{seen:?}");
 }
 
 #[test]
@@ -1902,8 +1980,15 @@ fn partial_cgroup_mounts_are_refused() {
     let setup = "mount --bind \"$1\" \"$2/part\"; mount --bind \"$1\" \"$3\"; \
                  mount --rbind /sys/fs/cgroup \"$2/whole\"; mount --bind \"$1\" \"$1\"";
     let paths = [&*part, &*spot.path, &*sub.path, &*through_whole];
-    let open =
-        |flags: &str| parent_open_in(flags, setup, [&sub.path, tree.path(), &spot.path], &paths);
+    let open = |flags: &str| {
+        parent_open_in(
+            flags,
+            None,
+            setup,
+            [&sub.path, tree.path(), &spot.path],
+            &paths,
+        )
+    };
     let refused = |flags: &str, seen: &[String]| {
         let leaf = sub
             .path
