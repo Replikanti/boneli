@@ -257,6 +257,7 @@ fn program(name: &str, code: i32) -> Program {
         outside: vec![],
         copies: vec![],
         provokes: vec![],
+        ends: vec![],
     }
 }
 
@@ -272,6 +273,12 @@ fn with_arg(program: Program, arg: &str) -> Program {
 fn refused_program(name: &str, entries: Vec<Refusal>) -> Program {
     let mut program = program(name, 0);
     program.result.refusals.entries = entries;
+    program
+}
+
+/// `program`, ending with `status`.
+fn ending_with(status: ExitStatus, mut program: Program) -> Program {
+    program.result.status = status;
     program
 }
 
@@ -306,11 +313,11 @@ fn service_refusal() -> Refusal {
     Refusal {
         pid: Some(2),
         comm: Some(String::from("serve-a")),
-        ..refusal()
+        ..other_service_refusal()
     }
 }
 
-/// What the service `serve-refused b` is refused.
+/// What the service `serve-refused b` is refused, and the kind of others.
 fn other_service_refusal() -> Refusal {
     Refusal {
         row: String::from("SocketFamily"),
@@ -323,19 +330,35 @@ fn other_service_refusal() -> Refusal {
     }
 }
 
-/// What `refused-kinds` is refused: one kind twice, then another.
+/// What `refused-kinds` is refused: one kind, then another three times.
 fn kinds() -> Vec<Refusal> {
     vec![
-        Refusal {
-            count: 2,
-            comm: Some(String::from("refused-kinds")),
-            ..refusal()
-        },
         Refusal {
             comm: Some(String::from("refused-kinds")),
             ..other_service_refusal()
         },
+        Refusal {
+            count: 3,
+            comm: Some(String::from("refused-kinds")),
+            ..refusal()
+        },
     ]
+}
+
+/// What `refused-zero` is refused.
+fn zero_refusal() -> Refusal {
+    Refusal {
+        comm: Some(String::from("refused-zero")),
+        ..refusal()
+    }
+}
+
+/// What the service `serve-ending` is refused.
+fn ending_refusal() -> Refusal {
+    Refusal {
+        comm: Some(String::from("serve-ending")),
+        ..refusal()
+    }
 }
 
 /// What `refused-hang` is refused before it hangs.
@@ -347,16 +370,16 @@ fn hang_refusal() -> Refusal {
 }
 
 /// The record of `serve-refused a` after `again`: the first call's kind
-/// once more, and another.
+/// twice more, and another.
 fn after_again() -> Vec<Refusal> {
     vec![
         Refusal {
-            count: 2,
+            count: 3,
             ..service_refusal()
         },
         Refusal {
             comm: Some(String::from("serve-a")),
-            ..other_service_refusal()
+            ..refusal()
         },
     ]
 }
@@ -378,11 +401,14 @@ fn refusals(refusal: Refusal) -> Refusals {
 /// `printed`, `print-err` prints it on the error output, `serve` writes
 /// like `write` as a service, `settle` does nothing, because a scripted
 /// service has written when `start` returns, `hang` runs for 200 ms,
-/// `refused` was refused [`refusal`], `refused-kinds` [`kinds`],
+/// `refused` was refused [`refusal`] and exits 1, `refused-zero`
+/// [`zero_refusal`] and exits 0, `refused-kinds` [`kinds`] and ends by a
+/// signal,
 /// `refused-hang` [`hang_refusal`] before it runs for 200 ms,
 /// `serve-refused` with the argument `a` [`service_refusal`] and with `b`
 /// [`other_service_refusal`] as services, `settled` does nothing, as
-/// `settle`, and `again` makes `serve-refused a` be refused [`after_again`].
+/// `settle`, `again` makes `serve-refused a` be refused [`after_again`],
+/// and `end` ends the service `serve-ending`, refused [`ending_refusal`].
 pub fn sandbox_programs() -> Vec<Program> {
     vec![
         Program {
@@ -459,8 +485,20 @@ pub fn sandbox_programs() -> Vec<Program> {
             runs_ms: 200,
             ..program("hang", 0)
         },
-        refused_program("refused", vec![refusal()]),
-        refused_program("refused-kinds", kinds()),
+        ending_with(
+            ExitStatus::Code(1),
+            refused_program("refused", vec![refusal()]),
+        ),
+        refused_program("refused-zero", vec![zero_refusal()]),
+        ending_with(
+            ExitStatus::Signal(6),
+            refused_program("refused-kinds", kinds()),
+        ),
+        refused_program("serve-ending", vec![ending_refusal()]),
+        Program {
+            ends: vec![(String::from("serve-ending"), vec![])],
+            ..program("end", 0)
+        },
         Program {
             runs_ms: 200,
             ..refused_program("refused-hang", vec![hang_refusal()])
@@ -541,6 +579,8 @@ pub fn workspace() -> contract::sandbox::Workspace<MemorySandbox> {
         },
         refused: command("refused"),
         refusal: refusal(),
+        refused_zero: command("refused-zero"),
+        zero_refusal: zero_refusal(),
         refused_kinds: command("refused-kinds"),
         kinds: kinds(),
         refused_hang: command("refused-hang"),
@@ -559,6 +599,12 @@ pub fn workspace() -> contract::sandbox::Workspace<MemorySandbox> {
         ],
         again: command("again"),
         after_again: after_again(),
+        ending_service: contract::sandbox::RefusedService {
+            command: command("serve-ending"),
+            refusal: ending_refusal(),
+            settled: command("settled"),
+        },
+        end: command("end"),
     }
 }
 
@@ -1311,11 +1357,18 @@ fn vacuous_fixtures_are_violations() {
         );
     }
     type Change = fn(&mut contract::sandbox::Workspace<MemorySandbox>);
-    let commands: [Change; 6] = [
+    let commands: [Change; 13] = [
         |w| w.hang_refusal.count = 2,
         |w| w.hang_refusal.pid = None,
         |w| w.kinds.truncate(1),
-        |w| w.kinds[0].count = 1,
+        |w| w.kinds[1].count = 2,
+        |w| w.kinds.reverse(),
+        |w| w.zero_refusal.count = 2,
+        |w| w.zero_refusal.comm = None,
+        |w| w.refused = command("refused-zero"),
+        |w| w.refused_zero = command("refused"),
+        |w| w.refused_kinds = command("refused-zero"),
+        |w| w.refused_kinds = command("exit-3"),
         |w| w.kinds[1] = w.kinds[0].clone(),
         |w| w.kinds[1].count = 0,
     ];
@@ -1331,7 +1384,7 @@ fn vacuous_fixtures_are_violations() {
             k,
         );
     }
-    let services: [Change; 8] = [
+    let services: [Change; 12] = [
         |w| w.refused_services[0].refusal = w.refusal.clone(),
         |w| w.refused_services[1].refusal = w.refusal.clone(),
         |w| w.refused_services[1].refusal = w.refused_services[0].refusal.clone(),
@@ -1340,6 +1393,10 @@ fn vacuous_fixtures_are_violations() {
         |w| w.refused_services[1].command.container = w.container.name.clone(),
         |w| w.after_again = vec![w.refused_services[0].refusal.clone()],
         |w| w.after_again.clear(),
+        |w| w.after_again[0].count = 2,
+        |w| w.after_again.reverse(),
+        |w| w.ending_service.refusal.count = 2,
+        |w| w.ending_service.refusal.pid = None,
     ];
     for (k, change) in services.into_iter().enumerate() {
         let changed = || {
@@ -1919,6 +1976,53 @@ fn service_refusals_of_a_pod() {
         w.adapter.service_refusals(&id),
         Err(SandboxError::UnknownSandbox)
     );
+}
+
+/// A service that a command ends fails the pod and keeps its record; a
+/// command that names other arguments or runs in another container ends
+/// nothing.
+#[test]
+fn ended_service_keeps_its_record() {
+    use boneli_app::Sandbox;
+    let w = workspace();
+    let adapter = MemorySandbox::new(vec![
+        with_arg(refused_program("serve", vec![refusal()]), "a"),
+        Program {
+            ends: vec![(String::from("serve"), vec![String::from("a")])],
+            ..program("end", 0)
+        },
+        Program {
+            ends: vec![(String::from("serve"), vec![])],
+            ..program("end-other", 0)
+        },
+    ]);
+    let mut spec = w.spec.clone();
+    spec.containers.push(w.container.clone());
+    let id = adapter.create(&spec).expect("created");
+    let service = command_with("serve", "a");
+    adapter.start(&id, &service).expect("started");
+    let in_db = Command {
+        container: w.container.name.clone(),
+        ..command("end")
+    };
+    for misses in [&command("end-other"), &in_db] {
+        adapter.exec(&id, misses, &w.limits).expect("ran");
+    }
+    assert!(adapter.exec(&id, &command("end"), &w.limits).is_ok());
+    assert!(is_failed(&adapter.exec(
+        &id,
+        &command("end-other"),
+        &w.limits
+    )));
+    assert_eq!(
+        adapter.service_refusals(&id),
+        Ok(vec![ServiceRefusals {
+            container: app(),
+            program: String::from("serve"),
+            refusals: refusals(refusal()),
+        }])
+    );
+    assert_eq!(adapter.destroy(&id), Ok(()));
 }
 
 #[test]

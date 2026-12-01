@@ -1204,8 +1204,10 @@ pub mod sandbox {
         /// A sandbox the adapter can create: no dependency, no broker, and
         /// a workspace ([`SandboxSpec::workspace`]) with no file at or
         /// beneath [`Workspace::dependency`]. Its limits must also fit a pod
-        /// with [`Workspace::container`] added. The suite sets the phase
-        /// where a clause needs one.
+        /// with [`Workspace::container`] added, in which three services run
+        /// (both [`Workspace::refused_services`] and the first of them again
+        /// in that container) next to one command, each with every process
+        /// and byte it takes. The suite sets the phase, to any of them.
         pub spec: SandboxSpec,
         /// The limits every command runs under.
         pub limits: Limits,
@@ -1292,17 +1294,26 @@ pub mod sandbox {
         /// enough for `exit`.
         pub hang_limits: Limits,
         /// A command that makes exactly one call the sandbox refuses, and
-        /// then ends; the same in the first container and, with its
-        /// container changed, in [`Workspace::container`].
+        /// then ends with a code other than 0; the same in the first
+        /// container and, with its container changed, in
+        /// [`Workspace::container`].
         pub refused: Command,
         /// What the sandbox records of it, with nothing left out: a count
         /// of 1, and no field missing or blank.
         pub refusal: Refusal,
-        /// A command that makes calls of two kinds the sandbox refuses, one
-        /// of them more than once, and then ends.
+        /// A command that makes exactly one call the sandbox refuses, and
+        /// then ends with `Code(0)`.
+        pub refused_zero: Command,
+        /// What the sandbox records of it, as [`Workspace::refusal`].
+        pub zero_refusal: Refusal,
+        /// A command that makes calls of two kinds or more that the sandbox
+        /// refuses, one of them at least three times, and then ends by a
+        /// signal.
         pub refused_kinds: Command,
         /// What the sandbox records of it: an entry per kind, in the order
-        /// the kinds were first seen.
+        /// the kinds were first seen. That order is not the kinds'
+        /// ascending one, by row, syscall and arguments, and should be no
+        /// order the adapter could have sorted them into.
         pub kinds: Vec<Refusal>,
         /// A command that makes exactly one call the sandbox refuses and
         /// then runs as long as `hang`; the call comes well within the
@@ -1320,8 +1331,13 @@ pub mod sandbox {
         /// exits once it has.
         pub again: Command,
         /// The entries of that service's record after `again`: all of them,
-        /// the first call's included.
+        /// the first call's included, as [`Workspace::kinds`].
         pub after_again: Vec<Refusal>,
+        /// A service of the first container that ends when it is told to.
+        pub ending_service: RefusedService,
+        /// A command of the first container that makes `ending_service` end,
+        /// and exits once it has.
+        pub end: Command,
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -1779,6 +1795,23 @@ pub mod sandbox {
         Ok(spec)
     }
 
+    /// A container name `spec` does not use.
+    fn unused_container(
+        clause: &'static str,
+        spec: &SandboxSpec,
+    ) -> Result<ContainerName, Violation> {
+        (0u32..)
+            .filter_map(|k| ContainerName::parse(&format!("contract-unknown-{k}")).ok())
+            .find(|name| spec.containers.iter().all(|c| c.name != *name))
+            .ok_or_else(|| {
+                violation(
+                    PORT,
+                    clause,
+                    String::from("fixture: no container name is free"),
+                )
+            })
+    }
+
     /// A command in a container the pod does not have is refused, never
     /// run in another: an adapter that ignored the name would run a
     /// service meant for the database next to the workspace.
@@ -1816,20 +1849,7 @@ pub mod sandbox {
             )
         })?;
         export_unchanged(w, clause, &id, "after a write in the second container")?;
-        let unknown = (0u32..)
-            .filter_map(|k| ContainerName::parse(&format!("contract-unknown-{k}")).ok())
-            .find(|name| spec.containers.iter().all(|c| c.name != *name))
-            .ok_or_else(|| {
-                violation(
-                    PORT,
-                    clause,
-                    String::from("fixture: no container name is free"),
-                )
-            })?;
-        let elsewhere = Command {
-            container: unknown,
-            ..w.exit.clone()
-        };
+        let elsewhere = elsewhere(&w.exit, &unused_container(clause, &spec)?);
         expect_failed(
             clause,
             "exec in a container the pod does not have",
@@ -2083,54 +2103,93 @@ pub mod sandbox {
         (&refusal.row, &refusal.syscall, &refusal.arguments)
     }
 
-    /// Calls the sandbox refused a command come back with that command's
-    /// result, and with no other's: a refusal a caller does not see looks
-    /// like a bug of the application. The record is the command's own, so
-    /// the command after it has none, and the same command run again has
-    /// the same one. It holds every kind, each counted, whichever container
-    /// the command runs in, and also when the wall limit cut the command
-    /// off: a command that hangs because a call was refused is the one a
-    /// reader needs the record for (ADR-042, D10).
-    fn refusals_reported<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
-        let clause = "refusals-reported";
-        refusal_fixture(clause, &w.refusal)?;
-        refusal_fixture(clause, &w.hang_refusal)?;
-        for refusal in &w.kinds {
+    /// A fixture record of two kinds or more, none twice, with a kind
+    /// counted at least three times, and not in the kinds' own order, or an
+    /// adapter that sorted the kinds or capped their counts could not be
+    /// told from one that did not.
+    fn kinds_fixture(clause: &'static str, entries: &[Refusal]) -> Result<(), Violation> {
+        for refusal in entries {
             solid_refusal(clause, refusal)?;
         }
-        let kinds: BTreeSet<_> = w.kinds.iter().map(kind).collect();
+        let kinds: Vec<_> = entries.iter().map(kind).collect();
+        let distinct: BTreeSet<_> = kinds.iter().collect();
         ensure(
-            kinds.len() >= 2 && kinds.len() == w.kinds.len() && w.kinds.iter().any(|r| r.count > 1),
+            kinds.len() >= 2
+                && distinct.len() == kinds.len()
+                && entries.iter().any(|r| r.count >= 3)
+                && kinds.windows(2).any(|pair| pair[0] > pair[1]),
             PORT,
             clause,
             || {
                 format!(
-                    "fixture: the refusals {:?} are not two kinds or more, one counted more \
-                     than once",
-                    w.kinds
+                    "fixture: the refusals {entries:?} are not two kinds or more in an order \
+                     that is not ascending, one of them counted three times or more"
                 )
             },
-        )?;
-        let spec = two_containers(w, clause)?;
-        let id = create_from(w, clause, &spec)?;
-        let second = Command {
-            container: w.container.name.clone(),
-            ..w.refused.clone()
-        };
+        )
+    }
+
+    /// Calls the sandbox refused a command come back with that command's
+    /// result, and with no other's: a refusal a caller does not see looks
+    /// like a bug of the application. The record is the command's own, so
+    /// the command after it has none, and the same command run again has
+    /// the same one. It holds every kind, in the order first seen and each
+    /// counted, in every phase, whichever container the command runs in and
+    /// however it ends: with code 0, with another, by a signal, and also
+    /// when the wall limit cut it off, because a command that hangs after a
+    /// refused call is the one a reader needs the record for (ADR-042, D10).
+    fn refusals_reported<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "refusals-reported";
+        refusal_fixture(clause, &w.refusal)?;
+        refusal_fixture(clause, &w.zero_refusal)?;
+        refusal_fixture(clause, &w.hang_refusal)?;
+        kinds_fixture(clause, &w.kinds)?;
+        for phase in [Phase::Prepare, Phase::Agent, Phase::Verify] {
+            let spec = SandboxSpec {
+                phase,
+                ..two_containers(w, clause)?
+            };
+            let id = create_from(w, clause, &spec)?;
+            refusals_of(w, clause, &id)?;
+            destroy(w, clause, &id)?;
+        }
+        Ok(())
+    }
+
+    /// [`refusals_reported`] in one sandbox.
+    fn refusals_of<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+    ) -> Result<(), Violation> {
+        let second = elsewhere(&w.refused, &w.container.name);
         let several = Refusals {
             entries: w.kinds.clone(),
             complete: true,
         };
+        type Ends = fn(ExitStatus) -> bool;
+        let failing: Ends = |status| matches!(status, ExitStatus::Code(code) if code != 0);
+        let signalled: Ends = |status| matches!(status, ExitStatus::Signal(_));
+        let zero: Ends = |status| status == ExitStatus::Code(0);
+        let any: Ends = |_| true;
         let steps = [
-            (&w.refused, exactly(&w.refusal)),
-            (&w.exit, Refusals::none()),
-            (&w.refused, exactly(&w.refusal)),
-            (&w.refused_kinds, several),
-            (&second, exactly(&w.refusal)),
-            (&w.exit, Refusals::none()),
+            (&w.refused, failing, exactly(&w.refusal)),
+            (&w.exit, any, Refusals::none()),
+            (&w.refused, failing, exactly(&w.refusal)),
+            (&w.refused_kinds, signalled, several),
+            (&w.refused_zero, zero, exactly(&w.zero_refusal)),
+            (&second, failing, exactly(&w.refusal)),
+            (&w.exit, any, Refusals::none()),
         ];
-        for (k, (command, expected)) in steps.into_iter().enumerate() {
-            let got = exec(w, clause, &id, command)?.refusals;
+        for (k, (command, ends, expected)) in steps.into_iter().enumerate() {
+            let result = exec(w, clause, id, command)?;
+            ensure(ends(result.status), PORT, clause, || {
+                format!(
+                    "fixture: exec {k}, of {:?}, ended with {:?}, which is not how it is to end",
+                    command.program, result.status
+                )
+            })?;
+            let got = result.refusals;
             ensure(got == expected, PORT, clause, || {
                 format!(
                     "exec {k}, of {:?} in {:?}, reported {got:?}, expected {expected:?}",
@@ -2139,7 +2198,7 @@ pub mod sandbox {
                 )
             })?;
         }
-        let hung = w.adapter.exec(&id, &w.refused_hang, &w.hang_limits);
+        let hung = w.adapter.exec(id, &w.refused_hang, &w.hang_limits);
         ensure(
             hung.as_ref().is_ok_and(|r| {
                 r.status == ExitStatus::TimedOut && r.refusals == exactly(&w.hang_refusal)
@@ -2153,7 +2212,15 @@ pub mod sandbox {
                     w.refused_hang.program, w.hang_limits.wall_ms, w.hang_refusal
                 )
             },
-        )
+        )?;
+        // The killed command's record stays with it.
+        let got = exec(w, clause, id, &w.exit)?.refusals;
+        ensure(got == Refusals::none(), PORT, clause, || {
+            format!(
+                "exec of {:?} after a command timed out reported {got:?}, expected none",
+                w.exit.program
+            )
+        })
     }
 
     /// The records of the pod's services.
@@ -2217,7 +2284,11 @@ pub mod sandbox {
     /// by a read, and holds nothing of the commands. Another sandbox has
     /// none of them. Once its recorder stopped early, a record keeps what it
     /// held and says that it is incomplete, also after the sandbox has
-    /// failed for it, if the adapter fails it (ADR-042, D10).
+    /// failed for it, if the adapter fails it; the record of a service that
+    /// ended stays too, and a start that failed has none. In every phase
+    /// (ADR-042, D10). That the records also answer while a command runs is
+    /// not in the suite, which runs one call at a time; the adapter's own
+    /// tests cover it.
     fn service_refusals_reported<S: Sandbox>(
         w: &Workspace<S>,
         lose: &impl Fn(&S, &SandboxId),
@@ -2249,29 +2320,73 @@ pub mod sandbox {
                 )
             },
         )?;
-        for refusal in &w.after_again {
-            solid_refusal(clause, refusal)?;
+        kinds_fixture(clause, &w.after_again)?;
+        refusal_fixture(clause, &w.ending_service.refusal)?;
+        for phase in [Phase::Prepare, Phase::Agent, Phase::Verify] {
+            let spec = SandboxSpec {
+                phase,
+                ..two_containers(w, clause)?
+            };
+            services_running(w, clause, &spec, lose)?;
+            service_ended(w, clause, &spec)?;
         }
-        ensure(
-            w.after_again != [a.refusal.clone()] && !w.after_again.is_empty(),
-            PORT,
-            clause,
-            || String::from("fixture: the record after again is the one before it"),
-        )?;
-        let spec = two_containers(w, clause)?;
-        let id = create_from(w, clause, &spec)?;
-        let other = create(w, clause)?;
-        // A command's refusal is no service's: the list stays empty.
-        exec(w, clause, &id, &w.refused)?;
-        expect_services(w, clause, &id, "of a sandbox without services", &[])?;
-        let record = |command: &Command, entries: &[Refusal]| ServiceRefusals {
+        Ok(())
+    }
+
+    /// The record of a service, complete.
+    fn record(command: &Command, entries: &[Refusal]) -> ServiceRefusals {
+        ServiceRefusals {
             container: command.container.clone(),
             program: command.program.clone(),
             refusals: Refusals {
                 entries: entries.to_vec(),
                 complete: true,
             },
+        }
+    }
+
+    /// A command after which the adapter may have failed the sandbox; the
+    /// suite asks only that it is not mistaken for an unknown one.
+    fn exec_or_failed<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+        command: &Command,
+    ) -> Result<(), Violation> {
+        match w.adapter.exec(id, command, &w.limits) {
+            Ok(_) | Err(SandboxError::Failed { .. }) => Ok(()),
+            Err(error) => Err(violation(
+                PORT,
+                clause,
+                format!("exec of {:?} in {id:?} gave {error:?}", command.program),
+            )),
+        }
+    }
+
+    /// [`service_refusals_reported`] with services that run on.
+    fn services_running<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        spec: &SandboxSpec,
+        lose: &impl Fn(&S, &SandboxId),
+    ) -> Result<(), Violation> {
+        let [a, b] = &w.refused_services;
+        let id = create_from(w, clause, spec)?;
+        let other = create(w, clause)?;
+        // A command's refusal is no service's, and a start that failed
+        // starts none: the list stays empty.
+        exec(w, clause, &id, &w.refused)?;
+        expect_services(w, clause, &id, "of a sandbox without services", &[])?;
+        let unknown = elsewhere(&a.command, &unused_container(clause, spec)?);
+        let failed_start = |when: &str, expected: &[ServiceRefusals]| {
+            expect_failed(
+                clause,
+                "start in a container the pod does not have",
+                w.adapter.start(&id, &unknown),
+            )?;
+            expect_services(w, clause, &id, when, expected)
         };
+        failed_start("after a start that failed", &[])?;
         start(w, clause, &id, &a.command)?;
         exec(w, clause, &id, &a.settled)?;
         let first = record(&a.command, core::slice::from_ref(&a.refusal));
@@ -2282,6 +2397,8 @@ pub mod sandbox {
         let first = record(&a.command, &w.after_again);
         let when = "after a read and further refusals";
         expect_services(w, clause, &id, when, core::slice::from_ref(&first))?;
+        let when = "after a service and then a start that failed";
+        failed_start(when, core::slice::from_ref(&first))?;
         let after = exec(w, clause, &id, &w.exit)?.refusals;
         ensure(after == Refusals::none(), PORT, clause, || {
             format!(
@@ -2311,18 +2428,36 @@ pub mod sandbox {
         expect_services(w, clause, &id, when, &all)?;
         // An adapter may fail the sandbox for it (the Linux one does); the
         // records answer all the same.
-        match w.adapter.exec(&id, &w.exit, &w.limits) {
-            Ok(_) | Err(SandboxError::Failed { .. }) => {}
-            Err(error) => {
-                return Err(violation(
-                    PORT,
-                    clause,
-                    format!("exec after the recorders stopped gave {error:?}"),
-                ));
-            }
-        }
+        exec_or_failed(w, clause, &id, &w.exit)?;
         let when = "after their recorders stopped and a command ran or failed for it";
         expect_services(w, clause, &id, when, &all)?;
+        destroy(w, clause, &id)?;
+        destroy(w, clause, &other)
+    }
+
+    /// [`service_refusals_reported`] with a service that ends: its record is
+    /// the one that says why, so it stays, complete, also where the adapter
+    /// fails the sandbox for the dead service. `end` may be the command that
+    /// finds it dead, so it may fail, and so may the one after it; the
+    /// records are read either way, and nothing depends on when the service
+    /// died.
+    fn service_ended<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        spec: &SandboxSpec,
+    ) -> Result<(), Violation> {
+        let ending = &w.ending_service;
+        let id = create_from(w, clause, spec)?;
+        start(w, clause, &id, &ending.command)?;
+        exec(w, clause, &id, &ending.settled)?;
+        let record = record(&ending.command, core::slice::from_ref(&ending.refusal));
+        let record = core::slice::from_ref(&record);
+        expect_services(w, clause, &id, "of a service that is to end", record)?;
+        exec_or_failed(w, clause, &id, &w.end)?;
+        expect_services(w, clause, &id, "after the service ended", record)?;
+        exec_or_failed(w, clause, &id, &w.exit)?;
+        let when = "after the service ended and a command ran or failed for it";
+        expect_services(w, clause, &id, when, record)?;
         destroy(w, clause, &id)
     }
 
@@ -2601,6 +2736,8 @@ pub mod sandbox {
         other: LayerRef,
         /// The first one, and then the dependency.
         two: LayerRef,
+        /// The other one, and then the directory in the dependency.
+        two_inner: LayerRef,
     }
 
     /// Seals [`Siblings`].
@@ -2624,22 +2761,31 @@ pub mod sandbox {
         exec(w, clause, &p, &w.write)?;
         let beside = seal_at(w, clause, &p, &sibling)?;
         let other = seal_at(w, clause, &p, &farther)?;
-        let paths = [sibling, w.dependency.clone()];
-        let two = w.adapter.seal(&p, &paths).map_err(|error| {
-            violation(
-                PORT,
-                clause,
-                format!("seal of {paths:?} in {p:?} failed: {error:?}"),
-            )
-        })?;
+        let seal_both = |paths: [RelativePath; 2]| {
+            w.adapter.seal(&p, &paths).map_err(|error| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("seal of {paths:?} in {p:?} failed: {error:?}"),
+                )
+            })
+        };
+        let two = seal_both([sibling, w.dependency.clone()])?;
+        let two_inner = seal_both([farther, w.nested.clone()])?;
         destroy(w, clause, &p)?;
-        Ok(Siblings { beside, other, two })
+        Ok(Siblings {
+            beside,
+            other,
+            two,
+            two_inner,
+        })
     }
 
     /// Dependencies that overlap are refused at `create`: a layer listed
     /// twice, two layers sealed from the same directory, and two where one
-    /// directory lies in the other, in either order, also as a layer's second
-    /// directory and with a third layer between them (ADR-042, D6). Mounted
+    /// directory lies in the other, in either order, also as the second
+    /// directory of one layer or of both, and with a third layer before,
+    /// between or after them (ADR-042, D6). Mounted
     /// together, one would hide the other, and what the gates read would
     /// depend on the mount order. Each of the layers alone is mounted, and
     /// so are two and three of sibling directories whose names share a
@@ -2664,7 +2810,12 @@ pub mod sandbox {
         let a = sealed(w, clause)?;
         let b = sealed(w, clause)?;
         let inner = sealed_at(w, clause, &w.nested)?;
-        let Siblings { beside, other, two } = siblings(w, clause, edit)?;
+        let Siblings {
+            beside,
+            other,
+            two,
+            two_inner,
+        } = siblings(w, clause, edit)?;
         let with = |dependencies| SandboxSpec {
             dependencies,
             ..w.spec.clone()
@@ -2676,6 +2827,7 @@ pub mod sandbox {
             vec![beside.clone(), inner.clone()],
             vec![a.clone(), beside.clone(), other.clone()],
             vec![two.clone(), other.clone()],
+            vec![beside.clone(), two_inner.clone()],
         ] {
             let id = create_from(w, clause, &with(dependencies))?;
             expect_read(w, clause, &id)?;
@@ -2697,7 +2849,23 @@ pub mod sandbox {
             ),
             (
                 "a layer sealed from a directory in the next one's second",
-                vec![inner.clone(), two],
+                vec![inner.clone(), two.clone()],
+            ),
+            (
+                "layers that overlap only in the second directory of each",
+                vec![two, two_inner],
+            ),
+            (
+                "three layers, the last two of which overlap",
+                vec![beside.clone(), a.clone(), inner.clone()],
+            ),
+            (
+                "three layers, the first two of which overlap",
+                vec![a.clone(), inner.clone(), beside.clone()],
+            ),
+            (
+                "three layers, the last two of which overlap in reverse",
+                vec![other.clone(), inner.clone(), a.clone()],
             ),
             (
                 "three layers, the last sealed from a directory in the first's",

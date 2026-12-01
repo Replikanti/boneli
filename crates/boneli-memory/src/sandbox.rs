@@ -71,6 +71,10 @@ pub struct Program {
     /// program and arguments they were started with: the entries their
     /// records hold from then on.
     pub provokes: Vec<(String, Vec<String>, Vec<Refusal>)>,
+    /// The services of its container that a run ends, by the program and
+    /// arguments they were started with. Their records stay, and the pod
+    /// fails, as the Linux adapter's does when a service dies.
+    pub ends: Vec<(String, Vec<String>)>,
 }
 
 /// A started service.
@@ -91,8 +95,9 @@ struct Pod {
     mounts: Vec<TreePath>,
     /// Every service, in the order of the starts.
     services: Vec<Service>,
-    /// Whether a service's recorder was lost, which fails the pod.
-    failed: bool,
+    /// Why the pod failed, once it has: a service's recorder was lost, or a
+    /// service ended.
+    failed: Option<&'static str>,
 }
 
 /// A sealed layer: its paths and what lay beneath them.
@@ -122,8 +127,9 @@ struct State {
 /// their paths, the workspace's inodes, the phase of a seal, and the output
 /// cap and the wall limit of an exec, the latter against
 /// [`Program::runs_ms`]. A pod whose service recorders were lost
-/// ([`MemorySandbox::lose_recorders`]) fails every operation but
-/// `service_refusals` and `destroy`.
+/// ([`MemorySandbox::lose_recorders`]), or one of whose services ended
+/// ([`Program::ends`]), fails every operation but `service_refusals` and
+/// `destroy`.
 #[derive(Debug, Default)]
 pub struct MemorySandbox {
     /// By name and arguments.
@@ -272,7 +278,7 @@ impl MemorySandbox {
         if let Some(pod) = lock(&self.state).sandboxes.get_mut(id) {
             for service in &mut pod.services {
                 service.refusals.complete = false;
-                pod.failed = true;
+                pod.failed = Some("the recorder of a service's refused calls stopped early");
             }
         }
     }
@@ -283,10 +289,8 @@ impl MemorySandbox {
             .sandboxes
             .get(id)
             .ok_or(SandboxError::UnknownSandbox)?;
-        if pod.failed {
-            return Err(failed(String::from(
-                "the recorder of a service's refused calls stopped early",
-            )));
+        if let Some(why) = pod.failed {
+            return Err(failed(String::from(why)));
         }
         Ok(pod)
     }
@@ -314,15 +318,19 @@ impl MemorySandbox {
                 pod.write(container, TreePath::from(target), Write::File(content));
             }
         }
+        let named = |started: &Command, name: &str, args: &[String]| {
+            started.container == *container && started.program == name && started.args == args
+        };
         for (name, args, entries) in &program.provokes {
             for service in &mut pod.services {
-                let started = &service.command;
-                if started.container == *container
-                    && started.program == *name
-                    && started.args == *args
-                {
+                if named(&service.command, name, args) {
                     service.refusals.entries = entries.clone();
                 }
+            }
+        }
+        for (name, args) in &program.ends {
+            if pod.services.iter().any(|s| named(&s.command, name, args)) {
+                pod.failed = Some("a service ended");
             }
         }
         Some(program)
@@ -436,7 +444,7 @@ impl Sandbox for MemorySandbox {
                 outside: BTreeMap::new(),
                 mounts,
                 services: Vec::new(),
-                failed: false,
+                failed: None,
             },
         );
         Ok(id)

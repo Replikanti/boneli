@@ -246,9 +246,9 @@ clauses, 100 mutant cases over all ports):
 | `limits-checked` | a two-container spec with 3 tasks, memory one byte below the storage sum, `cpu_millis` 9, a `tmp_bytes` of 0, the user 4,294,967,295, two containers of one name, two brokers of one name, or a broker socket that is relative or holds NUL is `Failed` | `UncheckedLimits`: creates with generous limits |
 | `output-cap` | output of exactly `output_bytes` is returned whole, one byte more is `Failed`, on the standard and on the error output | `TruncatesOutput`: cuts it and returns it |
 | `wall-limit` (part 5) | a command that runs for 20 times its `wall_ms` ends `TimedOut`, the next one under the same limits ends with its own status, and the first one under limits that leave it the time ends `Code(0)` | `IgnoresWallLimit` |
-| `refusals-reported` (part 5) | a command that is refused one call reports exactly that refusal, complete, in the first container and in the second; the command after it reports none; the first one again reports the same, counted once; a command refused two kinds, one of them twice, reports both in the order first seen; one that hangs after a refused call ends `TimedOut` with that refusal | `DropsRefusals` |
+| `refusals-reported` (part 5) | in each phase: a command that is refused one call reports exactly that refusal, complete, in the first container and in the second, whether it ends with a code, with `Code(0)` or by a signal; the command after it reports none; the first one again reports the same, counted once; a command refused two kinds, one of them three times, reports both in the order first seen; one that hangs after a refused call ends `TimedOut` with that refusal, and the command after it reports none | `DropsRefusals` |
 | `start-runs` | what a started service writes is in the workspace once the fixture's `settle` command returns | `StartIgnored`: runs nothing |
-| `service-refusals-reported` (part 5) | no service record without a service, also after a command was refused a call; with a service that is refused one call, exactly one record of that service and refusal, on two reads; after it was refused further calls, all of them; the command next to it reports none; a second service of the same program in the same container, and a third in the second container, add a record of their own; another sandbox has none; once the recorders stopped early, the same records, incomplete, also after a command ran or failed for it, and `destroy` is Ok | `DropsServiceRefusals` |
+| `service-refusals-reported` (part 5) | in each phase: no service record without a service, also after a command was refused a call and after a start that failed; with a service that is refused one call, exactly one record of that service and refusal, on two reads; after it was refused further calls, all of them, in the order first seen; the command next to it reports none; a second service of the same program in the same container, and a third in the second container, add a record of their own; another sandbox has none; once the recorders stopped early, the same records, incomplete, also after a command ran or failed for it, and `destroy` is Ok; a service that ended keeps its record, complete, also after a command ran or failed for it | `DropsServiceRefusals` |
 | `export-round-trip` | a sandbox created from a workspace holds its file and exports that workspace byte for byte | `ExportEmpty` |
 | `export-sees-write` | after `write`, the export is the workspace with the file set | `ExportStale`: exports the workspace it was created from |
 | `copy-out-no-symlink` | `copy_out` through a symlink at the path or at a parent, each to a planted file outside the workspace, and through a link at the path with a relative target inside the workspace, is `Failed` | `FollowsLinks` |
@@ -258,7 +258,7 @@ clauses, 100 mutant cases over all ports):
 | `sealed-layer-mounted` | a sandbox with the layer reads the sealed file, as it was at the seal, after the sealed sandbox wrote again and was destroyed; a sandbox without it reads nothing, and the copy target is empty before the read | `DependencyNotMounted`: drops the dependencies |
 | `dependency-read-only` | after a write beneath the mount in an `Agent` sandbox, that sandbox and a `Verify` sandbox with the same layer read the sealed content | `LayerWritable`: the write reaches the layer |
 | `export-without-mounts` | the export of a sandbox that mounts a layer is the workspace it was created from | `ExportsMounts`: walks into the mount |
-| `dependency-overlap-refused` | a spec that lists one layer twice, two layers sealed from one directory, or (part 5) two where one directory lies in the other, in either order, also as a layer's second directory and with a third layer between them, is `Failed`; each layer alone, and two and three of sibling directories whose names share a prefix, are mounted | `IgnoresOverlap`: mounts the last over the others |
+| `dependency-overlap-refused` | a spec that lists one layer twice, two layers sealed from one directory, or (part 5) two where one directory lies in the other, in either order, also as the second directory of one layer or of both and with a third layer before, between or after them, is `Failed`; each layer alone, and two and three of sibling directories whose names share a prefix, are mounted | `IgnoresOverlap`: mounts the last over the others |
 | `dependency-over-workspace-refused` (part 5) | a layer over a workspace with a file beneath its path, one the layer holds too and one it does not, at its path, or at a parent of its path is `Failed`, also when it is the second layer's path or a layer's second; each such workspace is created without the layer, and the layer is mounted over one whose file only shares the path's prefix | `HidesWorkspaceFiles`: mounts it over the files |
 | `distinct-layers` | three seals give three handles, two of them of the same sandbox | `ReusesLayer` |
 | `released-layer-unknown` | after `release`, a spec naming the layer and a second release are `Failed` | `ReleaseIgnored`: reports success, keeps it |
@@ -331,7 +331,15 @@ its clause and stays in the table. `refusals-reported`:
 `ServiceFirstKindOnly`, and for a recorder that stopped `AlwaysComplete`,
 `DropsIncompleteEntries` and `ForgetsServicesOnceFailed`.
 `dependency-overlap-refused`: `OverlapsFirstOfLater` (only the first path of
-a later layer is compared) and `OverlapsNeighboursOnly`.
+a later layer is compared) and `OverlapsNeighboursOnly`. Run 2 added, to
+`refusals-reported`, `SortsKinds`, `SortsKindsByCount`, `DropsOfFailed`,
+`DropsOfSignalled`, `DropsOfZero`, `HandsKilledRecordOn` (to the command
+after one that timed out), `CapsCounts` (at 2), `RefusalsInVerifyOnly` and
+`NoRefusalsInPrepare`; to `service-refusals-reported`, `ListsFailedStarts`,
+`ServiceSortsKinds`, `ServiceCapsCounts`, `ServiceRefusalsInVerifyOnly`,
+`ForgetsEndedServices` and `EndedIsIncomplete`; and to
+`dependency-overlap-refused`, `OverlapsWithFirstOnly`,
+`OverlapsWithLastOnly` and `MissesSecondPaths`.
 
 `copy-out-no-symlink` closes what ADR-004 (D11) left to #8. It requires
 `Failed`, not `NotFound`: an adapter cannot report a refused symlink as a
@@ -352,9 +360,11 @@ command that writes other content over the path, two that print known
 output, one on each stream, and a service with a command that waits until the service has
 written. Part 5 adds a directory between the dependency and the path
 (`nested`), a command that hangs with its limits, commands that are refused
-one call, two kinds, and one call before they hang, two services of one
-program that are each refused one call, and a command that makes the first
-be refused again, each with the refusals expected. Like the `Git` suite,
+one call and end with a code or with `Code(0)`, two kinds and end by a
+signal, and one call before they hang, two services of one program that are
+each refused one call, a command that makes the first be refused again, and
+a service that ends on a command, each with the refusals expected. The
+pod's limits fit two containers with three services and a command. Like the `Git` suite,
 `run` takes an `edit` hook over the
 adapter's snapshot format. Fixture guards turn the vacuous cases into
 violations: empty planted content, an `edit` that changes nothing, a
@@ -363,10 +373,11 @@ the dependency, a copy target inside it, overwritten content equal to
 the content, and empty printed output; since part 5 also a hang the other
 limits would cut off too, an expected refusal of one call that is not
 counted once, one with a field missing, blank or not printable ASCII, kinds
-that are fewer than two or all counted once, service refusals that equal
+that are fewer than two, in ascending order or all counted less than three
+times, a refused command that does not end as it is to, service refusals that equal
 each other's or the command's, services that are not one program in the
-first container, a record that `again` does not change, and a `nested` that
-is not strictly between the dependency and the path.
+first container, and a `nested` that is not strictly between the
+dependency and the path.
 
 **The in-memory adapter.** `MemorySandbox` reads and writes the workspace
 in `MemoryGit`'s packed tree format. A scripted `Program` now writes
@@ -385,9 +396,10 @@ and the root), the seal phase, the output cap and, since part 5, the wall
 limit: a program says how long it runs (`runs_ms`), and nothing sleeps.
 A program's scripted refusals come back with its result and, for a
 service, in its record; its arguments are part of its name, and it can
-make running services be refused further (`provokes`). `lose_recorders`
-makes the services' records incomplete and fails the pod, as the Linux
-adapter's D8 does. `entry` shows what a
+make running services be refused further (`provokes`) or end them
+(`ends`). `lose_recorders` makes the services' records incomplete and fails
+the pod, and so does a service that ended, as the Linux adapter's D8 does.
+`entry` shows what a
 program left at an absolute path, without following anything, as
 `commands` shows what ran; the `FollowsLinks` mutant follows links with
 it.
@@ -1101,7 +1113,9 @@ be a seam over `Child::fail_supervisor`, which part 6 needs for D8's third
 check anyway. No hook reaches the recorder of an exec, which lives only
 inside the call, so what an exec does whose own recorder stops (the Linux
 adapter fails it) stays a host test of part 6
-(`supervisor_failure_fails_the_exec`).
+(`supervisor_failure_fails_the_exec`). So does a read of the records while
+a command runs (`service_refusals_answer_during_an_exec`), because the suite
+runs one call at a time.
 
 **Services report through an operation of their own,**
 `service_refusals(id) -> Vec<ServiceRefusals { container, program,
