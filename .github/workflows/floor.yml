@@ -1,0 +1,254 @@
+name: floor
+
+# The boneli-sys host tests on the kernel floor, Linux 6.1 (#144,
+# ADR-045; the floor is ADR-044's). The `sandbox` job of ci.yml runs them
+# on the runners' own 7.0 kernels; this workflow boots Debian 12's
+# generic cloud image, whose kernel is Debian's build of 6.1, under QEMU
+# with KVM, prepares the guest with the host-setup block of CLAUDE.md as
+# users run it, and runs both boneli-sys test executables with --ignored
+# inside. The image is pinned by the SHA-512 Debian publishes; its kernel
+# files are checked on every run against Debian's signed archive, read
+# from the image without booting it. The tests are built on the runner
+# (glibc 2.35) and copied in: the guest has no compiler and no network.
+# tools/floor-vm.sh holds the plumbing and runs the same way on any x86_64
+# host with KVM. Not a required check: a Debian or snapshot outage cannot
+# block a PR. Runs on PRs and main pushes that touch its inputs, every
+# Monday (30 minutes after oci-acceptance) and on dispatch. Matrix values
+# are literals and reach the shell through env only.
+on:
+  pull_request:
+    paths:
+      - crates/boneli-sys/**
+      # A dev-dependency of boneli-sys's tests.
+      - crates/boneli-json/**
+      - Cargo.toml
+      - Cargo.lock
+      # The host-setup block.
+      - CLAUDE.md
+      - tools/floor-*.sh
+      - tools/floor/**
+      - tools/fixtures/floor/**
+      - tools/test-floor.sh
+      - tools/host-features.sh
+      - .github/workflows/floor.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/boneli-sys/**
+      - crates/boneli-json/**
+      - Cargo.toml
+      - Cargo.lock
+      - CLAUDE.md
+      - tools/floor-*.sh
+      - tools/floor/**
+      - tools/fixtures/floor/**
+      - tools/test-floor.sh
+      - tools/host-features.sh
+      - .github/workflows/floor.yml
+  schedule:
+    # Mondays 05:47 UTC.
+    - cron: "47 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: floor-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  floor:
+    name: floor (${{ matrix.line }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # Three times the slowest measuring run (ADR-045, Numbers).
+    timeout-minutes: 11
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - line: "6.1"
+            arch: x86_64
+            # glibc 2.35: the binaries it builds need at most 2.34, below
+            # the guest's 2.36 (ADR-045 D3).
+            runner: ubuntu-22.04
+            # Release serial 20261117-2665 of Debian 12's generic cloud
+            # image and the SHA-512 of its SHA512SUMS. Debian signs no
+            # cloud image; the kernel check below is what the archive's
+            # signature reaches (ADR-045 D2).
+            image: https://cloud.debian.org/images/cloud/bookworm/20261117-2665/debian-12-generic-amd64-20261117-2665.qcow2
+            image-sha512: d597a8b422a0fa7f7cf1a0477d23be7f7514f32e57ccb8d0c69156e1be4a7e1712fb64aee6298520d70aa573b801d0cfe3392ab5de39829728760c0cf99ef4ec
+            # The image's kernel package (Debian's 6.1.192) and where its
+            # signed index stays: the snapshot of its first appearance in
+            # bookworm-security, signed by the Debian 12 security archive
+            # key (tools/floor/debian-security-archive-12.asc).
+            kernel-release: 6.1.0-56-amd64
+            kernel-package: linux-image-6.1.0-56-amd64
+            kernel-version: 6.1.192-2
+            kernel-archive: debian-security
+            kernel-suite: bookworm-security
+            kernel-snapshot: 20261116T155657Z
+            archive-key: 05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0
+            guest-glibc: "2.36"
+            # Loaded by the seed, so ioctl-siocgifbr and the kTLS row are
+            # observed rather than untried.
+            modules: bridge,tls
+            # Debian builds 6.1 without bpfilter (CONFIG_BPFILTER is not
+            # set); floor-guest.sh asserts that absence (ADR-045 D5).
+            bpfilter: absent
+            # What the unprepared guest lacks: its SSH session's cgroup is
+            # owned by root.
+            expect-missing: cgroup-not-delegated
+            # What 6.1 cannot show (BONELI_SYS_HOST_GAPS), measured:
+            # syslog with kernel.dmesg_restrict 1; shmget-hugetlb with
+            # vm.hugetlb_shm_group 0 and no CAP_IPC_LOCK; nosys-<name> for
+            # the six NeedsCap syscalls after 6.1 (statmount and listmount
+            # 6.8, setxattrat and removexattrat 6.13, open_tree_attr 6.15,
+            # file_setattr 6.17). Observable here: hugetlbfs-mount,
+            # socket-inet-packet, ioctl-siocgifbr, setsockopt-tcp-ao (6.1
+            # has no TCP-AO, and the probe's EINVAL differs from the row's
+            # ENOPROTOOPT), setsockopt-tcp-md5 and alarm-rtc.
+            host-gaps: syslog,shmget-hugetlb,nosys-statmount,nosys-listmount,nosys-setxattrat,nosys-removexattrat,nosys-open_tree_attr,nosys-file_setattr
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      FLOOR_WORK: ${{ github.workspace }}/../floor-work
+      FLOOR_ARCH: ${{ matrix.arch }}
+      FLOOR_IMAGE: ${{ matrix.image }}
+      FLOOR_IMAGE_SHA512: ${{ matrix.image-sha512 }}
+      FLOOR_KERNEL_RELEASE: ${{ matrix.kernel-release }}
+      FLOOR_KERNEL_PACKAGE: ${{ matrix.kernel-package }}
+      FLOOR_KERNEL_VERSION: ${{ matrix.kernel-version }}
+      FLOOR_KERNEL_ARCHIVE: ${{ matrix.kernel-archive }}
+      FLOOR_KERNEL_SUITE: ${{ matrix.kernel-suite }}
+      FLOOR_KERNEL_SNAPSHOT: ${{ matrix.kernel-snapshot }}
+      FLOOR_ARCHIVE_KEY: ${{ matrix.archive-key }}
+      FLOOR_GUEST_GLIBC: ${{ matrix.guest-glibc }}
+      FLOOR_MODULES: ${{ matrix.modules }}
+      FLOOR_BPFILTER: ${{ matrix.bpfilter }}
+      FLOOR_EXPECT_MISSING: ${{ matrix.expect-missing }}
+      FLOOR_HOST_GAPS: ${{ matrix.host-gaps }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The tooling's own cases, offline. The grep makes sure the suite ran
+      # to its end.
+      - name: Floor tooling
+        run: |
+          out="$RUNNER_TEMP/test-floor.out"
+          sh tools/test-floor.sh | tee "$out"
+          grep -q '^OK: test-floor: [0-9]* cases passed$' "$out"
+      # One user, one device: no TCG fallback, floor-vm.sh refuses to boot
+      # without it.
+      - name: KVM access
+        run: |
+          uname -srm
+          nproc
+          grep MemTotal /proc/meminfo
+          ls -l /dev/kvm
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 qemu-utils genisoimage fdisk
+          qemu-system-x86_64 --version | head -n1
+          debugfs -V 2>&1 | head -n1
+      # Nothing in the repository runs Python (ADR-015, D10), as in ci.yml;
+      # cloud-init in the guest and the package manager's hooks above are
+      # the VM's OS and the runner's (ADR-045 D10). The `[p]` keeps this
+      # file free of hits of the grep in ci.yml.
+      - name: Hide Python
+        run: |
+          stubs="$RUNNER_TEMP/no-py"
+          mkdir -p "$stubs"
+          IFS=:
+          for dir in $PATH; do
+            for exe in "$dir"/[p]ython*; do
+              name=${exe##*/}
+              if [ -f "$exe" ] && [ -x "$exe" ] && [ ! -e "$stubs/$name" ]; then
+                printf '#!/bin/sh\nprintf "%%s %%s\\n" "%s" "$*" >> "%s/calls.log"\nexit 127\n' "$name" "$stubs" > "$stubs/$name"
+                chmod +x "$stubs/$name"
+              fi
+            done
+          done
+          unset IFS
+          ls "$stubs"
+          echo "$stubs" >> "$GITHUB_PATH"
+      - name: Fetch the image and check its pin
+        run: sh tools/floor-vm.sh fetch
+      - name: Check the image's kernel against the signed archive
+        run: sh tools/floor-vm.sh verify-kernel
+      - name: Build the host tests
+        run: |
+          cargo test -p boneli-sys --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
+          sh tools/floor-vm.sh executables "$RUNNER_TEMP/cargo.json"
+          sh tools/floor-vm.sh glibc-check
+          sh tools/floor-vm.sh count
+      # The block users run, as ci.yml's sandbox job extracts it.
+      - name: Extract the host-setup block
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$FLOOR_WORK/host-setup.sh"
+          if [ ! -s "$FLOOR_WORK/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+      - name: Seed and boot the guest
+        run: |
+          sh tools/floor-vm.sh seed
+          sh tools/floor-vm.sh boot
+          sh tools/floor-vm.sh copy "$GITHUB_WORKSPACE/target"
+      - name: Guest host features
+        run: sh tools/floor-vm.sh run features "FLOOR_MODULES=$FLOOR_MODULES"
+      # The error a user gets on an unprepared 6.1 host, asserted exactly.
+      - name: Unprepared guest
+        run: |
+          sh tools/floor-vm.sh run unprepared "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
+            "FLOOR_EXPECT_MISSING=$FLOOR_EXPECT_MISSING"
+      - name: Prepare the guest
+        run: sh tools/floor-vm.sh run prepare "FLOOR_TARGET_DIR=$GITHUB_WORKSPACE/target"
+      - name: Host tests
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/host-tests.out"
+          sh tools/floor-vm.sh run tests "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
+            "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS" 2>&1 | tee "$out"
+          # Both executables ran, every test of the runner's own count: the
+          # step is not green because a script's exit code was lost.
+          n=1
+          while IFS= read -r exe; do
+            want=$(cut -d, -f"$n" "$FLOOR_WORK/counts")
+            grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"
+            n=$((n + 1))
+          done < "$FLOOR_WORK/exes"
+          test "$n" = 3
+      - name: bpfilter on the floor kernel
+        run: |
+          sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
+            "FLOOR_BPFILTER=$FLOOR_BPFILTER"
+      # Informational: whether a newer release serial exists (the refresh
+      # procedure is in CLAUDE.md). Never fails the run.
+      - name: Newest bookworm serial
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          curl --proto =https --proto-redir =https -fsSL https://cloud.debian.org/images/cloud/bookworm/ |
+            grep -oE '20[0-9]{6}-[0-9]+/' | sort -u | tail -n 1
+      - name: Guest logs
+        if: failure()
+        run: sh tools/floor-vm.sh logs
+      - name: Stop the guest
+        if: always()
+        run: sh tools/floor-vm.sh stop
+      - name: No Python was called
+        if: always()
+        run: |
+          if [ -e "$RUNNER_TEMP/no-py/calls.log" ]; then
+            echo "Python was called:"
+            cat "$RUNNER_TEMP/no-py/calls.log"
+            exit 1
+          fi
+          echo "OK: no step called Python"

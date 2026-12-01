@@ -1,6 +1,6 @@
 # ADR-044: Kernel floor Linux 6.1, checked through `pids.peak`
 
-- Status: proposed
+- Status: accepted (2026-11-30, with #144's leg, ADR-045)
 - Date: 2026-11-28
 
 Amends ADR-007 D3 (the floor and how it is checked), the floor sentence of

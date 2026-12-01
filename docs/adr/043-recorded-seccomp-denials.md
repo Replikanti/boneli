@@ -411,7 +411,8 @@ and 7.x are read, not run, and #144 adds a 5.19 VM leg for all of
 ADR-007. Example of such a difference: 5.19's `should_sleep_killable`
 tests `state == SENT` where 7.2 tests `>= SENT`, so on 5.19 a reply that
 races a signal restarts the call, which counts it twice but never allows
-it.
+it. ADR-045 closes this for the floor, now 6.1: its VM leg runs the
+notification tests there.
 
 The kernel's struct sizes are read at run time, not assumed:
 `notify::Buffers::for_sizes` takes `SECCOMP_GET_NOTIF_SIZES` and gives

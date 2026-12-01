@@ -146,13 +146,14 @@ systemd-run --user --scope -q -p Delegate=yes \
   host lacks af_packet (no `/proc/net/packet`) or the bridge module (no
   `/sys/module/bridge`), so the test does not try that row, which would
   load the module; `setsockopt-tcp-ao` and `setsockopt-tcp-md5`: the
-  kernel lacks the option; `nosys-<name>`: the host kernel lacks the `NeedsCap` census
+  kernel answers ENOPROTOOPT for the option already (6.1 lacks TCP-AO but
+  answers EINVAL first, so the row is observable there, ADR-045); `nosys-<name>`: the host kernel lacks the `NeedsCap` census
   syscall `<name>`; `alarm-rtc`: the host has no RTC alarm device, so
   `timer_create` and `clock_nanosleep` on an alarm clock answer
   EOPNOTSUPP before their capability check; `hugetlbfs-mount`: the host
   has no hugetlbfs mount. Exact: an unknown id fails, and so does a listed id that turns
   out observable. The command above has the dev host's value (Fedora 44,
-  measured); CI sets it per leg in `.github/workflows/ci.yml`. The kTLS
+  measured); CI sets it per leg in `.github/workflows/ci.yml` and `floor.yml`. The kTLS
   row is no gap id: whether the `tls` ULP is there differs between hosts
   of one image, so the test reads `/proc/sys/net/ipv4/tcp_available_ulp`
   and requires the row observed where it lists `tls`.
@@ -176,6 +177,28 @@ signals around the receive) are unit tests in
 sandbox; `notification_cost` prints what a denied call costs with and
 without the listener. `Unproven` census entries print with
 their reason outside libtest's capture on every run.
+
+**The kernel floor** (ADR-045): `.github/workflows/floor.yml` boots Debian
+12's generic cloud image (Linux 6.1) under QEMU with KVM, prepares it with
+the host-setup block below and runs every host test of both executables
+inside; it runs on PRs and main pushes that touch its inputs, every Monday
+and on dispatch, and is not a required check. Its pins, gap list and
+expected-missing set are matrix literals in the workflow.
+`tools/floor-vm.sh` runs the plumbing on any x86_64 host with KVM (inputs:
+the `FLOOR_*` variables the workflow sets; the tests must be built
+against a glibc the guest has), and `sh tools/test-floor.sh` tests the
+tooling without a VM. A test that fails there for a reason other than a
+listed gap is fixed, not listed. To refresh the pin:
+
+1. Pick a newer release serial of `cloud.debian.org/images/cloud/bookworm/`
+   (never `daily/`; the workflow prints the newest one).
+2. Copy the generic amd64 image's SHA-512 from that serial's `SHA512SUMS`.
+3. Read the kernel package and version from the serial's
+   `debian-12-generic-amd64-<serial>.json`.
+4. Find the archive and the snapshot timestamp:
+   `snapshot.debian.org/mr/binary/<package>/<version>/binfiles?fileinfo=1`
+   (`archive_name`, `first_seen`).
+5. Update the literals; the PR's runs check the new pin.
 
 ### Host tests (boneli-sandbox-linux)
 
@@ -257,8 +280,10 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
    daemon-reload`. A desktop session needs a re-login before it applies.
 3. **Linger** (`ENABLE_LINGER=1`): a user manager without a login, which
    `systemd-run --user` needs on CI and servers; it is restarted so the
-   delegation applies, and the block waits for its bus (30 s is a hang
-   bound, not a target). Undo: `sudo loginctl disable-linger "$RUN_USER"`.
+   delegation applies, and the block waits for its own socket,
+   `systemd/private`, which `systemd-run --user --scope` connects to;
+   hosts without `dbus-user-session` never get the D-Bus `bus` socket
+   (30 s is a hang bound, not a target). Undo: `sudo loginctl disable-linger "$RUN_USER"`.
 
 The checks on `TARGET_DIR` keep AppArmor glob and quoting characters out
 of the profile (the path must match `[A-Za-z0-9._/-]`, before and after
@@ -301,8 +326,8 @@ sudo systemctl daemon-reload
 if [ "${ENABLE_LINGER:-0}" = 1 ]; then
   sudo loginctl enable-linger "$RUN_USER"
   sudo systemctl restart "user@$(id -u "$RUN_USER").service"
-  i=0; until [ -S "/run/user/$(id -u "$RUN_USER")/bus" ]; do
-    i=$((i + 1)); [ "$i" -le 30 ] || { echo "host-setup: no user bus after 30 s" >&2; exit 1; }; sleep 1
+  i=0; until [ -S "/run/user/$(id -u "$RUN_USER")/systemd/private" ]; do
+    i=$((i + 1)); [ "$i" -le 30 ] || { echo "host-setup: no user manager socket after 30 s" >&2; exit 1; }; sleep 1
   done
 fi
 ```
