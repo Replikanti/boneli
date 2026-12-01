@@ -359,6 +359,10 @@ fn io_limit_throttles_writes() {
     ));
     assert!(ms >= 1500, "{}", p.raw);
     assert!(wbytes >= 8_388_608, "{line}");
+    // The keeper cost report asserts the opposite through this reader; here
+    // it has to see the bytes.
+    let highest = crate::keeper::highest_wbytes_of(&cg);
+    assert!(highest >= 8_388_608, "{highest}: {stat:?}");
     cg.destroy().expect("destroy");
 }
 
