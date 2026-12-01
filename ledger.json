@@ -1741,16 +1741,16 @@
    "title": "boneli-sys: run the host tests on the Linux 6.1 floor in a CI VM",
    "epic": null,
    "order": 67,
-   "state": "pr-review",
-   "owner": "1429a1ef",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 154,
-   "note": "round 2 fixed (143c6df, CI green); reviewer run 3 of 3 + QA recheck running",
-   "updated_at": "2026-12-01T03:40:41+00:00",
+   "note": "merged 414bfbd",
+   "updated_at": "2026-12-01T05:01:55+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T11:35:53+00:00",
-   "issue": 149,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-11-28T11:35:53+00:00",
    "issue": 149,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 5 of 7 = #160: review run 2 of 3: 8 contract-strength findings, fix round 2 running; QA recheck of db9bc45 running"
+  },
+  {
+   "at": "2026-12-01T05:01:55+00:00",
+   "issue": 144,
+   "from": "pr-review",
+   "to": "done",
+   "by": "1429a1ef",
+   "note": "merged 414bfbd"
   }
  ],
  "open": [
@@ -2357,7 +2357,6 @@
   33,
   49,
   69,
-  144,
   151,
   155,
   156,
@@ -2366,7 +2365,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T04:56:45+00:00",
+ "updated_at": "2026-12-01T05:01:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
