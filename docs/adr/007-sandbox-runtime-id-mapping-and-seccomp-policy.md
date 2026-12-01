@@ -1375,7 +1375,8 @@ statistics, "Buffered writes and the statistics keeper" below). Small cgroups
   not (measured in transient units at planning). So a sandbox with
   `io.max` that writes through the page cache faster than its device
   drains can be OOM-killed with nothing wrong in its workload, and #8
-  sizes `memory.max` and `wbps` together. The runtime's answer is each
+  sizes `memory.max` and `wbps` together. No sandbox has an `io.max` since
+  ADR-046. The runtime's answer is each
   sandbox's statistics keeper, which holds such a writer at `memory.max`
   64 MiB and above on every CI class, with and without `io.max`; the
   cause, AWS, the floor and the tests that pin it are in "Buffered

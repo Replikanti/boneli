@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use boneli_sys::{Cgroup, CpuMax, IoLimits, Limits, Parent};
+use boneli_sys::{Cgroup, CpuMax, Limits, Parent};
 
 /// Set to `self` when the test run has a delegated scope of its own, which
 /// the harness may reorganize (CLAUDE.md, "Host tests").
@@ -59,8 +59,8 @@ pub fn parent() -> &'static Parent {
     })
 }
 
-/// Limits for a test sandbox: [`MEMORY_MAX`] without swap, [`PIDS_MAX`],
-/// one CPU (`100000 100000`) and no IO limit.
+/// Limits for a test sandbox: [`MEMORY_MAX`] without swap, [`PIDS_MAX`]
+/// and one CPU (`100000 100000`).
 pub fn default_limits() -> Limits {
     Limits {
         memory_max: MEMORY_MAX,
@@ -70,7 +70,6 @@ pub fn default_limits() -> Limits {
             quota_us: 100_000,
             period_us: 100_000,
         },
-        io: IoLimits::none(),
     }
 }
 
@@ -107,4 +106,30 @@ pub fn keyed(text: &str, key: &str) -> u64 {
         .trim()
         .parse()
         .unwrap_or_else(|e| panic!("{key} in {text:?}: {e}"))
+}
+
+/// The largest `wbytes=` of any line of an `io.stat` text, 0 without one.
+/// Stacked devices (dm and the disk below it) count the same bytes once
+/// each, so lines are not added up. A `wbytes=` that is no count panics
+/// with the line quoted.
+pub fn highest_wbytes(io_stat: &str) -> u64 {
+    io_stat
+        .lines()
+        .flat_map(|line| line.split_whitespace().map(move |field| (line, field)))
+        .filter_map(|(line, field)| Some((line, field.strip_prefix("wbytes=")?)))
+        .map(|(line, count)| {
+            Some(count)
+                .filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or_else(|| panic!("no wbytes in io.stat line {line:?}"))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// [`highest_wbytes`] of the cgroup's own `io.stat`. The buffered write
+/// tests assert it on a cgroup known to write to a disk, so a read that
+/// finds no bytes fails there.
+pub fn highest_wbytes_of(cgroup: &Cgroup) -> u64 {
+    highest_wbytes(&read(cgroup, "io.stat"))
 }

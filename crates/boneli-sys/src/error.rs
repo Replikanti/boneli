@@ -211,16 +211,14 @@ pub enum Error {
     /// could raise its own limits (ADR-007, D8); the mount's super options,
     /// or why they are unknown.
     NsdelegateMissing(String),
-    /// The path's file system has no block device to limit with `io.max`
-    /// (tmpfs, overlay).
-    NoBlockDevice(PathBuf),
-    /// The path's file system spans several devices (multi-device btrfs),
-    /// so one `io.max` line would limit only one of them (ADR-007, D8).
-    MultiDeviceFilesystem {
-        /// The path.
+    /// A cgroup the sandboxes would run below has an `io.max` limit, under
+    /// which one sandbox's queued reads or commits can hold every `fsync`
+    /// of the host (ADR-046, D2).
+    AncestorIoLimit {
+        /// The cgroup with the limit.
         path: PathBuf,
-        /// The number of devices, 0 if it could not be read.
-        devices: u64,
+        /// The first line of its `io.max`.
+        line: String,
     },
     /// The memory statistics keeper of a sandbox cgroup failed: in
     /// [`crate::Cgroup::create`], its first read of `memory.stat` read
@@ -426,21 +424,12 @@ impl fmt::Display for Error {
                 "the cgroup v2 hierarchy is mounted without nsdelegate ({options}); \
                  refusing a cgroup parent, since a sandbox could raise its own limits"
             ),
-            Error::NoBlockDevice(p) => {
-                write!(
-                    f,
-                    "no block device holds {} (io.max needs one)",
-                    p.display()
-                )
-            }
-            Error::MultiDeviceFilesystem { path, devices: 0 } => write!(
+            Error::AncestorIoLimit { path, line } => write!(
                 f,
-                "the btrfs file system of {} has an unreadable device count; io.max needs exactly one device",
-                path.display()
-            ),
-            Error::MultiDeviceFilesystem { path, devices } => write!(
-                f,
-                "the file system of {} spans {devices} devices; io.max would limit only one",
+                "the cgroup {} has an io.max limit ({line}); refusing to run sandboxes under \
+                 it, since it would let one of them hold the host's fsync: remove \
+                 IOReadBandwidthMax=, IOWriteBandwidthMax=, IOReadIOPSMax= and \
+                 IOWriteIOPSMax= from that systemd unit or slice (ADR-046, D2)",
                 path.display()
             ),
             Error::StatsKeeper { errno } => write!(

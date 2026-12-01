@@ -1531,6 +1531,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
   regression mutants. `MemorySandbox`'s programs have arguments, say how
   long they run and can provoke refusals of services or end them.
+- `boneli-sys` (part 1 of #162, ADR-046 proposed): no sandbox has an
+  `io.max` limit, and none runs under one. What a sandbox queues under such
+  a limit keeps its file system locks for size / rate, and through them
+  every `fsync` of the host: measured 11 to 25 s on ext4 under a read limit
+  alone. Removed: `Limits::io`, `IoLimits`, `IoMax`, `DeviceNumber`,
+  `block_device_of`, `Error::NoBlockDevice` and
+  `Error::MultiDeviceFilesystem`. `Parent::open`,
+  `Parent::vacate_and_delegate` and `Cgroup::create` refuse a parent that
+  has an `io.max` limit on it or on any cgroup above it
+  (`Error::AncestorIoLimit`, which names the cgroup and the systemd
+  properties to remove), and fail when an `io.max` on the way cannot be
+  read. `Cgroup::destroy` lifts `cpu.max` only. The host tests that set an
+  `io.max` limit and measured or lifted it are gone;
+  `buffered_writes_at_floor_are_not_killed` takes over the statistics
+  keeper's floor (64 MiB), without a limit.
 
 ### Fixed
 
