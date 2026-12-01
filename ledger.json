@@ -1914,16 +1914,16 @@
    "title": "boneli-sys: a sandbox under an io.max write limit can stall every fsync on the host filesystem",
    "epic": null,
    "order": 74,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "1e5b8ccb",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 170,
    "note": "",
-   "updated_at": "2026-12-01T16:35:13+00:00",
+   "updated_at": "2026-12-01T20:04:27+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -1986,14 +1986,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T21:33:28+00:00",
-   "issue": 157,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-11-30T21:33:28+00:00",
    "issue": 156,
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #168 open"
+  },
+  {
+   "at": "2026-12-01T20:04:27+00:00",
+   "issue": 162,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "1e5b8ccb",
+   "note": null
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T18:21:16+00:00",
+ "updated_at": "2026-12-01T20:04:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
