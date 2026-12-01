@@ -1279,7 +1279,8 @@ to `cgroup.subtree_control` (`vacate_moves_every_process`). A process
 forked into `path` between the moves and the write makes it fail with
 EBUSY; the moves are retried 3 times, which covers a parent forking a
 helper at that moment, while a parent that keeps forking into its own
-cgroup is a bug the error then shows. A production runner calls it once
+cgroup is a bug the error then shows. Since ADR-046 D7 the retry lasts up
+to 1 s instead. A production runner calls it once
 in its own `Delegate=yes` service (#8). The harness calls it only with
 `BONELI_SYS_TEST_CGROUP=self` (D5), so a terminal's cgroup is never
 reorganized; a later test binary of the same run starts in `leaf/` and
@@ -1375,7 +1376,8 @@ statistics, "Buffered writes and the statistics keeper" below). Small cgroups
   not (measured in transient units at planning). So a sandbox with
   `io.max` that writes through the page cache faster than its device
   drains can be OOM-killed with nothing wrong in its workload, and #8
-  sizes `memory.max` and `wbps` together. The runtime's answer is each
+  sizes `memory.max` and `wbps` together. No sandbox has an `io.max` since
+  ADR-046. The runtime's answer is each
   sandbox's statistics keeper, which holds such a writer at `memory.max`
   64 MiB and above on every CI class, with and without `io.max`; the
   cause, AWS, the floor and the tests that pin it are in "Buffered
