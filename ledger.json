@@ -1914,16 +1914,16 @@
    "title": "boneli-sys: a sandbox under an io.max write limit can stall every fsync on the host filesystem",
    "epic": null,
    "order": 74,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "1e5b8ccb",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 170,
-   "note": "PR 1 merged (#170, 234d239); PR 2 (sync calls denied) next",
-   "updated_at": "2026-12-01T23:04:06+00:00",
+   "pr": 174,
+   "note": "PR 2 of 2",
+   "updated_at": "2026-12-01T23:44:26+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2010,14 +2010,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:17:31+00:00",
-   "issue": 161,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-01T00:17:31+00:00",
    "issue": 161,
@@ -2409,6 +2401,14 @@
    "to": "plan-review",
    "by": "fca723df",
    "note": null
+  },
+  {
+   "at": "2026-12-01T23:44:26+00:00",
+   "issue": 162,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "1e5b8ccb",
+   "note": "PR 2 of 2"
   }
  ],
  "open": [
@@ -2439,7 +2439,7 @@
   173
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:15:16+00:00",
+ "updated_at": "2026-12-01T23:44:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
