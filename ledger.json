@@ -1816,16 +1816,16 @@
    "title": "boneli-https: tls_dial_deadline_cuts_ca_fetches flakes under a loaded host",
    "epic": null,
    "order": 70,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "802731bd",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 164,
    "note": "",
-   "updated_at": "2026-12-01T00:13:32+00:00",
+   "updated_at": "2026-12-01T04:17:25+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T03:46:06+00:00",
-   "issue": 144,
-   "from": "ready",
-   "to": "claimed",
-   "by": "7a384e70",
-   "note": "dispatched"
-  },
   {
    "at": "2026-11-28T04:16:04+00:00",
    "issue": 144,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "6b567d2a",
    "note": null
+  },
+  {
+   "at": "2026-12-01T04:17:25+00:00",
+   "issue": 155,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "802731bd",
+   "note": null
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T04:01:22+00:00",
+ "updated_at": "2026-12-01T04:17:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
