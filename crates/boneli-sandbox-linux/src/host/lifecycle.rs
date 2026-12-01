@@ -470,15 +470,20 @@ fn a_pod_slow_to_end_is_ended_later() {
         host.adapter.destroy(&other).expect("destroy");
         assert_eq!(kept(), (2, 2, 1), "the lease, the directory, the layer");
         fs::remove_dir(cgroup.join("child")).expect("remove the child");
+        // The operation itself ends it, before the next one could.
         match ends_it {
             0 => {
                 let id = host.pod(&spec());
+                assert!(!cgroup.exists(), "a create ends it");
                 host.adapter.destroy(&id).expect("destroy");
             }
-            1 => host.adapter.destroy(&live).expect("destroy"),
+            1 => {
+                host.adapter.destroy(&live).expect("destroy");
+                assert!(!cgroup.exists(), "a destroy ends it");
+            }
             _ => {}
         }
-        // The last of the three ends it and then finds the layer free.
+        // A release ends it, and then finds the layer free.
         host.adapter.release(&layer).expect("release");
         assert!(!cgroup.exists());
         let _ = host.adapter.destroy(&live);
