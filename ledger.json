@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 160,
-   "note": "PR 5 of 7 = #160: run 1 findings fixed (db9bc45), QA recheck + review run 2 of 3 running",
-   "updated_at": "2026-12-01T04:34:06+00:00",
+   "note": "PR 5 of 7 = #160: review run 2 of 3: 8 contract-strength findings, fix round 2 running; QA recheck of db9bc45 running",
+   "updated_at": "2026-12-01T04:56:45+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1936,14 +1936,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-28T10:27:48+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "9c692a2a",
-   "note": "PR 1/6 (#146) and PR 2/6 (#147) merged; PR 3 boneli-sys anchors next"
-  },
-  {
    "at": "2026-11-28T11:35:53+00:00",
    "issue": 149,
    "from": null,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 5 of 7 = #160: run 1 findings fixed (db9bc45), QA recheck + review run 2 of 3 running"
+  },
+  {
+   "at": "2026-12-01T04:56:45+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 5 of 7 = #160: review run 2 of 3: 8 contract-strength findings, fix round 2 running; QA recheck of db9bc45 running"
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T04:34:06+00:00",
+ "updated_at": "2026-12-01T04:56:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2376,7 +2376,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796078406,
+  "at": 1796101005,
   "private": false
  },
  "schema": 2,
