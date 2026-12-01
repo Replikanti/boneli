@@ -11,18 +11,28 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the application and two support crates (ADR-042). No
-# external edge. Part 4 of #8 holds only the tree module, which reads the
-# trees a pod wrote (ADR-042, D5 and D6); the pod itself is part 6.
+# Adapter crate: the application and three support crates (ADR-042). No
+# external edge, and no `unsafe`: every syscall is boneli-sys's.
 [dependencies]
-# `TreePath`, the path rule of the workspace format (ADR-018), and
-# `RelativePath` with `overlapping_paths`, the paths `copy_out` and `seal`
-# take (ADR-042, D2), and `SandboxError`, what a tree error becomes.
+# The `Sandbox` port this crate adapts (ADR-042, D2), and `TreePath`, the
+# path rule of the workspace format (ADR-018).
 boneli-app.workspace = true
-# `fs::open_beneath`, `fs::read_link` and `fs::read_dir`, the calls that
-# read an agent-written tree without following anything it planted
-# (ADR-042, D5); the one crate with unsafe code, a support crate.
+# Anchors and joined execs, cgroups, the frozen pod, and the calls that read
+# an agent-written tree without following anything it planted (ADR-042, D3
+# to D8); the one crate with unsafe code, a support crate.
 boneli-sys.workspace = true
-# The workspace format (ADR-010, D2) the export is built in, under this
-# crate's tree path rule (ADR-042, D1). A support crate, no external edge.
+# The workspace format (ADR-010, D2) the export is built in and the copy-in
+# reads, under this crate's tree path rule (ADR-042, D1), and
+# `materialize`, which writes it. A support crate, no external edge.
 boneli-workspace.workspace = true
+# The rules for the adapter's root (ADR-024) and `remove_tree`, which
+# removes a sealed layer whatever its depth (ADR-042, D6). A support crate,
+# no external edge.
+boneli-private-dir.workspace = true
+
+[dev-dependencies]
+# The same crate with its test seams, `Cgroup::fail_stats_keeper` and
+# `Child::fail_supervisor`, which the tests of the fail-closed outcomes use
+# (ADR-042, D8). Dev-only, so normal builds never see the feature
+# (resolver 3).
+boneli-sys = { workspace = true, features = ["test-seam"] }

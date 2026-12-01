@@ -1,0 +1,591 @@
+//! The pod's storage: the copy-in, the frozen reads, the sealed layers and
+//! what `create` refuses about them (ADR-042, D4 to D7).
+
+use super::*;
+use crate::faults::Fault;
+use boneli_app::{Broker, BrokerName, LayerRef};
+use std::sync::mpsc;
+
+/// A pod of the phase that can be sealed, with this workspace.
+fn prepare() -> SandboxSpec {
+    SandboxSpec {
+        phase: Phase::Prepare,
+        ..spec()
+    }
+}
+
+/// `spec` with these dependencies.
+fn with_layers(layers: &[&LayerRef]) -> SandboxSpec {
+    SandboxSpec {
+        dependencies: layers.iter().map(|l| (*l).clone()).collect(),
+        ..spec()
+    }
+}
+
+fn frozen(host: &Host, id: &SandboxId) -> String {
+    host.cgroup_file(id, "cgroup.freeze").trim().to_string()
+}
+
+/// A layer with `deps/lib/code` and an executable and a symlink next to it.
+fn sealed(host: &Host) -> LayerRef {
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir -p deps/lib && printf code > deps/lib/code && printf run > deps/run && \
+         chmod 755 deps/run && ln -s lib/code deps/link",
+    );
+    let layer = host
+        .adapter
+        .seal(&id, &[path("deps")])
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+    host.adapter.destroy(&id).expect("destroy");
+    layer
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn pod_seal_round_trips() {
+    let _runs = shared();
+    let host = Host::new("seal");
+    let layer = sealed(&host);
+    assert_eq!(host.layer_dirs(), 1);
+    let id = host.pod(&with_layers(&[&layer]));
+    let out = host.sh(
+        &id,
+        "cat deps/lib/code deps/link deps/run && [ -x deps/run ] && [ ! -x deps/lib/code ] && \
+         readlink deps/link && ls -A deps",
+    );
+    assert_eq!(out, "codecoderunlib/code\nlib\nlink\nrun\n");
+    // Only the directories' entries, and only in the first container.
+    assert_eq!(
+        host.adapter.export(&id).expect("export"),
+        spec().workspace.as_bytes()
+    );
+    host.adapter.destroy(&id).expect("destroy");
+    host.adapter.release(&layer).expect("release");
+    assert_eq!(host.layer_dirs(), 0);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn dependencies_are_read_only() {
+    let _runs = shared();
+    let host = Host::new("dependencies");
+    let layer = sealed(&host);
+    for user in [0, 1000] {
+        let id = host.pod(&SandboxSpec {
+            user,
+            ..with_layers(&[&layer])
+        });
+        // The files are the user's own on the host, so only the mount keeps
+        // it from them.
+        host.sh(
+            &id,
+            "[ -O deps/lib/code ] && ! (echo x > deps/lib/code) 2>/dev/null && \
+             ! (echo x > deps/new) 2>/dev/null && ! chmod 777 deps/lib/code 2>/dev/null && \
+             ! rm -f deps/lib/code 2>/dev/null && ! mv deps moved 2>/dev/null && \
+             ! touch deps/run 2>/dev/null && ! umount deps 2>/dev/null && \
+             ! mount -o remount,rw deps 2>/dev/null",
+        );
+        assert_eq!(host.sh(&id, "cat deps/lib/code"), "code");
+        host.adapter.destroy(&id).expect("destroy");
+    }
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn failed_seal_leaves_no_layer() {
+    let _runs = shared();
+    let host = Host::new("seal-fails");
+    let id = host.pod(&prepare());
+    // The second directory cannot be read, after the first was copied.
+    host.sh(
+        &id,
+        "mkdir -p one two && printf x > one/f && printf x > two/f && chmod 000 two/f",
+    );
+    let why = detail(host.adapter.seal(&id, &[path("one"), path("two")]));
+    assert!(why.contains("two/f"), "{why}");
+    assert_eq!(host.layer_dirs(), 0, "the partial copy is removed");
+    assert_eq!(frozen(&host, &id), "0");
+    // The sandbox itself did not fail.
+    host.sh(&id, "chmod 644 two/f");
+    host.adapter.seal(&id, &[path("two")]).expect("seal");
+    assert_eq!(host.layer_dirs(), 1);
+    // No path, and the agent's phase, give no layer either.
+    detail(host.adapter.seal(&id, &[]));
+    let agent = host.pod(&spec());
+    host.sh(&agent, "mkdir one && printf x > one/f");
+    detail(host.adapter.seal(&agent, &[path("one")]));
+    assert_eq!(host.layer_dirs(), 1);
+}
+
+/// std's remover holds a descriptor per level, and the copier admits more
+/// levels than the soft descriptor limit (D6).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn release_removes_a_deep_layer() {
+    if !isolated_with(
+        "host::storage::release_removes_a_deep_layer",
+        "ulimit -Sn 64",
+    ) {
+        return;
+    }
+    let host = Host::new("deep");
+    let mut prepare = prepare();
+    prepare.limits.workspace_inodes = 2_000;
+    let id = host.pod(&prepare);
+    host.sh(
+        &id,
+        "p=deep/$(printf 'd/%.0s' $(seq 1500)) && mkdir -p $p && printf x > ${p}f",
+    );
+    let layer = host
+        .adapter
+        .seal(&id, &[path("deep")])
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+    host.adapter.destroy(&id).expect("destroy");
+    assert_eq!(host.layer_dirs(), 1);
+    host.adapter.release(&layer).expect("release");
+    assert_eq!(host.layer_dirs(), 0);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn copy_in_out_of_space_fails() {
+    let _runs = shared();
+    let host = Host::new("enospc");
+    let mut spec = spec();
+    spec.limits.workspace_bytes = 1 << 20;
+    // It fits the inodes; the bytes do not fit the tmpfs.
+    spec.workspace = workspace(&[("a", &vec![b'a'; 2 << 20])]);
+    let why = detail(host.adapter.create(&spec));
+    assert!(why.contains("copy-in"), "{why}");
+    assert_eq!(host.pod_dirs(), 0);
+    assert_eq!(leases(&host.leases).live, 0);
+    // Exactly the size is admitted: the tmpfs counts data pages only.
+    spec.workspace = workspace(&[("a", &vec![b'a'; 1 << 20])]);
+    host.pod(&spec);
+}
+
+/// No file that the tmpfs can hold is longer than it; a sparse one reads as
+/// zeros of its full size.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn copy_out_is_capped() {
+    let _runs = shared();
+    let host = Host::new("sparse");
+    let id = host.pod(&spec());
+    host.sh(
+        &id,
+        "truncate -s 16777216 whole && truncate -s 16777217 more",
+    );
+    let whole = host
+        .adapter
+        .copy_out(&id, &path("whole"))
+        .expect("copy_out");
+    assert_eq!(whole.len(), 16 << 20);
+    let why = detail(host.adapter.copy_out(&id, &path("more")));
+    assert!(why.contains("16777216 bytes"), "{why}");
+}
+
+/// The copied-in pages are charged to the runner, whose processes wrote
+/// them (D4), so the runner, not the pod, must hold them.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn copied_in_bytes_are_not_the_pods() {
+    let _runs = shared();
+    let host = Host::new("charge");
+    let mut spec = spec();
+    spec.limits.workspace_bytes = 96 << 20;
+    spec.workspace = workspace(&[("big", &vec![b'x'; 64 << 20])]);
+    let id = host.pod(&spec);
+    let stat = host.cgroup_file(&id, "memory.stat");
+    let shmem: u64 = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("shmem "))
+        .expect("a shmem line")
+        .parse()
+        .expect("a number");
+    report(&format!(
+        "shmem of a pod with 64 MiB copied in: {shmem} bytes"
+    ));
+    assert!(shmem < 32 << 20, "{shmem} bytes are the pod's");
+    assert_eq!(host.sh(&id, "wc -c < big").trim(), (64 << 20).to_string());
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn workspace_inodes_cover_snapshot() {
+    let _runs = shared();
+    let host = Host::new("inodes");
+    let prepare = host.pod(&prepare());
+    host.sh(&prepare, "mkdir node_modules && printf x > node_modules/f");
+    let layer = host
+        .adapter
+        .seal(&prepare, &[path("node_modules")])
+        .expect("seal");
+    let files: Vec<String> = (0..10).map(|k| format!("f{k}")).collect();
+    let files: Vec<(&str, &[u8])> = files.iter().map(|f| (f.as_str(), &b"x"[..])).collect();
+    let mut spec = with_layers(&[&layer]);
+    spec.workspace = workspace(&files);
+    // 10 files, the root and the mount point.
+    spec.limits.workspace_inodes = 11;
+    let before = leases(&host.leases).taken;
+    let why = detail(host.adapter.create(&spec));
+    assert!(why.contains("12 inodes"), "{why}");
+    assert_eq!(
+        leases(&host.leases).taken,
+        before,
+        "before anything is leased"
+    );
+    // The kernel counts an inode's security label against the same budget
+    // (`shmem_initxattrs`, 1,024 bytes an inode), so where files are
+    // labelled, exactly enough fails closed at the copy-in and some more is
+    // needed.
+    let labelled = Path::new("/sys/fs/selinux/enforce").exists();
+    let enough = if labelled { 14 } else { 12 };
+    spec.limits.workspace_inodes = 12;
+    if labelled {
+        let why = detail(host.adapter.create(&spec));
+        assert!(why.contains("copy-in"), "{why}");
+        spec.limits.workspace_inodes = enough;
+    }
+    let id = host.pod(&spec);
+    assert_eq!(host.sh(&id, "cat node_modules/f"), "x");
+    // The tmpfs has no inode left, so the count is the kernel's too.
+    host.sh(&id, "! (: > more) 2>/dev/null");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn workspace_metadata_carried() {
+    let _runs = shared();
+    let host = Host::new("metadata");
+    let spec = SandboxSpec {
+        workspace: workspace(&[(".git/HEAD", b"ref: refs/heads/x\n"), ("src/lib.rs", b"fn")]),
+        ..spec()
+    };
+    let id = host.pod(&spec);
+    assert_eq!(host.sh(&id, "cat .git/HEAD"), "ref: refs/heads/x\n");
+    assert_eq!(
+        host.adapter.export(&id).expect("export"),
+        spec.workspace.as_bytes()
+    );
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn odd_workspaces_round_trip() {
+    let _runs = shared();
+    let host = Host::new("odd");
+    // Empty, and emptied.
+    let id = host.pod(&spec());
+    assert_eq!(host.adapter.export(&id).expect("export"), MAGIC);
+    let id = host.pod(&SandboxSpec {
+        workspace: workspace(&[("a/b", b"x"), ("c", b"")]),
+        ..spec()
+    });
+    assert_eq!(host.adapter.copy_out(&id, &path("c")), Ok(vec![]));
+    host.sh(&id, "rm -rf a c");
+    assert_eq!(host.adapter.export(&id).expect("export"), MAGIC);
+    // Names git carries and an agent cannot cite (ADR-018), modes, links.
+    let entry = |name: &[u8], kind, data: &[u8]| {
+        (
+            TreePath::parse(name).expect("a valid path"),
+            kind,
+            data.to_vec(),
+        )
+    };
+    let entries = [
+        entry(b" ", Kind::File, b"blank"),
+        entry(b"..\\x", Kind::File, b"backslash"),
+        entry(b"link", Kind::Symlink, b"/etc/passwd"),
+        entry(b"run", Kind::Executable, b"#!/bin/sh\n"),
+        entry(b"x/\xff\xfe", Kind::File, b"not UTF-8"),
+    ];
+    let odd = Workspace::from_sorted(entries, DEFAULT_MAX_NODES)
+        .expect("a workspace")
+        .encode();
+    let id = host.pod(&SandboxSpec {
+        workspace: WorkspaceBytes::new(odd.clone()),
+        ..spec()
+    });
+    assert_eq!(host.adapter.export(&id).expect("export"), odd);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn create_refuses_malformed_workspace() {
+    let _runs = shared();
+    let host = Host::new("malformed");
+    let whole = workspace(&[("a", b"x"), ("b", b"y")]);
+    let cut = whole.as_bytes()[..whole.len() - 1].to_vec();
+    let mut magic = whole.as_bytes().to_vec();
+    magic[0] ^= 1;
+    for (what, bytes) in [
+        ("nothing", vec![]),
+        ("a wrong magic", magic),
+        ("a partial last entry", cut),
+        ("a partial magic", MAGIC[..MAGIC.len() - 1].to_vec()),
+    ] {
+        let why = detail(host.adapter.create(&SandboxSpec {
+            workspace: WorkspaceBytes::new(bytes),
+            ..spec()
+        }));
+        assert!(why.contains("workspace"), "{what}: {why}");
+    }
+    assert_eq!(leases(&host.leases).taken, 0, "before anything is leased");
+    assert_eq!(host.pod_dirs(), 0);
+}
+
+/// Checked before any process starts, not only by the copy-in (m14, m15).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn colliding_dependencies_start_nothing() {
+    let _runs = shared();
+    let host = Host::new("collide");
+    let layer = sealed(&host);
+    let other = sealed(&host);
+    let before = leases(&host.leases).taken;
+    for file in ["deps", "deps/lib/code", "deps/new"] {
+        let why = detail(host.adapter.create(&SandboxSpec {
+            workspace: workspace(&[(file, b"tracked")]),
+            ..with_layers(&[&layer])
+        }));
+        assert!(why.contains("hide"), "{why}");
+    }
+    let why = detail(host.adapter.create(&with_layers(&[&layer, &other])));
+    assert!(why.contains("overlap"), "{why}");
+    assert_eq!(leases(&host.leases).taken, before);
+    // None of them counts as mounted.
+    host.adapter.release(&layer).expect("release");
+    host.adapter.release(&other).expect("release");
+    detail(host.adapter.create(&with_layers(&[&layer])));
+    assert_eq!(leases(&host.leases).taken, before);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn broker_must_be_a_socket() {
+    let _runs = shared();
+    let host = Host::new("broker");
+    let socket = host.broker_socket();
+    let dir = host.scratch.path("brokers");
+    fs::create_dir(&dir).expect("mkdir");
+    fs::write(dir.join("file"), "").expect("a file");
+    symlink(&socket, dir.join("link")).expect("a symlink to the socket");
+    let parent = Path::new(&socket).parent().expect("its directory");
+    symlink(parent, dir.join("through")).expect("a symlink to its directory");
+    let text = |p: &str| dir.join(p).to_str().expect("UTF-8").to_string();
+    let with = |socket: String| SandboxSpec {
+        brokers: vec![Broker {
+            name: BrokerName::parse("sql").expect("a valid name"),
+            socket,
+        }],
+        ..spec()
+    };
+    for bad in [
+        text("file"),
+        text("link"),
+        text("through/b.sock"),
+        text("missing"),
+        dir.to_str().expect("UTF-8").to_string(),
+    ] {
+        let why = detail(host.adapter.create(&with(bad.clone())));
+        assert!(why.contains("broker"), "{bad}: {why}");
+    }
+    assert_eq!(leases(&host.leases).taken, 0, "before anything is leased");
+    let id = host.pod(&with(socket));
+    host.sh(&id, "[ -S /run/boneli/sql.sock ]");
+    // The second container has no broker.
+    let mut two = with(host.broker_socket());
+    two.containers.push(container("db", "rootfs-2"));
+    let id = host.pod(&two);
+    host.sh_in(&id, "db", "! [ -e /run/boneli ]");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn root_layer_cap() {
+    let _runs = shared();
+    let host = Host::with_images("layers", |scratch, mut images| {
+        let mut many = images["rootfs-1"].clone();
+        for k in many.len()..163 {
+            let dir = scratch.path(&format!("layer-{k}"));
+            fs::create_dir(&dir).expect("mkdir");
+            fs::write(dir.join(format!("f{k}")), "").expect("write");
+            many.push(dir);
+        }
+        images.insert(String::from("most"), many[..162].to_vec());
+        images.insert(String::from("more"), many);
+        images.insert(String::from("none"), vec![]);
+        images
+    });
+    let of = |rootfs: &str| SandboxSpec {
+        containers: vec![container("app", rootfs)],
+        ..spec()
+    };
+    for rootfs in ["more", "none"] {
+        let why = detail(host.adapter.create(&of(rootfs)));
+        assert!(why.contains("1 to 162"), "{why}");
+    }
+    assert_eq!(host.pod_dirs(), 0);
+    assert_eq!(leases(&host.leases).live, 0);
+    let id = host.pod(&of("most"));
+    host.sh(&id, "[ -e /f3 ] && [ -e /f161 ] && ! [ -e /f162 ]");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn layer_paths_are_checked() {
+    let _runs = shared();
+    let host = Host::with_images("layer-paths", |scratch, mut images| {
+        let link = scratch.path("link");
+        symlink("image-1", &link).expect("symlink");
+        let good = images["rootfs-1"].clone();
+        for (name, bad) in [
+            ("symlink", link),
+            ("relative", PathBuf::from("usr")),
+            ("missing", scratch.path("missing")),
+            ("dots", scratch.path("base/../base")),
+        ] {
+            let mut layers = good.clone();
+            layers.push(bad);
+            images.insert(name.to_string(), layers);
+        }
+        images
+    });
+    for rootfs in ["symlink", "relative", "missing", "dots"] {
+        let why = detail(host.adapter.create(&SandboxSpec {
+            containers: vec![container("app", "rootfs-1"), container("db", rootfs)],
+            ..spec()
+        }));
+        assert!(why.contains("\"db\": layer 3"), "{rootfs}: {why}");
+    }
+    assert_eq!(host.pod_dirs(), 0);
+    assert_eq!(leases(&host.leases).live, 0);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn reads_thaw_on_success_and_error() {
+    let _runs = shared();
+    let host = Host::new("thaw");
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir d && printf x > d/f && mkfifo fifo && printf y > g",
+    );
+    let thawed = |what: &str| {
+        assert_eq!(frozen(&host, &id), "0", "after {what}");
+        // And it runs.
+        host.sh(&id, ":");
+    };
+    assert_eq!(host.adapter.copy_out(&id, &path("g")), Ok(b"y".to_vec()));
+    thawed("copy_out");
+    host.adapter.export(&id).expect("export");
+    thawed("export");
+    host.adapter.seal(&id, &[path("d")]).expect("seal");
+    thawed("seal");
+    assert_eq!(
+        host.adapter.copy_out(&id, &path("none")),
+        Err(SandboxError::NotFound)
+    );
+    thawed("copy_out of nothing");
+    detail(host.adapter.copy_out(&id, &path("fifo")));
+    thawed("copy_out of a FIFO");
+    host.sh(&id, "chmod 000 g");
+    let why = detail(host.adapter.export(&id));
+    assert!(why.contains("\"g\""), "{why}");
+    thawed("an export that fails");
+    detail(host.adapter.seal(&id, &[path("none")]));
+    thawed("a seal that fails");
+}
+
+/// A pod that cannot be frozen, or of which the runner does not know that
+/// it runs again, has failed: what its next command gives would be a
+/// verdict about a pod that stands still.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn freeze_timeout_fails_the_read() {
+    let _runs = shared();
+    let host = Host::new("freeze");
+    for (fault, what) in [
+        (Fault::ZeroFreezeBound, "freeze"),
+        (Fault::ThawFails, "thaw"),
+    ] {
+        let id = host.pod(&spec());
+        host.adapter.faults.inject(fault);
+        let why = detail(host.adapter.export(&id));
+        assert!(why.contains(what), "{why}");
+        host.adapter.faults.clear();
+        assert_eq!(frozen(&host, &id), "0", "nothing stays frozen");
+        // Sticky, and the sandbox can be destroyed.
+        let again = detail(host.adapter.exec(&id, &sh(":"), &limits()));
+        assert!(
+            again.contains("failed before") && again.contains(what),
+            "{again}"
+        );
+        detail(host.adapter.copy_out(&id, &path("x")));
+        detail(host.adapter.start(&id, &sh("sleep 1000")));
+        assert_eq!(host.adapter.service_refusals(&id), Ok(vec![]));
+        assert_eq!(host.adapter.destroy(&id), Ok(()));
+    }
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn export_waits_for_a_running_exec() {
+    let _runs = shared();
+    let host = Host::new("export-waits");
+    let id = host.pod(&spec());
+    std::thread::scope(|s| {
+        let (started, begun) = mpsc::channel();
+        let (host, id) = (&host, &id);
+        let exec = s.spawn(move || {
+            started.send(()).expect("the main thread waits");
+            host.run(id, &sh("printf half > f; sleep 1; printf whole > f"))
+        });
+        begun.recv().expect("the exec's thread started");
+        until("the exec runs", || host.tasks(id) > 1);
+        let export = host.adapter.export(id).expect("export");
+        assert_eq!(export, workspace(&[("f", b"whole")]).as_bytes());
+        assert_eq!(exec.join().expect("no panic").status, ExitStatus::Code(0));
+    });
+}
+
+/// A file a service rewrites between two contents of one length is exported
+/// as exactly one of them: the pod stands still while it is read. The
+/// service writes each with one call of 1 MiB, which a freeze does not cut.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn export_is_consistent_while_a_service_writes() {
+    let _runs = shared();
+    let host = Host::new("consistent");
+    let mut spec = spec();
+    spec.workspace = workspace(&[("f", &vec![b'a'; 1 << 20])]);
+    let id = host.pod(&spec);
+    let service = perl(
+        "my @c = ('a' x (1<<20), 'b' x (1<<20)); open(my $f, '+<', 'f') or die; my $k = 0; \
+         while (1) { sysseek($f, 0, 0); syswrite($f, $c[$k ^= 1]) == 1<<20 or die; }",
+    );
+    host.adapter.start(&id, &service).expect("start");
+    let a = workspace(&[("f", &vec![b'a'; 1 << 20])]);
+    let b = workspace(&[("f", &vec![b'b'; 1 << 20])]);
+    let mut seen = [0; 2];
+    for _ in 0..40 {
+        let export = host.adapter.export(&id).expect("export");
+        if export == a.as_bytes() {
+            seen[0] += 1;
+        } else if export == b.as_bytes() {
+            seen[1] += 1;
+        } else {
+            panic!("a mix of both contents");
+        }
+        let file = host.adapter.copy_out(&id, &path("f")).expect("copy_out");
+        assert!(
+            file.iter().all(|b| *b == file[0]),
+            "copy_out gave a mix of both contents"
+        );
+    }
+    report(&format!("exports of the two contents: {seen:?}"));
+}

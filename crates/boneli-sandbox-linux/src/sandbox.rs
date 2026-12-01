@@ -1,0 +1,316 @@
+//! [`LinuxSandbox`]: the `Sandbox` port on the runtime of `boneli-sys`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use boneli_app::{
+    Broker, Command, ExecResult, LayerRef, Limits, Phase, RelativePath, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, ServiceRefusals,
+};
+use boneli_sys::{IoLimits, Parent};
+use boneli_workspace::DEFAULT_MAX_NODES;
+
+use crate::config::{
+    LinuxSandboxConfig, OpenError, Overridden, Rootfs, create_root, require_no_swap, runner_cgroup,
+};
+use crate::faults::Faults;
+use crate::layers::{Layers, conflict, inodes, remove};
+use crate::pod::{Builder, Parts, Pod, failed, lock};
+use crate::tree::{self, Caps, Workspace};
+
+/// The `Sandbox` port on the Linux runtime: pods of containers in one
+/// cgroup and one `lo`-only network namespace (ADR-042).
+///
+/// Dropping it destroys every live pod and removes its root, sealed layers
+/// included; a pod that could not be ended, then or before, leaves the root
+/// in place and its cgroup in `boneli_sys::leaked_cgroups`.
+///
+/// The runner's process is the parent of every program, so nothing else in
+/// it may reap with `waitpid(-1)` or ignore `SIGCHLD`. A pod at rest holds
+/// 8 + 2n + 4s descriptors for n containers and s services, plus what its
+/// leases hold, and one thread plus one per service; a running exec adds 6
+/// descriptors and a thread. What a pod's workspace was created with stays
+/// charged to the runner's memory (ADR-042, D4).
+pub struct LinuxSandbox {
+    parent: Parent,
+    root: PathBuf,
+    rootfs: Box<dyn Rootfs>,
+    io: IoLimits,
+    overridden: Vec<Overridden>,
+    /// The prefix of every cgroup name of this adapter.
+    prefix: String,
+    /// The number of the next pod, starting at 1; never reused.
+    next: AtomicU64,
+    pods: Mutex<BTreeMap<SandboxId, Arc<Pod>>>,
+    layers: Layers,
+    pub(crate) faults: Faults,
+}
+
+impl fmt::Debug for LinuxSandbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxSandbox")
+            .field("parent", &self.parent)
+            .field("root", &self.root)
+            .field("io", &self.io)
+            .field("overridden", &self.overridden)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A prefix no other adapter's cgroups below one parent have, also not those
+/// a runner left behind that had this process id: the process id, the time
+/// and a counter.
+fn prefix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "boneli-{}-{now:x}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The directories below the root: one for the pods, one for the layers.
+fn pods_dir(root: &Path) -> PathBuf {
+    root.join("pods")
+}
+
+fn layers_dir(root: &Path) -> PathBuf {
+    root.join("layers")
+}
+
+impl LinuxSandbox {
+    /// Sets the runner's own swap limit to 0 (ADR-042, D4) and creates the
+    /// root.
+    pub fn new(config: LinuxSandboxConfig) -> Result<LinuxSandbox, OpenError> {
+        LinuxSandbox::new_in(config, runner_cgroup())
+    }
+
+    /// [`LinuxSandbox::new`] with the runner's own cgroup at `cgroup`.
+    pub(crate) fn new_in(
+        config: LinuxSandboxConfig,
+        cgroup: Result<PathBuf, String>,
+    ) -> Result<LinuxSandbox, OpenError> {
+        let overridden = require_no_swap(cgroup, config.host)?;
+        let root = create_root(&config.root)?;
+        for dir in [pods_dir(&root), layers_dir(&root)] {
+            if let Err(source) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+                let _ = remove(&root);
+                return Err(OpenError::Io { path: dir, source });
+            }
+        }
+        Ok(LinuxSandbox {
+            parent: config.parent,
+            layers: Layers::new(layers_dir(&root)),
+            root,
+            rootfs: config.rootfs,
+            io: config.io,
+            overridden: overridden.into_iter().collect(),
+            prefix: prefix(),
+            next: AtomicU64::new(1),
+            pods: Mutex::new(BTreeMap::new()),
+            faults: Faults::default(),
+        })
+    }
+
+    /// The host requirements that do not hold and run under an override of
+    /// the configuration, for the operator's log.
+    pub fn overridden(&self) -> &[Overridden] {
+        &self.overridden
+    }
+
+    pub(crate) fn pod(&self, id: &SandboxId) -> Result<Arc<Pod>, SandboxError> {
+        lock(&self.pods)
+            .get(id)
+            .cloned()
+            .ok_or(SandboxError::UnknownSandbox)
+    }
+
+    /// Everything `create` refuses before it leases a root filesystem or
+    /// starts a process: a malformed workspace, unknown layers, paths that
+    /// collide, too few inodes, a broker that is no socket. Returns the
+    /// workspace, its caps and the mounted layers, which `parts` counts.
+    fn admit(
+        &self,
+        spec: &SandboxSpec,
+        parts: &mut Parts,
+    ) -> Result<(Workspace, Caps, Vec<crate::layers::Dependency>), String> {
+        spec.check().map_err(|e| e.to_string())?;
+        let limits = &spec.limits;
+        let workspace = Workspace::decode(spec.workspace.as_bytes(), DEFAULT_MAX_NODES)
+            .map_err(|e| format!("the workspace: {e}"))?;
+        let caps = Caps::for_workspace(limits.workspace_bytes)
+            .ok_or("workspace_bytes leaves no room for an export's names")?;
+        let dependencies = self.layers.mount(&spec.dependencies)?;
+        parts.layers = spec.dependencies.clone();
+        if let Some(why) = conflict(&dependencies, &workspace) {
+            return Err(why);
+        }
+        let needed = inodes(&dependencies, &workspace);
+        if needed > limits.workspace_inodes {
+            return Err(format!(
+                "the workspace needs {needed} inodes, workspace_inodes is {}",
+                limits.workspace_inodes
+            ));
+        }
+        for broker in &spec.brokers {
+            check_broker(broker)?;
+        }
+        Ok((workspace, caps, dependencies))
+    }
+
+    fn build(&self, spec: &SandboxSpec, n: u64, parts: &mut Parts) -> Result<Caps, String> {
+        let (workspace, caps, dependencies) = self.admit(spec, parts)?;
+        let builder = Builder {
+            parent: &self.parent,
+            io: &self.io,
+            rootfs: &*self.rootfs,
+            faults: &self.faults,
+            dir: pods_dir(&self.root).join(n.to_string()),
+            cgroup: format!("{}-{n}", self.prefix),
+        };
+        builder.build(spec, &workspace, &dependencies, parts)?;
+        Ok(caps)
+    }
+}
+
+/// A broker's socket is a Unix socket at a path without a symlink: the
+/// sandbox binds whatever is there, read-only, where the shim connects.
+fn check_broker(broker: &Broker) -> Result<(), String> {
+    let path = Path::new(&broker.socket);
+    let at = |why: String| format!("the socket of broker {:?} {why}", broker.name.as_str());
+    let meta = fs::symlink_metadata(path).map_err(|e| at(format!("cannot be looked at: {e}")))?;
+    if !meta.file_type().is_socket() {
+        return Err(at(String::from("is not a Unix socket")));
+    }
+    match path.canonicalize() {
+        Ok(real) if real == path => Ok(()),
+        Ok(_) => Err(at(String::from("is not a path without symlinks"))),
+        Err(e) => Err(at(format!("cannot be resolved: {e}"))),
+    }
+}
+
+impl Sandbox for LinuxSandbox {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut parts = Parts::default();
+        let pod = match self.build(spec, n, &mut parts) {
+            Ok(caps) => Pod::new(spec, caps, parts),
+            Err(why) => {
+                return Err(failed(match parts.teardown(&self.layers) {
+                    Ok(()) => why,
+                    Err(also) => format!("{why}; its cleanup: {also}"),
+                }));
+            }
+        };
+        self.faults.created(&pod);
+        if let Err(error) = pod.verify() {
+            return Err(match pod.destroy(&self.layers) {
+                Ok(()) => error,
+                Err(also) => failed(format!("{error}; its cleanup: {also}")),
+            });
+        }
+        let id = SandboxId::new(format!("sandbox-{n}"));
+        lock(&self.pods).insert(id.clone(), Arc::new(pod));
+        Ok(id)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        self.pod(id)?.exec(command, limits, &self.faults)
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod(id)?.start(command, &self.faults)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        Ok(self.pod(id)?.service_refusals())
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        let pod = self.pod(id)?;
+        // No file that fits the workspace's tmpfs is longer; a sparse one
+        // can read as more.
+        let max = pod.workspace_bytes();
+        pod.read(&self.faults, |root| Ok(tree::read_file(root, path, max)?))
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        let pod = self.pod(id)?;
+        pod.read(&self.faults, |root| Ok(tree::export(root, pod.caps())?))
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        let pod = self.pod(id)?;
+        // Nothing the agent wrote becomes a layer (invariant 6).
+        if pod.phase() != Phase::Prepare {
+            return Err(failed(format!(
+                "only a Prepare sandbox can be sealed, this one is {:?}",
+                pod.phase()
+            )));
+        }
+        let (layer, dir) = self.layers.reserve();
+        let sealed = pod.read(&self.faults, |root| {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+            Ok(tree::copy_tree(root, paths, &dir, pod.caps())?)
+        });
+        match sealed {
+            Ok(()) => {
+                self.layers.add(layer.clone(), dir, paths.to_vec());
+                Ok(layer)
+            }
+            Err(error) => Err(match remove(&dir) {
+                Ok(()) => error,
+                Err(also) => failed(format!("{error}; the partial copy: {also}")),
+            }),
+        }
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.layers.release(layer).map_err(failed)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        let pod = lock(&self.pods)
+            .remove(id)
+            .ok_or(SandboxError::UnknownSandbox)?;
+        pod.destroy(&self.layers).map_err(failed)
+    }
+}
+
+impl Drop for LinuxSandbox {
+    /// A drop cannot return an error, so a failure is written to stderr, as
+    /// `boneli-sys` does for a cgroup it could not remove.
+    fn drop(&mut self) {
+        for (id, pod) in std::mem::take(&mut *lock(&self.pods)) {
+            if let Err(e) = pod.destroy(&self.layers) {
+                eprintln!("boneli-sandbox-linux: destroy {}: {e}", id.as_str());
+            }
+        }
+        // A pod that could not be ended, now or earlier, left its directory;
+        // it may still have that and a sealed layer mounted.
+        let left = fs::read_dir(pods_dir(&self.root)).map_or(true, |mut d| d.next().is_some());
+        if left {
+            return;
+        }
+        if let Err(e) = remove(&self.root) {
+            eprintln!("boneli-sandbox-linux: {e}");
+        }
+    }
+}

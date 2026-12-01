@@ -1,0 +1,497 @@
+//! Creating and ending pods: what is left behind, what runs in parallel and
+//! what a `destroy` waits for (ADR-042, D3 to D8).
+
+use super::*;
+use crate::faults::Fault;
+use boneli_app::{Broker, BrokerName};
+use boneli_sys::leaked_cgroups;
+use std::collections::BTreeSet;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// A bound between "at once" and the wall limit of the commands these tests
+/// cut off: what is reached before it did not wait for the limit.
+const SOON: Duration = Duration::from_millis(WALL_MS / 2);
+
+/// A command that runs until it is killed, or to a wall limit past every
+/// bound here.
+fn sleeper() -> Command {
+    command("/usr/bin/sleep", &["1000"])
+}
+
+/// What this process holds of the pods: its descriptors, its threads, its
+/// cgroups below the test's parent, the pod directories and the leases.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    descriptors: usize,
+    threads: usize,
+    cgroups: BTreeSet<String>,
+    pod_dirs: usize,
+    leases: usize,
+}
+
+fn entries(dir: &str) -> usize {
+    fs::read_dir(dir).expect("list").count()
+}
+
+impl Held {
+    fn now(host: &Host) -> Held {
+        // Another process's pods come and go meanwhile.
+        let own = format!("boneli-{}-", std::process::id());
+        let parent = parent();
+        let cgroups = fs::read_dir(parent.path())
+            .expect("list the parent")
+            .map(|e| {
+                let name = e.expect("an entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .filter(|name| name.starts_with(&own))
+            .collect();
+        drop(parent);
+        Held {
+            descriptors: entries("/proc/self/fd"),
+            threads: entries("/proc/self/task"),
+            cgroups,
+            pod_dirs: host.pod_dirs(),
+            leases: leases(&host.leases).live,
+        }
+    }
+}
+
+/// D10's formula: n containers and s services hold 8 + 2n + 4s descriptors
+/// and 1 + s threads at rest, a running exec 6 descriptors (two of them the
+/// read ends of its output) and a thread more; a destroy gives all back.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn runner_resources_are_accounted() {
+    if !isolated("host::lifecycle::runner_resources_are_accounted") {
+        return;
+    }
+    let host = Host::new("resources");
+    let before = Held::now(&host);
+    let id = host.pod(&two());
+    let at_rest = Held::now(&host);
+    assert_eq!(at_rest.cgroups.len(), before.cgroups.len() + 1);
+    assert_eq!(at_rest.descriptors, before.descriptors + 8 + 2 * 2);
+    assert_eq!(at_rest.threads, before.threads + 1);
+    assert_eq!((at_rest.pod_dirs, at_rest.leases), (1, 2));
+    host.adapter.start(&id, &sleeper()).expect("start");
+    let served = Held::now(&host);
+    assert_eq!(served.descriptors, at_rest.descriptors + 4);
+    assert_eq!(served.threads, at_rest.threads + 1);
+    std::thread::scope(|s| {
+        let exec = s.spawn(|| host.adapter.exec(&id, &sleeper(), &limits()));
+        until("the exec runs", || {
+            let now = Held::now(&host);
+            // The scoped thread itself is one more.
+            now.descriptors == served.descriptors + 6 && now.threads == served.threads + 2
+        });
+        assert_eq!(host.adapter.destroy(&id), Ok(()));
+        detail(exec.join().expect("no panic"));
+    });
+    assert_eq!(Held::now(&host), before);
+}
+
+/// A failure anywhere in a `create` leaves the cgroup parent, the pod
+/// directory, the descriptors, the threads and the leases as before.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn partial_create_cleans_up() {
+    if !isolated("host::lifecycle::partial_create_cleans_up") {
+        return;
+    }
+    let host = Host::with_images("partial", |scratch, mut images| {
+        // A layer that is a file: it resolves, and the kernel refuses it.
+        fs::write(scratch.path("file"), "").expect("write");
+        let mut layers = images["rootfs-1"].clone();
+        layers.push(scratch.path("file"));
+        images.insert(String::from("unmountable"), layers);
+        images
+    });
+    let second = |rootfs: &str| SandboxSpec {
+        containers: vec![container("app", "rootfs-1"), container("db", rootfs)],
+        ..spec()
+    };
+    let mut full = two();
+    full.limits.workspace_bytes = 1 << 20;
+    full.workspace = workspace(&[("a", &vec![b'a'; 2 << 20])]);
+    let brokered = SandboxSpec {
+        brokers: vec![Broker {
+            name: BrokerName::parse("sql").expect("a valid name"),
+            socket: String::from("/dev/null"),
+        }],
+        ..two()
+    };
+    let cases = [
+        ("the lease of the second", second("unknown"), "lease"),
+        ("the mounts of the second", second("unmountable"), "\"db\""),
+        ("the copy-in", full, "copy-in"),
+        ("a broker that is no socket", brokered, "not a Unix socket"),
+        ("the last resume", two(), "\"db\""),
+    ];
+    // A first pod, for what the process keeps from any.
+    let id = host.pod(&two());
+    host.adapter.destroy(&id).expect("destroy");
+    let before = Held::now(&host);
+    for (what, spec, named) in cases {
+        if what == "the last resume" {
+            host.adapter.faults.inject(Fault::LastResume);
+        }
+        let why = detail(host.adapter.create(&spec));
+        assert!(why.contains(named), "{what}: {why}");
+        assert!(!why.contains("cleanup"), "{what}: {why}");
+        assert_eq!(Held::now(&host), before, "after {what}");
+        host.adapter.faults.clear();
+    }
+    assert_eq!(leaked_cgroups(), Vec::<PathBuf>::new());
+    host.pod(&two());
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn failed_create_leaves_nothing() {
+    if !isolated("host::lifecycle::failed_create_leaves_nothing") {
+        return;
+    }
+    let host = Host::new("failed-create");
+    let id = host.pod(&SandboxSpec {
+        phase: Phase::Prepare,
+        ..spec()
+    });
+    host.sh(&id, "mkdir d && printf x > d/f");
+    let layer = host.adapter.seal(&id, &[path("d")]).expect("seal");
+    host.adapter.destroy(&id).expect("destroy");
+    let before = Held::now(&host);
+    let layers = host.layer_dirs();
+    // Too little memory for an anchor: the kernel kills it in its setup,
+    // after the dependency was counted.
+    let mut spec = SandboxSpec {
+        dependencies: vec![layer.clone()],
+        ..two()
+    };
+    spec.limits = PodLimits {
+        memory_bytes: 64 << 10,
+        workspace_bytes: 4 << 10,
+        tmp_bytes: 4 << 10,
+        shm_bytes: 4 << 10,
+        ..pod_limits()
+    };
+    let why = detail(host.adapter.create(&spec));
+    assert!(!why.trim().is_empty());
+    assert_eq!(Held::now(&host), before);
+    assert_eq!(host.layer_dirs(), layers);
+    // A pod that fails its first check, all its pieces in place.
+    host.adapter.faults.inject(Fault::KeeperFailsInCreate);
+    let why = detail(host.adapter.create(&SandboxSpec {
+        dependencies: vec![layer.clone()],
+        ..two()
+    }));
+    assert!(why.contains("statistics keeper"), "{why}");
+    host.adapter.faults.clear();
+    assert_eq!(Held::now(&host), before);
+    // The layer does not count as mounted.
+    host.adapter.release(&layer).expect("release");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn pins_live_until_destroy_returns() {
+    let _runs = shared();
+    let host = Host::new("pins");
+    let id = host.pod(&two());
+    let anchors = host.anchors(&id);
+    assert_eq!(anchors.len(), 2);
+    for pid in &anchors {
+        // Each anchor holds its own pins, one per layer.
+        let held = fs::read_dir(format!("/proc/{pid}/fd")).expect("its fds");
+        assert_eq!(held.count(), 3);
+    }
+    leases(&host.leases).watched = anchors;
+    assert_eq!(leases(&host.leases).live, 2);
+    host.adapter.destroy(&id).expect("destroy");
+    let seen = leases(&host.leases);
+    assert_eq!(seen.live, 0);
+    // No lease was dropped while a process of the pod, which has the layers
+    // mounted, was there.
+    assert_eq!(seen.alive_at_drop, [Vec::<i32>::new(), Vec::new()]);
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn drop_destroys_live_pods() {
+    let _runs = shared();
+    let host = Host::new("drop");
+    let ids = [host.pod(&two()), host.pod(&spec())];
+    host.adapter.start(&ids[0], &sleeper()).expect("start");
+    let cgroups: Vec<PathBuf> = ids.iter().map(|id| host.cgroup(id)).collect();
+    let Host {
+        adapter,
+        leases: shared,
+        scratch,
+        ..
+    } = host;
+    assert!(cgroups.iter().all(|c| c.exists()));
+    drop(adapter);
+    assert!(!cgroups.iter().any(|c| c.exists()));
+    assert_eq!(leases(&shared).live, 0);
+    assert!(!scratch.path("root").exists(), "the root is gone");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn parallel_creates_get_distinct_pods() {
+    let _runs = shared();
+    let host = Host::new("parallel");
+    let ids: Vec<SandboxId> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4)
+            .map(|k| {
+                let host = &host;
+                s.spawn(move || {
+                    let id = host.pod(&spec());
+                    host.sh(&id, &format!("printf {k} > f"));
+                    id
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("no panic"))
+            .collect()
+    });
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 4);
+    for (k, id) in ids.iter().enumerate() {
+        let content = host.adapter.copy_out(id, &path("f"));
+        assert_eq!(content, Ok(k.to_string().into_bytes()));
+    }
+    let cgroups: BTreeSet<PathBuf> = ids.iter().map(|id| host.cgroup(id)).collect();
+    assert_eq!(cgroups.len(), 4);
+}
+
+/// Runs `sleeper` in `id` on a thread of its own, and `then` once it runs;
+/// returns what the exec gave. Where `then` does not end it, it is ended
+/// afterwards by destroying the sandbox.
+fn while_running<T>(
+    host: &Host,
+    id: &SandboxId,
+    then: impl FnOnce() -> T,
+) -> (Result<ExecResult, SandboxError>, T) {
+    std::thread::scope(|s| {
+        let exec = s.spawn(|| host.adapter.exec(id, &sleeper(), &limits()));
+        let rest = host.tasks(id);
+        until("the exec runs", || host.tasks(id) > rest.max(1));
+        let got = then();
+        // Already destroyed where `then` did it.
+        let _ = host.adapter.destroy(id);
+        (exec.join().expect("no panic"), got)
+    })
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn pods_run_in_parallel() {
+    let _runs = shared();
+    let host = Host::new("in-parallel");
+    let a = host.pod(&spec());
+    let b = host.pod(&spec());
+    let started = Instant::now();
+    let (_, ()) = while_running(&host, &a, || {
+        host.sh(&b, "printf x > f");
+        host.adapter.export(&b).expect("export");
+        let c = host.pod(&spec());
+        host.adapter.destroy(&c).expect("destroy");
+    });
+    assert!(started.elapsed() < SOON, "they waited for the other pod");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn destroy_ends_a_running_exec() {
+    let _runs = shared();
+    let host = Host::new("destroy-exec");
+    let id = host.pod(&two());
+    let started = Instant::now();
+    let (exec, both) = while_running(&host, &id, || {
+        // Two at once: one ends it, the other finds no sandbox.
+        std::thread::scope(|s| {
+            let other = s.spawn(|| host.adapter.destroy(&id));
+            let one = host.adapter.destroy(&id);
+            [one, other.join().expect("no panic")]
+        })
+    });
+    assert!(started.elapsed() < SOON, "the destroy waited for the exec");
+    let why = detail(exec);
+    assert!(why.contains("destroyed while"), "{why}");
+    let ok = both.iter().filter(|r| r.is_ok()).count();
+    let unknown = both
+        .iter()
+        .filter(|r| **r == Err(SandboxError::UnknownSandbox))
+        .count();
+    assert_eq!((ok, unknown), (1, 1), "{both:?}");
+    assert_eq!(host.pod_dirs(), 0);
+    assert_eq!(leases(&host.leases).live, 0);
+}
+
+/// A `destroy` whose kill came too early for a program that was being placed
+/// in the cgroup: the exec does not run it to its wall limit, and the
+/// teardown kills it.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn destroy_during_a_setup_ends_the_exec() {
+    let _runs = shared();
+    let host = Host::new("destroy-setup");
+    let id = host.pod(&spec());
+    host.adapter.faults.inject(Fault::DestroyBegins);
+    let started = Instant::now();
+    let why = detail(host.adapter.exec(&id, &sleeper(), &limits()));
+    assert!(started.elapsed() < SOON, "the program ran on");
+    assert!(why.contains("destroyed while"), "{why}");
+    host.adapter.faults.clear();
+    // Whatever comes between it and the destroy finds no sandbox.
+    assert_eq!(
+        host.adapter.exec(&id, &sh(":"), &limits()),
+        Err(SandboxError::UnknownSandbox)
+    );
+    let cgroup = host.cgroup(&id);
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+    assert!(!cgroup.exists());
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn service_refusals_answer_during_an_exec() {
+    let _runs = shared();
+    let host = Host::new("records");
+    let id = host.pod(&spec());
+    let service = sh("unshare -U /bin/true 2>/dev/null; : > /tmp/done; exec sleep 1000");
+    host.adapter.start(&id, &service).expect("start");
+    host.sh(&id, "until [ -e /tmp/done ]; do sleep 0.02; done");
+    let (_, records) = while_running(&host, &id, || {
+        std::thread::scope(|s| {
+            let (send, recv) = mpsc::channel();
+            let (host, id) = (&host, &id);
+            s.spawn(move || send.send(host.adapter.service_refusals(id)));
+            let got = recv.recv_timeout(SOON);
+            if got.is_err() {
+                // Let the thread end before the test fails.
+                let _ = host.adapter.destroy(id);
+            }
+            got
+        })
+    });
+    let records = records
+        .expect("the records answer while a command runs")
+        .expect("records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].refusals.entries.len(), 1);
+}
+
+/// A cgroup that cannot be removed: the pod's processes may run, so what
+/// they may have mounted stays, and nothing waits for them.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn leaked_cgroup_keeps_what_it_may_hold() {
+    if !isolated("host::lifecycle::leaked_cgroup_keeps_what_it_may_hold") {
+        return;
+    }
+    let host = Host::new("leak");
+    let prepare = host.pod(&SandboxSpec {
+        phase: Phase::Prepare,
+        ..spec()
+    });
+    host.sh(&prepare, "mkdir d && printf x > d/f");
+    let layer = host.adapter.seal(&prepare, &[path("d")]).expect("seal");
+    host.adapter.destroy(&prepare).expect("destroy");
+    let id = host.pod(&SandboxSpec {
+        dependencies: vec![layer.clone()],
+        ..spec()
+    });
+    let cgroup = host.cgroup(&id);
+    // A child cgroup, as only the host can make one, keeps it.
+    for file in ["cgroup.max.depth", "cgroup.max.descendants"] {
+        fs::write(cgroup.join(file), "1").expect("allow a child");
+    }
+    fs::create_dir(cgroup.join("child")).expect("a child cgroup");
+    let why = detail(host.adapter.destroy(&id));
+    assert!(
+        why.contains(cgroup.to_str().expect("UTF-8")),
+        "the cgroup is named: {why}"
+    );
+    assert_eq!(leaked_cgroups(), std::slice::from_ref(&cgroup));
+    assert_eq!(host.adapter.destroy(&id), Err(SandboxError::UnknownSandbox));
+    assert_eq!(leases(&host.leases).live, 1, "the lease is kept");
+    assert_eq!(host.pod_dirs(), 1, "the pod's directory stays");
+    detail(host.adapter.release(&layer));
+    assert_eq!(host.layer_dirs(), 1, "its layer counts as mounted");
+    let Host {
+        adapter, scratch, ..
+    } = host;
+    drop(adapter);
+    assert!(scratch.path("root/pods").exists(), "the root stays");
+    fs::remove_dir(cgroup.join("child")).expect("remove the child");
+    fs::remove_dir(&cgroup).expect("remove the cgroup");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn runner_swap_is_off() {
+    let _runs = shared();
+    let file = own_cgroup().join("memory.swap.max");
+    let host = Host::new("swap");
+    assert_eq!(fs::read_to_string(&file).expect("read").trim(), "0");
+    assert_eq!(host.adapter.overridden(), []);
+    // The pod's too.
+    let id = host.pod(&spec());
+    assert_eq!(host.cgroup_file(&id, "memory.swap.max").trim(), "0");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn runner_swap_refused_without_override() {
+    let _runs = shared();
+    let scratch = Scratch::new("swap-refused");
+    let with = |allow_runner_swap| {
+        let config = LinuxSandboxConfig {
+            parent: parent(),
+            root: scratch.path("root"),
+            rootfs: Box::new(TestRootfs {
+                images: BTreeMap::new(),
+                leases: SharedLeases::default(),
+            }),
+            io: IoLimits::none(),
+            host: HostOverrides { allow_runner_swap },
+        };
+        LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")))
+    };
+    let refused = with(false).expect_err("refused").to_string();
+    assert!(
+        refused.contains("MemorySwapMax=0") && refused.contains("allow_runner_swap"),
+        "{refused}"
+    );
+    assert!(!scratch.path("root").exists(), "nothing was created");
+    let adapter = with(true).expect("the override");
+    let said: Vec<String> = adapter.overridden().iter().map(|o| o.to_string()).collect();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("allow_runner_swap"), "{said:?}");
+}
+
+/// The pod's limits reach its cgroup, the CPU quota as `cpu_millis` × 100 µs
+/// per 100,000 µs.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn pod_limits_reach_the_cgroup() {
+    let _runs = shared();
+    let host = Host::new("limits");
+    let mut spec = spec();
+    spec.limits.cpu_millis = 1_500;
+    let id = host.pod(&spec);
+    let read = |file: &str| host.cgroup_file(&id, file).trim().to_string();
+    assert_eq!(read("cpu.max"), "150000 100000");
+    assert_eq!(read("memory.max"), (256u64 << 20).to_string());
+    assert_eq!(read("pids.max"), "64");
+    let size = |target: &str| host.sh(&id, &format!("df -k --output=size {target} | tail -1"));
+    assert_eq!(size("/workspace").trim(), "16384");
+    assert_eq!(size("/tmp").trim(), "16384");
+    assert_eq!(size("/dev/shm").trim(), "4096");
+    let inodes = host.sh(&id, "df --output=itotal /workspace | tail -1");
+    assert_eq!(inodes.trim(), "1000");
+}

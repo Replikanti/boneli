@@ -383,10 +383,10 @@ jobs:
                    kat_with_ring_x25519_halves_in_place implicit_rejection_is_not_an_error; do
             grep -q "^test pq::tests::$t \.\.\. ok$" "$out"
           done
-      # Both crates' test binaries in one build, before the host is
+      # The crates' test binaries in one build, before the host is
       # prepared: the AppArmor profile names their paths (ADR-009).
       - name: Build
-        run: cargo test -p boneli-sys -p boneli-oci --no-run
+        run: cargo test -p boneli-sys -p boneli-oci -p boneli-sandbox-linux --no-run
       # The error a user gets on an unprepared host, asserted exactly.
       - name: Unprepared runner
         env:
@@ -429,6 +429,13 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored host::
+      # The Sandbox adapter's host tests (#8, ADR-042): pods on the real
+      # runtime, the contract suite, the fail-closed outcomes.
+      - name: boneli-sandbox-linux host tests
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self \
+            cargo test -p boneli-sandbox-linux -- --ignored
       - name: No Python was called
         if: always()
         run: |

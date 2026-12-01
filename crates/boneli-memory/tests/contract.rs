@@ -605,6 +605,7 @@ pub fn workspace() -> contract::sandbox::Workspace<MemorySandbox> {
             settled: command("settled"),
         },
         end: command("end"),
+        unstartable: command("no-such-program"),
     }
 }
 
@@ -1384,7 +1385,7 @@ fn vacuous_fixtures_are_violations() {
             k,
         );
     }
-    let services: [Change; 12] = [
+    let services: [Change; 16] = [
         |w| w.refused_services[0].refusal = w.refusal.clone(),
         |w| w.refused_services[1].refusal = w.refusal.clone(),
         |w| w.refused_services[1].refusal = w.refused_services[0].refusal.clone(),
@@ -1397,6 +1398,13 @@ fn vacuous_fixtures_are_violations() {
         |w| w.after_again.reverse(),
         |w| w.ending_service.refusal.count = 2,
         |w| w.ending_service.refusal.pid = None,
+        // Review run 3 of #160: an `end` that is no program, and one that
+        // fails, ended no service; an unstartable command of a container
+        // the pod does not have fails at the container.
+        |w| w.end = command("no-such-program"),
+        |w| w.end = command("exit-3"),
+        |w| w.end = command("refused"),
+        |w| w.unstartable.container = ContainerName::parse("gone").expect("a valid name"),
     ];
     for (k, change) in services.into_iter().enumerate() {
         let changed = || {
