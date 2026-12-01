@@ -24,12 +24,6 @@ stat -c 'cgroup owner: %U (%u)' "/sys/fs/cgroup$cg"
 echo "controllers: $(cat "/sys/fs/cgroup$cg/cgroup.controllers")"
 echo "cgroup2 mount: $(awk '$5 == "/sys/fs/cgroup" { for (i = 7; $i != "-"; i++); print $(i + 1), $(i + 3) }' /proc/self/mountinfo)"
 echo "user: $(id)"
-# The io write path (#52): which dd the image ships, what the
-# sandbox's writes go through (whether the hold check of
-# destroy_lifts_io_throttle may read the writer's /proc files is
-# the kernel/yama/ptrace_scope line above).
-echo "dd: $(command -v dd || echo absent): $(dd --version 2>/dev/null | head -n1 || true)"
-echo "thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo absent)"
 # Huge pages (ADR-007, D2 and D7): what the hugetlb rows and
 # hugetlbfs_source_refused meet on this host.
 for k in nr_hugepages hugetlb_shm_group; do

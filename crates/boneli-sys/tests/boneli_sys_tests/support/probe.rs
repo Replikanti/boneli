@@ -108,6 +108,9 @@ pub fn main(action: &str) -> ! {
         "spin" => spin(),
         "io-write" => io_write(),
         "oom-adj-spawn" => oom_adj_spawn(),
+        "parent-open" => parent_open(),
+        "create-covered" => create_covered(),
+        "vacate" => vacate(),
         "seccomp-rows" => seccomp_rows(),
         "int80" => int80(),
         "caps" => caps(),
@@ -887,70 +890,22 @@ fn spin() {
     put("nr_throttled", &(throttled1 - throttled0).to_string());
 }
 
-/// How `io-write` opens its file (`BONELI_PROBE_DIRECT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoDirect {
-    /// Unset: `O_DIRECT`, and where the file system refuses it (EINVAL)
-    /// buffered with `fdatasync` after every write.
-    Auto,
-    /// `require`: `O_DIRECT`, no fallback.
-    Require,
-    /// `never`: no `O_DIRECT` and no `fdatasync` in the loop, so only the
-    /// kernel writes the data back while the loop runs.
-    Never,
-}
+/// How much `io-write` writes at once: 1 MiB.
+pub const IO_WRITE_CHUNK: usize = 1 << 20;
 
-/// What `io-write` writes: `size` bytes as writes of `chunk` bytes.
-#[derive(Debug, PartialEq, Eq)]
-pub struct IoWritePlan {
-    /// `BONELI_PROBE_SIZE`.
-    pub size: usize,
-    /// `BONELI_PROBE_CHUNK`, 1 MiB when unset.
-    pub chunk: usize,
-    /// `BONELI_PROBE_DIRECT`.
-    pub direct: IoDirect,
-}
-
-/// The plan from the values of `BONELI_PROBE_SIZE`, `BONELI_PROBE_CHUNK`
-/// and `BONELI_PROBE_DIRECT` (`None`: unset). A set chunk is ASCII digits,
-/// more than 0, a multiple of 4096 (the `O_DIRECT` alignment) and divides
-/// the size; the direct mode is exactly `require` or `never`.
-pub fn io_write_plan(
-    size: &str,
-    chunk: Option<&str>,
-    direct: Option<&str>,
-) -> Result<IoWritePlan, String> {
-    let size: usize = size
-        .parse()
-        .map_err(|_| "BONELI_PROBE_SIZE is not a number".to_string())?;
-    let chunk = match chunk {
-        None => 1 << 20,
-        Some(c) => {
-            let n: usize = if !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()) {
-                c.parse()
-                    .map_err(|_| format!("BONELI_PROBE_CHUNK {c:?} is out of range"))?
-            } else {
-                return Err(format!("BONELI_PROBE_CHUNK {c:?} is not a number"));
-            };
-            if n == 0 || !n.is_multiple_of(4096) || !size.is_multiple_of(n) {
-                return Err(format!(
-                    "BONELI_PROBE_CHUNK {n} must be a non-zero multiple of 4096 that divides {size}"
-                ));
-            }
-            n
-        }
-    };
-    let direct = match direct {
-        None => IoDirect::Auto,
-        Some("require") => IoDirect::Require,
-        Some("never") => IoDirect::Never,
-        Some(d) => return Err(format!("BONELI_PROBE_DIRECT {d:?} is not require or never")),
-    };
-    Ok(IoWritePlan {
-        size,
-        chunk,
-        direct,
-    })
+/// The bytes `io-write` writes, from the value of `BONELI_PROBE_SIZE`:
+/// ASCII digits, more than 0 and whole writes of [`IO_WRITE_CHUNK`].
+pub fn io_write_size(size: &str) -> Result<usize, String> {
+    let bytes: usize = Some(size)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("BONELI_PROBE_SIZE {size:?} is not a number"))?;
+    if bytes == 0 || !bytes.is_multiple_of(IO_WRITE_CHUNK) {
+        return Err(format!(
+            "BONELI_PROBE_SIZE {bytes} is not a non-zero multiple of {IO_WRITE_CHUNK}"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// A cgroup file's lines, whitespace normalized, joined by `;` (as
@@ -962,107 +917,31 @@ pub fn joined_lines(text: &str) -> String {
         .join(";")
 }
 
-/// How often the `never` loop prints a `progress` key: every 16 MiB.
+/// How often the `io-write` loop prints a `progress` key: every 16 MiB.
 pub const PROGRESS_EVERY: usize = 16 << 20;
 
-/// Writes `BONELI_PROBE_SIZE` bytes to `BONELI_PROBE_FILE` as writes of
-/// `BONELI_PROBE_CHUNK` bytes (1 MiB when unset), opened as
-/// `BONELI_PROBE_DIRECT` says ([`IoDirect`]: by default with `O_DIRECT`
-/// where the file system takes it, else `fdatasync` after every write),
-/// then `fdatasync`s and prints the elapsed time. Before that final
-/// `fdatasync` it prints `loop_ms`. With `never` it prints `loop_start=1`
-/// right before the loop (only there, so the other modes' writers keep
-/// their 38 bytes of output before the write, ADR-007 D8), and the loop
-/// prints a `progress` key every [`PROGRESS_EVERY`] bytes (`<MiB written>:<ms since
-/// the start>:<slowest write of the span in µs>`), so a writer killed in
-/// the loop leaves its timeline, and after the loop it reads its own
-/// cgroup once: `file_dirty` and `file_writeback` (`loop_file_dirty`,
-/// `loop_file_writeback`) and `io.stat` (`loop_io_stat`, lines joined by
-/// `;`). That read comes after the loop, whose outcome depends on the
-/// kernel's memory statistics; a read flushes them (#54).
+/// Writes `BONELI_PROBE_SIZE` bytes ([`io_write_size`]) to
+/// `BONELI_PROBE_FILE` as writes of [`IO_WRITE_CHUNK`] through the page
+/// cache, with no `fdatasync` in the loop, so only the kernel writes the
+/// data back while the loop runs; then `fdatasync`s and prints the elapsed
+/// time. Right before the loop it prints `loop_start=1`, in it a `progress`
+/// key every [`PROGRESS_EVERY`] bytes (`<MiB written>:<ms since the
+/// start>:<slowest write of the span in µs>`), so a writer killed in the
+/// loop leaves its timeline, and after it, before the final `fdatasync`,
+/// `loop_ms`. Then it reads its own cgroup once: `file_dirty` and
+/// `file_writeback` (`loop_file_dirty`, `loop_file_writeback`) and
+/// `io.stat` (`loop_io_stat`, lines joined by `;`). That read comes after
+/// the loop, whose outcome depends on the kernel's memory statistics; a
+/// read flushes them (#54).
 fn io_write() {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = input("BONELI_PROBE_FILE");
-    let plan = io_write_plan(
-        &input("BONELI_PROBE_SIZE"),
-        std::env::var("BONELI_PROBE_CHUNK").ok().as_deref(),
-        std::env::var("BONELI_PROBE_DIRECT").ok().as_deref(),
-    )
-    .unwrap_or_else(|e| fail(2, &e));
-    let size = plan.size;
-    let open = |extra: i32| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(extra)
-            .open(&path)
-    };
-    let (mut file, direct) = match plan.direct {
-        IoDirect::Auto => match open(libc::O_DIRECT) {
-            Ok(f) => (f, true),
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => (
-                open(0).unwrap_or_else(|e| fail(3, &format!("open {path}: {e}"))),
-                false,
-            ),
-            Err(e) => fail(3, &format!("open {path} with O_DIRECT: {e}")),
-        },
-        IoDirect::Require => (
-            open(libc::O_DIRECT)
-                .unwrap_or_else(|e| fail(3, &format!("open {path} with O_DIRECT: {e}"))),
-            true,
-        ),
-        IoDirect::Never => (
-            open(0).unwrap_or_else(|e| fail(3, &format!("open {path}: {e}"))),
-            false,
-        ),
-    };
-    let sync_each = !direct && plan.direct == IoDirect::Auto;
-    let chunk_len = plan.chunk;
-    // O_DIRECT needs an aligned buffer: a fresh anonymous mapping is page
-    // aligned, which covers the logical block size of every device the
-    // tests run on. It is advised MADV_NOHUGEPAGE before any byte is
-    // touched (review round 2 of PR 53): transparent huge pages would make
-    // its pages physically contiguous, the O_DIRECT bios as large as the
-    // huge pages (blk-throttle charges a bio whole, so the first one was
-    // counted only after 15.6 s at 1 MiB/s, measured), and the timing of
-    // destroy_lifts_io_throttle would depend on the host's THP setting.
-    // The allocator cannot give that order: it writes its header next to
-    // the buffer, which faults a huge page in under THP `always`.
-    // SAFETY: a new private anonymous mapping, no address hint, no file.
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            chunk_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if map == libc::MAP_FAILED {
-        fail(
-            3,
-            &format!("mmap the write buffer: {}", std::io::Error::last_os_error()),
-        );
-    }
-    // SAFETY: map is the start of the chunk_len-byte mapping made above.
-    let rc = unsafe { libc::madvise(map, chunk_len, libc::MADV_NOHUGEPAGE) };
-    // EINVAL for valid arguments means a kernel without transparent huge
-    // pages, so there is nothing to opt out of.
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EINVAL) {
-            fail(3, &format!("madvise MADV_NOHUGEPAGE: {e}"));
-        }
-    }
-    let buf = map.cast::<u8>();
-    // SAFETY: buf is the chunk_len-byte mapping, zero-filled by the kernel,
-    // owned by this function, and nothing else refers to it.
-    let chunk = unsafe { std::slice::from_raw_parts_mut(buf, chunk_len) };
+    let size = io_write_size(&input("BONELI_PROBE_SIZE")).unwrap_or_else(|e| fail(2, &e));
+    let mut file =
+        std::fs::File::create(&path).unwrap_or_else(|e| fail(3, &format!("open {path}: {e}")));
     // Incompressible bytes (xorshift64): a compressing file system (btrfs
     // with compress=zstd, the dev host's) would write zeros as a few
-    // hundred KiB and never reach the limit (measured).
+    // hundred KiB (measured).
+    let mut chunk = vec![0u8; IO_WRITE_CHUNK];
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
     for word in chunk.as_chunks_mut::<8>().0 {
         x ^= x << 13;
@@ -1070,25 +949,18 @@ fn io_write() {
         x ^= x << 17;
         *word = x.to_ne_bytes();
     }
-    let progress = plan.direct == IoDirect::Never;
-    if progress {
-        put("loop_start", "1");
-    }
+    put("loop_start", "1");
     let start = std::time::Instant::now();
     let mut written = 0;
     let mut slowest = std::time::Duration::ZERO;
     while written < size {
         let one = std::time::Instant::now();
-        file.write_all(chunk)
+        file.write_all(&chunk)
             .unwrap_or_else(|e| fail(3, &format!("write {path}: {e}")));
-        if sync_each {
-            file.sync_data()
-                .unwrap_or_else(|e| fail(3, &format!("fdatasync {path}: {e}")));
-        }
         slowest = slowest.max(one.elapsed());
         let before = written;
-        written += chunk_len;
-        if progress && written / PROGRESS_EVERY > before / PROGRESS_EVERY {
+        written += IO_WRITE_CHUNK;
+        if written / PROGRESS_EVERY > before / PROGRESS_EVERY {
             put(
                 "progress",
                 &format!(
@@ -1102,36 +974,21 @@ fn io_write() {
         }
     }
     put("loop_ms", &start.elapsed().as_millis().to_string());
-    if plan.direct == IoDirect::Never {
-        let cg_file = |name: &str| {
-            std::fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
-                .unwrap_or_else(|e| fail(3, &format!("read {name}: {e}")))
-        };
-        let memory = cg_file("memory.stat");
-        let keyed = crate::support::cgroup::keyed;
-        put("loop_file_dirty", &keyed(&memory, "file_dirty").to_string());
-        put(
-            "loop_file_writeback",
-            &keyed(&memory, "file_writeback").to_string(),
-        );
-        put("loop_io_stat", &joined_lines(&cg_file("io.stat")));
-    }
+    let cg_file = |name: &str| {
+        std::fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
+            .unwrap_or_else(|e| fail(3, &format!("read {name}: {e}")))
+    };
+    let memory = cg_file("memory.stat");
+    let keyed = crate::support::cgroup::keyed;
+    put("loop_file_dirty", &keyed(&memory, "file_dirty").to_string());
+    put(
+        "loop_file_writeback",
+        &keyed(&memory, "file_writeback").to_string(),
+    );
+    put("loop_io_stat", &joined_lines(&cg_file("io.stat")));
     file.sync_data()
         .unwrap_or_else(|e| fail(3, &format!("fdatasync {path}: {e}")));
     put("elapsed_ms", &start.elapsed().as_millis().to_string());
-    put("direct", &direct.to_string());
-    // SAFETY: map is the chunk_len-byte mapping made above, and chunk, the
-    // only reference into it, is not used after this.
-    let rc = unsafe { libc::munmap(map, chunk_len) };
-    if rc != 0 {
-        fail(
-            3,
-            &format!(
-                "munmap the write buffer: {}",
-                std::io::Error::last_os_error()
-            ),
-        );
-    }
 }
 
 /// Not sandboxed: raises this process's own `oom_score_adj` to
@@ -1155,6 +1012,96 @@ fn oom_adj_spawn() {
         p.values
             .get("file:/proc/self/oom_score_adj")
             .map_or("missing", |v| v.trim()),
+    );
+}
+
+/// `Parent::open` of each path of `BONELI_PROBE_FILES`, outside any sandbox
+/// (the caller's own mounts and namespaces): `open:<path>` is `ok` or the
+/// error's `Debug`.
+fn parent_open() {
+    for path in input("BONELI_PROBE_FILES").split(',') {
+        let value = match boneli_sys::Parent::open(std::path::Path::new(path)) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        put(&format!("open:{path}"), &value);
+    }
+}
+
+/// `Cgroup::create` below the parent of `BONELI_PROBE_FILES`, held open
+/// while something is mounted over the cgroup above it: nothing (`clear`),
+/// a tmpfs (`tmpfs`) and the cgroup `BONELI_PROBE_FILE` (`bind`), each `ok`
+/// or the error's `Debug`. In a user and mount namespace of its own.
+fn create_covered() {
+    let path = input("BONELI_PROBE_FILES");
+    let other = input("BONELI_PROBE_FILE");
+    let path = std::path::Path::new(&path);
+    let above = path
+        .parent()
+        .unwrap_or_else(|| fail(2, "no directory above"));
+    let parent = boneli_sys::Parent::open(path).unwrap_or_else(|e| fail(3, &e.to_string()));
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let done = std::process::Command::new(program).args(args).status();
+        if !done.as_ref().is_ok_and(|s| s.success()) {
+            fail(3, &format!("{program} {args:?}: {done:?}"));
+        }
+    };
+    let limits = crate::support::cgroup::default_limits();
+    let create = |key: &str| {
+        let value = match boneli_sys::Cgroup::create(&parent, "covered", &limits) {
+            Ok(cg) => cg
+                .destroy()
+                .map_or_else(|e| format!("{e:?}"), |()| "ok".to_string()),
+            Err(e) => format!("{e:?}"),
+        };
+        put(key, &value);
+    };
+    create("clear");
+    let tmpfs = ["-t", "tmpfs", "none"].map(std::ffi::OsStr::new);
+    run("mount", &[&tmpfs[..], &[above.as_os_str()]].concat());
+    create("tmpfs");
+    run("umount", &[above.as_os_str()]);
+    let bind = [
+        std::ffi::OsStr::new("--bind"),
+        other.as_ref(),
+        above.as_os_str(),
+    ];
+    run("mount", &bind);
+    create("bind");
+    run("umount", &[above.as_os_str()]);
+    create("clear_again");
+}
+
+/// `Parent::vacate_and_delegate` of `BONELI_PROBE_FILE`, outside any
+/// sandbox, while a child of this process enters that cgroup 100 ms later:
+/// `vacate` is `ok` or the error's `Debug`, `vacate_ms` how long it took,
+/// `late_moved` whether the child was moved on to `leaf`.
+fn vacate() {
+    let path = std::path::PathBuf::from(input("BONELI_PROBE_FILE"));
+    let mut late = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap_or_else(|e| fail(3, &format!("start a sleeper: {e}")));
+    let pid = late.id().to_string();
+    let start = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::write(path.join("cgroup.procs"), &pid)
+                .unwrap_or_else(|e| fail(3, &format!("enter the cgroup: {e}")));
+        });
+        let result = boneli_sys::Parent::vacate_and_delegate(&path);
+        put("vacate_ms", &start.elapsed().as_millis().to_string());
+        result
+    });
+    let leaf = std::fs::read_to_string(path.join("leaf/cgroup.procs"))
+        .unwrap_or_else(|e| fail(3, &format!("read leaf: {e}")));
+    let _ = late.kill();
+    let _ = late.wait();
+    put("late_moved", &leaf.lines().any(|l| l == pid).to_string());
+    put(
+        "vacate",
+        &result.map_or_else(|e| format!("{e:?}"), |_| "ok".to_string()),
     );
 }
 

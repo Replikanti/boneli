@@ -21,7 +21,7 @@ use boneli_sys::{
     Cgroup, ExitStatus, KeeperReport, Mount, Parent, Root, STATS_KEEPER_PERIOD, Spec, Stdio, spawn,
 };
 
-use crate::support::cgroup;
+use crate::support::cgroup::{self, highest_wbytes, highest_wbytes_of};
 use crate::support::rootfs::{Fixture, inside};
 use crate::support::{self, dev_null, ids, report, wait_bounded};
 
@@ -389,14 +389,13 @@ fn root_with_cgroup(fixture: &Fixture) -> Root {
     fixture.root_with(vec![fixture.layer.clone()], mounts)
 }
 
-/// What each buffered writer of the cost report writes: 16 MiB, `never`
-/// mode.
+/// What each buffered writer of the cost report writes: 16 MiB.
 const COST_WRITE: u64 = 16 << 20;
 
 /// Where the writers write: the fixture's tmpfs `/tmp`, where the final
 /// `fdatasync` has nothing to wait for. On btrfs, where it was measured, a
 /// synced file on the host file system waits for any commit some cgroup's
-/// `io.max` holds, for as long as that limit takes (#157).
+/// `io.max` holds, for as long as that limit takes (#157, ADR-046).
 const COST_FILE: &str = "/tmp/cost";
 
 // The file fits the tmpfs it is written to.
@@ -404,32 +403,6 @@ const _: () = assert!(COST_WRITE <= crate::support::rootfs::TMP_SIZE);
 
 /// How long the cost report watches the keepers per count.
 const COST_WINDOW: Duration = Duration::from_secs(3);
-
-/// The largest `wbytes=` of any line of an `io.stat` text, 0 without one.
-/// Stacked devices (dm and the disk below it) count the same bytes once
-/// each, so lines are not added up. A `wbytes=` that is no count panics
-/// with the line quoted.
-fn highest_wbytes(io_stat: &str) -> u64 {
-    io_stat
-        .lines()
-        .flat_map(|line| line.split_whitespace().map(move |field| (line, field)))
-        .filter_map(|(line, field)| Some((line, field.strip_prefix("wbytes=")?)))
-        .map(|(line, count)| {
-            Some(count)
-                .filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|c| c.parse().ok())
-                .unwrap_or_else(|| panic!("no wbytes in io.stat line {line:?}"))
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// [`highest_wbytes`] of the cgroup's own `io.stat`. The write limit test
-/// asserts it on a cgroup known to write to a disk, so a read that finds
-/// no bytes fails there.
-pub fn highest_wbytes_of(cg: &Cgroup) -> u64 {
-    highest_wbytes(&cgroup::read(cg, "io.stat"))
-}
 
 /// Whether a writer whose cgroup wrote `wbytes` to a disk left its file
 /// off it: a file on one disk is incompressible and synced, so it costs
@@ -524,7 +497,6 @@ fn cost_window(n: usize) -> (Vec<KeeperReport>, usize, Vec<u64>) {
                 (support::probe::ACTION_VAR, "io-write"),
                 ("BONELI_PROBE_FILE", COST_FILE),
                 ("BONELI_PROBE_SIZE", &size),
-                ("BONELI_PROBE_DIRECT", "never"),
             ]
             .iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))

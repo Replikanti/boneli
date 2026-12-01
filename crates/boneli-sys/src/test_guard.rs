@@ -261,7 +261,7 @@ pub fn cgroup_parent() -> &'static crate::Parent {
 }
 
 /// A sandbox cgroup for a unit test: 256 MiB without swap, 64 tasks, one
-/// CPU, no IO limit (the integration harness's defaults).
+/// CPU (the integration harness's defaults).
 pub fn sandbox_cgroup(tag: &str) -> crate::Cgroup {
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +274,6 @@ pub fn sandbox_cgroup(tag: &str) -> crate::Cgroup {
             quota_us: 100_000,
             period_us: 100_000,
         },
-        io: crate::IoLimits::none(),
     };
     crate::Cgroup::create(cgroup_parent(), &name, &limits)
         .unwrap_or_else(|e| panic!("create cgroup {name}: {e}"))

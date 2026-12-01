@@ -123,8 +123,8 @@ machine: `rustup target add` both).
 `#[ignore = "host: ..."]` and need a prepared host: unprivileged user
 namespaces (on Ubuntu 23.10+ an AppArmor profile that allows them), a
 cgroup v2 hierarchy mounted with `nsdelegate` whose cgroup the tests run in
-is delegated to the user with the cpu, io, memory and pids controllers,
-Landlock ABI 2 and Linux 6.1 (ADR-007 D5, ADR-044). They never need root
+is delegated to the user with the cpu, io, memory and pids controllers
+and has no `io.max` limit on it or above it (ADR-046), Landlock ABI 2 and Linux 6.1 (ADR-007 D5, ADR-044). They never need root
 and never call `sudo`; a missing feature fails them with the probe's
 message instead of skipping them. Run them in a delegated scope:
 
