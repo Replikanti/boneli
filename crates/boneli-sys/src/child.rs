@@ -13,6 +13,7 @@ use std::os::raw::{c_char, c_int};
 
 use crate::error::errno;
 use crate::ffi;
+use crate::landlock;
 use crate::mount::{self, Op};
 use crate::privileges::{self, PrivilegeDrop};
 use crate::report;
@@ -139,11 +140,15 @@ pub enum Step {
     /// (more `.bss` ranges than it holds, a bad page size or caller frame)
     /// (ADR-042, D3).
     Release = 36,
+    /// The Landlock domain of a program (ADR-047): item 0 the ruleset,
+    /// item 1 opening the program's root, item 2 the rule, item 3 the
+    /// restriction. Not for an anchor, which runs no program.
+    ExecDomain = 37,
 }
 
 impl Step {
     /// Every step, by code.
-    pub const ALL: [Step; 36] = [
+    pub const ALL: [Step; 37] = [
         Step::SetGroups,
         Step::GidMap,
         Step::UidMap,
@@ -180,11 +185,12 @@ impl Step {
         Step::Forked,
         Step::Fill,
         Step::Release,
+        Step::ExecDomain,
     ];
 
     /// The steps of `spawn` in the order the child runs them.
     /// [`Step::MountTarget`] precedes each mount.
-    pub const SEQUENCE: [Step; 30] = [
+    pub const SEQUENCE: [Step; 31] = [
         Step::SetGroups,
         Step::GidMap,
         Step::UidMap,
@@ -212,6 +218,7 @@ impl Step {
         Step::CapAmbient,
         Step::Capset,
         Step::NoNewPrivs,
+        Step::ExecDomain,
         Step::Seccomp,
         Step::Listener,
         Step::Exec,
@@ -289,7 +296,7 @@ impl Step {
     /// mounts its own procfs ([`Step::Root`] opens its current root,
     /// [`Step::Pivot`] item 4 is the working directory) and goes on as
     /// `spawn` does from `setsid` to `execve`.
-    pub const EXEC_SEQUENCE: [Step; 21] = [
+    pub const EXEC_SEQUENCE: [Step; 22] = [
         Step::CloseFds,
         Step::OomScoreAdj,
         Step::Setns,
@@ -308,6 +315,7 @@ impl Step {
         Step::CapAmbient,
         Step::Capset,
         Step::NoNewPrivs,
+        Step::ExecDomain,
         Step::Seccomp,
         Step::Listener,
         Step::Exec,
@@ -368,6 +376,7 @@ impl Step {
             Step::Forked => "forked",
             Step::Fill => "fill",
             Step::Release => "release",
+            Step::ExecDomain => "exec-domain",
         }
     }
 }
@@ -1359,10 +1368,14 @@ fn exec_tail(exec: &ExecPlan<'_>, fault: Fault) -> Result<(), Failure> {
         return Err(fail(Step::CloseFds, 0, errno()));
     }
 
-    // Capabilities, no_new_privs and the seccomp filter last, so that only
-    // the listener hand-off and execve run under the filter before the
-    // program (ADR-007 D9, ADR-043 D3).
-    let listener = privileges::drop_all(&exec.privileges, fault)?;
+    // Capabilities and no_new_privs, then the program's Landlock domain,
+    // which needs no_new_privs and names the root the mounts above made
+    // (ADR-047), and the seccomp filter last, so that only the listener
+    // hand-off and execve run under it before the program (ADR-007 D9,
+    // ADR-043 D3).
+    privileges::drop_privileges(&exec.privileges, fault)?;
+    landlock::exec_domain(fault)?;
+    let listener = privileges::install_filter(&exec.privileges, fault)?;
 
     inject(fault, Step::Listener)?;
     send_listener(exec.listener_sock, listener, fault)?;
@@ -1433,12 +1446,13 @@ mod tests {
         // The sequence holds every step once; the filter comes after
         // no_new_privs (ADR-007, D9), and only the listener hand-off sits
         // between it and the exec (ADR-043, D3); the listener's code is 30.
-        // spawn's sequence holds the 30 steps it had before the anchors;
-        // each sequence holds a step at most once, and together they hold
-        // every step (ADR-042, D3).
+        // spawn's sequence holds the 30 steps it had before the anchors and
+        // the domain (ADR-047); each sequence holds a step at most once,
+        // and together they hold every step (ADR-042, D3).
         let mut seen: Vec<Step> = Step::SEQUENCE.to_vec();
         seen.sort_by_key(|s| s.code());
-        assert_eq!(seen, Step::ALL[..30]);
+        assert_eq!(seen[..30], Step::ALL[..30]);
+        assert_eq!(seen[30..], [Step::ExecDomain]);
         let mut union = std::collections::BTreeSet::new();
         for sequence in [
             &Step::SEQUENCE[..],
@@ -1460,11 +1474,23 @@ mod tests {
         for joined in [&Step::JOIN_SEQUENCE[..], &Step::EXEC_SEQUENCE] {
             assert_eq!(joined[5..7], [Step::InnerClone, Step::Forked]);
         }
-        assert_eq!(Step::EXEC_SEQUENCE[20], Step::Exec);
+        assert_eq!(Step::EXEC_SEQUENCE[21], Step::Exec);
+        // A program's domain comes between no_new_privs and the filter; an
+        // anchor has none (ADR-047).
+        for sequence in [&Step::SEQUENCE[..], &Step::EXEC_SEQUENCE] {
+            let at = sequence.iter().position(|&s| s == Step::ExecDomain);
+            let at = at.expect("a program's sequence has the domain");
+            assert_eq!(sequence[at - 1], Step::NoNewPrivs);
+            assert_eq!(sequence[at + 1], Step::Seccomp);
+        }
+        for sequence in [&Step::ANCHOR_SEQUENCE[..], &Step::JOIN_SEQUENCE] {
+            assert!(!sequence.contains(&Step::ExecDomain));
+        }
+        assert_eq!(Step::ExecDomain.code(), 37);
         assert_eq!(Step::Release.code(), 36);
         let n = Step::SEQUENCE.len();
         assert_eq!(
-            Step::SEQUENCE[n - 9..],
+            Step::SEQUENCE[n - 10..],
             [
                 Step::CloseFds,
                 Step::Securebits,
@@ -1472,6 +1498,7 @@ mod tests {
                 Step::CapAmbient,
                 Step::Capset,
                 Step::NoNewPrivs,
+                Step::ExecDomain,
                 Step::Seccomp,
                 Step::Listener,
                 Step::Exec

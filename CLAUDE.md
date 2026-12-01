@@ -164,8 +164,9 @@ systemd-run --user --scope -q -p Delegate=yes \
   fails. Never set it in a terminal whose cgroup holds other processes.
 
 Every sandbox these tests start runs without capabilities, with
-`no_new_privs` and under the seccomp policy (ADR-007, D2 and D9); so do
-boneli-oci's sandbox runs below. Its errno rows are answered by a
+`no_new_privs`, in a Landlock domain that allows execution beneath its
+root only (ADR-047), and under the seccomp policy (ADR-007, D2 and D9); so
+do boneli-oci's sandbox runs below. Its errno rows are answered by a
 supervisor thread (`seccomp-notify`) in the test process, which records
 each denied call (ADR-043); the probe id `seccomp-notify` names a host
 whose kernel lacks the wait-killable receive (a feature of 5.19) or
