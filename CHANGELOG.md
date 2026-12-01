@@ -1569,7 +1569,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   They count the queries in the kernel's queue, or have the TCP peer
   answer after the deadline, instead of reading what a server thread has
   logged; an attempt in which the query never began is repeated with twice
-  the budget, and a lookup that returns 800 ms or more past its deadline
+  the budget, and a lookup that returns 350 ms or more past its deadline
   in four attempts fails, not counting what its thread spent waiting for
   a CPU.
 - `boneli-https` tests (#161): four request-deadline tests

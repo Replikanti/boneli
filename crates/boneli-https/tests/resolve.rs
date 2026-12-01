@@ -342,10 +342,11 @@ fn lookup(resolver: &Resolver, host: &str, within: Duration) -> io::Result<Vec<S
 }
 
 /// How far past its deadline a stalled lookup may return, in its own time
-/// ([`OwnTime`]), before the attempt counts as late. A wait up to the
-/// deadline that lasts 1 s longer is late every time, and only a clock
-/// sees it.
-const LATE: Duration = Duration::from_millis(800);
+/// ([`OwnTime`]), before the attempt counts as late. Only a clock sees a
+/// wait that lasts too long. One rounded up to whole seconds is late by
+/// 700, 400, 800 and 600 ms at the first four budgets: below the least of
+/// them, the bound counts all four.
+const LATE: Duration = Duration::from_millis(350);
 
 /// Records an attempt whose own time is `LATE` or more past `budget`. The
 /// fourth such attempt fails the test, the earlier ones are repeated: on a
@@ -783,8 +784,9 @@ fn no_query_after_the_lookup_returns() {
         assert_eq!(stalled.take(), 0, "a query after the return");
         // A lookup of one try says too little and is repeated with twice
         // the budget. One of two tries has lost at least 1/5 of the budget
-        // to the host, or to waits that last too long: no evidence from
-        // `LATE` on, where 1 s more per wait can end at the deadline.
+        // to the host, or to waits that last too long: no evidence once
+        // that is `LATE`, from 2.4 s on. Waits 1 s too long fit only one
+        // try into a shorter budget.
         let least = if budget / 5 < LATE { 4 } else { 6 };
         if sent < least {
             return false;
