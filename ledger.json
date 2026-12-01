@@ -1816,16 +1816,16 @@
    "title": "boneli-https: tls_dial_deadline_cuts_ca_fetches flakes under a loaded host",
    "epic": null,
    "order": 70,
-   "state": "pr-review",
-   "owner": "802731bd",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 164,
    "note": "",
-   "updated_at": "2026-12-01T04:17:25+00:00",
+   "updated_at": "2026-12-01T05:58:21+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T11:37:52+00:00",
-   "issue": 8,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": null
-  },
   {
    "at": "2026-11-28T12:02:10+00:00",
    "issue": 149,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 5 of 7 = #160: run 2 findings fixed, main (#154) merged in (e7d1229); QA recheck + review run 3 of 3 running"
+  },
+  {
+   "at": "2026-12-01T05:58:21+00:00",
+   "issue": 155,
+   "from": "pr-review",
+   "to": "done",
+   "by": "802731bd",
+   "note": null
   }
  ],
  "open": [
@@ -2358,14 +2358,13 @@
   49,
   69,
   151,
-  155,
   156,
   157,
   161,
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T05:52:17+00:00",
+ "updated_at": "2026-12-01T05:58:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
