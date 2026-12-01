@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 160,
-   "note": "PR 5 of 7 = #160: review run 1 of 3: 11 findings, fix round running; QA running",
-   "updated_at": "2026-12-01T00:44:17+00:00",
+   "note": "PR 5 of 7 = #160: run 1 findings fixed (db9bc45), QA recheck + review run 2 of 3 running",
+   "updated_at": "2026-12-01T04:34:06+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1936,14 +1936,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-28T04:16:04+00:00",
-   "issue": 144,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "7a384e70",
-   "note": null
-  },
-  {
    "at": "2026-11-28T10:27:48+00:00",
    "issue": 8,
    "from": "pr-review",
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "802731bd",
    "note": null
+  },
+  {
+   "at": "2026-12-01T04:34:06+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 5 of 7 = #160: run 1 findings fixed (db9bc45), QA recheck + review run 2 of 3 running"
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T04:17:25+00:00",
+ "updated_at": "2026-12-01T04:34:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
