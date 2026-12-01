@@ -1935,7 +1935,7 @@
   },
   {
    "issue": 166,
-   "title": "boneli-https: two stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback) flake under a loaded host",
+   "title": "boneli-https: three stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback, no_query_after_the_lookup_returns) flake under a loaded host",
    "epic": null,
    "order": 75,
    "state": "implementing",
@@ -1951,7 +1951,8 @@
    "priority": "P3",
    "size": "small",
    "deps": [
-    161
+    161,
+    167
    ],
    "xdeps": [],
    "areas": [
@@ -2413,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T16:45:39+00:00",
+ "updated_at": "2026-12-01T16:49:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
