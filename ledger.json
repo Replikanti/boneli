@@ -1983,25 +1983,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 173,
+   "title": "boneli-sys: failed_spawn_leaves_no_cgroup_process can see a populated cgroup after the child was reaped",
+   "epic": null,
+   "order": 77,
+   "state": "claimed",
+   "owner": "fca723df",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-01T23:07:19+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:13:32+00:00",
-   "issue": 155,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "802731bd",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T00:13:42+00:00",
-   "issue": 144,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "1429a1ef",
-   "note": "round 1b: D7 correction (operator 2026-12-01: rule + requirement on #8, not enforced here), smaps fix, rebase on 52782ff; then reviewer run 2 of 3"
-  },
   {
    "at": "2026-12-01T00:15:08+00:00",
    "issue": 8,
@@ -2385,6 +2393,22 @@
    "to": "implementing",
    "by": "1e5b8ccb",
    "note": "PR 1 merged (#170, 234d239); PR 2 (sync calls denied) next"
+  },
+  {
+   "at": "2026-12-01T23:07:19+00:00",
+   "issue": 173,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-01T23:07:19+00:00",
+   "issue": 173,
+   "from": "ready",
+   "to": "claimed",
+   "by": "fca723df",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2411,10 +2435,11 @@
   156,
   162,
   165,
-  166
+  166,
+  173
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:04:06+00:00",
+ "updated_at": "2026-12-01T23:07:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2424,7 +2449,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796144836,
+  "at": 1796166439,
   "private": false
  },
  "schema": 2,
