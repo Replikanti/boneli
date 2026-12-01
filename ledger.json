@@ -401,11 +401,11 @@
    "title": "boneli-sandbox-linux: the Sandbox port on our own runtime, pods with a shared network namespace",
    "epic": 23,
    "order": 7,
-   "state": "pr-review",
+   "state": "accepting",
    "owner": "9c692a2a",
    "pr": 160,
-   "note": "PR 5 of 7 = #160: review capped (3 of 3); finding 1 being fixed, then targeted check; findings 2-4 -> STOP 2 as part 6 follow-ups; QA recheck of e7d1229 running",
-   "updated_at": "2026-12-01T06:00:40+00:00",
+   "note": "PR 5 of 7 = #160 (093f784): QA ok, review capped 3 of 3; STOP 2: findings 2-4 of run 3 as part 6 follow-ups",
+   "updated_at": "2026-12-01T06:49:03+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1938,14 +1938,6 @@
   {
    "at": "2026-11-28T15:30:06+00:00",
    "issue": 151,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-11-28T15:30:06+00:00",
-   "issue": 151,
    "from": "ready",
    "to": "claimed",
    "by": "734ee990",
@@ -2334,6 +2326,14 @@
    "to": "done",
    "by": "6b567d2a",
    "note": null
+  },
+  {
+   "at": "2026-12-01T06:49:03+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "accepting",
+   "by": "9c692a2a",
+   "note": "PR 5 of 7 = #160 (093f784): QA ok, review capped 3 of 3; STOP 2: findings 2-4 of run 3 as part 6 follow-ups"
   }
  ],
  "open": [
@@ -2363,7 +2363,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T06:11:17+00:00",
+ "updated_at": "2026-12-01T06:49:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
