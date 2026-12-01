@@ -130,10 +130,12 @@ rule.
 
 ## Consequences
 
-- A program, script or interpreter that is not beneath the container's
-  root is not executed: not the runner's binary, and not a host file
-  behind a descriptor either (`fexecve` on one gives EACCES). A memfd
-  counts as the container's own.
+- A program, a `#!` interpreter or an ELF interpreter that is not beneath
+  the container's root is not executed: not the runner's binary, and not a
+  host file behind a descriptor either (`fexecve` on one gives EACCES).
+  A memfd counts as the container's own. Two cases are not covered: an
+  interpreter the host registered with binfmt_misc, and a root of one
+  layer (Known limits).
 - A domain with any file system right also refuses changes of the mount
   tree. A program has no capability for them (ADR-007 D9), and they give
   EPERM as before. `mount(2)` now gets it from Landlock:
@@ -156,14 +158,57 @@ rule.
   today: an anchor and the first stage of an exec are in other PID
   namespaces, and the second stage is the program itself. An init or a
   shim of a later part must `execve` before it starts a program.
-- A root of exactly one layer is a bind of that directory, so the rule
-  names a host inode, and a runner's binary that lies beneath that very
-  directory on the host is beneath the rule too (measured outside the
-  runtime on 7.2.10: executed; the same binary outside the layer:
-  refused). A layer is a directory of the image store, which the runner
-  unpacks and keeps to itself; a caller that passes a host directory
-  holding the runner's own binary as the only layer would open this. A
-  root of several layers is an overlay, whose root is an inode of its own.
+- **binfmt_misc with the flag `F`.** The kernel opens such an interpreter
+  when the host's administrator registers it, and runs that host file for
+  every program with the registered magic, also in a sandbox (hosts that
+  run foreign architectures through `qemu-user` do this).
+  *Measured on 7.2.10* (a C probe outside the runtime as uid 1000, a nested
+  user namespace, the entry in an instance of the outer one, then the
+  calls of D1; the interpreter owned by the runner's user): a file with the
+  magic runs the host's interpreter inside the domain, and `chmod`,
+  `utimensat` and setting a `user.*` attribute through its
+  `/proc/self/exe` succeed; `security.foo` and `security.apparmor` give
+  EPERM. In the same run the same host file by descriptor is refused
+  (EACCES), and an entry without `F` gives ENOENT, because its path is
+  looked up in the root.
+  *Measured on 6.1.192* (through the runtime, on the floor guest, the
+  entries registered by root in the host's instance, the tests as uid
+  1000; `spawn` and `Anchor::exec`, one layer and two, inside ids 0 and
+  999): EACCES for an `F` interpreter owned by the runner's user and for
+  one owned by root, ENOENT without `F`. With the step removed both `F`
+  interpreters run: the runner's own takes `chmod`, times, `user.*` and
+  `security.*`, the root-owned one refuses `chmod` (EPERM), times and
+  `user.*` (EACCES) and takes `security.foo`, `security.apparmor` and
+  `security.selinux` (ADR-045 D7). With the step nothing can be set there.
+  *Read, not run:* `load_misc_binary` reopens the registered file with the
+  registrar's credentials (`fs/binfmt_misc.c:185` in 6.1, `:252` in 7.0),
+  and `hook_file_open` of Landlock takes the domain from the current task
+  up to 6.8 and from the file's credentials since 6.9. So from 6.9 on the
+  interpreter is expected to run on every kernel, and on 6.9 and 6.10 with
+  the BPF LSM `security.*` on a root-owned one is expected to be settable;
+  from 6.11 on only an interpreter the runner's user owns can be changed.
+  Not run: any kernel between 6.1.192 and 7.2.10, a root-owned interpreter
+  on 7.x, and 7.x through
+  the runtime (registering in the host's instance takes root there).
+- **A root of exactly one layer** is a bind of that directory, so the rule
+  names a host inode, and every host file beneath that very directory is
+  beneath the rule too, through whichever mount it is reached. The
+  runner's own binary there is executed through `/proc/self/exe` (measured
+  outside the runtime on 7.2.10). In `spawn` so is every file there that
+  the runner holds a descriptor to or beneath, through
+  `/proc/self/fd/<n>`: the runner's descriptors are close-on-exec, so they
+  are still open when `execve` resolves the path. Measured by the review
+  of this PR on 7.2.10 with a descriptor of the layer, on a layer on disk
+  and on one on tmpfs: the program ran, and `chmod` and setting an
+  attribute through its `/proc/self/exe` succeeded on the host's layer
+  file, where the same program by its path gets EROFS. `Anchor::exec`
+  closes the runner's descriptors first (ADR-042 D3), so there only
+  `/proc/self/exe` is left; #156 is to do the same in the child of `spawn`,
+  which narrows this to the same there. A root of several layers is an
+  overlay, whose root is an inode of its own: both are refused (measured).
+  Nothing in production calls `spawn` with one layer, and a pod's root
+  always has at least two, the pod's own on top: a requirement on part 6
+  of #8, pinned there by a test.
 
 ## Alternatives considered
 
