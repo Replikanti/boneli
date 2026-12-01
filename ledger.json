@@ -403,9 +403,9 @@
    "order": 7,
    "state": "pr-review",
    "owner": "9c692a2a",
-   "pr": 169,
-   "note": "PR 6 of 7 (#169): fix round 1 pushed (f4f155f, CI green), QA running; /proc/self/exe fix goes into its own boneli-sys PR (Landlock in the child) before #169, implementation running",
-   "updated_at": "2026-12-01T21:20:30+00:00",
+   "pr": 172,
+   "note": "PR 6 of 7 (#169) fixed after round 1 (2e863d0, CI green), waits for #172 (Landlock exec domain, extra part before it), which is in QA and review run 1",
+   "updated_at": "2026-12-01T22:52:53+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1987,14 +1987,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-30T23:08:57+00:00",
-   "issue": 157,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "6b567d2a",
-   "note": null
-  },
-  {
    "at": "2026-11-30T23:26:04+00:00",
    "issue": 151,
    "from": "implementing",
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "1e5b8ccb",
    "note": "PR 1: review 2/3 approve, QA ok; arm64 EBUSY in vacate_and_delegate being traced and fixed; dev host cgroup2 needs a root remount by the operator"
+  },
+  {
+   "at": "2026-12-01T22:52:53+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 6 of 7 (#169) fixed after round 1 (2e863d0, CI green), waits for #172 (Landlock exec domain, extra part before it), which is in QA and review run 1"
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T21:40:33+00:00",
+ "updated_at": "2026-12-01T22:52:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
