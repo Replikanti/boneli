@@ -89,6 +89,9 @@ needs.
   the limit set, showed 11.6 s with 0 bytes charged; it was not reproduced
   with the gauge and is attributed to starvation, not proven.
 - xfs 7.2.10, 1 MiB/s: `syncfs` 0.10 s, `sync` 0.01 s (none 0.39 s).
+- The shape of the removed `io_limit_throttles_writes` on ext4 7.2.10 (8 MiB
+  direct at 4 MiB/s): 1.20 s (none 0.31 s, starved 0.38 s). The buffered
+  shape could not be told from starvation.
 
 ### D. The CPU quota, with no `io.max`
 
@@ -145,17 +148,61 @@ the held descriptor of the parent through `openat(dir, "..")` and read
 - no `io.max` is no limit there (the root of the hierarchy has none, and
   neither has a cgroup whose parent enables no `io` controller) and the
   walk goes on;
-- an `io.max` that cannot be read, or a `..` that cannot be opened, is an
-  error, never "no limit".
+- an `io.max` that cannot be read, or a `..` that cannot be passed, is
+  `Error::IoLimitUnknown { path, error }`, never "no limit". Every level is
+  needed, because a limit on any of them holds the sandbox, so no level may
+  be skipped. What a level needs is as little as that: search permission
+  and a readable `io.max`. `..` is opened with `O_PATH`, so an ancestor that
+  is search-only, or the directory the mount sits in, refuses nobody.
 
-The walk ends where `..` leaves cgroup2 (the root of the mount) or is the
-directory itself (the root of what the process sees). "Itself" is the
-mount id and the inode: a cgroup bind-mounted below itself is its own `..`
-by inode, and ending there would skip its ancestors.
+**Where the walk ends.** Where `..` leaves cgroup2 (the root of the mount),
+or is the directory itself (the root of what the process sees). "Itself" is
+the mount id and the inode: a cgroup bind-mounted below itself is its own
+`..` by inode, and ending there would skip its ancestors. Or where the mount
+sits on a cgroup that is not its parent: at the edge between two mounts the
+walk goes on only if the directory there holds an entry with the inode of
+the cgroup below, or is that cgroup again; listing it is the one place that
+needs read permission on a directory. systemd's `ReadWritePaths=` on a
+cgroup makes such an edge (a bind of the cgroup onto itself), and there the
+walk goes on.
+
+**A mount that shows only a part of the hierarchy** hides the cgroups above
+that part (found by the review: a bind of `top/sub` was accepted under a
+limit on `top`). The last mount of the walk must therefore be whole: its
+root field in mountinfo is `/`, or only `..` components, which is how a
+mount made outside the reader's cgroup namespace shows. Any other root, or a
+mount that is not in mountinfo, is `Error::PartialCgroupMount { path, root
+}`. The kernel prints the root relative to the reader's cgroup namespace, so
+this says what is whole for the reader, not more (D6).
+
+That no ordinary host is refused was checked on one host (Linux 7.2.10,
+2026-12-01) by reading mountinfo inside each setup:
+
+| Setup | Root of the mount at `/sys/fs/cgroup` |
+|---|---|
+| the host itself | `/` |
+| podman 5.8.7 rootless: crun 1.28 and runc 1.5.2, each with a private and the host's cgroup namespace; also `--userns=keep-id`, `--cgroups=split`, `--cgroups=disabled`, `--systemd=always` | `/` |
+| docker (root daemon), private and host cgroup namespace | `/` |
+| podman and docker, host's `/sys/fs/cgroup` as a volume, host cgroup namespace | `/` |
+| the same, private cgroup namespace | `/../..` forms |
+| bwrap `--dev-bind / /`; `unshare -Urm` | `/` |
+| bwrap `--unshare-all`; `unshare -UrmC` | `/../..` forms |
+| systemd 259 user unit, `ProtectControlGroups=yes` | `/` |
+| the same, `ProtectControlGroups=private` | `/`, stacked on a `/../..` form |
+| the same with `ReadWritePaths=` on a cgroup | `/`, and a bind of that cgroup onto itself with its path as root |
+
+Not run: systemd-nspawn (needs root), LXC and Incus, Kubernetes runtimes
+(containerd, CRI-O), WSL. What they show is not known here; a setup that
+shows a sub-path at the end of the walk is refused with the root in the
+error. `nsenter` into a container's mount namespace but not into its cgroup
+namespace shows a sub-path by how the kernel prints roots (not run), and the
+refusal is right there: the container's ancestors are not on that mount.
 
 `create` checks as well as `open`, so a limit set while the runner holds
-its parent (`systemctl set-property`) stops the next sandbox. It costs one
-`openat`, one `read`, one `statx` and one `fstatfs` per level.
+its parent (`systemctl set-property`) stops the next sandbox. Per level it
+costs two `openat` (`..` and `io.max`), up to two `pread` (to the end of the
+file), one `statx` and one `fstatfs`, plus one read of
+`/proc/self/mountinfo` per check.
 
 ### D3. `destroy` lifts `cpu.max` only
 
@@ -219,22 +266,35 @@ its name because ADR-007 cites it. Both take the bytes written from the
 `io.stat` line with the most, so they need no device lookup; a file system
 that stripes its data over several disks itself (btrfs raid0) splits the
 bytes over their lines and fails them as `OffDevice`, where the lookup
-failed on such a file system before.
+failed on such a file system before. They fail first, saying so, when the
+target directory is on no disk (an anonymous device that is not btrfs): on
+tmpfs the writer is OOM-killed whatever the keeper does, and the verdict
+blamed the keeper (review of this PR).
 
 ### D6. Known limits
 
 - A limit set on an ancestor while a sandbox runs holds that sandbox; the
   next `create` refuses.
-- An ancestor the walk cannot reach: outside the runner's cgroup namespace,
-  or above the root of a mount that shows only a part of the hierarchy. On
-  a host that limits a container and gives it a private cgroup namespace,
-  the namespace's root is the limited cgroup itself, so that limit is seen.
+- An ancestor outside the runner's cgroup namespace that its mount does not
+  show. Blind are exactly the setups whose mount root is the namespace's
+  root (`/` inside the namespace): a container with a private cgroup
+  namespace, `ProtectControlGroups=private`, a cgroup2 mounted inside a
+  namespace. What is above the namespace's root there (the unit, pod or
+  slice the container sits in) is not seen. The limit a container engine
+  sets on the container itself is on the namespace's root, which is read:
+  `io.max` is there in podman's and docker's private namespaces (measured),
+  and it is a limited container's own (review of this PR, podman with crun).
+- A bind of a part of the hierarchy whose root is the reader's namespace
+  root, or above it, shows as `/` or `/..` and counts as whole. It hides
+  what is above it like the namespace does.
 - A cgroup that is no ancestor of the sandboxes, such as the `leaf` the
   runner's own processes sit in, is not looked at. A limit there holds the
   runner's IO, not a sandbox's.
 - `io.latency` and `io.cost` of an ancestor (`io.latency`, `io.cost.qos`,
   `io.weight`) are not checked, and what they do to a host's `fsync` was
-  not measured.
+  not measured. Neither is `io.low`, which is `blk-throttle` itself on
+  kernels built with `CONFIG_BLK_DEV_THROTTLING_LOW` (6.1 has the option;
+  not run).
 - The calls of table D on kernels that throttle inside the kernel: part 2
   of #162.
 - Who is charged for a btrfs commit (C) is not known.
@@ -246,6 +306,9 @@ failed on such a file system before.
 - A pod can read layers at full disk speed (D4).
 - A host whose runner unit or slice has an IO limit no longer starts
   sandboxes. The error names the cgroup and the properties to remove.
+- Neither does a runner that reaches its cgroup through a bind of a part of
+  the hierarchy, or one with an ancestor it may not search or whose `io.max`
+  it may not read. The errors name the place.
 - The removed API (`IoLimits`, `IoMax`, `DeviceNumber`, `block_device_of`,
   `Error::NoBlockDevice`, `Error::MultiDeviceFilesystem`, `Limits::io`) had
   no user outside the tests. Part 6 of #8 builds `Limits` without an IO
@@ -265,6 +328,10 @@ failed on such a file system before.
   in the block layer as well.
 - **Dropping the `io` controller from the host requirements**: out of
   scope; the tests read `io.stat`.
+- **Comparing the paths of mountinfo at a mount edge** instead of listing
+  the directory: in another cgroup namespace the kernel prints the same
+  place in two ways (`/../..` from the common ancestor), which would refuse
+  a `ReadWritePaths=` bind there.
 - **A timing test** ("`sync` inside, `fdatasync` outside under x ms"): it
   would need the stall it guards against, and the runs above show what a
   loaded host does to such a bound.

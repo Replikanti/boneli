@@ -374,10 +374,68 @@ const KEEPER_FLOOR: u64 = 64 << 20;
 /// measured run (5 s, [`BUFFERED_ATTEMPTS`]).
 const IO_BUF_HANG: Duration = Duration::from_secs(120);
 
+/// Whether files in `dir` are written back to a disk, else why not: on
+/// tmpfs they are memory the sandbox is charged for, and the writer is
+/// OOM-killed whatever the keeper does.
+fn on_a_disk(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .dev();
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).expect("no NUL");
+    // SAFETY: c is NUL-terminated and st is storage for one statfs.
+    let rc = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("statfs {}: {e}", dir.display()));
+    }
+    // SAFETY: statfs succeeded, so it filled st.
+    let magic = unsafe { st.assume_init() }.f_type as u64;
+    if disk_backed(libc::major(dev), magic) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is on device {}:{} with file system type {magic:#x}",
+            dir.display(),
+            libc::major(dev),
+            libc::minor(dev)
+        ))
+    }
+}
+
+/// `BTRFS_SUPER_MAGIC`, `include/uapi/linux/magic.h`.
+const BTRFS_MAGIC: u64 = 0x9123_683E;
+
+/// A file system on a block device has that device's number; one with an
+/// anonymous number (major 0) is on none, btrfs excepted.
+fn disk_backed(major: u32, magic: u64) -> bool {
+    major != 0 || magic == BTRFS_MAGIC
+}
+
+#[test]
+fn buffered_tests_need_a_disk() {
+    const TMPFS: u64 = 0x0102_1994;
+    const EXT4: u64 = 0xEF53;
+    assert!(disk_backed(8, EXT4));
+    assert!(disk_backed(259, EXT4));
+    assert!(disk_backed(0, BTRFS_MAGIC));
+    assert!(!disk_backed(0, TMPFS));
+    assert!(!disk_backed(0, EXT4));
+    // procfs is on no disk anywhere.
+    let why = on_a_disk(Path::new("/proc/self")).expect_err("no disk");
+    assert!(why.contains("/proc/self is on device 0:"), "{why}");
+    assert!(why.contains("file system type 0x9fa0"), "{why}");
+    assert!(on_a_disk(Path::new("/no-such-dir")).is_err());
+}
+
 /// Runs the buffered writer in a cgroup with `memory_max` and gathers the
 /// facts.
 fn buffered_case(memory_max: u64, size: u64) -> BufferedFacts {
     let fixture = Fixture::new("io-buffered");
+    if let Err(why) = on_a_disk(&fixture.workspace) {
+        panic!("the buffered write tests need a target directory on a disk: {why}");
+    }
     let cg = cgroup::create("io-buffered", &limits(memory_max, 16, (100_000, 100_000)));
     let run = buffered_writer_run(&fixture, &cg, size);
     let events = read(&cg, "memory.events");
@@ -1725,23 +1783,164 @@ fn unreadable_io_max_fails_closed() {
                 Cgroup::create(&parent, "sandbox", &cgroup::default_limits()).map(drop),
             ),
         ] {
-            assert!(
-                matches!(
-                    result,
-                    Err(Error::CgroupFile {
-                        file: "io.max",
-                        errno: libc::EACCES
-                    })
-                ),
-                "{what}, {}: {result:?}",
-                file.display()
-            );
+            match result {
+                Err(Error::IoLimitUnknown { path, error }) => {
+                    assert_eq!(path, at.path, "{what}");
+                    assert!(
+                        matches!(
+                            *error,
+                            Error::CgroupFile {
+                                file: "io.max",
+                                errno: libc::EACCES
+                            }
+                        ),
+                        "{what}: {error:?}"
+                    );
+                }
+                other => panic!("{what}, {}: {other:?}", file.display()),
+            }
         }
         assert!(!sub.path.join("leaf").exists());
         assert!(!sub.path.join("sandbox").exists());
         mode(0o644);
     }
     Parent::open(&sub.path).expect("readable again");
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), a disk in /sys/block"]
+fn search_only_ancestor_is_passed() {
+    // An ancestor that can be passed but not listed refuses nobody, and its
+    // limit is still seen; one that cannot be searched hides its io.max, so
+    // it is an error with its path, also for a parent held open.
+    use std::os::unix::fs::PermissionsExt;
+    let top = SubParent::new("io-search", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-search-sub", &ALL_CONTROLLERS);
+    let parent = Parent::open(&sub.path).expect("open while listable");
+    let mode = |m: u32| {
+        std::fs::set_permissions(&top.path, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    let set = IoMaxLine::set(&top.path, UNREACHED[0]);
+    mode(0o311);
+    let limited = Parent::open(&sub.path);
+    mode(0o755);
+    set.assert_refused("search-only with a limit", limited);
+    set.lift();
+    mode(0o311);
+    let opened = Parent::open(&sub.path);
+    mode(0o600);
+    let hidden = Cgroup::create(&parent, "sandbox", &cgroup::default_limits());
+    mode(0o755);
+    assert!(opened.is_ok(), "{opened:?}");
+    match hidden {
+        Err(Error::IoLimitUnknown { path, error }) => {
+            assert_eq!(path, top.path);
+            assert!(
+                matches!(
+                    *error,
+                    Error::CgroupFile {
+                        file: "io.max",
+                        errno: libc::EACCES
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Runs `setup` (a shell snippet over `$1`, `$2` and `$3`) in
+/// `unshare <flags>` and then the probe's `parent-open` of `paths`; returns
+/// what it printed for each.
+fn parent_open_in(flags: &str, setup: &str, args: [&Path; 3], paths: &[&Path]) -> Vec<String> {
+    // Before anything is forked: the harness moves the run's processes once.
+    cgroup::parent();
+    let joined: Vec<&str> = paths.iter().map(|p| p.to_str().expect("utf-8")).collect();
+    let script = format!("set -e; {setup}; exec \"$0\" --exact probe --nocapture --quiet");
+    let out = std::process::Command::new("unshare")
+        .args([flags, "sh", "-c", &script])
+        .arg(std::env::current_exe().expect("current_exe"))
+        .args(args)
+        .env(support::probe::ACTION_VAR, "parent-open")
+        .env("BONELI_PROBE_FILES", joined.join(","))
+        .output()
+        .expect("run unshare");
+    let p = support::parse_probe(support::Output {
+        status: match out.status.code() {
+            Some(c) => ExitStatus::Exited(c),
+            None => ExitStatus::Signaled(-1),
+        },
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        denials: Default::default(),
+    });
+    p.assert_ok();
+    joined
+        .iter()
+        .map(|path| p.get(&format!("open:{path}")).to_string())
+        .collect()
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids), user namespaces, unshare and mount, a disk in /sys/block"]
+fn partial_cgroup_mounts_are_refused() {
+    // A bind of one cgroup shows no ancestor of it, so a limit up there
+    // cannot be seen: refused, whether it sits outside cgroup2 or on a
+    // cgroup that is not its parent. A bind onto itself (what systemd's
+    // ReadWritePaths= makes) and a bind of the whole hierarchy are passed,
+    // and a limit above is found through both. The same in another cgroup
+    // namespace, where the host's mounts show as `/..`.
+    let top = SubParent::new("io-bind", &ALL_CONTROLLERS);
+    let sub = SubParent::under(&top.path, "io-bind-sub", &ALL_CONTROLLERS);
+    let other = SubParent::new("io-bind-other", &ALL_CONTROLLERS);
+    let spot = SubParent::under(&other.path, "spot", &[]);
+    let tree = crate::support::rootfs::Tree::new("io-bind");
+    let (part, whole) = (tree.dir("part"), tree.dir("whole"));
+    let rel = sub.path.strip_prefix("/sys/fs/cgroup").expect("cgroup2");
+    let through_whole = whole.join(rel);
+    let setup = "mount --bind \"$1\" \"$2/part\"; mount --bind \"$1\" \"$3\"; \
+                 mount --rbind /sys/fs/cgroup \"$2/whole\"; mount --bind \"$1\" \"$1\"";
+    let paths = [&*part, &*spot.path, &*sub.path, &*through_whole];
+    let open =
+        |flags: &str| parent_open_in(flags, setup, [&sub.path, tree.path(), &spot.path], &paths);
+    let refused = |flags: &str, seen: &[String]| {
+        let leaf = sub
+            .path
+            .file_name()
+            .expect("a name")
+            .to_str()
+            .expect("utf-8");
+        for (path, text) in paths.iter().zip(seen).take(2) {
+            assert!(
+                text.starts_with("PartialCgroupMount") && text.contains(leaf),
+                "{flags} {}: {text}",
+                path.display()
+            );
+        }
+    };
+    for flags in ["-Urm", "-UrmC"] {
+        let seen = open(flags);
+        refused(flags, &seen);
+        assert_eq!(seen[2..], ["ok", "ok"], "{flags}");
+        let set = IoMaxLine::set(&top.path, UNREACHED[0]);
+        let seen = open(flags);
+        set.lift();
+        refused(flags, &seen);
+        for text in &seen[2..] {
+            assert!(
+                text.starts_with("AncestorIoLimit")
+                    && text.contains(
+                        top.path
+                            .file_name()
+                            .expect("a name")
+                            .to_str()
+                            .expect("utf-8")
+                    ),
+                "{flags}: {text}"
+            );
+        }
+    }
 }
 
 #[test]

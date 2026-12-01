@@ -350,6 +350,8 @@ trait IoLevel: Sized {
     fn io_max(&self) -> Result<Option<String>>;
     /// Its `..`.
     fn up(&self) -> Result<Self>;
+    /// Whether it has an entry with inode `ino`.
+    fn holds(&self, ino: u64) -> Result<bool>;
 }
 
 impl IoLevel for OwnedFd {
@@ -404,7 +406,39 @@ impl IoLevel for OwnedFd {
     }
 
     fn up(&self) -> Result<OwnedFd> {
-        open_dir_at(self, c"..")
+        // O_PATH: the walk needs to pass the directory, not to list it, so
+        // one that is search-only, or the directory the mount sits in,
+        // refuses nobody.
+        // SAFETY: the name is NUL-terminated; self is an open directory.
+        let fd = unsafe {
+            libc::openat(
+                self.as_raw_fd(),
+                c"..".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last("openat(..)"));
+        }
+        // SAFETY: openat returned a new descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn holds(&self, ino: u64) -> Result<bool> {
+        use std::os::unix::fs::DirEntryExt;
+        // Through the descriptor's link: an O_PATH one cannot be listed.
+        let list = std::fs::read_dir(format!("/proc/self/fd/{}", self.as_raw_fd()));
+        let failed = |e: std::io::Error| Error::Sys {
+            call: "list the directory above a mount",
+            errno: e.raw_os_error().unwrap_or(libc::EIO),
+        };
+        for entry in list.map_err(failed)? {
+            // The entry's own inode, not that of what is mounted on it.
+            if entry.map_err(failed)?.ino() == ino {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -414,6 +448,18 @@ impl IoLevel for OwnedFd {
 /// below itself is its own `..` by inode, and the walk must go on there.
 fn is_top(here: LevelId, up: LevelId) -> bool {
     !up.cgroup2 || here == up
+}
+
+/// Whether a mountinfo root field is that of a mount with nothing left out
+/// above it: `/`, the root of the reader's cgroup namespace, or a cgroup
+/// above that (`/..`, `/../..`), as the host's mount shows inside a
+/// namespace. Any other root is a part of the hierarchy whose ancestors the
+/// walk cannot reach.
+fn whole_root(root: &[u8]) -> bool {
+    root == b"/"
+        || root
+            .strip_prefix(b"/")
+            .is_some_and(|r| r.split(|&b| b == b'/').all(|c| c == b".."))
 }
 
 /// The path `levels` above `path`, for a message: without the last
@@ -434,21 +480,52 @@ fn path_above(path: &Path, levels: usize) -> PathBuf {
 }
 
 /// [`check_no_io_limit`] over any levels.
-fn walk_io_limits<L: IoLevel>(start: L, path: &Path) -> Result<()> {
-    let (mut id, mut here, mut levels) = (start.id()?, start, 0);
+fn walk_io_limits<L: IoLevel>(start: L, path: &Path, mounts: &[MountEntry]) -> Result<()> {
+    let unknown = |levels: usize| {
+        move |e: Error| Error::IoLimitUnknown {
+            path: path_above(path, levels),
+            error: Box::new(e),
+        }
+    };
+    let partial = |levels: usize, mount: u64| {
+        let root = mounts.iter().find(|m| m.mount_id == mount);
+        Error::PartialCgroupMount {
+            path: path_above(path, levels),
+            root: root.map_or_else(
+                || "(not in mountinfo)".to_string(),
+                |m| String::from_utf8_lossy(&m.root).into_owned(),
+            ),
+        }
+    };
+    let (mut id, mut here, mut levels) = (start.id().map_err(unknown(0))?, start, 0);
     loop {
-        if let Some(text) = here.io_max()?
-            && let Some(line) = first_io_limit(&text)
-        {
+        let text = here.io_max().map_err(unknown(levels))?;
+        if let Some(line) = text.as_deref().and_then(first_io_limit) {
             return Err(Error::AncestorIoLimit {
                 path: path_above(path, levels),
                 line: line.to_string(),
             });
         }
-        let up = here.up()?;
-        let up_id = up.id()?;
-        if is_top(id, up_id) {
-            return Ok(());
+        let up = here.up().map_err(unknown(levels))?;
+        let up_id = up.id().map_err(unknown(levels))?;
+        // Over the edge of a mount that sits on cgroup2, the directory there
+        // is the ancestor only if it really holds this cgroup (a bind onto
+        // itself), or is this cgroup again. Else the mount ends there, as
+        // one whose `..` leaves cgroup2 does.
+        let ends = is_top(id, up_id)
+            || (up_id.mount != id.mount
+                && up_id.ino != id.ino
+                && !up.holds(id.ino).map_err(unknown(levels))?);
+        if ends {
+            // Nothing may be left out above it.
+            let whole = mounts
+                .iter()
+                .any(|m| m.mount_id == id.mount && whole_root(&m.root));
+            return if whole {
+                Ok(())
+            } else {
+                Err(partial(levels, id.mount))
+            };
         }
         (id, here, levels) = (up_id, up, levels + 1);
     }
@@ -457,15 +534,18 @@ fn walk_io_limits<L: IoLevel>(start: L, path: &Path) -> Result<()> {
 /// Fails with [`Error::AncestorIoLimit`] if the cgroup `dir` (opened at
 /// `path`) or one above it, up to the root of its mount, has an `io.max`
 /// limit: a sandbox below it is held by that limit as by one of its own
-/// (ADR-046, D2). An `io.max` that cannot be read fails, it never counts as
-/// no limit. The walk goes through `..` of held descriptors, so no
-/// directory is checked under one name and used under another.
-fn check_no_io_limit(dir: &OwnedFd, path: &Path) -> Result<()> {
+/// (ADR-046, D2). Every level is needed, so an `io.max` that cannot be read
+/// and a `..` that cannot be passed fail with [`Error::IoLimitUnknown`],
+/// never as no limit, and a mount that shows only a part of the hierarchy
+/// with [`Error::PartialCgroupMount`]. The walk goes through `..` of held
+/// descriptors, so no directory is checked under one name and used under
+/// another.
+fn check_no_io_limit(dir: &OwnedFd, path: &Path, mountinfo: &[u8]) -> Result<()> {
     let start = dir.try_clone().map_err(|e| Error::Sys {
         call: "fcntl(F_DUPFD_CLOEXEC)",
         errno: e.raw_os_error().unwrap_or(libc::EIO),
     })?;
-    walk_io_limits(start, path)
+    walk_io_limits(start, path, &parse_mountinfo(mountinfo))
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +566,9 @@ impl Parent {
     /// its `cgroup.subtree_control` holds cpu, io, memory and pids, else
     /// [`Error::ControllerMissing`]: no sandbox runs without a limit. A
     /// cgroup that is, or sits below, one with an `io.max` limit is refused
-    /// with [`Error::AncestorIoLimit`] (ADR-046, D2).
+    /// with [`Error::AncestorIoLimit`], and one whose ancestors cannot all
+    /// be checked with [`Error::IoLimitUnknown`] or
+    /// [`Error::PartialCgroupMount`] (ADR-046, D2).
     pub fn open(path: &Path) -> Result<Parent> {
         Parent::open_checked(path, &read_mountinfo()?)
     }
@@ -496,7 +578,7 @@ impl Parent {
         check_nsdelegate(mountinfo)?;
         let dir = open_dir_path(path)?;
         check_cgroup2(&dir, path)?;
-        check_no_io_limit(&dir, path)?;
+        check_no_io_limit(&dir, path, mountinfo)?;
         check_controllers(&dir, "cgroup.subtree_control")?;
         Ok(Parent {
             dir,
@@ -526,7 +608,7 @@ impl Parent {
         check_nsdelegate(mountinfo)?;
         let dir = open_dir_path(path)?;
         check_cgroup2(&dir, path)?;
-        check_no_io_limit(&dir, path)?;
+        check_no_io_limit(&dir, path, mountinfo)?;
         check_controllers(&dir, "cgroup.controllers")?;
         // SAFETY: LEAF is NUL-terminated; dir is an open directory.
         if unsafe { libc::mkdirat(dir.as_raw_fd(), LEAF.as_ptr(), 0o755) } < 0
@@ -655,7 +737,7 @@ impl Cgroup {
     pub fn create(parent: &Parent, name: &str, limits: &Limits) -> Result<Cgroup> {
         limits.validate()?;
         check_name(name)?;
-        check_no_io_limit(&parent.dir, &parent.path)?;
+        check_no_io_limit(&parent.dir, &parent.path, &read_mountinfo()?)?;
         let cname = c_name(name);
         // SAFETY: cname is NUL-terminated; the parent is an open directory.
         if unsafe { libc::mkdirat(parent.dir.as_raw_fd(), cname.as_ptr(), 0o755) } < 0 {
@@ -1134,6 +1216,8 @@ fn record_leak(path: &Path) {
 /// One line of `/proc/self/mountinfo`, the fields used here.
 #[derive(Debug, PartialEq, Eq)]
 struct MountEntry {
+    mount_id: u64,
+    root: Vec<u8>,
     mount_point: Vec<u8>,
     fstype: Vec<u8>,
     super_options: Vec<u8>,
@@ -1175,10 +1259,18 @@ fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
         else {
             continue;
         };
-        let (Some(point), Some(fstype)) = (fields.get(4), fields.get(dash + 1)) else {
+        let id = fields
+            .first()
+            .and_then(|f| std::str::from_utf8(f).ok())
+            .and_then(|f| f.parse().ok());
+        let (Some(id), Some(root), Some(point), Some(fstype)) =
+            (id, fields.get(3), fields.get(4), fields.get(dash + 1))
+        else {
             continue;
         };
         out.push(MountEntry {
+            mount_id: id,
+            root: unescape(root),
             mount_point: unescape(point),
             fstype: unescape(fstype),
             super_options: fields
@@ -1302,10 +1394,13 @@ mod tests {
     }
 
     /// A hierarchy for the walk, level 0 first; the `..` of the last level
-    /// is itself, and more than 100 steps are a loop.
+    /// is itself, and more than 100 steps are a loop. A directory holds the
+    /// level below it unless `stranger` names it. Mount 30 is the whole
+    /// hierarchy.
     struct FakeTree {
         levels: Vec<(LevelId, std::result::Result<Option<&'static str>, i32>)>,
         steps: std::cell::Cell<usize>,
+        stranger: Option<usize>,
     }
 
     struct FakeLevel<'a> {
@@ -1335,6 +1430,10 @@ mod tests {
                 at: (self.at + 1).min(self.tree.levels.len() - 1),
             })
         }
+        fn holds(&self, ino: u64) -> Result<bool> {
+            let below = self.tree.levels[self.at - 1].0;
+            Ok(below.ino == ino && self.tree.stranger != Some(self.at))
+        }
     }
 
     fn level(cgroup2: bool, mount: u64, ino: u64) -> LevelId {
@@ -1345,18 +1444,119 @@ mod tests {
         }
     }
 
+    type FakeLevels = [(LevelId, std::result::Result<Option<&'static str>, i32>)];
+
+    fn mount(mount_id: u64, root: &str) -> MountEntry {
+        MountEntry {
+            mount_id,
+            root: root.as_bytes().to_vec(),
+            mount_point: Vec::new(),
+            fstype: b"cgroup2".to_vec(),
+            super_options: Vec::new(),
+        }
+    }
+
     /// Walks the fake tree from level 0, opened at `/cg/a/b`; the result
     /// and how many `..` it took.
-    fn walk(
-        levels: &[(LevelId, std::result::Result<Option<&'static str>, i32>)],
+    fn walk_on(
+        levels: &FakeLevels,
+        stranger: Option<usize>,
+        mounts: &[MountEntry],
     ) -> (Result<()>, usize) {
         let tree = FakeTree {
             levels: levels.to_vec(),
             steps: std::cell::Cell::new(0),
+            stranger,
         };
         let start = FakeLevel { tree: &tree, at: 0 };
-        let result = walk_io_limits(start, Path::new("/cg/a/b"));
+        let result = walk_io_limits(start, Path::new("/cg/a/b"), mounts);
         (result, tree.steps.get())
+    }
+
+    /// [`walk_on`] a host whose mount 30 is the whole hierarchy.
+    fn walk(levels: &FakeLevels) -> (Result<()>, usize) {
+        walk_on(levels, None, &[mount(29, "/x"), mount(30, "/")])
+    }
+
+    #[test]
+    fn whole_root_forms() {
+        for whole in ["/", "/..", "/../..", "/../../.."] {
+            assert!(whole_root(whole.as_bytes()), "{whole}");
+        }
+        for part in [
+            "",
+            "..",
+            "/a",
+            "/..a",
+            "/a/..",
+            "/../a",
+            "/...",
+            "/../",
+            "//",
+            "/. .",
+            "/a//deleted",
+            "/..//deleted",
+        ] {
+            assert!(!whole_root(part.as_bytes()), "{part:?}");
+        }
+    }
+
+    /// The end of the walk must be a mount of the whole hierarchy, and an
+    /// edge between two mounts must be one of the hierarchy too.
+    #[test]
+    fn io_limit_walk_mounts() {
+        let cg = |m, ino| (level(true, m, ino), Ok(Some("")));
+        let outside = (level(false, 29, 9), Ok(None));
+        let partial = |r: Result<()>, at: &str, want: &str| match r {
+            Err(Error::PartialCgroupMount { path, root }) => {
+                assert_eq!(path, Path::new(at));
+                assert_eq!(root, want);
+            }
+            other => panic!("{at} {want}: {other:?}"),
+        };
+        let levels = [cg(31, 3), cg(31, 2), outside];
+        for root in ["/", "/..", "/../.."] {
+            let r = walk_on(&levels, None, &[mount(31, root)]).0;
+            assert!(r.is_ok(), "{root}: {r:?}");
+        }
+        for root in ["/top", "/../other"] {
+            partial(walk_on(&levels, None, &[mount(31, root)]).0, "/cg/a", root);
+            // Also where `..` is itself.
+            let r = walk_on(&levels[..2], None, &[mount(31, root)]).0;
+            partial(r, "/cg/a", root);
+        }
+        // The mount of the last level counts, and it must be known.
+        partial(
+            walk_on(&levels, None, &[mount(30, "/")]).0,
+            "/cg/a",
+            "(not in mountinfo)",
+        );
+        // A bind of a cgroup onto itself, as ReadWritePaths= makes: its
+        // `..` holds it, and the mount below is the one that counts.
+        let mounts = [mount(30, "/"), mount(31, "/top/sub")];
+        let nested = [cg(31, 3), cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&nested, None, &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
+        // On a directory that does not hold it: not its ancestor.
+        partial(walk_on(&nested, Some(1), &mounts).0, "/cg/a/b", "/top/sub");
+        // A mount of the whole hierarchy on some cgroup ends there.
+        let whole = [mount(30, "/"), mount(31, "/")];
+        let (r, steps) = walk_on(&nested, Some(1), &whole);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(steps, 1);
+        // But one whose `..` holds it is followed, whatever its root says.
+        let mut limited = nested;
+        limited[1].1 = Ok(Some("8:0 rbps=1 wbps=max riops=max wiops=max\n"));
+        let r = walk_on(&limited, None, &whole).0;
+        assert!(matches!(r, Err(Error::AncestorIoLimit { .. })), "{r:?}");
+        // Below itself: the same cgroup again.
+        let below = [cg(31, 2), cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&below, Some(1), &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
+        // Within one mount nothing is asked.
+        let plain = [cg(30, 2), cg(30, 1), outside];
+        let r = walk_on(&plain, Some(1), &mounts).0;
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]
@@ -1412,10 +1612,13 @@ mod tests {
                 let mut levels = [(cg(2), Ok(None)), (cg(1), Ok(None))];
                 levels[at].1 = Err(errno);
                 match walk(&levels).0 {
-                    Err(Error::CgroupFile {
-                        file: "io.max",
-                        errno: e,
-                    }) => assert_eq!(e, errno),
+                    Err(Error::IoLimitUnknown { path, error }) => {
+                        assert_eq!(path, Path::new(["/cg/a/b", "/cg/a"][at]));
+                        assert!(
+                            matches!(*error, Error::CgroupFile { file: "io.max", errno: e } if e == errno),
+                            "{error:?}"
+                        );
+                    }
                     other => panic!("level {at}, errno {errno}: {other:?}"),
                 }
             }
@@ -1465,6 +1668,29 @@ mod tests {
     }
 
     #[test]
+    fn unchecked_ancestors_say_where() {
+        let text = Error::IoLimitUnknown {
+            path: PathBuf::from("/cg/a"),
+            error: Box::new(Error::CgroupFile {
+                file: IO_MAX,
+                errno: libc::EACCES,
+            }),
+        }
+        .to_string();
+        for part in ["/cg/a", "io.max", "Permission denied"] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+        let text = Error::PartialCgroupMount {
+            path: PathBuf::from("/elsewhere/cg"),
+            root: "/top/sub".to_string(),
+        }
+        .to_string();
+        for part in ["/elsewhere/cg", "/top/sub", "/sys/fs/cgroup"] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+    }
+
+    #[test]
     fn io_limit_paths() {
         for (path, levels, want) in [
             ("/cg/a/b", 0, "/cg/a/b"),
@@ -1493,7 +1719,8 @@ mod tests {
         assert!(dir.io_max().expect("read io.max").is_none());
         let up = dir.up().expect("the root's ..");
         assert!(!up.id().expect("id").cgroup2);
-        check_no_io_limit(&dir, root).expect("the root has no limit");
+        let mountinfo = read_mountinfo().expect("mountinfo");
+        check_no_io_limit(&dir, root, &mountinfo).expect("the root has no limit");
         // From a cgroup below it, `..` is the root itself, so the walk
         // passes every level up to it.
         let sub = std::fs::read_dir(root)
@@ -1964,13 +2191,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {}", String::from_utf8_lossy(point)))
         };
         assert_eq!(at(b"/home").fstype, b"btrfs");
+        assert_eq!(at(b"/home").mount_id, 40);
+        assert_eq!(at(b"/home").root, b"/home");
+        assert_eq!(at(b"/tmp").root, b"/");
         assert_eq!(at(b"/home").super_options, b"rw,seclabel");
         assert_eq!(at(b"/tmp").fstype, b"tmpfs", "optional fields skipped");
         assert_eq!(at(b"/weird mount").fstype, b"btrfs");
         assert_eq!(at(b"/not-utf8-\xff").super_options, b"rw");
-        // A line without the dash, or with nothing after it, is skipped.
+        // A line without the dash, without anything after it or without a
+        // mount id is skipped.
         for line in [
             b"1 2 3:4 / /x rw tmpfs tmpfs rw".as_slice(),
+            b"x 2 3:4 / /x rw - tmpfs tmpfs rw",
             b"1 2 3:4 / /x rw -",
         ] {
             assert_eq!(parse_mountinfo(line), [], "{line:?}");

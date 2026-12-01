@@ -1541,8 +1541,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Parent::vacate_and_delegate` and `Cgroup::create` refuse a parent that
   has an `io.max` limit on it or on any cgroup above it
   (`Error::AncestorIoLimit`, which names the cgroup and the systemd
-  properties to remove), and fail when an `io.max` on the way cannot be
-  read. `Cgroup::destroy` lifts `cpu.max` only. The host tests that set an
+  properties to remove), fail when a cgroup on the way cannot be checked
+  (`Error::IoLimitUnknown`), and refuse a path on a cgroup2 mount that shows
+  only a part of the hierarchy (`Error::PartialCgroupMount`).
+  `Cgroup::destroy` lifts `cpu.max` only. The host tests that set an
   `io.max` limit and measured or lifted it are gone;
   `buffered_writes_at_floor_are_not_killed` takes over the statistics
   keeper's floor (64 MiB), without a limit.

@@ -220,6 +220,24 @@ pub enum Error {
         /// The first line of its `io.max`.
         line: String,
     },
+    /// Whether a cgroup the sandboxes would run below has an `io.max` limit
+    /// could not be told: its `io.max` could not be read, or the directory
+    /// above it not reached. Never taken as no limit (ADR-046, D2).
+    IoLimitUnknown {
+        /// The cgroup.
+        path: PathBuf,
+        /// What failed there.
+        error: Box<Error>,
+    },
+    /// The cgroup is seen through a mount that shows only a part of the
+    /// hierarchy, so the cgroups above that part cannot be checked for an
+    /// `io.max` limit (ADR-046, D2).
+    PartialCgroupMount {
+        /// The last cgroup reached through that mount.
+        path: PathBuf,
+        /// The mount's root in the hierarchy, from mountinfo.
+        root: String,
+    },
     /// The memory statistics keeper of a sandbox cgroup failed: in
     /// [`crate::Cgroup::create`], its first read of `memory.stat` read
     /// nothing, and no sandbox is created without it (ADR-007, D8). A read
@@ -430,6 +448,19 @@ impl fmt::Display for Error {
                  it, since it would let one of them hold the host's fsync: remove \
                  IOReadBandwidthMax=, IOWriteBandwidthMax=, IOReadIOPSMax= and \
                  IOWriteIOPSMax= from that systemd unit or slice (ADR-046, D2)",
+                path.display()
+            ),
+            Error::IoLimitUnknown { path, error } => write!(
+                f,
+                "cannot tell whether the cgroup {} has an io.max limit: {error}; every cgroup \
+                 above a sandbox is checked (ADR-046, D2)",
+                path.display()
+            ),
+            Error::PartialCgroupMount { path, root } => write!(
+                f,
+                "{} is on a cgroup2 mount that shows only {root} of the hierarchy, so the \
+                 cgroups above it cannot be checked for an io.max limit; use the path under \
+                 /sys/fs/cgroup or another mount of the whole hierarchy (ADR-046, D2)",
                 path.display()
             ),
             Error::StatsKeeper { errno } => write!(

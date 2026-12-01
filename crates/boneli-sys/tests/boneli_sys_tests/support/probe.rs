@@ -108,6 +108,7 @@ pub fn main(action: &str) -> ! {
         "spin" => spin(),
         "io-write" => io_write(),
         "oom-adj-spawn" => oom_adj_spawn(),
+        "parent-open" => parent_open(),
         "seccomp-rows" => seccomp_rows(),
         "int80" => int80(),
         "caps" => caps(),
@@ -991,6 +992,19 @@ fn io_write() {
 /// Not sandboxed: raises this process's own `oom_score_adj` to
 /// `BONELI_PROBE_VALUE`, then starts a probe sandbox that reads its own
 /// value, and prints it as `inside`.
+/// `Parent::open` of each path of `BONELI_PROBE_FILES`, outside any sandbox
+/// (the caller's own mounts and namespaces): `open:<path>` is `ok` or the
+/// error's `Debug`.
+fn parent_open() {
+    for path in input("BONELI_PROBE_FILES").split(',') {
+        let value = match boneli_sys::Parent::open(std::path::Path::new(path)) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        put(&format!("open:{path}"), &value);
+    }
+}
+
 fn oom_adj_spawn() {
     let value = input("BONELI_PROBE_VALUE");
     if let Err(e) = std::fs::write("/proc/self/oom_score_adj", &value) {
