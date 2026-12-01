@@ -2007,25 +2007,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 175,
+   "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
+   "epic": null,
+   "order": 78,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-01T23:58:19+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    166
+   ],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:27:45+00:00",
-   "issue": 162,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-01T00:27:45+00:00",
-   "issue": 162,
-   "from": "ready",
-   "to": "claimed",
-   "by": "1e5b8ccb",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-01T00:44:17+00:00",
    "issue": 8,
@@ -2409,6 +2419,22 @@
    "to": "implementing",
    "by": "fca723df",
    "note": null
+  },
+  {
+   "at": "2026-12-01T23:58:19+00:00",
+   "issue": 175,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-01T23:58:19+00:00",
+   "issue": 175,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2436,10 +2462,11 @@
   162,
   165,
   166,
-  173
+  173,
+  175
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:56:45+00:00",
+ "updated_at": "2026-12-01T23:58:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
