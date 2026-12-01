@@ -401,11 +401,11 @@
    "title": "boneli-sandbox-linux: the Sandbox port on our own runtime, pods with a shared network namespace",
    "epic": 23,
    "order": 7,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "9c692a2a",
-   "pr": 153,
-   "note": "PRs 1-4 merged; re-plan: 7 PRs, PR 5 port record + contract in progress",
-   "updated_at": "2026-11-30T21:32:35+00:00",
+   "pr": 160,
+   "note": "PRs 1-4 + #158 merged; PR 5 of 7 = #160 in QA + review",
+   "updated_at": "2026-12-01T00:15:08+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1888,14 +1888,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-27T23:07:51+00:00",
-   "issue": 144,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-11-27T23:07:57+00:00",
    "issue": 45,
    "from": "plan-review",
@@ -2286,6 +2278,14 @@
    "to": "pr-review",
    "by": "1429a1ef",
    "note": "round 1b: D7 correction (operator 2026-12-01: rule + requirement on #8, not enforced here), smaps fix, rebase on 52782ff; then reviewer run 2 of 3"
+  },
+  {
+   "at": "2026-12-01T00:15:08+00:00",
+   "issue": 8,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PRs 1-4 + #158 merged; PR 5 of 7 = #160 in QA + review"
   }
  ],
  "open": [
@@ -2316,7 +2316,7 @@
   157
  ],
  "xopen": [],
- "updated_at": "2026-12-01T00:13:42+00:00",
+ "updated_at": "2026-12-01T00:15:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
