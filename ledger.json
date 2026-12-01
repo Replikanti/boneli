@@ -1749,8 +1749,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 154,
-   "note": "fix round 1b (smaps_rollup flake on 6.1); check blocked by #153's test leftovers hanging rust-cache tar, fix in #8's PR 5 worktree",
-   "updated_at": "2026-11-30T22:44:25+00:00",
+   "note": "round 1b: D7 correction (operator 2026-12-01: rule + requirement on #8, not enforced here), smaps fix, rebase on 52782ff; then reviewer run 2 of 3",
+   "updated_at": "2026-12-01T00:13:42+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1887,14 +1887,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-27T23:07:51+00:00",
-   "issue": 144,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-11-27T23:07:51+00:00",
    "issue": 144,
@@ -2286,6 +2278,14 @@
    "to": "implementing",
    "by": "802731bd",
    "note": null
+  },
+  {
+   "at": "2026-12-01T00:13:42+00:00",
+   "issue": 144,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "1429a1ef",
+   "note": "round 1b: D7 correction (operator 2026-12-01: rule + requirement on #8, not enforced here), smaps fix, rebase on 52782ff; then reviewer run 2 of 3"
   }
  ],
  "open": [
@@ -2316,7 +2316,7 @@
   157
  ],
  "xopen": [],
- "updated_at": "2026-12-01T00:13:32+00:00",
+ "updated_at": "2026-12-01T00:13:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
