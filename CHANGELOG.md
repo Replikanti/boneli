@@ -1546,6 +1546,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `buffered_writes_without_io_max_are_not_killed` reruns an inconclusive
   `NotBuffered` run, up to 5 attempts; every other verdict decides at
   once.
+- `boneli-sys` host tests (#157): `keeper_cost_report` no longer waits in
+  its writers' `fdatasync` for a commit of the host file system that some
+  other cgroup's `io.max` holds (on btrfs the commit's flush waits for the
+  limit, and every `fsync` on the file system for the commit). The writers
+  write to the fixture's tmpfs `/tmp`, and the test asserts from `io.stat`
+  that their files reached no disk.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed
