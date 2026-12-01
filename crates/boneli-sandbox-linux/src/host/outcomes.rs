@@ -113,15 +113,13 @@ fn oom_kill_fails_the_pod() {
     let mut other = service();
     other.container = name("db");
     host.adapter.start(&id, &other).expect("start");
+    // Another check hits for certain: which of the processes the group kill
+    // takes have ended by the time they are looked at is not.
+    host.adapter.pod(&id).expect("a live pod").fail_keeper(5);
     let grow = perl("my $m = 'x' x (1<<20); my @x; push @x, $m . $_ for 1..256;");
     let why = detail(host.adapter.exec(&id, &grow, &limits()));
-    // The group kill takes the service and the anchors with it, and they
-    // are named after it.
     assert!(why.starts_with("an OOM kill"), "{why}");
-    assert!(
-        why.contains("the service") && why.contains("the anchor of container \"app\""),
-        "{why}"
-    );
+    assert!(why.contains("statistics keeper"), "{why}");
     assert_failed(&host, &id, "an OOM kill");
 }
 
@@ -158,12 +156,21 @@ fn service_death_fails_closed() {
         host.adapter
             .start(&id, &sh(&script))
             .expect("a start that got to its program");
-        until("the service ends", || host.tasks(&id) == 1);
-        let why = detail(host.adapter.exec(&id, &sh(":"), &limits()));
-        assert!(
-            why.contains("the service \"/bin/sh\" of container \"app\" ended"),
-            "{why}"
-        );
+        until("the service's death shows", || {
+            match host.adapter.copy_out(&id, &path("none")) {
+                Err(SandboxError::Failed { detail }) => {
+                    assert!(
+                        detail.contains("the service \"/bin/sh\" of container \"app\" ended"),
+                        "{detail}"
+                    );
+                    true
+                }
+                other => {
+                    assert_eq!(other, Err(SandboxError::NotFound));
+                    false
+                }
+            }
+        });
         // Its record says what it was refused.
         let records = host.adapter.service_refusals(&id).expect("records");
         assert_eq!(records.len(), 1);
