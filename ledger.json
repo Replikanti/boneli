@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 160,
-   "note": "PRs 1-4 + #158 merged; PR 5 of 7 = #160 in QA + review",
-   "updated_at": "2026-12-01T00:15:08+00:00",
+   "note": "PR 5 of 7 = #160: review run 1 of 3: 11 findings, fix round running; QA running",
+   "updated_at": "2026-12-01T00:44:17+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -1936,14 +1936,6 @@
  ],
  "log": [
   {
-   "at": "2026-11-28T01:03:13+00:00",
-   "issue": 45,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "909fb540",
-   "note": "PR 1 #145 merged (25238a6, ADR-043 proposed); PR 2 next: FFI, supervisor, host tests, ADR accepted"
-  },
-  {
    "at": "2026-11-28T01:22:31+00:00",
    "issue": 8,
    "from": "pr-review",
@@ -2334,6 +2326,14 @@
    "to": "claimed",
    "by": "1e5b8ccb",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-01T00:44:17+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 5 of 7 = #160: review run 1 of 3: 11 findings, fix round running; QA running"
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T00:28:12+00:00",
+ "updated_at": "2026-12-01T00:44:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
