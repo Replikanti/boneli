@@ -24,12 +24,13 @@ pub const SYSCALLS_X86_64: &str = include_str!("syscalls-x86_64.txt");
 /// builds it, 7.2.4).
 pub const SYSCALLS_AARCH64: &str = include_str!("syscalls-aarch64.txt");
 
-/// The verdict counts ADR-007 D2 records; a changed verdict updates both.
-pub const OWN: usize = 267;
+/// The verdict counts ADR-046 D8 records (ADR-007 D2's before it); a
+/// changed verdict updates both.
+pub const OWN: usize = 265;
 /// `NeedsCap` entries.
-pub const NEEDS_CAP: usize = 83;
+pub const NEEDS_CAP: usize = 81;
 /// `Row` entries.
-pub const ROW: usize = 21;
+pub const ROW: usize = 25;
 /// `NotImplemented` entries.
 pub const NOT_IMPLEMENTED: usize = 14;
 
@@ -106,7 +107,12 @@ pub fn denied_form(row: Row) -> Option<[u64; 6]> {
     match row {
         Row::ForeignArch | Row::Ceiling => return None,
         // Every form: zeroed arguments.
-        Row::IoUring | Row::BpfUserfaultfdPerf | Row::Keyring | Row::Syslog | Row::Clone3 => {}
+        Row::IoUring
+        | Row::BpfUserfaultfdPerf
+        | Row::Keyring
+        | Row::Syslog
+        | Row::Clone3
+        | Row::FsSync => {}
         // CLONE_NEWUSER in arg 0.
         Row::NewUserNamespace => args[0] = 0x1000_0000,
         // AF_VSOCK.
@@ -154,6 +160,8 @@ pub fn denied_form(row: Row) -> Option<[u64; 6]> {
         }
         // FS_IOC_ADD_ENCRYPTION_KEY.
         Row::FsCryptoIoctl => args[1] = 0xc050_6617,
+        // BTRFS_IOC_SYNC.
+        Row::FsSyncIoctl => args[1] = 0x9408,
     }
     Some(args)
 }
@@ -310,7 +318,7 @@ fn census_covers_every_syscall() {
     assert_eq!(arm.number("read"), Some(63));
     assert_eq!(x86.number("rseq_slice_yield"), Some(471));
     assert_eq!(arm.number("rseq_slice_yield"), Some(471));
-    // The verdict counts ADR-007 D2 records.
+    // The verdict counts ADR-046 D8 records.
     let mut counts = BTreeMap::new();
     for e in CENSUS {
         let kind = match e.verdict {
@@ -452,7 +460,7 @@ fn census_matches_policy() {
         );
         assert_eq!(listed.len(), Row::ALL.len() - 2, "{}", arch.name());
     }
-    assert_eq!(Row::ALL.len(), 22);
+    assert_eq!(Row::ALL.len(), 24);
     // The program the interpreter runs is the one spawn installs.
     assert!(Policy::sandbox().program(Arch::NATIVE).is_ok());
 }
@@ -506,7 +514,8 @@ fn census_needs_cap_have_probes() {
         extra.is_empty(),
         "probe forms outside the census: {extra:?}"
     );
-    // The four entries no probe can reach are the ones ADR-007 D2 names.
+    // The entries no probe can reach are the ones ADR-007 D2 names, without
+    // the two quota calls, which ADR-046 D8 denies.
     let unproven: Vec<&str> = CENSUS
         .iter()
         .filter(|e| {
@@ -520,8 +529,5 @@ fn census_needs_cap_have_probes() {
         })
         .map(|e| e.name)
         .collect();
-    assert_eq!(
-        unproven,
-        ["quotactl", "migrate_pages", "fsconfig", "quotactl_fd"]
-    );
+    assert_eq!(unproven, ["migrate_pages", "fsconfig"]);
 }

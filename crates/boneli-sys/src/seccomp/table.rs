@@ -152,6 +152,11 @@ pub const FS_CRYPTO_IOCTLS: [u32; 3] = [
     FS_IOC_ENABLE_VERITY,
 ];
 
+/// `BTRFS_IOC_SYNC`, `include/uapi/linux/btrfs.h`: `_IO(0x94, 8)`, the one
+/// ioctl that syncs a whole file system in the caller (ADR-046, D8). libc
+/// 0.2.191 lacks it.
+pub const BTRFS_IOC_SYNC: u32 = ioc(0, 0x94, 8, 0);
+
 /// An ioctl number in the encoding x86 and arm64 share
 /// (`include/uapi/asm-generic/ioctl.h`): the direction in bits 30-31
 /// (`_IOC_WRITE` 1, `_IOC_READ` 2), the argument size in bits 16-29, the
@@ -163,6 +168,7 @@ pub const fn ioc(dir: u32, ty: u32, nr: u32, size: u32) -> u32 {
 const _: () = assert!(FS_IOC_ADD_ENCRYPTION_KEY == 0xc050_6617);
 const _: () = assert!(FS_IOC_SET_ENCRYPTION_POLICY == 0x800c_6613);
 const _: () = assert!(FS_IOC_ENABLE_VERITY == 0x4080_6685);
+const _: () = assert!(BTRFS_IOC_SYNC == 0x9408);
 const _: () = assert!(ENOPROTOOPT == libc::ENOPROTOOPT);
 const _: () = assert!(SOL_TLS == libc::SOL_TLS as u32);
 const _: () = assert!(SOL_SOCKET == libc::SOL_SOCKET as u32);
@@ -278,6 +284,14 @@ pub struct Syscalls {
     pub setsockopt: u32,
     /// `getsockopt`.
     pub getsockopt: u32,
+    /// `sync`.
+    pub sync: u32,
+    /// `syncfs`.
+    pub syncfs: u32,
+    /// `quotactl`.
+    pub quotactl: u32,
+    /// `quotactl_fd`.
+    pub quotactl_fd: u32,
 }
 
 /// x86_64, `arch/x86/include/uapi/asm/unistd_64.h` (7.2.4).
@@ -303,6 +317,10 @@ pub const X86_64: Syscalls = Syscalls {
     ioctl: 16,
     setsockopt: 54,
     getsockopt: 55,
+    sync: 162,
+    syncfs: 306,
+    quotactl: 179,
+    quotactl_fd: 443,
 };
 
 /// aarch64, `include/uapi/asm-generic/unistd.h` as arm64 builds it (7.2.4).
@@ -328,6 +346,10 @@ pub const AARCH64: Syscalls = Syscalls {
     ioctl: 29,
     setsockopt: 208,
     getsockopt: 209,
+    sync: 81,
+    syncfs: 267,
+    quotactl: 60,
+    quotactl_fd: 443,
 };
 
 /// The build's own table.
@@ -365,4 +387,8 @@ pin! {
     ioctl => SYS_ioctl,
     setsockopt => SYS_setsockopt,
     getsockopt => SYS_getsockopt,
+    sync => SYS_sync,
+    syncfs => SYS_syncfs,
+    quotactl => SYS_quotactl,
+    quotactl_fd => SYS_quotactl_fd,
 }

@@ -1531,7 +1531,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
   regression mutants. `MemorySandbox`'s programs have arguments, say how
   long they run and can provoke refusals of services or end them.
-- `boneli-sys` (part 1 of #162, ADR-046 proposed): no sandbox has an
+- `boneli-sys` (part 1 of #162, ADR-046): no sandbox has an
   `io.max` limit, and none runs under one. What a sandbox queues under such
   a limit keeps its file system locks for size / rate, and through them
   every `fsync` of the host: measured 11 to 25 s on ext4 under a read limit
@@ -1551,6 +1551,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` (part 2 of #162, ADR-046 accepted): a sandbox cannot run a
+  host file system's sync. Two seccomp rows answer EPERM and record the
+  call: `FsSync` (`sync`, `syncfs`, `quotactl`, `quotactl_fd`) and
+  `FsSyncIoctl` (`ioctl(BTRFS_IOC_SYNC)`). Under a CPU quota on Linux 6.1
+  these held a host `fdatasync` for up to 30.8 s (btrfs) and 5.8 s (ext4).
+  `fsync`, `fdatasync`, `msync` and `sync_file_range` stay allowed, and
+  `sync` the program still exits 0. 111 instructions, 728 record keys.
 - `boneli-sys` (ADR-046 D7): `Parent::vacate_and_delegate` retries EBUSY
   every millisecond for up to 1 s, not 3 times at once. An exiting thread of
   a moved process keeps the cgroup busy for up to 3 ms, so 1.5 % of the

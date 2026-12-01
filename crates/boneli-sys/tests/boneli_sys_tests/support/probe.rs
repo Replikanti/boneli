@@ -112,6 +112,7 @@ pub fn main(action: &str) -> ! {
         "create-covered" => create_covered(),
         "vacate" => vacate(),
         "seccomp-rows" => seccomp_rows(),
+        "own-sync" => own_sync(),
         "int80" => int80(),
         "caps" => caps(),
         "securebits" => securebits(),
@@ -1501,6 +1502,124 @@ fn seccomp_rows() {
     for (id, cmd, size) in FS_CRYPTO_IOCTLS {
         row(id, memfd_ioctl(cmd, size));
     }
+
+    // The calls that sync a host file system in the caller (ADR-046, D8).
+    // The baseline's `sync` is the one call here that does something to the
+    // host when it succeeds: one ordinary write-back of its file systems,
+    // with no `io.max` on the caller. It is made once per run.
+    // SAFETY: sync takes no arguments.
+    let rc = unsafe { libc::syscall(libc::SYS_sync) };
+    row("sync", rc_errno(rc));
+    // A memfd is on the kernel's own tmpfs, where syncfs writes nothing.
+    row("syncfs", memfd_syncfs());
+    // Never Q_SYNC: without the filter that one syncs the host's file
+    // systems. Q_GETFMT without a device is ENODEV from the kernel's own
+    // check, and a bad descriptor EBADF; a kernel without CONFIG_QUOTACTL
+    // answers ENOSYS to both.
+    // SAFETY: no pointer is read: the special file and the address are null.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_quotactl,
+            QUOTA_GETFMT,
+            std::ptr::null::<libc::c_char>(),
+            0,
+            std::ptr::null_mut::<u8>(),
+        )
+    };
+    row("quotactl", rc_errno(rc));
+    // SAFETY: the address is null, and the descriptor is none.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_quotactl_fd,
+            -1,
+            QUOTA_GETFMT,
+            0,
+            std::ptr::null_mut::<u8>(),
+        )
+    };
+    row("quotactl-fd", rc_errno(rc));
+    // btrfs alone knows the number: ENOTTY from shmem.
+    row("ioctl-btrfs-sync", memfd_ioctl(BTRFS_IOC_SYNC, 0));
+}
+
+/// `QCMD(Q_GETFMT, USRQUOTA)`, `include/uapi/linux/quota.h`.
+pub const QUOTA_GETFMT: u64 = 0x80_0004 << 8;
+
+/// `BTRFS_IOC_SYNC`, `_IO(0x94, 8)`, `include/uapi/linux/btrfs.h`.
+pub const BTRFS_IOC_SYNC: u32 = 0x9408;
+
+/// `syncfs` on a new memfd: its errno.
+fn memfd_syncfs() -> i32 {
+    // SAFETY: the name is NUL-terminated.
+    let fd = unsafe { libc::memfd_create(c"syncfs".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        fail(3, &format!("memfd_create: errno {}", errno()));
+    }
+    // SAFETY: syncfs takes a descriptor, opened here.
+    let result = libc_errno(unsafe { libc::syncfs(fd) });
+    // SAFETY: fd was opened here and nothing else owns it.
+    unsafe { libc::close(fd) };
+    result
+}
+
+/// The calls that flush the caller's own file, on a new file in the
+/// sandbox's `/tmp`: `fsync`, `fdatasync`, `sync_file_range` (wait before,
+/// write, wait after) and `msync(MS_SYNC)` of a shared mapping, each as
+/// `own:<call>=<errno>`, and `fsync` of the directory, as a database does
+/// after it made a file.
+fn own_sync() {
+    use std::os::fd::AsRawFd;
+    const PAGE: usize = 4096;
+    let own = |call: &str, e: i32| put(&format!("own:{call}"), &e.to_string());
+    let path = "/tmp/own-sync";
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap_or_else(|e| fail(3, &format!("create {path}: {e}")));
+    std::io::Write::write_all(&mut &file, &[7u8; PAGE])
+        .unwrap_or_else(|e| fail(3, &format!("write {path}: {e}")));
+    let fd = file.as_raw_fd();
+    // SAFETY: fd is open for the whole function.
+    own("fsync", libc_errno(unsafe { libc::fsync(fd) }));
+    // SAFETY: as above.
+    own("fdatasync", libc_errno(unsafe { libc::fdatasync(fd) }));
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: as above; offsets and flags are plain integers.
+    let rc = unsafe { libc::sync_file_range(fd, 0, PAGE as libc::off64_t, flags) };
+    own("sync_file_range", libc_errno(rc));
+    // SAFETY: a shared mapping of the file's one page, unmapped below.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        fail(3, &format!("mmap {path}: errno {}", errno()));
+    }
+    // SAFETY: p is the writable one-page mapping made above.
+    unsafe { p.cast::<u8>().write(8) };
+    // SAFETY: p is the mapping made above, of that size.
+    own(
+        "msync",
+        libc_errno(unsafe { libc::msync(p, PAGE, libc::MS_SYNC) }),
+    );
+    // SAFETY: as above; nothing uses the mapping after this.
+    unsafe { libc::munmap(p, PAGE) };
+    let dir = std::fs::File::open("/tmp").unwrap_or_else(|e| fail(3, &format!("open /tmp: {e}")));
+    // SAFETY: dir is open for the call.
+    own(
+        "fsync-dir",
+        libc_errno(unsafe { libc::fsync(dir.as_raw_fd()) }),
+    );
 }
 
 /// `TCP_AO_ADD_KEY`, `include/uapi/linux/tcp.h`; libc 0.2.191 lacks it.

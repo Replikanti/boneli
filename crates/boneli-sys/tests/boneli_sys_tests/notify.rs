@@ -16,8 +16,9 @@ use boneli_sys::seccomp::{Arch, Data, Decision, Denials, Key, Policy, Row, Selec
 use boneli_sys::{ExitStatus, Spec, Stdio, spawn};
 
 use crate::support::probe::{
-    CEILING_FORMS, CHILD_COMM, COST_CALLS, MODULE_BRIDGE_VAR, MODULE_IOCTL_FORMS,
-    MODULE_PACKET_VAR, PLAIN_FILTER_VAR, PREFIX, TCP_MD5SIG_EXT, UNTRIED, bpfilter_forms,
+    BTRFS_IOC_SYNC, CEILING_FORMS, CHILD_COMM, COST_CALLS, MODULE_BRIDGE_VAR, MODULE_IOCTL_FORMS,
+    MODULE_PACKET_VAR, PLAIN_FILTER_VAR, PREFIX, QUOTA_GETFMT, TCP_MD5SIG_EXT, UNTRIED,
+    bpfilter_forms,
 };
 use crate::support::{
     self, Probe, cgroup, dev_null, ids, pipe, report, rootfs, run_probe, run_probe_host,
@@ -188,6 +189,11 @@ fn form_call(id: &str) -> Option<(u32, [u64; 6])> {
         "ioctl-fscrypt-add-key" => (n.ioctl, [0, 0xc050_6617, 0, 0, 0, 0]),
         "ioctl-fscrypt-set-policy" => (n.ioctl, [0, 0x800c_6613, 0, 0, 0, 0]),
         "ioctl-fsverity-enable" => (n.ioctl, [0, 0x4080_6685, 0, 0, 0, 0]),
+        "sync" => (n.sync, [0; 6]),
+        "syncfs" => (n.syncfs, [0; 6]),
+        "quotactl" => (n.quotactl, [QUOTA_GETFMT, 0, 0, 0, 0, 0]),
+        "quotactl-fd" => (n.quotactl_fd, [c(-1), QUOTA_GETFMT, 0, 0, 0, 0]),
+        "ioctl-btrfs-sync" => (n.ioctl, [0, u64::from(BTRFS_IOC_SYNC), 0, 0, 0, 0]),
         _ => {
             if let Some((_, cmd)) = MODULE_IOCTL_FORMS.iter().find(|(f, _)| *f == id) {
                 (n.ioctl, [0, u64::from(*cmd), 0, 0, 0, 0])

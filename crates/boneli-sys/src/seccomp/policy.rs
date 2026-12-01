@@ -4,10 +4,11 @@
 
 use super::bpf::{self, AsmError, Insn, Label, Op, Target};
 use super::table::{
-    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BPFILTER_OPTIONS, CEILING, CLONE_NEWUSER,
-    ENOPROTOOPT as ENOPROTOOPT_ERRNO, FS_CRYPTO_IOCTLS, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_IP,
-    IPPROTO_TCP, IPPROTO_UDP, MAP_HUGETLB, MFD_HUGETLB, MODULE_IOCTLS, NETLINK_ROUTE, SHM_HUGETLB,
-    SOCK_PACKET_TYPES, SOL_SOCKET, SOL_TLS, TCP_SIGNATURE_OPTIONS, TIOCSETD,
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BPFILTER_OPTIONS, BTRFS_IOC_SYNC, CEILING,
+    CLONE_NEWUSER, ENOPROTOOPT as ENOPROTOOPT_ERRNO, FS_CRYPTO_IOCTLS, IPPROTO_ICMP,
+    IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, MAP_HUGETLB, MFD_HUGETLB, MODULE_IOCTLS,
+    NETLINK_ROUTE, SHM_HUGETLB, SOCK_PACKET_TYPES, SOL_SOCKET, SOL_TLS, TCP_SIGNATURE_OPTIONS,
+    TIOCSETD,
 };
 
 /// Offsets into `struct seccomp_data` (`include/uapi/linux/seccomp.h`):
@@ -92,11 +93,17 @@ pub enum Row {
     /// `FS_IOC_SET_ENCRYPTION_POLICY` or `FS_IOC_ENABLE_VERITY` in the low
     /// word of arg 1: EPERM.
     FsCryptoIoctl,
+    /// `sync`, `syncfs`, `quotactl`, `quotactl_fd`, which can run a host
+    /// file system's sync in the caller: EPERM (ADR-046, D8).
+    FsSync,
+    /// `ioctl` with `BTRFS_IOC_SYNC` in the low word of arg 1: EPERM
+    /// (ADR-046, D8).
+    FsSyncIoctl,
 }
 
 impl Row {
     /// Every row, in table order.
-    pub const ALL: [Row; 22] = [
+    pub const ALL: [Row; 24] = [
         Row::ForeignArch,
         Row::Ceiling,
         Row::IoUring,
@@ -119,6 +126,8 @@ impl Row {
         Row::TcpSignature,
         Row::Bpfilter,
         Row::FsCryptoIoctl,
+        Row::FsSync,
+        Row::FsSyncIoctl,
     ];
 
     /// The errno the row answers, `None` for the one row that kills
@@ -137,7 +146,9 @@ impl Row {
             | Row::HugetlbMemfd
             | Row::LineDiscipline
             | Row::ModuleIoctl
-            | Row::FsCryptoIoctl => libc::EPERM,
+            | Row::FsCryptoIoctl
+            | Row::FsSync
+            | Row::FsSyncIoctl => libc::EPERM,
             Row::SocketFamily | Row::SockPacket | Row::Socketpair => libc::EAFNOSUPPORT,
             Row::NetlinkProtocol | Row::InetProtocol => libc::EPROTONOSUPPORT,
             Row::Ktls | Row::TcpSignature | Row::Bpfilter => ENOPROTOOPT_ERRNO,
@@ -164,14 +175,19 @@ impl Row {
     pub fn denies_every_form(self) -> bool {
         matches!(
             self,
-            Row::IoUring | Row::BpfUserfaultfdPerf | Row::Keyring | Row::Syslog | Row::Clone3
+            Row::IoUring
+                | Row::BpfUserfaultfdPerf
+                | Row::Keyring
+                | Row::Syslog
+                | Row::Clone3
+                | Row::FsSync
         )
     }
 
     /// The label of the row's own return instruction.
     fn label(self) -> Label {
         // The discriminant follows the declaration order, which is table
-        // order: labels 100 to 121, clear of the program's other labels
+        // order: labels 100 to 123, clear of the program's other labels
         // (1 to 21).
         Label(100 + self as u16)
     }
@@ -308,6 +324,10 @@ impl Policy {
             (nr.add_key, Row::Keyring),
             (nr.request_key, Row::Keyring),
             (nr.syslog, Row::Syslog),
+            (nr.sync, Row::FsSync),
+            (nr.syncfs, Row::FsSync),
+            (nr.quotactl, Row::FsSync),
+            (nr.quotactl_fd, Row::FsSync),
         ] {
             ops.push(Op::Jeq(whole, deny(row), NEXT));
         }
@@ -375,8 +395,8 @@ impl Policy {
             Op::Mark(MEMFD),
             Op::Load(arg_low(1)),
             Op::Jset(MFD_HUGETLB, deny(Row::HugetlbMemfd), to(ALLOW)),
-            // Rows LineDiscipline, ModuleIoctl and FsCryptoIoctl: `cmd` is
-            // an unsigned int.
+            // Rows LineDiscipline, ModuleIoctl, FsCryptoIoctl and
+            // FsSyncIoctl: `cmd` is an unsigned int.
             Op::Mark(IOCTL),
             Op::Load(arg_low(1)),
             Op::Jeq(TIOCSETD, deny(Row::LineDiscipline), NEXT),
@@ -390,7 +410,8 @@ impl Policy {
             Op::Jeq(MODULE_IOCTLS[7], deny(Row::ModuleIoctl), NEXT),
             Op::Jeq(FS_CRYPTO_IOCTLS[0], deny(Row::FsCryptoIoctl), NEXT),
             Op::Jeq(FS_CRYPTO_IOCTLS[1], deny(Row::FsCryptoIoctl), NEXT),
-            Op::Jeq(FS_CRYPTO_IOCTLS[2], deny(Row::FsCryptoIoctl), to(ALLOW)),
+            Op::Jeq(FS_CRYPTO_IOCTLS[2], deny(Row::FsCryptoIoctl), NEXT),
+            Op::Jeq(BTRFS_IOC_SYNC, deny(Row::FsSyncIoctl), to(ALLOW)),
             // Rows Ktls, TcpSignature and Bpfilter: `level` and `optname`
             // are ints. Every other level and option is judged by the
             // kernel.

@@ -80,7 +80,8 @@ assembled by `boneli-sys`; classic BPF allows 4096 instructions
 assembler checks both. The table below assembles to 88 instructions on
 both architectures, and no jump needs more than an 8-bit offset
 (`program_shape` pins the count, so a change to the rows updates it
-here). The program is built once per spawn in the parent, before the
+here). ADR-046 D8 adds two rows before the last, `FsSync` and
+`FsSyncIoctl`. The program is built once per spawn in the parent, before the
 clone (`Policy::sandbox().program(Arch::NATIVE)`), and installed as the
 child's last step before `execve` (D9). Rows are read top to bottom, the
 first match wins. Arguments are read at offset
@@ -481,6 +482,10 @@ entries in x86_64 order. The verdicts:
   `tuxcall`, `security`, `epoll_ctl_old`, `epoll_wait_old` and `vserver`
   (x86_64; aarch64 has `nfsservctl` alone).
 
+ADR-046 D8 moves `sync`, `syncfs`, `quotactl` and `quotactl_fd` to `Row`:
+since then 25 `Row`, 81 `NeedsCap` (two of them `Unproven`), 265 `Own` and
+14 `NotImplemented`.
+
 The pure tests in `check` tie the census to the extracts and the policy:
 `census_covers_every_syscall` (the census names equal the x86_64 names and
 contain the aarch64 ones, no name twice, the counts above, `CEILING` = the
@@ -575,7 +580,8 @@ some argument value that the kernel tells apart and Docker denies. Of the
 are `socket` and `socketpair`: their `domain` is an `int`, Docker compares
 all 64 bits and this policy the low word, and every family this policy
 allows Docker allows too, so they differ only in bits the kernel ignores.
-That leaves **67 rows, 51 of them with an aarch64 number**. Docker allows
+That leaves **67 rows, 51 of them with an aarch64 number** (65 and 49
+since ADR-046 D8 denies both quota calls in every form). Docker allows
 `setsockopt` and `ioctl` without conditions, so the rows above change
 nothing here. `docker_diff_rows_complete` requires the table between the
 markers to equal what the census and the lists give, cell for cell (one
@@ -610,7 +616,6 @@ backs them.
 | `delete_module` | 176 | 106 | denied | NeedsCap `CAP_SYS_MODULE` | unloads a kernel module |
 | `get_kernel_syms` | 177 | - | denied | NotImplemented | not implemented on x86_64 in every release from 5.19 to 7.2 |
 | `query_module` | 178 | - | denied | NotImplemented | not implemented on x86_64 in every release from 5.19 to 7.2 |
-| `quotactl` | 179 | 60 | denied | NeedsCap `CAP_SYS_ADMIN` | quota changes need CAP_SYS_ADMIN; reading one's own quota does not |
 | `nfsservctl` | 180 | 42 | denied | NotImplemented | not implemented in every release from 5.19 to 7.2 |
 | `getpmsg` | 181 | - | denied | NotImplemented | not implemented on x86_64 in every release from 5.19 to 7.2 |
 | `putpmsg` | 182 | - | denied | NotImplemented | not implemented on x86_64 in every release from 5.19 to 7.2 |
@@ -643,7 +648,6 @@ backs them.
 | `pidfd_getfd` | 438 | 438 | denied | Own | takes descriptors of the sandbox's own processes (ptrace access) |
 | `process_madvise` | 440 | 440 | denied | NeedsCap `CAP_SYS_NICE` | advice on the caller's own memory; another process's needs CAP_SYS_NICE |
 | `mount_setattr` | 442 | 442 | denied | NeedsCap `CAP_SYS_ADMIN` | as mount; clearing MOUNT_ATTR_RDONLY on the cgroup2 view is tried by cgroup_view_stays_read_only |
-| `quotactl_fd` | 443 | 443 | denied | NeedsCap `CAP_SYS_ADMIN` | as quotactl |
 | `set_mempolicy_home_node` | 450 | 450 | denied | Own | NUMA home node of the caller's own memory |
 | `lsm_get_self_attr` | 459 | 459 | denied | Own | reads the caller's own LSM attributes |
 | `lsm_set_self_attr` | 460 | 460 | denied | Own | the caller's own LSM attributes, as the LSM's policy allows |
