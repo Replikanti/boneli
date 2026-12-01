@@ -3470,6 +3470,9 @@ fn stat_state_parses() {
 /// Hang bound of each wait in `destroy_lifts_cpu_throttle`.
 const CPU_KILL_WAIT: Duration = Duration::from_secs(60);
 
+/// Hang bound of its wait for the killed spinner after the destroy.
+const CPU_KILL_REAP: Duration = Duration::from_secs(30);
+
 /// Reads `ready` every 20 ms until it is `Ok`, at most [`CPU_KILL_WAIT`];
 /// returns how long that took. The panic at the bound names `what` and the
 /// last state read.
@@ -3553,11 +3556,14 @@ fn destroy_lifts_cpu_throttle() {
         &["--exact", "probe", "--nocapture", "--quiet"],
     );
     let threads = SPINNERS.to_string();
-    // The spin outlasts both waits below (CPU_KILL_WAIT each); the kill
-    // ends it.
+    // The spin outlasts the hang bounds below; the kill ends it. A killed
+    // test binary takes the probe with it once the probe has asked for that
+    // (`spin`). Killed before, it leaves the probe for at most this long
+    // after its start, and unthrottled, because cpu.max is lowered later.
+    let lifetime = (2 * CPU_KILL_WAIT + CPU_KILL_REAP).as_millis().to_string();
     s.env = [
         (support::probe::ACTION_VAR, "spin"),
-        ("BONELI_PROBE_MS", "300000"),
+        ("BONELI_PROBE_MS", lifetime.as_str()),
         ("BONELI_PROBE_THREADS", threads.as_str()),
     ]
     .iter()
@@ -3610,7 +3616,7 @@ fn destroy_lifts_cpu_throttle() {
     report(&format!(
         "destroy_lifts_cpu_throttle: spawn took {spawned:?} ({setup_usage} us CPU, 0 throttled periods), {SPINNERS} spinners after {spinning:?}, throttled after {throttling:?}, destroy took {took:?}: {result:?}"
     ));
-    let status = wait_bounded(child, Duration::from_secs(30));
+    let status = wait_bounded(child, CPU_KILL_REAP);
     match result {
         Err(Error::CgroupTeardown {
             path: p,

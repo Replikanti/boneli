@@ -849,6 +849,13 @@ pub const SPINNER: &str = "boneli-spinner";
 /// Spins on `BONELI_PROBE_THREADS` threads for `BONELI_PROBE_MS` of wall
 /// time and prints the cpu.stat deltas over the spin.
 fn spin() {
+    // A killed test binary must not leave the spin behind. The parent is
+    // the test's thread, which outlives the probe in a run that is not
+    // killed; the signal crosses the sandbox's PID namespace.
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        fail(3, "prctl(PR_SET_PDEATHSIG)");
+    }
     let ms: u64 = input("BONELI_PROBE_MS")
         .parse()
         .unwrap_or_else(|_| fail(2, "BONELI_PROBE_MS is not a number"));
