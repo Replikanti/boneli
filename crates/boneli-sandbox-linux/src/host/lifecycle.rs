@@ -302,10 +302,10 @@ fn while_running<T>(
     id: &SandboxId,
     then: impl FnOnce() -> T,
 ) -> (Result<ExecResult, SandboxError>, T) {
+    let rest = host.tasks(id);
     std::thread::scope(|s| {
         let exec = s.spawn(|| host.adapter.exec(id, &sleeper(), &limits()));
-        let rest = host.tasks(id);
-        until("the exec runs", || host.tasks(id) > rest.max(1));
+        until("the exec runs", || host.tasks(id) > rest);
         let got = then();
         // Already destroyed where `then` did it.
         let _ = host.adapter.destroy(id);
