@@ -1922,8 +1922,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 170,
-   "note": "",
-   "updated_at": "2026-12-01T20:04:27+00:00",
+   "note": "fix round 1 of PR 1; dev host cgroup2 lost nsdelegate 2026-12-01 21:28, needs a root remount by the operator",
+   "updated_at": "2026-12-01T20:32:48+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -1986,14 +1986,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T21:33:28+00:00",
-   "issue": 156,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-11-30T21:34:56+00:00",
    "issue": 157,
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PRs 1-5 merged (#146 #147 #150 #153 #160, plus #158); PR 6 of 7 (#169, the adapter) in QA and review"
+  },
+  {
+   "at": "2026-12-01T20:32:48+00:00",
+   "issue": 162,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "1e5b8ccb",
+   "note": "fix round 1 of PR 1; dev host cgroup2 lost nsdelegate 2026-12-01 21:28, needs a root remount by the operator"
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T20:17:51+00:00",
+ "updated_at": "2026-12-01T20:32:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
