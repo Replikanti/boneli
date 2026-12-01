@@ -1,5 +1,7 @@
-//! Landlock for the calling process (ADR-007, D10): an in-process API that
-//! the shim (#9) applies to itself as PID 1 before the agent starts.
+//! Landlock: an in-process API for the calling process (ADR-007, D10) that
+//! the shim (#9) applies to itself as PID 1 before the agent starts, and
+//! the domain the cloned child puts every program in ([`exec_domain`],
+//! ADR-047).
 //!
 //! ABI 2 is the minimum (it came with Linux 5.19; the floor is 6.1,
 //! ADR-044); ABIs above 10, the newest the 7.2.4 headers describe, are
@@ -9,9 +11,11 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use crate::child::{Failure, Fault, Step, fail, inject};
 use crate::error::{Error, Result, errno};
 use crate::ffi;
 
@@ -142,6 +146,8 @@ impl AccessFs {
     pub const READ_DIR: AccessFs = AccessFs(1 << 3);
     /// Execute a file.
     pub const EXECUTE: AccessFs = AccessFs(1 << 0);
+    /// Rename or link a file into another directory (ABI 2).
+    pub const REFER: AccessFs = AccessFs(1 << 13);
     /// Connect to a Unix socket created outside the domain (ABI 9).
     pub const RESOLVE_UNIX: AccessFs = AccessFs(1 << 16);
 
@@ -228,21 +234,12 @@ impl Ruleset {
             handled_access_net: net.0,
             scoped: scope.0,
         };
-        // SAFETY: attr is a valid ruleset attribute of the size passed for
-        // the call's duration.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const ffi::LandlockRulesetAttr,
-                std::mem::size_of::<ffi::LandlockRulesetAttr>(),
-                0u32,
-            )
-        };
-        if rc < 0 {
-            return Err(Error::last("landlock_create_ruleset"));
-        }
+        let raw = create_ruleset(&attr).map_err(|errno| Error::Sys {
+            call: "landlock_create_ruleset",
+            errno,
+        })?;
         // SAFETY: the kernel returned a new descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(rc as i32) };
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         Ok(Ruleset { fd, fs, net })
     }
 
@@ -283,21 +280,10 @@ impl Ruleset {
     }
 
     fn add_rule(&self, kind: u32, attr: *const u8) -> Result<()> {
-        // SAFETY: attr points at the rule attribute of `kind`, valid for the
-        // call's duration (the callers' locals).
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_add_rule,
-                self.fd.as_raw_fd(),
-                kind,
-                attr,
-                0u32,
-            )
-        };
-        if rc < 0 {
-            return Err(Error::last("landlock_add_rule"));
-        }
-        Ok(())
+        add_rule(self.fd.as_raw_fd(), kind, attr).map_err(|errno| Error::Sys {
+            call: "landlock_add_rule",
+            errno,
+        })
     }
 
     /// Sets `PR_SET_NO_NEW_PRIVS`, which Landlock requires without
@@ -308,14 +294,94 @@ impl Ruleset {
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
             return Err(Error::last("prctl(PR_SET_NO_NEW_PRIVS)"));
         }
-        // SAFETY: the descriptor is the ruleset's; no flags.
-        let rc =
-            unsafe { libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) };
-        if rc < 0 {
-            return Err(Error::last("landlock_restrict_self"));
-        }
-        Ok(())
+        restrict_self(self.fd.as_raw_fd()).map_err(|errno| Error::Sys {
+            call: "landlock_restrict_self",
+            errno,
+        })
     }
+}
+
+/// `landlock_create_ruleset`; the kernel creates the descriptor
+/// close-on-exec. This call and the two below allocate nothing, for
+/// [`exec_domain`].
+fn create_ruleset(attr: &ffi::LandlockRulesetAttr) -> std::result::Result<c_int, i32> {
+    // SAFETY: attr is a valid ruleset attribute of the size passed for the
+    // call's duration.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            attr as *const ffi::LandlockRulesetAttr,
+            std::mem::size_of::<ffi::LandlockRulesetAttr>(),
+            0u32,
+        )
+    };
+    if rc < 0 {
+        Err(errno())
+    } else {
+        Ok(rc as c_int)
+    }
+}
+
+fn add_rule(ruleset: c_int, kind: u32, attr: *const u8) -> std::result::Result<(), i32> {
+    // SAFETY: attr points at the rule attribute of `kind`, valid for the
+    // call's duration (the callers' locals).
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset, kind, attr, 0u32) };
+    if rc < 0 { Err(errno()) } else { Ok(()) }
+}
+
+fn restrict_self(ruleset: c_int) -> std::result::Result<(), i32> {
+    // SAFETY: landlock_restrict_self takes a descriptor; no flags.
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) };
+    if rc < 0 { Err(errno()) } else { Ok(()) }
+}
+
+/// What a program's domain handles, and allows beneath the program's root
+/// (ADR-047): `EXECUTE`, so that nothing outside the root is executed, and
+/// `REFER`, because any domain denies a rename or a link into another
+/// directory that it does not allow. Both are in ABI 2, which the runtime
+/// requires ([`ABI_REQUIRED`]).
+const EXEC_DOMAIN: u64 = AccessFs::EXECUTE.0 | AccessFs::REFER.0;
+
+/// The step [`Step::ExecDomain`], in the cloned child (ADR-047): until its
+/// `execve` the child is a clone of the runner, so `/proc/self/exe` is the
+/// runner's binary on the host's own mount; the domain keeps a program
+/// path, a `#!` line or an ELF interpreter from naming it. Runs after the
+/// last mount and after `no_new_privs`, as the root it names and the
+/// restriction need; no allocation (ADR-007, D4). Both descriptors are
+/// close-on-exec, and the child only execs or exits from here.
+pub(crate) fn exec_domain(fault: Fault) -> std::result::Result<(), Failure> {
+    let step = Step::ExecDomain;
+    inject(fault, step)?;
+    let attr = ffi::LandlockRulesetAttr {
+        handled_access_fs: EXEC_DOMAIN,
+        handled_access_net: 0,
+        scoped: 0,
+    };
+    let ruleset = create_ruleset(&attr).map_err(|e| fail(step, 0, e))?;
+    // The child's root is the new root by now: `pivot_root` of `spawn`, or
+    // the anchor's root through `setns`.
+    // SAFETY: the path is NUL-terminated; O_PATH opens without reading.
+    let root = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root < 0 {
+        return Err(fail(step, 1, errno()));
+    }
+    let beneath = ffi::LandlockPathBeneathAttr {
+        allowed_access: EXEC_DOMAIN,
+        parent_fd: root,
+    };
+    add_rule(
+        ruleset,
+        ffi::LANDLOCK_RULE_PATH_BENEATH,
+        (&beneath as *const ffi::LandlockPathBeneathAttr).cast(),
+    )
+    .map_err(|e| fail(step, 2, e))?;
+    restrict_self(ruleset).map_err(|e| fail(step, 3, e))
 }
 
 #[cfg(test)]
@@ -351,6 +417,16 @@ mod tests {
         // The named constants are the header's bits.
         assert_eq!(AccessFs::RESOLVE_UNIX.0, 1 << 16);
         assert_eq!(AccessNet::CONNECT_TCP.0, 1 << 1);
+        assert_eq!(AccessFs::REFER.0, 1 << 13);
+    }
+
+    #[test]
+    fn exec_domain_rights_are_in_the_required_abi() {
+        assert_eq!(EXEC_DOMAIN, (1 << 0) | (1 << 13));
+        let rights = AccessFs(EXEC_DOMAIN);
+        assert!(check_handled(abi(ABI_REQUIRED), rights, AccessNet(0), Scope(0)).is_ok());
+        // ABI 1 has no REFER, so the runtime cannot go below 2.
+        assert_ne!(EXEC_DOMAIN & !all(&FS_RIGHTS, Abi(1)), 0);
     }
 
     #[test]

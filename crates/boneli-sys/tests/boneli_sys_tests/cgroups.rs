@@ -3962,8 +3962,9 @@ fn cgroup_view_stays_read_only() {
     // capabilities (sandbox_cannot_create_sub_cgroups,
     // kill_survives_chmod): since the privilege drop (ADR-007, D9) every
     // way to get a writable cgroup2 is refused by the missing
-    // CAP_SYS_ADMIN alone. Seccomp has no mount row and Landlock is not
-    // applied here. The functions are Linux 7.2's:
+    // CAP_SYS_ADMIN. Seccomp has no mount row; the program's Landlock
+    // domain (ADR-047) gives mount(2) the same EPERM, from the hook before
+    // may_mount(). The functions are Linux 7.2's:
     // - mount(2), both remounts and the new cgroup2: path_mount() returns
     //   EPERM when may_mount() fails (fs/namespace.c);
     // - mount_setattr: wants_mount_setattr() checks may_mount() before it

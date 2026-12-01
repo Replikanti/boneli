@@ -2,9 +2,10 @@
 //! securebits, an empty bounding set, no ambient, permitted, effective or
 //! inheritable capabilities, `no_new_privs`, and the seccomp filter last,
 //! so that only the listener hand-off (ADR-043, D3) and `execve` run under
-//! it before the program does.
+//! it before the program does. A program's Landlock domain comes between
+//! the two halves ([`crate::landlock::exec_domain`], ADR-047).
 //!
-//! The child side ([`drop_all`]) allocates nothing; the parent reads
+//! The child side ([`drop_all`] and its halves) allocates nothing; the parent reads
 //! `cap_last_cap` and assembles the filter before the clone.
 
 use crate::child::{Failure, Fault, Step, fail, inject};
@@ -57,14 +58,21 @@ pub(crate) struct PrivilegeDrop<'a> {
     pub listener: bool,
 }
 
-/// The steps from [`Step::Securebits`] to [`Step::Seccomp`], in order.
-/// With `listener` set, the filter is installed with [`LISTENER_FLAGS`]
-/// (ADR-043, D3) and its listener is returned; without, with no flag, and
-/// the result is -1.
+/// The steps from [`Step::Securebits`] to [`Step::Seccomp`], in order,
+/// for an anchor, which has no Landlock domain between them (ADR-047).
 pub(crate) fn drop_all(
     plan: &PrivilegeDrop<'_>,
     fault: Fault,
 ) -> std::result::Result<libc::c_int, Failure> {
+    drop_privileges(plan, fault)?;
+    install_filter(plan, fault)
+}
+
+/// The steps from [`Step::Securebits`] to [`Step::NoNewPrivs`], in order.
+pub(crate) fn drop_privileges(
+    plan: &PrivilegeDrop<'_>,
+    fault: Fault,
+) -> std::result::Result<(), Failure> {
     inject(fault, Step::Securebits)?;
     // SAFETY: PR_SET_SECUREBITS takes plain integers.
     if unsafe {
@@ -131,7 +139,16 @@ pub(crate) fn drop_all(
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         return Err(fail(Step::NoNewPrivs, 0, errno()));
     }
+    Ok(())
+}
 
+/// The step [`Step::Seccomp`]. With `listener` set, the filter is installed
+/// with [`LISTENER_FLAGS`] (ADR-043, D3) and its listener is returned;
+/// without, with no flag, and the result is -1.
+pub(crate) fn install_filter(
+    plan: &PrivilegeDrop<'_>,
+    fault: Fault,
+) -> std::result::Result<libc::c_int, Failure> {
     inject(fault, Step::Seccomp)?;
     let prog = libc::sock_fprog {
         // The assembler caps programs at 4096 instructions.
