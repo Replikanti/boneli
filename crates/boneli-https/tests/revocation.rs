@@ -655,44 +655,61 @@ fn default_config_checks_revocation() {
 
 /// The real source resolves the CRL host through the configuration's
 /// resolver under the request's deadline: against a name server that
-/// never answers, `TlsDial` fails at its 300 ms deadline with a timed-out
-/// fetch, not after the resolver's 3.75 s of tries (#81, first
-/// criterion), and no query is sent once it returned: a lookup left
-/// running would send one at 500 ms (`Stalled::call_site_resolver`).
-/// `localhost` itself needs no query.
+/// never answers, `TlsDial` fails at its deadline with a timed-out fetch
+/// (#81, first criterion). One try is as long as the whole deadline, and
+/// a try is sent only while time is left, so a lookup cut at the deadline
+/// sends exactly one, the A and the AAAA query, however slow the host is;
+/// one that ignored the deadline would send all five. No query is sent
+/// once the dial returned (#81, second criterion). `localhost` itself
+/// needs no query.
 #[test]
 fn crl_lookup_stops_at_the_request_deadline() {
-    let stalled = common::Stalled::start();
-    let config = TlsConfig::new(roots())
-        .expect("config")
-        .with_resolver(stalled.call_site_resolver());
-    let addr = serve(GOOD);
-    let dial = TlsDial::new(config, options());
-    let start = Instant::now();
-    let error = match dial.dial("localhost", addr.port(), start + Duration::from_millis(300)) {
-        Ok(_) => panic!("the dial passed"),
-        Err(e) => e,
-    };
-    let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    let inner = error
-        .get_ref()
-        .and_then(|e| e.downcast_ref::<Error>())
-        .expect("the TLS client's error");
-    match inner {
-        Error::RevocationUnknown(list) => {
-            let kinds: Vec<_> = list.iter().map(|f| (f.url.clone(), f.kind)).collect();
-            assert_eq!(kinds, one(RevocationFailureKind::TimedOut), "{list:?}");
+    common::until_conclusive(|budget| {
+        // Built before the deadline is taken: none of it needs the
+        // deadline, and on a loaded host it would use it up.
+        let stalled = common::Stalled::start();
+        // Classical: the hybrid key exchange is most of a debug build's
+        // handshake, and the deadline code is the same.
+        let config = TlsConfig::classical(roots())
+            .expect("config")
+            .with_resolver(stalled.resolver(budget, 5));
+        let addr = serve(GOOD);
+        let dial = TlsDial::new(config, options());
+        let deadline = Instant::now() + budget;
+        let error = match dial.dial("localhost", addr.port(), deadline) {
+            Ok(_) => panic!("the dial passed"),
+            Err(e) => e,
+        };
+        assert!(Instant::now() >= deadline, "before the deadline: {error:?}");
+        let sent = stalled.take();
+        match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+            Some(Error::RevocationUnknown(list)) => {
+                let kinds: Vec<_> = list.iter().map(|f| (f.url.clone(), f.kind)).collect();
+                assert_eq!(kinds, one(RevocationFailureKind::TimedOut), "{list:?}");
+            }
+            Some(other) => panic!("expected RevocationUnknown, got {other:?}"),
+            // The handshake used the deadline up.
+            None => {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(sent, 0, "queries without a check: {error:?}");
+            }
         }
-        other => panic!("expected RevocationUnknown, got {other:?}"),
-    }
-    let sent = stalled.take();
-    assert!(
-        sent.is_multiple_of(2) && (2..=6).contains(&sent),
-        "{sent} queries"
-    );
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(stalled.take(), 0, "a query after the dial returned");
+        if sent == 0 {
+            return false;
+        }
+        assert_eq!(sent, 2, "one try is the A and the AAAA query");
+        // A lookup that outlived the dial would send its second try one
+        // budget after its first, which came before the deadline.
+        thread::sleep(budget.max(common::QUERY_WINDOW));
+        assert_eq!(stalled.take(), 0, "a query after the dial returned");
+        true
+    });
 }
 
 /// `with_resolver` replaces a CRL source set before it with the real one

@@ -26,28 +26,29 @@ const LEAF_KEY: &[u8] = include_bytes!("data/leaf.key");
 /// failure instead of a hang; far above any local delivery time.
 const GUARD: Duration = Duration::from_secs(10);
 
-/// A dial that trusts the test CA only, with `io` as its read and write
-/// timeout and connect and handshake timeouts that never fire first.
-fn dial(io: Duration) -> TlsDial {
+/// A dial with connect, handshake and io timeouts that never fire before
+/// a test's deadline.
+fn dial(config: TlsConfig) -> TlsDial {
     TlsDial::new(
-        config(),
-        ConnectOptions::new(GUARD, GUARD, io).expect("options"),
+        config,
+        ConnectOptions::new(GUARD, GUARD, GUARD).expect("options"),
     )
 }
 
 /// The test CA as the only root.
-fn config() -> TlsConfig {
+fn roots() -> Roots {
     let mut roots = Roots::empty();
     assert_eq!(roots.add_pem(CA).expect("test CA"), 1);
-    TlsConfig::new(roots).expect("config")
+    roots
+}
+
+fn config() -> TlsConfig {
+    TlsConfig::new(roots()).expect("config")
 }
 
 /// A dial whose names resolve through `resolver`.
 fn dial_with(resolver: Resolver) -> TlsDial {
-    TlsDial::new(
-        config().with_resolver(resolver),
-        ConnectOptions::new(GUARD, GUARD, GUARD).expect("options"),
-    )
+    dial(config().with_resolver(resolver))
 }
 
 /// The `localhost` leaf, TLS 1.3 and 1.2, no session tickets, so the only
@@ -69,18 +70,20 @@ fn server_config() -> Arc<ServerConfig> {
 }
 
 /// Accepts one connection, completes the handshake, then sends one
-/// application data record of 16,000 B one byte every `every`, for at most
-/// `budget`, and closes. Returns how many bytes of the record it sent.
+/// application data record of 16,000 B: one byte every `every` until
+/// `deadline`, then the rest at once. Returns how many bytes it sent
+/// before the deadline.
 fn drip_server(
     listener: TcpListener,
+    config: Arc<ServerConfig>,
     every: Duration,
-    budget: Duration,
+    deadline: Instant,
 ) -> thread::JoinHandle<io::Result<usize>> {
     thread::spawn(move || {
         let (mut tcp, _) = listener.accept()?;
         tcp.set_read_timeout(Some(GUARD))?;
         tcp.set_write_timeout(Some(GUARD))?;
-        let mut conn = ServerConnection::new(server_config()).map_err(io::Error::other)?;
+        let mut conn = ServerConnection::new(config).map_err(io::Error::other)?;
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp)?;
         }
@@ -89,51 +92,101 @@ fn drip_server(
         while conn.wants_write() {
             conn.write_tls(&mut record)?;
         }
-        let start = Instant::now();
         let mut sent = 0;
         for byte in &record {
-            if start.elapsed() > budget || tcp.write_all(std::slice::from_ref(byte)).is_err() {
+            if Instant::now() >= deadline || tcp.write_all(std::slice::from_ref(byte)).is_err() {
                 break;
             }
             sent += 1;
-            thread::sleep(every);
+            thread::sleep(every.min(deadline.saturating_duration_since(Instant::now())));
         }
+        // The client may have left already.
+        let _ = tcp.write_all(&record[sent..]);
         Ok(sent)
     })
 }
 
 /// A peer that sends one TLS record a byte at a time, each byte well within
 /// the io timeout: the read above TLS waits for the whole record, so only
-/// the deadline on the socket below TLS ends it, close to the deadline.
+/// the deadline on the socket below TLS ends it. The peer sends the rest
+/// of the record once the deadline has passed, so a read that outlived it
+/// would return the record. Every read of the socket checks the deadline,
+/// and rustls reads at most 4,096 B at a time, so at most one read, begun
+/// before the deadline, gets bytes sent after it, and the record needs
+/// four; a rustls that read the whole record at once would fail this test.
 #[test]
 fn tls_read_stops_at_the_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    // Without the deadline below TLS the read would last until the server
-    // gives up after 4 s, far past the bound below.
-    let server = drip_server(listener, Duration::from_millis(100), Duration::from_secs(4));
+    let server_config = server_config();
+    common::until_conclusive(|budget| {
+        // Built before the deadline is taken: none of it needs the
+        // deadline, and on a loaded host it would use it up. Classical:
+        // the hybrid key exchange is most of a debug build's handshake,
+        // and the deadline code is the same.
+        let dial = dial(TlsConfig::classical(roots()).expect("config"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let config = Arc::clone(&server_config);
+        let deadline = Instant::now() + budget;
+        let server = drip_server(listener, config, budget / 10, deadline);
+        let timed_out = |err: &io::Error| {
+            assert!(Instant::now() >= deadline, "before the deadline: {err:?}");
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "{err:?}"
+            );
+        };
+        let mut stream = match dial.dial("localhost", port, deadline) {
+            Ok(stream) => stream,
+            Err(err) => {
+                // The handshake used the deadline up. The server is not
+                // joined: a dial that never connected leaves it in accept.
+                timed_out(&err);
+                return false;
+            }
+        };
+        let began = Instant::now() < deadline;
+        let mut buf = [0u8; 1024];
+        let err = stream
+            .read(&mut buf)
+            .expect_err("a record completed after the deadline came through");
+        timed_out(&err);
+        drop(stream);
+        // A server error: the client left before its handshake ended.
+        let sent = server.join().expect("server thread").unwrap_or(0);
+        began && sent > 0
+    });
+}
 
-    let io = Duration::from_millis(500);
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(1);
-    let mut stream = dial(io).dial("localhost", port, deadline).expect("dial");
-    let mut buf = [0u8; 1024];
-    let err = stream
-        .read(&mut buf)
-        .expect_err("the deadline passed mid-record");
-    let elapsed = start.elapsed();
+/// `until_conclusive` stops at the first conclusive attempt, doubles the
+/// budget for each further one, and fails after the sixth.
+#[test]
+fn until_conclusive_doubles_the_budget_and_gives_up() {
+    let millis = |conclusive: usize| {
+        let mut seen = Vec::new();
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::until_conclusive(|budget| {
+                seen.push(budget.as_millis());
+                seen.len() == conclusive
+            });
+        }));
+        (
+            seen,
+            run.map_err(|e| e.downcast::<String>().expect("message")),
+        )
+    };
+    assert!(matches!(millis(1), (seen, Ok(())) if seen == [300]));
+    let all = [300, 600, 1_200, 2_400, 4_800, 9_600];
+    assert!(matches!(millis(6), (seen, Ok(())) if seen == all));
+    let (seen, run) = millis(7);
+    assert_eq!(seen, all);
+    let message = run.expect_err("no attempt was conclusive");
     assert!(
-        matches!(
-            err.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ),
-        "{err:?}"
+        message.contains("never began before its deadline") && message.contains("9.6s"),
+        "{message}"
     );
-    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1) + io, "{elapsed:?}");
-    drop(stream);
-    let sent = server.join().expect("server thread").expect("server");
-    assert!(sent > 1 && sent < 16_000, "{sent} bytes of the record sent");
 }
 
 /// Hosts outside the ADR-003 grammar, among them numeric forms that
@@ -141,7 +194,7 @@ fn tls_read_stops_at_the_deadline() {
 /// resolved or any connection made (ADR-003, item 3).
 #[test]
 fn invalid_hosts_rejected_before_dialing() {
-    let dial = dial(GUARD);
+    let dial = dial(config());
     for host in [
         "l\u{43e}calhost",
         "",
