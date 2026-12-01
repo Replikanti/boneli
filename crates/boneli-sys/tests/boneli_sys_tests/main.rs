@@ -18,6 +18,7 @@ mod anchors;
 mod capabilities;
 mod census;
 mod cgroups;
+mod exec_domain;
 mod host_setup;
 mod keeper;
 mod landlock;

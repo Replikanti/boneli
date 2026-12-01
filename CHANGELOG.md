@@ -1592,6 +1592,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the order of events at the peer instead of by wall-clock bounds, and an
   attempt whose connection and handshake used the deadline up is repeated
   with twice the deadline, up to 6 attempts.
+- `boneli-sys` (an extra part of #8, ADR-047): a program is never the
+  runner's own binary (known limits in the ADR: a root of exactly one
+  layer that holds it; a host interpreter of a binfmt_misc entry with the
+  flag `F` still runs). The child puts every program, through `spawn` and
+  `Anchor::exec`, into a Landlock domain that allows execution, and renames
+  and links into another directory, beneath its root only
+  (`Step::ExecDomain`, `exec-domain`); any failure fails the spawn. Until
+  its `execve` the child is a clone of the runner, so a program path, a
+  `#!` line or an ELF interpreter could name the runner's binary. Anchors
+  have no domain. No new host requirement: Landlock ABI 2 was required
+  already. `AccessFs::REFER` is new.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed
