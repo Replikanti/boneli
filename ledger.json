@@ -1749,8 +1749,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 154,
-   "note": "round 1b: D7 correction (operator 2026-12-01: rule + requirement on #8, not enforced here), smaps fix, rebase on 52782ff; then reviewer run 2 of 3",
-   "updated_at": "2026-12-01T00:13:42+00:00",
+   "note": "round 2: run 2 of 3 found 5 (device nodes of Mount::Dev writable on 6.1 + glue tests), being fixed; then QA recheck and reviewer run 3 of 3",
+   "updated_at": "2026-12-01T02:09:08+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1935,14 +1935,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T01:22:31+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "9c692a2a",
-   "note": "PR 1/6 merged (#146); PR 2 port + contract in progress"
-  },
   {
    "at": "2026-11-28T02:05:29+00:00",
    "issue": 45,
@@ -2334,6 +2326,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 5 of 7 = #160: review run 1 of 3: 11 findings, fix round running; QA running"
+  },
+  {
+   "at": "2026-12-01T02:09:08+00:00",
+   "issue": 144,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "1429a1ef",
+   "note": "round 2: run 2 of 3 found 5 (device nodes of Mount::Dev writable on 6.1 + glue tests), being fixed; then QA recheck and reviewer run 3 of 3"
   }
  ],
  "open": [
@@ -2366,7 +2366,7 @@
   162
  ],
  "xopen": [],
- "updated_at": "2026-12-01T00:44:17+00:00",
+ "updated_at": "2026-12-01T02:09:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
