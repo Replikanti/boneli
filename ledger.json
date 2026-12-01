@@ -1938,16 +1938,16 @@
    "title": "boneli-https: three stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback, no_query_after_the_lookup_returns) flake under a loaded host",
    "epic": null,
    "order": 75,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "5508e62c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 171,
    "note": "",
-   "updated_at": "2026-12-01T16:45:39+00:00",
+   "updated_at": "2026-12-01T21:37:38+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -1986,14 +1986,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T22:42:26+00:00",
-   "issue": 157,
-   "from": "plan-review",
-   "to": "claimed",
-   "by": "6b567d2a",
-   "note": "re-planning: new evidence (btrfs stall via an io.max-limited cgroup)"
-  },
   {
    "at": "2026-11-30T22:44:25+00:00",
    "issue": 144,
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 6 of 7 (#169): fix round 1 pushed (f4f155f, CI green), QA running; /proc/self/exe fix goes into its own boneli-sys PR (Landlock in the child) before #169, implementation running"
+  },
+  {
+   "at": "2026-12-01T21:37:38+00:00",
+   "issue": 166,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "5508e62c",
+   "note": null
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T21:20:30+00:00",
+ "updated_at": "2026-12-01T21:37:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
