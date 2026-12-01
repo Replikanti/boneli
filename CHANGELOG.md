@@ -1562,6 +1562,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   limit, and every `fsync` on the file system for the commit). The writers
   write to the fixture's tmpfs `/tmp`, and the test asserts from `io.stat`
   that their files reached no disk.
+- `boneli-https` tests (#166): three resolver tests
+  (`stalled_server_times_out_at_the_deadline`,
+  `stalled_tcp_fallback_stops_at_the_deadline`,
+  `no_query_after_the_lookup_returns`) no longer fail on a loaded host.
+  They count the queries in the kernel's queue, or have the TCP peer
+  answer after the deadline, instead of reading what a server thread has
+  logged; an attempt in which the query never began is repeated with twice
+  the budget, and a lookup that returns 800 ms or more past its deadline
+  in four attempts fails, not counting what its thread spent waiting for
+  a CPU.
 - `boneli-https` tests (#161): four request-deadline tests
   (`crl_lookup_stops_at_the_request_deadline`,
   `ocsp_lookup_stops_at_the_request_deadline`,
