@@ -1914,7 +1914,7 @@
    "title": "boneli-sys: a sandbox under an io.max write limit can stall every fsync on the host filesystem",
    "epic": null,
    "order": 74,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "1e5b8ccb",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1922,8 +1922,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 170,
-   "note": "PR 1: review 2/3 approve, QA ok; arm64 EBUSY in vacate_and_delegate being traced and fixed; dev host cgroup2 needs a root remount by the operator",
-   "updated_at": "2026-12-01T21:40:33+00:00",
+   "note": "PR 1 merged (#170, 234d239); PR 2 (sync calls denied) next",
+   "updated_at": "2026-12-01T23:04:06+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -1986,14 +1986,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-30T23:26:04+00:00",
-   "issue": 151,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "734ee990",
-   "note": null
-  },
   {
    "at": "2026-12-01T00:13:32+00:00",
    "issue": 155,
@@ -2385,6 +2377,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 6 of 7 (#169) fixed after round 1 (2e863d0, CI green), waits for #172 (Landlock exec domain, extra part before it), which is in QA and review run 1"
+  },
+  {
+   "at": "2026-12-01T23:04:06+00:00",
+   "issue": 162,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "1e5b8ccb",
+   "note": "PR 1 merged (#170, 234d239); PR 2 (sync calls denied) next"
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T22:52:53+00:00",
+ "updated_at": "2026-12-01T23:04:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
