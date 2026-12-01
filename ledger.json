@@ -1890,16 +1890,16 @@
    "title": "boneli-https: four request-deadline tests (CRL, OCSP, TLS read, proxy) flake under a loaded host",
    "epic": null,
    "order": 73,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "af37c023",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 167,
    "note": "",
-   "updated_at": "2026-12-01T08:18:13+00:00",
+   "updated_at": "2026-12-01T09:09:54+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1985,14 +1985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T16:43:49+00:00",
-   "issue": 144,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-11-28T16:43:56+00:00",
    "issue": 144,
@@ -2384,6 +2376,14 @@
    "to": "plan-review",
    "by": "2943ca4d",
    "note": null
+  },
+  {
+   "at": "2026-12-01T09:09:54+00:00",
+   "issue": 161,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "af37c023",
+   "note": null
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T09:06:04+00:00",
+ "updated_at": "2026-12-01T09:09:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
