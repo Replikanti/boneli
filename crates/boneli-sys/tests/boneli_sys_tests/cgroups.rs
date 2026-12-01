@@ -3471,16 +3471,84 @@ fn stat_state_parses() {
     assert_eq!(stat_state("77 (probe)  \n"), None);
 }
 
+/// Hang bound of each wait in `destroy_lifts_cpu_throttle`.
+const CPU_KILL_WAIT: Duration = Duration::from_secs(60);
+
+/// Hang bound of its wait for the killed spinner after the destroy.
+const CPU_KILL_REAP: Duration = Duration::from_secs(30);
+
+/// Reads `ready` every 20 ms until it is `Ok`, at most [`CPU_KILL_WAIT`];
+/// returns how long that took. The panic at the bound names `what` and the
+/// last state read.
+fn wait_in_cpu_kill(what: &str, mut ready: impl FnMut() -> Result<(), String>) -> Duration {
+    let start = Instant::now();
+    loop {
+        let Err(state) = ready() else {
+            return start.elapsed();
+        };
+        assert!(
+            start.elapsed() < CPU_KILL_WAIT,
+            "waited {CPU_KILL_WAIT:?} for {what}: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The threads of `pid` in the probe's spin, by their name: libtest's own
+/// threads, whose number depends on the CPUs it sees, do not count.
+fn spinners(pid: i32) -> usize {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return 0;
+    };
+    tasks
+        .filter_map(Result::ok)
+        .filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok())
+        .filter(|name| name.trim_end() == support::probe::SPINNER)
+        .count()
+}
+
 #[test]
 #[ignore = "host: cgroup v2 delegation (cpu), user namespaces"]
 fn destroy_lifts_cpu_throttle() {
     // A quota of 1 ms per 1 s period with four spinning threads keeps the
     // group throttled most of the time; destroy must not wait for the next
-    // period refill to let the killed tasks exit.
+    // period refill to let the killed tasks exit, so it lifts cpu.max
+    // after the kill. The test reads that write back and judges no wall
+    // time (#151). That the lift comes before the wait is pinned by
+    // cgroup::tests::cpu_lift_precedes_the_wait, not here: cpu.max reads
+    // the same after the destroy in both orders.
+    //
+    // The cgroup starts without a quota that can be reached and gets the
+    // small one once the spinners run (#151). The child is in its cgroup
+    // from the clone, so its setup is charged to cpu.max: at 1 ms per
+    // second each millisecond the setup runs past the quota is a second in
+    // which the report pipe stays open, and spawn ran into SETUP_TIMEOUT.
+    // A child cloned meanwhile holds the report pipe of every other spawn
+    // until its own exec, so the throttled setup also held the spawns of
+    // other tests.
+    //
+    // The starting quota is one CPU for every task pids.max allows. A task
+    // uses at most one CPU, so the group stays within the quota on any
+    // number of CPUs and for however long spawn and the reads take; the
+    // probe has at most six tasks (main, libtest's thread, four spinners),
+    // which leaves 10 s of CPU per period for a late period timer and for
+    // slices the kernel keeps per CPU. So nr_throttled 0 cannot fail
+    // because the spinners already run when it is read.
+    const PIDS_MAX: u64 = 16;
+    const PERIOD_US: u64 = 1_000_000;
+    const SPINNERS: usize = 4;
     let _alone = support::exclusive();
+    // Declared before the cgroup, as in destroy_lifts_io_throttle: a panic
+    // drops the cgroup first, which lifts cpu.max, then reaps the child.
+    let mut spinner = None;
     let cg = cgroup::create(
         "cpu-kill",
-        &limits(256 << 20, 16, (1000, 1_000_000), IoLimits::none()),
+        &limits(
+            256 << 20,
+            PIDS_MAX,
+            (PIDS_MAX * PERIOD_US, PERIOD_US),
+            IoLimits::none(),
+        ),
     );
     let fixture = Fixture::new("cpu-kill");
     // stdout stays /dev/null: a closed pipe there made libtest in the probe
@@ -3491,35 +3559,92 @@ fn destroy_lifts_cpu_throttle() {
         crate::support::rootfs::PROBE,
         &["--exact", "probe", "--nocapture", "--quiet"],
     );
+    let threads = SPINNERS.to_string();
+    // The spin outlasts the hang bounds below; the kill ends it. A killed
+    // test binary takes the probe with it once the probe has asked for that
+    // (`spin`). Killed before, it leaves the probe for at most this long
+    // after its start, and unthrottled, because cpu.max is lowered later.
+    let lifetime = (2 * CPU_KILL_WAIT + CPU_KILL_REAP).as_millis().to_string();
     s.env = [
         (support::probe::ACTION_VAR, "spin"),
-        ("BONELI_PROBE_MS", "30000"),
-        ("BONELI_PROBE_THREADS", "4"),
+        ("BONELI_PROBE_MS", lifetime.as_str()),
+        ("BONELI_PROBE_THREADS", threads.as_str()),
     ]
     .iter()
     .map(|(k, v)| (OsString::from(k), OsString::from(v)))
     .collect();
-    let mut child = spawn(&s).expect("spawn the spinner");
+    let start = Instant::now();
+    let child = spinner.insert(spawn(&s).expect("spawn the spinner"));
+    let spawned = start.elapsed();
     drop(s);
-    std::thread::sleep(Duration::from_millis(1500));
-    let throttled = keyed(&read(&cg, "cpu.stat"), "nr_throttled");
+    let pid = child.pid();
+    let setup = read(&cg, "cpu.stat");
+    let setup_usage = keyed(&setup, "usage_usec");
     assert_eq!(
-        populated(&cg),
-        1,
-        "the spinner still runs when destroy starts"
+        keyed(&setup, "nr_throttled"),
+        0,
+        "the setup was throttled: spawn took {spawned:?}, {setup:?}"
     );
+    let spinning = wait_in_cpu_kill("the spinners to start", || {
+        let n = spinners(pid);
+        assert_ne!(populated(&cg), 0, "the probe ended before its spin ({n})");
+        (n == SPINNERS).then_some(()).ok_or(format!("{n} spinners"))
+    });
+    std::fs::write(cg.path().join("cpu.max"), "1000 1000000").expect("lower cpu.max");
+    assert_eq!(read(&cg, "cpu.max").trim(), "1000 1000000");
+    let throttling = wait_in_cpu_kill("the first throttled period", || {
+        let stat = read(&cg, "cpu.stat");
+        (keyed(&stat, "nr_throttled") >= 1)
+            .then_some(())
+            .ok_or(format!("{stat:?}"))
+    });
+    assert_eq!(
+        spinners(pid),
+        SPINNERS,
+        "the spinners still run when destroy starts"
+    );
+    // A host-made sub-cgroup keeps the removal failing, so the cgroup stays
+    // and its cpu.max can be read after the destroy.
+    let path = cg.path().to_path_buf();
+    let sub = path.join("sub");
+    std::fs::write(path.join("cgroup.max.descendants"), "1").expect("raise from the host");
+    std::fs::write(path.join("cgroup.max.depth"), "1").expect("raise from the host");
+    std::fs::create_dir(&sub).expect("a sub-cgroup");
     let start = Instant::now();
     let result = cg.destroy();
     let took = start.elapsed();
+    let cpu = std::fs::read_to_string(path.join("cpu.max")).unwrap_or_default();
+    let events = std::fs::read_to_string(path.join("cgroup.events")).unwrap_or_default();
+    let sub_removed = std::fs::remove_dir(&sub);
+    let removed = std::fs::remove_dir(&path);
     report(&format!(
-        "destroy_lifts_cpu_throttle: {throttled} throttled periods before, destroy took {took:?}: {result:?}"
+        "destroy_lifts_cpu_throttle: spawn took {spawned:?} ({setup_usage} us CPU, 0 throttled periods), {SPINNERS} spinners after {spinning:?}, throttled after {throttling:?}, destroy took {took:?}: {result:?}"
     ));
-    let status = wait_bounded(&mut child, Duration::from_secs(30));
-    assert!(throttled >= 1, "the spinner was never throttled");
-    assert!(result.is_ok(), "{result:?}");
-    // Without the lift the kill waited for the next refill: about 500 ms
-    // here (measured three times); with it, milliseconds.
-    assert!(took < Duration::from_millis(200), "destroy took {took:?}");
+    let status = wait_bounded(child, CPU_KILL_REAP);
+    match result {
+        Err(Error::CgroupTeardown {
+            path: p,
+            removed: false,
+            errors,
+        }) => {
+            assert_eq!(p, path);
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [Error::Sys {
+                        call: "unlinkat(cgroup)",
+                        errno: libc::EBUSY
+                    }]
+                ),
+                "{errors:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(cpu.trim(), "max 1000000", "the CPU limit was not lifted");
+    assert_eq!(keyed(&events, "populated"), 0, "{events:?}");
+    assert!(sub_removed.is_ok(), "remove sub: {sub_removed:?}");
+    assert!(removed.is_ok(), "remove the cgroup: {removed:?}");
     assert_eq!(status, ExitStatus::Signaled(libc::SIGKILL));
 }
 

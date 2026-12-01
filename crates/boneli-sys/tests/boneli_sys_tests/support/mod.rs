@@ -26,7 +26,11 @@ use boneli_sys::{Cgroup, Child, ExitStatus, Ids, Root, Spec, Stdio, spawn};
 pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 
 /// Setup timeout of the spawns in the host tests: a hang bound for the
-/// child's setup, which takes milliseconds.
+/// child's setup, which takes milliseconds. The setup runs inside the
+/// sandbox's cgroup: a quota that leaves it less CPU than it needs stretches
+/// it by its CPU debt, and with it every `spawn` whose report pipe the child
+/// was cloned with. A test that wants such a quota lowers `cpu.max` after
+/// `spawn` (#151).
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Writes one line to the test's stderr directly. libtest captures the
