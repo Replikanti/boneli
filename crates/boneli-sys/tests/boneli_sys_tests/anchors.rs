@@ -178,15 +178,75 @@ fn status_field(pid: i32, key: &str) -> String {
         .to_string()
 }
 
-/// `Anonymous` of `/proc/<pid>/smaps_rollup` in KiB.
+/// The sum of `Anonymous` over the mappings of a `/proc/<pid>/smaps` text,
+/// in KiB. Every mapping must have the field once: a text cut short is an
+/// error, never a small sum.
+fn sum_anonymous(text: &str) -> Result<u64, String> {
+    let (mut mappings, mut fields, mut sum) = (0u64, 0u64, 0u64);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("Anonymous:") {
+            let kib: u64 = v
+                .trim()
+                .strip_suffix("kB")
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| format!("not a number of kB: {line:?}"))?;
+            fields += 1;
+            sum += kib;
+        } else if line
+            .split(' ')
+            .next()
+            .is_some_and(|first| first.contains('-') && !first.ends_with(':'))
+        {
+            // A mapping's head line, `<start>-<end> <perms> ...`; every
+            // field's first word ends with a colon.
+            mappings += 1;
+        }
+    }
+    if mappings == 0 || mappings != fields {
+        return Err(format!("{mappings} mappings, {fields} Anonymous fields"));
+    }
+    Ok(sum)
+}
+
+/// The anonymous memory of process `pid` in KiB, summed over
+/// `/proc/<pid>/smaps`. Not `smaps_rollup`: on Linux 6.1 it loses a mapping
+/// whenever another thread wants the address space while it is read
+/// (`show_smaps_rollup`, 6.1.192 `fs/proc/task_mmu.c:965`-`979`: after the
+/// lock was dropped, `mas_find` returns the next mapping and `continue`
+/// goes to the loop's own `mas_find`, past it), and the test process has
+/// other threads (#144, ADR-045 D4). `smaps` resumes at the address of the
+/// first mapping not shown yet (`m_start`, `:141`).
 fn anonymous_kib(pid: &str) -> u64 {
+    let path = format!("/proc/{pid}/smaps");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    sum_anonymous(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+#[test]
+fn anonymous_is_summed_over_every_mapping() {
+    let map = |range: &str, anon: &str| {
+        format!(
+            "{range} rw-p 00000000 00:00 0 \nSize:                  8 kB\nRss:   8 kB\n\
+             Anonymous:      {anon}\nAnonHugePages:   2048 kB\nVmFlags: rd wr\n"
+        )
+    };
+    // Several mappings, the first and the last counted; AnonHugePages is
+    // another field.
     let text =
-        std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).expect("read smaps_rollup");
-    text.lines()
-        .find_map(|l| l.strip_prefix("Anonymous:"))
-        .and_then(|v| v.trim().strip_suffix("kB"))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no Anonymous in {text}"))
+        map("1000-2000", "3 kB") + &map("2000-3000", "0 kB") + &map("3000-4000", "262144 kB");
+    assert_eq!(sum_anonymous(&text), Ok(262_147));
+    assert_eq!(sum_anonymous(&map("1000-2000", "4 kB")), Ok(4));
+    // No mapping at all, a value that is not a number of kB, and a mapping
+    // without the field (a text cut short) are errors, never a small sum.
+    assert!(sum_anonymous("").is_err());
+    assert!(sum_anonymous(&map("1000-2000", "x kB")).is_err());
+    assert!(sum_anonymous(&map("1000-2000", "4 MB")).is_err());
+    assert!(sum_anonymous(&map("1000-2000", "-4 kB")).is_err());
+    let cut = map("1000-2000", "4 kB") + "2000-3000 rw-p 00000000 00:00 0 \nSize: 8 kB\n";
+    assert!(sum_anonymous(&cut).is_err());
+    // The test process itself: the kernel's own text.
+    let own = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
+    assert!(sum_anonymous(&own).expect("parse smaps") > 0);
 }
 
 /// The runner of `anchor_pins_outlive_the_runner`: a probe on the host
