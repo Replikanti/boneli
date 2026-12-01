@@ -1964,7 +1964,7 @@
    "title": "boneli-sys: three tests flake under a loaded host (cpu_limit_throttles, io_limit_holds_buffered_writes_at_floor, allocation_guard)",
    "epic": null,
    "order": 76,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "2943ca4d",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1973,7 +1973,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-01T08:19:41+00:00",
+   "updated_at": "2026-12-01T09:06:04+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1985,14 +1985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T16:43:47+00:00",
-   "issue": 149,
-   "from": "pr-review",
-   "to": "done",
-   "by": "a0b0e5e8",
-   "note": null
-  },
   {
    "at": "2026-11-28T16:43:49+00:00",
    "issue": 144,
@@ -2384,6 +2376,14 @@
    "to": "done",
    "by": "734ee990",
    "note": null
+  },
+  {
+   "at": "2026-12-01T09:06:04+00:00",
+   "issue": 165,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "2943ca4d",
+   "note": null
   }
  ],
  "open": [
@@ -2414,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T08:24:44+00:00",
+ "updated_at": "2026-12-01T09:06:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
