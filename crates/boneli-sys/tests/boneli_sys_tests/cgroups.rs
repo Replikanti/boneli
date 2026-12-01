@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use boneli_sys::{
-    Cgroup, CpuMax, Error, ExitStatus, IoLimits, IoMax, KeeperReport, Limits, Mount, Parent, Root,
-    STATS_KEEPER_PERIOD, Spec, Stdio, Step, block_device_of, spawn,
+    Cgroup, CpuMax, Error, ExitStatus, IoLimits, IoMax, KeeperReport, Limits, Mount, OomKills,
+    Parent, Root, STATS_KEEPER_PERIOD, Spec, Stdio, Step, block_device_of, spawn,
 };
 
 use crate::support::cgroup::{self, keyed, read};
@@ -180,8 +180,8 @@ fn memory_limit_kills_whole_group() {
     cg.destroy().expect("destroy");
 }
 
-/// `Cgroup::oom_group_kills` counts the group kill, also after a workload
-/// took the file's mode away (ADR-042, D8): 0 before, at least 1 after.
+/// `Cgroup::oom_kills` counts the group kill, also after a workload took the
+/// file's mode away (ADR-042, D8): nothing before, both counts after.
 #[test]
 #[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
 fn oom_count_survives_chmod() {
@@ -189,7 +189,11 @@ fn oom_count_survives_chmod() {
     let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
     l.memory_swap_max = 0;
     let cg = cgroup::create("oom-count", &l);
-    assert_eq!(cg.oom_group_kills().expect("read the count"), 0);
+    let none = OomKills {
+        processes: 0,
+        groups: 0,
+    };
+    assert_eq!(cg.oom_kills().expect("read the counts"), none);
     std::fs::set_permissions(
         cg.path().join("memory.events"),
         std::fs::Permissions::from_mode(0o000),
@@ -205,7 +209,7 @@ fn oom_count_survives_chmod() {
     // A run within the limit kills nothing.
     let p = run_probe_in("pids", ids(0, 0), &[], fixture.root(), &cg);
     p.assert_ok();
-    assert_eq!(cg.oom_group_kills().expect("read the count"), 0);
+    assert_eq!(cg.oom_kills().expect("read the counts"), none);
     let p = run_probe_in(
         "oom",
         ids(0, 0),
@@ -214,10 +218,39 @@ fn oom_count_survives_chmod() {
         &cg,
     );
     assert_eq!(p.status, ExitStatus::Signaled(libc::SIGKILL), "{}", p.raw);
-    let first = cg.oom_group_kills().expect("read the count");
-    assert!(first >= 1, "{first}");
-    let again = cg.oom_group_kills().expect("read the count again");
+    let first = cg.oom_kills().expect("read the counts");
+    assert!(first.groups >= 1 && first.processes >= 2, "{first:?}");
+    let again = cg.oom_kills().expect("read the counts again");
     assert_eq!(again, first, "a read changes nothing");
+    cg.destroy().expect("destroy");
+}
+
+/// An OOM kill that took one process only is seen too: with
+/// `memory.oom.group` back at 0, as a workload with a cgroup2 mount of its
+/// own could set it, PID 1 survives its child and no group kill is counted
+/// (review run 1 of part 5).
+#[test]
+#[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
+fn oom_kill_without_the_group_is_seen() {
+    let mut l = limits(32 << 20, 16, (100_000, 100_000), IoLimits::none());
+    l.memory_swap_max = 0;
+    let cg = cgroup::create("oom-no-group", &l);
+    let before = cg.oom_kills().expect("read the counts");
+    std::fs::write(cg.path().join("memory.oom.group"), "0").expect("memory.oom.group 0");
+    let fixture = Fixture::new("oom-no-group");
+    let p = run_probe_in(
+        "oom",
+        ids(0, 0),
+        &[("BONELI_PROBE_SIZE", &(64u64 << 20).to_string())],
+        fixture.root(),
+        &cg,
+    );
+    let events = read(&cg, "memory.events");
+    assert_eq!(keyed(&events, "oom_group_kill"), 0, "{events}");
+    assert!(keyed(&events, "oom_kill") >= 1, "{events}\n{}", p.raw);
+    let after = cg.oom_kills().expect("read the counts");
+    assert_ne!(after, before, "the kill is not seen: {events}");
+    assert_eq!(after.groups, 0, "{events}");
     cg.destroy().expect("destroy");
 }
 

@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -50,7 +51,14 @@ impl Level {
 /// with `ENAMETOOLONG` and is left in part. Only for a tree no other user
 /// can change meanwhile: below a private root, as [`crate::prepare_root`]
 /// makes one.
+///
+/// A `top` that ends in `/`, `.` or `..` is `InvalidInput`, and nothing is
+/// removed: the kernel resolves such a path to what a symlink there leads
+/// to, so the tree behind the link would go and not the link.
 pub fn remove_tree(top: &Path) -> io::Result<u64> {
+    if !names_itself(top) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     match fs::symlink_metadata(top) {
         Ok(m) if m.file_type().is_dir() => {}
         Ok(_) => return fs::remove_file(top).map(|()| 0),
@@ -75,9 +83,16 @@ pub fn remove_tree(top: &Path) -> io::Result<u64> {
     Ok(listings)
 }
 
+/// Whether `lstat` of `path` is the file its last component names, not what
+/// a symlink there leads to: it ends in a name.
+fn names_itself(path: &Path) -> bool {
+    let last = path.as_os_str().as_bytes().rsplit(|b| *b == b'/').next();
+    !matches!(last, None | Some(b"" | b"." | b".."))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::remove_tree;
+    use super::{names_itself, remove_tree};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -153,6 +168,46 @@ mod tests {
         assert!(!kept.join("f").exists());
     }
 
+    /// A top that ends in a slash, `.` or `..` names what a symlink there
+    /// leads to, not the link: refused, and nothing is removed.
+    #[test]
+    fn removal_refuses_a_top_that_follows() {
+        let scratch = Scratch::new("slash");
+        let dir = scratch.0.join("d");
+        fs::create_dir(&dir).expect("dir");
+        let kept = scratch.0.join("kept");
+        fs::create_dir_all(kept.join("sub")).expect("dirs");
+        fs::write(kept.join("f"), b"x").expect("file");
+        symlink(&kept, dir.join("l")).expect("symlink");
+        let base = dir.join("l").into_os_string().into_string().expect("UTF-8");
+        for tail in ["/", "//", "/.", "/./", "/..", "/sub/..", "/sub/../"] {
+            let top = format!("{base}{tail}");
+            let got = remove_tree(Path::new(&top));
+            assert!(kept.join("f").exists(), "{top}: removed the target");
+            assert!(kept.join("sub").exists(), "{top}: removed the target");
+            assert_eq!(
+                got.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::InvalidInput),
+                "{top}"
+            );
+        }
+    }
+
+    /// The forms `remove_tree` refuses, without calling it on any of them.
+    #[test]
+    fn top_forms() {
+        for refused in [
+            "", "/", "//", ".", "..", "./", "a/", "a//", "a/.", "a/..", "/a/", "/a/.", "/a/..",
+        ] {
+            assert!(!names_itself(Path::new(refused)), "{refused:?}");
+        }
+        for taken in [
+            "a", "/a", "./a", "../a", "a/./b", "a/../b", "a//b", "...", ".a", "a.", "a/.b",
+        ] {
+            assert!(names_itself(Path::new(taken)), "{taken:?}");
+        }
+    }
+
     /// Set in the re-run of this test under its soft descriptor limit.
     const UNDER_LIMIT: &str = "BONELI_REMOVE_TREE_LIMIT";
 
@@ -164,7 +219,7 @@ mod tests {
     fn remove_tree_deep_under_low_nofile() {
         if std::env::var_os(UNDER_LIMIT).is_none() {
             let exe = std::env::current_exe().expect("current_exe");
-            let status = std::process::Command::new("/bin/sh")
+            let run = std::process::Command::new("/bin/sh")
                 .args([
                     "-c",
                     "ulimit -Sn 64 && exec \"$0\" --exact \"$1\" --nocapture --test-threads=1",
@@ -172,9 +227,12 @@ mod tests {
                 .arg(exe)
                 .arg("remove::tests::remove_tree_deep_under_low_nofile")
                 .env(UNDER_LIMIT, "64")
-                .status()
+                .output()
                 .expect("re-run under the limit");
-            assert!(status.success(), "{status}");
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{}: {out}", run.status);
+            // A name that matches no test is a success of 0 tests.
+            assert!(out.contains("test result: ok. 1 passed"), "{out}");
             return;
         }
         let scratch = Scratch::new("deep");

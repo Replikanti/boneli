@@ -5,8 +5,11 @@
 //! The loop never waits for the end of a stream. A program can hand its
 //! output descriptor to another process of its pod over a Unix socket and
 //! exit, and a descriptor kept open that way would otherwise hold the caller
-//! past the wall limit. What counts is the program's exit; once it is
-//! reaped, each pipe is drained until it is empty.
+//! past the wall limit. What counts is the program's exit. Once it is
+//! reaped, each pipe is read for the bytes it holds at that moment, not
+//! until it is empty: a process that kept the write end can refill it
+//! faster than it is read, so an empty pipe may never come (review run 1 of
+//! part 5 measured 2.93 s on a wall limit of 1 s).
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::c_int;
@@ -98,15 +101,18 @@ impl Reader {
         u64::try_from(self.data.len()).is_ok_and(|n| n > self.cap)
     }
 
-    /// Reads once, at most [`CHUNK`] bytes and one byte past the limit.
-    /// `false` when nothing was there: the pipe is empty or ended.
-    fn read_once(&mut self) -> Result<bool> {
+    /// Reads once, at most `most` and [`CHUNK`] bytes and one byte past the
+    /// limit, and returns how many; 0 when nothing was there: the pipe is
+    /// empty or ended.
+    fn read_once(&mut self, most: usize) -> Result<usize> {
         let Some(fd) = &self.fd else {
-            return Ok(false);
+            return Ok(0);
         };
         let held = self.data.len() as u64;
         let room = self.cap.saturating_sub(held).saturating_add(1);
-        let want = usize::try_from(room).map_or(CHUNK, |n| n.min(CHUNK));
+        let want = usize::try_from(room)
+            .map_or(CHUNK, |n| n.min(CHUNK))
+            .min(most);
         let mut buf = [0u8; CHUNK];
         loop {
             // SAFETY: buf is valid writable memory of at least `want` bytes.
@@ -114,24 +120,52 @@ impl Reader {
             if n < 0 {
                 match errno() {
                     libc::EINTR => continue,
-                    libc::EAGAIN => return Ok(false),
+                    libc::EAGAIN => return Ok(0),
                     _ => return Err(Error::last("read(output)")),
                 }
             }
             if n == 0 {
                 self.fd = None;
-                return Ok(false);
+                return Ok(0);
             }
             self.data.extend_from_slice(&buf[..n as usize]);
-            return Ok(true);
+            return Ok(n as usize);
         }
     }
 
-    /// Reads until the pipe is empty or ended, or the limit is passed. A
-    /// process that kept the write end can go on writing, so the limit is
-    /// also what ends this.
+    /// Reads what the pipe holds now, for after the program's exit
+    /// ([`Reader::drain_with`]).
     fn drain(&mut self) -> Result<()> {
-        while !self.over() && self.read_once()? {}
+        self.drain_with(|| {})
+    }
+
+    /// [`Reader::drain`], calling `before` before every read, for the unit
+    /// tests.
+    ///
+    /// A process that kept the write end can refill the pipe after every
+    /// read, so this takes no more bytes than the pipe holds at its start
+    /// (`FIONREAD`). A pipe is first in, first out, so those are the
+    /// program's own, and what came after its exit stays unread. A process
+    /// that also reads the pipe can take them out and put packets of one
+    /// byte back, so the reads are counted too: one empties at least one
+    /// slot of the pipe or returns [`CHUNK`] bytes, so the slots plus one
+    /// read per [`CHUNK`] are enough for what was there. Neither bound
+    /// depends on the output limit, which ends the drain as well.
+    fn drain_with(&mut self, mut before: impl FnMut()) -> Result<()> {
+        let Some(fd) = &self.fd else {
+            return Ok(());
+        };
+        let mut left = queued(fd)?;
+        let mut reads = slots(fd)?.saturating_add(left / CHUNK).saturating_add(1);
+        while left > 0 && reads > 0 && !self.over() {
+            before();
+            let n = self.read_once(left)?;
+            if n == 0 {
+                break;
+            }
+            left = left.saturating_sub(n);
+            reads -= 1;
+        }
         Ok(())
     }
 
@@ -144,13 +178,40 @@ impl Reader {
     }
 }
 
-/// The milliseconds `poll` may wait until `deadline`, rounded up so that
-/// less than one does not poll with 0 and spin; -1 without a deadline.
+/// The bytes the pipe holds (`FIONREAD`).
+fn queued(fd: &OwnedFd) -> Result<usize> {
+    let mut n: c_int = 0;
+    // SAFETY: FIONREAD writes one int through the pointer, which is valid
+    // for the call's duration.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut n as *mut c_int) };
+    if rc < 0 {
+        return Err(Error::last("ioctl(FIONREAD)"));
+    }
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// The slots of the pipe: its size in pages, each of which is one slot.
+fn slots(fd: &OwnedFd) -> Result<usize> {
+    // SAFETY: F_GETPIPE_SZ takes a descriptor and no argument.
+    let size = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    if size < 0 {
+        return Err(Error::last("fcntl(F_GETPIPE_SZ)"));
+    }
+    let page = usize::try_from(crate::cgroup::page_size()).unwrap_or(4096);
+    Ok(usize::try_from(size).unwrap_or(0).div_ceil(page))
+}
+
+/// The milliseconds `poll` may wait until `deadline`; -1 without one.
 fn poll_ms(deadline: Option<Instant>) -> c_int {
     deadline.map_or(-1, |at| {
-        let left = at.saturating_duration_since(Instant::now());
-        left.as_micros().div_ceil(1000).min(c_int::MAX as u128) as c_int
+        round_up_ms(at.saturating_duration_since(Instant::now()))
     })
+}
+
+/// `left` in milliseconds, rounded up so that less than one does not poll
+/// with 0 and spin.
+fn round_up_ms(left: Duration) -> c_int {
+    left.as_nanos().div_ceil(1_000_000).min(c_int::MAX as u128) as c_int
 }
 
 /// Whether `deadline` has passed; without one it never has.
@@ -222,7 +283,11 @@ impl Child {
     /// is the exit. Output that only the last read brings past
     /// `output_bytes` is [`End::OverCap`] too, whatever ended the program,
     /// so a cut transcript never passes for a whole one. A `wall` past the
-    /// end of the clock is no limit.
+    /// end of the clock is no limit. While the program runs, its output is
+    /// held up to `output_bytes` of each stream; after its exit at most what
+    /// the two pipes hold is added, also where `output_bytes` is
+    /// `u64::MAX`, and what another process writes to them later is not
+    /// read.
     ///
     /// Once it returned, [`Child::wait`] is [`Error::AlreadyWaited`] and
     /// [`Child::denials`] is final. [`Error::KillTimeout`] means the kill
@@ -289,10 +354,10 @@ impl Child {
             ];
             poll(&mut fds, poll_ms(deadline))?;
             if fds[1].revents != 0 {
-                out.read_once()?;
+                out.read_once(CHUNK)?;
             }
             if fds[2].revents != 0 {
-                err.read_once()?;
+                err.read_once(CHUNK)?;
             }
             // The exit first: it wins over the deadline.
             if fds[0].revents != 0 {
@@ -304,7 +369,8 @@ impl Child {
             }
         };
         // The program is gone; a write end it handed on may not be, so the
-        // pipes are emptied, not read to their end.
+        // pipes are read for what they hold now, not until they are empty
+        // or end.
         out.drain()?;
         err.drain()?;
         let end = if out.over() {
@@ -447,6 +513,23 @@ mod tests {
     }
 
     #[test]
+    fn poll_waits_are_rounded_up() {
+        for (left, ms) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_micros(400), 1),
+            (Duration::from_nanos(999_999), 1),
+            (Duration::from_millis(1), 1),
+            (Duration::from_nanos(1_000_001), 2),
+            (Duration::from_millis(c_int::MAX as u64), c_int::MAX),
+            (Duration::MAX, c_int::MAX),
+        ] {
+            assert_eq!(round_up_ms(left), ms, "{left:?}");
+        }
+        assert_eq!(poll_ms(None), -1);
+    }
+
+    #[test]
     fn collect_returns_status_and_streams() {
         let (got, _) = run("printf out; printf err >&2; exit 3", HANG_BOUND, 1 << 20);
         assert_eq!(
@@ -548,6 +631,129 @@ mod tests {
                 assert_eq!(data.len() as u64, cap, "{stream:?}");
             }
         }
+    }
+
+    /// A pipe whose write end outlived the program: `n` bytes in it, in
+    /// packets of one byte if `packets`, and the two ends.
+    fn leaked(n: usize, packets: bool) -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        let flags = libc::O_CLOEXEC | if packets { libc::O_DIRECT } else { 0 };
+        // SAFETY: fds is a valid array of two ints for pipe2 to fill.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), flags) }, 0);
+        // SAFETY: pipe2 succeeded, so the descriptor is open and unowned.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above, for the write end.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for _ in 0..n {
+            put(&write, 1);
+        }
+        (read, write)
+    }
+
+    /// Writes `n` bytes to the pipe, which has room for them.
+    fn put(write: &OwnedFd, n: usize) {
+        let bytes = vec![b'r'; n];
+        // SAFETY: bytes is valid for its length.
+        let rc = unsafe { libc::write(write.as_raw_fd(), bytes.as_ptr().cast(), n) };
+        assert_eq!(rc, n as isize, "errno {}", errno());
+    }
+
+    /// The drain after the exit takes what the pipe held then and no more,
+    /// whatever the output limit: a process that kept the write end and
+    /// refills the pipe after every read, with one byte or with as much as
+    /// was read, neither extends it nor grows the output.
+    #[test]
+    fn collect_drain_ends_under_a_refilled_pipe() {
+        for (held, refill) in [(1000, 1), (1000, 1000), (1, 1)] {
+            let (read, write) = leaked(held, false);
+            let mut out = Reader::new(read, u64::MAX).expect("reader");
+            let mut reads = 0;
+            out.drain_with(|| {
+                reads += 1;
+                assert!(reads < 10_000, "the drain goes on");
+                // Once the first read has emptied it.
+                if reads > 1 {
+                    put(&write, refill);
+                }
+            })
+            .expect("drain");
+            assert_eq!(out.data.len(), held, "refilled by {refill}");
+        }
+        // Refilled before the first read too, the held bytes come first.
+        let (read, write) = leaked(1000, false);
+        let mut out = Reader::new(read, u64::MAX).expect("reader");
+        let mut reads = 0;
+        out.drain_with(|| {
+            reads += 1;
+            assert!(reads < 10_000, "the drain goes on");
+            put(&write, 1000);
+        })
+        .expect("drain");
+        assert_eq!(out.data.len(), 1000);
+    }
+
+    /// Nor does one that takes the program's output out and puts single
+    /// bytes back: the reads are bounded by the pipe's slots.
+    #[test]
+    fn collect_drain_counts_its_reads() {
+        let (read, write) = leaked(60_000, false);
+        let mut out = Reader::new(read, u64::MAX).expect("reader");
+        let thief = out.fd.as_ref().expect("open").try_clone().expect("dup");
+        let mut reads = 0;
+        out.drain_with(|| {
+            if reads == 0 {
+                let mut all = vec![0u8; 60_000];
+                // SAFETY: all is valid writable memory of its length.
+                let n =
+                    unsafe { libc::read(thief.as_raw_fd(), all.as_mut_ptr().cast(), all.len()) };
+                assert_eq!(n, 60_000);
+            }
+            reads += 1;
+            assert!(reads < 10_000, "the drain goes on");
+            put(&write, 1);
+        })
+        .expect("drain");
+        // 16 slots of a pipe nobody resized, and room for the arithmetic.
+        assert!(reads <= 32, "{reads} reads");
+    }
+
+    /// A process that takes the output out between the look at the pipe and
+    /// the read leaves nothing to read: the drain returns, it does not wait
+    /// for a write end that nobody writes to.
+    #[test]
+    fn collect_drain_never_blocks() {
+        let (read, write) = leaked(1000, false);
+        let (returned, wait) = std::sync::mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            let mut out = Reader::new(read, u64::MAX).expect("reader");
+            let thief = out.fd.as_ref().expect("open").try_clone().expect("dup");
+            out.drain_with(|| {
+                let mut all = vec![0u8; 1000];
+                // SAFETY: all is valid writable memory of its length.
+                let n =
+                    unsafe { libc::read(thief.as_raw_fd(), all.as_mut_ptr().cast(), all.len()) };
+                assert_eq!(n, 1000);
+            })
+            .expect("drain");
+            let _ = returned.send(());
+            out.data.len()
+        });
+        let in_time = wait.recv_timeout(HANG_BOUND).is_ok();
+        // Ends a read that blocked.
+        drop(write);
+        let len = drain.join().expect("the draining thread");
+        assert!(in_time, "the drain waited for the write end");
+        assert_eq!(len, 0);
+    }
+
+    /// Every packet of a pipe in packet mode is one read; all of those the
+    /// program left are taken.
+    #[test]
+    fn collect_drains_every_packet() {
+        let (read, _write) = leaked(16, true);
+        let mut out = Reader::new(read, 16).expect("reader");
+        out.drain().expect("drain");
+        assert_eq!(out.data.len(), 16);
     }
 
     /// An exit that is there when the deadline is, is the exit, with its

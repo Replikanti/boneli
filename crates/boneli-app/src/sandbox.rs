@@ -568,10 +568,14 @@ pub enum ExitStatus {
     TimedOut,
 }
 
-/// One kind of call the sandbox refused a process, and how often: the
-/// seccomp row and the tested arguments make the kind, so a process that
-/// retries a refused call adds to one entry's count (ADR-042, D10; the
-/// record of ADR-043, D6, without its runtime types and its times).
+/// One kind of call the sandbox refused a process, and how often: a rule
+/// and, where the rule covers several, the value it tells them apart by,
+/// such as the syscall's number or the socket's family (ADR-043, D6), make
+/// the kind. So a process that retries a refused call adds to one entry's
+/// count, and so does one whose call differs only in what the kind does not
+/// hold: the syscall, the arguments, the errno, the pid and the comm are
+/// the first call's, not every call's (ADR-042, D10; the record of ADR-043
+/// without its runtime types and its times).
 ///
 /// Every string is printable ASCII. A workload chooses its own comm, and
 /// the record reaches reports and terminals, so an adapter escapes what it
@@ -587,9 +591,10 @@ pub struct Refusal {
     pub row: String,
     /// The call, such as `unshare`.
     pub syscall: String,
-    /// The arguments the rule looked at, decoded, such as
-    /// `flags=CLONE_NEWUSER`; empty for a rule that refuses the call
-    /// whatever its arguments.
+    /// The arguments of the first call that the rule looked at, decoded,
+    /// such as `flags=CLONE_NEWUSER`; a later call of the kind may have had
+    /// others. Empty for a rule that refuses the call whatever its
+    /// arguments.
     pub arguments: String,
     /// What the call returned, such as `EPERM`.
     pub errno: String,
@@ -612,7 +617,8 @@ pub struct Refusals {
     /// Whether the record holds every refused call. `false` when the
     /// recorder stopped early: the calls stayed refused, and the entries
     /// are what it saw until then. An adapter that fails such an exec never
-    /// returns it from one; [`Sandbox::service_refusals`] still reports it.
+    /// returns it from one; [`Sandbox::service_refusals`] still reports it,
+    /// also when the sandbox has failed for it.
     pub complete: bool,
 }
 

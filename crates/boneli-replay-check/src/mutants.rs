@@ -659,6 +659,39 @@ enum SandboxBug {
     ServicesInResults,
     /// Regression: every service's record names the first container.
     ServicesOfTheFirst,
+    /// Regression (review run 1 of #160): one record per container, which
+    /// its services share.
+    OneRecordPerContainer,
+    /// Regression (review run 1 of #160): one record per program of a
+    /// container, which its services share.
+    OneRecordPerProgram,
+    /// Regression (review run 1 of #160): a service's record is taken at its
+    /// first read and stays as it was.
+    FreezesServiceRecords,
+    /// Regression (review run 1 of #160): only the commands of the first
+    /// container report refusals.
+    RefusalsOfTheFirstOnly,
+    /// Regression (review run 1 of #160): only the services of the first
+    /// container have refusals in their records.
+    ServiceRefusalsOfTheFirstOnly,
+    /// Regression (review run 1 of #160): a command the wall limit cut off
+    /// reports no refusals.
+    DropsTimedOutRefusals,
+    /// Regression (review run 1 of #160): every kind is counted once.
+    CountsOne,
+    /// Regression (review run 1 of #160): only the first kind is reported.
+    FirstKindOnly,
+    /// Regression: every kind is counted once in a service's record.
+    ServiceCountsOne,
+    /// Regression: a service's record holds its first kind only.
+    ServiceFirstKindOnly,
+    /// Regression (review run 1 of #160): a record is always complete.
+    AlwaysComplete,
+    /// Regression: an incomplete record is returned empty.
+    DropsIncompleteEntries,
+    /// Regression: a sandbox that failed for an incomplete record does not
+    /// give it.
+    ForgetsServicesOnceFailed,
     /// Regression: one list of service records for all sandboxes.
     SharedServiceRecords,
     /// Regression: the service records of a destroyed sandbox are empty
@@ -670,6 +703,12 @@ enum SandboxBug {
     /// Regression: only the first path of each layer is compared with the
     /// other layers'.
     OverlapsFirstPathsOnly,
+    /// Regression (review run 1 of #160): only the first path of a layer is
+    /// compared with the paths of those before it.
+    OverlapsFirstOfLater,
+    /// Regression (review run 1 of #160): only neighbouring layers are
+    /// compared.
+    OverlapsNeighboursOnly,
     /// Regression: any two dependencies are refused.
     RefusesAnyPair,
     /// Regression: dependency paths are compared as text, so a sibling with
@@ -740,8 +779,11 @@ struct SandboxMutant {
     layer_paths: Mutex<Vec<(LayerRef, Vec<TreePath>)>>,
     /// Every refusal of a command so far, by sandbox.
     refused: Mutex<Vec<(SandboxId, Refusal)>>,
-    /// The service records that were read already, by sandbox.
+    /// The service records that were read already, or that the mutant
+    /// forgot, by sandbox.
     drained: Mutex<Vec<SandboxId>>,
+    /// The service records as they were first read, by sandbox and place.
+    frozen: Mutex<Vec<(SandboxId, usize, Refusals)>>,
 }
 
 impl SandboxMutant {
@@ -967,21 +1009,35 @@ impl Sandbox for SandboxMutant {
                     given.dependencies.drain(..given.dependencies.len() - 1);
                 }
             }
-            SandboxBug::OverlapsFirstPathsOnly => {
-                let overlap = |paths: &[TreePath]| {
-                    paths.iter().enumerate().any(|(k, a)| {
-                        paths[k + 1..]
-                            .iter()
-                            .any(|b| a == b || tree_beneath(a, b) || tree_beneath(b, a))
-                    })
-                };
-                let firsts = self.first_paths(&given);
-                let mounts: Vec<TreePath> = given
+            SandboxBug::OverlapsFirstPathsOnly
+            | SandboxBug::OverlapsFirstOfLater
+            | SandboxBug::OverlapsNeighboursOnly => {
+                let related =
+                    |a: &TreePath, b: &TreePath| a == b || tree_beneath(a, b) || tree_beneath(b, a);
+                let layers: Vec<Vec<TreePath>> = given
                     .dependencies
                     .iter()
-                    .flat_map(|layer| self.paths_of(layer))
+                    .map(|layer| self.paths_of(layer))
                     .collect();
-                if overlap(&mounts) && !overlap(&firsts) {
+                // Whether two layers overlap, as far as the mutant looks.
+                let overlap = |seen: &dyn Fn(usize, usize) -> (usize, usize)| {
+                    (0..layers.len()).any(|k| {
+                        (k + 1..layers.len()).any(|l| {
+                            let (of_earlier, of_later) = seen(k, l);
+                            layers[k]
+                                .iter()
+                                .take(of_earlier)
+                                .any(|a| layers[l].iter().take(of_later).any(|b| related(a, b)))
+                        })
+                    })
+                };
+                let all = usize::MAX;
+                let sees = match self.bug {
+                    SandboxBug::OverlapsFirstPathsOnly => overlap(&|_, _| (1, 1)),
+                    SandboxBug::OverlapsFirstOfLater => overlap(&|_, _| (all, 1)),
+                    _ => overlap(&|k, l| if l == k + 1 { (all, all) } else { (0, 0) }),
+                };
+                if overlap(&|_, _| (all, all)) && !sees {
                     given.dependencies.drain(..given.dependencies.len() - 1);
                 }
             }
@@ -1114,7 +1170,15 @@ impl Sandbox for SandboxMutant {
             self.inner
                 .exec(id, &command, &Limits { wall_ms, ..*limits })?
         } else {
-            self.inner.exec(id, &command, limits)?
+            let got = self.inner.exec(id, &command, limits);
+            if self.bug == SandboxBug::ForgetsServicesOnceFailed
+                && matches!(got, Err(SandboxError::Failed { .. }))
+            {
+                Mutex::lock(&self.drained)
+                    .expect("not poisoned")
+                    .push(id.clone());
+            }
+            got?
         };
         if matches!(self.bug, SandboxBug::ReportsSuccess) {
             result.status = ExitStatus::Code(0);
@@ -1123,6 +1187,17 @@ impl Sandbox for SandboxMutant {
             result.status = ExitStatus::Signal(9);
         }
         self.change_refusals(id, &mut result.refusals);
+        match self.bug {
+            SandboxBug::RefusalsOfTheFirstOnly if command.container != app() => {
+                result.refusals.entries.clear();
+            }
+            SandboxBug::DropsTimedOutRefusals if result.status == ExitStatus::TimedOut => {
+                result.refusals.entries.clear();
+            }
+            SandboxBug::CountsOne => count_once(&mut result.refusals),
+            SandboxBug::FirstKindOnly => result.refusals.entries.truncate(1),
+            _ => {}
+        }
         if command.program == OVERWRITE {
             match self.bug {
                 SandboxBug::LayerWritable => {
@@ -1203,6 +1278,56 @@ impl Sandbox for SandboxMutant {
                         },
                     }
                 }));
+            }
+            SandboxBug::OneRecordPerContainer => {
+                services = merged(services, |a, b| a.container == b.container);
+            }
+            SandboxBug::OneRecordPerProgram => {
+                services = merged(services, |a, b| {
+                    (&a.container, &a.program) == (&b.container, &b.program)
+                });
+            }
+            SandboxBug::FreezesServiceRecords => {
+                let mut frozen = Mutex::lock(&self.frozen).expect("not poisoned");
+                for (k, service) in services.iter_mut().enumerate() {
+                    match frozen.iter().find(|(i, n, _)| i == id && *n == k) {
+                        Some((_, _, first)) => service.refusals = first.clone(),
+                        None => frozen.push((id.clone(), k, service.refusals.clone())),
+                    }
+                }
+            }
+            SandboxBug::ServiceRefusalsOfTheFirstOnly => {
+                for service in services.iter_mut().filter(|s| s.container != app()) {
+                    service.refusals.entries.clear();
+                }
+            }
+            SandboxBug::ServiceCountsOne => {
+                for service in &mut services {
+                    count_once(&mut service.refusals);
+                }
+            }
+            SandboxBug::ServiceFirstKindOnly => {
+                for service in &mut services {
+                    service.refusals.entries.truncate(1);
+                }
+            }
+            SandboxBug::AlwaysComplete => {
+                for service in &mut services {
+                    service.refusals.complete = true;
+                }
+            }
+            SandboxBug::DropsIncompleteEntries => {
+                for service in services.iter_mut().filter(|s| !s.refusals.complete) {
+                    service.refusals.entries.clear();
+                }
+            }
+            SandboxBug::ForgetsServicesOnceFailed => {
+                if Mutex::lock(&self.drained)
+                    .expect("not poisoned")
+                    .contains(id)
+                {
+                    services.clear();
+                }
             }
             SandboxBug::ServicesOfTheFirst => {
                 for service in &mut services {
@@ -1476,6 +1601,29 @@ fn tpath(bytes: &[u8]) -> TreePath {
     TreePath::parse(bytes).expect("a valid tree path")
 }
 
+/// Counts every kind once.
+fn count_once(refusals: &mut Refusals) {
+    for entry in &mut refusals.entries {
+        entry.count = 1;
+    }
+}
+
+/// The records with the entries of later ones that are the `same` as an
+/// earlier one added to it.
+fn merged(
+    services: Vec<ServiceRefusals>,
+    same: impl Fn(&ServiceRefusals, &ServiceRefusals) -> bool,
+) -> Vec<ServiceRefusals> {
+    let mut out: Vec<ServiceRefusals> = Vec::new();
+    for service in services {
+        match out.iter_mut().find(|first| same(first, &service)) {
+            Some(first) => first.refusals.entries.extend(service.refusals.entries),
+            None => out.push(service),
+        }
+    }
+    out
+}
+
 /// Whether `inner` lies strictly beneath `outer`.
 fn tree_beneath(inner: &TreePath, outer: &TreePath) -> bool {
     inner
@@ -1497,19 +1645,56 @@ fn fixture_refusal() -> Refusal {
     }
 }
 
-/// What the fixture's service `serve-refused` is refused.
+/// What the fixture's service `serve-refused a` is refused.
 fn fixture_service_refusal() -> Refusal {
     Refusal {
         pid: Some(2),
-        comm: Some(String::from("serve-refused")),
+        comm: Some(String::from("serve-a")),
         ..fixture_refusal()
     }
 }
 
-/// A scripted program that exits 0 and was refused one call.
-fn refused_program(name: &str, refusal: Refusal) -> Program {
+/// What the fixture's service `serve-refused b` is refused.
+fn fixture_other_refusal() -> Refusal {
+    Refusal {
+        row: String::from("SocketFamily"),
+        syscall: String::from("socket"),
+        arguments: String::from("domain=AF_VSOCK, type=SOCK_STREAM, protocol=0"),
+        errno: String::from("EAFNOSUPPORT"),
+        count: 1,
+        pid: Some(1),
+        comm: Some(String::from("serve-b")),
+    }
+}
+
+/// What the fixture's `refused-kinds` is refused: one kind twice, then
+/// another.
+fn fixture_kinds() -> Vec<Refusal> {
+    vec![
+        Refusal {
+            count: 2,
+            ..fixture_refusal()
+        },
+        fixture_other_refusal(),
+    ]
+}
+
+/// The record of `serve-refused a` after `again`.
+fn fixture_after_again() -> Vec<Refusal> {
+    vec![
+        Refusal {
+            count: 2,
+            ..fixture_service_refusal()
+        },
+        fixture_other_refusal(),
+    ]
+}
+
+/// A scripted program that exits 0 and was refused these calls.
+fn refused_program(name: &str, arg: Option<&str>, entries: Vec<Refusal>) -> Program {
     let mut program = sandbox_program(name, 0);
-    program.result.refusals.entries.push(refusal);
+    program.args = arg.into_iter().map(String::from).collect();
+    program.result.refusals.entries = entries;
     program
 }
 
@@ -1517,6 +1702,7 @@ fn refused_program(name: &str, refusal: Refusal) -> Program {
 fn sandbox_program(name: &str, code: i32) -> Program {
     Program {
         name: String::from(name),
+        args: vec![],
         result: ExecResult {
             status: ExitStatus::Code(code),
             stdout: vec![],
@@ -1527,6 +1713,7 @@ fn sandbox_program(name: &str, code: i32) -> Program {
         writes: vec![],
         outside: vec![],
         copies: vec![],
+        provokes: vec![],
     }
 }
 
@@ -1608,10 +1795,22 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
             runs_ms: 200,
             ..sandbox_program("hang", 0)
         },
-        refused_program("refused", fixture_refusal()),
+        refused_program("refused", None, vec![fixture_refusal()]),
+        refused_program("refused-kinds", None, fixture_kinds()),
         Program {
-            writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
-            ..refused_program("serve-refused", fixture_service_refusal())
+            runs_ms: 200,
+            ..refused_program("refused-hang", None, vec![fixture_refusal()])
+        },
+        refused_program("serve-refused", Some("a"), vec![fixture_service_refusal()]),
+        refused_program("serve-refused", Some("b"), vec![fixture_other_refusal()]),
+        sandbox_program("settled", 0),
+        Program {
+            provokes: vec![(
+                String::from("serve-refused"),
+                vec![String::from("a")],
+                fixture_after_again(),
+            )],
+            ..sandbox_program("again", 0)
         },
         Program {
             copies: vec![(
@@ -1690,8 +1889,30 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
         },
         refused: sandbox_command("refused"),
         refusal: fixture_refusal(),
-        refused_service: sandbox_command("serve-refused"),
-        service_refusal: fixture_service_refusal(),
+        refused_kinds: sandbox_command("refused-kinds"),
+        kinds: fixture_kinds(),
+        refused_hang: sandbox_command("refused-hang"),
+        hang_refusal: fixture_refusal(),
+        refused_services: [
+            contract::sandbox::RefusedService {
+                command: SandboxCommand {
+                    args: vec![String::from("a")],
+                    ..sandbox_command("serve-refused")
+                },
+                refusal: fixture_service_refusal(),
+                settled: sandbox_command("settled"),
+            },
+            contract::sandbox::RefusedService {
+                command: SandboxCommand {
+                    args: vec![String::from("b")],
+                    ..sandbox_command("serve-refused")
+                },
+                refusal: fixture_other_refusal(),
+                settled: sandbox_command("settled"),
+            },
+        ],
+        again: sandbox_command("again"),
+        after_again: fixture_after_again(),
     }
 }
 
@@ -1707,6 +1928,7 @@ fn sandbox_workspace(bug: SandboxBug) -> contract::sandbox::Workspace<SandboxMut
         layer_paths: Mutex::new(Vec::new()),
         refused: Mutex::new(Vec::new()),
         drained: Mutex::new(Vec::new()),
+        frozen: Mutex::new(Vec::new()),
     })
 }
 
@@ -2787,7 +3009,11 @@ pub fn mutants() -> Vec<Mutant> {
     ];
     let sandbox = |clause, bug| {
         mutant("Sandbox", clause, move || {
-            contract::sandbox::run(|| sandbox_workspace(bug), git_edit)
+            contract::sandbox::run(
+                || sandbox_workspace(bug),
+                git_edit,
+                |mutant, id| mutant.inner.lose_recorders(id),
+            )
         })
     };
     let git = |clause, bug| mutant("Git", clause, move || git_suite(bug));
@@ -2819,7 +3045,11 @@ pub fn mutants() -> Vec<Mutant> {
         sandbox("copy-out-missing", SandboxBug::MissingIsEmpty),
         sandbox("isolated", SandboxBug::SharedWorkspace),
         mutant("Sandbox", "fresh-after-destroy", || {
-            contract::sandbox::run(pooled_workspace, git_edit)
+            contract::sandbox::run(pooled_workspace, git_edit, |pool, id| {
+                if let Ok(inner) = pool.inner_of(id) {
+                    pool.inner.lose_recorders(&inner);
+                }
+            })
         }),
         sandbox("exit-status", SandboxBug::ReportsSuccess),
         sandbox("destroyed-is-unknown", SandboxBug::DestroyIgnored),
@@ -2951,7 +3181,11 @@ fn git_suite(bug: GitBug) -> Result<(), Violation> {
 pub fn regression_mutants() -> Vec<Mutant> {
     let sandbox = |clause, bug| {
         mutant("Sandbox", clause, move || {
-            contract::sandbox::run(|| sandbox_workspace(bug), git_edit)
+            contract::sandbox::run(
+                || sandbox_workspace(bug),
+                git_edit,
+                |mutant, id| mutant.inner.lose_recorders(id),
+            )
         })
     };
     let git_metadata = |sub, bug| {
@@ -3009,6 +3243,46 @@ pub fn regression_mutants() -> Vec<Mutant> {
         sandbox("service-refusals-reported", SandboxBug::CommandsAreServices),
         sandbox("service-refusals-reported", SandboxBug::ServicesInResults),
         sandbox("service-refusals-reported", SandboxBug::ServicesOfTheFirst),
+        // Review run 1 of #160.
+        sandbox("refusals-reported", SandboxBug::RefusalsOfTheFirstOnly),
+        sandbox("refusals-reported", SandboxBug::DropsTimedOutRefusals),
+        sandbox("refusals-reported", SandboxBug::CountsOne),
+        sandbox("refusals-reported", SandboxBug::FirstKindOnly),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::OneRecordPerContainer,
+        ),
+        sandbox("service-refusals-reported", SandboxBug::OneRecordPerProgram),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::FreezesServiceRecords,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::ServiceRefusalsOfTheFirstOnly,
+        ),
+        sandbox("service-refusals-reported", SandboxBug::ServiceCountsOne),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::ServiceFirstKindOnly,
+        ),
+        sandbox("service-refusals-reported", SandboxBug::AlwaysComplete),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::DropsIncompleteEntries,
+        ),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::ForgetsServicesOnceFailed,
+        ),
+        sandbox(
+            "dependency-overlap-refused",
+            SandboxBug::OverlapsFirstOfLater,
+        ),
+        sandbox(
+            "dependency-overlap-refused",
+            SandboxBug::OverlapsNeighboursOnly,
+        ),
         sandbox(
             "service-refusals-reported",
             SandboxBug::SharedServiceRecords,

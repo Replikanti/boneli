@@ -245,6 +245,7 @@ pub fn pod_limits() -> PodLimits {
 fn program(name: &str, code: i32) -> Program {
     Program {
         name: String::from(name),
+        args: vec![],
         result: ExecResult {
             status: ExitStatus::Code(code),
             stdout: vec![],
@@ -255,7 +256,36 @@ fn program(name: &str, code: i32) -> Program {
         writes: vec![],
         outside: vec![],
         copies: vec![],
+        provokes: vec![],
     }
+}
+
+/// `program`, called with the one argument `arg`.
+fn with_arg(program: Program, arg: &str) -> Program {
+    Program {
+        args: vec![String::from(arg)],
+        ..program
+    }
+}
+
+/// A scripted program that exits 0 and was refused these calls.
+fn refused_program(name: &str, entries: Vec<Refusal>) -> Program {
+    let mut program = program(name, 0);
+    program.result.refusals.entries = entries;
+    program
+}
+
+/// The fixture's command with the one argument `arg`.
+fn command_with(program: &str, arg: &str) -> Command {
+    Command {
+        args: vec![String::from(arg)],
+        ..command(program)
+    }
+}
+
+/// How the suite makes the service recorders of a sandbox stop.
+fn lose(adapter: &MemorySandbox, id: &SandboxId) {
+    adapter.lose_recorders(id);
 }
 
 /// What the program `refused` is refused: a new user namespace.
@@ -271,13 +301,64 @@ fn refusal() -> Refusal {
     }
 }
 
-/// What the service `serve-refused` is refused.
+/// What the service `serve-refused a` is refused.
 fn service_refusal() -> Refusal {
     Refusal {
         pid: Some(2),
-        comm: Some(String::from("serve-refused")),
+        comm: Some(String::from("serve-a")),
         ..refusal()
     }
+}
+
+/// What the service `serve-refused b` is refused.
+fn other_service_refusal() -> Refusal {
+    Refusal {
+        row: String::from("SocketFamily"),
+        syscall: String::from("socket"),
+        arguments: String::from("domain=AF_VSOCK, type=SOCK_STREAM, protocol=0"),
+        errno: String::from("EAFNOSUPPORT"),
+        count: 1,
+        pid: Some(1),
+        comm: Some(String::from("serve-b")),
+    }
+}
+
+/// What `refused-kinds` is refused: one kind twice, then another.
+fn kinds() -> Vec<Refusal> {
+    vec![
+        Refusal {
+            count: 2,
+            comm: Some(String::from("refused-kinds")),
+            ..refusal()
+        },
+        Refusal {
+            comm: Some(String::from("refused-kinds")),
+            ..other_service_refusal()
+        },
+    ]
+}
+
+/// What `refused-hang` is refused before it hangs.
+fn hang_refusal() -> Refusal {
+    Refusal {
+        comm: Some(String::from("refused-hang")),
+        ..refusal()
+    }
+}
+
+/// The record of `serve-refused a` after `again`: the first call's kind
+/// once more, and another.
+fn after_again() -> Vec<Refusal> {
+    vec![
+        Refusal {
+            count: 2,
+            ..service_refusal()
+        },
+        Refusal {
+            comm: Some(String::from("serve-a")),
+            ..other_service_refusal()
+        },
+    ]
 }
 
 /// The complete record of one refusal.
@@ -297,8 +378,11 @@ fn refusals(refusal: Refusal) -> Refusals {
 /// `printed`, `print-err` prints it on the error output, `serve` writes
 /// like `write` as a service, `settle` does nothing, because a scripted
 /// service has written when `start` returns, `hang` runs for 200 ms,
-/// `refused` was refused [`refusal`], and `serve-refused` is `serve`,
-/// refused [`service_refusal`].
+/// `refused` was refused [`refusal`], `refused-kinds` [`kinds`],
+/// `refused-hang` [`hang_refusal`] before it runs for 200 ms,
+/// `serve-refused` with the argument `a` [`service_refusal`] and with `b`
+/// [`other_service_refusal`] as services, `settled` does nothing, as
+/// `settle`, and `again` makes `serve-refused a` be refused [`after_again`].
 pub fn sandbox_programs() -> Vec<Program> {
     vec![
         Program {
@@ -375,20 +459,28 @@ pub fn sandbox_programs() -> Vec<Program> {
             runs_ms: 200,
             ..program("hang", 0)
         },
+        refused_program("refused", vec![refusal()]),
+        refused_program("refused-kinds", kinds()),
         Program {
-            result: ExecResult {
-                refusals: refusals(refusal()),
-                ..program("refused", 0).result
-            },
-            ..program("refused", 0)
+            runs_ms: 200,
+            ..refused_program("refused-hang", vec![hang_refusal()])
         },
+        with_arg(
+            refused_program("serve-refused", vec![service_refusal()]),
+            "a",
+        ),
+        with_arg(
+            refused_program("serve-refused", vec![other_service_refusal()]),
+            "b",
+        ),
+        program("settled", 0),
         Program {
-            result: ExecResult {
-                refusals: refusals(service_refusal()),
-                ..program("serve-refused", 0).result
-            },
-            writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
-            ..program("serve-refused", 0)
+            provokes: vec![(
+                String::from("serve-refused"),
+                vec![String::from("a")],
+                after_again(),
+            )],
+            ..program("again", 0)
         },
     ]
 }
@@ -449,14 +541,30 @@ pub fn workspace() -> contract::sandbox::Workspace<MemorySandbox> {
         },
         refused: command("refused"),
         refusal: refusal(),
-        refused_service: command("serve-refused"),
-        service_refusal: service_refusal(),
+        refused_kinds: command("refused-kinds"),
+        kinds: kinds(),
+        refused_hang: command("refused-hang"),
+        hang_refusal: hang_refusal(),
+        refused_services: [
+            contract::sandbox::RefusedService {
+                command: command_with("serve-refused", "a"),
+                refusal: service_refusal(),
+                settled: command("settled"),
+            },
+            contract::sandbox::RefusedService {
+                command: command_with("serve-refused", "b"),
+                refusal: other_service_refusal(),
+                settled: command("settled"),
+            },
+        ],
+        again: command("again"),
+        after_again: after_again(),
     }
 }
 
 #[test]
 fn in_memory_sandbox_passes_contract() {
-    assert_eq!(contract::sandbox::run(workspace, edit), Ok(()));
+    assert_eq!(contract::sandbox::run(workspace, edit, lose), Ok(()));
 }
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1071,20 +1179,23 @@ fn vacuous_fixtures_are_violations() {
         ..workspace()
     };
     assert_eq!(
-        clause(contract::sandbox::run(empty, edit)),
+        clause(contract::sandbox::run(empty, edit, lose)),
         "copy-out-after-write"
     );
     let success = || contract::sandbox::Workspace {
         status: ExitStatus::Code(0),
         ..workspace()
     };
-    assert_eq!(clause(contract::sandbox::run(success, edit)), "exit-status");
+    assert_eq!(
+        clause(contract::sandbox::run(success, edit, lose)),
+        "exit-status"
+    );
     let unplanted = || contract::sandbox::Workspace {
         outside: vec![],
         ..workspace()
     };
     assert_eq!(
-        clause(contract::sandbox::run(unplanted, edit)),
+        clause(contract::sandbox::run(unplanted, edit, lose)),
         "copy-out-no-symlink"
     );
     let elsewhere = || contract::sandbox::Workspace {
@@ -1092,7 +1203,7 @@ fn vacuous_fixtures_are_violations() {
         ..workspace()
     };
     assert_eq!(
-        clause(contract::sandbox::run(elsewhere, edit)),
+        clause(contract::sandbox::run(elsewhere, edit, lose)),
         "seal-prepare-only"
     );
     let into_dependency = || contract::sandbox::Workspace {
@@ -1100,12 +1211,12 @@ fn vacuous_fixtures_are_violations() {
         ..workspace()
     };
     assert_eq!(
-        clause(contract::sandbox::run(into_dependency, edit)),
+        clause(contract::sandbox::run(into_dependency, edit, lose)),
         "seal-prepare-only"
     );
     let no_edit = |w: &[u8], _: &TreePath, _: Option<&[u8]>| w.to_vec();
     assert_eq!(
-        clause(contract::sandbox::run(workspace, no_edit)),
+        clause(contract::sandbox::run(workspace, no_edit, lose)),
         "export-round-trip"
     );
     let same_overwrite = || contract::sandbox::Workspace {
@@ -1113,14 +1224,17 @@ fn vacuous_fixtures_are_violations() {
         ..workspace()
     };
     assert_eq!(
-        clause(contract::sandbox::run(same_overwrite, edit)),
+        clause(contract::sandbox::run(same_overwrite, edit, lose)),
         "seal-prepare-only"
     );
     let silent = || contract::sandbox::Workspace {
         printed: vec![],
         ..workspace()
     };
-    assert_eq!(clause(contract::sandbox::run(silent, edit)), "output-cap");
+    assert_eq!(
+        clause(contract::sandbox::run(silent, edit, lose)),
+        "output-cap"
+    );
     // Review run 1 of #147: a workspace that already holds the copy
     // target would let an adapter pass without mounting the layer.
     let preseeded = || {
@@ -1134,7 +1248,7 @@ fn vacuous_fixtures_are_violations() {
         w
     };
     assert_eq!(
-        clause(contract::sandbox::run(preseeded, edit)),
+        clause(contract::sandbox::run(preseeded, edit, lose)),
         "sealed-layer-mounted"
     );
     let taken = || {
@@ -1145,7 +1259,7 @@ fn vacuous_fixtures_are_violations() {
         }
     };
     assert_eq!(
-        clause(contract::sandbox::run(taken, edit)),
+        clause(contract::sandbox::run(taken, edit, lose)),
         "unknown-container"
     );
     // A hang that the other commands' limits would cut off too, or whose
@@ -1158,7 +1272,7 @@ fn vacuous_fixtures_are_violations() {
             w
         };
         assert_eq!(
-            clause(contract::sandbox::run(no_slack, edit)),
+            clause(contract::sandbox::run(no_slack, edit, lose)),
             "wall-limit",
             "{wall_ms} of {limit}"
         );
@@ -1181,30 +1295,64 @@ fn vacuous_fixtures_are_violations() {
             w
         };
         assert_fixture(
-            contract::sandbox::run(command, edit),
+            contract::sandbox::run(command, edit, lose),
             "refusals-reported",
             k,
         );
         let service = || {
             let mut w = workspace();
-            change(&mut w.service_refusal);
+            change(&mut w.refused_services[k % 2].refusal);
             w
         };
         assert_fixture(
-            contract::sandbox::run(service, edit),
+            contract::sandbox::run(service, edit, lose),
             "service-refusals-reported",
             k,
         );
     }
-    let alike = || contract::sandbox::Workspace {
-        service_refusal: refusal(),
-        ..workspace()
-    };
-    assert_fixture(
-        contract::sandbox::run(alike, edit),
-        "service-refusals-reported",
-        0,
-    );
+    type Change = fn(&mut contract::sandbox::Workspace<MemorySandbox>);
+    let commands: [Change; 6] = [
+        |w| w.hang_refusal.count = 2,
+        |w| w.hang_refusal.pid = None,
+        |w| w.kinds.truncate(1),
+        |w| w.kinds[0].count = 1,
+        |w| w.kinds[1] = w.kinds[0].clone(),
+        |w| w.kinds[1].count = 0,
+    ];
+    for (k, change) in commands.into_iter().enumerate() {
+        let changed = || {
+            let mut w = workspace();
+            change(&mut w);
+            w
+        };
+        assert_fixture(
+            contract::sandbox::run(changed, edit, lose),
+            "refusals-reported",
+            k,
+        );
+    }
+    let services: [Change; 8] = [
+        |w| w.refused_services[0].refusal = w.refusal.clone(),
+        |w| w.refused_services[1].refusal = w.refusal.clone(),
+        |w| w.refused_services[1].refusal = w.refused_services[0].refusal.clone(),
+        |w| w.refused_services[1].command = w.refused_services[0].command.clone(),
+        |w| w.refused_services[1].command.program = String::from("serve"),
+        |w| w.refused_services[1].command.container = w.container.name.clone(),
+        |w| w.after_again = vec![w.refused_services[0].refusal.clone()],
+        |w| w.after_again.clear(),
+    ];
+    for (k, change) in services.into_iter().enumerate() {
+        let changed = || {
+            let mut w = workspace();
+            change(&mut w);
+            w
+        };
+        assert_fixture(
+            contract::sandbox::run(changed, edit, lose),
+            "service-refusals-reported",
+            k,
+        );
+    }
     // `nested` must lie strictly between the dependency and the path.
     for (k, text) in ["out", "out/sub/result.txt", "out/other", "outer/sub"]
         .into_iter()
@@ -1215,7 +1363,7 @@ fn vacuous_fixtures_are_violations() {
             ..workspace()
         };
         assert_fixture(
-            contract::sandbox::run(misplaced, edit),
+            contract::sandbox::run(misplaced, edit, lose),
             "dependency-overlap-refused",
             k,
         );
@@ -1687,9 +1835,10 @@ fn service_refusals_of_a_pod() {
     );
     let in_db = Command {
         container: w.container.name.clone(),
-        ..command("serve-refused")
+        ..command_with("serve-refused", "a")
     };
-    for service in [&w.service, &in_db, &w.refused_service] {
+    let in_app = command_with("serve-refused", "a");
+    for service in [&w.service, &in_db, &in_app] {
         assert_eq!(w.adapter.start(&id, service), Ok(()));
     }
     let record = |command: &Command, refusals| ServiceRefusals {
@@ -1702,9 +1851,64 @@ fn service_refusals_of_a_pod() {
         Ok(vec![
             record(&w.service, Refusals::none()),
             record(&in_db, refusals(service_refusal())),
-            record(&w.refused_service, refusals(service_refusal())),
+            record(&in_app, refusals(service_refusal())),
         ])
     );
+    // Arguments are part of the program's name.
+    assert!(is_failed(
+        &w.adapter.start(&id, &command_with("serve-refused", "c"))
+    ));
+    // A provoked refusal reaches the services of the command's container
+    // with the program and arguments it names.
+    let other = command_with("serve-refused", "b");
+    assert_eq!(w.adapter.start(&id, &other), Ok(()));
+    w.adapter.exec(&id, &w.again, &w.limits).expect("ran");
+    let all = |complete| {
+        vec![
+            record(
+                &w.service,
+                Refusals {
+                    entries: vec![],
+                    complete,
+                },
+            ),
+            record(
+                &in_db,
+                Refusals {
+                    entries: vec![service_refusal()],
+                    complete,
+                },
+            ),
+            record(
+                &in_app,
+                Refusals {
+                    entries: after_again(),
+                    complete,
+                },
+            ),
+            record(
+                &other,
+                Refusals {
+                    entries: vec![other_service_refusal()],
+                    complete,
+                },
+            ),
+        ]
+    };
+    assert_eq!(w.adapter.service_refusals(&id), Ok(all(true)));
+    // Lost recorders fail the pod for everything but its records and its
+    // destroy, and stay lost.
+    w.adapter.lose_recorders(&id);
+    assert!(is_failed(&w.adapter.exec(&id, &w.exit, &w.limits)));
+    assert!(is_failed(&w.adapter.start(&id, &w.service)));
+    assert!(is_failed(&w.adapter.copy_out(&id, &w.path)));
+    assert!(is_failed(&w.adapter.export(&id)));
+    assert!(is_failed(&w.adapter.seal(&id, &[path("out")])));
+    assert_eq!(w.adapter.service_refusals(&id), Ok(all(false)));
+    // A sandbox without services has no recorder of one to lose.
+    let quiet = w.adapter.create(&w.spec).expect("created");
+    w.adapter.lose_recorders(&quiet);
+    assert!(w.adapter.exec(&quiet, &w.exit, &w.limits).is_ok());
     let never = SandboxId::new(String::from("sandbox-99"));
     assert_eq!(
         w.adapter.service_refusals(&never),

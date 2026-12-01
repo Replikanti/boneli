@@ -246,9 +246,9 @@ clauses, 100 mutant cases over all ports):
 | `limits-checked` | a two-container spec with 3 tasks, memory one byte below the storage sum, `cpu_millis` 9, a `tmp_bytes` of 0, the user 4,294,967,295, two containers of one name, two brokers of one name, or a broker socket that is relative or holds NUL is `Failed` | `UncheckedLimits`: creates with generous limits |
 | `output-cap` | output of exactly `output_bytes` is returned whole, one byte more is `Failed`, on the standard and on the error output | `TruncatesOutput`: cuts it and returns it |
 | `wall-limit` (part 5) | a command that runs for 20 times its `wall_ms` ends `TimedOut`, the next one under the same limits ends with its own status, and the first one under limits that leave it the time ends `Code(0)` | `IgnoresWallLimit` |
-| `refusals-reported` (part 5) | a command that is refused one call reports exactly that refusal, complete; the command after it reports none; the first one again reports the same, counted once | `DropsRefusals` |
+| `refusals-reported` (part 5) | a command that is refused one call reports exactly that refusal, complete, in the first container and in the second; the command after it reports none; the first one again reports the same, counted once; a command refused two kinds, one of them twice, reports both in the order first seen; one that hangs after a refused call ends `TimedOut` with that refusal | `DropsRefusals` |
 | `start-runs` | what a started service writes is in the workspace once the fixture's `settle` command returns | `StartIgnored`: runs nothing |
-| `service-refusals-reported` (part 5) | no service record without a service, also after a command was refused a call; with a service that is refused one call, exactly one record of that service and refusal, on two reads; the command next to it reports none; a second service, in the second container, adds a record of its own after the first; another sandbox has none | `DropsServiceRefusals` |
+| `service-refusals-reported` (part 5) | no service record without a service, also after a command was refused a call; with a service that is refused one call, exactly one record of that service and refusal, on two reads; after it was refused further calls, all of them; the command next to it reports none; a second service of the same program in the same container, and a third in the second container, add a record of their own; another sandbox has none; once the recorders stopped early, the same records, incomplete, also after a command ran or failed for it, and `destroy` is Ok | `DropsServiceRefusals` |
 | `export-round-trip` | a sandbox created from a workspace holds its file and exports that workspace byte for byte | `ExportEmpty` |
 | `export-sees-write` | after `write`, the export is the workspace with the file set | `ExportStale`: exports the workspace it was created from |
 | `copy-out-no-symlink` | `copy_out` through a symlink at the path or at a parent, each to a planted file outside the workspace, and through a link at the path with a relative target inside the workspace, is `Failed` | `FollowsLinks` |
@@ -258,7 +258,7 @@ clauses, 100 mutant cases over all ports):
 | `sealed-layer-mounted` | a sandbox with the layer reads the sealed file, as it was at the seal, after the sealed sandbox wrote again and was destroyed; a sandbox without it reads nothing, and the copy target is empty before the read | `DependencyNotMounted`: drops the dependencies |
 | `dependency-read-only` | after a write beneath the mount in an `Agent` sandbox, that sandbox and a `Verify` sandbox with the same layer read the sealed content | `LayerWritable`: the write reaches the layer |
 | `export-without-mounts` | the export of a sandbox that mounts a layer is the workspace it was created from | `ExportsMounts`: walks into the mount |
-| `dependency-overlap-refused` | a spec that lists one layer twice, two layers sealed from one directory, or (part 5) two where one directory lies in the other, in either order and also as a layer's second directory, is `Failed`; each layer alone, and two of sibling directories whose names share a prefix, are mounted | `IgnoresOverlap`: mounts the last over the others |
+| `dependency-overlap-refused` | a spec that lists one layer twice, two layers sealed from one directory, or (part 5) two where one directory lies in the other, in either order, also as a layer's second directory and with a third layer between them, is `Failed`; each layer alone, and two and three of sibling directories whose names share a prefix, are mounted | `IgnoresOverlap`: mounts the last over the others |
 | `dependency-over-workspace-refused` (part 5) | a layer over a workspace with a file beneath its path, one the layer holds too and one it does not, at its path, or at a parent of its path is `Failed`, also when it is the second layer's path or a layer's second; each such workspace is created without the layer, and the layer is mounted over one whose file only shares the path's prefix | `HidesWorkspaceFiles`: mounts it over the files |
 | `distinct-layers` | three seals give three handles, two of them of the same sandbox | `ReusesLayer` |
 | `released-layer-unknown` | after `release`, a spec naming the layer and a second release are `Failed` | `ReleaseIgnored`: reports success, keeps it |
@@ -321,6 +321,18 @@ a parent of the path leaves no place for the mount point; `create`'s
 documentation names it since part 5. `distinct-layers` is checked before
 the two, because their mounted pairs need two handles.
 
+Review of part 5 (run 1) showed adapters that passed these; each now fails
+its clause and stays in the table. `refusals-reported`:
+`RefusalsOfTheFirstOnly` (no refusals outside the first container),
+`DropsTimedOutRefusals`, `CountsOne`, `FirstKindOnly`.
+`service-refusals-reported`: `OneRecordPerContainer`,
+`OneRecordPerProgram`, `FreezesServiceRecords` (at the first read),
+`ServiceRefusalsOfTheFirstOnly`, `ServiceCountsOne`,
+`ServiceFirstKindOnly`, and for a recorder that stopped `AlwaysComplete`,
+`DropsIncompleteEntries` and `ForgetsServicesOnceFailed`.
+`dependency-overlap-refused`: `OverlapsFirstOfLater` (only the first path of
+a later layer is compared) and `OverlapsNeighboursOnly`.
+
 `copy-out-no-symlink` closes what ADR-004 (D11) left to #8. It requires
 `Failed`, not `NotFound`: an adapter cannot report a refused symlink as a
 missing file, and a fixture whose `link` command planted nothing fails
@@ -339,18 +351,22 @@ outside it (the real adapter's `copy_out` does not cross a mount, D5), a
 command that writes other content over the path, two that print known
 output, one on each stream, and a service with a command that waits until the service has
 written. Part 5 adds a directory between the dependency and the path
-(`nested`), a command that hangs with its limits, and a command and a
-service that are each refused one call, with the refusal expected. Like
-the `Git` suite, `run` takes an `edit` hook over the
+(`nested`), a command that hangs with its limits, commands that are refused
+one call, two kinds, and one call before they hang, two services of one
+program that are each refused one call, and a command that makes the first
+be refused again, each with the refusals expected. Like the `Git` suite,
+`run` takes an `edit` hook over the
 adapter's snapshot format. Fixture guards turn the vacuous cases into
 violations: empty planted content, an `edit` that changes nothing, a
 second container whose name the spec already uses, a path not beneath
 the dependency, a copy target inside it, overwritten content equal to
 the content, and empty printed output; since part 5 also a hang the other
-limits would cut off too, an expected refusal that is not counted once or
-has a field missing, blank or not printable ASCII, one that is the same
-for the command and the service, and a `nested` that is not strictly
-between the dependency and the path.
+limits would cut off too, an expected refusal of one call that is not
+counted once, one with a field missing, blank or not printable ASCII, kinds
+that are fewer than two or all counted once, service refusals that equal
+each other's or the command's, services that are not one program in the
+first container, a record that `again` does not change, and a `nested` that
+is not strictly between the dependency and the path.
 
 **The in-memory adapter.** `MemorySandbox` reads and writes the workspace
 in `MemoryGit`'s packed tree format. A scripted `Program` now writes
@@ -368,7 +384,10 @@ workspace, the workspace's inodes (every file, directory and mount point,
 and the root), the seal phase, the output cap and, since part 5, the wall
 limit: a program says how long it runs (`runs_ms`), and nothing sleeps.
 A program's scripted refusals come back with its result and, for a
-service, in its record. `entry` shows what a
+service, in its record; its arguments are part of its name, and it can
+make running services be refused further (`provokes`). `lose_recorders`
+makes the services' records incomplete and fails the pod, as the Linux
+adapter's D8 does. `entry` shows what a
 program left at an absolute path, without following anything, as
 `commands` shows what ran; the `FollowsLinks` mutant follows links with
 it.
@@ -948,14 +967,17 @@ are removed by `boneli_private_dir::remove_tree` (part 5). std's
 "Too many open files" (measured 2026-11-30, rustc 1.98), while the copier
 admits 2,047 levels of an install script's making. `boneli-oci` had the
 remover that holds one descriptor whatever the depth, for its layers; it
-moves as it is, with its test, into the support crate that `boneli-oci`
+moves with its test into the support crate that `boneli-oci`
 links and the sandbox adapter will (part 6); not `boneli-workspace`,
 which holds a format, nor `boneli-sys` (D1's reasons). A copy in the adapter was rejected: two removers that run over
 hostile trees as the runner user. `remove_tree_deep_under_low_nofile`
 removes 1,500 levels, what the seal's test makes, under a soft limit of
 64, after std's remover failed on the same tree. It is path-based, as the
 copier is, so it removes every tree the copier can write; a path past
-`PATH_MAX` fails with ENAMETOOLONG.
+`PATH_MAX` fails with ENAMETOOLONG. One rule is new with the move: a path
+that ends in `/`, `.` or `..` is refused, because the kernel resolves it to
+what a symlink there leads to, and the tree behind the link would go
+(review run 1 of part 5; `removal_refuses_a_top_that_follows`).
 
 ### D8. Fail closed: the runtime calls (part 5)
 
@@ -976,8 +998,20 @@ part 6. Part 5 adds the calls of `boneli-sys` they rest on, so that all
   - It never waits for the end of a stream. A program can hand its output
     descriptor to a service over a Unix socket and exit; a collection that
     waited for EOF would then outlive the wall limit for as long as the
-    service runs. After the reap, each pipe is drained until it is empty
-    or past the limit (`collect_does_not_wait_for_a_leaked_pipe`).
+    service runs (`collect_does_not_wait_for_a_leaked_pipe`). Nor does it
+    wait for an empty pipe: the process that kept the write end can refill
+    it faster than it is read, with single bytes in packet mode or through
+    `tee` (2.93 s on a wall limit of 1 s, review run 1 of part 5). After the
+    reap it reads what each pipe holds then (`FIONREAD`) and no more. A pipe
+    is first in, first out, so that is the program's own output, and
+    whatever the limit is, `u64::MAX` included, the drain adds at most what
+    two pipes hold (`collect_drain_ends_under_a_refilled_pipe`). A process
+    that reads the pipe as well can take those bytes out and leave single
+    ones, so the reads are counted: one for each slot of the pipe (its size
+    in pages), each of which a read empties at least, and one for every
+    64 KiB held, plus one (`collect_drain_counts_its_reads`,
+    `collect_drains_every_packet`). A deadline was rejected: on a loaded
+    host it would cut a sound transcript, and the two counts need no clock.
   - A stream past the limit is `OverCap` whatever ended the program, also
     when only the drain finds it, so a cut transcript never passes for a
     whole one (`collect_over_cap_outranks_the_end`).
@@ -1002,13 +1036,20 @@ part 6. Part 5 adds the calls of `boneli-sys` they rest on, so that all
   a running exec, so it kills first and takes the pod's lock after; the
   teardown of `Cgroup::destroy` consumes the cgroup, which the exec still
   uses.
-- **`Cgroup::oom_group_kills`** reads `oom_group_kill` of `memory.events`
-  through a descriptor `create` opens before any task enters, for the
-  reason ADR-007 (D8) gives for `cgroup.kill`: a workload with a cgroup2
-  mount of its own can change the file's mode, and permission is checked
-  at the open. The parser takes exactly one line of the key, one space
-  and 1 to 20 digits (20 is the length of 2^64 - 1) that fit a `u64`;
-  anything else is an error, and the adapter takes an error for a hit.
+- **`Cgroup::oom_kills`** reads `oom_kill` and `oom_group_kill` of
+  `memory.events` through a descriptor `create` opens before any task
+  enters, for the reason ADR-007 (D8) gives for `cgroup.kill`: a workload
+  with a cgroup2 mount of its own can change the file's mode, and
+  permission is checked at the open. Such a workload could also set
+  `memory.oom.group` to 0; a kill then takes one process and counts no
+  group (`oom_kill` 1, `oom_group_kill` 0, review run 1 of part 5;
+  `oom_kill_without_the_group_is_seen`), so both counts are read and a
+  change of either is a kill. It cannot lower them: the kernel keeps them
+  in a read-only file. The seccomp policy and the dropped capabilities
+  leave the workload no such mount (ADR-007, D9); this is the second layer.
+  The parser takes, for each key, exactly one line of it, one space and 1
+  to 20 digits (20 is the length of 2^64 - 1) that fit a `u64`; anything
+  else is an error, and the adapter takes an error for a hit.
 - **`Child::fail_supervisor`** (feature `test-seam`, as
   `Cgroup::fail_stats_keeper`) loses the seccomp supervisor: it records
   `SupervisorFailure::Stopped`, ends the thread and closes the listener,
@@ -1032,7 +1073,11 @@ Refusal { row, syscall, arguments, errno, count: u64,
 ```
 
 one entry per kind of call in the order first seen, at most 723 (ADR-043,
-D6). Each exec loads its own filter with its own supervisor, so its record
+D6). A kind is the key of ADR-043 (D6): the row and, for a row that covers
+several, the value it tells them apart by, the syscall's number for
+`NewUserNamespace` or the family for `SocketFamily`. The arguments are not
+part of it: the entry shows the first call's, as it does its errno, pid and
+comm, and a later call of the kind may have had others. Each exec loads its own filter with its own supervisor, so its record
 is exactly its own calls, and nothing is attributed by time. This value is
 the event form ADR-043 (D6) leaves to #8: owned, `Clone + Eq`, without a
 type of the runtime and without a time, which would differ between a run
@@ -1049,12 +1094,20 @@ reader does not take it for a finding.
 **`complete`** is false when the supervisor stopped early: the calls
 stayed refused, and the entries are what it saw. An exec of the Linux
 adapter never returns it false, because D8 fails that exec;
-`service_refusals` reports through it, and so do later adapters (#49).
+`service_refusals` reports through it, and so do later adapters (#49). The
+contract makes the services' recorders stop through a hook of `run`
+(`lose`): the in-memory adapter's is a method, and the Linux adapter's will
+be a seam over `Child::fail_supervisor`, which part 6 needs for D8's third
+check anyway. No hook reaches the recorder of an exec, which lives only
+inside the call, so what an exec does whose own recorder stops (the Linux
+adapter fails it) stays a host test of part 6
+(`supervisor_failure_fails_the_exec`).
 
 **Services report through an operation of their own,**
 `service_refusals(id) -> Vec<ServiceRefusals { container, program,
 refusals }>`: one record per `start`, in that order, cumulative, at any
-time of the pod's life, also on a failed pod. A `start`ed service
+time of the pod's life, also on a failed pod (the contract reads them after
+`lose` and after a command that then ran or failed). A `start`ed service
 discards its output and has no result, and a call refused in postgres can
 break the application under test, which is the false bug #45 exists to
 prevent. The record matters most when a service died of a refused call.

@@ -61,8 +61,8 @@ mod thread;
 
 pub use anchor::{Anchor, AnchorSpec, ExecSpec, Families, Fill};
 pub use cgroup::{
-    Cgroup, CpuMax, DeviceNumber, Frozen, IoLimits, IoMax, Limits, Parent, block_device_of,
-    leaked_cgroups,
+    Cgroup, CpuMax, DeviceNumber, Frozen, IoLimits, IoMax, Limits, OomKills, Parent,
+    block_device_of, leaked_cgroups,
 };
 pub use child::Step;
 pub use collect::{Collected, End, Stream};

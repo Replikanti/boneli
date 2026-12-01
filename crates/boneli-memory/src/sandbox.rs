@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use boneli_app::{
-    Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, Refusals,
+    Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, Refusal, Refusals,
     RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, TreePath,
     overlapping_paths,
 };
@@ -44,6 +44,9 @@ pub enum Write {
 pub struct Program {
     /// The name a [`Command`] calls it by.
     pub name: String,
+    /// The arguments it is called with; with others it is another program,
+    /// or none.
+    pub args: Vec<String>,
     /// What a run returns; its refusals are what a service's record holds
     /// from the start on.
     pub result: ExecResult,
@@ -64,6 +67,17 @@ pub struct Program {
     /// workspace path; applied after `writes`. A source that is not a
     /// file copies nothing.
     pub copies: Vec<(String, RelativePath)>,
+    /// What a run makes the services of its container be refused, by the
+    /// program and arguments they were started with: the entries their
+    /// records hold from then on.
+    pub provokes: Vec<(String, Vec<String>, Vec<Refusal>)>,
+}
+
+/// A started service.
+#[derive(Debug)]
+struct Service {
+    command: Command,
+    refusals: Refusals,
 }
 
 /// A live pod.
@@ -75,8 +89,10 @@ struct Pod {
     outside: BTreeMap<(ContainerName, String), Vec<u8>>,
     /// The mounted dependency paths.
     mounts: Vec<TreePath>,
-    /// The record of every service, in the order of the starts.
-    services: Vec<ServiceRefusals>,
+    /// Every service, in the order of the starts.
+    services: Vec<Service>,
+    /// Whether a service's recorder was lost, which fails the pod.
+    failed: bool,
 }
 
 /// A sealed layer: its paths and what lay beneath them.
@@ -105,10 +121,13 @@ struct State {
 /// through [`SandboxSpec::check`], the workspace format, the layers and
 /// their paths, the workspace's inodes, the phase of a seal, and the output
 /// cap and the wall limit of an exec, the latter against
-/// [`Program::runs_ms`].
+/// [`Program::runs_ms`]. A pod whose service recorders were lost
+/// ([`MemorySandbox::lose_recorders`]) fails every operation but
+/// `service_refusals` and `destroy`.
 #[derive(Debug, Default)]
 pub struct MemorySandbox {
-    programs: BTreeMap<String, Program>,
+    /// By name and arguments.
+    programs: BTreeMap<(String, Vec<String>), Program>,
     state: Mutex<State>,
 }
 
@@ -211,11 +230,14 @@ impl Pod {
 }
 
 impl MemorySandbox {
-    /// A sandbox that knows these programs; of two with the same name, the
-    /// later one counts.
+    /// A sandbox that knows these programs; of two with the same name and
+    /// arguments, the later one counts.
     pub fn new(programs: Vec<Program>) -> MemorySandbox {
         MemorySandbox {
-            programs: programs.into_iter().map(|p| (p.name.clone(), p)).collect(),
+            programs: programs
+                .into_iter()
+                .map(|p| ((p.name.clone(), p.args.clone()), p))
+                .collect(),
             state: Mutex::new(State {
                 next: 1,
                 next_layer: 1,
@@ -241,10 +263,40 @@ impl MemorySandbox {
         pod.lookup(&state.layers, pod.first(), path)
     }
 
+    /// Makes the recorders of a live sandbox's services stop early, as a
+    /// lost seccomp supervisor does: their records keep what they hold and
+    /// are incomplete, and the pod fails, as the Linux adapter's does
+    /// (ADR-042, D8 and D10). A sandbox without services, or one that is not
+    /// there, is left as it is. For tests.
+    pub fn lose_recorders(&self, id: &SandboxId) {
+        if let Some(pod) = lock(&self.state).sandboxes.get_mut(id) {
+            for service in &mut pod.services {
+                service.refusals.complete = false;
+                pod.failed = true;
+            }
+        }
+    }
+
+    /// The live pod, if it has not failed.
+    fn live<'a>(state: &'a State, id: &SandboxId) -> Result<&'a Pod, SandboxError> {
+        let pod = state
+            .sandboxes
+            .get(id)
+            .ok_or(SandboxError::UnknownSandbox)?;
+        if pod.failed {
+            return Err(failed(String::from(
+                "the recorder of a service's refused calls stopped early",
+            )));
+        }
+        Ok(pod)
+    }
+
     /// Runs a program's effects and returns it, for `exec` and `start`;
     /// `None` for a program the script does not name.
     fn run(&self, state: &mut State, id: &SandboxId, command: &Command) -> Option<&Program> {
-        let program = self.programs.get(&command.program)?;
+        let program = self
+            .programs
+            .get(&(command.program.clone(), command.args.clone()))?;
         let State {
             sandboxes, layers, ..
         } = state;
@@ -262,15 +314,23 @@ impl MemorySandbox {
                 pod.write(container, TreePath::from(target), Write::File(content));
             }
         }
+        for (name, args, entries) in &program.provokes {
+            for service in &mut pod.services {
+                let started = &service.command;
+                if started.container == *container
+                    && started.program == *name
+                    && started.args == *args
+                {
+                    service.refusals.entries = entries.clone();
+                }
+            }
+        }
         Some(program)
     }
 
     /// The live pod and the command's container, or why not.
     fn check_command(state: &State, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
-        let pod = state
-            .sandboxes
-            .get(id)
-            .ok_or(SandboxError::UnknownSandbox)?;
+        let pod = Self::live(state, id)?;
         if !pod.has(&command.container) {
             return Err(failed(format!(
                 "the pod has no container named {:?}",
@@ -376,6 +436,7 @@ impl Sandbox for MemorySandbox {
                 outside: BTreeMap::new(),
                 mounts,
                 services: Vec::new(),
+                failed: false,
             },
         );
         Ok(id)
@@ -427,9 +488,8 @@ impl Sandbox for MemorySandbox {
             .sandboxes
             .get_mut(id)
             .ok_or(SandboxError::UnknownSandbox)?;
-        pod.services.push(ServiceRefusals {
-            container: command.container.clone(),
-            program: command.program.clone(),
+        pod.services.push(Service {
+            command: command.clone(),
             refusals: program.result.refusals.clone(),
         });
         Ok(())
@@ -439,16 +499,22 @@ impl Sandbox for MemorySandbox {
         lock(&self.state)
             .sandboxes
             .get(id)
-            .map(|pod| pod.services.clone())
+            .map(|pod| {
+                pod.services
+                    .iter()
+                    .map(|service| ServiceRefusals {
+                        container: service.command.container.clone(),
+                        program: service.command.program.clone(),
+                        refusals: service.refusals.clone(),
+                    })
+                    .collect()
+            })
             .ok_or(SandboxError::UnknownSandbox)
     }
 
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
         let state = lock(&self.state);
-        let pod = state
-            .sandboxes
-            .get(id)
-            .ok_or(SandboxError::UnknownSandbox)?;
+        let pod = Self::live(&state, id)?;
         let path = TreePath::from(path);
         if let Some(mount) = pod.mount_of(&path) {
             return Err(failed(format!(
@@ -480,10 +546,7 @@ impl Sandbox for MemorySandbox {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         let state = lock(&self.state);
-        let pod = state
-            .sandboxes
-            .get(id)
-            .ok_or(SandboxError::UnknownSandbox)?;
+        let pod = Self::live(&state, id)?;
         let mut tree = Tree::new();
         for (path, node) in &pod.workspace {
             match node {
@@ -503,10 +566,7 @@ impl Sandbox for MemorySandbox {
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         let mut state = lock(&self.state);
-        let pod = state
-            .sandboxes
-            .get(id)
-            .ok_or(SandboxError::UnknownSandbox)?;
+        let pod = Self::live(&state, id)?;
         if pod.spec.phase != Phase::Prepare {
             return Err(failed(format!(
                 "only a Prepare sandbox can be sealed, this one is {:?}",

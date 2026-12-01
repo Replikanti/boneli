@@ -1198,17 +1198,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Cgroup::fail_stats_keeper`.
 - `boneli-sys` (part 5 of #8, ADR-042 D8): `Child::collect` runs a
   command to its end under a wall and an output limit in one poll loop
-  over its pidfd and both pipes, never waiting for the end of a stream
+  over its pidfd and both pipes, never waiting for the end of a stream or
+  for an empty pipe
   (`Collected`, `End`, `Stream`, `Error::KillTimeout`); `Child::exited`
   and `Anchor::exited`; `Cgroup::kill` (the kill alone) and
-  `Cgroup::oom_group_kills`, the latter through a `memory.events`
+  `Cgroup::oom_kills` (`OomKills`), the latter through a `memory.events`
   descriptor `create` holds open and with a strict parser;
   `Denial::parts` (`seccomp::Parts`), of which `render` is made;
   `Child::fail_supervisor` under feature `test-seam`.
 - `boneli_private_dir::remove_tree` (part 5 of #8, ADR-042 D6):
   `boneli-oci`'s remover of deep trees, which holds one directory
-  descriptor whatever the depth, moved unchanged; part 6 removes sealed
-  layers with it.
+  descriptor whatever the depth; it now refuses a path that ends in `/`,
+  `.` or `..`, which would follow a symlink. Part 6 removes sealed layers
+  with it.
 
 ### Changed
 
@@ -1507,8 +1509,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `refusals-reported`, `service-refusals-reported` and
   `dependency-over-workspace-refused`; `dependency-overlap-refused` also
   requires nested dependency paths to be refused and disjoint ones to be
-  mounted, and `destroyed-is-unknown` covers `service_refusals`. 21
-  regression mutants. `MemorySandbox`'s programs say how long they run.
+  mounted, and `destroyed-is-unknown` covers `service_refusals`. 36
+  regression mutants. `MemorySandbox`'s programs have arguments, say how
+  long they run and can provoke refusals of services.
 
 ### Fixed
 
