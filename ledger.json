@@ -1792,16 +1792,16 @@
    "title": "boneli-sys: destroy_lifts_cpu_throttle flakes with SetupTimeout under a loaded host",
    "epic": null,
    "order": 69,
-   "state": "pr-review",
-   "owner": "734ee990",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 159,
    "note": "",
-   "updated_at": "2026-11-30T23:26:04+00:00",
+   "updated_at": "2026-12-01T08:24:42+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -1985,14 +1985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-11-28T16:30:15+00:00",
-   "issue": 8,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": null
-  },
   {
    "at": "2026-11-28T16:43:47+00:00",
    "issue": 149,
@@ -2384,6 +2376,14 @@
    "to": "claimed",
    "by": "2943ca4d",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-01T08:24:42+00:00",
+   "issue": 151,
+   "from": "pr-review",
+   "to": "done",
+   "by": "734ee990",
+   "note": null
   }
  ],
  "open": [
@@ -2407,7 +2407,6 @@
   33,
   49,
   69,
-  151,
   156,
   161,
   162,
@@ -2415,7 +2414,7 @@
   166
  ],
  "xopen": [],
- "updated_at": "2026-12-01T08:20:09+00:00",
+ "updated_at": "2026-12-01T08:24:44+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
