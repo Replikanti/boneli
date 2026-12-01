@@ -394,9 +394,9 @@ fn root_with_cgroup(fixture: &Fixture) -> Root {
 const COST_WRITE: u64 = 16 << 20;
 
 /// Where the writers write: the fixture's tmpfs `/tmp`, where the final
-/// `fdatasync` has nothing to wait for. A synced file on the host file
-/// system waits for any commit some cgroup's `io.max` holds, for as long
-/// as that limit takes (#157).
+/// `fdatasync` has nothing to wait for. On btrfs, where it was measured, a
+/// synced file on the host file system waits for any commit some cgroup's
+/// `io.max` holds, for as long as that limit takes (#157).
 const COST_FILE: &str = "/tmp/cost";
 
 // The file fits the tmpfs it is written to.
@@ -424,9 +424,18 @@ fn highest_wbytes(io_stat: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// [`highest_wbytes`] of the cgroup's own `io.stat`. The write limit test
+/// asserts it on a cgroup known to write to a disk, so a read that finds
+/// no bytes fails there.
+pub fn highest_wbytes_of(cg: &Cgroup) -> u64 {
+    highest_wbytes(&cgroup::read(cg, "io.stat"))
+}
+
 /// Whether a writer whose cgroup wrote `wbytes` to a disk left its file
-/// off it: a file on a disk is incompressible and synced, so it costs at
-/// least [`COST_WRITE`].
+/// off it: a file on one disk is incompressible and synced, so it costs
+/// at least [`COST_WRITE`] on that disk's line. A file system that stripes
+/// its data over several disks itself (btrfs raid0) splits the bytes over
+/// their lines, and there a file on it can pass as off it.
 fn stayed_off_disk(wbytes: u64) -> bool {
     wbytes < COST_WRITE
 }
@@ -495,10 +504,10 @@ fn stayed_off_disk_boundary() {
 
 /// Runs `n` buffered writers, each in its own cgroup, watches the keepers
 /// for [`COST_WINDOW`] and returns each keeper's report at its end, how
-/// many writers exited 0 and the highest [`highest_wbytes`] of their
+/// many writers exited 0 and the [`highest_wbytes_of`] each of their
 /// cgroups. A writer writes [`COST_WRITE`] to [`COST_FILE`] and exits, so
 /// the writers run only at the start of the window.
-fn cost_window(n: usize) -> (Vec<KeeperReport>, usize, u64) {
+fn cost_window(n: usize) -> (Vec<KeeperReport>, usize, Vec<u64>) {
     let fixtures: Vec<Fixture> = (0..n).map(|_| Fixture::new("keeper-cost")).collect();
     let cgs: Vec<Cgroup> = (0..n).map(|_| cgroup::sandbox("keeper-cost")).collect();
     let size = COST_WRITE.to_string();
@@ -541,11 +550,7 @@ fn cost_window(n: usize) -> (Vec<KeeperReport>, usize, u64) {
         .count();
     std::thread::sleep(COST_WINDOW.saturating_sub(start.elapsed()));
     let reports = cgs.iter().map(Cgroup::stats_keeper).collect();
-    let wbytes = cgs
-        .iter()
-        .map(|cg| highest_wbytes(&cgroup::read(cg, "io.stat")))
-        .max()
-        .unwrap_or(0);
+    let wbytes = cgs.iter().map(highest_wbytes_of).collect();
     for cg in cgs {
         cg.destroy().expect("destroy");
     }
@@ -567,11 +572,14 @@ fn keeper_cost_report() {
     for n in [1, 8] {
         let (reports, ok, wbytes) = cost_window(n);
         assert_eq!(ok, n, "a writer failed");
-        assert!(
-            stayed_off_disk(wbytes),
-            "a writer's cgroup wrote {wbytes} bytes to a disk, its {COST_WRITE} bytes to \
-             {COST_FILE} belong on a tmpfs"
-        );
+        assert_eq!(wbytes.len(), n, "a writer's io.stat was not read");
+        for wbytes in wbytes {
+            assert!(
+                stayed_off_disk(wbytes),
+                "a writer's cgroup wrote {wbytes} bytes to a disk, its {COST_WRITE} bytes to \
+                 {COST_FILE} belong on a tmpfs"
+            );
+        }
         let mut per_read_max = Duration::ZERO;
         let mut cpu_total = Duration::ZERO;
         let mut late = 0;
