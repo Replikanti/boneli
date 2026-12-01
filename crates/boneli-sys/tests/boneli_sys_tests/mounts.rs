@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use boneli_sys::{DEV_ENTRIES, Error, Mount, Root, Spec, Stdio, Step, spawn};
 
-use crate::capabilities::{caps_xattr_baselines, removexattr_outcome, setxattr_outcome};
+use crate::capabilities::{XattrOp, caps_xattr_baselines, label_outcome, running_kernel};
 use crate::support::probe::LABEL_CALLS;
 use crate::support::rootfs::{Fixture, inside};
 use crate::support::{self, Probe, TempDir, dev_null, ids, report, run_probe_on};
@@ -176,6 +176,7 @@ fn read_only_mounts_keep_security_labels() {
     let baselines = caps_xattr_baselines();
     let set_base = baselines["set:security.apparmor"];
     let remove_base = baselines["remove:security.apparmor"];
+    let kernel = running_kernel();
     let erofs = libc::EROFS.to_string();
     let mut failures = Vec::new();
     for inside_id in [0, 999] {
@@ -208,7 +209,25 @@ fn read_only_mounts_keep_security_labels() {
                 target: inside("/work2"),
             });
             let mut roots = vec![fixture.layer.clone()];
-            let mut read_only = vec!["/shm-ro/f", "/label/bottom"];
+            mounts.push(Mount::Cgroup2 {
+                target: inside("/sys/fs/cgroup"),
+            });
+            // Every host inode a sandbox reaches through a mount of its
+            // own: the device nodes of /dev, the masks of /proc and the
+            // files of its cgroup among them.
+            let mut read_only = vec![
+                "/shm-ro/f",
+                "/label/bottom",
+                "/dev/null",
+                "/dev/zero",
+                "/dev/full",
+                "/dev/random",
+                "/dev/urandom",
+                "/dev/tty",
+                "/proc/keys",
+                "/proc/key-users",
+                "/sys/fs/cgroup/cgroup.procs",
+            ];
             if layers == 2 {
                 roots.push(top);
                 read_only.push("/label/top");
@@ -240,11 +259,12 @@ fn read_only_mounts_keep_security_labels() {
                         .get(&format!("label:{file}:{call}"))
                         .parse()
                         .expect("an errno");
-                    let outcome = if call.contains("remove") {
-                        removexattr_outcome(remove_base, got)
+                    let (op, baseline) = if call.contains("remove") {
+                        (XattrOp::Remove, remove_base)
                     } else {
-                        setxattr_outcome(set_base, got)
+                        (XattrOp::Set, set_base)
                     };
+                    let outcome = label_outcome(op, kernel, baseline, got);
                     match outcome {
                         Ok(o) if inside_id == 0 && layers == 1 => report(&format!(
                             "read_only_mounts_keep_security_labels: writable {file}: {call} \
@@ -727,7 +747,50 @@ fn dev_minimal() {
     let p = run_probe_on("dev", ids(0, 0), &[], fixture.root());
     p.assert_ok();
     assert_eq!(p.get("entries"), DEV_ENTRIES.join(","), "{}", p.raw);
-    assert_eq!(p.get("null_errno"), "0", "{}", p.raw);
+    // The nodes are bound read-only (ADR-045, D7): that keeps their
+    // attributes and times, and leaves their use alone, because the kernel
+    // asks a mount for write access only to open a file that is not a
+    // device.
+    assert_eq!(p.get("ctty_errno"), "0", "{}", p.raw);
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        for what in ["rdonly", "wronly", "rdwr", "append", "redirect"] {
+            assert_eq!(
+                p.get(&format!("node:{name}:{what}")),
+                "0",
+                "{name} {what}: {}",
+                p.raw
+            );
+        }
+        let enospc = libc::ENOSPC.to_string();
+        let write = if name == "full" { enospc.as_str() } else { "0" };
+        assert_eq!(
+            p.get(&format!("node:{name}:write")),
+            write,
+            "{name}: {}",
+            p.raw
+        );
+        assert_eq!(
+            p.get(&format!("node:{name}:touch")),
+            libc::EROFS.to_string(),
+            "{name}: {}",
+            p.raw
+        );
+    }
+    for (name, read) in [
+        ("null", "0"),
+        ("zero", "zeros"),
+        ("full", "zeros"),
+        ("random", "16"),
+        ("urandom", "16"),
+    ] {
+        assert_eq!(
+            p.get(&format!("node:{name}:read")),
+            read,
+            "{name}: {}",
+            p.raw
+        );
+    }
+    assert_eq!(p.get("node:zero:mmap"), "0", "{}", p.raw);
     assert_eq!(p.get("create_errno"), libc::EROFS.to_string(), "{}", p.raw);
     assert_eq!(p.get("openpt_errno"), "0", "{}", p.raw);
     report(&format!(

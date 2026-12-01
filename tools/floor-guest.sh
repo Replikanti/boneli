@@ -213,15 +213,17 @@ step_bpfilter_check() {
   rel=$(uname -r)
   dir=$(mktemp -d)
   sys=0
-  [ ! -e /sys/module/bpfilter ] || sys=1
-  bpfilter_absent "/boot/config-$rel" "/lib/modules/$rel/modules.dep" \
-    "/lib/modules/$rel/modules.builtin" "$sys" || refuse "the kernel has bpfilter"
+  # A root of its own for tools/test-floor.sh only.
+  fs=${FLOOR_ROOT-}
+  [ ! -e "$fs/sys/module/bpfilter" ] || sys=1
+  bpfilter_absent "$fs/boot/config-$rel" "$fs/lib/modules/$rel/modules.dep" \
+    "$fs/lib/modules/$rel/modules.builtin" "$sys" || refuse "the kernel has bpfilter"
   env -i BONELI_SYS_PROBE=bpfilter-call "$integ" --exact probe --nocapture --quiet \
     < /dev/null > "$dir/call.out" 2>&1 || true
   cat "$dir/call.out"
   bpfilter_call_ok "$dir/call.out" ||
     refuse "getsockopt(udp, IPPROTO_TCP, 64) without a filter did not give EOPNOTSUPP"
-  [ ! -e /sys/module/bpfilter ] || refuse "/sys/module/bpfilter appeared after the call"
+  [ ! -e "$fs/sys/module/bpfilter" ] || refuse "/sys/module/bpfilter appeared after the call"
   sudo dmesg > "$dir/dmesg" || refuse "dmesg cannot be read"
   [ -s "$dir/dmesg" ] || refuse "dmesg is empty"
   if grep -i bpfilter "$dir/dmesg"; then

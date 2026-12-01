@@ -154,7 +154,8 @@ pub enum Mount {
         /// file in it, whoever owns it. On kernels before 6.11 with the BPF
         /// LSM active (Debian 12's among them) a sandboxed process can set
         /// and remove `security.*` attributes on files of any owner and
-        /// mode there: the kernel skips the capability check and compares
+        /// mode there, except `ima` and `evm`, and can remove but not set
+        /// `capability`: the kernel skips the capability check and compares
         /// no owner (ADR-045, D7). This crate does not check it.
         writable: bool,
     },
@@ -194,8 +195,10 @@ pub enum Mount {
         target: InsidePath,
     },
     /// The minimal `/dev`: a read-only tmpfs with `null`, `zero`, `full`,
-    /// `random`, `urandom` and `tty` bound from the host, a private
-    /// `devpts`, the `ptmx`, `fd` and stdio symlinks, and a `shm` tmpfs.
+    /// `random`, `urandom` and `tty` bound read-only from the
+    /// host (they open for writing all the same; their attributes and times
+    /// cannot change, ADR-045 D7), a private `devpts`, the `ptmx`, `fd` and
+    /// stdio symlinks, and a `shm` tmpfs.
     Dev {
         /// Where it appears, normally `/dev`.
         target: InsidePath,
@@ -1079,12 +1082,15 @@ fn dev(root: &Fd, index: u32, rel: &CStr, shm_data: &CStr, fault: Fault) -> Resu
             Step::Dev,
             index,
         )?;
-        // Device nodes need dev; nothing in /dev executes.
+        // Device nodes need dev; nothing in /dev executes. Read-only keeps
+        // the attributes and times of the host's nodes (ADR-045, D7) and
+        // not their use: a read-only mount refuses write opens of regular
+        // files, never of devices.
         step(
             bind(
                 &source,
                 &node,
-                ffi::MOUNT_ATTR_NOSUID | ffi::MOUNT_ATTR_NOEXEC,
+                ffi::MOUNT_ATTR_RDONLY | ffi::MOUNT_ATTR_NOSUID | ffi::MOUNT_ATTR_NOEXEC,
             ),
             Step::Dev,
             index,
@@ -1144,7 +1150,7 @@ fn dev(root: &Fd, index: u32, rel: &CStr, shm_data: &CStr, fault: Fault) -> Resu
             return Err(fail(Step::Dev, index, errno()));
         }
     }
-    // Filled: read-only from here on (the mounts on it stay writable).
+    // Filled: read-only from here on (devpts and shm on it stay writable).
     step(add_attrs(&dir, ffi::MOUNT_ATTR_RDONLY), Step::Dev, index)
 }
 

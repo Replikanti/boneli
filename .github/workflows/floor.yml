@@ -212,8 +212,19 @@ jobs:
         run: sh tools/floor-vm.sh run prepare "FLOOR_TARGET_DIR=$GITHUB_WORKSPACE/target"
       - name: Host tests
         run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/host-tests.out"
           sh tools/floor-vm.sh run tests "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
-            "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS"
+            "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS" 2>&1 | tee "$out"
+          # Both executables ran, every test of the runner's own count: the
+          # step is not green because a script's exit code was lost.
+          n=1
+          while IFS= read -r exe; do
+            want=$(cut -d, -f"$n" "$FLOOR_WORK/counts")
+            grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"
+            n=$((n + 1))
+          done < "$FLOOR_WORK/exes"
+          test "$n" = 3
       - name: bpfilter on the floor kernel
         run: |
           sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \

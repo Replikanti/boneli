@@ -188,6 +188,83 @@ modules_are_loaded() {
   has "$root/.github/workflows/floor.yml" 'run features "FLOOR_MODULES=$FLOOR_MODULES"'
 }
 
+# The `tests` step as a whole: systemd-run runs what follows its options,
+# the two executables print what they are told.
+host_tests_end_to_end() {
+  mkdir -p "$tmp/ht"
+  # shellcheck disable=SC2016 # the stub's own variables
+  fake systemd-run 'while [ "$1" != env ]; do shift; done; exec "$@"'
+  exe() {
+    printf '#!/bin/sh\necho "ran %s $*"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
+    chmod +x "$tmp/ht/$1"
+  }
+  ok() { printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1s' "$1"; }
+  ht() {
+    run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ" FLOOR_COUNTS=3,5 \
+      FLOOR_HOST_GAPS=syslog sh "$guest" tests
+  }
+  exe unit "$(ok 3)" 0
+  exe integ "$(ok 5)" 0
+  ht
+  want_rc 0 || return 1
+  has "$out" "ran unit --ignored" || return 1
+  has "$out" "ran integ --ignored" || return 1
+  has "$out" "floor-guest: $tmp/ht/unit: 3 of 3 host tests passed" || return 1
+  has "$out" "floor-guest: $tmp/ht/integ: 5 of 5 host tests passed" || return 1
+  # Each executable on its own: a failing exit code, a failed test with
+  # exit code 0, a missing summary, too few and too many tests.
+  for which in unit integ; do
+    n=3
+    [ "$which" = unit ] || n=5
+    for bad in exit failed none few many; do
+      exe unit "$(ok 3)" 0
+      exe integ "$(ok 5)" 0
+      case $bad in
+        exit) exe "$which" "$(ok "$n")" 101 ;;
+        failed) exe "$which" "test result: FAILED. $((n - 1)) passed; 1 failed; 0 ignored; 0 measured; 7 filtered out" 0 ;;
+        none) exe "$which" "running $n tests" 0 ;;
+        few) exe "$which" "$(ok $((n - 1)))" 0 ;;
+        many) exe "$which" "$(ok $((n + 1)))" 0 ;;
+      esac
+      ht
+      [ "$rc" != 0 ] || fail_msg "$which, $bad: accepted" || return 1
+      hasnt "$out" "ht/$which: $n of $n host tests passed" || return 1
+    done
+  done
+  # A scope that does not start.
+  exe unit "$(ok 3)" 0
+  exe integ "$(ok 5)" 0
+  fake systemd-run 'exit 1'
+  ht
+  [ "$rc" != 0 ] || fail_msg "a failed scope accepted" || return 1
+  # floor.yml asserts both lines again, from the runner's own counts.
+  # shellcheck disable=SC2016 # a literal line of the workflow
+  has "$root/.github/workflows/floor.yml" 'grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"'
+}
+
+# The `features` step: the results of its two assertions reach its exit.
+features_end_to_end() {
+  mkdir -p "$tmp/fe"
+  cp "$guest" "$tmp/fe/floor-guest.sh"
+  printf 'echo "the host features"\n' > "$tmp/fe/host-features.sh"
+  fe() {
+    # shellcheck disable=SC2016 # the stub's own variable
+    fake id 'case $1 in -G) echo "'"$2"'" ;; -g) echo 1000 ;; *) echo "uid=1000" ;; esac'
+    run env PATH="$fakes:$PATH" FLOOR_MODULES="$1" sh "$tmp/fe/floor-guest.sh" features
+  }
+  # /sys/module/kernel is on every host.
+  fe kernel 1000
+  want_rc 0 || return 1
+  has "$out" "the host features" || return 1
+  has "$out" "modules loaded: kernel" || return 1
+  fe kernel,no_such_module 1000
+  want_rc 2 || return 1
+  has "$err" "not all loaded" || return 1
+  fe kernel "1000 27"
+  want_rc 2 || return 1
+  has "$err" "supplementary groups"
+}
+
 glibc_version_order() {
   for pair in "2.4 2.34" "2.34 2.36" "2.4 2.36" "2.36 2.36" "2.2.5 2.3" "2.34 2.34.0"; do
     # shellcheck disable=SC2086 # two words
@@ -300,12 +377,15 @@ kernel_release_exact() {
 
 key=""
 gpg_key() {
+  # Each case runs in a subshell: the key is made once, its name kept.
+  [ ! -s "$tmp/key.fpr" ] || key=$(cat "$tmp/key.fpr")
   if [ -z "$key" ]; then
     mkdir -p "$tmp/gnupg"
     chmod 700 "$tmp/gnupg"
     GNUPGHOME="$tmp/gnupg" gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
       --quick-gen-key 'floor test <floor@example.invalid>' ed25519 sign never 2> /dev/null || return 1
     key=$(GNUPGHOME="$tmp/gnupg" gpg --batch --with-colons --list-keys 2> /dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    printf '%s\n' "$key" > "$tmp/key.fpr"
     GNUPGHOME="$tmp/gnupg" gpg --batch --export --armor > "$tmp/key.asc"
     GNUPGHOME="$tmp/gnupg" gpg --batch --export > "$tmp/keyring.gpg"
   fi
@@ -477,6 +557,16 @@ kernel_files_compare() {
     reject compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64 || return 1
     has "$err" "$link" || return 1
   done
+  # A directory that cannot be listed hides what it holds.
+  for dir in lib/modules/6.1.0-56-amd64/updates boot/hidden; do
+    trees
+    mkdir -p "$tmp/img/$dir"
+    printf 'x\n' > "$tmp/img/$dir/a.ko"
+    chmod 000 "$tmp/img/$dir"
+    t compare_trees "$tmp/pkg" "$tmp/img" 6.1.0-56-amd64
+    chmod 700 "$tmp/img/$dir"
+    [ "$rc" != 0 ] || fail_msg "an unreadable directory accepted: $dir" || return 1
+  done
   # Generated files beside them are fine, also with a module-like name.
   trees
   printf 'x\n' > "$tmp/img/lib/modules/6.1.0-56-amd64/modules.builtin.ko_names"
@@ -499,6 +589,86 @@ root_partition() {
   reject root_partition "$fx/sfdisk-two-roots.json" x86_64 || return 1
   reject root_partition "$fx/sfdisk-no-sectorsize.json" x86_64 || return 1
   reject root_partition "$fx/sfdisk-debian.json" riscv64
+}
+
+# verify-kernel as a whole: a throwaway key signs a small archive, curl,
+# qemu-img, sfdisk and debugfs are stubs over it, gpg, gpgv, ar and tar are
+# real. Each broken input must be refused by its own check.
+archive() {
+  gpg_key || fail_msg "cannot make a test key" || return 1
+  a="$tmp/archive"
+  mkdir -p "$a/deb" "$a/urls" "$tmp/vk"
+  : > "$tmp/vk/image.qcow2"
+  trees
+  : > "$a/deb/empty"
+  (cd "$a/deb" && printf '2.0\n' > debian-binary && tar -cJf control.tar.xz empty &&
+    tar -cJf data.tar.xz -C "$tmp/pkg" ./boot ./lib && ar rc kernel.deb debian-binary control.tar.xz data.tar.xz) || return 1
+  cp "$a/deb/kernel.deb" "$a/urls/p_1_amd64.deb"
+  sum() { sha256sum < "$1" | cut -d' ' -f1; }
+  size() { wc -c < "$1" | tr -d ' '; }
+  printf 'Package: linux-image-x\nVersion: 1\nFilename: pool/main/p_1_amd64.deb\nSize: %s\nSHA256: %s\n' \
+    "$(size "$a/urls/p_1_amd64.deb")" "$(sum "$a/urls/p_1_amd64.deb")" > "$a/Packages"
+  xz -c "$a/Packages" > "$a/urls/Packages.xz"
+  printf 'Suite: s\nSHA256:\n %s %s main/binary-amd64/Packages.xz\n' \
+    "$(sum "$a/urls/Packages.xz")" "$(size "$a/urls/Packages.xz")" > "$a/Release"
+  rm -f "$a/urls/InRelease"
+  clearsign "$a/Release" "$a/urls/InRelease" || return 1
+  # curl writes the file that -o names from the URL's last component.
+  # shellcheck disable=SC2016 # the stub's own variables
+  fake curl 'while [ "$#" -gt 1 ]; do [ "$1" != -o ] || o=$2; shift; done; cp "'"$a"'/urls/${1##*/}" "$o"'
+  # shellcheck disable=SC2016 # as above
+  fake qemu-img 'for o; do :; done; : > "$o"'
+  fake sfdisk "cat '$fx/sfdisk-debian.json'"
+  # debugfs -R "rdump <path> <destination>" <image>: copies out of the
+  # fake image's tree.
+  # shellcheck disable=SC2016 # as above
+  fake debugfs 'set -- $2; cp -a "'"$tmp"'/img$2" "$3/"'
+}
+
+vk() {
+  run env PATH="$fakes:$PATH" FLOOR_WORK="$tmp/vk" FLOOR_ARCH=x86_64 FLOOR_KERNEL_RELEASE=6.1.0-56-amd64 \
+    FLOOR_KERNEL_PACKAGE=linux-image-x FLOOR_KERNEL_VERSION=1 FLOOR_KERNEL_ARCHIVE=debian-security \
+    FLOOR_KERNEL_SUITE=s FLOOR_KERNEL_SNAPSHOT=20260101T000000Z FLOOR_ARCHIVE_KEY="${1:-$key}" \
+    FLOOR_ARCHIVE_KEY_FILE="$tmp/key.asc" sh "$vm" verify-kernel
+}
+
+verify_kernel_end_to_end() {
+  archive || return 1
+  vk
+  want_rc 0 || return 1
+  has "$out" "kernel files of the package equal in the image" || return 1
+  # The committed key is not the pinned one: nothing is fetched.
+  rm -f "$fakes/calls"
+  vk 05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0
+  want_rc 2 || return 1
+  has "$err" "primary key $key" || return 1
+  [ ! -e "$fakes/calls" ] || fail_msg "fetched before the key was checked: $(cat "$fakes/calls")" || return 1
+  # A changed signed line; everything after it would still fit.
+  sed 's/^Suite: s$/Suite: t/' "$a/urls/InRelease" > "$a/bad"
+  cp "$a/bad" "$a/urls/InRelease"
+  vk
+  want_rc 2 || return 1
+  has "$err" "is not signed by the pinned key" || return 1
+  # An index that is not the signed one, with the right stanza in it.
+  archive || return 1
+  { cat "$a/Packages"; printf '\nPackage: other\nVersion: 1\n'; } | xz -c > "$a/urls/Packages.xz"
+  vk
+  want_rc 2 || return 1
+  has "$err" "does not match the signed Release" || return 1
+  # Another package with the same kernel files.
+  archive || return 1
+  printf 'more\n' > "$a/deb/empty"
+  (cd "$a/deb" && tar -cJf control.tar.xz empty && ar rc other.deb debian-binary control.tar.xz data.tar.xz) || return 1
+  cp "$a/deb/other.deb" "$a/urls/p_1_amd64.deb"
+  vk
+  want_rc 2 || return 1
+  has "$err" "does not match its Packages stanza" || return 1
+  # An image with another kernel.
+  archive || return 1
+  printf 'Kernel\n' > "$tmp/img/boot/vmlinuz-6.1.0-56-amd64"
+  vk
+  want_rc 2 || return 1
+  has "$err" "the image's kernel is not the signed package's"
 }
 
 # --- SSH, paths, seed, boot --------------------------------------------------------
@@ -571,6 +741,7 @@ boot_bound() {
   fake qemu-img
   cat > "$fakes/ssh" << EOF
 #!/bin/sh
+echo "\$*" >> "$tmp/boot/ssh.args"
 n=\$(cat "$tmp/boot/tries" 2>/dev/null || echo 0)
 n=\$((n + 1))
 echo "\$n" > "$tmp/boot/tries"
@@ -592,6 +763,14 @@ EOF
   want_rc 0 || return 1
   has "$out" "SSH up after 260 tries" || return 1
   has "$out" "the guest runs 6.1.0-56-amd64" || return 1
+  # KVM only, no network but the forward on loopback, the pinned host key.
+  grep '^qemu-system-x86_64 ' "$fakes/calls" > "$tmp/qemu.args"
+  for arg in 'accel=kvm ' 'restrict=on,' 'hostfwd=tcp:127.0.0.1:2222-:22 ' '-cpu host '; do
+    has "$tmp/qemu.args" "$arg" || return 1
+  done
+  hasnt "$tmp/qemu.args" tcg || return 1
+  has "$tmp/boot/ssh.args" '-o StrictHostKeyChecking=yes ' || return 1
+  hasnt "$tmp/boot/ssh.args" 'StrictHostKeyChecking=no' || return 1
   boot 261
   want_rc 1 || return 1
   has "$err" "no SSH after 260 tries" || return 1
@@ -682,6 +861,56 @@ bpfilter_state() {
   has "$err" "FLOOR_BPFILTER must be absent"
 }
 
+# The `bpfilter-check` step over a fake root: every result reaches its exit.
+bpfilter_check_end_to_end() {
+  b="$tmp/bf"
+  fresh() {
+    mkdir -p "$b/root/boot" "$b/root/lib/modules/6.1-x" "$b/root/sys/module"
+    [ ! -d "$b/root/sys/module/bpfilter" ] || rmdir "$b/root/sys/module/bpfilter"
+    printf '# CONFIG_BPFILTER is not set\n' > "$b/root/boot/config-6.1-x"
+    printf 'kernel/net/tls/tls.ko:\n' > "$b/root/lib/modules/6.1-x/modules.dep"
+    printf 'kernel/net/ipv4/tcp_cubic.ko\n' > "$b/root/lib/modules/6.1-x/modules.builtin"
+    printf '#!/bin/sh\necho "BONELI_PROBE errno=95"\n' > "$b/integ"
+    chmod +x "$b/integ"
+    fake uname 'echo 6.1-x'
+    fake sudo 'echo "[    0.0] Linux version 6.1-x"'
+  }
+  bf() {
+    run env PATH="$fakes:$PATH" FLOOR_ROOT="$b/root" FLOOR_EXES="/bin/true,$b/integ" FLOOR_BPFILTER=absent \
+      sh "$guest" bpfilter-check
+  }
+  fresh
+  bf
+  want_rc 0 || return 1
+  has "$out" "bpfilter absent: config, module lists" || return 1
+  refused() {
+    bf
+    [ "$rc" = 2 ] || fail_msg "$1: exit $rc" || return 1
+    has "$err" "$2"
+  }
+  fresh
+  printf 'CONFIG_BPFILTER=y\n' > "$b/root/boot/config-6.1-x"
+  refused config "the kernel has bpfilter" || return 1
+  fresh
+  mkdir "$b/root/sys/module/bpfilter"
+  refused "module before" "the kernel has bpfilter" || return 1
+  fresh
+  printf '#!/bin/sh\necho "BONELI_PROBE errno=0"\n' > "$b/integ"
+  refused call "did not give EOPNOTSUPP" || return 1
+  fresh
+  printf '#!/bin/sh\nmkdir "%s"\necho "BONELI_PROBE errno=95"\n' "$b/root/sys/module/bpfilter" > "$b/integ"
+  refused "module after" "appeared after the call" || return 1
+  fresh
+  fake sudo 'echo "[    1.0] bpfilter: Loaded bpfilter_umh pid 7"'
+  refused dmesg "dmesg names bpfilter" || return 1
+  fresh
+  fake sudo 'exit 1'
+  refused "no dmesg" "dmesg cannot be read" || return 1
+  fresh
+  fake sudo 'exit 0'
+  refused "empty dmesg" "dmesg is empty"
+}
+
 bpfilter_call_errno() {
   printf 'running 1 test\nBONELI_PROBE errno=95\n' > "$tmp/call"
   g bpfilter_call_ok "$tmp/call"
@@ -707,6 +936,8 @@ check test_count_parse
 check both_records_exit_codes
 check unprepared_runs_exactly_one_test
 check modules_are_loaded
+check host_tests_end_to_end
+check features_end_to_end
 check glibc_version_order
 check glibc_too_new_refused
 check pin_format
@@ -720,6 +951,7 @@ check inrelease_index_hash
 check packages_stanza
 check deb_members
 check kernel_files_compare
+check verify_kernel_end_to_end
 check root_partition
 check remote_value_charset
 check work_dir_charset
@@ -727,6 +959,7 @@ check seed_user_data
 check boot_bound
 check no_kvm_refuses
 check bpfilter_state
+check bpfilter_check_end_to_end
 check bpfilter_call_errno
 
 # -----------------------------------------------------------------------------

@@ -322,7 +322,20 @@ compare_trees() {
   for sub in boot "lib/modules/$3"; do
     [ -d "$1/$sub" ] || { echo "floor-vm: the package has no ./$sub" >&2; rm -f "$cmp_list"; return 1; }
   done
-  (cd "$1" && find boot "lib/modules/$3" ! -type d -print) | sort > "$cmp_list"
+  # A directory find cannot list would hide its files, so find must not
+  # fail; a pipe would lose its exit code.
+  for cmp_tree in "$1" "$2"; do
+    (cd "$cmp_tree" && find boot "lib/modules/$3" ! -type d -print) > "$cmp_list.raw" || {
+      echo "floor-vm: cannot list the kernel files under $cmp_tree" >&2
+      rm -f "$cmp_list" "$cmp_list.raw" "$cmp_list.image"
+      return 1
+    }
+    if [ "$cmp_tree" = "$1" ]; then
+      sort "$cmp_list.raw" > "$cmp_list"
+    else
+      sort "$cmp_list.raw" > "$cmp_list.image"
+    fi
+  done
   cmp_n=0
   cmp_bad=0
   while IFS= read -r p; do
@@ -354,7 +367,7 @@ compare_trees() {
   done < "$cmp_list"
   grep -qx "boot/vmlinuz-$3" "$cmp_list" || { echo "floor-vm: the package has no boot/vmlinuz-$3" >&2; cmp_bad=$((cmp_bad + 1)); }
   grep -qE '\.ko(\.(xz|zst|gz))?$' "$cmp_list" || { echo "floor-vm: the package has no module" >&2; cmp_bad=$((cmp_bad + 1)); }
-  (cd "$2" && find boot "lib/modules/$3" ! -type d -print 2>/dev/null) | sort | comm -13 "$cmp_list" - > "$cmp_list.extra"
+  comm -13 "$cmp_list" "$cmp_list.image" > "$cmp_list.extra"
   cmp_extra=$(wc -l < "$cmp_list.extra" | tr -d ' ')
   while IFS= read -r p; do
     cmp_kind=""
@@ -370,7 +383,7 @@ compare_trees() {
       cmp_bad=$((cmp_bad + 1))
     fi
   done < "$cmp_list.extra"
-  rm -f "$cmp_list" "$cmp_list.extra"
+  rm -f "$cmp_list" "$cmp_list.raw" "$cmp_list.image" "$cmp_list.extra"
   [ "$cmp_bad" = 0 ] || { echo "floor-vm: $cmp_bad findings over $cmp_n kernel files of the package" >&2; return 1; }
   echo "floor-vm: $cmp_n kernel files of the package equal in the image, $cmp_extra extra image files"
 }

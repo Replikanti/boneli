@@ -607,11 +607,8 @@ fn dev() {
         let used = (st.f_blocks - st.f_bfree) as u64 * st.f_frsize as u64;
         put("used_bytes", &used.to_string());
     }
-    let null = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/null")
-        .and_then(|mut f| f.write_all(b"discarded"));
-    put("null_errno", &code(&null));
+    put("ctty_errno", &controlling_tty().to_string());
+    device_nodes();
     put("create_errno", &code(&std::fs::write("/dev/x", b"x")));
     // SAFETY: posix_openpt takes flags; the descriptor is closed below.
     let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -621,6 +618,104 @@ fn dev() {
         put("openpt_errno", "0");
     } else {
         put("openpt_errno", &errno().to_string());
+    }
+}
+
+/// Gives this process a controlling terminal on a new pty, so that
+/// `/dev/tty` opens: a session leader gets it by opening the replica
+/// without `O_NOCTTY`. The descriptors stay open until the probe ends.
+fn controlling_tty() -> i32 {
+    // SAFETY: posix_openpt takes flags.
+    let pty = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if pty < 0 {
+        return errno();
+    }
+    // SAFETY: pty is an open pty.
+    if unsafe { libc::unlockpt(pty) } != 0 {
+        return errno();
+    }
+    let mut name = [0 as libc::c_char; 64];
+    // SAFETY: name is writable for its length.
+    let rc = unsafe { libc::ptsname_r(pty, name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        return rc;
+    }
+    // SAFETY: ptsname_r wrote a NUL-terminated path.
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 { errno() } else { 0 }
+}
+
+/// Opens and uses every device node of the minimal `/dev`, as
+/// `node:<name>:<what>=<errno>`: the opens programs make (a shell's
+/// redirection among them), a write, a read of 16 bytes, a shared writable
+/// mapping of `zero` and an update of the times.
+fn device_nodes() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let path = format!("/dev/{name}");
+        let key = |what: &str| format!("node:{name}:{what}");
+        let open = |flags: i32, read: bool, write: bool| {
+            std::fs::OpenOptions::new()
+                .read(read)
+                .write(write)
+                .custom_flags(flags | libc::O_NOCTTY)
+                .open(&path)
+        };
+        put(&key("rdonly"), &code(&open(0, true, false)));
+        put(&key("wronly"), &code(&open(0, false, true)));
+        put(&key("rdwr"), &code(&open(0, true, true)));
+        put(&key("append"), &code(&open(libc::O_APPEND, false, true)));
+        put(
+            &key("redirect"),
+            &code(&open(libc::O_CREAT | libc::O_TRUNC, false, true)),
+        );
+        // A write without a buffer of its own: File writes straight through.
+        put(
+            &key("write"),
+            &code(&open(0, false, true).and_then(|mut f| f.write(b"16 bytes, please").map(|_| ()))),
+        );
+        if name != "tty" {
+            // The terminal would wait for a line.
+            let mut buf = [0xffu8; 16];
+            let n = open(0, true, false).and_then(|mut f| f.read(&mut buf));
+            put(
+                &key("read"),
+                &match n {
+                    Ok(n) if n == 16 && buf == [0; 16] => "zeros".to_string(),
+                    Ok(n) => n.to_string(),
+                    Err(e) => format!("errno={}", e.raw_os_error().unwrap_or(-1)),
+                },
+            );
+        }
+        let c = c_path(&path);
+        // SAFETY: the path is NUL-terminated; null times mean now.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) };
+        put(&key("touch"), &libc_errno(rc).to_string());
+    }
+    let zero = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/zero")
+        .unwrap_or_else(|e| fail(3, &format!("open /dev/zero: {e}")));
+    use std::os::fd::AsRawFd;
+    // SAFETY: a new shared mapping of one page with no address hint.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            zero.as_raw_fd(),
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        put("node:zero:mmap", &errno().to_string());
+    } else {
+        // SAFETY: p is one writable page of this process.
+        unsafe { p.cast::<u8>().write_volatile(1) };
+        put("node:zero:mmap", "0");
     }
 }
 
@@ -2042,6 +2137,11 @@ fn label_xattrs() {
     use std::os::fd::AsRawFd;
     let own = input("BONELI_PROBE_FILE");
     std::fs::write(&own, b"x").unwrap_or_else(|e| fail(3, &format!("create {own}: {e}")));
+    // /dev/tty opens only with a controlling terminal.
+    let e = controlling_tty();
+    if e != 0 {
+        fail(3, &format!("controlling terminal: errno {e}"));
+    }
     let name = c"security.apparmor";
     for path in input("BONELI_PROBE_FILES").split(',') {
         let c = c_path(path);

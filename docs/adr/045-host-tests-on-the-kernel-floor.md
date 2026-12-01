@@ -6,6 +6,8 @@
 Implements #144 on the floor of ADR-044 (Linux 6.1). Closes the "read, not
 run" limit of ADR-043 D7 for the floor kernel and runs ADR-007's kernel
 rows on a kernel inside the bpfilter row's range (5.19 to 6.7).
+Amends ADR-007 D7 in one point: `Dev` binds its device nodes read-only (D7
+below).
 
 ## Context
 
@@ -95,7 +97,9 @@ STOP 1):
    files that could be loaded instead are refused: a `vmlinuz*` under
    `/boot`, a `*.ko` or compressed module under the release's directory,
    and any symlink in either (depmod walks a linked directory). The
-   pinned image has none.
+   pinned image has none. A directory that cannot be listed fails the
+   check too; the pinned image has none of those either (run on the dev
+   host).
 3. The snapshot is `snapshot.debian.org/archive/debian-security/20261116T155657Z`,
    the package's first appearance. It is permanent, while the live
    security pool keeps about 10 kernel versions (6.1.172-1 to 6.1.192-3
@@ -356,7 +360,10 @@ that can matter. The forms whose `returned_by` is `cap_inode_setxattr` or
 EPERM; a baseline that shows the skip (a set that succeeds, a removal that
 gives ENODATA) requires the same and reports `not capability-checked by
 this kernel (BPF LSM before 6.11)`; every other pair fails, above all the
-one where the host refuses and the sandbox does not.
+one where the host refuses and the sandbox does not. The skip is accepted
+below 6.11 only, by the running kernel's release (`label_outcome`): from
+6.11 on EPERM from both is required, so a later kernel that stops checking
+fails the test instead of passing as this defect.
 
 **Residual: reach.** From inside the sandbox too, files of *any* owner and
 mode in a directory bound writable. Measured on 6.1.192 on 2026-12-01 (a
@@ -370,11 +377,13 @@ set by root beforehand, inside ids 0 and 999.
 | writable `Mount::Bind` (ext4) | set and remove succeed; root's attribute was gone on the host | succeed |
 | writable `Mount::Overlay` (file in the lower directory) | EOVERFLOW from set and remove (`fs/overlayfs/copy_up.c:986`–`988`), the lower file unchanged | succeed, the lower file unchanged |
 | `Mount::Tmpfs` | a sandbox has no such file there | succeed |
-| read-only `Mount::Bind`, read-only root | EROFS (below) | EROFS |
+| read-only `Mount::Bind`, read-only root (two and three layers) | EROFS from all six calls, root's attribute unchanged | EROFS (below; one and two layers) |
 
-`setxattr`, `lsetxattr` and `removexattr` gave these on every file,
-`fsetxattr` and `fremovexattr` on every file the sandbox could open (a
-0600 file of another uid it could not). Nothing else checks:
+The read-only row is a second guest run of the same day, with the same
+owners and modes. The calls by path gave these on every file, `fsetxattr`
+and `fremovexattr` on every file the sandbox could open (a 0600 file of
+another uid it could not; `lremovexattr` was run in the read-only row
+only). Nothing else checks:
 `xattr_permission` (`fs/xattr.c:88`) refuses only read-only and immutable
 targets and inodes with an unmapped id, and leaves `security.*` to the
 security modules (`:111`); its `HAS_UNMAPPED_ID` (`:103`,
@@ -384,24 +393,62 @@ every id is mapped, not through the caller's. An earlier text of this
 section said that only files the runner owns were in reach; it was read
 from the source, not run, and it was wrong.
 
+**What a sandbox's mounts are** (read in `mount.rs`, all of it; the last
+column says what was run). A host inode is in reach only through a mount
+of the first group, or through a descriptor.
+
+| Mount | What it shows | Writable | Run |
+|---|---|---|---|
+| root, one or more layers | host inodes of the layers | no | EROFS |
+| `Bind` | host inodes | as asked | table above |
+| `Overlay` | host inodes of `lower`, the sandbox's own files in `upper` | yes | table above |
+| `Dev`: `null`, `zero`, `full`, `random`, `urandom`, `tty` | host inodes (devtmpfs) | no, since 2026-12-01 | EROFS |
+| `Proc`: `keys`, `key-users` | the host's `/dev/null` | no | EROFS |
+| `Cgroup2` | host inodes of the sandbox's cgroup | no | EROFS (`cgroup.procs`) |
+| `Dev`: `/dev` itself, `pts`, `shm`; `Tmpfs`; `Proc` | a superblock made in the sandbox's namespaces | `pts`, `shm`, `Tmpfs` and `Proc` | `Tmpfs` only |
+
+**The device nodes were writable** until 2026-12-01: every `Mount::Dev`
+bound six host nodes without the read-only flag, so on such a kernel the
+residual was in every sandbox, not only behind a writable `Bind` (found by
+the review of this PR, which measured it on 6.1.192 outside boneli-sys;
+inside the real sandbox the set succeeded on all six with the flag removed
+again, on 6.1.192). They are bound read-only now. The kernel asks a mount
+for write access only to open a file that is not a device, so their use
+is unchanged: `mounts::dev_minimal` opens each one read-only, write-only,
+read-write, appending and as a shell redirects, writes to it (ENOSPC from
+`full`), reads the first five, maps `zero` shared and writable, and uses
+`tty` on a controlling terminal. What changes is what it is for: an update
+of a node's attributes or times (`touch /dev/null`) gives EROFS.
+
+**Descriptors.** A `Stdio` descriptor of a host file carries the mount it
+was opened through: in a guest run on 6.1.192 `fsetxattr` on an inherited
+read-only descriptor of a root-owned file set `security.apparmor` where
+that mount was writable and gave EROFS where it was read-only. No
+production code passes a host file as `Stdio` today (no code outside
+boneli-sys starts a sandbox).
+
 A read-only mount does hold: `mnt_want_write` comes before every other
 check (`fs/xattr.c:634`, `:671`, `:890`, `:923`).
 `mounts::read_only_mounts_keep_security_labels`, on every leg, requires
-EROFS from all six calls through a read-only `Mount::Bind`, on a one-layer
-root and on a root of two layers, for inside ids 0 and 999, and holds the
-writable bind, overlay and tmpfs of the same run to the host's baselines.
+EROFS from all six calls through a read-only `Mount::Bind`, on the device
+nodes, the masked `/proc` files and the cgroup's `cgroup.procs`, on a
+one-layer root and on a root of two layers, for inside ids 0 and 999, and
+holds the writable bind, overlay and tmpfs of the same run to the host's
+baselines.
 A mount that is in fact writable gives 0 or ENODATA on 6.1 and EPERM on
 7.2, so it fails on both (shown by mutation: a read-only bind made
-writable in the test and in `mount.rs`, and a root without its read-only
-attribute, on 6.1.192 and 7.2.10).
+writable in the test and in `mount.rs`, a root without its read-only
+attribute and device nodes without theirs, each on 6.1.192 and 7.2.10).
 
 **Decided** (operator, 2026-12-01): the wider residual is stated, not
 enforced in boneli-sys; `Features::probe` and the syscall policy stay as
 they are. `Mount::Bind`'s `writable` says what binding a directory
 writable means, and no pod of #8 mounts a writable `Mount::Bind` (a
 requirement on #8, to be pinned by a test there). No production code builds
-one today, and ADR-042 says every writable file system of a pod is a
-tmpfs, which holds only files the sandbox made.
+one today, nor a writable `Overlay`, and ADR-042 says every writable file
+system of a pod is a tmpfs, which holds only files the sandbox made. That
+statement needs the read-only device nodes above: without them a pod's
+`/dev` was the exception.
 
 **Residual: what it means.** Two things, not one. A sandboxed process can
 take a label *away* from such a file, so a policy keyed on it no longer
@@ -521,7 +568,10 @@ socket wait, `apparmor_profile_is_narrow`, `seccomp_rows` and
   (measured: 19 s) and the VM runs on a newer runner.
 - The F4 residual (D7) on hosts with the BPF LSM before 6.11: a sandboxed
   process can set and remove `security.*` labels on files of any owner in a
-  directory bound writable. No production code binds one today.
+  directory bound writable. No production code binds one today, and the
+  device nodes, the one mount of host inodes that was writable in every
+  sandbox, are read-only now; `touch /dev/null` fails in a sandbox with
+  EROFS.
 - `KNOWN_GAPS` is unchanged; the leg uses existing ids only.
 
 ## Alternatives considered

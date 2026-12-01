@@ -3,6 +3,7 @@
 //! `NotImplemented` entry answers ENOSYS with and without the filter
 //! (`not_implemented_entries_return_enosys`).
 
+use crate::census::docker::parse_kernel;
 use crate::census::{CENSUS, Form, Probe, Verdict, entry, gated_forms};
 use crate::support::gated::{HOST_MNTNS_VAR, has};
 use crate::support::probe::{XATTR_BASELINES, XATTR_DIR_VAR};
@@ -370,6 +371,53 @@ pub fn setxattr_outcome(baseline: i32, got: i32) -> Result<CapOutcome, String> {
     xattr_outcome(0, baseline, got)
 }
 
+/// The first kernel that checks the capability again with the BPF LSM
+/// active (61df7b828204).
+const XATTR_CHECK_FIXED: (u32, u32) = (6, 11);
+
+/// `major.minor` of a kernel release such as `6.1.0-56-amd64`.
+pub fn release_version(release: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("kernel release {release:?} does not start with <major>.<minor>");
+    let (major, rest) = release.trim_end().split_once('.').ok_or_else(bad)?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (minor, end) = rest.split_at(digits);
+    if !(end.is_empty() || end.starts_with(['.', '-', '+'])) {
+        return Err(bad());
+    }
+    parse_kernel(&format!("{major}.{minor}")).map_err(|_| bad())
+}
+
+/// The running kernel's `major.minor`.
+pub fn running_kernel() -> (u32, u32) {
+    let release =
+        std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("read the kernel release");
+    release_version(&release).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`setxattr_outcome`] or [`removexattr_outcome`] on `kernel`: from 6.11 on
+/// only EPERM from both passes, whatever the host's baseline shows, so a
+/// later kernel that stops checking is not taken for the known defect.
+/// Below 6.11 a vendor may have the fix, so EPERM passes there too.
+pub fn label_outcome(
+    op: XattrOp,
+    kernel: (u32, u32),
+    baseline: i32,
+    got: i32,
+) -> Result<CapOutcome, String> {
+    let outcome = match op {
+        XattrOp::Set => setxattr_outcome(baseline, got),
+        XattrOp::Remove => removexattr_outcome(baseline, got),
+    }?;
+    if outcome == CapOutcome::Unchecked && kernel >= XATTR_CHECK_FIXED {
+        let (major, minor) = kernel;
+        return Err(format!(
+            "errno {got} here and on the host without the filter: the kernel skips the \
+             capability check, but {major}.{minor} is 6.11 or later and must not"
+        ));
+    }
+    Ok(outcome)
+}
+
 /// The host's unfiltered answers of `caps-xattr-baseline`, by
 /// [`xattr_baseline_key`].
 pub fn caps_xattr_baselines() -> std::collections::BTreeMap<String, i32> {
@@ -432,6 +480,7 @@ fn capability_gated_calls_fail() {
     // Where the host itself skips the capability check of an xattr, the
     // sandbox may show that and nothing else.
     let xattr_baselines = caps_xattr_baselines();
+    let kernel = running_kernel();
     for (key, errno) in &xattr_baselines {
         report(&format!(
             "capability_gated_calls_fail: host baseline {key} errno {errno}"
@@ -474,11 +523,8 @@ fn capability_gated_calls_fail() {
                         return classify_cap(name, form, removed_in, got, listed);
                     };
                     let baseline = xattr_baselines[&key];
-                    match xattr_op(form) {
-                        Some(XattrOp::Set) => setxattr_outcome(baseline, got),
-                        _ => removexattr_outcome(baseline, got),
-                    }
-                    .map_err(|e| format!("{at}: {e}"))
+                    let op = xattr_op(form).expect("a form with a baseline key has an operation");
+                    label_outcome(op, kernel, baseline, got).map_err(|e| format!("{at}: {e}"))
                 });
             match outcome {
                 Ok(CapOutcome::Unreachable) if FOREIGN_MOUNT_FORMS.contains(&(name, form.form)) => {
@@ -736,6 +782,45 @@ fn setxattr_cap_outcome() {
         forms_behind(XattrOp::Set),
         both_names(["setxattr", "lsetxattr", "fsetxattr", "setxattrat"], false)
     );
+}
+
+#[test]
+fn the_skip_is_accepted_below_6_11_only() {
+    let v = |s: &str| release_version(s);
+    assert_eq!(v("6.1.0-56-amd64"), Ok((6, 1)));
+    assert_eq!(v("6.10.14"), Ok((6, 10)));
+    assert_eq!(v("6.11.0"), Ok((6, 11)));
+    assert_eq!(v("6.11-rc1"), Ok((6, 11)));
+    assert_eq!(v("7.2.10-200.fc44.x86_64"), Ok((7, 2)));
+    assert_eq!(v("6.1.0-56-amd64\n"), Ok((6, 1)));
+    for bad in ["", "6", "6.", ".11", "six.one", "6.x", "-6.1", "6.1x.2"] {
+        assert!(v(bad).is_err(), "{bad:?}");
+    }
+    // (baseline, got) that shows the skip: accepted up to 6.10, refused
+    // from 6.11 on, where the kernel checks again.
+    for (op, skipped) in [(XattrOp::Set, 0), (XattrOp::Remove, libc::ENODATA)] {
+        for kernel in [(5, 19), (6, 1), (6, 10)] {
+            assert_eq!(
+                label_outcome(op, kernel, skipped, skipped),
+                Ok(CapOutcome::Unchecked),
+                "{op:?} {kernel:?}"
+            );
+        }
+        for kernel in [(6, 11), (6, 12), (7, 0), (7, 10), (10, 0)] {
+            assert!(
+                label_outcome(op, kernel, skipped, skipped).is_err(),
+                "{op:?} {kernel:?}"
+            );
+        }
+        // EPERM is right on every kernel (a vendor may have the fix).
+        for kernel in [(6, 1), (6, 10), (6, 11), (7, 2)] {
+            assert_eq!(
+                label_outcome(op, kernel, libc::EPERM, libc::EPERM),
+                Ok(CapOutcome::Refused)
+            );
+            assert!(label_outcome(op, kernel, libc::EPERM, skipped).is_err());
+        }
+    }
 }
 
 #[test]
