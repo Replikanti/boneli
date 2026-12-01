@@ -1995,17 +1995,27 @@ fn ended_service_keeps_its_record() {
             ends: vec![(String::from("serve"), vec![])],
             ..program("end-other", 0)
         },
+        Program {
+            ends: vec![(String::from("absent"), vec![String::from("a")])],
+            ..program("end-absent", 0)
+        },
+        with_arg(program("idle", 0), "a"),
     ]);
     let mut spec = w.spec.clone();
     spec.containers.push(w.container.clone());
     let id = adapter.create(&spec).expect("created");
-    let service = command_with("serve", "a");
-    adapter.start(&id, &service).expect("started");
+    // Two services of one container with the same arguments: only the
+    // program tells them apart.
+    for service in ["idle", "serve"] {
+        adapter
+            .start(&id, &command_with(service, "a"))
+            .expect("started");
+    }
     let in_db = Command {
         container: w.container.name.clone(),
         ..command("end")
     };
-    for misses in [&command("end-other"), &in_db] {
+    for misses in [&command("end-other"), &command("end-absent"), &in_db] {
         adapter.exec(&id, misses, &w.limits).expect("ran");
     }
     assert!(adapter.exec(&id, &command("end"), &w.limits).is_ok());
@@ -2016,11 +2026,18 @@ fn ended_service_keeps_its_record() {
     )));
     assert_eq!(
         adapter.service_refusals(&id),
-        Ok(vec![ServiceRefusals {
-            container: app(),
-            program: String::from("serve"),
-            refusals: refusals(refusal()),
-        }])
+        Ok(vec![
+            ServiceRefusals {
+                container: app(),
+                program: String::from("idle"),
+                refusals: Refusals::none(),
+            },
+            ServiceRefusals {
+                container: app(),
+                program: String::from("serve"),
+                refusals: refusals(refusal()),
+            },
+        ])
     );
     assert_eq!(adapter.destroy(&id), Ok(()));
 }
