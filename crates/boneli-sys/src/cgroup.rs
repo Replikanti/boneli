@@ -1630,6 +1630,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "host: cgroup v2 delegation (cpu)"]
+    fn cpu_lift_precedes_the_wait() {
+        // The CPU quota holds killed tasks back, so destroy lifts it before
+        // it waits for them (#151). Errors are collected in the order of
+        // the steps, so both steps are made to fail: cpu.max by a period
+        // the kernel refuses, the wait by a cgroup.events descriptor that
+        // cannot be read. No time is involved.
+        let _host = crate::test_guard::host_lock();
+        let mut cg = crate::test_guard::sandbox_cgroup("lift-order");
+        cg.cpu_period_us = 0;
+        cg.events = Some(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/null")
+                .expect("open /dev/null write-only")
+                .into(),
+        );
+        let path = cg.path().to_path_buf();
+        let result = cg.destroy();
+        let _ = std::fs::remove_dir(&path);
+        match result {
+            Err(Error::CgroupTeardown {
+                path: p,
+                removed: true,
+                errors,
+            }) => {
+                assert_eq!(p, path);
+                assert!(
+                    matches!(
+                        errors.as_slice(),
+                        [
+                            Error::CgroupFile {
+                                file: "cpu.max",
+                                errno: libc::EINVAL
+                            },
+                            Error::CgroupFile {
+                                file: "cgroup.events",
+                                errno: libc::EBADF
+                            }
+                        ]
+                    ),
+                    "{errors:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     #[ignore = "host: cgroup v2 delegation"]
     fn failed_kill_keeps_limits() {
         // Review round 3 of PR 3: when cgroup.kill cannot be written, the

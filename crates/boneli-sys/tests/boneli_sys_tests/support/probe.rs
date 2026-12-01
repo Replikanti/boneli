@@ -841,9 +841,21 @@ fn cpu_stat() -> (u64, u64) {
     (get("usage_usec"), get("nr_throttled"))
 }
 
+/// The name of `spin`'s threads, at most 15 bytes. A thread takes it as its
+/// first act (it inherits its parent's name at the clone), so a thread of
+/// this name is spinning or about to.
+pub const SPINNER: &str = "boneli-spinner";
+
 /// Spins on `BONELI_PROBE_THREADS` threads for `BONELI_PROBE_MS` of wall
 /// time and prints the cpu.stat deltas over the spin.
 fn spin() {
+    // A killed test binary must not leave the spin behind. The parent is
+    // the test's thread, which outlives the probe in a run that is not
+    // killed; the signal crosses the sandbox's PID namespace.
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        fail(3, "prctl(PR_SET_PDEATHSIG)");
+    }
     let ms: u64 = input("BONELI_PROBE_MS")
         .parse()
         .unwrap_or_else(|_| fail(2, "BONELI_PROBE_MS is not a number"));
@@ -855,13 +867,16 @@ fn spin() {
     let until = std::time::Duration::from_millis(ms);
     let spinners: Vec<_> = (0..threads)
         .map(|_| {
-            std::thread::spawn(move || {
-                let mut n = 0u64;
-                while start.elapsed() < until {
-                    n = std::hint::black_box(n.wrapping_add(1));
-                }
-                n
-            })
+            std::thread::Builder::new()
+                .name(SPINNER.to_string())
+                .spawn(move || {
+                    let mut n = 0u64;
+                    while start.elapsed() < until {
+                        n = std::hint::black_box(n.wrapping_add(1));
+                    }
+                    n
+                })
+                .unwrap_or_else(|e| fail(3, &format!("start a spinner: {e}")))
         })
         .collect();
     for s in spinners {
