@@ -361,7 +361,7 @@ fn http_error(e: boneli_http::Error) -> CrlFetchError {
 mod tests {
     use super::*;
 
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::sync::Arc;
     use std::thread;
 
@@ -753,44 +753,273 @@ mod tests {
         );
     }
 
-    /// The lookup of a point's or responder's host counts inside the
-    /// fetch's deadline (ADR-022): against a name server that never
-    /// answers, both fetches end at the 300 ms deadline with `TimedOut`,
-    /// never `Unreachable`, and not at the resolver's 10 s try timeout.
-    #[test]
-    fn stalled_resolver_times_out_at_the_deadline() {
-        // Bound and never read: every query waits in its queue.
-        let stalled = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    /// How far past its deadline a stalled fetch may return, in its own
+    /// time ([`OwnTime`]), before the attempt counts as late. Only a clock
+    /// sees a wait that lasts too long. One rounded up to whole seconds is
+    /// late by 700, 400, 800 and 600 ms at the first four budgets: below
+    /// the least of them, the bound counts all four.
+    ///
+    /// `LATE`, `too_late`, `OwnTime`, `own_time`, `run_delay` and
+    /// `parse_run_delay` are copies of those in `tests/resolve.rs`, and
+    /// `until_conclusive` of the one in `tests/common/mod.rs`: a unit test
+    /// cannot reach an integration test's helpers, and this test drives
+    /// the crate-private `HttpSource`, which an integration test cannot.
+    const LATE: Duration = Duration::from_millis(350);
+
+    /// The first budget of [`until_conclusive`] and how many attempts it
+    /// makes, each with twice the budget of the one before: 300 ms to
+    /// 9.6 s. A try is the budget plus 1 s, so the last one, 10.6 s, stays
+    /// below the resolver's 30 s maximum (`DNS_MAX_TRY_TIMEOUT`).
+    const FIRST_BUDGET: Duration = Duration::from_millis(300);
+    const ATTEMPTS: u32 = 6;
+
+    /// Records an attempt whose own time is `LATE` or more past `budget`.
+    /// The fourth such attempt fails the test, the earlier ones are
+    /// repeated: on a kernel that does not count run delays, own time is
+    /// the plain clock, and a starved host can wake the thread seconds
+    /// late, but not in every attempt.
+    fn too_late(late: &mut u32, budget: Duration, own: Duration) -> bool {
+        if own < budget + LATE {
+            return false;
+        }
+        *late += 1;
+        assert!(*late < 4, "the lookup outlived its deadline: {own:?}");
+        true
+    }
+
+    /// Times a fetch with and without what this thread spent runnable but
+    /// not running (its run delay), which on a starved host can be seconds
+    /// and says nothing about the fetch. A wait in the kernel is a sleep,
+    /// which the run delay never counts, so a wait that lasts too long
+    /// stays in the own time. The weak spot: a run delay before the
+    /// deadline, which ends no later for it, is subtracted too, so on a
+    /// starved host it can hide such a wait. A host with CPU to spare has
+    /// no run delay to hide it.
+    struct OwnTime {
+        start: Instant,
+        queued: Option<Duration>,
+    }
+
+    impl OwnTime {
+        fn start() -> OwnTime {
+            let queued = run_delay();
+            OwnTime {
+                start: Instant::now(),
+                queued,
+            }
+        }
+
+        /// The time since the start, and that time less this thread's run
+        /// delay.
+        fn stop(self) -> (Duration, Duration) {
+            let elapsed = self.start.elapsed();
+            (elapsed, own_time(elapsed, self.queued, run_delay()))
+        }
+    }
+
+    /// `elapsed` less the run delay between the two readings; all of it
+    /// when either is missing.
+    fn own_time(elapsed: Duration, before: Option<Duration>, after: Option<Duration>) -> Duration {
+        match (before, after) {
+            (Some(before), Some(after)) => elapsed.saturating_sub(after.saturating_sub(before)),
+            _ => elapsed,
+        }
+    }
+
+    /// How long this thread has waited on a run queue so far; `None` where
+    /// the kernel does not say.
+    fn run_delay() -> Option<Duration> {
+        parse_run_delay(&std::fs::read_to_string("/proc/thread-self/schedstat").ok()?)
+    }
+
+    /// The second field of a schedstat line, in nanoseconds. A kernel that
+    /// does not count run delays prints 0 there.
+    fn parse_run_delay(text: &str) -> Option<Duration> {
+        let ns = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        Some(Duration::from_nanos(ns))
+    }
+
+    /// Runs `attempt`, the test of a fetch under a deadline `budget` from
+    /// now, until it returns true: the lookup began before the deadline,
+    /// so what the attempt asserted is about the cut. On a loaded host the
+    /// thread can be scheduled only after the deadline; such an attempt
+    /// returns false and is repeated with twice the budget, never passed.
+    /// An attempt makes its assertions before it returns false.
+    fn until_conclusive(mut attempt: impl FnMut(Duration) -> bool) {
+        let mut budget = FIRST_BUDGET;
+        for _ in 1..ATTEMPTS {
+            if attempt(budget) {
+                return;
+            }
+            budget *= 2;
+        }
+        assert!(
+            attempt(budget),
+            "the operation never began before its deadline, the last {budget:?} away"
+        );
+    }
+
+    /// A name server that never answers: a bound UDP socket nobody reads,
+    /// so every query waits in its receive queue until [`take`] counts it.
+    /// No thread runs, so the count is what the kernel delivered.
+    fn stalled() -> UdpSocket {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        socket.set_nonblocking(true).expect("nonblocking");
+        socket
+    }
+
+    /// The queries that arrived at `server` since the last call, removed
+    /// from its queue. Delivery over loopback is done when `send` returns,
+    /// so a query sent before a fetch returned is counted by a call after
+    /// it.
+    fn take(server: &UdpSocket) -> usize {
+        let mut buf = [0u8; 1024];
+        let mut count = 0;
+        loop {
+            match server.recv(&mut buf) {
+                Ok(_) => count += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return count,
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+    }
+
+    /// A source whose resolver asks `server` only, two rounds of
+    /// `try_timeout`.
+    fn stalled_source(server: &UdpSocket, try_timeout: Duration) -> HttpSource {
         let resolver = crate::Resolver::fixed(
-            crate::ResolverConfig::new(
-                vec![stalled.local_addr().expect("addr")],
-                Duration::from_secs(10),
-                2,
-            )
-            .expect("config"),
+            crate::ResolverConfig::new(vec![server.local_addr().expect("addr")], try_timeout, 2)
+                .expect("config"),
         );
         let tls = TlsConfig::new(crl_roots())
             .expect("config")
             .with_resolver(resolver);
-        let source = HttpSource::new(tls.without_revocation());
+        HttpSource::new(tls.without_revocation())
+    }
+
+    /// Runs `fetch` against `server` until an attempt is conclusive (see
+    /// [`until_conclusive`]). A try is 1 s longer than the deadline, so a
+    /// lookup cut there sends one try, an A and an AAAA query, however
+    /// slow the host; one that ran on to its second try sends 4. An
+    /// attempt that sent none was cut before its lookup began.
+    fn stalled_fetch(
+        what: &str,
+        server: &UdpSocket,
+        fetch: impl Fn(&HttpSource, Instant) -> Result<Vec<u8>, CrlFetchError>,
+    ) {
+        let mut late = 0;
+        until_conclusive(|budget| {
+            let source = stalled_source(server, budget + Duration::from_secs(1));
+            take(server);
+            let clock = OwnTime::start();
+            let result = fetch(&source, clock.start + budget);
+            let (elapsed, own) = clock.stop();
+            assert_eq!(result, Err(CrlFetchError::TimedOut), "{what}");
+            assert!(elapsed >= budget, "{what}: {elapsed:?}");
+            let sent = take(server);
+            if sent == 0 {
+                return false;
+            }
+            assert_eq!(sent, 2, "{what}");
+            !too_late(&mut late, budget, own)
+        });
+    }
+
+    /// The lookup of a point's or responder's host counts inside the
+    /// fetch's deadline (ADR-022): against a name server that never
+    /// answers, both fetches end at their deadline with `TimedOut`, never
+    /// `Unreachable`, with the lookup cut in its first try, and not 350 ms
+    /// or more after the deadline in the thread's own time.
+    #[test]
+    fn stalled_resolver_times_out_at_the_deadline() {
+        let server = stalled();
         let point = CrlUrl::parse("http://crl.boneli.test/ca.crl").expect("URL");
-        let start = Instant::now();
-        let result = crl(&source, &point, start + Duration::from_millis(300));
-        let elapsed = start.elapsed();
-        assert_eq!(result, Err(CrlFetchError::TimedOut));
-        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        stalled_fetch("CRL", &server, |source, deadline| {
+            crl(source, &point, deadline)
+        });
         let responder = CrlUrl::parse("http://ocsp.boneli.test/").expect("URL");
-        let start = Instant::now();
-        let result = ocsp(
-            &source,
-            &responder,
-            b"request",
-            start + Duration::from_millis(300),
+        stalled_fetch("OCSP", &server, |source, deadline| {
+            ocsp(source, &responder, b"request", deadline)
+        });
+    }
+
+    /// A fetch whose deadline passed before it began ends `TimedOut` and
+    /// sends no query, so an attempt of `stalled_fetch` that counted none
+    /// is no evidence of the cut and is repeated, never passed.
+    #[test]
+    fn expired_deadline_sends_no_query_to_a_stalled_resolver() {
+        let server = stalled();
+        let source = stalled_source(&server, Duration::from_secs(1));
+        let point = CrlUrl::parse("http://crl.boneli.test/ca.crl").expect("URL");
+        assert_eq!(
+            crl(&source, &point, Instant::now()),
+            Err(CrlFetchError::TimedOut)
         );
-        let elapsed = start.elapsed();
-        assert_eq!(result, Err(CrlFetchError::TimedOut));
-        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        let responder = CrlUrl::parse("http://ocsp.boneli.test/").expect("URL");
+        assert_eq!(
+            ocsp(&source, &responder, b"request", Instant::now()),
+            Err(CrlFetchError::TimedOut)
+        );
+        assert_eq!(take(&server), 0);
+    }
+
+    #[test]
+    fn own_time_is_elapsed_where_the_run_delay_is_unknown() {
+        let ms = Duration::from_millis;
+        assert_eq!(parse_run_delay("5 2000000 7\n"), Some(ms(2)));
+        assert_eq!(parse_run_delay("0 0 0\n"), Some(ms(0)));
+        for bad in ["", "\n", "5", "5 x 7", "5 -1 7", "5 18446744073709551616 7"] {
+            assert_eq!(parse_run_delay(bad), None, "{bad:?}");
+        }
+        assert_eq!(own_time(ms(300), Some(ms(50)), Some(ms(150))), ms(200));
+        assert_eq!(own_time(ms(300), Some(ms(0)), Some(ms(0))), ms(300));
+        // A missing reading at either end, and one that went backwards.
+        assert_eq!(own_time(ms(300), None, Some(ms(150))), ms(300));
+        assert_eq!(own_time(ms(300), Some(ms(50)), None), ms(300));
+        assert_eq!(own_time(ms(300), Some(ms(150)), Some(ms(50))), ms(300));
+        // A run delay outside the timed span leaves nothing, not less.
+        assert_eq!(own_time(ms(300), Some(ms(0)), Some(ms(301))), ms(0));
+    }
+
+    /// At a 300 ms budget, 649 ms of own time is on time and 650 ms late;
+    /// three late attempts are repeated, the fourth fails.
+    #[test]
+    #[should_panic(expected = "outlived its deadline")]
+    fn late_bound_is_350_ms_and_fails_on_the_fourth_attempt() {
+        let ms = Duration::from_millis;
+        let mut late = 0;
+        assert!(!too_late(&mut late, ms(300), ms(649)));
+        assert_eq!(late, 0);
+        for n in 1..=3 {
+            assert!(too_late(&mut late, ms(300), ms(650)));
+            assert_eq!(late, n);
+        }
+        too_late(&mut late, ms(300), ms(650));
+    }
+
+    /// Six attempts, from 300 ms doubling to 9.6 s; the first conclusive
+    /// one ends the run, and six inconclusive ones fail it.
+    #[test]
+    fn until_conclusive_doubles_from_300_ms_to_9_6_s() {
+        let ms = Duration::from_millis;
+        let mut seen = Vec::new();
+        until_conclusive(|budget| {
+            seen.push(budget);
+            budget == ms(1200)
+        });
+        assert_eq!(seen, [ms(300), ms(600), ms(1200)]);
+        let mut seen = Vec::new();
+        let never = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            until_conclusive(|budget| {
+                seen.push(budget);
+                false
+            });
+        }));
+        assert!(never.is_err());
+        assert_eq!(
+            seen,
+            [ms(300), ms(600), ms(1200), ms(2400), ms(4800), ms(9600)]
+        );
     }
 
     #[test]

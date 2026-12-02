@@ -1681,6 +1681,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the budget, and a lookup that returns 350 ms or more past its deadline
   in four attempts fails, not counting what its thread spent waiting for
   a CPU.
+- `boneli-https` tests (#175): `stalled_resolver_times_out_at_the_deadline`
+  no longer fails on a loaded host. It counts the queries in the kernel's
+  queue and bounds the late return in the thread's own time instead of a
+  1 s wall-clock check: for the CRL and for the OCSP fetch, an attempt in
+  which no query began is repeated with twice the budget, and a fetch
+  that returns 350 ms or more past its deadline in four attempts fails.
 - `boneli-https` tests (#161): four request-deadline tests
   (`crl_lookup_stops_at_the_request_deadline`,
   `ocsp_lookup_stops_at_the_request_deadline`,
