@@ -333,6 +333,21 @@ impl Entry<'_> {
         }
     }
 
+    /// Fails the test if a `spawn` would get a writable overlay; an exec
+    /// joined to an anchor may (see [`Case::plain`]).
+    fn assert_no_writable_overlay(&self, label: &str) {
+        if let Entry::Spawn(case, ..) = self {
+            let root = case.spawn_root();
+            assert!(
+                !root
+                    .mounts
+                    .iter()
+                    .any(|m| matches!(m, Mount::Overlay { .. })),
+                "{label}: the spawn's root holds a writable overlay"
+            );
+        }
+    }
+
     /// This test binary as a probe; `program` is where it is expected.
     fn probe(&self, program: &str, action: &str) -> Result<support::Probe, Error> {
         let (out_r, out_w) = pipe();
@@ -414,6 +429,8 @@ fn a_program_is_never_the_runners_binary() {
     let before = host_file(&exe);
     let mut failures = Vec::new();
     every_entry(false, &mut |label, entry| {
+        // Every spawn here fails after the mounts (see Case::plain).
+        entry.assert_no_writable_overlay(label);
         for way in WAYS {
             match entry.probe(way, "own-exe") {
                 Err(Error::Setup {
@@ -603,6 +620,14 @@ fn the_spawn_fails_closed_at_every_call() {
     let _runs = support::shared();
     // Every spawn here fails after the mounts (see Case::plain).
     let case = Case::plain(Kind::Bind);
+    assert!(
+        !case
+            .spawn_root()
+            .mounts
+            .iter()
+            .any(|m| matches!(m, Mount::Overlay { .. })),
+        "the spawn's root holds a writable overlay"
+    );
     let pod_case = Case::new(Kind::Bind);
     let pod_cg = cgroup::sandbox("exec-domain");
     let pod = pod_case.anchor(0, &pod_cg);

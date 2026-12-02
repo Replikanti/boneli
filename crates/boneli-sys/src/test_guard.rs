@@ -240,6 +240,13 @@ pub fn before_overlay(step: crate::Step) -> bool {
     at(step) <= at(crate::Step::Overlay)
 }
 
+/// Whether `root` holds a writable overlay.
+pub fn has_writable_overlay(root: &crate::Root) -> bool {
+    root.mounts
+        .iter()
+        .any(|m| matches!(m, crate::Mount::Overlay { .. }))
+}
+
 impl Drop for UnitRoot {
     fn drop(&mut self) {
         remove_tree(&self.dir);

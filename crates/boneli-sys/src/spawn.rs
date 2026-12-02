@@ -1154,6 +1154,13 @@ mod tests {
             } else {
                 &plain
             };
+            // The root that reaches this step holds no writable overlay.
+            if !crate::test_guard::before_overlay(step) {
+                assert!(
+                    !crate::test_guard::has_writable_overlay(&unit.root),
+                    "{step:?}: a writable overlay"
+                );
+            }
             let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
             match spawn_inner(&s, Fault::Fail(step), &mut pid) {
                 Err(Error::Setup {

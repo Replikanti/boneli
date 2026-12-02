@@ -1603,7 +1603,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   back by other tests).
 - `boneli-sys` host tests (#165): the buffered write tests judge the
   statistics keeper by the ticks of a witness thread on its schedule, its
-  largest gap left out, instead of by wall time, which a starved host gives
+  largest gap left out once 50 other ticks remain, instead of by wall time, which a starved host gives
   to neither; so does their wait for its next read (200 ticks, at most
   120 s, instead of 1 s).
 - `boneli-sys` unit tests (#165): tests that wait for the end of the report

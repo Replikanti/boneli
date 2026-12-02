@@ -2067,7 +2067,8 @@ code.
   8.39 % late reads while the skipping mutant shows 24-29 %. Since #165
   the buffered tests ask for one keeper read per 10 ticks of a witness
   thread that waits P\* and counts, the ticks in the keeper's largest gap
-  left out, instead of one per 10 × P\* of wall time, and wait for the keeper's next read until the witness ticked 200
+  left out once 50 others remain (the least at which a keeper at 20 × P\*
+  still fails in every phase), instead of one per 10 × P\* of wall time, and wait for the keeper's next read until the witness ticked 200
   times instead of 1 s, because a starved host wakes neither thread once
   per 5 ms; a witness that did not tick in the loop is the verdict
   `NoWitness`, before `KeeperIdle`.

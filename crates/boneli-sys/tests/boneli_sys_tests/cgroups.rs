@@ -1049,22 +1049,42 @@ enum BufferedHold {
 }
 
 /// The least reads a keeper must have done while the witness counted `w`:
-/// one per 10 ticks, its own largest gap left out, at least one. A tenth of
-/// what it should read: a keeper that reads at all reads about as often as
-/// the witness ticks, one at 20 periods showed 0.05 of it (measured, #165).
+/// one per 10 ticks, at least one. A tenth of what it should read: a keeper
+/// that reads at all reads about as often as the witness ticks, one at 20
+/// periods (K20) showed 0.05 of it (measured, #165).
 ///
-/// The largest gap is left out because nothing pairs the two threads: on a
+/// The keeper's largest gap is left out when the ticks outside it are at
+/// least [`GAP_LEFT_OUT_FROM`], because nothing pairs the two threads: on a
 /// host that starves single threads an honest keeper paused 17.7 s of a
-/// 49.7 s loop and read 0.31 times per tick over it (measured, #165; that it
-/// had no CPU is inferred). One such pause says nothing about the keeper's
-/// schedule; that the keeper did not stop in it is [`keeper_stopped`]'s, and
-/// a pause that matters shows as an OOM kill. So one pause of any length is
-/// not judged here, and a keeper starved in two long pauses could still read
-/// too little. At 20 periods the largest gap is about 20 ticks, so that
-/// keeper stays seen.
+/// 49.7 s loop (measured, #165; that it had no CPU is inferred). Such a
+/// pause says nothing about the keeper's schedule; that the keeper did not
+/// stop in it is [`keeper_stopped`]'s, and a pause that matters shows as an
+/// OOM kill. Below that the whole span is judged, so one long pause over
+/// most of a short span can fail an honest keeper (none of the 65 Held loops
+/// measured for #165 would have; the span was 3 to 634 ticks).
 fn keeper_need(w: WitnessCount) -> u64 {
-    (w.ticks.saturating_sub(w.silent) / 10).max(1)
+    let rest = w.ticks.saturating_sub(w.silent);
+    let judged = if rest >= GAP_LEFT_OUT_FROM {
+        rest
+    } else {
+        w.ticks
+    };
+    (judged / 10).max(1)
 }
+
+/// From how many ticks outside the keeper's largest gap that gap is left
+/// out: the least at which leaving it out still fails K20 (one read per 20
+/// ticks) in every phase. Over T ticks such a keeper reads at most
+/// ⌊T/20⌋ + 1 times and its largest gap holds at most 19 ticks, so with R
+/// ticks outside it T ≤ R + 19, and it fails where ⌊(R + 19)/20⌋ + 1 <
+/// ⌊R/10⌋. That holds for R = 40 to 44 and for every R from 50 on, not for
+/// 45 to 49 (at 49: 4 reads, need 4), so 50. A slower keeper has a longer
+/// gap; it is then judged on the whole span or, outside it, on at least 50
+/// ticks, where it needs 5 reads and has at most ⌊(50 + gap)/n⌋ + 1.
+/// Whether K20 is seen at all depends on the span, not on this: judged whole
+/// it fails in every phase from 30 ticks on (⌊T/20⌋ + 1 < ⌊T/10⌋), and a
+/// fast host's floor test loop can be shorter (11 to 39 ticks, measured).
+const GAP_LEFT_OUT_FROM: u64 = 50;
 
 /// The keeper's reads from before the spawn to the loop's end, and the
 /// least it must have done ([`keeper_need`]). Without a tick the need is 1
@@ -1235,7 +1255,7 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
             };
             format!(
                 "{killed}: {done} reads in the run's {} ms (need {need}, one per 10 witness \
-                 ticks outside its largest gap, of {}), largest gap {:?} (bound {:?}), next read after the run {}; \
+                 ticks ({}), the largest gap left out from 50 others), largest gap {:?} (bound {:?}), next read after the run {}; \
                  suspect the keeper first (ADR-007 D8)",
                 f.run_ms,
                 witness_text(Some(f.witness_run)),
@@ -1249,7 +1269,7 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
             format!(
                 "the buffered writer was OOM-killed (memory.events oom_kill {}) although the \
                  statistics keeper read {done} times in the run's {} ms (need {need}, one per 10 \
-                 witness ticks outside its largest gap, of {}), largest gap {:?}: dirty throttling did not slow it in time, so a read of memory.stat \
+                 witness ticks ({}), the largest gap left out from 50 others), largest gap {:?}: dirty throttling did not slow it in time, so a read of memory.stat \
                  may no longer flush the statistics (ADR-007 D8)",
                 f.oom_kill,
                 f.run_ms,
@@ -1278,8 +1298,8 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
             let (done, need) = keeper_reads(f);
             format!(
                 "the statistics keeper read {done} times during the loop, under the {need} \
-                 (one per 10 witness ticks outside its largest gap, of {}): it ran but did not \
-                 read",
+                 (one per 10 witness ticks ({}), the largest gap left out from 50 others): it ran \
+                 but did not read",
                 witness_text(f.witness_loop)
             )
         }
@@ -1381,15 +1401,18 @@ fn buffered_verdicts() {
     assert_eq!(judge(15_100, 203, 213, 0), BufferedHold::Held);
     // One starved thread (#165, review run 1). A pause of 17.7 s in a loop
     // of 49.7 s (reads and ticks measured, the pause's ticks computed from
-    // the mean). A pause over most of a 16 s loop and open at its end: 6
-    // reads before it (computed) are few for all 78 ticks, not for the 13
-    // outside it. With a pause over half of 148 ticks 7 of 70 is enough, 6
-    // is not.
+    // the mean): 142 ticks outside it, so it is left out.
     assert_eq!(judge(49_700, 68, 220, 78), BufferedHold::Held);
-    assert_eq!(judge(16_000, 6, 78, 65), BufferedHold::Held);
-    assert_eq!(judge(16_000, 6, 78, 0), BufferedHold::KeeperIdle);
-    assert_eq!(judge(16_000, 7, 148, 78), BufferedHold::Held);
-    assert_eq!(judge(16_000, 6, 148, 78), BufferedHold::KeeperIdle);
+    // The gap is left out from 50 ticks outside it on, not from 49: then
+    // the whole span is judged.
+    assert_eq!(judge(16_000, 5, 128, 78), BufferedHold::Held);
+    assert_eq!(judge(16_000, 4, 128, 78), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 5, 127, 78), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 12, 127, 78), BufferedHold::Held);
+    // The known limit: a pause over most of a short span is judged with it
+    // (6 reads before a pause of 65 of 78 ticks, computed).
+    assert_eq!(judge(16_000, 6, 78, 65), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 7, 78, 65), BufferedHold::Held);
     // A keeper at 20 periods (reads and ticks measured, #165, on the floor
     // test of the time, which had an io.max, and on the test without one;
     // its gap is 20 ticks).
@@ -1733,10 +1756,14 @@ fn keeper_need_follows_the_witness() {
         (10, 0, 1),
         (19, 0, 1),
         (20, 0, 2),
-        (20, 1, 1),
+        (20, 1, 2),
+        (69, 19, 5),
+        (69, 20, 6),
         (2662, 0, 266),
         (2662, 662, 200),
-        (2662, 2662, 1),
+        (2662, 2612, 5),
+        (2662, 2613, 266),
+        (2662, 2662, 266),
         (u64::MAX, 0, u64::MAX / 10),
         (1, u64::MAX, 1),
     ] {
@@ -1876,6 +1903,68 @@ fn witness_stops_on_drop() {
     assert_eq!(Arc::strong_count(&state), 1, "the thread is gone");
 }
 
+/// What a keeper that reads once per `n` ticks shows over `span` ticks when
+/// its first read in the span comes at tick `phase` (0-based): its reads
+/// and the witness's count, as the test takes them.
+fn slow_keeper(n: u64, span: u64, phase: u64) -> (u64, WitnessCount) {
+    let mut w = WitnessState::default();
+    // The keeper read before the span, as it does before the spawn.
+    let mut reads = 100;
+    w.tick(reads);
+    let first = w.count.ticks;
+    let mut done = 0;
+    for t in 0..span {
+        if t % n == phase {
+            reads += 1;
+            done += 1;
+        }
+        w.tick(reads);
+    }
+    (done, w.count.since(first))
+}
+
+#[test]
+fn slow_keepers_fail_in_every_phase() {
+    // K20, the plan's mutant, fails at the 6.1 floor's span (69 ticks), at
+    // every span from 30 ticks on, and in every phase; so do keepers 50 and
+    // 200 times too slow at 20 ticks and more.
+    for (n, from) in [(20, 30), (50, 20), (200, 20)] {
+        for span in (from..=700).chain([69, 228]) {
+            for phase in 0..n {
+                let (done, w) = slow_keeper(n, span, phase);
+                assert!(
+                    done < keeper_need(w),
+                    "K{n} over {span} ticks, phase {phase}: {done} reads, {w:?}, need {}",
+                    keeper_need(w)
+                );
+            }
+        }
+    }
+    // Below 30 ticks K20 can pass in some phase, with or without the gap
+    // left out: the rule of a tenth cannot see it there.
+    let passes = |span| {
+        (0..20).any(|p| {
+            let (done, w) = slow_keeper(20, span, p);
+            done >= keeper_need(w)
+        })
+    };
+    assert!(passes(29));
+    // With the gap always left out, K20 passed the floor test on an idle
+    // host at 39 ticks with 2 reads (review run 2 of PR 168, measured); in
+    // the same phases it fails now.
+    let always = |w: WitnessCount| (w.ticks.saturating_sub(w.silent) / 10).max(1);
+    let phases = |need: &dyn Fn(WitnessCount) -> u64| {
+        (0..20)
+            .filter(|&p| {
+                let (done, w) = slow_keeper(20, 39, p);
+                done >= need(w)
+            })
+            .count()
+    };
+    assert!(phases(&always) > 0);
+    assert_eq!(phases(&keeper_need), 0);
+}
+
 /// The keeper's largest gap in ticks: the longest run of wake-ups without a
 /// new read, the open one included, and the span's start cut off the ticks
 /// only.
@@ -2009,7 +2098,7 @@ fn buffered_failure_messages() {
         (
             BufferedHold::KeeperIdle,
             &idle,
-            "the statistics keeper read 0 times during the loop, under the 266 (one per 10 witness ticks outside its largest gap, of 2662 (0 in the keeper's largest gap))",
+            "the statistics keeper read 0 times during the loop, under the 266 (one per 10 witness ticks (2662 (0 in the keeper's largest gap)), the largest gap left out from 50 others)",
         ),
     ];
     for (v, facts, prefix) in cases {
@@ -2067,14 +2156,14 @@ fn buffered_failure_messages() {
     assert_eq!(buffered_verdict(&oom), BufferedHold::OomKilled);
     assert!(
         m.contains(&format!(
-            "read {reads} times in the run's 470 ms (need 9, one per 10 witness ticks outside its largest gap, of 94 (0 in"
+            "read {reads} times in the run's 470 ms (need 9, one per 10 witness ticks (94 (0 in"
         )),
         "{m}"
     );
     // A stopped or stalled keeper's message names the witness too.
     let s = buffered_failure(BufferedHold::KeeperStalled, &stalled);
     assert!(
-        s.contains("(need 9, one per 10 witness ticks outside its largest gap, of 94 (0 in"),
+        s.contains("(need 9, one per 10 witness ticks (94 (0 in"),
         "{s}"
     );
     assert!(
