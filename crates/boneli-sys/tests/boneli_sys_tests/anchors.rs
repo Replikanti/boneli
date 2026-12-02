@@ -82,6 +82,15 @@ fn exec_spec(program: &str, args: &[&str], env: &[(&str, &str)]) -> ExecSpec {
     }
 }
 
+/// The standard descriptors of a service whose output nothing reads.
+fn null_stdio() -> Stdio {
+    Stdio {
+        stdin: dev_null(),
+        stdout: dev_null(),
+        stderr: dev_null(),
+    }
+}
+
 fn read_all(fd: OwnedFd) -> String {
     let mut buf = Vec::new();
     File::from(fd)
@@ -571,10 +580,10 @@ fn exited_sees_exec_and_anchor() {
     let cg = cgroup::sandbox("anchor-exited");
     let anchor = pod(&fixture, &cg, "exited", Vec::new());
     let mut service = anchor
-        .start(&exec_spec("/bin/sleep", &["600"], &[]))
+        .exec(&exec_spec("/bin/sleep", &["600"], &[]), null_stdio())
         .expect("start a service");
     let mut short = anchor
-        .start(&exec_spec("/bin/sh", &["-c", "exit 5"], &[]))
+        .exec(&exec_spec("/bin/sh", &["-c", "exit 5"], &[]), null_stdio())
         .expect("start a service that ends");
     await_exited("the short service", || short.exited().expect("poll"));
     assert_eq!(short.wait().expect("reap it"), ExitStatus::Exited(5));
@@ -607,7 +616,7 @@ fn kill_ends_a_frozen_pod() {
     let cg = cgroup::sandbox("anchor-kill");
     let anchor = pod(&fixture, &cg, "kill", Vec::new());
     let mut service = anchor
-        .start(&exec_spec("/bin/sleep", &["600"], &[]))
+        .exec(&exec_spec("/bin/sleep", &["600"], &[]), null_stdio())
         .expect("start a service");
     let limits =
         |cg: &Cgroup| ["memory.max", "pids.max", "cpu.max"].map(|file| cgroup::read(cg, file));

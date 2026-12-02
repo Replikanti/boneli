@@ -1211,6 +1211,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   descriptor whatever the depth; it now refuses a path that ends in `/`,
   `.` or `..`, which would follow a symlink. Part 6 removes sealed layers
   with it.
+- `boneli-sandbox-linux` (part 6 of #8, ADR-042 D4 to D8 and D10, still
+  proposed): `LinuxSandbox`, the `Sandbox` port on the Linux runtime,
+  without `unsafe`. A pod is one cgroup, one user namespace and one
+  `lo`-only network namespace with an anchor per container; its writable
+  storage is tmpfs of the spec's sizes, its root filesystems come through
+  the seam `Rootfs`, and the workspace is copied in at the first anchor's
+  fill point and read back with the pod frozen. `/etc/hosts`,
+  `/etc/hostname` and `/etc/resolv.conf` are generated and bound
+  read-only; sealed layers and broker sockets are bound read-only, and no
+  mount of a pod is a writable bind. After every operation the OOM
+  counters, the statistics keeper, the seccomp supervisors, the services
+  and the anchors are checked, and a hit fails the pod for good, except
+  for `destroy` and `service_refusals`. `destroy` ends a running command
+  instead of waiting for it. A pod slow to die is kept and ended by a later
+  call. Standard descriptors are pipes or the container's own `/dev/null`,
+  never a file of the host, and a pod has no `io.max`. Every container root
+  has the pod's own layer on top, so it is an overlay and the Landlock
+  domain of ADR-047 allows execution beneath the container's root only. `LinuxSandbox::new` sets the runner's own
+  `memory.swap.max` to 0 and refuses to start where it cannot, with the
+  reported override `allow_runner_swap`. Host tests run the port's
+  contract suite on it, and CI runs them on both architectures; the
+  host-setup AppArmor profile covers the crate's test binary.
 
 ### Changed
 
@@ -1531,6 +1553,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mounted, and `destroyed-is-unknown` covers `service_refusals`. 59
   regression mutants. `MemorySandbox`'s programs have arguments, say how
   long they run and can provoke refusals of services or end them.
+- `boneli-sys` (part 6 of #8): `Anchor::start` is removed; it opened the
+  host's `/dev/null`, and a service is `Anchor::exec` with the caller's
+  descriptors.
+- `Sandbox` contract (part 6 of #8): `service-refusals-reported` also
+  starts a program that cannot be started (fixture field `unstartable`,
+  regression mutant `ListsUnexecutedStarts`) and requires the fixture's
+  `end` command, where it ran, to end with `Code(0)`.
 - `boneli-sys` (part 1 of #162, ADR-046 proposed): no sandbox has an
   `io.max` limit, and none runs under one. What a sandbox queues under such
   a limit keeps its file system locks for size / rate, and through them

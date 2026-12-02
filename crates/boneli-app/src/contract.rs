@@ -1309,7 +1309,10 @@ pub mod sandbox {
         pub zero_refusal: Refusal,
         /// A command that makes calls of two kinds or more that the sandbox
         /// refuses, one of them at least three times, and then ends by a
-        /// signal.
+        /// signal. A command is PID 1 of its PID namespace, which the kernel
+        /// shields from a signal it sends itself with the default action
+        /// (and `abort` is one), so it must end by a fault, such as an
+        /// access to memory it does not have.
         pub refused_kinds: Command,
         /// What the sandbox records of it: an entry per kind, in the order
         /// the kinds were first seen. That order is not the kinds'
@@ -1337,8 +1340,12 @@ pub mod sandbox {
         /// A service of the first container that ends when it is told to.
         pub ending_service: RefusedService,
         /// A command of the first container that makes `ending_service` end,
-        /// and exits once it has.
+        /// and ends with `Code(0)` once it has.
         pub end: Command,
+        /// A command of the first container whose program the sandbox cannot
+        /// start (for a real sandbox, a path with nothing there), so that a
+        /// `start` of it fails at the program and not at the container.
+        pub unstartable: Command,
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -2296,7 +2303,8 @@ pub mod sandbox {
     /// none of them. Once its recorder stopped early, a record keeps what it
     /// held and says that it is incomplete, also after the sandbox has
     /// failed for it, if the adapter fails it; the record of a service that
-    /// ended stays too, and a start that failed has none. In every phase
+    /// ended stays too, and a start that failed, at the container or at the
+    /// program, has none. In every phase
     /// (ADR-042, D10). That the records also answer while a command runs is
     /// not in the suite, which runs one call at a time; the adapter's own
     /// tests cover it.
@@ -2357,15 +2365,17 @@ pub mod sandbox {
     }
 
     /// A command after which the adapter may have failed the sandbox; the
-    /// suite asks only that it is not mistaken for an unknown one.
+    /// suite asks only that it is not mistaken for an unknown one. `None`
+    /// when it failed.
     fn exec_or_failed<S: Sandbox>(
         w: &Workspace<S>,
         clause: &'static str,
         id: &SandboxId,
         command: &Command,
-    ) -> Result<(), Violation> {
+    ) -> Result<Option<ExecResult>, Violation> {
         match w.adapter.exec(id, command, &w.limits) {
-            Ok(_) | Err(SandboxError::Failed { .. }) => Ok(()),
+            Ok(result) => Ok(Some(result)),
+            Err(SandboxError::Failed { .. }) => Ok(None),
             Err(error) => Err(violation(
                 PORT,
                 clause,
@@ -2406,13 +2416,28 @@ pub mod sandbox {
         exec(w, clause, &id, &w.refused)?;
         expect_services(w, clause, &id, "of a sandbox without services", &[])?;
         let unknown = elsewhere(&a.command, &unused_container(clause, spec)?);
+        ensure(
+            spec.containers
+                .iter()
+                .any(|c| c.name == w.unstartable.container),
+            PORT,
+            clause,
+            || {
+                String::from(
+                    "fixture: the unstartable command names no container of the pod, so its \
+                     start would fail at the container",
+                )
+            },
+        )?;
         let failed_start = |when: &str, expected: &[ServiceRefusals]| {
-            expect_failed(
-                clause,
-                "start in a container the pod does not have",
-                w.adapter.start(&id, &unknown),
-            )?;
-            expect_services(w, clause, &id, when, expected)
+            for (what, command) in [
+                ("start in a container the pod does not have", &unknown),
+                ("start of a program that cannot be started", &w.unstartable),
+            ] {
+                expect_failed(clause, what, w.adapter.start(&id, command))?;
+                expect_services(w, clause, &id, when, expected)?;
+            }
+            Ok(())
         };
         failed_start("after a start that failed", &[])?;
         start(w, clause, &id, &a.command)?;
@@ -2475,7 +2500,8 @@ pub mod sandbox {
     /// fails the sandbox for the dead service. `end` may be the command that
     /// finds it dead, so it may fail, and so may the one after it; the
     /// records are read either way, and nothing depends on when the service
-    /// died.
+    /// died. An `end` that did run ends with `Code(0)`, or it ended no
+    /// service and the clause would look at a running one.
     fn service_ended<S: Sandbox>(
         w: &Workspace<S>,
         clause: &'static str,
@@ -2488,7 +2514,15 @@ pub mod sandbox {
         let record = record(&ending.command, core::slice::from_ref(&ending.refusal));
         let record = core::slice::from_ref(&record);
         expect_services(w, clause, &id, "of a service that is to end", record)?;
-        exec_or_failed(w, clause, &id, &w.end)?;
+        if let Some(result) = exec_or_failed(w, clause, &id, &w.end)? {
+            ensure(result.status == ExitStatus::Code(0), PORT, clause, || {
+                format!(
+                    "fixture: exec of {:?}, which is to end a service, ended with {:?}, \
+                     expected Code(0)",
+                    w.end.program, result.status
+                )
+            })?;
+        }
         expect_services(w, clause, &id, "after the service ended", record)?;
         exec_or_failed(w, clause, &id, &w.exit)?;
         let when = "after the service ended and a command ran or failed for it";

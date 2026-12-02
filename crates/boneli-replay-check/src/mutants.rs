@@ -712,6 +712,9 @@ enum SandboxBug {
     HandsKilledRecordOn,
     /// Regression (review run 2 of #160): a start that failed has a record.
     ListsFailedStarts,
+    /// Regression (review run 3 of #160): a start that failed at its
+    /// program, in a container the pod has, has a record.
+    ListsUnexecutedStarts,
     /// Regression (review run 2 of #160): a command's counts stop at 2.
     CapsCounts,
     /// Regression (review run 2 of #160): a service's counts stop at 2.
@@ -1467,15 +1470,22 @@ impl Sandbox for SandboxMutant {
                     }
                 }
             }
-            SandboxBug::ListsFailedStarts => {
+            SandboxBug::ListsFailedStarts | SandboxBug::ListsUnexecutedStarts => {
+                let known = self.spec_of(id).map_or_else(Vec::new, |s| s.containers);
+                let any = self.bug == SandboxBug::ListsFailedStarts;
                 let failed = Mutex::lock(&self.failed_starts).expect("not poisoned");
-                services.extend(failed.iter().filter(|(i, _)| i == id).map(|(_, command)| {
-                    ServiceRefusals {
-                        container: command.container.clone(),
-                        program: command.program.clone(),
-                        refusals: Refusals::none(),
-                    }
-                }));
+                services.extend(
+                    failed
+                        .iter()
+                        .filter(|(i, command)| {
+                            i == id && (any || known.iter().any(|c| c.name == command.container))
+                        })
+                        .map(|(_, command)| ServiceRefusals {
+                            container: command.container.clone(),
+                            program: command.program.clone(),
+                            refusals: Refusals::none(),
+                        }),
+                );
             }
             SandboxBug::ServiceSortsKinds => {
                 for service in &mut services {
@@ -2181,6 +2191,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
             settled: sandbox_command(SETTLED),
         },
         end: sandbox_command(END),
+        unstartable: sandbox_command("no-such-program"),
     }
 }
 
@@ -3574,6 +3585,10 @@ pub fn regression_mutants() -> Vec<Mutant> {
         sandbox("refusals-reported", SandboxBug::RefusalsInVerifyOnly),
         sandbox("refusals-reported", SandboxBug::NoRefusalsInPrepare),
         sandbox("service-refusals-reported", SandboxBug::ListsFailedStarts),
+        sandbox(
+            "service-refusals-reported",
+            SandboxBug::ListsUnexecutedStarts,
+        ),
         sandbox("service-refusals-reported", SandboxBug::ServiceSortsKinds),
         sandbox("service-refusals-reported", SandboxBug::ServiceCapsCounts),
         sandbox(

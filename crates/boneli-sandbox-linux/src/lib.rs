@@ -2,10 +2,17 @@
 //! (#8, ADR-007, ADR-042).
 //!
 //! A pod is one user and network namespace with a container per root
-//! filesystem, and the workspace crosses its boundary only in the
-//! workspace format of `boneli-workspace` (ADR-010, D2): copied in when
-//! the pod is created, read back by `export` and `seal`. Part 4 of #8 adds
-//! the reading side, the [`tree`] module; the pod that uses it is part 6.
+//! filesystem, in one cgroup that holds its limits. [`LinuxSandbox`]
+//! creates pods, runs commands and services in them and ends them. All
+//! writable storage is memory, sized by the spec, and the workspace crosses
+//! the pod's boundary only in the workspace format of `boneli-workspace`
+//! (ADR-010, D2): copied in while the first container's anchor waits at its
+//! fill point, read back by `copy_out`, `export` and `seal` with the pod
+//! frozen. After every operation the pod is checked, and one that the OOM
+//! killer, a lost keeper or supervisor, a dead service or a dead anchor hit
+//! has failed for good (ADR-042, D8).
+//!
+//! The [`tree`] module reads what a pod wrote:
 //!
 //! - [`tree::read_file`] is `copy_out`: one regular file of the workspace,
 //!   never through a symlink or a mount point.
@@ -20,4 +27,20 @@
 //! git token, at a path outside it (ADR-042, D5).
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod config;
+mod faults;
+mod layers;
+mod names;
+mod outcome;
+mod pod;
+mod sandbox;
 pub mod tree;
+
+#[cfg(test)]
+mod host;
+
+pub use config::{
+    HostOverrides, LeasedRootfs, LinuxSandboxConfig, MAX_IMAGE_LAYERS, OpenError, Overridden,
+    Rootfs, RootfsError,
+};
+pub use sandbox::LinuxSandbox;
