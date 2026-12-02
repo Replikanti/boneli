@@ -374,11 +374,11 @@
    "title": "boneli-shim: PID 1, reaper, Landlock and Unix socket forwarders",
    "epic": 23,
    "order": 8,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-02T08:37:18+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -401,11 +401,11 @@
    "title": "boneli-sandbox-linux: the Sandbox port on our own runtime, pods with a shared network namespace",
    "epic": 23,
    "order": 7,
-   "state": "pr-review",
-   "owner": "9c692a2a",
+   "state": "done",
+   "owner": null,
    "pr": 177,
-   "note": "PR 7 of 7 #177 head f6c2ac0: CI green, QA ✅, review 3 of 3 done (A findings fixed); STOP 2: follow-up for test-only delayed_allocation gating",
-   "updated_at": "2026-12-02T06:16:02+00:00",
+   "note": "done 2026-12-02: 8 PRs (#146 #147 #150 #153 #160 #172 #169 #177, plus #158); ADR-042 accepted, ADR-047; follow-up #180",
+   "updated_at": "2026-12-02T08:37:16+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -418,10 +418,10 @@
     "sandbox"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -693,11 +693,11 @@
    "title": "boneli-data-postgres: the DataSnapshot port for Postgres in the pod",
    "epic": 24,
    "order": 15,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:37:39+00:00",
+   "updated_at": "2026-12-02T08:37:18+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -1864,7 +1864,7 @@
    "title": "boneli-sys: close the runner's descriptors first in the child of spawn",
    "epic": null,
    "order": 72,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -1873,7 +1873,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-11-30T21:33:28+00:00",
+   "updated_at": "2026-12-02T08:37:18+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2063,7 +2063,7 @@
    "title": "boneli-sys: gate the test-only FIEMAP helper and skip its test where delayed allocation is absent",
    "epic": null,
    "order": 80,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2072,7 +2072,7 @@
    "parked": null,
    "pr": null,
    "note": "Waits for PR #177 (closes #8): delayed_allocation is not on main yet",
-   "updated_at": "2026-12-02T08:34:15+00:00",
+   "updated_at": "2026-12-02T08:37:18+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,46 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T10:02:57+00:00",
-   "issue": 161,
-   "from": "pr-review",
-   "to": "done",
-   "by": "af37c023",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T10:02:59+00:00",
-   "issue": 166,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T10:03:21+00:00",
-   "issue": 166,
-   "from": "ready",
-   "to": "claimed",
-   "by": "5508e62c",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-01T11:01:52+00:00",
-   "issue": 166,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "5508e62c",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T16:35:13+00:00",
-   "issue": 162,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "1e5b8ccb",
-   "note": null
-  },
   {
    "at": "2026-12-01T16:41:26+00:00",
    "issue": 8,
@@ -2510,10 +2470,49 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-02T08:37:16+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "done",
+   "by": "9c692a2a",
+   "note": "done 2026-12-02: 8 PRs (#146 #147 #150 #153 #160 #172 #169 #177, plus #158); ADR-042 accepted, ADR-047; follow-up #180"
+  },
+  {
+   "at": "2026-12-02T08:37:18+00:00",
+   "issue": 9,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-02T08:37:18+00:00",
+   "issue": 31,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-02T08:37:18+00:00",
+   "issue": 156,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-02T08:37:18+00:00",
+   "issue": 180,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
-  8,
   9,
   11,
   12,
@@ -2541,7 +2540,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:34:27+00:00",
+ "updated_at": "2026-12-02T08:37:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
