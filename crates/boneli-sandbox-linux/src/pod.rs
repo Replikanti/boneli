@@ -173,6 +173,7 @@ impl Leftover {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
+        boneli_sys::forget_removed_cgroup(&self.cgroup);
         if let Some(problem) = std::mem::take(&mut self.parts).finish(layers) {
             eprintln!("boneli-sandbox-linux: {problem}");
         }

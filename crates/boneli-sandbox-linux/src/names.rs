@@ -109,7 +109,6 @@ mod tests {
 
     #[test]
     fn resolv_conf_has_no_name_server() {
-        assert!(!RESOLV_CONF.contains("nameserver"));
-        assert_eq!(RESOLV_CONF.lines().count(), 1);
+        assert_eq!(RESOLV_CONF, "options attempts:1 timeout:1\n");
     }
 }

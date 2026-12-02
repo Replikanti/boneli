@@ -328,6 +328,15 @@ impl Host {
         tag: &str,
         change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
     ) -> Host {
+        Host::under(tag, parent(), change)
+    }
+
+    /// [`Host::with_images`], with the pods' cgroups under `parent`.
+    fn under(
+        tag: &str,
+        parent: Parent,
+        change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
+    ) -> Host {
         let scratch = Scratch::new(tag);
         let base = scratch.path("base");
         fs::create_dir(&base).expect("mkdir base");
@@ -345,7 +354,7 @@ impl Host {
         let images = change(&scratch, images);
         let shared = SharedLeases::default();
         let adapter = LinuxSandbox::new(LinuxSandboxConfig {
-            parent: parent(),
+            parent,
             root: scratch.path("root"),
             rootfs: Box::new(TestRootfs {
                 images,

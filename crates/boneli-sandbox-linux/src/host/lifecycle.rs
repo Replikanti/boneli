@@ -488,6 +488,11 @@ fn a_pod_slow_to_end_is_ended_later() {
         assert!(!cgroup.exists());
         let _ = host.adapter.destroy(&live);
         assert_eq!(kept(), (0, 0, 0));
+        assert_eq!(
+            leaked_cgroups(),
+            Vec::<PathBuf>::new(),
+            "it is no leak any more"
+        );
         assert_back(&host, &before, "the pod that was left");
     }
 }
@@ -670,26 +675,71 @@ fn a_disk() -> String {
         .to_string()
 }
 
+/// A cgroup tree of one test's own below the run's parent: `<name>` with
+/// the controllers for its child, and `<name>/pods`, the parent of that
+/// test's pods. No other test opens either, so a limit set on `<name>` holds
+/// back no other test. Removed on drop, the limit lifted first.
+struct OwnTree {
+    top: PathBuf,
+    disk: String,
+}
+
+impl OwnTree {
+    fn new(name: &str) -> OwnTree {
+        let top = parent()
+            .path()
+            .join(format!("{name}-{}", std::process::id()));
+        let controllers = "+cpu +io +memory +pids";
+        fs::create_dir(&top).expect("a cgroup of the test's own");
+        let tree = OwnTree {
+            top,
+            disk: a_disk(),
+        };
+        fs::write(tree.top.join("cgroup.subtree_control"), controllers).expect("controllers");
+        fs::create_dir(tree.pods()).expect("its pods' parent");
+        fs::write(tree.pods().join("cgroup.subtree_control"), controllers).expect("controllers");
+        tree
+    }
+
+    fn pods(&self) -> PathBuf {
+        self.top.join("pods")
+    }
+
+    fn limit(&self, rbps: &str) {
+        let line = format!("{} rbps={rbps}", self.disk);
+        fs::write(self.top.join("io.max"), line).expect("write io.max");
+    }
+}
+
+impl Drop for OwnTree {
+    fn drop(&mut self) {
+        let _ = fs::write(self.top.join("io.max"), format!("{} rbps=max", self.disk));
+        let _ = fs::remove_dir(self.pods());
+        let _ = fs::remove_dir(&self.top);
+    }
+}
+
 /// A pod is not created under a cgroup with an `io.max` limit, which would
 /// let it hold the host's `fsync` (ADR-046): `create` is `Failed` with
-/// `boneli-sys`'s remedy, the systemd properties to remove.
+/// `boneli-sys`'s remedy, the systemd properties to remove. The limit is set
+/// after the adapter opened its parent, on the parent's parent, in a tree no
+/// other test uses.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn no_pod_under_an_io_limit() {
-    if !isolated("host::lifecycle::no_pod_under_an_io_limit") {
-        return;
-    }
-    let host = Host::new("io-limit");
-    let parent = parent();
-    let io = parent.path().join("io.max");
-    let disk = a_disk();
-    fs::write(&io, format!("{disk} rbps=1000000000")).expect("set io.max");
+    let _runs = shared();
+    let tree = OwnTree::new("io-limit");
+    let parent = Parent::open(&tree.pods()).expect("open the pods' parent");
+    let host = Host::under("io-limit", parent, |_, images| images);
+    host.pod(&spec());
+    tree.limit("1000000000");
     let why = detail(host.adapter.create(&spec()));
-    fs::write(&io, format!("{disk} rbps=max")).expect("lift io.max");
+    tree.limit("max");
     assert!(
         why.contains("io.max") && why.contains("IOReadBandwidthMax="),
         "{why}"
     );
-    assert_eq!(host.pod_dirs(), 0);
+    assert_eq!(host.pod_dirs(), 1, "only the first pod's");
     host.pod(&spec());
+    drop(host);
 }
