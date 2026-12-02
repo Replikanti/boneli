@@ -1136,8 +1136,12 @@ mod tests {
     fn every_step_failure_is_reported() {
         let _host = crate::test_guard::host_lock();
         // The root has a mount of every kind, so every mount step is
-        // reached; the privilege steps and the filter come after it.
-        let unit = crate::test_guard::UnitRoot::new();
+        // reached; the privilege steps and the filter come after it. After
+        // the overlay's step it is the same root without the overlay: a
+        // child that mounted one syncs the host's file system as it exits,
+        // before the report pipe ends, and `spawn` waits for that end (#165).
+        let overlay = crate::test_guard::UnitRoot::with_overlay();
+        let plain = crate::test_guard::UnitRoot::new();
         // The parent cgroup holds a descriptor for the rest of the run;
         // open it before the first count.
         crate::test_guard::cgroup_parent();
@@ -1145,6 +1149,11 @@ mod tests {
             let before = open_fds();
             let mut pid = 0;
             let cg = crate::test_guard::sandbox_cgroup("every-step");
+            let unit = if crate::test_guard::before_overlay(step) {
+                &overlay
+            } else {
+                &plain
+            };
             let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
             match spawn_inner(&s, Fault::Fail(step), &mut pid) {
                 Err(Error::Setup {

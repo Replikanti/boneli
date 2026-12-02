@@ -105,8 +105,7 @@ pub fn wait_for_child(bound: std::time::Duration) -> i32 {
 /// Where [`UnitRoot::with_probe`] binds this test binary.
 pub const UNIT_PROBE: &str = "/probe";
 
-/// A sandbox root for the unit tests, with one mount of every kind so that
-/// a fault at any step is reached; removed on drop. It lives next to the
+/// A sandbox root for the unit tests, removed on drop. It lives next to the
 /// test binary (on the target directory's file system), because overlay
 /// needs an upper directory with `user.*` xattrs.
 pub struct UnitRoot {
@@ -116,9 +115,31 @@ pub struct UnitRoot {
 }
 
 impl UnitRoot {
-    /// Creates the layer, the staging directory and the overlay's
-    /// directories.
+    /// A root with every kind of mount but the writable overlay. When the
+    /// last process of a sandbox with such an overlay exits, the kernel
+    /// syncs the whole file system of its upper directory before it closes
+    /// the process's descriptors. A sandbox that dies in its setup then
+    /// keeps the report pipe open for as long as other cgroups' throttled
+    /// writes to that file system take (15 s, measured, #165), which no
+    /// setup timeout covers, so a test that waits for the pipe's end must
+    /// not have one.
     pub fn new() -> UnitRoot {
+        UnitRoot::build(false)
+    }
+
+    /// [`UnitRoot::new`] with the writable overlay, so with one mount of
+    /// every kind: for the tests that fail every step in turn. The anchor
+    /// tests read the report record by record, so a sync at the exit slows
+    /// them and cannot fail them. `spawn` reads its report to the pipe's
+    /// end, so its test uses this root only while the child has not mounted
+    /// the overlay yet ([`before_overlay`]).
+    pub fn with_overlay() -> UnitRoot {
+        UnitRoot::build(true)
+    }
+
+    /// Creates the layer, the staging directory and, with `overlay`, the
+    /// overlay's directories.
+    fn build(overlay: bool) -> UnitRoot {
         use crate::{Hostname, InsidePath, Mount};
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -151,22 +172,25 @@ impl UnitRoot {
                 Err(_) => {}
             }
         }
-        for d in ["staging", "lower", "upper", "work"] {
-            std::fs::create_dir_all(dir.join(d)).expect("create a directory");
-        }
-        mounts.extend([
-            Mount::Tmpfs {
-                target: InsidePath::new("/tmp").expect("path"),
-                size_bytes: 1 << 20,
-                inodes: None,
-                mode: 0o1777,
-            },
-            Mount::Overlay {
+        std::fs::create_dir_all(dir.join("staging")).expect("create the staging directory");
+        mounts.push(Mount::Tmpfs {
+            target: InsidePath::new("/tmp").expect("path"),
+            size_bytes: 1 << 20,
+            inodes: None,
+            mode: 0o1777,
+        });
+        if overlay {
+            for d in ["lower", "upper", "work"] {
+                std::fs::create_dir_all(dir.join(d)).expect("create a directory");
+            }
+            mounts.push(Mount::Overlay {
                 lower: dir.join("lower"),
                 upper: dir.join("upper"),
                 work: dir.join("work"),
                 target: InsidePath::new("/work2").expect("path"),
-            },
+            });
+        }
+        mounts.extend([
             Mount::Proc {
                 target: InsidePath::new("/proc").expect("path"),
             },
@@ -206,6 +230,14 @@ impl UnitRoot {
         });
         unit
     }
+}
+
+/// Whether a `spawn` child that fails at `step` has not mounted the writable
+/// overlay of [`UnitRoot::with_overlay`]: the seam fails a step before its
+/// work, so [`crate::Step::Overlay`] itself is one of them.
+pub fn before_overlay(step: crate::Step) -> bool {
+    let at = |s| crate::Step::SEQUENCE.iter().position(|&x| x == s);
+    at(step) <= at(crate::Step::Overlay)
 }
 
 impl Drop for UnitRoot {
@@ -277,4 +309,50 @@ pub fn sandbox_cgroup(tag: &str) -> crate::Cgroup {
     };
     crate::Cgroup::create(cgroup_parent(), &name, &limits)
         .unwrap_or_else(|e| panic!("create cgroup {name}: {e}"))
+}
+
+/// Only a root that asks for it holds the writable overlay, and both roots
+/// hold every other kind of mount. An overlay that came back by default
+/// would fail the tests that wait for the report pipe's end, and only
+/// beside a throttled writer (#165).
+#[test]
+fn unit_root_overlay_only_on_request() {
+    use crate::Mount;
+    let kind = |m: &Mount| match m {
+        Mount::Bind { .. } => "bind",
+        Mount::Tmpfs { .. } => "tmpfs",
+        Mount::Overlay { .. } => "overlay",
+        Mount::Proc { .. } => "proc",
+        Mount::Dev { .. } => "dev",
+        Mount::Cgroup2 { .. } => "cgroup2",
+    };
+    let overlays = |unit: &UnitRoot| {
+        let (overlays, others): (Vec<_>, Vec<_>) = unit
+            .root
+            .mounts
+            .iter()
+            .map(kind)
+            .partition(|&k| k == "overlay");
+        let others: std::collections::BTreeSet<_> = others.into_iter().collect();
+        assert_eq!(
+            others.into_iter().collect::<Vec<_>>(),
+            ["bind", "cgroup2", "dev", "proc", "tmpfs"]
+        );
+        overlays.len()
+    };
+    assert_eq!(overlays(&UnitRoot::new()), 0, "new");
+    assert_eq!(overlays(&UnitRoot::with_probe()), 0, "with_probe");
+    assert_eq!(overlays(&UnitRoot::with_overlay()), 1, "with_overlay");
+}
+
+/// The overlay's own step is reached on the root that has it, and every
+/// step after it fails on the root without it.
+#[test]
+fn before_overlay_splits_the_sequence() {
+    use crate::Step;
+    let (with, without): (Vec<_>, Vec<_>) =
+        Step::SEQUENCE.into_iter().partition(|&s| before_overlay(s));
+    assert_eq!(with.last(), Some(&Step::Overlay));
+    assert_eq!(without.first(), Some(&Step::Proc));
+    assert_eq!([with, without].concat(), Step::SEQUENCE);
 }
