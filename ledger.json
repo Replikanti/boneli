@@ -1914,16 +1914,16 @@
    "title": "boneli-sys: a sandbox under an io.max write limit can stall every fsync on the host filesystem",
    "epic": null,
    "order": 74,
-   "state": "pr-review",
-   "owner": "1e5b8ccb",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 174,
    "note": "PR 2 of 2",
-   "updated_at": "2026-12-01T23:44:26+00:00",
+   "updated_at": "2026-12-02T09:40:28+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T21:20:30+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 6 of 7 (#169): fix round 1 pushed (f4f155f, CI green), QA running; /proc/self/exe fix goes into its own boneli-sys PR (Landlock in the child) before #169, implementation running"
-  },
   {
    "at": "2026-12-01T21:37:38+00:00",
    "issue": 166,
@@ -2510,6 +2502,14 @@
    "to": "pr-review",
    "by": "32b593b4",
    "note": null
+  },
+  {
+   "at": "2026-12-02T09:40:28+00:00",
+   "issue": 162,
+   "from": "pr-review",
+   "to": "done",
+   "by": "1e5b8ccb",
+   "note": null
   }
  ],
  "open": [
@@ -2533,14 +2533,13 @@
   49,
   69,
   156,
-  162,
   175,
   178,
   179,
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:35:33+00:00",
+ "updated_at": "2026-12-02T09:40:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
