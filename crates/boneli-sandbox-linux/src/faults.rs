@@ -50,6 +50,9 @@ pub(crate) enum Fault {
     KillTimesOut,
     /// The write-back of a name file a pod is given fails.
     SyncFails,
+    /// The name files are left unwritten, as a control for what the
+    /// write-back removes from the page cache.
+    SkipWriteBack,
 }
 
 /// The injected faults.
@@ -142,6 +145,11 @@ impl Faults {
         }
     }
 
+    /// Whether the write-backs of a pod's name files are left out.
+    pub(crate) fn skip_write_back(&self) -> bool {
+        self.has(Fault::SkipWriteBack)
+    }
+
     /// Records a write-back of `path` for a pod, or fails it.
     pub(crate) fn synced(&self, path: &Path) -> io::Result<()> {
         if self.has(Fault::SyncFails) {
@@ -200,6 +208,10 @@ impl Faults {
     }
 
     pub(crate) fn before_resume(&self, _: bool, _: &Path) {}
+
+    pub(crate) fn skip_write_back(&self) -> bool {
+        false
+    }
 
     pub(crate) fn synced(&self, _: &Path) -> io::Result<()> {
         Ok(())

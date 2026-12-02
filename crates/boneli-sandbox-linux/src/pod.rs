@@ -217,6 +217,9 @@ fn make_file(path: &Path, content: &str) -> io::Result<()> {
 /// Writes back a file or directory the runner made for a pod and waits
 /// for it (`fsync`).
 fn write_back(path: &Path, faults: &Faults) -> io::Result<()> {
+    if faults.skip_write_back() {
+        return Ok(());
+    }
     File::open(path)?.sync_all()?;
     faults.synced(path)
 }
