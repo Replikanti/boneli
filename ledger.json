@@ -693,11 +693,11 @@
    "title": "boneli-data-postgres: the DataSnapshot port for Postgres in the pod",
    "epic": 24,
    "order": 15,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "0ae8fed0",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:37:18+00:00",
+   "updated_at": "2026-12-02T09:40:39+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -710,10 +710,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2112,14 +2112,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T21:37:38+00:00",
-   "issue": 166,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "5508e62c",
-   "note": null
-  },
-  {
    "at": "2026-12-01T21:40:33+00:00",
    "issue": 162,
    "from": "pr-review",
@@ -2510,6 +2502,14 @@
    "to": "done",
    "by": "1e5b8ccb",
    "note": null
+  },
+  {
+   "at": "2026-12-02T09:40:39+00:00",
+   "issue": 31,
+   "from": "ready",
+   "to": "claimed",
+   "by": "0ae8fed0",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2539,7 +2539,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:40:31+00:00",
+ "updated_at": "2026-12-02T09:40:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
