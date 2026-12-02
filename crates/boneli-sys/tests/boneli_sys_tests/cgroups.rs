@@ -600,23 +600,29 @@ fn buffered_case(memory_max: u64, size: u64) -> BufferedFacts {
     f
 }
 
-/// Attempts of a buffered write test while its runs are inconclusive.
-/// Nothing slows the writeback, so the last MiB can drain between the loop's end and its statistics read
-/// (one run on the dev host left 1 MiB dirty, #142), which reads as
-/// [`BufferedHold::NotBuffered`]. 0 of 24 loaded runs were inconclusive
-/// (#142), and 2 of 12 on a host that starved the test down to loops of 9.5
-/// to 49.7 s (both in one test, #165). At that 17 %, if the runs were
-/// independent, five in a row would come about 1 time in 10^4. Each run has
-/// its own hang bound ([`IO_BUF_HANG`]). The precedent is `CADENCE_ATTEMPTS`
-/// (ADR-007 D8).
+/// Attempts of a buffered write test while its runs are inconclusive
+/// ([`buffered_inconclusive`]). Nothing slows the writeback, so the last MiB
+/// can drain between the loop's end and its statistics read (one run on the
+/// dev host left 1 MiB dirty, #142), which reads as
+/// [`BufferedHold::NotBuffered`]; and a host can starve the witness for a
+/// whole loop, which reads as [`BufferedHold::NoWitness`]. 0 of 24 loaded
+/// runs were inconclusive (#142). For #165, at 100 %/16×2 (a child slice of
+/// 100 % holding 16 scopes of 2 busy loops), 6 of 95 attempts were: 5
+/// `NotBuffered`, 1 `NoWitness`, at most 2 in one test. At 6.3 %, if the
+/// attempts were independent, five in a row would come about once in 10^6.
+/// Each run has its own hang bound ([`IO_BUF_HANG`]). The precedent is
+/// `CADENCE_ATTEMPTS` (ADR-007 D8).
 const BUFFERED_ATTEMPTS: usize = 5;
 
-/// Whether a buffered run says nothing about the keeper: only
+/// Whether a buffered run says nothing about the keeper:
 /// [`BufferedHold::NotBuffered`], the write was not buffered when the test
-/// looked. A dead keeper or a writer that syncs is `NotBuffered` or a
-/// keeper verdict on every attempt, so a retry cannot pass it.
+/// looked, and [`BufferedHold::NoWitness`], the host gave the witness no
+/// tick in the whole loop, so nothing says how often the keeper could have
+/// read. A dead keeper, a writer that syncs or a dead witness is
+/// inconclusive or a keeper verdict on every attempt, so a retry cannot pass
+/// it.
 fn buffered_inconclusive(v: BufferedHold) -> bool {
-    v == BufferedHold::NotBuffered
+    matches!(v, BufferedHold::NotBuffered | BufferedHold::NoWitness)
 }
 
 /// Runs `run` until a run is conclusive ([`buffered_inconclusive`]), at
@@ -624,7 +630,7 @@ fn buffered_inconclusive(v: BufferedHold) -> bool {
 /// the conclusive run is [`BufferedHold::Held`]; every verdict but
 /// `NotBuffered` decides at once, and `NotBuffered` on every attempt fails.
 fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) {
-    let mut inconclusive = 0;
+    let mut inconclusive = std::collections::BTreeMap::new();
     let mut last = None;
     for attempt in 1..=BUFFERED_ATTEMPTS {
         let f = run();
@@ -641,12 +647,17 @@ fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) 
             );
             return;
         }
-        inconclusive += 1;
+        *inconclusive.entry(format!("{v:?}")).or_insert(0) += 1;
         last = Some((v, f));
     }
     let (v, f) = last.expect("BUFFERED_ATTEMPTS is at least 1");
+    let kinds: Vec<String> = inconclusive
+        .iter()
+        .map(|(v, n)| format!("{n} {v}"))
+        .collect();
     panic!(
-        "{name}: inconclusive in all {inconclusive} attempts: {}",
+        "{name}: inconclusive in all {BUFFERED_ATTEMPTS} attempts ({}), the last: {}",
+        kinds.join(", "),
         buffered_failure(v, &f)
     );
 }
@@ -1039,7 +1050,8 @@ enum BufferedHold {
     /// No disk saw every byte.
     OffDevice,
     /// The witness did not tick once during the loop, so nothing says how
-    /// often the keeper could have read.
+    /// often the keeper could have read: the host starved the witness, an
+    /// inconclusive run ([`buffered_inconclusive`]).
     NoWitness,
     /// The keeper did not read at least once per 10 witness ticks of the
     /// loop, its largest gap left out ([`keeper_need`]).
@@ -1593,8 +1605,39 @@ fn buffered_retry() {
     assert_eq!(runs, BUFFERED_ATTEMPTS);
     assert_eq!(runs, 5);
     let m = m.expect("five inconclusive runs fail");
-    assert!(m.contains("inconclusive in all 5 attempts"), "{m}");
+    assert!(
+        m.contains("inconclusive in all 5 attempts (5 NotBuffered), the last: "),
+        "{m}"
+    );
     assert!(m.contains("not a buffered write"), "{m}");
+    // A witness that got no tick is inconclusive too: retried, and failing
+    // only when every attempt is inconclusive; the message counts each kind
+    // by name and names the last attempt's reason.
+    let no_witness = || {
+        let mut g = held();
+        g.witness_loop = Some(ticks(0));
+        g
+    };
+    assert_eq!(buffered_verdict(&no_witness()), BufferedHold::NoWitness);
+    assert_eq!(retried(vec![no_witness(), held()]), (None, 2));
+    let (m, runs) = retried((0..6).map(|_| no_witness()).collect());
+    assert_eq!(runs, 5);
+    let m = m.expect("a dead witness fails");
+    assert!(m.contains("inconclusive in all 5 attempts (5 NoWitness), the last: the witness thread did not tick"), "{m}");
+    let mixed = vec![
+        not_buffered(),
+        no_witness(),
+        not_buffered(),
+        not_buffered(),
+        no_witness(),
+    ];
+    let (m, runs) = retried(mixed);
+    assert_eq!(runs, 5);
+    let m = m.expect("five inconclusive runs fail");
+    assert!(
+        m.contains("(2 NoWitness, 3 NotBuffered), the last: the witness thread did not tick"),
+        "{m}"
+    );
     // A deciding verdict after an inconclusive one fails at once.
     let mut oom = held();
     oom.oom_kill = 1;
@@ -1607,8 +1650,6 @@ fn buffered_retry() {
     idle.keeper_at_loop_end = None;
     let mut off = held();
     off.wbytes = IO_BUF_SIZE - 1;
-    let mut no_witness = held();
-    no_witness.witness_loop = Some(ticks(0));
     let mut stalled = held();
     stalled.resume = no_resume(&stalled);
     let mut failed = held();
@@ -1617,7 +1658,6 @@ fn buffered_retry() {
     writer.status = ExitStatus::Exited(101);
     for (g, v) in [
         (idle, BufferedHold::KeeperIdle),
-        (no_witness, BufferedHold::NoWitness),
         (off, BufferedHold::OffDevice),
         (stalled, BufferedHold::KeeperStalled),
         (failed, BufferedHold::KeeperFailed),
@@ -1629,20 +1669,20 @@ fn buffered_retry() {
         assert_eq!(runs, 1, "{v:?} was retried");
         assert!(m.is_some(), "{v:?} passed");
     }
-    // Only NotBuffered is inconclusive.
+    // Only NotBuffered and NoWitness are inconclusive.
     for v in [
         BufferedHold::KeeperFailed,
         BufferedHold::KeeperStalled,
         BufferedHold::OomKilled,
         BufferedHold::WriterFailed,
         BufferedHold::OffDevice,
-        BufferedHold::NoWitness,
         BufferedHold::KeeperIdle,
         BufferedHold::Held,
     ] {
         assert!(!buffered_inconclusive(v), "{v:?}");
     }
     assert!(buffered_inconclusive(BufferedHold::NotBuffered));
+    assert!(buffered_inconclusive(BufferedHold::NoWitness));
 }
 
 #[test]

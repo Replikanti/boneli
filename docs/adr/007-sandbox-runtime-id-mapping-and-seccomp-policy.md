@@ -2071,7 +2071,7 @@ code.
   still fails in every phase), instead of one per 10 × P\* of wall time, and wait for the keeper's next read until the witness ticked 200
   times instead of 1 s, because a starved host wakes neither thread once
   per 5 ms; a witness that did not tick in the loop is the verdict
-  `NoWitness`, before `KeeperIdle`.
+  `NoWitness`, before `KeeperIdle`, and is retried like `NotBuffered`.
 - **MK-P's result and the decision on it.** MK1 failed all three
   buffered tests with `OomKilled` on both CI legs (run 44756507651). MK-P
   (run 44756978618) failed `keeper_reads_its_own_sandbox` and
