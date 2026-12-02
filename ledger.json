@@ -1989,16 +1989,16 @@
    "title": "boneli-sys: failed_spawn_leaves_no_cgroup_process can see a populated cgroup after the child was reaped",
    "epic": null,
    "order": 77,
-   "state": "pr-review",
-   "owner": "fca723df",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 176,
    "note": "",
-   "updated_at": "2026-12-02T01:02:49+00:00",
+   "updated_at": "2026-12-02T01:31:52+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2036,14 +2036,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T04:34:06+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 5 of 7 = #160: run 1 findings fixed (db9bc45), QA recheck + review run 2 of 3 running"
-  },
   {
    "at": "2026-12-01T04:56:45+00:00",
    "issue": 8,
@@ -2435,6 +2427,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 6 of 7 (#169): review run 2 of 3 approve; QA recheck found a race in a new host test (io.max on the shared scope), fix round running"
+  },
+  {
+   "at": "2026-12-02T01:31:52+00:00",
+   "issue": 173,
+   "from": "pr-review",
+   "to": "done",
+   "by": "fca723df",
+   "note": null
   }
  ],
  "open": [
@@ -2461,11 +2461,10 @@
   156,
   162,
   165,
-  173,
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T01:22:51+00:00",
+ "updated_at": "2026-12-02T01:31:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
