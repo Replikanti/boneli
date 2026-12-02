@@ -1355,7 +1355,20 @@ mod host {
             Some(&SupervisorFailure::Stopped),
             "while the sandbox runs"
         );
-        assert_eq!(supervisor_threads(), 0, "the thread ended");
+        // `lose` joined the thread, which returns once the thread cleared its
+        // tid on the way out; the kernel lists it in /proc/self/task until
+        // the rest of its exit has run, which a loaded host holds back (2 of
+        // 3 runs at 100 %/16×2, #184). So the test waits for the listing to
+        // empty, as long as a starved setup may take (`SETUP_TIMEOUT`).
+        let gone = Instant::now();
+        while supervisor_threads() != 0 {
+            assert!(
+                gone.elapsed() < crate::test_guard::SETUP_TIMEOUT,
+                "the supervisor thread is still listed {:?} after it was joined",
+                gone.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let (status, v, denials) = run.finish();
         assert_eq!(status, ExitStatus::Exited(0), "{v:?}");
         assert_eq!(
