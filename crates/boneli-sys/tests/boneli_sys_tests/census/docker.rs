@@ -625,8 +625,8 @@ fn docker_diff_rows_complete() {
     let set: BTreeSet<&String> = names.iter().copied().collect();
     assert_eq!(names.len(), set.len(), "a repeated row");
     let expected = expected_rows();
-    assert_eq!(rows.len(), 67);
-    assert_eq!(rows.iter().filter(|r| r[2] != "-").count(), 51);
+    assert_eq!(rows.len(), 65);
+    assert_eq!(rows.iter().filter(|r| r[2] != "-").count(), 49);
     for (got, want) in rows.iter().zip(&expected) {
         assert_eq!(got, want, "ADR-007's Docker table");
     }
@@ -645,10 +645,23 @@ fn docker_diff_rows_complete() {
         .filter(|e| matches!(&e.verdict, Verdict::Row { rows, .. } if rows.iter().all(|r| r.denies_every_form())))
         .map(|e| e.name)
         .collect();
-    assert_eq!(every_form.len(), 11, "{every_form:?}");
+    // ADR-007's 11 and ADR-046 D8's four, of which Docker allows two: this
+    // policy is the stricter one for `sync` and `syncfs`.
+    assert_eq!(every_form.len(), 15, "{every_form:?}");
     for arch in Arch::ALL {
         let lines = list_lines(list(arch));
-        for name in &every_form {
+        for name in ["sync", "syncfs"] {
+            assert!(every_form.contains(&name));
+            assert!(
+                !lines.iter().any(|l| l.split(' ').next() == Some(name)),
+                "{}: {name}",
+                arch.name()
+            );
+        }
+        for name in every_form
+            .iter()
+            .filter(|n| !["sync", "syncfs"].contains(n))
+        {
             assert!(
                 lines.contains(&format!("{name} denied").as_str()),
                 "{}: {name}",
