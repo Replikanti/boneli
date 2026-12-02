@@ -2013,16 +2013,16 @@
    "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
    "epic": null,
    "order": 78,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "32b593b4",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 181,
    "note": "",
-   "updated_at": "2026-12-02T08:29:39+00:00",
+   "updated_at": "2026-12-02T09:35:33+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T20:55:29+00:00",
-   "issue": 165,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "2943ca4d",
-   "note": "host tests wait for cgroup2 remount (nsdelegate lost 21:28)"
-  },
   {
    "at": "2026-12-01T21:20:30+00:00",
    "issue": 8,
@@ -2510,6 +2502,14 @@
    "to": "plan-review",
    "by": "d1d668e0",
    "note": null
+  },
+  {
+   "at": "2026-12-02T09:35:33+00:00",
+   "issue": 175,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "32b593b4",
+   "note": null
   }
  ],
  "open": [
@@ -2540,7 +2540,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:16:08+00:00",
+ "updated_at": "2026-12-02T09:35:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
