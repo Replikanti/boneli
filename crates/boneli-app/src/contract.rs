@@ -4709,8 +4709,10 @@ pub mod data {
     /// The clauses, in the order [`run`] checks them.
     pub const CLAUSES: &[&str] = &[
         "distinct-copies",
+        "unknown-snapshot",
         "copies-independent",
         "removed-copy-unknown",
+        "removed-copy-dropped",
         "hostile-run-ids",
     ];
 
@@ -4735,6 +4737,10 @@ pub mod data {
 
         /// Whether the copy shows that change.
         fn changed(&self, adapter: &D, copy: &DatabaseCopy) -> Result<bool, String>;
+
+        /// Whether the copy's data still exists, whatever the adapter's
+        /// handles say: for Postgres, whether the database is still there.
+        fn exists(&self, adapter: &D, copy: &DatabaseCopy) -> Result<bool, String>;
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -4743,8 +4749,10 @@ pub mod data {
         probe: &impl Probe<D>,
     ) -> Result<(), Violation> {
         distinct_copies(&make())?;
+        unknown_snapshot(&make())?;
         copies_independent(&make(), probe)?;
         removed_copy_unknown(&make())?;
+        removed_copy_dropped(&make(), probe)?;
         hostile_run_ids(&make(), probe)
     }
 
@@ -4781,6 +4789,32 @@ pub mod data {
         ensure(a != b, PORT, clause, || {
             format!("two runs got the same copy {a:?}")
         })
+    }
+
+    /// Only a handle the adapter issued for a snapshot makes a copy. The
+    /// real adapter turns handles into SQL (#31, ADR-048), so one that
+    /// passed an unknown handle through would clone any database of the
+    /// pod: `template1`, the issued handle with a byte more, and a copy's
+    /// handle used as a snapshot's are `UnknownSnapshot`. Each try has a
+    /// run id of its own, so an adapter that reuses a run's copy cannot
+    /// answer one with an earlier copy.
+    fn unknown_snapshot<D: DataSnapshot>(d: &Database<D>) -> Result<(), Violation> {
+        let clause = "unknown-snapshot";
+        let snapshot = load(d, clause)?;
+        let a = copy(d, clause, &snapshot, "contract-a")?;
+        let unknown = [
+            SnapshotId::new(String::from("template1")),
+            SnapshotId::new(format!("{}x", snapshot.as_str())),
+            SnapshotId::new(String::from(a.as_str())),
+        ];
+        for (k, bogus) in unknown.iter().enumerate() {
+            let run = RunId::new(format!("contract-unknown-{k}"));
+            let got = d.adapter.copy(bogus, &run);
+            ensure(got == Err(DataError::UnknownSnapshot), PORT, clause, || {
+                format!("copy from {bogus:?} gave {got:?}, expected UnknownSnapshot")
+            })?;
+        }
+        Ok(())
     }
 
     /// #31's acceptance: a change in one copy is visible in neither another
@@ -4877,6 +4911,43 @@ pub mod data {
             })?;
         }
         Ok(())
+    }
+
+    /// Removing a copy removes its data, not only its handle: on a pod's
+    /// tmpfs every copy an adapter forgets without dropping is a whole
+    /// database in the pod's memory (#31, ADR-048). The probe must see a
+    /// live copy first, or the clause would pass on a probe that sees
+    /// nothing; that is a fixture violation. A copy made after the removal
+    /// does not show the removed copy's change.
+    fn removed_copy_dropped<D: DataSnapshot>(
+        d: &Database<D>,
+        probe: &impl Probe<D>,
+    ) -> Result<(), Violation> {
+        let clause = "removed-copy-dropped";
+        let snapshot = load(d, clause)?;
+        let a = copy(d, clause, &snapshot, "contract-a")?;
+        let exists = |copy: &DatabaseCopy| {
+            probe.exists(&d.adapter, copy).map_err(|error| {
+                violation(PORT, clause, format!("probing {copy:?} failed: {error}"))
+            })
+        };
+        ensure(exists(&a)?, PORT, clause, || {
+            format!("fixture: the probe does not see the live copy {a:?}")
+        })?;
+        probe
+            .change(&d.adapter, &a)
+            .map_err(|error| violation(PORT, clause, format!("changing {a:?} failed: {error}")))?;
+        call(clause, "remove_copy", d.adapter.remove_copy(&a))?;
+        ensure(!exists(&a)?, PORT, clause, || {
+            format!("the data of {a:?} is still there after remove_copy")
+        })?;
+        let b = copy(d, clause, &snapshot, "contract-b")?;
+        let seen = probe
+            .changed(&d.adapter, &b)
+            .map_err(|error| violation(PORT, clause, format!("probing {b:?} failed: {error}")))?;
+        ensure(!seen, PORT, clause, || {
+            format!("{b:?}, made after {a:?} was removed, shows its change")
+        })
     }
 
     fn removed_copy_unknown<D: DataSnapshot>(d: &Database<D>) -> Result<(), Violation> {

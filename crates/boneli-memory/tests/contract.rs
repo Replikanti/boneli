@@ -1197,11 +1197,42 @@ impl contract::data::Probe<MemoryDataSnapshot> for RowProbe {
         let rows = adapter.rows(copy).map_err(|e| e.to_string())?;
         Ok(rows.iter().any(|row| row == "changed"))
     }
+
+    fn exists(&self, adapter: &MemoryDataSnapshot, copy: &DatabaseCopy) -> Result<bool, String> {
+        Ok(adapter.rows(copy).is_ok())
+    }
 }
 
 #[test]
 fn in_memory_data_snapshot_passes_contract() {
     assert_eq!(contract::data::run(database, &RowProbe), Ok(()));
+}
+
+/// A probe that never sees a copy would let an adapter that keeps every
+/// removed copy pass `removed-copy-dropped`; it is a fixture violation.
+#[test]
+fn data_probe_must_see_a_live_copy() {
+    struct Blind;
+    impl contract::data::Probe<MemoryDataSnapshot> for Blind {
+        fn change(&self, adapter: &MemoryDataSnapshot, copy: &DatabaseCopy) -> Result<(), String> {
+            RowProbe.change(adapter, copy)
+        }
+        fn changed(
+            &self,
+            adapter: &MemoryDataSnapshot,
+            copy: &DatabaseCopy,
+        ) -> Result<bool, String> {
+            RowProbe.changed(adapter, copy)
+        }
+        fn exists(&self, _: &MemoryDataSnapshot, _: &DatabaseCopy) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+    assert_fixture(
+        contract::data::run(database, &Blind),
+        "removed-copy-dropped",
+        0,
+    );
 }
 
 /// The suite rejected the fixture itself, at `clause`.

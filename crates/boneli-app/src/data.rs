@@ -16,7 +16,10 @@ use boneli_domain::RunId;
 use crate::sandbox::SandboxId;
 
 /// Where the data comes from: seed data in the repository or an anonymized
-/// snapshot. Opaque here; the adapter (#31) decides which forms it accepts.
+/// snapshot. Opaque here; the adapter decides which forms it accepts. The
+/// Postgres adapter, `boneli-data-postgres`, takes `sql:<path>` and
+/// `dump:<path>` for a file in the workspace and `database:<name>` for a
+/// database already in the pod (ADR-048, D2).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SnapshotSource(String);
 

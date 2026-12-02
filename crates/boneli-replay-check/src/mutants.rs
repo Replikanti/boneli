@@ -3082,6 +3082,13 @@ enum DataBug {
     /// A copy is named after the run id's last `/` component, so `../x`
     /// gets the copy of run `x`.
     LastComponent,
+    /// A handle the adapter never issued for a snapshot copies the first
+    /// snapshot loaded, as an adapter that passed handles through to SQL
+    /// would clone whatever database they name (#31).
+    CopiesUnknown,
+    /// `remove_copy` forgets the handle, so a second remove is
+    /// `UnknownCopy`, but keeps the copy's data (#31).
+    RemoveForgetsOnly,
 }
 
 struct DataMutant {
@@ -3090,6 +3097,10 @@ struct DataMutant {
     first: Mutex<Option<DatabaseCopy>>,
     /// Copies by the last component of their run id (`LastComponent`).
     named: Mutex<Vec<(String, DatabaseCopy)>>,
+    /// The first snapshot loaded (`CopiesUnknown`).
+    loaded: Mutex<Option<SnapshotId>>,
+    /// The copies removed so far (`RemoveForgetsOnly`).
+    removed: Mutex<Vec<DatabaseCopy>>,
 }
 
 impl DataMutant {
@@ -3107,10 +3118,21 @@ impl DataMutant {
 
 impl DataSnapshot for DataMutant {
     fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
-        self.inner.load(sandbox, source)
+        let snapshot = self.inner.load(sandbox, source)?;
+        Mutex::lock(&self.loaded)
+            .expect("not poisoned")
+            .get_or_insert_with(|| snapshot.clone());
+        Ok(snapshot)
     }
 
     fn copy(&self, snapshot: &SnapshotId, run: &RunId) -> Result<DatabaseCopy, DataError> {
+        if let DataBug::CopiesUnknown = self.bug {
+            let first = Mutex::lock(&self.loaded).expect("not poisoned").clone();
+            return match (self.inner.copy(snapshot, run), first) {
+                (Err(DataError::UnknownSnapshot), Some(first)) => self.inner.copy(&first, run),
+                (result, _) => result,
+            };
+        }
         if let DataBug::LastComponent = self.bug {
             let last = run
                 .as_str()
@@ -3138,6 +3160,14 @@ impl DataSnapshot for DataMutant {
     fn remove_copy(&self, copy: &DatabaseCopy) -> Result<(), DataError> {
         match self.bug {
             DataBug::RemoveIgnored => Ok(()),
+            DataBug::RemoveForgetsOnly => {
+                let mut removed = Mutex::lock(&self.removed).expect("not poisoned");
+                if removed.contains(copy) || self.inner.rows(copy).is_err() {
+                    return Err(DataError::UnknownCopy);
+                }
+                removed.push(copy.clone());
+                Ok(())
+            }
             _ => self.inner.remove_copy(copy),
         }
     }
@@ -3160,6 +3190,10 @@ impl contract::data::Probe<DataMutant> for RowProbe {
         let rows = adapter.inner.rows(&data).map_err(|e| e.to_string())?;
         Ok(rows.iter().any(|row| row == "changed"))
     }
+
+    fn exists(&self, adapter: &DataMutant, copy: &DatabaseCopy) -> Result<bool, String> {
+        Ok(adapter.inner.rows(&adapter.data_of(copy)).is_ok())
+    }
 }
 
 fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
@@ -3170,6 +3204,8 @@ fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
             inner: MemoryDataSnapshot::new(vec![(source.clone(), vec![String::from("seed")])]),
             first: Mutex::new(None),
             named: Mutex::new(Vec::new()),
+            loaded: Mutex::new(None),
+            removed: Mutex::new(Vec::new()),
         },
         sandbox: SandboxId::new(String::from("sandbox-1")),
         source,
@@ -3413,6 +3449,8 @@ pub fn mutants() -> Vec<Mutant> {
         data("copies-independent", DataBug::SharedData),
         data("removed-copy-unknown", DataBug::RemoveIgnored),
         data("hostile-run-ids", DataBug::LastComponent),
+        data("unknown-snapshot", DataBug::CopiesUnknown),
+        data("removed-copy-dropped", DataBug::RemoveForgetsOnly),
     ]);
     for &operation in contract::agent::OPERATIONS {
         all.push(silent_mutant("Agent", operation, move || {
