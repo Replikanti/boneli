@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! systemd-run --user --scope -q -p Delegate=yes env BONELI_SYS_TEST_CGROUP=self \
-//!   cargo test -p boneli-acceptance --test sandbox -- --ignored --nocapture
+//!   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 //! ```
 //!
 //! CI runs it in the weekly `oci-acceptance` workflow on x86_64 and arm64.

@@ -1269,10 +1269,6 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kernel files are checked against Debian's signed archive on every run.
   New: `tools/floor-vm.sh`, `tools/floor-guest.sh`, `tools/test-floor.sh`
   and `tools/host-features.sh`, which ci.yml's `sandbox` job runs too.
-- The kernel-floor leg also runs the host tests of `boneli-sandbox-linux`
-  (#8): three executables instead of two, and step 4 of the host-setup
-  block in the guest. `tools/host-features.sh` prints what the adapter's
-  preflight reads.
   What 6.1 showed: the host-setup block waits for the user manager's
   `systemd/private` socket, since a host without `dbus-user-session` never
   gets the D-Bus one; the host tests' `bpf` form is a map lookup on a bad
@@ -1285,6 +1281,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   residual, ADR-045 D7, stated on `Mount::Bind`). `Mount::Dev` binds its
   six device nodes read-only, so a sandbox cannot change the attributes or
   times of the host's nodes; using them is unchanged.
+- The kernel-floor leg also runs the host tests of `boneli-sandbox-linux`
+  (#8): three executables instead of two, and step 4 of the host-setup
+  block in the guest. `tools/host-features.sh` prints what the adapter's
+  preflight reads.
 - The kernel floor is Linux 6.1 (was 5.19), ADR-044, amending ADR-007 D3:
   `Features::probe` refuses a kernel whose cgroup has the pids
   controller's `pids.max` but not `pids.peak` (added in 6.1) with the new
