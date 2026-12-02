@@ -2066,9 +2066,12 @@ code.
   kill with probability 1 % or less (R-S6). Since #142 the host pin
   judges wiring and liveness only (own file read in at least 5 of 20
   slots, the parent's in at most 5, a stall bound of 3 s, since #178
-  judged on the largest gap less the keeper thread's run delay inside
-  that gap, read after every slot, or on the plain gap where it was not
-  measured); the
+  judged on the largest gap less the keeper thread's run delay over it,
+  at most the gap: the increment from the last look before the gap began
+  (a read in progress allowed for by `max_read`) to the first look after
+  it ended, since the kernel books a wait for a CPU when the thread runs
+  again; the first gap from the keeper thread's start; the plain gap
+  where neither end was measured); the
   cadence (reads per period, late reads, longest gap) is pinned by unit
   tests of `run` on a fake clock (the real wait by the quickest of up
   to 200 one-period waits, under 1.5 periods), because under

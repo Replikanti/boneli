@@ -37,8 +37,8 @@ pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 /// measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s. A shorter
 /// bound sends a starved setup into the kill and the reap after it, which
 /// waits for the child without a bound (ADR-048). A real setup hang still
-/// fails in 10 s in the unit tests of `src/spawn.rs` and `src/anchor.rs`,
-/// which keep their own bounds.
+/// fails in 10 s in the unit tests of `src/spawn.rs`, `src/anchor.rs` and
+/// `src/host.rs`, which keep their own bounds (ADR-048).
 ///
 /// The setup runs inside the sandbox's cgroup: a quota that leaves it less
 /// CPU than it needs stretches it by its CPU debt, and with it every
@@ -49,37 +49,116 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(325);
 // The bound covers the starved setup above (213,473 ms).
 const _: () = assert!(SETUP_TIMEOUT.as_millis() >= 24 * 338_000 / 38);
 
-/// The lines of this test target's sources that set a spawn's setup
-/// timeout to anything but [`SETUP_TIMEOUT`]: `file:line: text`.
-fn other_setup_timeouts() -> Vec<String> {
+/// Whether a source line (leading blanks trimmed) leaves the setup timeout
+/// alone or sets it to [`SETUP_TIMEOUT`] in one of two exact forms: the
+/// field `setup_timeout: <it>,` or the assignment `<path>.setup_timeout =
+/// <it>;`, where `<it>` is `SETUP_TIMEOUT` with one of the paths this
+/// harness or the unit tests' `test_guard` gives it, and nothing else on
+/// the line (#184 review, run 2: an expression, a call or a comment after
+/// it passed a substring check). Any other mention outside a comment line
+/// fails, a read too: the field is the harness's to set.
+fn setup_timeout_line_ok(code: &str) -> bool {
     let field = concat!("setup", "_timeout");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/boneli_sys_tests");
-    let mut dirs = vec![root.clone()];
-    let mut found = Vec::new();
+    let ident = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let names_it = code.match_indices(field).any(|(at, _)| {
+        let bytes = code.as_bytes();
+        !ident(at.checked_sub(1).and_then(|p| bytes.get(p))) && !ident(bytes.get(at + field.len()))
+    });
+    if code.starts_with("//") || !names_it {
+        return true;
+    }
+    let it = |v: &str| {
+        [
+            "SETUP_TIMEOUT",
+            "support::SETUP_TIMEOUT",
+            "crate::support::SETUP_TIMEOUT",
+            "crate::test_guard::SETUP_TIMEOUT",
+        ]
+        .contains(&v)
+    };
+    if let Some(v) = code
+        .strip_prefix(field)
+        .and_then(|r| r.strip_prefix(": "))
+        .and_then(|r| r.strip_suffix(','))
+    {
+        return it(v);
+    }
+    let Some((lhs, v)) = code
+        .strip_suffix(';')
+        .and_then(|r| r.split_once(&format!(".{field} = ")))
+    else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && it(v)
+}
+
+#[test]
+fn setup_timeout_lines() {
+    let f = |rest: &str| format!("{}{rest}", concat!("setup", "_timeout"));
+    for ok in [
+        f(": SETUP_TIMEOUT,"),
+        f(": support::SETUP_TIMEOUT,"),
+        f(": crate::support::SETUP_TIMEOUT,"),
+        f(": crate::test_guard::SETUP_TIMEOUT,"),
+        format!("s.{}", f(" = SETUP_TIMEOUT;")),
+        format!("spec.{}", f(" = support::SETUP_TIMEOUT;")),
+        "let x = 1;".to_string(),
+        format!("// {}", f(": from_secs(10),")),
+        format!("fn other_{}s() -> Vec<String> {{", f("")),
+        format!("if !{}(code) {{", f("_line_ok")),
+    ] {
+        assert!(setup_timeout_line_ok(&ok), "{ok}");
+    }
+    // The forms of the #184 review, run 2, and the plain one.
+    for bad in [
+        f(": support::SETUP_TIMEOUT / 32,"),
+        f(": support::SETUP_TIMEOUT.min(BOUND),"),
+        f(": BOUND, // was SETUP_TIMEOUT"),
+        format!("std::mem::replace(&mut s.{}, BOUND);", f("")),
+        f(": Duration::from_secs(10),"),
+        format!("s.{}", f(" = BOUND;")),
+        format!("s.{}", f(" = SETUP_TIMEOUT * 2;")),
+        format!("let t = s.{};", f("")),
+        f(": OTHER_SETUP_TIMEOUT,"),
+    ] {
+        assert!(!setup_timeout_line_ok(&bad), "{bad}");
+    }
+}
+
+/// The lines of this test target's sources, and of the unit tests in
+/// `src/seccomp/notify.rs`, that set a spawn's setup timeout to anything
+/// but [`SETUP_TIMEOUT`] ([`setup_timeout_line_ok`]): `file:line: text`,
+/// relative to the crate.
+fn other_setup_timeouts() -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.join("tests/boneli_sys_tests")];
+    let mut files = vec![root.join("src/seccomp/notify.rs")];
     while let Some(dir) = dirs.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .map(|e| e.expect("a directory entry").path())
-            .collect();
-        entries.sort();
-        for path in entries {
+        for entry in
+            std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        {
+            let path = entry.expect("a directory entry").path();
             if path.is_dir() {
                 dirs.push(path);
-                continue;
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
             }
-            if path.extension().is_none_or(|x| x != "rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read a test source");
-            for (n, line) in text.lines().enumerate() {
-                let code = line.trim_start();
-                let sets = [":", " =", "="]
-                    .iter()
-                    .any(|op| code.contains(&format!("{field}{op}")));
-                if sets && !code.starts_with("//") && !code.contains("SETUP_TIMEOUT") {
-                    let rel = path.strip_prefix(&root).unwrap_or(&path);
-                    found.push(format!("{}:{}: {code}", rel.display(), n + 1));
-                }
+        }
+    }
+    files.sort();
+    let mut found = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for (n, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if !setup_timeout_line_ok(code) {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                found.push(format!("{}:{}: {code}", rel.display(), n + 1));
             }
         }
     }
@@ -207,20 +286,26 @@ pub fn own_wait_over(wall: Duration, delay: Option<Duration>, bound: Duration) -
     run_delay::own_time(wall, delay) >= bound || wall >= own_wait_ceiling(bound)
 }
 
-/// The wall-clock ceiling of a [`wait_own`] with `bound`: 10 × `bound`,
-/// 1,200 s for the buffered writer's 120 s. Own time alone never ends a
-/// hang that spins on a starved host: at the 48th of the wall time the
-/// writers got at 100 %/24×2 (#178, the least own/wall ratio measured),
-/// 120 s of own time take 96 min, past the 30 min of CI's `sandbox` job,
-/// which then ends with no message. The factor sits between two limits.
-/// Above 15 the ceiling (1,800 s) is past that job's end, so it would not
-/// print the facts there; 10 leaves the job 10 minutes for the tests
-/// before this one. At 1 (120 s) the slowest honest wall runs measured
-/// would reach it: a run past 120 s, its loop 88 s, at 100 %/16×2 (#165,
-/// #178). At 10 an honest run reaches it only with under a tenth of its
-/// wall time as own time, on average, for 20 minutes.
+/// The wall-clock ceiling of a [`wait_own`] with `bound`: 5 × `bound`, 600 s
+/// for the buffered writer's 120 s. Own time alone never ends a hang that
+/// spins on a starved host: at the 48th of the wall time the writers got at
+/// 100 %/24×2 (#178, the least own/wall ratio measured), 120 s of own time
+/// take 96 min, past the end of both CI jobs that run the writers, which
+/// then end with no message. The factor sits between two limits:
+///
+/// - Above: the ceiling must fire inside the shorter job, `floor`
+///   (`timeout-minutes: 15`), with room for the rest of it. On this PR's
+///   run 46979156143 the steps before the host tests took 109 s and the
+///   host tests 97 s in all, 3.4 min together; 5 leaves 5 min of the 15 for
+///   them (and 20 of the `sandbox` job's 30). 7 (840 s) would leave 1 min.
+/// - Below: an honest writer must not reach it. Its own time was at most
+///   5 s (idle, own about wall) and 1.57 s at 100 %/24×2; at 600 s it would
+///   need under 5 / 600 = a 120th of the wall time as own time, 2.5 times
+///   less than the least ratio measured (a 48th). At 1 (120 s) the
+///   slowest honest wall runs measured would reach it: a run past 120 s,
+///   its loop 88 s, at 100 %/16×2 (#165, #178).
 pub fn own_wait_ceiling(bound: Duration) -> Duration {
-    bound.saturating_mul(10)
+    bound.saturating_mul(5)
 }
 
 /// [`wait_bounded`] in the child's own time: the wait fails once its wall
@@ -287,14 +372,22 @@ fn own_wait_bound_is_inclusive() {
 fn own_wait_has_a_wall_ceiling() {
     let s = Duration::from_secs;
     let bound = s(120);
-    assert_eq!(own_wait_ceiling(bound), s(1200));
+    // Inside the shorter of the two CI jobs that run the buffered writers,
+    // `floor` (15 min), with 5 min left for the rest of it (#184 review,
+    // run 2).
+    assert_eq!(own_wait_ceiling(bound), s(600));
+    assert!(own_wait_ceiling(bound) + s(300) <= s(15 * 60));
     // A spinning hang on a host that gives it a 48th of the wall time
-    // (#178) has 25 s of own time after 1,200 s: the ceiling ends it,
+    // (#178) has 12.5 s of own time after 600 s: the ceiling ends it,
     // inclusive.
-    assert!(own_wait_over(s(1200), Some(s(1175)), bound));
+    assert!(own_wait_over(
+        s(600),
+        Some(Duration::from_millis(587_500)),
+        bound
+    ));
     assert!(!own_wait_over(
-        Duration::from_millis(1_199_999),
-        Some(s(1175)),
+        Duration::from_millis(599_999),
+        Some(Duration::from_millis(587_500)),
         bound
     ));
     // A starved honest writer (past 120 s of wall time at 100 %/16×2, #165)

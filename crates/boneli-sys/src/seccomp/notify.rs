@@ -1188,7 +1188,7 @@ mod host {
             ids: crate::Ids::new(0, 0).expect("ids"),
             root: unit.root.clone(),
             cgroup: &cg,
-            setup_timeout: Duration::from_secs(10),
+            setup_timeout: crate::test_guard::SETUP_TIMEOUT,
         };
         let mut pid = 0;
         let child = spawn_with(&spec, Fault::None, seam, &mut pid).expect("spawn the probe");

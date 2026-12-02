@@ -10,6 +10,15 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Exit code of a child that allocated.
 pub const EXIT_ALLOCATED: i32 = 97;
 
+/// Setup timeout of the unit host tests that do not test a setup hang or
+/// the timeout itself: the setup bound of ADR-042 D8, 325 s, the same as
+/// the integration harness's `support::SETUP_TIMEOUT`, so a setup a starved
+/// host stretches is not killed and reaped without a bound (ADR-048).
+pub const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(325);
+
+// The bound covers the starved setup of ADR-048 (213,473 ms).
+const _: () = assert!(SETUP_TIMEOUT.as_millis() >= 24 * 338_000 / 38);
+
 static OWNER: AtomicI32 = AtomicI32::new(0);
 
 fn check() {

@@ -63,9 +63,15 @@ derives from measured setups, 325 s (ADR-042 D8, "Hang bounds"), not 10 s.
 Over the measured starvation (38 ms of CPU in 338 s) the most CPU a setup
 was measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s, below it.
 `concurrent_spawns_from_threads` and the probe behind
-`report_survives_closed_stdio` set their own 10 s until the #184 review;
-the test `every_spawn_takes_the_harness_setup_timeout` now fails on any
-setup timeout in that target other than `SETUP_TIMEOUT`.
+`report_survives_closed_stdio` set their own 10 s until the #184 review,
+and so did the nine host tests of the seccomp supervisor in
+`src/seccomp/notify.rs` (their `start` helper), which test the supervisor,
+not the setup; those take the same 325 s from the unit tests'
+`test_guard::SETUP_TIMEOUT`. The test
+`every_spawn_takes_the_harness_setup_timeout` fails on any setup timeout
+in the integration target or in `src/seccomp/notify.rs` that is not one
+of those two constants, set as a field or an assignment with nothing else
+on the line.
 
 The unit host tests in `src/spawn.rs`, `src/anchor.rs` and `src/host.rs`
 keep their bounds on purpose: they are where a setup hang is named within
