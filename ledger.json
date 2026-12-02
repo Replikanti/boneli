@@ -1864,16 +1864,16 @@
    "title": "boneli-sys: close the runner's descriptors first in the child of spawn",
    "epic": null,
    "order": 72,
-   "state": "pr-review",
-   "owner": "4a278e47",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 185,
    "note": "",
-   "updated_at": "2026-12-02T19:46:37+00:00",
+   "updated_at": "2026-12-02T21:52:44+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2137,14 +2137,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T01:22:51+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 6 of 7 (#169): review run 2 of 3 approve; QA recheck found a race in a new host test (io.max on the shared scope), fix round running"
-  },
   {
    "at": "2026-12-02T01:31:52+00:00",
    "issue": 173,
@@ -2536,6 +2528,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #188 open"
+  },
+  {
+   "at": "2026-12-02T21:52:44+00:00",
+   "issue": 156,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4a278e47",
+   "note": null
   }
  ],
  "open": [
@@ -2558,14 +2558,13 @@
   33,
   49,
   69,
-  156,
   178,
   179,
   180,
   182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T20:49:13+00:00",
+ "updated_at": "2026-12-02T21:52:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
