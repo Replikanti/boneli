@@ -696,8 +696,8 @@
    "state": "pr-review",
    "owner": "0ae8fed0",
    "pr": 188,
-   "note": "PR #188 open",
-   "updated_at": "2026-12-02T20:42:58+00:00",
+   "note": "STOP 2: two-fault cleanup cases follow-up",
+   "updated_at": "2026-12-02T22:42:13+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2138,14 +2138,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T01:31:52+00:00",
-   "issue": 173,
-   "from": "pr-review",
-   "to": "done",
-   "by": "fca723df",
-   "note": null
-  },
-  {
    "at": "2026-12-02T02:24:04+00:00",
    "issue": 8,
    "from": "pr-review",
@@ -2536,6 +2528,14 @@
    "to": "done",
    "by": "4a278e47",
    "note": null
+  },
+  {
+   "at": "2026-12-02T22:42:13+00:00",
+   "issue": 31,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "0ae8fed0",
+   "note": "STOP 2: two-fault cleanup cases follow-up"
   }
  ],
  "open": [
@@ -2564,7 +2564,7 @@
   182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T21:52:46+00:00",
+ "updated_at": "2026-12-02T22:42:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
