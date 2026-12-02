@@ -146,10 +146,26 @@ struct Case {
     fixture: Fixture,
     layers: Vec<PathBuf>,
     _shm: Option<Shm>,
+    /// Whether its roots hold the writable overlay at `/work2`.
+    overlay: bool,
 }
 
 impl Case {
+    /// A case whose roots hold the writable overlay.
     fn new(kind: Kind) -> Case {
+        Case::build(kind, true)
+    }
+
+    /// A case without the writable overlay, for a `spawn` that fails. The
+    /// overlay's unmount at the child's exit syncs the whole host file
+    /// system before the report pipe ends, and `spawn` waits for that end,
+    /// so beside other writers it runs into its setup timeout (#165). An
+    /// exec joined to an anchor does not: the anchor keeps the overlay.
+    fn plain(kind: Kind) -> Case {
+        Case::build(kind, false)
+    }
+
+    fn build(kind: Kind, overlay: bool) -> Case {
         let fixture = Fixture::new("exec-domain");
         let (layers, shm) = match kind {
             Kind::Bind => (vec![fixture.layer.clone()], None),
@@ -180,17 +196,20 @@ impl Case {
             fixture,
             layers,
             _shm: shm,
+            overlay,
         }
     }
 
     fn root(&self, mut mounts: Vec<Mount>, cwd: InsidePath) -> Root {
         let dir = |d: &str| self.fixture.tree().path().join("overlay").join(d);
-        mounts.push(Mount::Overlay {
-            lower: dir("lower"),
-            upper: dir("upper"),
-            work: dir("work"),
-            target: inside("/work2"),
-        });
+        if self.overlay {
+            mounts.push(Mount::Overlay {
+                lower: dir("lower"),
+                upper: dir("upper"),
+                work: dir("work"),
+                target: inside("/work2"),
+            });
+        }
         let mut root = self.fixture.root_with(self.layers.clone(), mounts);
         root.hostname = Hostname::new(rootfs::HOSTNAME).expect("hostname");
         root.cwd = cwd;
@@ -244,6 +263,26 @@ fn fs_type(path: &Path) -> i64 {
     st.f_type as i64
 }
 
+/// The plain case's roots hold no writable overlay, every other case's
+/// one; both hold every other mount of the fixture.
+#[test]
+#[ignore = "host: cgroup v2 delegation (the fixture's harness)"]
+fn plain_case_has_no_writable_overlay() {
+    let overlays = |case: &Case| {
+        let n = |root: Root| {
+            (root.mounts.iter())
+                .filter(|m| matches!(m, Mount::Overlay { .. }))
+                .count()
+        };
+        (n(case.spawn_root()), case.spawn_root().mounts.len())
+    };
+    let (with, plain) = (Case::new(Kind::Bind), Case::plain(Kind::Bind));
+    let (n_with, all_with) = overlays(&with);
+    let (n_plain, all_plain) = overlays(&plain);
+    assert_eq!((n_with, n_plain), (1, 0));
+    assert_eq!(all_plain + 1, all_with);
+}
+
 /// How a program is started.
 enum Entry<'a> {
     Spawn(&'a Case, u32, &'a Cgroup),
@@ -291,6 +330,21 @@ impl Entry<'_> {
                 },
                 stdio,
             ),
+        }
+    }
+
+    /// Fails the test if a `spawn` would get a writable overlay; an exec
+    /// joined to an anchor may (see [`Case::plain`]).
+    fn assert_no_writable_overlay(&self, label: &str) {
+        if let Entry::Spawn(case, ..) = self {
+            let root = case.spawn_root();
+            assert!(
+                !root
+                    .mounts
+                    .iter()
+                    .any(|m| matches!(m, Mount::Overlay { .. })),
+                "{label}: the spawn's root holds a writable overlay"
+            );
         }
     }
 
@@ -344,12 +398,13 @@ fn host_file(path: &Path) -> HostFile {
 }
 
 /// Runs `check` for `spawn` and for an exec joined to an anchor, on every
-/// kind of root, for inside ids 0 and 999.
-fn every_entry(check: &mut dyn FnMut(&str, &Entry<'_>)) {
+/// kind of root, for inside ids 0 and 999; `spawn` with the writable overlay
+/// only if `overlay` (see [`Case::plain`]).
+fn every_entry(overlay: bool, check: &mut dyn FnMut(&str, &Entry<'_>)) {
     let _runs = support::shared();
     for kind in KINDS {
         for uid in [0, 999] {
-            let case = Case::new(kind);
+            let case = Case::build(kind, overlay);
             let cg = cgroup::sandbox("exec-domain");
             check(
                 &format!("{kind:?} uid {uid} spawn"),
@@ -373,7 +428,9 @@ fn a_program_is_never_the_runners_binary() {
     let exe = std::env::current_exe().expect("current_exe");
     let before = host_file(&exe);
     let mut failures = Vec::new();
-    every_entry(&mut |label, entry| {
+    every_entry(false, &mut |label, entry| {
+        // Every spawn here fails after the mounts (see Case::plain).
+        entry.assert_no_writable_overlay(label);
         for way in WAYS {
             match entry.probe(way, "own-exe") {
                 Err(Error::Setup {
@@ -459,7 +516,7 @@ fn the_containers_own_programs_run() {
         }
     }
     want.sort();
-    every_entry(&mut |label, entry| {
+    every_entry(true, &mut |label, entry| {
         let p = entry
             .probe(rootfs::PROBE, "domain-inside")
             .unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -485,7 +542,7 @@ fn further_domains_fit_and_hold() {
     let limit: u32 = host.get("layers").parse().expect("a number");
     assert!(limit > 1, "{}", host.raw);
     assert_eq!(host.get("end"), libc::E2BIG.to_string(), "{}", host.raw);
-    every_entry(&mut |label, entry| {
+    every_entry(true, &mut |label, entry| {
         let p = entry
             .probe(rootfs::PROBE, "domain-layers")
             .unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -561,7 +618,16 @@ const SET_NO_NEW_PRIVS: Refused = (libc::SYS_prctl, Some((0, libc::PR_SET_NO_NEW
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, Landlock ABI 2"]
 fn the_spawn_fails_closed_at_every_call() {
     let _runs = support::shared();
-    let case = Case::new(Kind::Bind);
+    // Every spawn here fails after the mounts (see Case::plain).
+    let case = Case::plain(Kind::Bind);
+    assert!(
+        !case
+            .spawn_root()
+            .mounts
+            .iter()
+            .any(|m| matches!(m, Mount::Overlay { .. })),
+        "the spawn's root holds a writable overlay"
+    );
     let pod_case = Case::new(Kind::Bind);
     let pod_cg = cgroup::sandbox("exec-domain");
     let pod = pod_case.anchor(0, &pod_cg);

@@ -1673,6 +1673,11 @@ tmpfs, on fixture text.
   the same 300 % scope) 10 runs of 10 passed, two of them after one
   starved attempt (`usage_usec` 317,147 and 349,708, then 405,012 and
   475,653); passing values 372,160–508,292, `nr_throttled` 1–10.
+  Since #165 the test uses `cpu.max` `5000 100000`, has no attempts, and
+  judges `usage_usec` from the host against the periods the kernel counted
+  (5,000 × (`nr_periods` + 1) + 50,000, once the spin had 20 periods, one of
+  them throttled; the derivation, and what a starved run does not show, is
+  at the test).
 - `io_limit_throttles_writes`: `io.max` `wbps=4194304` on the device
   behind the sandbox's `/workspace`; the probe writes 8 MiB with
   `O_DIRECT` (else `fdatasync` after every MiB): elapsed ≥ 1.5 s and
@@ -2059,7 +2064,14 @@ code.
   tests of `run` on a fake clock (the real wait by the quickest of up
   to 200 one-period waits, under 1.5 periods), because under
   `CPUQuota=300%` honest keepers read 60-75 % of the periods with up to
-  8.39 % late reads while the skipping mutant shows 24-29 %.
+  8.39 % late reads while the skipping mutant shows 24-29 %. Since #165
+  the buffered tests ask for one keeper read per 10 ticks of a witness
+  thread that waits P\* and counts, the ticks in the keeper's largest gap
+  left out once 50 others remain (the least at which a keeper at 20 × P\*
+  still fails in every phase), instead of one per 10 × P\* of wall time, and wait for the keeper's next read until the witness ticked 200
+  times instead of 1 s, because a starved host wakes neither thread once
+  per 5 ms; a witness that did not tick in the loop is the verdict
+  `NoWitness`, before `KeeperIdle`, and is retried like `NotBuffered`.
 - **MK-P's result and the decision on it.** MK1 failed all three
   buffered tests with `OomKilled` on both CI legs (run 44756507651). MK-P
   (run 44756978618) failed `keeper_reads_its_own_sandbox` and
@@ -2115,7 +2127,7 @@ no swap so it cannot push the host into swapping.
 **Where PR 3 departs from the plan of #6**, each for the reason given
 above: `cpu_limit_throttles` spins on four threads and retries a run
 the host starved (one spinner got 0.3 CPU on the loaded dev host and was
-never throttled, measured), and the timing tests run alone; the IO probe writes incompressible data (zeros
+never throttled, measured; no retries since #165, see there), and the timing tests run alone; the IO probe writes incompressible data (zeros
 reached the compressing btrfs as 299,008 of 8,388,608 bytes, measured); in
 `memory_limit_kills_whole_group` PID 1 waits and its child touches (a dying
 PID 1 takes its whole PID namespace with it); mutant M13 is not observable

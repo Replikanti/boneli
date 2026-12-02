@@ -1414,7 +1414,7 @@ mod tests {
     #[ignore = "host: unprivileged user namespaces"]
     fn every_anchor_step_failure_is_reported() {
         let _host = host_lock();
-        let unit = UnitRoot::new();
+        let unit = UnitRoot::with_overlay();
         cgroup_parent();
         for step in Step::ANCHOR_SEQUENCE {
             let before = open_fds();
@@ -1488,7 +1488,7 @@ mod tests {
     #[ignore = "host: unprivileged user namespaces"]
     fn every_join_step_failure_is_reported() {
         let _host = host_lock();
-        let unit = UnitRoot::new();
+        let unit = UnitRoot::with_overlay();
         let cg = sandbox_cgroup("join-step");
         let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
         for step in Step::JOIN_SEQUENCE {
