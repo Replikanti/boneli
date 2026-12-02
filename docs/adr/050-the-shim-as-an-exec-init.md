@@ -61,9 +61,13 @@ Every call beyond std goes into `boneli_sys::init`, so the shim has no
   `EINVAL` exactly when the thread group has another thread
   (`check_unshare_flags`, unshare(2)); it needs no `/proc` and the policy
   allows it. Then it blocks `SIGCHLD` and the forwarded signals, opens a
-  non-blocking, close-on-exec `signalfd` for them and sets `SIGPIPE` to
-  ignored, so a write to a closed connection is `EPIPE`, not the shim's
-  death.
+  non-blocking, close-on-exec `signalfd` for them, sets `SIGCHLD` to its
+  default disposition without `SA_NOCLDWAIT` (at an inherited `SIG_IGN`
+  the kernel reaps a child itself and sends no `SIGCHLD`, with
+  `SA_NOCLDWAIT` it reaps it before `waitid` can, `do_notify_parent`;
+  review run 1, `init_takes_sigchld_back_from_an_inherited_disposition`)
+  and sets `SIGPIPE` to ignored, so a write to a closed connection is
+  `EPIPE`, not the shim's death.
 - **The forwarded set** (`init::FORWARDED`, 20 signals): the standard
   signals 1 to 31 that are asynchronous and can be caught, without
   `SIGCHLD` (the init's own) and `SIGPIPE` (ignored). The fault signals
@@ -81,10 +85,14 @@ Every call beyond std goes into `boneli_sys::init`, so the shim has no
   from the parent rather than resetting it"), so the program would start
   with `SIGCHLD` and every forwarded signal blocked, and it starts the
   child through `posix_spawn` where it can, which glibc runs on `clone3`,
-  a call the sandbox refuses and records (ADR-043). `fork` uses `clone`
-  in glibc and musl. Measured by `init_spawn_adds_no_refused_call`: no
-  refused call through `Init::spawn`, exactly the `clone3` row through
-  std's `Command` in the same sandbox.
+  a call the sandbox refuses and records (ADR-043). glibc's `fork` uses
+  `clone`; musl's `_Fork` uses the `fork` system call where the
+  architecture has one (x86_64, number 57) and `clone` where it has none
+  (aarch64); the census has both as `Own`. Measured for glibc by
+  `init_spawn_adds_no_refused_call`: no refused call through
+  `Init::spawn`, exactly the `clone3` row through std's `Command` in the
+  same sandbox. The static musl shim is measured by part 2's host tests
+  on its own artifact (D8).
 - **`next_signal`, `reap`, `forward`**: `reap` is `waitid(P_ALL, WEXITED |
   WNOHANG)` and returns `None` for "nothing ended" and "no child"; standard
   signals do not queue, so a `SIGCHLD` means "reap until `None`"
@@ -120,7 +128,17 @@ but root or the runner's user (so no other user can replace what every
 container executes), writable by group or others, or not executable by
 the runner (the owner bit when the runner owns it, else the others bit; a
 runner with supplementary groups is refused by the preflight unless
-overridden, ADR-042 D9). Every container's top layer gets an empty mount
+overridden, ADR-042 D9). The owner rule holds only with the directories
+above: each must pass the store roots' ancestor rule (ADR-021 D2,
+sshd's `StrictModes`: owned by root or the runner, not writable by group
+or others unless sticky; `boneli_private_dir::check_ancestor_dirs`,
+`OpenError::ShimAncestor`), because whoever may rename an entry of an
+ancestor can rename a file of their own into the shim's place after the
+check, and every later pod would bind it (review run 1). The shim must
+also not lie on a `noexec` mount (`statvfs` `ST_NOEXEC`,
+`boneli_sys::fs::mounted_noexec`): the bind keeps that flag, locked
+across the user namespace, so every exec of the shim would fail with
+`EACCES` in every pod instead of at `new`. Every container's top layer gets an empty mount
 point `run/boneli/shim`, and the existing read-only bind puts the file
 there (`boneli_sandbox_linux::SHIM_PATH`). Binds are read-only, `nosuid`
 and `nodev`, not `noexec`, so the shim runs, and ADR-047's domain allows
@@ -218,6 +236,8 @@ floor included. Release packaging waits for #32.
   sizing is #13's.
 - The program's exit status loses the distinction between "exited with
   128 + n" and "killed by n"; #12 maps it back.
+- `new` checks the shim's path once; nothing re-checks it per pod. The
+  ancestor rule is what keeps it the file that was checked.
 - A pod without a configured shim is as before; the adapter's tests and
   the acceptance pod run with `shim: None`.
 - The `.init_array` probe runs before std's runtime setup (no `SIGPIPE`

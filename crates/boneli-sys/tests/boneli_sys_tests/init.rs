@@ -70,6 +70,7 @@ fn run(action: &str) -> Result<(), String> {
         "refusals" => refusals(),
         "forward" => forward(),
         "threads" => threads(),
+        "sigchld" => sigchld(),
         other => Err(format!("unknown init action {other:?}")),
     }
 }
@@ -287,6 +288,37 @@ fn forward() -> Result<(), String> {
     Ok(())
 }
 
+/// `SIGCHLD` at `SIG_IGN` (`BONELI_INIT_MODE=ignored`) or with
+/// `SA_NOCLDWAIT` (`nocldwait`) before `Init::take`, as a launcher other
+/// than the runtime may leave it: either would let the kernel reap the
+/// children before `reap` sees them.
+fn sigchld() -> Result<(), String> {
+    // SAFETY: an all-zero sigaction is valid storage to fill.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    match std::env::var("BONELI_INIT_MODE").as_deref() {
+        Ok("ignored") => action.sa_sigaction = libc::SIG_IGN,
+        Ok("nocldwait") => {
+            action.sa_sigaction = libc::SIG_DFL;
+            action.sa_flags = libc::SA_NOCLDWAIT;
+        }
+        other => return Err(format!("BONELI_INIT_MODE {other:?}")),
+    }
+    // SAFETY: action is a valid sigaction; no old action is requested.
+    if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } < 0 {
+        return Err(String::from("sigaction(SIGCHLD)"));
+    }
+    let init = take()?;
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    put("init_SigIgn", &format!("{:016x}", mask(&status, "SigIgn")));
+    let pid = init
+        .spawn(&program("/bin/true", &[])?)
+        .map_err(|e| format!("spawn: {e}"))?;
+    let seen = collect(&init, 1, |_, _| Ok(()))?;
+    put("pid_matches", &(seen.ended[0].0 == pid).to_string());
+    put("status", &format!("{:?}", seen.ended[0].1));
+    Ok(())
+}
+
 /// PID 1 with a second thread, as a libtest probe is.
 fn threads() -> Result<(), String> {
     let _other = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(60)));
@@ -414,6 +446,21 @@ fn init_forwards_to_the_program() {
     assert_eq!(p.get("signal"), libc::SIGTERM.to_string(), "{}", p.raw);
     assert_eq!(p.get("sender_is_program"), "true", "{}", p.raw);
     assert_eq!(p.get("status"), "Exited(42)", "{}", p.raw);
+}
+
+/// An inherited `SIGCHLD` at `SIG_IGN` or with `SA_NOCLDWAIT` is reset by
+/// `Init::take`: the program's exit still reaches the signalfd and `reap`.
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn init_takes_sigchld_back_from_an_inherited_disposition() {
+    for mode in ["ignored", "nocldwait"] {
+        let p = run_probe("init-sigchld", ids(0, 0), &[("BONELI_INIT_MODE", mode)]);
+        p.assert_ok();
+        let ignored = u64::from_str_radix(p.get("init_SigIgn"), 16).expect("hex");
+        assert_eq!(ignored & bit(libc::SIGCHLD), 0, "{mode}: {}", p.raw);
+        assert_eq!(p.get("pid_matches"), "true", "{mode}: {}", p.raw);
+        assert_eq!(p.get("status"), "Exited(0)", "{mode}: {}", p.raw);
+    }
 }
 
 /// A PID 1 with a second thread, which a libtest probe always has, is

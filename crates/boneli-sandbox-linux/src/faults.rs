@@ -63,6 +63,10 @@ pub(crate) struct Faults {
     /// What the runner wrote back for pods, in order.
     #[cfg(test)]
     synced: Mutex<Vec<PathBuf>>,
+    /// The files a [`Fault::SkipWriteBack`] left unwritten, each with
+    /// whether it was held as delayed allocation right then.
+    #[cfg(test)]
+    unwritten: Mutex<Vec<(PathBuf, bool)>>,
 }
 
 #[cfg(test)]
@@ -145,9 +149,34 @@ impl Faults {
         }
     }
 
-    /// Whether the write-backs of a pod's name files are left out.
-    pub(crate) fn skip_write_back(&self) -> bool {
-        self.has(Fault::SkipWriteBack)
+    /// Whether the write-back of `path`, made for a pod, is left out. A
+    /// file left out is asked at once whether it is held as delayed
+    /// allocation, before anything else on the host can write it back:
+    /// the control of `name_files_leave_nothing_dirty`.
+    pub(crate) fn skip_write_back(&self, path: &Path) -> bool {
+        if !self.has(Fault::SkipWriteBack) {
+            return false;
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            use std::os::fd::AsFd;
+            let file = std::fs::File::open(path).expect("open a file left unwritten");
+            let held = boneli_sys::fs::delayed_allocation(file.as_fd()).expect("fiemap");
+            self.unwritten
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((path.to_path_buf(), held));
+        }
+        true
+    }
+
+    /// Takes what [`Faults::skip_write_back`] recorded, in order.
+    pub(crate) fn take_unwritten(&self) -> Vec<(PathBuf, bool)> {
+        std::mem::take(
+            &mut self
+                .unwritten
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Records a write-back of `path` for a pod, or fails it.
@@ -209,7 +238,7 @@ impl Faults {
 
     pub(crate) fn before_resume(&self, _: bool, _: &Path) {}
 
-    pub(crate) fn skip_write_back(&self) -> bool {
+    pub(crate) fn skip_write_back(&self, _: &Path) -> bool {
         false
     }
 

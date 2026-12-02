@@ -17,8 +17,12 @@
 //! `Command`: std keeps the parent's signal mask, so the program would start
 //! with `SIGCHLD` and every forwarded signal blocked, and it starts the
 //! child through `posix_spawn` where it can, which glibc runs on `clone3`, a
-//! call the sandbox refuses and records (ADR-007 D2, ADR-043). glibc's and
-//! musl's `fork` use `clone`.
+//! call the sandbox refuses and records (ADR-007 D2, ADR-043). glibc's
+//! `fork` uses `clone`; musl's `_Fork` uses the `fork` system call where
+//! the architecture has one (x86_64) and `clone` where it has none
+//! (aarch64). Both are allowed (`Own` in the census); the host tests
+//! measure glibc's, and the static musl shim of #9's second part is
+//! measured there.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -158,8 +162,10 @@ impl Init {
     /// is PID 1 of its PID namespace and has one thread, and with
     /// [`Error::InvalidSignal`] for a signal of `forwarded` that cannot be
     /// blocked or is `SIGCHLD`; then blocks `SIGCHLD` and `forwarded`,
-    /// opens a non-blocking, close-on-exec `signalfd` for them and sets
-    /// `SIGPIPE` to ignored, so a write to a closed connection is an
+    /// opens a non-blocking, close-on-exec `signalfd` for them, sets
+    /// `SIGCHLD` to its default disposition without `SA_NOCLDWAIT` (an
+    /// inherited `SIG_IGN` or `SA_NOCLDWAIT` would let the kernel reap the
+    /// children) and sets `SIGPIPE` to ignored, so a write to a closed connection is an
     /// `EPIPE` and not the init's death. A refusal changes nothing; a
     /// failed call afterwards restores the mask.
     pub fn take(forwarded: &[c_int]) -> Result<Init> {
@@ -183,6 +189,7 @@ impl Init {
         let set = signal_set(forwarded)?;
         let old = block(set)?;
         let taken = open_signalfd(set).and_then(|signals| {
+            default_sigchld()?;
             ignore_sigpipe()?;
             Ok(Init { signals })
         });
@@ -402,29 +409,45 @@ fn open_signalfd(set: u64) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-fn ignore_sigpipe() -> Result<()> {
-    let ignore = ffi::KernelSigaction {
-        handler: libc::SIG_IGN,
+/// Sets the disposition of `signo` to `handler` with no flags, so also
+/// without `SA_NOCLDWAIT`; `call` names it in an error.
+fn set_disposition(signo: c_int, handler: usize, call: &'static str) -> Result<()> {
+    let action = ffi::KernelSigaction {
+        handler,
         flags: 0,
         restorer: 0,
         mask: 0,
     };
-    // SAFETY: ignore is a valid kernel sigaction for the call's duration;
+    // SAFETY: action is a valid kernel sigaction for the call's duration;
     // no old action is requested.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_rt_sigaction,
-            libc::SIGPIPE,
-            &ignore as *const ffi::KernelSigaction,
+            signo,
+            &action as *const ffi::KernelSigaction,
             0usize,
             ffi::SIGSET_SIZE,
         )
     };
     if rc < 0 {
-        Err(Error::last("rt_sigaction(SIGPIPE)"))
+        Err(Error::last(call))
     } else {
         Ok(())
     }
+}
+
+/// `SIGCHLD` at its default disposition without `SA_NOCLDWAIT`, whatever
+/// the process inherited: at `SIG_IGN` the kernel reaps a child itself and
+/// sends no `SIGCHLD`, and with `SA_NOCLDWAIT` it sends one but reaps the
+/// child before `waitid` can, so either way an exit would be lost
+/// (`do_notify_parent`). Blocked, the default disposition queues the
+/// signal for the signalfd.
+fn default_sigchld() -> Result<()> {
+    set_disposition(libc::SIGCHLD, libc::SIG_DFL, "rt_sigaction(SIGCHLD)")
+}
+
+fn ignore_sigpipe() -> Result<()> {
+    set_disposition(libc::SIGPIPE, libc::SIG_IGN, "rt_sigaction(SIGPIPE)")
 }
 
 fn cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {

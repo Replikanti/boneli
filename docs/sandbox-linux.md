@@ -197,7 +197,11 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   (ADR-050 D4); `None` leaves it out. `new` refuses a path that is relative
   or not its own resolved path, not a regular file, owned by anyone but
   root or the runner's user, writable by group or others, or not
-  executable by the runner. Install it root-owned with mode 0755.
+  executable by the runner; in a directory that someone else could rename
+  entries of (any directory above it owned by another user, or writable
+  by group or others without the sticky bit, `OpenError::ShimAncestor`);
+  or on a `noexec` mount. Install it root-owned with mode 0755 in a
+  root-owned directory such as `/usr/local/libexec/boneli`.
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most
