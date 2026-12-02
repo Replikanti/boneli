@@ -1187,7 +1187,8 @@ container resumes (part 7, review run 1: they are fresh host inodes, and
 an `fsync` of one in a pod would run its commit under the pod's CPU limit,
 the class of D6's durable layers; `name_files_are_written_back`, and
 `name_files_leave_nothing_dirty`, which asks the file system through
-FIEMAP, `boneli_sys::fs::delayed_allocation`, that no name file is held as
+FIEMAP, `boneli_sys::fs::delayed_allocation` (built for tests only,
+through the `test-seam` feature, since #180), that no name file is held as
 delayed allocation: a cgroup's dirty bytes cannot tell, since on ext4 the
 write-back itself leaves the journal's metadata dirty), and bound
 read-only over the empty files

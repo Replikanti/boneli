@@ -138,6 +138,9 @@ fn sealed_layers_are_durable() {
 /// [`CONTROL_BUDGET`] is spent, so a question that never sees an unwritten
 /// file still fails the test. The main assertion is unchanged: one create,
 /// nothing held once it returns.
+///
+/// `delayed_allocation` is built for tests only: this crate's
+/// `[dev-dependencies]` enable `boneli-sys/test-seam` for it (#180).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn name_files_leave_nothing_dirty() {
