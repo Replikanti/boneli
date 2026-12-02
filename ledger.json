@@ -1864,7 +1864,7 @@
    "title": "boneli-sys: close the runner's descriptors first in the child of spawn",
    "epic": null,
    "order": 72,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "4a278e47",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -1873,7 +1873,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:43:05+00:00",
+   "updated_at": "2026-12-02T16:56:37+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T23:48:11+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PRs 1-5 + extra #172 (ADR-047 exec domain) merged; PR 6 of 7 (#169) being rebased over #170 and #172, then QA recheck and review run 2 of 3"
-  },
   {
    "at": "2026-12-01T23:56:45+00:00",
    "issue": 173,
@@ -2510,6 +2502,14 @@
    "to": "implementing",
    "by": "d1d668e0",
    "note": null
+  },
+  {
+   "at": "2026-12-02T16:56:37+00:00",
+   "issue": 156,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "4a278e47",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T16:56:18+00:00",
+ "updated_at": "2026-12-02T16:56:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
