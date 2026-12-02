@@ -1536,6 +1536,48 @@ mod tests {
 
     #[test]
     #[ignore = "host: unprivileged user namespaces"]
+    fn joined_exec_sweep_keeps_late_descriptors_from_the_program() {
+        // As `spawn`'s `exec_sweep_keeps_late_descriptors_from_the_program`,
+        // for an exec joined to an anchor: a descriptor its second stage
+        // opens before the sweep never reaches the program, one opened
+        // after it does (the control).
+        let _host = host_lock();
+        let unit = UnitRoot::new();
+        let cg = sandbox_cgroup("exec-sweep");
+        let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
+        let mut e = exec_spec("/bin/sh", Duration::from_secs(10));
+        e.args = vec![
+            "-c".into(),
+            format!("[ ! -e /proc/self/fd/{} ]", crate::child::INHERITABLE_FD).into(),
+        ];
+        for (step, want, what) in [
+            (
+                Step::Stdio,
+                0,
+                "a descriptor opened before the sweep reached the program",
+            ),
+            (
+                Step::Listener,
+                1,
+                "control: the program did not see a descriptor opened after the sweep",
+            ),
+        ] {
+            let mut child = pod
+                .exec_inner(&e, stdio(), Fault::Inheritable(step), Seam::None)
+                .unwrap_or_else(|err| panic!("exec with the descriptor at {step:?}: {err:?}"));
+            assert_eq!(
+                child.wait().expect("wait"),
+                spawn::ExitStatus::Exited(want),
+                "{what}"
+            );
+            assert_eq!(child.denials().failed(), None);
+        }
+        drop(pod);
+        cg.destroy().expect("destroy the cgroup");
+    }
+
+    #[test]
+    #[ignore = "host: unprivileged user namespaces"]
     fn hung_stages_time_out() {
         let _host = host_lock();
         let unit = UnitRoot::new();

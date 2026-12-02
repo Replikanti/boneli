@@ -558,7 +558,17 @@ pub(crate) enum Fault {
     /// process has exited by itself: a join's first stage, which by then
     /// has cloned the second (part 4).
     JoinFailsAfterExit,
+    /// At the step, the child opens `/` without close-on-exec at
+    /// [`INHERITABLE_FD`]: a descriptor a step or another thread opened
+    /// after the early close, which only the close-on-exec sweep before the
+    /// exec keeps from the program (CVE-2024-21626 class, #156).
+    Inheritable(Step),
 }
+
+/// The descriptor [`Fault::Inheritable`] leaves open, above those a test
+/// process hands the child to keep.
+#[cfg(test)]
+pub(crate) const INHERITABLE_FD: c_int = 512;
 
 /// The bytes [`Fault::Stale`] writes, XOR-masked with 0xa5 so that the
 /// binary's read-only data never holds them in clear.
@@ -613,6 +623,25 @@ pub(crate) fn inject(fault: Fault, step: Step) -> Result<(), Failure> {
         }
         Fault::Stale(s) if s == step => {
             stale_frame();
+            Ok(())
+        }
+        Fault::Inheritable(s) if s == step => {
+            // SAFETY: the path is a valid C string.
+            let fd = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            if fd < 0 {
+                return Err(fail(step, 1, errno()));
+            }
+            // F_DUPFD clears close-on-exec on the copy. A kept descriptor
+            // at INHERITABLE_FD moves the copy higher and fails the step,
+            // so a test never passes on a leak at another number.
+            // SAFETY: fcntl takes plain integers.
+            let leaked = unsafe { libc::fcntl(fd, libc::F_DUPFD, INHERITABLE_FD) };
+            let e = errno();
+            // SAFETY: fd was opened above and is closed once.
+            unsafe { libc::close(fd) };
+            if leaked != INHERITABLE_FD {
+                return Err(fail(step, 2, if leaked < 0 { e } else { libc::EBADF }));
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -1381,7 +1410,8 @@ fn exec_tail(exec: &ExecPlan<'_>, fault: Fault) -> Result<(), Failure> {
     // at exec (CVE-2024-21626 class). CLOEXEC instead of closing keeps the
     // report pipe open until the exec itself. The early close right after
     // the clone already dropped the runner's descriptors; this sweep
-    // covers what the steps since opened or a joined exec's stages kept.
+    // covers what the steps since opened or a joined exec's stages kept
+    // (tested through `Fault::Inheritable`).
     inject(fault, Step::CloseFds)?;
     // SAFETY: close_range takes plain integers.
     let rc = unsafe {
