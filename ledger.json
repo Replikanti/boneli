@@ -693,11 +693,11 @@
    "title": "boneli-data-postgres: the DataSnapshot port for Postgres in the pod",
    "epic": 24,
    "order": 15,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "0ae8fed0",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T09:40:39+00:00",
+   "updated_at": "2026-12-02T09:58:57+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2112,14 +2112,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T22:52:53+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 6 of 7 (#169) fixed after round 1 (2e863d0, CI green), waits for #172 (Landlock exec domain, extra part before it), which is in QA and review run 1"
-  },
-  {
    "at": "2026-12-01T23:04:06+00:00",
    "issue": 162,
    "from": "pr-review",
@@ -2510,6 +2502,14 @@
    "to": "done",
    "by": "32b593b4",
    "note": null
+  },
+  {
+   "at": "2026-12-02T09:58:57+00:00",
+   "issue": 31,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "0ae8fed0",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:49:18+00:00",
+ "updated_at": "2026-12-02T09:58:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
