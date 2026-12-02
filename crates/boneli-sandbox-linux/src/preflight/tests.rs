@@ -9,13 +9,28 @@ const RELEASE: &str = "6.1.0-test";
 
 const WITH_NSDELEGATE: &str = "30 1 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
 
-/// The five modules of the fixture's tree: two classifiers by alias, one by
-/// its path in `modules.dep` alone, one out of tree outside `net/sched`
-/// (6.1 asks for `cls_<kind>` by name), and one binfmt handler.
-const WANTED: [&str; 5] = ["binfmt_aout", "cls_basic", "cls_fw", "cls_u32", "cls_x"];
+/// The seven modules of the fixture's tree: two classifiers by alias, one
+/// by its path in `modules.dep` alone, two out of tree outside `net/sched`
+/// (6.1 asks for `cls_<kind>` by name), one of them with `-` in its file
+/// name, one module a plain `cls-` alias names, and one binfmt handler.
+const WANTED: [&str; 7] = [
+    "binfmt_aout",
+    "cls_basic",
+    "cls_fw",
+    "cls_u32",
+    "cls_x",
+    "cls_zz",
+    "yy_driver",
+];
 
-/// The initial user namespace's `uid_map`.
-const IDENTITY: &str = "         0          0 4294967295\n";
+/// The inodes of the initial user, PID and mount namespaces (the last one
+/// fixed only since 6.17).
+const USER_INIT: u64 = 0xEFFF_FFFD;
+const PID_INIT: u64 = 0xEFFF_FFFC;
+const MNT_INIT: u64 = 0xEFFF_FFF8;
+
+/// An inode of a namespace created later.
+const OTHER: u64 = 4_026_532_307;
 
 fn ok() -> Result<(), Vec<Missing>> {
     Ok(())
@@ -50,21 +65,23 @@ impl Fixture {
         let f = Fixture(dir);
         f.status(1000, 1000, "1000");
         f.write("proc/self/mountinfo", WITH_NSDELEGATE);
-        f.write("proc/self/uid_map", IDENTITY);
+        for (kind, ino) in [("user", USER_INIT), ("pid", PID_INIT), ("mnt", MNT_INIT)] {
+            f.ns(kind, &format!("{kind}:[{ino}]"));
+        }
         f.write("proc/sys/kernel/modules_disabled", "0\n");
         f.write("proc/sys/kernel/osrelease", &format!("{RELEASE}\n"));
         f.write(
             &format!("modules/{RELEASE}/modules.alias"),
             "alias net-cls-u32 cls_u32\nalias net-cls-basic cls_basic\n\
              alias fs-binfmt_misc binfmt_misc\nalias binfmt-0064 binfmt_aout\n\
-             alias net-pf-2-proto-132 sctp\n",
+             alias net-pf-2-proto-132 sctp\nalias cls-yy yy-driver\nalias clsx-nope nope\n",
         );
         f.write(
             &format!("modules/{RELEASE}/modules.dep"),
             "kernel/net/sched/cls_u32.ko.xz:\nkernel/net/sched/cls_basic.ko.xz:\n\
              kernel/net/sched/cls_fw.ko: kernel/net/sched/sch_x.ko\n\
              kernel/net/sched/sch_x.ko:\nkernel/fs/binfmt_misc.ko.xz:\n\
-             updates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\n",
+             updates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n",
         );
         f.write("proc/sys/fs/binfmt_misc/status", "enabled\n");
         f.write("proc/sys/fs/binfmt_misc/register", "");
@@ -81,6 +98,14 @@ impl Fixture {
         let path = self.path(rel);
         fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir -p");
         fs::write(&path, content).expect("write");
+    }
+
+    /// The runner's `self/ns/<kind>` link, reading `target`.
+    fn ns(&self, kind: &str, target: &str) {
+        let link = self.path(&format!("proc/self/ns/{kind}"));
+        fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
+        let _ = fs::remove_file(&link);
+        symlink(target, &link).expect("symlink");
     }
 
     /// The runner's `self/status`: its uid, gid and `Groups:` line.
@@ -160,13 +185,15 @@ fn preflight_modprobe_rules() {
             && !text.contains("sch_x")
             && !text.contains("binfmt_misc")
             && !text.contains("notcls")
+            && !text.contains("nope")
     );
 
     // Tabs, trailing blanks, a continuation and `-` for `_` parse like kmod.
     f.write(
         "etc/a.conf",
         "# comment\n\ninstall\tcls_u32\t/bin/false  \ninstall cls-basic \\\n /usr/bin/true\n\
-         install   cls_fw   /usr/bin/false\ninstall binfmt-aout /bin/true\ninstall cls_x /bin/false",
+         install   cls_fw   /usr/bin/false\ninstall binfmt-aout /bin/true\ninstall cls_x /bin/false\n\
+         install cls-zz /bin/false\ninstall yy_driver /bin/false",
     );
     assert_eq!(f.uncovered(), Vec::<String>::new());
     assert_eq!(f.modules(), Ok(()));
@@ -220,7 +247,7 @@ fn preflight_modprobe_rules() {
     // A glob that keeps them out counts for every module it matches.
     f.write(
         "usr/a.conf",
-        "install cls_* /usr/bin/true\ninstall binfmt-* /bin/false\n",
+        "install cls_* /usr/bin/true\ninstall binfmt-* /bin/false\ninstall yy-* /bin/false\n",
     );
     fs::remove_file(f.path("usr/boneli.conf")).expect("rm");
     assert_eq!(f.modules(), Ok(()));
@@ -233,7 +260,10 @@ fn preflight_modprobe_rules() {
          install cls_basic] /bin/false\ninstall cls_[bf][aw]* /bin/false\n\
          install cls_u32 /bin/false\n",
     );
-    assert_eq!(f.uncovered(), all(&["binfmt_aout", "cls_u32", "cls_x"]));
+    assert_eq!(
+        f.uncovered(),
+        all(&["binfmt_aout", "cls_u32", "cls_x", "cls_zz", "yy_driver"])
+    );
 
     // An unreadable file refuses, it does not pass.
     if !running_as_root() {
@@ -615,8 +645,10 @@ fn fnmatch_forms() {
 
 /// The module tree, kmod's configuration and the binfmt interpreters are
 /// the host's only in the host's mount namespace, where the kernel's
-/// modprobe helper and binfmt_misc resolve them; a runner detectably
-/// elsewhere is refused by both checks, under their overrides.
+/// modprobe helper and binfmt_misc resolve them. A runner in another user
+/// or PID namespace, or, from Linux 6.17 on, in another mount namespace,
+/// is refused by both checks, under their overrides; before 6.17 another
+/// mount namespace cannot be told from the initial one.
 #[test]
 fn preflight_host_mount_namespace() {
     let f = Fixture::new("mountns");
@@ -638,10 +670,10 @@ fn preflight_host_mount_namespace() {
         &format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
     );
     let both = |f: &Fixture| (f.modules(), binfmt(&proc));
-    assert_eq!(both(&f), (Ok(()), Ok(())));
+    let passed = |f: &Fixture, case: &str| assert_eq!(both(f), (Ok(()), Ok(())), "{case}");
     let refused = |f: &Fixture, what: &str| {
         let (modules, binfmt) = both(f);
-        for gap in [modules.expect_err("modules"), binfmt.expect_err("binfmt")] {
+        for gap in [modules.expect_err(what), binfmt.expect_err(what)] {
             let text = gap.to_string();
             assert!(
                 text.contains(what) && text.contains("host's mount namespace"),
@@ -649,33 +681,55 @@ fn preflight_host_mount_namespace() {
             );
         }
     };
-    // A user namespace of its own.
-    f.write("proc/self/uid_map", "         0       1000          1\n");
+    // Every release of these cases has the fixture's module tree.
+    for release in ["6.16.9", "6.17.0", "7.2.10-200.fc44.x86_64", "x"] {
+        symlink(RELEASE, f.path(&format!("modules/{release}"))).expect("symlink");
+    }
+    let release = |r: &str| f.write("proc/sys/kernel/osrelease", &format!("{r}\n"));
+    passed(&f, "all initial on the floor");
+    release("7.2.10-200.fc44.x86_64");
+    passed(&f, "all initial on 7.2");
+    // A user namespace of its own, also where its map is the identity.
+    f.ns("user", &format!("user:[{OTHER}]"));
     refused(&f, "user namespace of its own");
-    f.write("proc/self/uid_map", "");
-    refused(&f, "user namespace of its own");
-    fs::remove_file(f.path("proc/self/uid_map")).expect("rm");
-    refused(&f, "uid_map cannot be read");
-    f.write("proc/self/uid_map", IDENTITY);
-    // init's mount namespace readable: compared with the runner's.
-    fs::create_dir_all(f.path("proc/1/ns")).expect("mkdir");
-    fs::create_dir_all(f.path("proc/self/ns")).expect("mkdir");
-    symlink("mnt:[4026531841]", f.path("proc/1/ns/mnt")).expect("symlink");
-    symlink("mnt:[4026532999]", f.path("proc/self/ns/mnt")).expect("symlink");
-    refused(&f, "is not init's");
+    f.ns("user", "user:[x]");
+    refused(&f, "reads \"user:[x]\"");
+    fs::remove_file(f.path("proc/self/ns/user")).expect("rm");
+    refused(&f, "ns/user cannot be read");
+    f.ns("user", &format!("user:[{USER_INIT}]"));
+    // A PID namespace of its own: a container, whose pid 1 is its own.
+    f.ns("pid", &format!("pid:[{OTHER}]"));
+    refused(&f, "pid namespace of its own");
+    f.ns("pid", &format!("pid:[{PID_INIT}]"));
+    // Another mount namespace: refused from 6.17 on, which has the fixed
+    // initial inode, undecidable before.
+    f.ns("mnt", &format!("mnt:[{OTHER}]"));
+    refused(&f, "is not the initial one");
+    release("6.17.0");
+    refused(&f, "is not the initial one");
+    release("6.16.9");
+    passed(&f, "another mount namespace on 6.16");
+    release(RELEASE);
+    passed(&f, "another mount namespace on the floor");
+    release("x");
+    refused(&f, "cannot be told");
     fs::remove_file(f.path("proc/self/ns/mnt")).expect("rm");
     refused(&f, "ns/mnt cannot be read");
-    symlink("mnt:[4026531841]", f.path("proc/self/ns/mnt")).expect("symlink");
-    assert_eq!(both(&f), (Ok(()), Ok(())));
-    // init's unreadable (the unprivileged case): not decided, not refused.
-    fs::remove_file(f.path("proc/1/ns/mnt")).expect("rm");
-    fs::remove_file(f.path("proc/self/ns/mnt")).expect("rm");
-    symlink("mnt:[4026532999]", f.path("proc/self/ns/mnt")).expect("symlink");
-    assert_eq!(both(&f), (Ok(()), Ok(())));
     // Outside, but nothing the kernel could load or run: modules disabled,
     // binfmt_misc disabled.
-    f.write("proc/self/uid_map", "0 1000 1\n");
+    f.ns("user", &format!("user:[{OTHER}]"));
     f.write("proc/sys/kernel/modules_disabled", "1\n");
     f.write("proc/sys/fs/binfmt_misc/status", "disabled\n");
-    assert_eq!(both(&f), (Ok(()), Ok(())));
+    passed(&f, "nothing to load or run");
+}
+
+#[test]
+fn kernel_release_forms() {
+    assert_eq!(release_of("7.2.10-200.fc44.x86_64"), Some((7, 2)));
+    assert_eq!(release_of("6.1.0-56-amd64"), Some((6, 1)));
+    assert_eq!(release_of("6.17-rc1"), Some((6, 17)));
+    assert_eq!(release_of("6.17.0"), Some((6, 17)));
+    for odd in ["", "x", "6", "6.x", "-6.1"] {
+        assert_eq!(release_of(odd), None, "{odd:?}");
+    }
 }

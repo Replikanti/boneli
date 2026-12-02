@@ -118,6 +118,44 @@ fn sealed_layers_are_durable() {
     host.adapter.release(&layer).expect("release");
 }
 
+/// What the name files leave in the page cache: nothing waits to be
+/// written once `create` returns. Four containers have 12 name files, at
+/// least a page each, so without the write-back 48 KiB of the run's cgroup
+/// are dirty; the test allows half. `memory.stat` counts a change this
+/// small only after the kernel's periodic flush of its statistics (every
+/// 2 s), so the read waits 4 s.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn name_files_leave_nothing_dirty() {
+    // Alone: no other pod may write in the run's cgroup meanwhile.
+    let _runs = exclusive();
+    let host = Host::new("names-clean");
+    let mut spec = two();
+    spec.containers = (0..4)
+        .map(|k| container(&format!("c{k}"), "rootfs-1"))
+        .collect();
+    // A first pod makes the adapter's directories; then nothing of the
+    // scratch tree waits to be written.
+    let id = host.pod(&spec);
+    host.adapter.destroy(&id).expect("destroy");
+    let scratch = fs::File::open(&host.scratch.0).expect("open the scratch directory");
+    boneli_sys::sync_filesystem(&scratch).expect("syncfs");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let before = unwritten();
+    let id = host.pod(&spec);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let left = unwritten();
+    report(&format!(
+        "name_files_leave_nothing_dirty: {before} bytes unwritten before a create of 4 \
+         containers, {left} after"
+    ));
+    assert!(
+        left < 24 << 10,
+        "{left} bytes wait to be written after the create"
+    );
+    host.adapter.destroy(&id).expect("destroy");
+}
+
 /// The name files are host inodes bound into the pod, so the runner writes
 /// them back, with their directories, before a container resumes (ADR-042
 /// D7; the class of ADR-046 D6); a failed write-back fails the `create`

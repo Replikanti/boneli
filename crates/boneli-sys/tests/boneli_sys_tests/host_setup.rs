@@ -303,8 +303,8 @@ fn block_waits_for_the_user_manager() {
 }
 
 /// Step 4 (`MODPROBE_INSTALL=1`, ADR-042 D9): an `install` line for every
-/// module a `net-cls-*` or `binfmt-*` alias names or whose file name in
-/// `modules.dep` starts with `cls_`, in any directory, with `-` as `_`, sorted and once each; nothing
+/// module a `net-cls-*`, `binfmt-*` or `cls-*` alias names or whose name in
+/// `modules.dep` starts with `cls_` or `cls-`, in any directory, with `-` as `_`, sorted and once each; nothing
 /// without the opt-in, nothing for a kernel without a module tree, and no
 /// file at all when the lists cannot be read.
 #[test]
@@ -317,13 +317,14 @@ fn block_keeps_modules_out() {
     std::fs::write(
         modules.join("modules.alias"),
         "alias net-cls-u32 cls_u32\nalias net-cls-basic cls_basic\nalias binfmt-0064 binfmt-aout\n\
-         alias fs-binfmt_misc binfmt_misc\nalias net-pf-2-proto-132 sctp\nalias net-cls-u32 cls_u32\n",
+         alias fs-binfmt_misc binfmt_misc\nalias net-pf-2-proto-132 sctp\nalias net-cls-u32 cls_u32\n\
+         alias cls-yy yy-driver\nalias clsx-nope nope\n",
     )
     .expect("write modules.alias");
     std::fs::write(
         modules.join("modules.dep"),
         "kernel/net/sched/cls_fw.ko.xz: kernel/net/sched/sch_x.ko\nkernel/net/sched/sch_x.ko:\n\
-         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\n",
+         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n",
     )
     .expect("write modules.dep");
     let conf = "/etc/modprobe.d/boneli-sandbox.conf";
@@ -354,7 +355,7 @@ fn block_keeps_modules_out() {
         [
             "install binfmt_aout /bin/false\ninstall cls_basic /bin/false\n\
           install cls_fw /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n\
-          install cls_x /bin/false\n"
+          install cls_x /bin/false\ninstall cls_zz /bin/false\ninstall yy_driver /bin/false\n"
         ]
     );
     // No module tree: nothing to keep out.

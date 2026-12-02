@@ -1240,7 +1240,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out by an `install` line, read as kmod reads its configuration, or
   `kernel.modules_disabled`), supplementary groups and binfmt_misc entries
   with `F` whose interpreter a sandbox could change; the module and binfmt
-  checks refuse a runner detectably outside the host's mount namespace,
+  checks refuse a runner detectably outside the host's mount namespace
+  (by the inodes of its user and PID namespaces, and from Linux 6.17 of
+  its mount namespace),
   and the module check a missing module tree while modules are enabled.
   The last three have
   the reported overrides `allow_module_autoload`,

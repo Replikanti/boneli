@@ -327,45 +327,95 @@ fn groups(proc: &Path) -> Result<(), HostGap> {
     }
 }
 
+/// The inode of the initial user namespace, fixed since Linux 3.8
+/// (`USER_NS_INIT_INO` in uapi `linux/nsfs.h`, `PROC_USER_INIT_INO` before
+/// 6.17).
+const USER_NS_INIT_INO: u64 = 0xEFFF_FFFD;
+
+/// The inode of the initial PID namespace, fixed likewise
+/// (`PID_NS_INIT_INO`).
+const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// The inode of the initial mount namespace (`MNT_NS_INIT_INO`), fixed only
+/// since Linux 6.17: commit 7f4f229195b7 ("mntns: use stable inode number
+/// for initial mount ns"), merged for 6.17-rc1. Before it the initial
+/// mount namespace's inode is allocated at boot like any other.
+const MNT_NS_INIT_INO: u64 = 0xEFFF_FFF8;
+
+/// The first release whose initial mount namespace has
+/// [`MNT_NS_INIT_INO`].
+const MNT_NS_INIT_INO_SINCE: (u32, u32) = (6, 17);
+
+/// The inode a `/proc/self/ns/<kind>` link names (`<kind>:[<inode>]`).
+fn ns_inode(proc: &Path, kind: &str) -> Result<u64, String> {
+    let link = proc.join("self/ns").join(kind);
+    let target =
+        fs::read_link(&link).map_err(|e| format!("{} cannot be read: {e}", link.display()))?;
+    let text = target.to_string_lossy();
+    text.strip_prefix(kind)
+        .and_then(|t| t.strip_prefix(":["))
+        .and_then(|t| t.strip_suffix(']'))
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| format!("{} reads {text:?}", link.display()))
+}
+
+/// The major and minor of a kernel release (`7.2.10-200.fc44.x86_64`).
+fn release_of(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 /// Whether the runner is detectably outside the host's mount namespace,
 /// with why. The kernel's modprobe helper runs with the init task's root
 /// and mounts, and a binfmt_misc interpreter was opened where it was
 /// registered, so the module tree, kmod's configuration and the
-/// interpreters this preflight reads are the host's only there. Detectable:
-/// a user namespace other than the initial one (its `uid_map` is not the
-/// identity map of all 2^32 ids), or a `/proc/1/ns/mnt` this process may
-/// read that differs from its own. An unprivileged runner may not read
-/// init's (EACCES), and then nothing is decided on this ground: a private
-/// mount namespace in the initial user namespace stays an operator
-/// requirement (ADR-042, D9).
+/// interpreters this preflight reads are the host's only there. The
+/// initial user and PID namespaces have fixed inodes on every supported
+/// kernel, and the initial mount namespace has one since 6.17, so:
+/// another user namespace refuses; another PID namespace refuses (a
+/// container, whose `/proc/1` is not the host's init); another mount
+/// namespace refuses from 6.17 on. Before 6.17 a mount namespace other
+/// than the initial one cannot be told apart from inside, and stays an
+/// operator requirement (ADR-042, D9). A release whose version cannot be
+/// read refuses, unless the mount namespace is the initial one.
 fn outside_host_mounts(proc: &Path) -> Option<String> {
-    let file = proc.join("self/uid_map");
-    let map = match fs::read_to_string(&file) {
-        Err(e) => return Some(format!("{} cannot be read: {e}", file.display())),
-        Ok(map) => map,
-    };
-    let lines: Vec<Vec<&str>> = map
-        .lines()
-        .map(|l| l.split_ascii_whitespace().collect())
-        .collect();
-    if lines != [["0", "0", "4294967295"]] {
-        return Some(format!(
-            "the runner is in a user namespace of its own ({} reads {:?}), so not in the host's \
-             mount namespace",
-            file.display(),
-            map.trim_end()
-        ));
+    for (kind, initial) in [("user", USER_NS_INIT_INO), ("pid", PID_NS_INIT_INO)] {
+        match ns_inode(proc, kind) {
+            Err(why) => return Some(why),
+            Ok(ino) if ino != initial => {
+                return Some(format!(
+                    "the runner is in a {kind} namespace of its own ({kind}:[{ino}], the initial \
+                     one is {kind}:[{initial}]), so not in the host's mount namespace"
+                ));
+            }
+            Ok(_) => {}
+        }
     }
-    let init = fs::read_link(proc.join("1/ns/mnt")).ok()?;
-    let own = proc.join("self/ns/mnt");
-    match fs::read_link(&own) {
-        Ok(own) if own == init => None,
-        Ok(own) => Some(format!(
-            "the runner's mount namespace {} is not init's {}",
-            own.display(),
-            init.display()
+    let mnt = match ns_inode(proc, "mnt") {
+        Err(why) => return Some(why),
+        Ok(ino) if ino == MNT_NS_INIT_INO => return None,
+        Ok(ino) => ino,
+    };
+    let file = proc.join("sys/kernel/osrelease");
+    let release = match fs::read_to_string(&file) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", file.display())),
+        Ok(text) => text,
+    };
+    let release = release.trim_end();
+    match release_of(release) {
+        None => Some(format!(
+            "{} reads {release:?}, so whether mnt:[{mnt}] is the initial mount namespace cannot \
+             be told",
+            file.display()
         )),
-        Err(e) => Some(format!("{} cannot be read: {e}", own.display())),
+        Some(version) if version >= MNT_NS_INIT_INO_SINCE => Some(format!(
+            "the runner's mount namespace mnt:[{mnt}] is not the initial one, \
+             mnt:[{MNT_NS_INIT_INO}] on Linux 6.17 and newer ({release})"
+        )),
+        // Before 6.17 the initial mount namespace has no fixed inode.
+        Some(_) => None,
     }
 }
 
@@ -551,12 +601,20 @@ fn underscored(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// The modules a `net-cls-*` or `binfmt-*` alias of a `modules.alias` text
-/// names. depmod writes one `alias <name> <module>` per line; the prefix is
+/// The modules a `net-cls-*`, `binfmt-*` or `cls-*` alias of a
+/// `modules.alias` text names (`-` or `_` alike; 6.1's `cls_<kind>` request
+/// resolves a plain `cls_*` alias too). depmod writes one `alias <name> <module>` per line; the prefix is
 /// compared on the bytes, so the other aliases of a 1.5 MB list cost one
 /// comparison each (it runs before every `create`).
 fn alias_modules(text: &[u8]) -> BTreeSet<String> {
-    const WANTED: [&[u8]; 4] = [b"net-cls-", b"net_cls_", b"binfmt-", b"binfmt_"];
+    const WANTED: [&[u8]; 6] = [
+        b"net-cls-",
+        b"net_cls_",
+        b"binfmt-",
+        b"binfmt_",
+        b"cls-",
+        b"cls_",
+    ];
     text.split(|b| *b == b'\n')
         .filter_map(|line| {
             let alias = line.strip_prefix(b"alias ")?;
@@ -571,21 +629,20 @@ fn alias_modules(text: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The modules a `modules.dep` text lists whose file name starts with
-/// `cls_`, in any directory: Linux 6.1 asks for `cls_<kind>` by module name
-/// (ADR-044 D4), so an out-of-tree classifier without a `net-cls-` alias
-/// (`updates/dkms/cls_x.ko`) loads too. The name is what comes before
-/// `.ko`.
+/// The modules a `modules.dep` text lists whose name starts with `cls_`, in
+/// any directory: Linux 6.1 asks for `cls_<kind>` by module name (ADR-044
+/// D4), so an out-of-tree classifier without a `net-cls-` alias
+/// (`updates/dkms/cls_x.ko`) loads too. The name is the file name before
+/// `.ko` with `-` as `_`, as kmod names it.
 fn dep_modules(text: &[u8]) -> BTreeSet<String> {
     text.split(|b| *b == b'\n')
         .filter_map(|line| {
             let path = line.split(|b| *b == b':').next()?;
             let file = path.rsplit(|b| *b == b'/').next()?;
-            if !file.starts_with(b"cls_") {
-                return None;
-            }
             let end = file.windows(3).position(|w| w == b".ko")?;
-            Some(underscored(&String::from_utf8_lossy(&file[..end])))
+            // kmod's module name: `-` is `_` (`cls-zz.ko` is `cls_zz`).
+            let name = underscored(&String::from_utf8_lossy(&file[..end]));
+            name.starts_with("cls_").then_some(name)
         })
         .collect()
 }

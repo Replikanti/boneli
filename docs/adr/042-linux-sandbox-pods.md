@@ -1429,7 +1429,7 @@ creates its root and before `create` leases a root filesystem:
 
 1. **`boneli-sys`'s host check**, `Features::probe` (ADR-007 D3; since
    ADR-044 it refuses a kernel below 6.1 as `kernel-floor`, read from
-   `pids.peak`, so the preflight never parses a kernel version), as
+   `pids.peak`, so this check parses no kernel version), as
    `Features::probe_within(SETUP_BOUND)`: its two probe children get the
    setup bound of D8 instead of their own 10 s. With 10 s, 96 CPU spinners
    beside the runner on the dev host starved the user-namespace child past
@@ -1449,12 +1449,14 @@ creates its root and before `create` leases a root filesystem:
    `/lib/modules` or `/usr/lib/modules`: one the runner cannot see may be
    the host's, which the kernel's modprobe reads, so a missing tree refuses
    (review run 1 of part 7: a unit with `TemporaryFileSystem=` over the
-   tree passed). Every module that a `net-cls-*` or `binfmt-*` alias of
-   that tree's `modules.alias` names, or whose file name in its
+   tree passed). Every module that a `net-cls-*`, `binfmt-*` or `cls-*`
+   alias of that tree's `modules.alias` names, or whose name in its
    `modules.dep` starts with `cls_` in any directory (6.1 asks for
-   `cls_<kind>` by name, so an out-of-tree `updates/dkms/cls_x.ko` without
-   an alias loads too), must be kept out by an
-   `install` line of kmod's configuration whose command is exactly
+   `cls_<kind>` by name, which kmod resolves to a module of that name, an
+   out-of-tree `updates/dkms/cls_x.ko` without an alias included, or
+   through a plain alias of it; a module's name is its file name before
+   `.ko` with `-` as `_`, so `cls-zz.ko` is `cls_zz`, review run 2), must be
+   kept out by an `install` line of kmod's configuration whose command is exactly
    `/bin/false`, `/bin/true`, `/usr/bin/false` or `/usr/bin/true`. The
    configuration is read as kmod 34 reads it (modprobe.d(5), and checked
    against `modprobe -C <dir> -n -v` on the dev host): the directories
@@ -1490,20 +1492,44 @@ usermode helper with the init task's root and mounts, and a binfmt_misc
 interpreter was opened where it was registered. So the module tree, kmod's
 configuration and the interpreters 3 and 5 read are the host's only when
 the runner runs in the host's mount namespace, which is a deployment
-requirement. Where the runner is detectably elsewhere, 3 (unless modules
-are disabled) and 5 (unless binfmt_misc is disabled) refuse, each under
-its own override: a user namespace other than the initial one (its
-`uid_map` is not the identity map of all 2^32 ids), or a
-`/proc/1/ns/mnt` the runner may read that differs from its own
-`/proc/self/ns/mnt`. An unprivileged runner may not read init's (EACCES,
-the normal case), and then nothing is decided on that ground. What stays
-undetectable is a private mount namespace in the initial user namespace,
-as a unit with `RootDirectory=`, `RootImage=`, `TemporaryFileSystem=` or
-`BindPaths=` sets one up, with its own `modprobe.d` or module tree: the
-operator guide makes the host's mount namespace an operator requirement
-instead (`preflight_host_mount_namespace` covers the refusals on
-fixtures; reproduced by the review with `unshare -Urm` and a tmpfs over
-the module tree or over `/etc/modprobe.d`).
+requirement. 3 (unless modules are disabled) and 5 (unless binfmt_misc is
+disabled) refuse where the runner is elsewhere, each under its own
+override, by the inodes of its own namespaces, which an unprivileged
+process may read (`/proc/self/ns/<kind>`, `<kind>:[<inode>]`). The initial
+namespaces have fixed inodes (uapi `linux/nsfs.h`, `enum init_ns_ino`;
+`PROC_*_INIT_INO` in `linux/proc_ns.h` before):
+
+- user, `USER_NS_INIT_INO` 0xEFFFFFFD, on every supported kernel (6.1 has
+  `PROC_USER_INIT_INO` with that value): another one refuses, also one
+  whose `uid_map` a privileged runtime wrote as the identity map;
+- PID, `PID_NS_INIT_INO` 0xEFFFFFFC, likewise: another one refuses. A
+  runner in a PID namespace of its own is in a container, whose PID 1 is
+  its own init;
+- mount, `MNT_NS_INIT_INO` 0xEFFFFFF8, only since Linux 6.17: kernel
+  commit 7f4f229195b7 ("mntns: use stable inode number for initial mount
+  ns", 2025-06-06), merged for 6.17-rc1 (merge f70d24c230bc). Verified
+  against torvalds/linux: `fs/namespace.c` at v6.16 has no
+  `PROC_MNT_INIT_INO` and allocates the initial mount namespace's inode
+  like any other, v6.17 sets it (`ns->ns.inum = PROC_MNT_INIT_INO`), and
+  the commit is in v6.17 and not in v6.16. On the dev host (7.2.10) an
+  unprivileged process reads `mnt:[4026531832]` (0xEFFFFFF8), and after
+  `unshare -Urm` a dynamic inode. So the initial inode passes on any
+  kernel; another one refuses on a release of 6.17 or newer, the one use
+  of a kernel version in this preflight (`osrelease`, major and minor; a
+  release that cannot be read so refuses); before 6.17 it decides
+  nothing, since the initial mount namespace has no fixed inode there.
+
+The first version of this check compared the `uid_map` text and a
+readable `/proc/1/ns/mnt` with the runner's (review run 1); both are
+replaced: the user inode is exact where the map text is not, and
+`/proc/1/ns/mnt` is readable only to a runner that may trace init, which on
+a host it may not (EACCES) and in a container is the container's own
+(review run 2). What stays undetectable is a private mount namespace in
+the initial user and PID namespaces on a kernel before 6.17, as a unit
+with `RootDirectory=`, `RootImage=`, `TemporaryFileSystem=` or
+`BindPaths=` sets one up: the operator guide makes the host's mount
+namespace an operator requirement there (`preflight_host_mount_namespace`
+covers each verdict on fixtures, the floor kernel's included).
 
 **Overrides.** 3, 4 and 5 each have one in `HostOverrides`
 (`allow_module_autoload`, `allow_supplementary_groups`,
@@ -1545,10 +1571,10 @@ the adapter, which holds the rest of the host's checks.
 
 **Known limits.** The module check does not follow an `alias` line of the
 configuration that points a classifier or handler name at another module,
-and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. A private
-mount namespace in the initial user namespace whose module tree, kmod
-configuration or interpreter paths differ from the host's is not detected
-(above). A
+and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. On a kernel
+before 6.17, a private mount namespace in the initial user and PID
+namespaces whose module tree, kmod configuration or interpreter paths
+differ from the host's is not detected (above). A
 root-owned `F` interpreter passes the binfmt check: from 6.9 it is
 expected to run inside a sandbox, and on 6.9 and 6.10 with the BPF LSM
 its `security.*` attributes to be settable (read from the source, not
