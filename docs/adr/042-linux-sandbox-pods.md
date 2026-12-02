@@ -1277,12 +1277,13 @@ what its bound is for. The slowest of each:
 | dev host, shared: 50 runs idle | 66.3 ms | 49.9 ms | 51.8 ms | 29.9 ms |
 | dev host, shared: 3 runs floor | 23,683.7 ms | 20,806.2 ms | 15,697.8 ms | 8,597.6 ms |
 | dev host, shared: 1 run floor (review of part 6) | 28.7 s | | | |
+| dev host, shared: 1 run floor (head of part 6 after #172) | 32,498.0 ms | 26,801.0 ms | 19,699.5 ms | 99.9 ms |
 
 The dev host's rows are not those of an idle host: it ran other builds in
 the same 300 % slice, which is also why its floor has 3 runs and its
 spinner condition none. They are the slowest all the same, so they set the
-bounds: 287 s for a setup (the create's time, whose four phases are each
-bounded), 157 s for a kill and 86 s for a freeze. The factor 10 is over
+bounds: 325 s for a setup (the create's time, whose four phases are each
+bounded), 197 s for a kill and 86 s for a freeze. The factor 10 is over
 the worst case measured, on a host that was loaded while it was measured.
 Copy-in time is not counted, because the anchor waits at its fill point
 while the runner writes. CI prints the idle condition over 50 runs and the

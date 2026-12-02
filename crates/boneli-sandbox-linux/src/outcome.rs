@@ -10,12 +10,12 @@ use boneli_sys::{KeeperReport, OomKills, STATS_KEEPER_PERIOD};
 
 /// How long an anchor may take to its fill point and from the resume to its
 /// hold, and an exec to its `execve`: ten times the slowest of the measured
-/// setups, 28.7 s (D8; `adapter_timing_report`).
-pub(crate) const SETUP_BOUND: Duration = Duration::from_secs(287);
+/// setups, 32,498.0 ms, rounded up (D8; `adapter_timing_report`).
+pub(crate) const SETUP_BOUND: Duration = Duration::from_secs(325);
 
-/// How long a killed command may take to end: ten times 15,697.8 ms,
+/// How long a killed command may take to end: ten times 19,699.5 ms,
 /// rounded up (D8).
-pub(crate) const KILL_BOUND: Duration = Duration::from_secs(157);
+pub(crate) const KILL_BOUND: Duration = Duration::from_secs(197);
 
 /// How long a pod may take to freeze: ten times 8,597.6 ms, rounded up (D8).
 pub(crate) const FREEZE_BOUND: Duration = Duration::from_secs(86);
