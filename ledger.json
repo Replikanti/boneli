@@ -2094,9 +2094,9 @@
    "owner": "1177f9a5",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
-   "parked": true,
+   "parked": null,
    "pr": null,
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
    "updated_at": "2026-12-02T08:33:51+00:00",
@@ -2541,7 +2541,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:34:21+00:00",
+ "updated_at": "2026-12-02T08:34:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
