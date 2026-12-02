@@ -395,12 +395,13 @@ blamed the keeper (review of this PR).
   (`DEFAULT_MAX_NODES`), written by `seal` into the runner's store seconds
   before the next pod binds it, with its data possibly still dirty: one
   log commit in the caller per node, or one per directory for its new
-  entries, each under the file system's shared log mutex. **Closed for the
-  layers by a requirement on part 6 of #8:** the runner makes a sealed layer
-  durable (a `syncfs` of its file system, or an `fsync` of every file and
-  directory) itself, outside any sandbox's cgroup, before a pod binds it,
-  so an `fsync` from inside finds nothing to commit. The three name files
-  stay, three inodes per pod, which a pod cannot make anew.
+  entries, each under the file system's shared log mutex. **Closed by
+  part 7 of #8** (a requirement from this ADR): `seal` ends with a `syncfs`
+  of the layer's file system (`durable` in `boneli-sandbox-linux`'s
+  `sandbox.rs`), and the name files are written back with `fsync` before
+  any container resumes (`write_names`, `pod.rs`), both by the runner,
+  outside every sandbox's cgroup, so an `fsync` from inside finds nothing
+  to commit on btrfs.
 - **ext4 with `fast_commit`** (not the mke2fs default). The sentence above
   does not hold on ext4: `__ext4_iget` sets `i_sync_tid` and
   `i_datasync_tid` of an inode read from disk to the running transaction,
