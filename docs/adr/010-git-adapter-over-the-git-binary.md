@@ -609,7 +609,8 @@ numbers (`2.100.0` is newer than `2.39.1`; `2.43.0.windows.1` reads as
   workspace from one, needs the same codec: when it does, it moves
   `Workspace` and `materialize` into a support crate and passes the path
   rule (`RelativePath::parse` and `is_repository_metadata`) in as a
-  validator, so the support crate stays generic.
+  validator, so the support crate stays generic. ADR-042 (D1) made that
+  move, to `boneli-workspace`, with the rule as a type parameter.
 - An empty directory, a FIFO, a device or a hard link in the sandbox
   cannot be expressed in a workspace (D2). #8 decides how the export
   treats them; nothing the format cannot carry reaches `diff`.

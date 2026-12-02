@@ -1,12 +1,13 @@
 name: floor
 
-# The boneli-sys host tests on the kernel floor, Linux 6.1 (#144,
-# ADR-045; the floor is ADR-044's). The `sandbox` job of ci.yml runs them
-# on the runners' own 7.0 kernels; this workflow boots Debian 12's
-# generic cloud image, whose kernel is Debian's build of 6.1, under QEMU
-# with KVM, prepares the guest with the host-setup block of CLAUDE.md as
-# users run it, and runs both boneli-sys test executables with --ignored
-# inside. The image is pinned by the SHA-512 Debian publishes; its kernel
+# The host tests of boneli-sys and of the sandbox adapter on the kernel
+# floor, Linux 6.1 (#144, ADR-045; the floor is ADR-044's; the adapter
+# since #8, ADR-042). The `sandbox` job of ci.yml runs them on the runners'
+# own 7.0 kernels; this workflow boots Debian 12's generic cloud image,
+# whose kernel is Debian's build of 6.1, under QEMU with KVM, prepares the
+# guest with the host-setup block of CLAUDE.md as users run it (step 4
+# included), and runs the two boneli-sys test executables and the
+# adapter's with --ignored inside. The image is pinned by the SHA-512 Debian publishes; its kernel
 # files are checked on every run against Debian's signed archive, read
 # from the image without booting it. The tests are built on the runner
 # (glibc 2.35) and copied in: the guest has no compiler and no network.
@@ -21,6 +22,13 @@ on:
       - crates/boneli-sys/**
       # A dev-dependency of boneli-sys's tests.
       - crates/boneli-json/**
+      # The adapter and what it is built from: its port, the workspace
+      # format and the store-root rules (ADR-042).
+      - crates/boneli-sandbox-linux/**
+      - crates/boneli-app/**
+      - crates/boneli-domain/**
+      - crates/boneli-workspace/**
+      - crates/boneli-private-dir/**
       - Cargo.toml
       - Cargo.lock
       # The host-setup block.
@@ -36,6 +44,11 @@ on:
     paths:
       - crates/boneli-sys/**
       - crates/boneli-json/**
+      - crates/boneli-sandbox-linux/**
+      - crates/boneli-app/**
+      - crates/boneli-domain/**
+      - crates/boneli-workspace/**
+      - crates/boneli-private-dir/**
       - Cargo.toml
       - Cargo.lock
       - CLAUDE.md
@@ -61,8 +74,10 @@ jobs:
   floor:
     name: floor (${{ matrix.line }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # Three times the slowest measuring run (ADR-045, Numbers).
-    timeout-minutes: 11
+    # Three times the slowest measuring run (ADR-045, Numbers): with the
+    # adapter's host tests, 285 s, the run with its full timing report
+    # (ADR-042 D9), so 855 s, rounded up.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -109,6 +124,11 @@ jobs:
             # has no TCP-AO, and the probe's EINVAL differs from the row's
             # ENOPROTOOPT), setsockopt-tcp-md5 and alarm-rtc.
             host-gaps: syslog,shmget-hugetlb,nosys-statmount,nosys-listmount,nosys-setxattrat,nosys-removexattrat,nosys-open_tree_attr,nosys-file_setattr
+            # What the adapter's preflight refuses in the prepared guest
+            # (BONELI_SANDBOX_LINUX_EXPECT_REFUSED, ADR-042 D9): nothing.
+            # The seed gives `runner` no supplementary group, and step 4
+            # of the host-setup block keeps the modules out.
+            expect-refused: ""
     env:
       RUSTUP_TOOLCHAIN: stable
       FLOOR_WORK: ${{ github.workspace }}/../floor-work
@@ -127,6 +147,7 @@ jobs:
       FLOOR_BPFILTER: ${{ matrix.bpfilter }}
       FLOOR_EXPECT_MISSING: ${{ matrix.expect-missing }}
       FLOOR_HOST_GAPS: ${{ matrix.host-gaps }}
+      FLOOR_EXPECT_REFUSED: ${{ matrix.expect-refused }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -180,7 +201,7 @@ jobs:
         run: sh tools/floor-vm.sh verify-kernel
       - name: Build the host tests
         run: |
-          cargo test -p boneli-sys --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
+          cargo test -p boneli-sys -p boneli-sandbox-linux --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
           sh tools/floor-vm.sh executables "$RUNNER_TEMP/cargo.json"
           sh tools/floor-vm.sh glibc-check
           sh tools/floor-vm.sh count
@@ -215,16 +236,17 @@ jobs:
           set -o pipefail
           out="$RUNNER_TEMP/host-tests.out"
           sh tools/floor-vm.sh run tests "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
-            "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS" 2>&1 | tee "$out"
-          # Both executables ran, every test of the runner's own count: the
-          # step is not green because a script's exit code was lost.
+            "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS" \
+            "FLOOR_EXPECT_REFUSED=$FLOOR_EXPECT_REFUSED" 2>&1 | tee "$out"
+          # All three executables ran, every test of the runner's own count:
+          # the step is not green because a script's exit code was lost.
           n=1
           while IFS= read -r exe; do
             want=$(cut -d, -f"$n" "$FLOOR_WORK/counts")
             grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"
             n=$((n + 1))
           done < "$FLOOR_WORK/exes"
-          test "$n" = 3
+          test "$n" = 4
       - name: bpfilter on the floor kernel
         run: |
           sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \

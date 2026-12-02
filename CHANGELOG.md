@@ -1233,6 +1233,36 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reported override `allow_runner_swap`. Host tests run the port's
   contract suite on it, and CI runs them on both architectures; the
   host-setup AppArmor profile covers the crate's test binary.
+- `boneli-sandbox-linux` (part 7 of #8, ADR-042 D9, now accepted): a host
+  preflight in `LinuxSandbox::new` and before every `create`:
+  `boneli-sys`'s probe, `nsdelegate` of the cgroup2 mount, module autoload
+  (every tc classifier and binfmt handler module of the running kernel kept
+  out by an `install` line, read as kmod reads its configuration, or
+  `kernel.modules_disabled`), supplementary groups and binfmt_misc entries
+  with `F` whose interpreter a sandbox could change; the module and binfmt
+  checks refuse a runner detectably outside the host's mount namespace
+  (by the inodes of its user and PID namespaces, from Linux 6.17 of its
+  mount namespace, and by its mount at `/` against PID 1's),
+  and the module check a missing module tree while modules are enabled.
+  The last three have
+  the reported overrides `allow_module_autoload`,
+  `allow_supplementary_groups` and `allow_binfmt_interpreters`;
+  `LinuxSandbox::overridden` now returns the last preflight's findings. A
+  sealed layer is synced (`syncfs`) before `seal` returns, and a pod's
+  name files and their directories are written back before it resumes. The operator
+  guide is `docs/sandbox-linux.md`. `boneli_sys::Features::nsdelegate`
+  checks a given mountinfo text, `Features::probe_within` gives the
+  probe's children the caller's hang bound, and
+  `boneli_sys::fs::delayed_allocation` asks FIEMAP whether a file still
+  has data held back from the device.
+- `boneli-acceptance`: `pod_of_node_and_postgres` (target
+  `boneli_acceptance_sandbox`) runs `node:22` and `postgres:17` from Docker
+  Hub as one pod through the adapter's `Rootfs` seam over `boneli-oci`, in
+  the weekly `oci-acceptance` workflow on both architectures.
+- The host-setup block of `CLAUDE.md` has an opt-in step 4
+  (`MODPROBE_INSTALL=1`) that writes the `install` lines for the running
+  kernel's classifier and binfmt modules; CI sets it, and its AppArmor
+  profile covers the acceptance pod's binary.
 
 ### Changed
 
@@ -1255,6 +1285,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   residual, ADR-045 D7, stated on `Mount::Bind`). `Mount::Dev` binds its
   six device nodes read-only, so a sandbox cannot change the attributes or
   times of the host's nodes; using them is unchanged.
+- The kernel-floor leg also runs the host tests of `boneli-sandbox-linux`
+  (#8): three executables instead of two, and step 4 of the host-setup
+  block in the guest. `tools/host-features.sh` prints what the adapter's
+  preflight reads.
 - The kernel floor is Linux 6.1 (was 5.19), ADR-044, amending ADR-007 D3:
   `Features::probe` refuses a kernel whose cgroup has the pids
   controller's `pids.max` but not `pids.peak` (added in 6.1) with the new

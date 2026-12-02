@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use boneli_app::RootfsRef;
 use boneli_sys::Parent;
 
+use crate::preflight::HostGap;
+
 /// Why a [`Rootfs`] could not do what was asked, in its own words.
 pub type RootfsError = Box<dyn StdError + Send + Sync>;
 
@@ -53,6 +55,17 @@ pub struct HostOverrides {
     /// limit at 0 what a pod writes into them can reach the host's disk
     /// (ADR-042, D4).
     pub allow_runner_swap: bool,
+    /// Run although a sandbox can make the kernel load a tc classifier or
+    /// a binfmt handler module (ADR-007 D2, residual risks 3 and 4): the
+    /// module's code then runs in the host kernel (ADR-042, D9).
+    pub allow_module_autoload: bool,
+    /// Run although the runner has supplementary groups, which a sandbox
+    /// keeps and cannot drop (ADR-007, D1; ADR-042, D9).
+    pub allow_supplementary_groups: bool,
+    /// Run although a binfmt_misc entry with the flag `F` has an
+    /// interpreter that a sandbox could change through `/proc/self/exe`
+    /// (ADR-047, known limits; ADR-042, D9).
+    pub allow_binfmt_interpreters: bool,
 }
 
 /// What a [`LinuxSandbox`](crate::LinuxSandbox) is built from. No field has
@@ -89,6 +102,8 @@ pub enum Overridden {
         /// Why the runner's swap limit is not 0.
         why: String,
     },
+    /// A host check of the preflight that has an override (ADR-042, D9).
+    Host(HostGap),
 }
 
 impl fmt::Display for Overridden {
@@ -96,6 +111,11 @@ impl fmt::Display for Overridden {
         match self {
             Overridden::RunnerSwap { why } => {
                 write!(f, "allow_runner_swap: the runner may swap: {why}")
+            }
+            Overridden::Host(gap) => {
+                let name = gap.override_name().unwrap_or("no override");
+                let name = name.strip_prefix("HostOverrides::").unwrap_or(name);
+                write!(f, "{name}: {gap}")
             }
         }
     }
@@ -124,6 +144,9 @@ pub enum OpenError {
         /// Why its limit is not 0.
         why: String,
     },
+    /// The host preflight refused (ADR-042, D9): every check that does not
+    /// hold and has no override set.
+    Host(Vec<HostGap>),
 }
 
 impl fmt::Display for OpenError {
@@ -140,6 +163,7 @@ impl fmt::Display for OpenError {
                  that workspace pages may reach the disk with the override \
                  HostOverrides::allow_runner_swap"
             ),
+            OpenError::Host(gaps) => f.write_str(&crate::preflight::render(gaps)),
         }
     }
 }
@@ -148,7 +172,7 @@ impl StdError for OpenError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             OpenError::Io { source, .. } => Some(source),
-            OpenError::Root { .. } | OpenError::RunnerSwap { .. } => None,
+            OpenError::Root { .. } | OpenError::RunnerSwap { .. } | OpenError::Host(_) => None,
         }
     }
 }
@@ -387,6 +411,7 @@ mod tests {
         assert!(matches!(refused, Err(OpenError::RunnerSwap { .. })));
         let over = HostOverrides {
             allow_runner_swap: true,
+            ..HostOverrides::default()
         };
         let reported = require_no_swap(none(), over).expect("the override");
         assert_eq!(

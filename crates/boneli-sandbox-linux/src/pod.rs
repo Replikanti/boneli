@@ -214,6 +214,16 @@ fn make_file(path: &Path, content: &str) -> io::Result<()> {
     std::fs::set_permissions(path, Permissions::from_mode(0o644))
 }
 
+/// Writes back a file or directory the runner made for a pod and waits
+/// for it (`fsync`).
+fn write_back(path: &Path, faults: &Faults) -> io::Result<()> {
+    if faults.skip_write_back() {
+        return Ok(());
+    }
+    File::open(path)?.sync_all()?;
+    faults.synced(path)
+}
+
 /// The directories of a container's files below the pod's directory.
 fn container_dir(pod: &Path, k: usize) -> PathBuf {
     pod.join(format!("c{k}"))
@@ -457,10 +467,18 @@ impl Builder<'_> {
     }
 
     /// Writes the name files of every container (D7), once the pod's first
-    /// anchor has told which loopback addresses `lo` holds.
+    /// anchor has told which loopback addresses `lo` holds, and writes them
+    /// back with their directories before any container resumes. They are
+    /// bound into the pod as host inodes, so an `fsync` of a fresh one in a
+    /// pod would run its commit in a task under the pod's CPU limit, as for
+    /// a sealed layer (ADR-046 C and D6); the runner does it here, outside
+    /// the pod's cgroup.
     fn write_names(&self, spec: &SandboxSpec, families: Families) -> Result<(), String> {
         let all: Vec<ContainerName> = spec.containers.iter().map(|c| c.name.clone()).collect();
         let hosts = names::hosts(&all, families).ok_or("the pod's lo has no 127.0.0.1")?;
+        fn at(path: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+            move |e| format!("{}: {e}", path.display())
+        }
         for (k, name) in all.iter().enumerate() {
             let dir = container_dir(&self.dir, k);
             for (file, content) in [
@@ -468,11 +486,14 @@ impl Builder<'_> {
                 ("hostname", names::hostname(name).as_str()),
                 ("resolv.conf", names::RESOLV_CONF),
             ] {
-                make_file(&dir.join(file), content)
-                    .map_err(|e| format!("{}: {e}", dir.join(file).display()))?;
+                let path = dir.join(file);
+                make_file(&path, content)
+                    .and_then(|()| write_back(&path, self.faults))
+                    .map_err(at(&path))?;
             }
+            write_back(&dir, self.faults).map_err(at(&dir))?;
         }
-        Ok(())
+        write_back(&self.dir, self.faults).map_err(at(&self.dir))
     }
 }
 

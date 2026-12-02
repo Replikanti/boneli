@@ -353,7 +353,8 @@ ASCII line, for example `socket(domain=AF_VSOCK, type=SOCK_STREAM,
 protocol=0) -> EAFNOSUPPORT, row SocketFamily, 8000 calls, first at
 +0.012s, pid 17, comm "probe"` (`render_one_entry_per_row` holds the
 golden line of each of the 21 rows). The record has no serialized form
-here; #8 defines the event form.
+here; #8 defines the event form. ADR-042 (D10) defines it as the port's
+`Refusals`; its codec comes with the first run event that holds one.
 
 **The pid.** The notification names the calling thread in the runner's
 PID namespace. `parse_status(bytes, notif_pid)` reads

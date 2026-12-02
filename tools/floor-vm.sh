@@ -2,14 +2,15 @@
 # The runner side of the kernel-floor leg (#144, ADR-045): fetches the
 # Debian cloud image and checks it against its pin, checks the image's
 # kernel against Debian's signed archive without booting it, seeds and
-# boots the image under QEMU with KVM, copies the boneli-sys test
-# executables in and runs tools/floor-guest.sh there over SSH.
+# boots the image under QEMU with KVM, copies the test executables of
+# boneli-sys and boneli-sandbox-linux in and runs tools/floor-guest.sh
+# there over SSH.
 # .github/workflows/floor.yml runs it; it runs the same way on any x86_64
 # host with KVM. Usage:
 #
 #   tools/floor-vm.sh fetch                  image -> $FLOOR_WORK/image.qcow2, pin checked
 #   tools/floor-vm.sh verify-kernel          the image's kernel files against the archive
-#   tools/floor-vm.sh executables <json>     the two test executables from cargo's JSON
+#   tools/floor-vm.sh executables <json>     the three test executables from cargo's JSON
 #   tools/floor-vm.sh glibc-check            their glibc needs against $FLOOR_GUEST_GLIBC
 #   tools/floor-vm.sh count                  their ignored (host) tests, for the guest check
 #   tools/floor-vm.sh seed                   keys, cloud-init seed ISO, pinned host key
@@ -173,24 +174,28 @@ glibc_max() {
     }' "$1"
 }
 
-# The two boneli-sys executables with host tests from cargo's
-# `--message-format=json` output $1, as `<target> <path>` lines: the unit
-# tests (boneli_sys) and the integration tests (boneli_sys_tests). The
-# harness-less exit_main_thread holds no host test; any other test
-# executable of the package, or a missing or repeated one, is refused.
+# The three executables with host tests from cargo's `--message-format=json`
+# output $1, as `<target> <path>` lines in this order: boneli-sys's unit
+# tests (boneli_sys) and integration tests (boneli_sys_tests), and the
+# unit tests of boneli-sandbox-linux (boneli_sandbox_linux), which hold the
+# adapter's host tests (ADR-042). boneli-sys's harness-less
+# exit_main_thread holds no host test; any other test executable of the two
+# packages, or a missing or repeated one, is refused.
 test_executables() {
   test_executables_list=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true
                 and .executable != null
-                and (.manifest_path | endswith("/crates/boneli-sys/Cargo.toml"))
+                and ((.manifest_path | endswith("/crates/boneli-sys/Cargo.toml"))
+                     or (.manifest_path | endswith("/crates/boneli-sandbox-linux/Cargo.toml")))
                 and .target.name != "exit_main_thread")
          | "\(.target.name) \(.executable)"' "$1") || return 1
-  test_executables_list=$(printf '%s\n' "$test_executables_list" | sort)
-  test_executables_names=$(printf '%s\n' "$test_executables_list" | cut -d' ' -f1 | tr '\n' ' ')
-  if [ "$test_executables_names" != "boneli_sys boneli_sys_tests " ]; then
-    echo "floor-vm: want the test executables boneli_sys and boneli_sys_tests, cargo built: ${test_executables_names:-none}" >&2
+  test_executables_names=$(printf '%s\n' "$test_executables_list" | cut -d' ' -f1 | sort | tr '\n' ' ')
+  if [ "$test_executables_names" != "boneli_sandbox_linux boneli_sys boneli_sys_tests " ]; then
+    echo "floor-vm: want the test executables boneli_sys, boneli_sys_tests and boneli_sandbox_linux, cargo built: ${test_executables_names:-none}" >&2
     return 1
   fi
-  printf '%s\n' "$test_executables_list"
+  for test_executables_name in boneli_sys boneli_sys_tests boneli_sandbox_linux; do
+    printf '%s\n' "$test_executables_list" | grep "^$test_executables_name "
+  done
 }
 
 # Whether gpgv's --status-fd output $1 shows a good signature by the key

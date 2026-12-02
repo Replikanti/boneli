@@ -33,6 +33,7 @@ mod layers;
 mod names;
 mod outcome;
 mod pod;
+mod preflight;
 mod sandbox;
 pub mod tree;
 
@@ -43,4 +44,5 @@ pub use config::{
     HostOverrides, LeasedRootfs, LinuxSandboxConfig, MAX_IMAGE_LAYERS, OpenError, Overridden,
     Rootfs, RootfsError,
 };
+pub use preflight::HostGap;
 pub use sandbox::LinuxSandbox;

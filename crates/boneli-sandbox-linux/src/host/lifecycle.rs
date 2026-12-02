@@ -2,7 +2,9 @@
 //! what a `destroy` waits for (ADR-042, D3 to D8).
 
 use super::*;
+use crate::Overridden;
 use crate::faults::Fault;
+use crate::preflight::Sources;
 use boneli_app::{Broker, BrokerName};
 use boneli_sys::leaked_cgroups;
 use std::collections::BTreeSet;
@@ -565,7 +567,13 @@ fn runner_swap_is_off() {
     let file = own_cgroup().join("memory.swap.max");
     let host = Host::new("swap");
     assert_eq!(fs::read_to_string(&file).expect("read").trim(), "0");
-    assert_eq!(host.adapter.overridden(), []);
+    let swap = host
+        .adapter
+        .overridden()
+        .into_iter()
+        .filter(|o| matches!(o, Overridden::RunnerSwap { .. }))
+        .count();
+    assert_eq!(swap, 0);
     // The pod's too.
     let id = host.pod(&spec());
     assert_eq!(host.cgroup_file(&id, "memory.swap.max").trim(), "0");
@@ -584,9 +592,12 @@ fn runner_swap_refused_without_override() {
                 images: BTreeMap::new(),
                 leases: SharedLeases::default(),
             }),
-            host: HostOverrides { allow_runner_swap },
+            host: HostOverrides {
+                allow_runner_swap,
+                ..overrides()
+            },
         };
-        LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")))
+        LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")), Sources::host())
     };
     let refused = with(false).expect_err("refused").to_string();
     assert!(
@@ -595,7 +606,12 @@ fn runner_swap_refused_without_override() {
     );
     assert!(!scratch.path("root").exists(), "nothing was created");
     let adapter = with(true).expect("the override");
-    let said: Vec<String> = adapter.overridden().iter().map(|o| o.to_string()).collect();
+    let said: Vec<String> = adapter
+        .overridden()
+        .iter()
+        .filter(|o| matches!(o, Overridden::RunnerSwap { .. }))
+        .map(|o| o.to_string())
+        .collect();
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("allow_runner_swap"), "{said:?}");
 }

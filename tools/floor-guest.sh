@@ -7,13 +7,14 @@
 #   features         Host features, plus the facts of the floor kernel
 #   unprepared       probe::reports_expected_missing before the host is prepared
 #   prepare          the host-setup block, as users run it
-#   tests            both executables' host tests in one delegated scope
+#   tests            the three executables' host tests in one delegated scope
 #   bpfilter-check   the kernel has no bpfilter, and the unfiltered call shows it
 #
-# Inputs from the environment: FLOOR_EXES (unit and integration test
-# executables, comma-separated), FLOOR_COUNTS (their host test counts),
-# FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_TARGET_DIR, FLOOR_BPFILTER,
-# FLOOR_MODULES.
+# Inputs from the environment: FLOOR_EXES (boneli-sys's unit and
+# integration test executables and boneli-sandbox-linux's unit tests,
+# comma-separated), FLOOR_COUNTS (their host test counts),
+# FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_EXPECT_REFUSED (optional,
+# empty when unset), FLOOR_TARGET_DIR, FLOOR_BPFILTER, FLOOR_MODULES.
 # Exits 2 on a refused input or a failed check, else with the failing
 # command's code. POSIX sh, dash-safe.
 set -eu
@@ -117,9 +118,15 @@ bpfilter_call_ok() {
 exes() {
   need FLOOR_EXES
   unit=${FLOOR_EXES%%,*}
-  integ=${FLOOR_EXES#*,}
-  [ -x "$unit" ] && [ -x "$integ" ] && [ "$unit" != "$integ" ] ||
-    refuse "FLOOR_EXES must name two executables"
+  exes_rest=${FLOOR_EXES#*,}
+  integ=${exes_rest%%,*}
+  adapter=${exes_rest#*,}
+  case $adapter in
+    *,*) refuse "FLOOR_EXES must name three executables" ;;
+  esac
+  [ -x "$unit" ] && [ -x "$integ" ] && [ -x "$adapter" ] && [ "$unit" != "$integ" ] &&
+    [ "$integ" != "$adapter" ] && [ "$unit" != "$adapter" ] ||
+    refuse "FLOOR_EXES must name three executables"
 }
 
 step_features() {
@@ -158,7 +165,9 @@ step_prepare() {
   need FLOOR_TARGET_DIR
   start=$(date +%s)
   rc=0
-  TARGET_DIR=$FLOOR_TARGET_DIR RUN_USER=runner ENABLE_LINGER=1 sh -eu "$here/host-setup.sh" || rc=$?
+  # Step 4 too: the adapter's preflight is then expected to refuse nothing.
+  TARGET_DIR=$FLOOR_TARGET_DIR RUN_USER=runner ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+    sh -eu "$here/host-setup.sh" || rc=$?
   echo "host-setup took $(($(date +%s) - start)) s"
   return "$rc"
 }
@@ -166,19 +175,19 @@ step_prepare() {
 step_tests() {
   exes
   need FLOOR_COUNTS
+  [ "$(printf '%s\n' "$FLOOR_COUNTS" | awk -F, '{ print NF }')" = 3 ] ||
+    refuse "FLOOR_COUNTS must hold three counts"
   need FLOOR_HOST_GAPS
   out=$(mktemp -d)
   rc=0
   XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
     env BONELI_SYS_TEST_CGROUP=self BONELI_SYS_HOST_GAPS="$FLOOR_HOST_GAPS" \
-    sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" < /dev/null || rc=$?
+    BONELI_SANDBOX_LINUX_EXPECT_REFUSED="${FLOOR_EXPECT_REFUSED-}" \
+    sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" "$adapter" < /dev/null || rc=$?
   [ "$rc" = 0 ] || refuse "the delegated scope failed ($rc)"
   n=1
-  for exe in "$unit" "$integ"; do
-    case $n in
-      1) want=${FLOOR_COUNTS%%,*} ;;
-      *) want=${FLOOR_COUNTS#*,} ;;
-    esac
+  for exe in "$unit" "$integ" "$adapter"; do
+    want=$(printf '%s\n' "$FLOOR_COUNTS" | cut -d, -f"$n")
     code=$(cat "$out/$n.rc")
     [ "$code" = 0 ] || { echo "floor-guest: $exe exited $code" >&2; rc=1; }
     summary_ok "$out/$n.log" "$want" || {
@@ -193,7 +202,7 @@ step_tests() {
   return "$rc"
 }
 
-# Inside the scope: both executables in turn, each one's output to the
+# Inside the scope: the executables in turn, each one's output to the
 # terminal and to $1/<n>.log, its exit code to $1/<n>.rc.
 step_both() {
   out=$1

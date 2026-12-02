@@ -501,8 +501,18 @@ impl Features {
     /// Returns every missing feature with its cause. Without `clone3` the
     /// user namespace is not tried.
     pub fn probe() -> std::result::Result<(), Vec<Missing>> {
+        Features::probe_within(PROBE_TIMEOUT)
+    }
+
+    /// [`Features::probe`] with `bound` as the hang bound of its two probe
+    /// children instead of 10 s. A caller that probes before every sandbox
+    /// gives them the bound of a sandbox's own setup: on a host loaded
+    /// enough to starve them past 10 s they report `probe-failed`, which
+    /// says nothing about the host's features, and would refuse a sandbox
+    /// that its setup bound admits (ADR-042, D9).
+    pub fn probe_within(bound: Duration) -> std::result::Result<(), Vec<Missing>> {
         let mut missing = Vec::new();
-        missing.extend(probe_children(Fault::None, Fault::None, PROBE_TIMEOUT));
+        missing.extend(probe_children(Fault::None, Fault::None, bound));
         missing.extend(probe_close_range());
         missing.extend(probe_seccomp());
         missing.extend(probe_seccomp_notify());
@@ -519,6 +529,16 @@ impl Features {
     /// [`Features::probe`] as an [`Error::HostUnsupported`].
     pub fn require() -> Result<()> {
         Features::probe().map_err(Error::HostUnsupported)
+    }
+
+    /// The `nsdelegate` part of [`Features::probe`] over a mountinfo text
+    /// the caller read: [`Missing::CgroupNsdelegate`] unless the last
+    /// cgroup2 mount at `/sys/fs/cgroup` has `nsdelegate`. Pure, so that a
+    /// caller can check it again before each sandbox it starts, against a
+    /// remount while it runs, and test that on a fixture (ADR-042, D9).
+    pub fn nsdelegate(mountinfo: &[u8]) -> std::result::Result<(), Missing> {
+        crate::cgroup::cgroup2_nsdelegate(mountinfo)
+            .map_err(|options| Missing::CgroupNsdelegate { options })
     }
 }
 
@@ -855,11 +875,13 @@ fn probe_cgroup() -> Vec<Missing> {
     }
     let mut missing = Vec::new();
     let nsdelegate = match std::fs::read("/proc/self/mountinfo") {
-        Ok(text) => crate::cgroup::cgroup2_nsdelegate(&text),
-        Err(e) => Err(format!("/proc/self/mountinfo unreadable: {e}")),
+        Ok(text) => Features::nsdelegate(&text),
+        Err(e) => Err(Missing::CgroupNsdelegate {
+            options: format!("/proc/self/mountinfo unreadable: {e}"),
+        }),
     };
-    if let Err(options) = nsdelegate {
-        missing.push(Missing::CgroupNsdelegate { options });
+    if let Err(gap) = nsdelegate {
+        missing.push(gap);
     }
     let dir = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -1874,6 +1896,25 @@ mod tests {
         dir
     }
 
+    /// The public form of the check names the probe id and the options
+    /// it found, as the probe does (ADR-042, D9).
+    #[test]
+    fn nsdelegate_over_a_given_mountinfo() {
+        let with: &[u8] = b"30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        assert_eq!(Features::nsdelegate(with), Ok(()));
+        let without: &[u8] =
+            b"30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,memory_recursiveprot\n";
+        let gap = Features::nsdelegate(without).expect_err("no nsdelegate");
+        assert_eq!(gap.id(), MissingId::CgroupNsdelegate);
+        assert_eq!(
+            gap,
+            Missing::CgroupNsdelegate {
+                options: "rw,memory_recursiveprot".to_string()
+            }
+        );
+        assert!(Features::nsdelegate(b"").is_err());
+    }
+
     #[test]
     fn probe_cgroup_dir_wires_the_floor_check() {
         use std::os::unix::fs::PermissionsExt;
@@ -1961,6 +2002,34 @@ mod tests {
                 other => panic!("expected probe-failed, got {other:?}"),
             }
         }
+    }
+
+    /// The bound reaches both probe children: with none, neither can report
+    /// in time. The user-namespace child is then `probe-failed` at the
+    /// report, and the filter child's hung install a missing filter, as
+    /// their classifiers say (ADR-042, D9).
+    #[test]
+    #[ignore = "host: unprivileged user namespaces, seccomp filters"]
+    fn probe_within_bounds_its_children() {
+        let _host = crate::test_guard::host_lock();
+        let missing = Features::probe_within(Duration::ZERO).expect_err("no time to report");
+        assert!(
+            missing.iter().any(|m| matches!(
+                m,
+                Missing::ProbeFailed {
+                    probe: "user-namespace",
+                    stage: "report",
+                    ..
+                }
+            )),
+            "{missing:?}"
+        );
+        assert!(
+            missing.contains(&Missing::SeccompFilter {
+                errno: libc::ETIMEDOUT
+            }),
+            "{missing:?}"
+        );
     }
 
     #[test]

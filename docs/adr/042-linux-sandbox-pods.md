@@ -1,6 +1,6 @@
 # ADR-042: The Linux sandbox adapter: pods, workspace exchange and fail-closed outcomes
 
-- Status: proposed
+- Status: accepted (2026-12-02, with part 7 of #8)
 - Date: 2026-11-28
 
 ## Context
@@ -15,7 +15,8 @@ one accepts the ADR. This revision holds D1, from part 1, D2, from part
 review in part 4, D5 and the copier of D6, from part 4, the remover of
 D6, the runtime calls of D8 and the port side of D10, from part 5, and
 D4, the lock and the freeze of D5, the rest of D6, D7, D8's outcomes and
-D10's adapter side, from part 6. D9, the host preflight, is part 7's.
+D10's adapter side, from part 6, and D9, the host preflight, the durable
+layers of D6 and D8's bounds rechecked on the kernel floor, from part 7.
 
 The sandbox copies a workspace in when a sandbox is created and exports
 one when the agent is done (ADR-004, D11). The format is ADR-010's (D2):
@@ -1143,6 +1144,23 @@ that ends in `/`, `.` or `..` is refused, because the kernel resolves it to
 what a symlink there leads to, and the tree behind the link would go
 (review run 1 of part 5; `removal_refuses_a_top_that_follows`).
 
+**A sealed layer is durable before a pod mounts it (part 7).** A
+requirement from #162 (ADR-046 D6): every node of a freshly sealed layer,
+up to 200,000, would otherwise let an `fsync` in a pod run its log commit,
+on btrfs possibly a full commit, in a task under the pod's CPU limit. So
+`seal` ends, after the thaw and before it hands the layer out, with a
+`syncfs` of the layer's file system (`boneli_sys::sync_filesystem`), run by
+the runner itself outside every sandbox's cgroup; a failed sync fails the
+seal and removes the copy. `sealed_layers_are_durable` seals 128 MiB and
+reads the run's own `file_dirty` and `file_writeback` when `seal` returns:
+134,332,416 bytes without the sync (dev host, btrfs; all of the copy), 0
+with it; the test allows less than 16 MiB, an eighth. `syncfs` rather than
+an `fsync` per node: one call, as the image cache commits its layers
+(ADR-009, D8), where a call per node could be a log commit each, 200,000
+of them. Its cost is that it also waits for everything else dirty on that
+file system, so the operator guide asks for the adapter's root on a file
+system no heavy writer shares (`docs/sandbox-linux.md`).
+
 ### D7. Name files and the top layer (part 6)
 
 Each container's root gets a generated top layer: the mount points, so an
@@ -1164,7 +1182,15 @@ a layer path that is relative or has a symlink, with its index
 
 The contents are written into the pod's directory while the first anchor
 waits at its fill point, because only then is it known whether `lo` has
-`::1`, and bound read-only over the empty files
+`::1`, written back with their directories by the runner before any
+container resumes (part 7, review run 1: they are fresh host inodes, and
+an `fsync` of one in a pod would run its commit under the pod's CPU limit,
+the class of D6's durable layers; `name_files_are_written_back`, and
+`name_files_leave_nothing_dirty`, which asks the file system through
+FIEMAP, `boneli_sys::fs::delayed_allocation`, that no name file is held as
+delayed allocation: a cgroup's dirty bytes cannot tell, since on ext4 the
+write-back itself leaves the journal's metadata dirty), and bound
+read-only over the empty files
 (`name_files_are_read_only`: a write, `chmod`, `touch`, a rename over it,
 a removal and a mount over it all fail, as root and as a user inside, who
 owns the files). `/etc/hosts` lists `127.0.0.1` and, where `lo` has it,
@@ -1278,16 +1304,45 @@ what its bound is for. The slowest of each:
 | dev host, shared: 3 runs floor | 23,683.7 ms | 20,806.2 ms | 15,697.8 ms | 8,597.6 ms |
 | dev host, shared: 1 run floor (review of part 6) | 28.7 s | | | |
 | dev host, shared: 1 run floor (head of part 6 after #172) | 32,498.0 ms | 26,801.0 ms | 19,699.5 ms | 99.9 ms |
+| floor guest (6.1.0-56, 4 CPUs under KVM on CI x86_64), 50 runs: idle | 46.9 ms | 3.0 ms | 2.6 ms | 16.1 ms |
+| floor guest, 50 runs: floor | 498.3 ms | 400.1 ms | 499.5 ms | 98.5 ms |
+| floor guest, 50 runs: 32 spinners | 698.1 ms | 93.5 ms | 109.0 ms | 0.2 ms |
+| dev host, shared: 50 runs idle (part 7) | 69.2 ms | 8.8 ms | 8.1 ms | 12.5 ms |
+| dev host, shared: 50 runs floor (part 7) | 18,526.9 ms | 19,200.9 ms | 13,400.2 ms | 0.2 ms |
 
 The dev host's rows are not those of an idle host: it ran other builds in
-the same 300 % slice, which is also why its floor has 3 runs and its
-spinner condition none. They are the slowest all the same, so they set the
-bounds: 325 s for a setup (the create's time, whose four phases are each
-bounded), 197 s for a kill and 86 s for a freeze. The factor 10 is over
-the worst case measured, on a host that was loaded while it was measured.
-Copy-in time is not counted, because the anchor waits at its fill point
-while the runner writes. CI prints the idle condition over 50 runs and the
-floor once on every run.
+the same 300 % slice, which is also why part 6 measured its floor 3 times
+and once. They are the slowest all the same, so they set the bounds: 325 s
+for a setup (the create's time, whose four phases are each bounded), 197 s
+for a kill and 86 s for a freeze. The factor 10 is over the worst case
+measured, on a host that was loaded while it was measured. Copy-in time is
+not counted, because the anchor waits at its fill point while the runner
+writes. CI prints the idle condition over 50 runs and the floor once on
+every run.
+
+**Rechecked against 50 runs (part 7).** The kernel floor's guest ran every
+condition 50 times (through a temporary branch of `floor.yml`, removed
+since), the dev host the idle condition and the floor (beside other
+sessions' builds and tests in the same slice). By the rule over those sets
+alone, the slowest setup is the dev host's exec at the floor, 19,200.9 ms,
+so 193 s; the slowest kill 13,400.2 ms, so 135 s; and the slowest freeze
+CI arm64's 2,987.4 ms, so 30 s. Each is below the bound part 6 set, so no
+50-run set undercuts a bound. The bounds stay at 325, 197 and 86 s,
+because the smaller samples of part 6 on the same host measured slower
+(32,498.0, 19,699.5 and 8,597.6 ms) and the factor 10 is over the worst
+case measured: a bound from the 50-run sets alone would leave a freeze
+that was seen to take 8.6 s a margin of 3.5. The guest's floor is about a
+tenth of CI's on the host kernels (498.3 against 5,298.8 ms for a
+create). The dev host's spinner condition did not finish: under 96
+spinners in the shared slice a pod's processes took longer than
+`Cgroup::destroy`'s 10 s to end, so `destroy` was `Failed` and the pod
+kept, as "A pod that is slow to end" says. Its first attempt found the
+preflight's probe children starved past their own 10 s; since then the
+preflight gives them the setup bound (D9).
+
+Since part 7 a `create` includes the preflight (D9): idle creates of two
+containers take 32 to 38 ms on CI and 19 to 21 ms in the floor guest in a
+debug build, against 6 to 7 ms before.
 
 ### D8. Fail closed: the runtime calls (part 5)
 
@@ -1363,6 +1418,199 @@ all `unsafe` the adapter needs was merged before it.
   `Cgroup::fail_stats_keeper`) loses the seccomp supervisor: it records
   `SupervisorFailure::Stopped`, ends the thread and closes the listener,
   in the order of a real loss (ADR-043, D4).
+
+### D9. The host preflight (part 7)
+
+ADR-007 leaves three things to the runner that no rule inside a sandbox
+can hold: a deployment user without supplementary groups (D1), and the
+module loads a sandbox can trigger by name or by file content (D2,
+residual risks 3 and 4). ADR-047 adds a fourth, binfmt_misc interpreters
+registered with `F`, and part 6's review a fifth, `nsdelegate` lost to a
+remount while the runner lives (#8, comment of 2026-12-02). So
+`LinuxSandbox::new` and every `create` run one preflight
+(`src/preflight.rs`), before `new` touches the runner's swap limit or
+creates its root and before `create` leases a root filesystem:
+
+1. **`boneli-sys`'s host check**, `Features::probe` (ADR-007 D3; since
+   ADR-044 it refuses a kernel below 6.1 as `kernel-floor`, read from
+   `pids.peak`, so this check parses no kernel version), as
+   `Features::probe_within(SETUP_BOUND)`: its two probe children get the
+   setup bound of D8 instead of their own 10 s. With 10 s, 96 CPU spinners
+   beside the runner on the dev host starved the user-namespace child past
+   it, and every `create` was refused as `probe-failed`, which says
+   nothing about the host; the setup bound is what a pod's own setup gets
+   on the same host (`probe_within_bounds_its_children` pins that the
+   bound reaches both children).
+2. **`nsdelegate`**, from `/proc/self/mountinfo` through
+   `Features::nsdelegate`, the parser `Parent::open` uses, made public for
+   this; no second parser. The probe of 1 reads it too; 2 exists so that
+   the per-`create` check has a source a test can replace
+   (`create_runs_the_preflight` refuses a pod after a mountinfo without
+   it). One read: 89 µs for 43 mounts on the dev host (part 6).
+3. **Module autoload.** It passes when `/proc/sys/kernel/modules_disabled`
+   reads `1`, or is missing (a kernel without modules). Otherwise the
+   running release (`osrelease`) must have a module tree under
+   `/lib/modules` or `/usr/lib/modules`: one the runner cannot see may be
+   the host's, which the kernel's modprobe reads, so a missing tree refuses
+   (review run 1 of part 7: a unit with `TemporaryFileSystem=` over the
+   tree passed). Every module that a `net-cls-*`, `binfmt-*` or `cls-*`
+   alias of that tree's `modules.alias` names, or whose name in its
+   `modules.dep` starts with `cls_` in any directory (6.1 asks for
+   `cls_<kind>` by name, which kmod resolves to a module of that name, an
+   out-of-tree `updates/dkms/cls_x.ko` without an alias included, or
+   through a plain alias of it; a module's name is its file name up to the
+   first `.` with `-` as `_`, so `cls-zz.ko` is `cls_zz`, review run 2, and
+   `cls_qq.v2.ko` is `cls_qq`, review run 3), must be
+   kept out by an `install` line of kmod's configuration whose command is exactly
+   `/bin/false`, `/bin/true`, `/usr/bin/false` or `/usr/bin/true`. The
+   configuration is read as kmod 34 reads it (modprobe.d(5), and checked
+   against `modprobe -C <dir> -n -v` on the dev host): the directories
+   `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and `/lib` `/modprobe.d` in
+   that order, of two files of one name only the earlier directory's, only
+   `*.conf` that is neither hidden nor a directory (kmod 34 reads no
+   `.alias` file, tried), all sorted by name; `\` and a newline join
+   lines; the command name is case-sensitive; `-` is `_` in the module
+   pattern outside brackets, and a `]` outside or an unclosed `[` makes
+   kmod skip the line; and, as kmod does, the first `install` line whose
+   pattern (`fnmatch` with no flags) matches the module decides. An empty
+   file or a link to `/dev/null` in an earlier directory masks a later
+   one. `blacklist` does not count: 6.1 requests `cls_<kind>` by module
+   name (`net/sched/cls_api.c:157`, ADR-044 D4; ADR-007 D2's
+   `net-cls-<kind>` alias is 7.2's), and a `blacklist` line only makes kmod
+   ignore a module's aliases. Anything that cannot be read refuses, and so
+   does a pattern this parser does not decide (a bracket with `[=`, `[.`
+   or `[:`): it counts as a match that does not keep the module out. The
+   refusal lists the modules and the exact lines that fix it.
+4. **Supplementary groups.** `Groups:` of `/proc/self/status` holds no
+   group but the effective gid of its `Gid:` line.
+5. **binfmt_misc.** No enabled entry of `/proc/sys/fs/binfmt_misc` with the
+   flag `F` has an interpreter that the runner's uid (`Uid:`, effective)
+   owns or whose mode lets its group or others write it; the kernel opened
+   the interpreter at registration and runs that file, so its inode is
+   what counts, not the directories above it. An entry that cannot be
+   read, an interpreter that cannot be looked at and a binfmt_misc that is
+   not mounted (no `status`: what is registered stays in the kernel)
+   refuse; a kernel without binfmt_misc and a disabled `status` pass.
+
+**The host's mount namespace.** The kernel runs modprobe through its
+usermode helper with the init task's root and mounts, and a binfmt_misc
+interpreter was opened where it was registered. So the module tree, kmod's
+configuration and the interpreters 3 and 5 read are the host's only when
+the runner runs in the host's mount namespace, which is a deployment
+requirement. 3 (unless modules are disabled) and 5 (unless binfmt_misc is
+disabled) refuse where the runner is elsewhere, each under its own
+override, by the inodes of its own namespaces, which an unprivileged
+process may read (`/proc/self/ns/<kind>`, `<kind>:[<inode>]`). The initial
+namespaces have fixed inodes (uapi `linux/nsfs.h`, `enum init_ns_ino`;
+`PROC_*_INIT_INO` in `linux/proc_ns.h` before):
+
+- user, `USER_NS_INIT_INO` 0xEFFFFFFD, on every supported kernel (6.1 has
+  `PROC_USER_INIT_INO` with that value): another one refuses, also one
+  whose `uid_map` a privileged runtime wrote as the identity map;
+- PID, `PID_NS_INIT_INO` 0xEFFFFFFC, likewise: another one refuses. A
+  runner in a PID namespace of its own is in a container, whose PID 1 is
+  its own init;
+- mount, `MNT_NS_INIT_INO` 0xEFFFFFF8, only since Linux 6.17: kernel
+  commit 7f4f229195b7 ("mntns: use stable inode number for initial mount
+  ns", 2025-06-06), merged for 6.17-rc1 (merge f70d24c230bc). Verified
+  against torvalds/linux: `fs/namespace.c` at v6.16 has no
+  `PROC_MNT_INIT_INO` and allocates the initial mount namespace's inode
+  like any other, v6.17 sets it (`ns->ns.inum = PROC_MNT_INIT_INO`), and
+  the commit is in v6.17 and not in v6.16. On the dev host (7.2.10) an
+  unprivileged process reads `mnt:[4026531832]` (0xEFFFFFF8), and after
+  `unshare -Urm` a dynamic inode. So the initial inode passes on any
+  kernel; another one refuses on a release of 6.17 or newer, the one use
+  of a kernel version in this preflight (`osrelease`, major and minor; a
+  release that cannot be read so refuses); before 6.17 it decides
+  nothing, since the initial mount namespace has no fixed inode there;
+- the mount at `/`, on every kernel: `/proc/1/mountinfo` is mode 0444,
+  and `mounts_open_common` (6.1 `fs/proc_namespace.c`) makes no ptrace
+  check, so an unprivileged runner reads init's view; with the PID check
+  above, PID 1 is the host's init, and the kernel's modprobe helper runs
+  with its root. Mount IDs come from one global allocator, so a copied
+  mount namespace has new ones, and a process whose root is no mount
+  point sees no `/` line at all, because the kernel skips mounts its root
+  cannot reach. So the last `/` line of `/proc/self/mountinfo` must have
+  init's mount ID and root field: another one refuses (a private mount
+  namespace, a chroot onto a mount point), and so does none (a chroot).
+  Measured on the dev host, unprivileged (review run 3, and probed again
+  for this part): mount 46 at `/` for both the runner and PID 1; mount 77
+  for the runner under `unshare -Urm`, PID 1 still 46; under `unshare
+  -Urm` and a `chroot` into a directory that is no mount point, 3 lines,
+  none of them `/`, while PID 1's view still has mount 46. Where
+  `/proc/1/mountinfo` cannot be read (`hidepid`), the initial mount inode
+  decides on 6.17 and newer, and before 6.17 the check refuses, under the
+  same override: nothing else there tells the namespaces apart.
+
+The first version of this check compared the `uid_map` text and a
+readable `/proc/1/ns/mnt` with the runner's (review run 1); both are
+replaced: the user inode is exact where the map text is not, and
+`/proc/1/ns/mnt` is readable only to a runner that may trace init, which on
+a host it may not (EACCES) and in a container is the container's own
+(review run 2). The second version took a private mount namespace on a
+kernel before 6.17 for undetectable, and a chroot passed on every kernel;
+the mount at `/` against init's sees both (review run 3).
+`preflight_host_mount_namespace` covers each verdict on fixtures: the same
+mount, another mount ID, another root field, no `/` (a chroot), init's
+mountinfo without `/`, and init's mountinfo unreadable on 6.1, 6.16 and
+7.2.
+
+**Overrides.** 3, 4 and 5 each have one in `HostOverrides`
+(`allow_module_autoload`, `allow_supplementary_groups`,
+`allow_binfmt_interpreters`), off by default, beside part 6's
+`allow_runner_swap`. A refusal names the fix and the override; a check
+let through by its override is reported by `LinuxSandbox::overridden()`,
+which since part 7 returns the swap finding of `new` and the preflight's
+of the last `new` or `create`, so a host that changes while the runner
+lives shows in the log of the next pod. 1 and 2 have none: `boneli-sys`
+refuses such a host itself (`Parent::open`, the probe). The host tests and
+the real-image pod pass 3, 4 and 5 as overrides (STOP 1 decision 3):
+the dev host has 3 supplementary groups and no `install` line for its 8
+classifiers, the CI runners' user has 4 groups.
+`preflight_matches_this_host` checks the verdict without overrides
+against `BONELI_SANDBOX_LINUX_EXPECT_REFUSED`, the exact set per host:
+`module-autoload,supplementary-groups` on the dev host,
+`supplementary-groups` on both CI legs, whose host-setup runs the opt-in
+step 4 (`MODPROBE_INSTALL=1`, which writes the lines the check asks for),
+and nothing on the floor guest, whose user has no group but its own.
+
+**Cost.** One preflight is 6.1 ms median (5.2 to 10.8 ms over 20) in a
+release build on the dev host, most of it the scan of 2.1 MB of module
+lists, and 1.9 ms of it the probe's two children (debug build). In the
+debug builds of the tests it is 31.0 and 31.9 ms median on the CI legs and
+17.9 ms in the floor guest, which is what an idle `create` there grew by
+(D8). Against an idle `create` of two containers of 6 to 7 ms on CI before
+it, a release build adds about as much again, once per pod. Rejected: the preflight at `new` only, which would
+miss every change of the host while the runner lives, the remount of
+2026-12-01 among them; a cache of the module lists keyed by their files'
+identity, a second state to keep right for 5 ms.
+
+Rejected for the module check: `modprobe -n -v` per module, which would be
+kmod's own answer but runs a host binary on every `create`, honours
+`MODPROBE_OPTIONS` and gives no output format to rely on; `blacklist`
+lines (above); and `modules_disabled` alone, which a host that loads a
+module after boot cannot use. Rejected for the groups: `getgroups`, which
+needs an edge into `libc` this adapter does not have. Language: Rust, in
+the adapter, which holds the rest of the host's checks.
+
+**Known limits.** The module check does not follow an `alias` line of the
+configuration that points a classifier or handler name at another module,
+and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. On a
+kernel of 6.17 or newer whose `/proc/1/mountinfo` is hidden (`hidepid`),
+a chroot onto a mount point in the initial mount namespace is not
+detected: the initial inode passes, and init's `/` cannot be compared. A
+root-owned `F` interpreter passes the binfmt check: from 6.9 it is
+expected to run inside a sandbox, and on 6.9 and 6.10 with the BPF LSM
+its `security.*` attributes to be settable (read from the source, not
+run; ADR-047). The checks run before a pod starts, not while it runs.
+
+**The floor leg.** `floor.yml` builds and runs the adapter's host tests
+too (part 6's deviation 1: one executable, `boneli_sandbox_linux`, so
+three in all), with step 4 of the host-setup block in the guest. All 70
+of the adapter's host tests passed on 6.1.0-56 in the first run, with the
+full timing report of D8 (a temporary branch, removed). That run took
+285 s for the whole job, so its timeout follows ADR-045's rule, 3 times
+the slowest measuring run: 855 s, 15 minutes instead of 11.
 
 ### D10. The record of refused calls: the port (part 5)
 
@@ -1494,11 +1742,17 @@ Rejected:
   crate forbids.
 - Every user inside gets a group id equal to its user id: the port has no
   group, and one id is mapped (ADR-007, D1).
-- `nsdelegate` is checked when the parent cgroup is opened, not at each
-  `create`: a host that remounts cgroup2 without it under a running adapter
-  is not noticed until part 7's preflight, which runs the host's features at
-  every `create` (D9). What it guards is the second layer: a pod has no
-  cgroup2 mount and no capability to make one.
+- `nsdelegate` is checked when the parent cgroup is opened and, since
+  part 7, before every `create` (D9): a host that remounts cgroup2 without
+  it under a running adapter starts no further pod. What it guards is the
+  second layer: a pod has no cgroup2 mount and no capability to make one.
+- Every `create` costs the preflight, about 6 ms in a release build (D9),
+  and a host the preflight refuses starts no pod until it is fixed or the
+  check overridden; the refusal says which. A seal ends with a `syncfs` of
+  the root's file system (D6), which waits for everything dirty there.
+- The real-image pod (`boneli-acceptance`, `pod_of_node_and_postgres`)
+  pulls `node:22` and `postgres:17` once more per run of `oci-acceptance`,
+  4 Docker Hub manifest requests per architecture.
 - A runner that is killed leaves its pods' anchors, cgroups, the adapter's
   root and the sealed layers behind (#33).
 - The in-memory adapter cannot export a symlink: its snapshot format

@@ -32,7 +32,11 @@ name: oci-acceptance
 # the first refresh, 4 for the second, which finds the file current); weekly
 # because the timestamp expires 7 days after it is signed and upstream
 # drift (a new key type, the target moved into a delegation) must show up
-# within that week. And of ADR-041 (#137): refresh GitHub's
+# within that week. And of ADR-042 (#8): node:22 and postgres:17, the same
+# pinned indexes pulled once more into a store of the test's own, run as
+# one pod of boneli-sandbox-linux (`pod_of_node_and_postgres`, 4 Docker Hub
+# manifest requests per architecture per run: index and manifest of each,
+# signatures off). And of ADR-041 (#137): refresh GitHub's
 # trusted_root.json from tuf-repo.github.com the same way, from the pinned
 # GitHub root v3, and verify two private-repository attestations (K1, K2)
 # under it with the no-log opt-in of ADR-040 (`github_refresh_live`). Its
@@ -51,7 +55,8 @@ name: oci-acceptance
 # from the tests' code paths), far below the measured
 # anonymous limit of 100 per hour. A blob redirect to a host outside the
 # allowlist fails the pull and names the host: this is where a new Docker
-# Hub redirect target shows up first (ADR-035, #117). Never on code paths
+# Hub redirect target shows up first (ADR-035, #117). With the pod's 4,
+# 19 Docker Hub requests per architecture per run. Never on code paths
 # and not a required check, so a Docker Hub outage cannot block a code PR.
 # `pull_request` is limited to this file: GitHub dispatches
 # `workflow_dispatch` only for workflows already on the default branch, so
@@ -94,7 +99,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo test -p boneli-oci --test boneli_oci_tests --no-run
+        run: |
+          cargo test -p boneli-oci --test boneli_oci_tests --no-run
+          cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
       # The same host preparation as the sandbox job of ci.yml: the
       # host-setup block from CLAUDE.md, extracted between its markers.
       - name: Prepare the runner host
@@ -108,7 +115,8 @@ jobs:
             echo "the host-setup block in CLAUDE.md is empty or missing"
             exit 1
           fi
-          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 sh -eu "$RUNNER_TEMP/host-setup.sh"
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
       # Pull time, throughput, the longest gap between reads and the layer
       # media types are printed per image (ADR-009, D5 and D12).
       - name: Pull and run node:22 and postgres:17, check image signatures
@@ -116,6 +124,17 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored network:: --nocapture
+      # ADR-042 (#8): node:22 and postgres:17 as one pod, PostgreSQL as a
+      # service with its data and socket under /tmp, node reaching it on
+      # 127.0.0.1:5432, no address outside loopback; pull times, the
+      # overrides the runner needs and every record of refused calls are
+      # printed. Also when a pull above failed.
+      - name: Run node:22 and postgres:17 as one pod
+        if: ${{ !cancelled() }}
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

@@ -1,0 +1,958 @@
+//! The host preflight (ADR-042, D9): what `LinuxSandbox::new` and every
+//! `create` check of the host before a pod starts. Each source is a path
+//! of [`Sources`], so the tests run the checks over fixture trees.
+//!
+//! - `boneli-sys`'s own host check (`Features::probe`, ADR-007 D3 and
+//!   ADR-044), and `nsdelegate` of the cgroup2 mount once more: a remount
+//!   while the runner lives would otherwise go unnoticed until the next
+//!   parent is opened. Neither has an override: `boneli-sys` refuses such
+//!   a host itself.
+//! - Module autoload: a sandbox can make the kernel load a tc classifier by
+//!   name and, before 7.0, a `binfmt-` handler by file content, which no
+//!   seccomp row can stop (ADR-007, residual risks 3 and 4).
+//! - Supplementary groups: they stay effective inside a sandbox, and
+//!   `setgroups` cannot drop them (ADR-007, D1).
+//! - binfmt_misc entries with the flag `F` whose interpreter the runner's
+//!   user owns or anybody but its owner may write: a sandbox runs that host
+//!   file and can change it through `/proc/self/exe` (ADR-047, known
+//!   limits).
+//!
+//! The last three have an override each in
+//! [`HostOverrides`](crate::HostOverrides), and what an override lets
+//! through is reported.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use boneli_sys::{Features, Missing};
+
+use crate::config::{HostOverrides, Overridden};
+use crate::outcome::SETUP_BOUND;
+
+/// kmod's configuration directories, highest precedence first
+/// (modprobe.d(5)): of two files with the same name, the one in the earlier
+/// directory is read and the other ignored.
+const MODPROBE_DIRS: [&str; 5] = [
+    "/etc/modprobe.d",
+    "/run/modprobe.d",
+    "/usr/local/lib/modprobe.d",
+    "/usr/lib/modprobe.d",
+    "/lib/modprobe.d",
+];
+
+/// Where module trees of a release lie: kmod builds name one or the other,
+/// and a host that has both as separate trees is checked in both.
+const MODULE_BASES: [&str; 2] = ["/lib/modules", "/usr/lib/modules"];
+
+/// An `install` command that keeps a module out: the four spellings of a
+/// command that does nothing. Anything else, a `/bin/false` with arguments
+/// included, does not count.
+const NO_LOAD: [&str; 4] = ["/bin/false", "/bin/true", "/usr/bin/false", "/usr/bin/true"];
+
+/// Where the checks read.
+#[derive(Clone, Debug)]
+pub(crate) struct Sources {
+    /// The procfs: `self/status`, `self/mountinfo`, `sys/kernel/*`,
+    /// `sys/fs/binfmt_misc`.
+    pub(crate) proc: PathBuf,
+    /// kmod's configuration directories, highest precedence first.
+    pub(crate) modprobe: Vec<PathBuf>,
+    /// The directories that hold a module tree per release.
+    pub(crate) modules: Vec<PathBuf>,
+    /// `boneli-sys`'s host check.
+    pub(crate) features: fn() -> Result<(), Vec<Missing>>,
+}
+
+impl Sources {
+    /// This host's.
+    pub(crate) fn host() -> Sources {
+        Sources {
+            proc: PathBuf::from("/proc"),
+            modprobe: MODPROBE_DIRS.iter().map(PathBuf::from).collect(),
+            modules: MODULE_BASES.iter().map(PathBuf::from).collect(),
+            features,
+        }
+    }
+}
+
+/// `boneli-sys`'s host check with the setup bound of D8 for its probe
+/// children instead of their own 10 s: on a host loaded enough to starve
+/// them past 10 s (96 CPU spinners beside the runner on the dev host,
+/// measured) they report `probe-failed`, which says nothing about the
+/// host, and every `create` would be refused that its own setup admits.
+fn features() -> Result<(), Vec<Missing>> {
+    Features::probe_within(SETUP_BOUND)
+}
+
+/// A host requirement that does not hold. Its text names the fix, and the
+/// override where there is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostGap {
+    /// What `boneli-sys`'s host check found missing (ADR-007 D3). No
+    /// override.
+    Features(Vec<Missing>),
+    /// The cgroup2 hierarchy is mounted without `nsdelegate` now. No
+    /// override.
+    Nsdelegate(Missing),
+    /// These modules can be loaded at a sandbox's request: no `install`
+    /// line keeps them out and `kernel.modules_disabled` is 0.
+    /// [`HostOverrides::allow_module_autoload`].
+    ModuleAutoload {
+        /// The module names, with `_`, sorted.
+        modules: Vec<String>,
+    },
+    /// The module check could not read what it needs.
+    /// [`HostOverrides::allow_module_autoload`].
+    ModuleCheck {
+        /// What could not be read, and why.
+        why: String,
+    },
+    /// The runner has supplementary groups, or its groups cannot be read.
+    /// [`HostOverrides::allow_supplementary_groups`].
+    SupplementaryGroups {
+        /// Which groups, or why they are unknown.
+        why: String,
+    },
+    /// binfmt_misc entries with the flag `F` whose interpreter a sandbox
+    /// could change, or entries that cannot be read.
+    /// [`HostOverrides::allow_binfmt_interpreters`].
+    BinfmtInterpreter {
+        /// Which entries and why.
+        why: String,
+    },
+}
+
+impl HostGap {
+    /// The check's stable id, as `BONELI_SANDBOX_LINUX_EXPECT_REFUSED`
+    /// names it.
+    pub fn id(&self) -> &'static str {
+        match self {
+            HostGap::Features(_) => "features",
+            HostGap::Nsdelegate(_) => "nsdelegate",
+            HostGap::ModuleAutoload { .. } | HostGap::ModuleCheck { .. } => "module-autoload",
+            HostGap::SupplementaryGroups { .. } => "supplementary-groups",
+            HostGap::BinfmtInterpreter { .. } => "binfmt-interpreter",
+        }
+    }
+
+    /// The override that lets the adapter run with this gap, if any.
+    pub fn override_name(&self) -> Option<&'static str> {
+        match self {
+            HostGap::Features(_) | HostGap::Nsdelegate(_) => None,
+            HostGap::ModuleAutoload { .. } | HostGap::ModuleCheck { .. } => {
+                Some("HostOverrides::allow_module_autoload")
+            }
+            HostGap::SupplementaryGroups { .. } => {
+                Some("HostOverrides::allow_supplementary_groups")
+            }
+            HostGap::BinfmtInterpreter { .. } => Some("HostOverrides::allow_binfmt_interpreters"),
+        }
+    }
+
+    /// Whether `host` overrides it.
+    fn overridden_by(&self, host: HostOverrides) -> bool {
+        match self {
+            HostGap::Features(_) | HostGap::Nsdelegate(_) => false,
+            HostGap::ModuleAutoload { .. } | HostGap::ModuleCheck { .. } => {
+                host.allow_module_autoload
+            }
+            HostGap::SupplementaryGroups { .. } => host.allow_supplementary_groups,
+            HostGap::BinfmtInterpreter { .. } => host.allow_binfmt_interpreters,
+        }
+    }
+}
+
+impl fmt::Display for HostGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostGap::Features(missing) => {
+                write!(f, "the host lacks what the sandbox runtime needs:")?;
+                for m in missing {
+                    write!(f, " {m};")?;
+                }
+                write!(f, " no override (ADR-007, D3)")
+            }
+            HostGap::Nsdelegate(missing) => write!(
+                f,
+                "{missing}: run `mount -o remount,nsdelegate /sys/fs/cgroup` as root; \
+                 no override (ADR-042, D9)"
+            ),
+            HostGap::ModuleAutoload { modules } => {
+                write!(
+                    f,
+                    "a sandbox can make the kernel load {} module(s) (the tc classifiers and \
+                     binfmt handlers of ADR-007 D2, residual risks 3 and 4): {}. Fix, as root: \
+                     set kernel.modules_disabled=1 after boot, or put these lines into a file \
+                     under /etc/modprobe.d:",
+                    modules.len(),
+                    modules.join(", ")
+                )?;
+                for m in modules {
+                    write!(f, "\ninstall {m} /bin/false")?;
+                }
+                write!(
+                    f,
+                    "\nOr accept the risk with the override HostOverrides::allow_module_autoload"
+                )
+            }
+            HostGap::ModuleCheck { why } => write!(
+                f,
+                "the module autoload check cannot run: {why}. Fix that, or set \
+                 kernel.modules_disabled=1 after boot, or accept the risk with the override \
+                 HostOverrides::allow_module_autoload"
+            ),
+            HostGap::SupplementaryGroups { why } => write!(
+                f,
+                "{why}; a sandbox keeps them, and setgroups cannot drop them (ADR-007, D1). \
+                 Fix: run the runner as a dedicated user that is in no group but its own, or \
+                 accept it with the override HostOverrides::allow_supplementary_groups"
+            ),
+            HostGap::BinfmtInterpreter { why } => write!(
+                f,
+                "{why}; a sandbox runs such an interpreter from the host and can change it \
+                 through /proc/self/exe (ADR-047, known limits). Fix, as root: remove the entry \
+                 (`echo -1 > /proc/sys/fs/binfmt_misc/<name>`), or register it without the flag \
+                 F, or give it an interpreter that root owns and that neither its group nor \
+                 others may write; or accept it with the override \
+                 HostOverrides::allow_binfmt_interpreters"
+            ),
+        }
+    }
+}
+
+/// Every check, in order: the refused gaps, or what the overrides let
+/// through.
+pub(crate) fn check(
+    sources: &Sources,
+    host: HostOverrides,
+) -> Result<Vec<Overridden>, Vec<HostGap>> {
+    let mut gaps = Vec::new();
+    if let Err(missing) = (sources.features)() {
+        gaps.push(HostGap::Features(missing));
+    }
+    let gaps_of = [
+        nsdelegate(&sources.proc),
+        modules(sources),
+        groups(&sources.proc),
+        binfmt(&sources.proc),
+    ];
+    gaps.extend(gaps_of.into_iter().filter_map(Result::err));
+    let (overridden, refused): (Vec<HostGap>, Vec<HostGap>) =
+        gaps.into_iter().partition(|g| g.overridden_by(host));
+    if refused.is_empty() {
+        Ok(overridden.into_iter().map(Overridden::Host).collect())
+    } else {
+        Err(refused)
+    }
+}
+
+/// The text of every refused gap, for an error.
+pub(crate) fn render(gaps: &[HostGap]) -> String {
+    let texts: Vec<String> = gaps.iter().map(HostGap::to_string).collect();
+    format!(
+        "the host preflight refused (ADR-042, D9): {}",
+        texts.join("; ")
+    )
+}
+
+fn nsdelegate(proc: &Path) -> Result<(), HostGap> {
+    let file = proc.join("self/mountinfo");
+    match fs::read(&file) {
+        Ok(text) => Features::nsdelegate(&text).map_err(HostGap::Nsdelegate),
+        Err(e) => Err(HostGap::Nsdelegate(Missing::CgroupNsdelegate {
+            options: format!("{} unreadable: {e}", file.display()),
+        })),
+    }
+}
+
+/// The fields after `key` on its line of a `/proc/<pid>/status` text.
+fn status_field<'a>(status: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|rest| rest.split_ascii_whitespace().collect())
+}
+
+/// The id at `index` of a `Uid:` or `Gid:` line: 1 is the effective one.
+fn status_id(status: &str, key: &str, index: usize) -> Result<u32, String> {
+    let fields = status_field(status, key).ok_or_else(|| format!("no {key} line"))?;
+    let field = fields
+        .get(index)
+        .ok_or_else(|| format!("a short {key} line"))?;
+    field
+        .parse()
+        .map_err(|_| format!("{key} has {field:?}, not an id"))
+}
+
+fn read_status(proc: &Path) -> Result<String, String> {
+    let file = proc.join("self/status");
+    fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn groups(proc: &Path) -> Result<(), HostGap> {
+    let gap = |why: String| HostGap::SupplementaryGroups { why };
+    let status =
+        read_status(proc).map_err(|e| gap(format!("the runner's groups are unknown: {e}")))?;
+    let gid = status_id(&status, "Gid:", 1)
+        .map_err(|e| gap(format!("the runner's gid is unknown: {e}")))?;
+    let listed = status_field(&status, "Groups:").ok_or_else(|| {
+        gap(String::from(
+            "the runner's groups are unknown: no Groups: line",
+        ))
+    })?;
+    let mut others = Vec::new();
+    for group in listed {
+        let id: u32 = group.parse().map_err(|_| {
+            gap(format!(
+                "the runner's groups are unknown: {group:?} is no id"
+            ))
+        })?;
+        if id != gid {
+            others.push(id.to_string());
+        }
+    }
+    if others.is_empty() {
+        Ok(())
+    } else {
+        Err(gap(format!(
+            "the runner has the supplementary group(s) {} besides its gid {gid}",
+            others.join(", ")
+        )))
+    }
+}
+
+/// The inode of the initial user namespace, fixed since Linux 3.8
+/// (`USER_NS_INIT_INO` in uapi `linux/nsfs.h`, `PROC_USER_INIT_INO` before
+/// 6.17).
+const USER_NS_INIT_INO: u64 = 0xEFFF_FFFD;
+
+/// The inode of the initial PID namespace, fixed likewise
+/// (`PID_NS_INIT_INO`).
+const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// The inode of the initial mount namespace (`MNT_NS_INIT_INO`), fixed only
+/// since Linux 6.17: commit 7f4f229195b7 ("mntns: use stable inode number
+/// for initial mount ns"), merged for 6.17-rc1. Before it the initial
+/// mount namespace's inode is allocated at boot like any other.
+const MNT_NS_INIT_INO: u64 = 0xEFFF_FFF8;
+
+/// The first release whose initial mount namespace has
+/// [`MNT_NS_INIT_INO`].
+const MNT_NS_INIT_INO_SINCE: (u32, u32) = (6, 17);
+
+/// The inode a `/proc/self/ns/<kind>` link names (`<kind>:[<inode>]`).
+fn ns_inode(proc: &Path, kind: &str) -> Result<u64, String> {
+    let link = proc.join("self/ns").join(kind);
+    let target =
+        fs::read_link(&link).map_err(|e| format!("{} cannot be read: {e}", link.display()))?;
+    let text = target.to_string_lossy();
+    text.strip_prefix(kind)
+        .and_then(|t| t.strip_prefix(":["))
+        .and_then(|t| t.strip_suffix(']'))
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| format!("{} reads {text:?}", link.display()))
+}
+
+/// The major and minor of a kernel release (`7.2.10-200.fc44.x86_64`).
+fn release_of(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// The mount at `/` in a mountinfo text, as its mount ID and its root
+/// field: the last line whose mount point is `/`, since a later mount on
+/// the point hides the earlier ones. `None` when no line has it, which is
+/// what a process whose root is no mount point sees (a chroot: the kernel
+/// skips mounts its root cannot reach).
+fn root_mount(mountinfo: &str) -> Option<(String, String)> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let id = fields.next()?;
+            let root = fields.nth(2)?;
+            (fields.next()? == "/").then(|| (id.to_string(), root.to_string()))
+        })
+        .next_back()
+}
+
+/// Whether the runner is detectably outside the host's mount namespace,
+/// with why. The kernel's modprobe helper runs with the init task's root
+/// and mounts, and a binfmt_misc interpreter was opened where it was
+/// registered, so the module tree, kmod's configuration and the
+/// interpreters this preflight reads are the host's only there. In order:
+///
+/// - The initial user and PID namespaces have fixed inodes on every
+///   supported kernel: another one refuses (in a PID namespace of its own,
+///   `/proc/1` would be a container's init, not the host's).
+/// - The initial mount namespace has a fixed inode since 6.17: another one
+///   refuses there; a release whose version cannot be read so refuses.
+/// - The mount at `/` of `/proc/self/mountinfo` against `/proc/1/mountinfo`
+///   (mode 0444, no ptrace check; with the PID check above, PID 1 is the
+///   host's init): mount IDs come from one global allocator, so a copied
+///   mount namespace has its own, and a chroot shows no `/` at all, or
+///   another mount there. No `/` line, or another mount ID or root field,
+///   refuses on every kernel.
+/// - Where `/proc/1/mountinfo` cannot be read (`hidepid`), the initial
+///   mount inode decides on 6.17 and newer; before 6.17 nothing can, and it
+///   refuses.
+fn outside_host_mounts(proc: &Path) -> Option<String> {
+    for (kind, initial) in [("user", USER_NS_INIT_INO), ("pid", PID_NS_INIT_INO)] {
+        match ns_inode(proc, kind) {
+            Err(why) => return Some(why),
+            Ok(ino) if ino != initial => {
+                return Some(format!(
+                    "the runner is in a {kind} namespace of its own ({kind}:[{ino}], the initial \
+                     one is {kind}:[{initial}]), so not in the host's mount namespace"
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    let mnt = match ns_inode(proc, "mnt") {
+        Err(why) => return Some(why),
+        Ok(ino) => ino,
+    };
+    let file = proc.join("sys/kernel/osrelease");
+    let release = match fs::read_to_string(&file) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", file.display())),
+        Ok(text) => text,
+    };
+    let release = release.trim_end();
+    let fixed_inode = match release_of(release) {
+        _ if mnt == MNT_NS_INIT_INO => true,
+        None => {
+            return Some(format!(
+                "{} reads {release:?}, so whether mnt:[{mnt}] is the initial mount namespace \
+                 cannot be told",
+                file.display()
+            ));
+        }
+        Some(version) if version >= MNT_NS_INIT_INO_SINCE => {
+            return Some(format!(
+                "the runner's mount namespace mnt:[{mnt}] is not the initial one, \
+                 mnt:[{MNT_NS_INIT_INO}] on Linux 6.17 and newer ({release})"
+            ));
+        }
+        // Before 6.17 the initial mount namespace has no fixed inode.
+        Some(_) => false,
+    };
+    let own = proc.join("self/mountinfo");
+    let own = match fs::read_to_string(&own) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", own.display())),
+        Ok(text) => root_mount(&text),
+    };
+    let Some((own_id, own_root)) = own else {
+        return Some(String::from(
+            "the runner's mountinfo has no mount at /, so its root is no mount point (a chroot)",
+        ));
+    };
+    let init = proc.join("1/mountinfo");
+    match fs::read_to_string(&init) {
+        Ok(text) => match root_mount(&text) {
+            Some((id, root)) if id == own_id && root == own_root => None,
+            Some((id, root)) => Some(format!(
+                "the runner's / is mount {own_id} (root {own_root}), the host init's is mount \
+                 {id} (root {root})"
+            )),
+            None => Some(format!("{} has no mount at /", init.display())),
+        },
+        Err(_) if fixed_inode => None,
+        Err(e) => Some(format!(
+            "{} cannot be read ({e}), and before Linux 6.17 the mount namespace mnt:[{mnt}] \
+             cannot be told from the initial one without it",
+            init.display()
+        )),
+    }
+}
+
+/// The refusal text of a check whose sources are the host's only in the
+/// host's mount namespace.
+fn not_the_hosts(why: &str) -> String {
+    format!(
+        "{why}; the kernel's modprobe and binfmt_misc interpreters resolve in the host's mount \
+         namespace, so what this runner reads there is not what they use. Run the runner in the \
+         host's mount namespace"
+    )
+}
+
+/// The binfmt_misc entries a sandbox could change the interpreter of.
+fn binfmt(proc: &Path) -> Result<(), HostGap> {
+    let gap = |why: String| HostGap::BinfmtInterpreter { why };
+    let dir = proc.join("sys/fs/binfmt_misc");
+    let entries = match fs::read_dir(&dir) {
+        // No binfmt_misc in this kernel: nothing is registered.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(gap(format!("{} cannot be listed: {e}", dir.display()))),
+        Ok(entries) => entries,
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| gap(format!("{} cannot be listed: {e}", dir.display())))?;
+        names.insert(entry.file_name());
+    }
+    // An empty mount point: entries registered before an unmount stay in the
+    // kernel and cannot be read.
+    if !names.contains(&OsString::from("status")) {
+        return Err(gap(format!(
+            "binfmt_misc is not mounted at {}, so its entries cannot be read (mount it with \
+             `mount -t binfmt_misc binfmt_misc {}` as root)",
+            dir.display(),
+            dir.display()
+        )));
+    }
+    let read = |name: &OsString| {
+        let file = dir.join(name);
+        fs::read_to_string(&file)
+            .map_err(|e| gap(format!("{} cannot be read: {e}", file.display())))
+    };
+    if read(&OsString::from("status"))?.trim_end() == "disabled" {
+        return Ok(());
+    }
+    if let Some(why) = outside_host_mounts(proc) {
+        return Err(gap(not_the_hosts(&why)));
+    }
+    let status = read_status(proc).map_err(|e| gap(format!("the runner's uid is unknown: {e}")))?;
+    let uid = status_id(&status, "Uid:", 1)
+        .map_err(|e| gap(format!("the runner's uid is unknown: {e}")))?;
+    let mut found = Vec::new();
+    for name in names.iter().filter(|n| *n != "status" && *n != "register") {
+        let text = read(name)?;
+        let shown = name.to_string_lossy();
+        if let Some(why) = entry_problem(&text, uid) {
+            found.push(format!("{shown}: {why}"));
+        }
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(gap(format!(
+            "binfmt_misc entries with the flag F: {}",
+            found.join("; ")
+        )))
+    }
+}
+
+/// What makes one binfmt_misc entry a gap for a runner of `uid`, if
+/// anything: enabled, with the flag `F`, and an interpreter the runner's
+/// user owns or that its group or others may write, or one that cannot be
+/// looked at. The kernel opened the interpreter when it was registered and
+/// runs that file, so only the file counts, not the directories above it.
+fn entry_problem(text: &str, uid: u32) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("enabled") {
+        return None;
+    }
+    let mut interpreter = None;
+    let mut flags = "";
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("interpreter ") {
+            interpreter = Some(path);
+        } else if let Some(f) = line.strip_prefix("flags:") {
+            flags = f.trim();
+        }
+    }
+    if !flags.contains('F') {
+        return None;
+    }
+    let Some(path) = interpreter else {
+        return Some(String::from("no interpreter line"));
+    };
+    match fs::metadata(path) {
+        Err(e) => Some(format!("its interpreter {path} cannot be looked at: {e}")),
+        Ok(meta) if meta.uid() == uid => Some(format!(
+            "its interpreter {path} is owned by the runner's uid {uid}"
+        )),
+        Ok(meta) if meta.permissions().mode() & 0o022 != 0 => Some(format!(
+            "its interpreter {path} has mode {:o}, writable by its group or others",
+            meta.permissions().mode() & 0o7777
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// The module autoload check.
+fn modules(sources: &Sources) -> Result<(), HostGap> {
+    let gap = |why: String| HostGap::ModuleCheck { why };
+    let file = sources.proc.join("sys/kernel/modules_disabled");
+    match fs::read_to_string(&file) {
+        // A kernel without module support loads nothing.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(gap(format!("{}: {e}", file.display()))),
+        Ok(text) => match text.strip_suffix('\n').unwrap_or(&text) {
+            "1" => return Ok(()),
+            "0" => {}
+            other => return Err(gap(format!("{} reads {other:?}", file.display()))),
+        },
+    }
+    if let Some(why) = outside_host_mounts(&sources.proc) {
+        return Err(gap(not_the_hosts(&why)));
+    }
+    let file = sources.proc.join("sys/kernel/osrelease");
+    let release = fs::read_to_string(&file).map_err(|e| gap(format!("{}: {e}", file.display())))?;
+    let release = release.strip_suffix('\n').unwrap_or(&release);
+    if release.is_empty() || release == "." || release == ".." || release.contains('/') {
+        return Err(gap(format!("{} reads {release:?}", file.display())));
+    }
+    let mut seen = BTreeSet::new();
+    let mut wanted = BTreeSet::new();
+    for base in &sources.modules {
+        let dir = base.join(release);
+        let meta = match fs::metadata(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(gap(format!("{}: {e}", dir.display()))),
+            Ok(meta) => meta,
+        };
+        if !meta.is_dir() {
+            return Err(gap(format!("{} is no directory", dir.display())));
+        }
+        if !seen.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        let read = |name: &str| {
+            let file = dir.join(name);
+            fs::read(&file).map_err(|e| gap(format!("{}: {e}", file.display())))
+        };
+        wanted.extend(alias_modules(&read("modules.alias")?));
+        wanted.extend(dep_modules(&read("modules.dep")?));
+    }
+    // Modules are enabled, so the kernel has a tree somewhere: one this
+    // runner cannot see may be the host's, which modprobe reads.
+    if seen.is_empty() {
+        let bases: Vec<String> = sources
+            .modules
+            .iter()
+            .map(|b| b.display().to_string())
+            .collect();
+        return Err(gap(format!(
+            "kernel.modules_disabled is 0, but no module tree of {release} is under {}; \
+             modprobe reads the host's",
+            bases.join(" or ")
+        )));
+    }
+    // A tree without any of these modules: nothing to keep out.
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let config = Config::load(&sources.modprobe).map_err(gap)?;
+    let modules: Vec<String> = wanted.into_iter().filter(|m| !config.covers(m)).collect();
+    if modules.is_empty() {
+        Ok(())
+    } else {
+        Err(HostGap::ModuleAutoload { modules })
+    }
+}
+
+/// A module name as kmod compares it: `-` is `_`.
+fn underscored(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// The modules a `net-cls-*`, `binfmt-*` or `cls-*` alias of a
+/// `modules.alias` text names (`-` or `_` alike; 6.1's `cls_<kind>` request
+/// resolves a plain `cls_*` alias too). depmod writes one `alias <name> <module>` per line; the prefix is
+/// compared on the bytes, so the other aliases of a 1.5 MB list cost one
+/// comparison each (it runs before every `create`).
+fn alias_modules(text: &[u8]) -> BTreeSet<String> {
+    const WANTED: [&[u8]; 6] = [
+        b"net-cls-",
+        b"net_cls_",
+        b"binfmt-",
+        b"binfmt_",
+        b"cls-",
+        b"cls_",
+    ];
+    text.split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let alias = line.strip_prefix(b"alias ")?;
+            if !WANTED.iter().any(|w| alias.starts_with(w)) {
+                return None;
+            }
+            let line = String::from_utf8_lossy(alias);
+            let mut fields = line.split_ascii_whitespace();
+            fields.next()?;
+            Some(underscored(fields.next()?))
+        })
+        .collect()
+}
+
+/// The modules a `modules.dep` text lists whose name starts with `cls_`, in
+/// any directory: Linux 6.1 asks for `cls_<kind>` by module name (ADR-044
+/// D4), so an out-of-tree classifier without a `net-cls-` alias
+/// (`updates/dkms/cls_x.ko`) loads too. The name is the file name up to its
+/// first `.` with `-` as `_`, as kmod names it.
+fn dep_modules(text: &[u8]) -> BTreeSet<String> {
+    text.split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let path = line.split(|b| *b == b':').next()?;
+            let file = path.rsplit(|b| *b == b'/').next()?;
+            file.windows(3).position(|w| w == b".ko")?;
+            // kmod's module name: the file name up to its first `.`
+            // (`cls_qq.v2.ko` is `cls_qq`), `-` as `_` (`cls-zz.ko` is
+            // `cls_zz`).
+            let end = file.iter().position(|b| *b == b'.')?;
+            let name = underscored(&String::from_utf8_lossy(&file[..end]));
+            name.starts_with("cls_").then_some(name)
+        })
+        .collect()
+}
+
+/// One `install` line of the configuration, in kmod's terms.
+#[derive(Debug, PartialEq, Eq)]
+struct Install {
+    /// The module pattern, with `-` as `_` outside brackets.
+    pattern: Vec<u8>,
+    /// Whether the command does nothing (one of [`NO_LOAD`]).
+    keeps_out: bool,
+}
+
+/// The `install` lines of kmod's configuration, in the order kmod reads
+/// them.
+#[derive(Debug, Default)]
+struct Config {
+    installs: Vec<Install>,
+}
+
+impl Config {
+    /// Reads the configuration as kmod does: of the `*.conf` files (not
+    /// hidden, not directories) of every directory, the one of a name in
+    /// the directory of highest precedence, all sorted by name and read in
+    /// that order. A directory that does not exist is skipped; anything
+    /// else that cannot be read fails.
+    fn load(dirs: &[PathBuf]) -> Result<Config, String> {
+        let mut files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+        for dir in dirs {
+            let entries = match fs::read_dir(dir) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{} cannot be listed: {e}", dir.display())),
+                Ok(entries) => entries,
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("{} cannot be listed: {e}", dir.display()))?;
+                let name = entry.file_name();
+                let bytes = name.as_bytes();
+                if bytes.first() == Some(&b'.') || !bytes.ends_with(b".conf") {
+                    continue;
+                }
+                let path = dir.join(&name);
+                let meta = fs::metadata(&path)
+                    .map_err(|e| format!("{} cannot be looked at: {e}", path.display()))?;
+                if meta.is_dir() {
+                    continue;
+                }
+                files.entry(name).or_insert(path);
+            }
+        }
+        let mut config = Config::default();
+        for path in files.values() {
+            let text =
+                fs::read(path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+            config.parse(&text);
+        }
+        Ok(config)
+    }
+
+    /// Adds the `install` lines of one file's text.
+    fn parse(&mut self, text: &[u8]) {
+        for line in logical_lines(text) {
+            if line.is_empty() || line[0] == b'#' {
+                continue;
+            }
+            let mut rest: &[u8] = &line;
+            let Some(command) = token(&mut rest) else {
+                continue;
+            };
+            if command != b"install" {
+                continue;
+            }
+            let Some(module) = token(&mut rest) else {
+                continue;
+            };
+            let Some(pattern) = kmod_underscores(module) else {
+                continue;
+            };
+            let run = rest.trim_ascii();
+            self.installs.push(Install {
+                pattern,
+                keeps_out: NO_LOAD.iter().any(|c| c.as_bytes() == run),
+            });
+        }
+    }
+
+    /// Whether the first `install` line whose pattern matches `module`
+    /// keeps it out. kmod takes the first match; a pattern this parser
+    /// cannot decide counts as a match that does not keep it out.
+    fn covers(&self, module: &str) -> bool {
+        for install in &self.installs {
+            match fnmatch(&install.pattern, module.as_bytes()) {
+                Some(false) => continue,
+                Some(true) => return install.keeps_out,
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
+/// kmod's lines: `\` and a newline join two lines, `\` before any other
+/// byte stands for that byte.
+fn logical_lines(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut bytes = text.iter().copied();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\n' => lines.push(std::mem::take(&mut line)),
+            b'\\' => match bytes.next() {
+                Some(b'\n') => {}
+                Some(other) => line.push(other),
+                None => break,
+            },
+            other => line.push(other),
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// `strtok_r(.., "\t ")`: skips blanks, takes the token, and leaves `rest`
+/// after the one blank that ended it.
+fn token<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let start = rest.iter().position(|b| *b != b' ' && *b != b'\t')?;
+    let from = &rest[start..];
+    let end = from
+        .iter()
+        .position(|b| *b == b' ' || *b == b'\t')
+        .unwrap_or(from.len());
+    let found = &from[..end];
+    *rest = from.get(end + 1..).unwrap_or(&[]);
+    Some(found)
+}
+
+/// kmod's `underscores`: `-` becomes `_` outside brackets; a `]` outside
+/// them or a `[` that is not closed makes the line a syntax error, which
+/// kmod ignores (`None`).
+fn kmod_underscores(module: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(module.len());
+    let mut i = 0;
+    while i < module.len() {
+        match module[i] {
+            b'-' => out.push(b'_'),
+            b']' => return None,
+            b'[' => {
+                let close = module[i..].iter().position(|b| *b == b']')?;
+                out.extend_from_slice(&module[i..=i + close]);
+                i += close;
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// `fnmatch(pattern, name, 0)` for `*`, `?`, bracket expressions with
+/// ranges and `!` or `^`, and `\` escapes; `None` for what it does not
+/// decide (character classes, collating elements, a malformed bracket).
+fn fnmatch(pattern: &[u8], name: &[u8]) -> Option<bool> {
+    // Backtracking over the last `*`, so linear in practice.
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        if p < pattern.len() {
+            match pattern[p] {
+                b'*' => {
+                    star = Some((p, n));
+                    p += 1;
+                    continue;
+                }
+                b'?' if n < name.len() => {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+                b'[' if n < name.len() => {
+                    let (hit, len) = bracket(&pattern[p..], name[n])?;
+                    if hit {
+                        p += len;
+                        n += 1;
+                        continue;
+                    }
+                }
+                // A trailing `\` is left to fnmatch's own reading.
+                b'\\' if p + 1 == pattern.len() => return None,
+                b'\\' if n < name.len() && pattern[p + 1] == name[n] => {
+                    p += 2;
+                    n += 1;
+                    continue;
+                }
+                c if c != b'?' && c != b'[' && c != b'\\' && n < name.len() && c == name[n] => {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if n == name.len() {
+            return Some(true);
+        }
+        match star {
+            Some((sp, sn)) if sn < name.len() => {
+                star = Some((sp, sn + 1));
+                p = sp + 1;
+                n = sn + 1;
+            }
+            _ => return Some(false),
+        }
+    }
+}
+
+/// One bracket expression at the start of `pattern` against `c`: whether it
+/// matches and its length; `None` for one this parser does not decide.
+fn bracket(pattern: &[u8], c: u8) -> Option<(bool, usize)> {
+    let mut i = 1;
+    let negate = matches!(pattern.get(i), Some(b'!' | b'^'));
+    if negate {
+        i += 1;
+    }
+    let mut hit = false;
+    let mut first = true;
+    loop {
+        let b = *pattern.get(i)?;
+        if b == b']' && !first {
+            return Some((hit != negate, i + 1));
+        }
+        if b == b'[' && matches!(pattern.get(i + 1), Some(b':' | b'=' | b'.')) {
+            return None;
+        }
+        first = false;
+        let lo = if b == b'\\' {
+            i += 1;
+            *pattern.get(i)?
+        } else {
+            b
+        };
+        if pattern.get(i + 1) == Some(&b'-') && pattern.get(i + 2).is_some_and(|x| *x != b']') {
+            let hi = *pattern.get(i + 2)?;
+            hit |= lo <= c && c <= hi;
+            i += 3;
+        } else {
+            hit |= lo == c;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

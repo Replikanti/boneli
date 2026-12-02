@@ -1,0 +1,239 @@
+# Linux sandbox: operator guide
+
+`LinuxSandbox` (`boneli-sandbox-linux`) runs the reproduction, the agent and
+the verification in pods on the runner's own host: one cgroup, one user
+namespace and one `lo`-only network namespace per pod, a container per root
+filesystem, all writable storage in memory (ADR-042, on the runtime of
+ADR-007). This guide covers what the host must provide, the checks the
+adapter makes of it before every pod, the overrides of those checks and
+what each costs, what the runner itself needs, and the known limits. The
+reasons for every rule are in `docs/adr/042-linux-sandbox-pods.md` and
+`docs/adr/007-sandbox-runtime-id-mapping-and-seccomp-policy.md`.
+
+Until `boneli-runner` exists (#32), the adapter is the library call
+`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host })`, and
+the host tests and the real-image pod (`boneli-acceptance`) are its callers.
+
+## The host
+
+| Requirement | Why | How to check |
+|---|---|---|
+| Linux 6.1 or newer | the floor (ADR-044) | `uname -r`; the probe reads `pids.peak` |
+| Unprivileged user namespaces | the only id mapping (ADR-007 D1) | `unshare -U true` as the runner's user |
+| Landlock ABI 2 or newer | every program runs in a domain (ADR-047) | the probe |
+| cgroup v2 at `/sys/fs/cgroup`, mounted with `nsdelegate` | a pod cannot move itself out of its cgroup or raise its limits (ADR-007 D8) | `grep cgroup2 /proc/mounts` |
+| The runner's cgroup delegated with `cpu`, `io`, `memory` and `pids` | pods are cgroups below it | `cat <cgroup>/cgroup.controllers` |
+| No `io.max` on that cgroup or above it | a limit there holds the host's `fsync` (ADR-046) | `cat <cgroup>/io.max` up the tree |
+| The runner's own `memory.swap.max` at 0 | copied-in workspaces are the runner's pages (D4) | `cat <cgroup>/memory.swap.max` |
+| No module a sandbox can make the kernel load | the tc classifier and binfmt residuals (ADR-007 D2, risks 3 and 4) | the preflight |
+| A runner user in no group but its own | supplementary groups stay effective inside (ADR-007 D1) | `id -G` |
+| The runner in the host's user, PID and mount namespaces | the kernel's modprobe and binfmt_misc interpreters resolve there, so the module and binfmt checks read the host's files only there (ADR-042 D9) | `readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt` as the runner: `user:[4026531837]`, `pid:[4026531836]`, and from Linux 6.17 `mnt:[4026531832]`; the `/` line of `/proc/self/mountinfo` equal to `/proc/1/mountinfo`'s |
+| No binfmt_misc entry with `F` whose interpreter the runner's user owns or others may write | a sandbox runs it and can change it (ADR-047) | `cat /proc/sys/fs/binfmt_misc/*` |
+
+`boneli-sys`'s `Features::probe` tries the first five itself (ADR-007 D3).
+The host-setup block in `CLAUDE.md` prepares a test host; a production
+host needs the same, as follows.
+
+### A unit for the runner
+
+The runner runs as a service of its own, for example:
+
+```ini
+[Service]
+User=boneli
+Group=boneli
+# No SupplementaryGroups=.
+Delegate=cpu io memory pids
+MemorySwapMax=0
+# No IOReadBandwidthMax=, IOWriteBandwidthMax=, IOReadIOPSMax= or
+# IOWriteIOPSMax= here or on its slice (ADR-046).
+```
+
+Run the runner in the host's mount namespace, or at least in one that
+shows the same files under `/lib/modules`, `/usr/lib/modules`, the
+`modprobe.d` directories and every binfmt interpreter's path: no
+`RootDirectory=`, `RootImage=`, `TemporaryFileSystem=` or `BindPaths=`
+over them, and no container. The kernel loads modules
+through modprobe with init's root and mounts and runs binfmt_misc
+interpreters from where they were registered, so the module tree, the
+kmod configuration and the interpreters the preflight reads must be the
+host's. The module and binfmt checks refuse a runner whose user or PID
+namespace is not the initial one (a container); on Linux 6.17 and newer
+one whose mount namespace is not the initial one (its inode is fixed:
+`readlink /proc/self/ns/mnt` reads `mnt:[4026531832]` in the host's); and
+on every kernel one whose mount at `/` is not PID 1's, or that has none
+(a chroot), by `/proc/self/mountinfo` against `/proc/1/mountinfo`. A host
+that hides `/proc/1` from the runner (`hidepid`) leaves only the inode,
+so before 6.17 such a host is refused unless overridden.
+
+`Delegate=` gives the service's cgroup to the runner's user; the runner
+moves its own processes into a `leaf/` child and creates every pod's cgroup
+next to it (`Parent::vacate_and_delegate`, ADR-007 D8). Do not limit the
+service's CPU so hard that a pod's statistics keeper, one thread of the
+runner per pod reading the pod's `memory.stat` every 5 ms, falls behind: a
+starved keeper turns an OOM kill into "unverified" (ADR-007 D8), and the
+pods' own CPU limits are their `cpu_millis`, not the runner's. A Landlock
+ruleset applied to the runner must allow reading `memory.stat` below the
+parent, or every `create` fails.
+
+`nsdelegate` is systemd's default for the cgroup2 mount. A remount without
+it (seen once on a development host while containers were started) is
+refused at the next `create`; the remedy is
+`mount -o remount,nsdelegate /sys/fs/cgroup` as root.
+
+### AppArmor (Ubuntu 23.10 and newer)
+
+Where `kernel.apparmor_restrict_unprivileged_userns` is 1, the runner's
+binary needs a profile that allows user namespaces. Give it a root-owned
+path, so that only root can put something there:
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+profile boneli-runner /usr/local/bin/boneli-runner flags=(unconfined) {
+  userns,
+}
+```
+
+Load it with `apparmor_parser -r` as root. The host-setup block's profile
+matches cargo's test binaries under a target directory the building user
+can write: fine on a CI runner, not on a shared host.
+
+### Module autoload
+
+A sandbox can make the kernel load a tc classifier by name (every kernel)
+and, before 7.0, a binfmt handler by the bytes of a file it executes; no
+seccomp rule can stop either (ADR-007, residual risks 3 and 4). Either:
+
+- set `kernel.modules_disabled=1` after boot, once every module the host
+  needs is loaded (it cannot be turned off until the next boot); or
+- keep the modules out with one line per module in a file under
+  `/etc/modprobe.d`, as step 4 of the host-setup block writes it
+  (`MODPROBE_INSTALL=1`):
+
+  ```text
+  install cls_basic /bin/false
+  install cls_u32 /bin/false
+  ```
+
+  The modules are every one that a `net-cls-*`, `binfmt-*` or `cls-*`
+  alias of the running kernel's `modules.alias` names or whose name in its
+  `modules.dep` starts with `cls_`, in any directory (an out-of-tree
+  classifier under `updates/` too; a module's name is its file name up to
+  the first `.`, with `-` as `_`). With modules enabled, the running
+  kernel's tree must be visible to the runner, or the check refuses. The preflight's refusal lists exactly the lines
+  this host lacks. A `blacklist` line does not count: Linux 6.1 asks for
+  `cls_<kind>` by module name, and `blacklist` only hides a module's
+  aliases. The command must be one of `/bin/false`, `/bin/true`,
+  `/usr/bin/false` or `/usr/bin/true` and nothing else. kmod uses the first
+  `install` line that matches, in the order of the file names across its
+  directories, so an earlier `install cls_* /sbin/modprobe ...` wins over
+  a later `/bin/false`.
+
+A kernel update brings a new module tree: run step 4 again (or write the
+lines for the new release) before the runner starts on it.
+
+### binfmt_misc
+
+Hosts that run foreign architectures through `qemu-user` register its
+interpreters with binfmt_misc, often with the flag `F`: the kernel opens the
+interpreter at registration and runs that file for every program with the
+registered magic, in a sandbox too, outside the container's Landlock rule
+(ADR-047, known limits). The preflight refuses an enabled entry with `F`
+whose interpreter the runner's user owns or that its group or others may
+write. Fix it as root: remove the entry (`echo -1 >
+/proc/sys/fs/binfmt_misc/<name>`), register it without `F`, or give it an
+interpreter that root owns with mode `0755`. A host whose binfmt_misc is
+not mounted cannot show its entries, which are kept in the kernel; mount it
+(`mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc`) or override.
+
+## The preflight
+
+`LinuxSandbox::new` and every `create` check the host (ADR-042, D9):
+`boneli-sys`'s probe, `nsdelegate`, module autoload, supplementary groups
+and binfmt_misc entries. `new` also sets the runner's swap limit to 0 and
+reads it back (D4). A check that fails refuses: `new` with
+`OpenError::Host`, `create` with `SandboxError::Failed`; the text names the
+fix and the override. A host changed while the runner lives (a remount, a
+new binfmt entry, a module configuration removed) refuses the next `create`.
+
+Each check that has an override has it in `LinuxSandboxConfig::host`
+(`HostOverrides`), every one off by default. What an override lets through
+is reported: `LinuxSandbox::overridden()` lists the runner's swap as `new`
+found it and the preflight's findings of the last `new` or `create`; log it
+at start and after creates.
+
+| Override | Lets through | What it costs |
+|---|---|---|
+| `allow_runner_swap` | a runner whose cgroup may swap | the copied-in workspace pages, which a pod can rewrite in place, can reach the host's disk (D4) |
+| `allow_module_autoload` | modules a sandbox can make the kernel load | a classifier's or handler's code runs in the host kernel at a sandbox's request; no capability inside makes use of it, the risk is the code itself |
+| `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
+| `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
+
+`boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
+seccomp) and `nsdelegate` have no override: the runtime refuses such a host
+itself.
+
+The preflight costs one read of a few `/proc` files, the module lists of
+the running kernel (2.1 MB on the development host) and the kmod
+configuration, plus the probe's two short-lived children: 6.1 ms median per
+`create` on the development host in a release build (ADR-042, D9).
+
+## What the runner needs
+
+- **Memory.** A pod's memory is its `memory_bytes`, which must hold its
+  memory file systems: `workspace_bytes + containers × (tmp_bytes +
+  shm_bytes)` (D2). The copied-in workspace is the runner's, not the pod's,
+  until the pod rewrites it, so the runner needs the sum of
+  `workspace_bytes` over its live pods, plus `workspace_bytes + 51,800,000`
+  bytes for every export running at the same time (D4, D5). A runner short
+  of memory is OOM-killed with every pod it holds, since it may not swap.
+- **Tasks.** A pod's `processes` count its anchors, one per container, and
+  two for an exec while it starts; a broker relay of the shim (#9) runs
+  inside the pod, and its threads count too (ADR-007 D8).
+- **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
+  services, a running exec 6 more, and a lease what the image store holds
+  (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most
+  pods the runner keeps at once.
+- **Threads and CPU.** One statistics keeper per pod and one seccomp
+  supervisor per service or running exec. The supervisor runs on the
+  runner's CPU, not the pod's: a workload that spins on refused calls costs
+  at most one runner core per exec or service (ADR-043).
+- **Disk.** Sealed dependency layers live under `<root>/layers/` on the
+  file system of the adapter's root, which must be on disk. A seal ends
+  with a `syncfs` of that file system (ADR-046 D6), which also waits for
+  everything else dirty on it; keep the root off a file system that other
+  heavy writers share.
+- **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
+  past one a pod fails and keeps no worker thread longer.
+- **The runner's process.** It is the parent of every anchor and every
+  program, so nothing else in it may reap with `waitpid(-1)` or ignore
+  `SIGCHLD`.
+
+## After a crash
+
+A runner that is killed leaves its pods' anchors and cgroups, the adapter's
+root and the sealed layers behind; the anchors hold their pins, so the image
+cache keeps their layers (ADR-025). Sweeping them is #33's. Until then,
+remove the cgroups named `boneli-<pid>-...` below the parent after their
+processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
+
+## Known limits
+
+- The module check reads the running kernel's own lists and the `install`
+  lines of kmod's five configuration directories as the runner sees them;
+  on Linux 6.17 or newer with `/proc/1` hidden (`hidepid`), a chroot onto
+  a mount point is not detected (see the unit above). It does not follow an
+  `alias` line of the configuration that points a classifier or handler
+  name at another module, it ignores `MODPROBE_OPTIONS` and
+  `/proc/sys/kernel/modprobe`, and a pattern it cannot decide (a bracket
+  with `[=`, `[.` or `[:`) counts as a line that does not keep the module
+  out.
+- A root-owned `F` interpreter passes the binfmt check. From Linux 6.9 such
+  an interpreter is expected to run in a sandbox, and on 6.9 and 6.10 with
+  the BPF LSM its `security.*` attributes to be settable (read from the
+  source, not run; ADR-047, known limits).
+- The checks run before a pod starts; a host changed under a running pod is
+  found by the next `create`, not by that pod.
+- `workspace_inodes` is exact only where files carry no security label
+  (D4).

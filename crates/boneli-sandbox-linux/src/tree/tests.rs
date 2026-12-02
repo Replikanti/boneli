@@ -1234,7 +1234,7 @@ const IN_USERNS: &str = "BONELI_SANDBOX_LINUX_TEST_IN_USERNS";
 #[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
 fn export_skips_dependency_mounts() {
     if std::env::var_os(IN_USERNS).is_none() {
-        let status = std::process::Command::new("unshare")
+        let run = std::process::Command::new("unshare")
             .args(["-Urm", "--"])
             .arg(std::env::current_exe().expect("current_exe"))
             .args([
@@ -1244,11 +1244,20 @@ fn export_skips_dependency_mounts() {
                 "--nocapture",
             ])
             .env(IN_USERNS, "1")
-            .status()
+            .output()
             .expect("run unshare");
+        // Captured, so that the run's own summary line does not stand
+        // beside this binary's (the floor leg checks every one), and
+        // checked to have run the test.
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
         assert!(
-            status.success(),
-            "the run in the namespace failed: {status}"
+            run.status.success() && text.contains("1 passed"),
+            "the run in the namespace failed: {}\n{text}",
+            run.status
         );
         return;
     }

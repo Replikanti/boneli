@@ -676,7 +676,8 @@ namespaces (D7) leave open, by name:
    Host mitigation: `install cls_<name> /bin/false` in `/etc/modprobe.d`
    for the classifiers the host does not use, or
    `kernel.modules_disabled=1` after boot; the runner's preflight for it
-   is #8's.
+   is #8's. ADR-042 (D9) is that preflight: `LinuxSandbox` refuses a host
+   where a classifier or binfmt module can be loaded, unless overridden.
 4. **`binfmt-` by file content** on kernels before 7.0: executing a file
    whose format no handler knows asks for `binfmt-<bytes 2-3>`. No row
    can read file content. Host mitigation: no `binfmt-` alias in

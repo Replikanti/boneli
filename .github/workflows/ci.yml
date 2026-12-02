@@ -329,10 +329,17 @@ jobs:
             # every NeedsCap syscall, arm64 has no RTC alarm device; the kTLS
             # row follows tcp_available_ulp, which differs between runners).
             host-gaps: syslog,shmget-hugetlb
+            # What the preflight of LinuxSandbox refuses here without
+            # overrides (BONELI_SANDBOX_LINUX_EXPECT_REFUSED, ADR-042 D9):
+            # the runner user has supplementary groups (adm, users, docker,
+            # systemd-journal); the module check passes after step 4 of
+            # the host-setup block.
+            expect-refused: supplementary-groups
           - arch: arm64
             runner: ubuntu-24.04-arm
             expect-missing: userns-apparmor,cgroup-not-delegated
             host-gaps: syslog,shmget-hugetlb,alarm-rtc
+            expect-refused: supplementary-groups
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -412,8 +419,10 @@ jobs:
           fi
           cat "$RUNNER_TEMP/host-setup.sh"
           start=$(date +%s)
-          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 sh -eu "$RUNNER_TEMP/host-setup.sh"
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
           echo "host-setup took $(( $(date +%s) - start )) s"
+          cat /etc/modprobe.d/boneli-sandbox.conf
       - name: Host tests
         env:
           BONELI_SYS_HOST_GAPS: ${{ matrix.host-gaps }}
@@ -430,11 +439,14 @@ jobs:
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored host::
       # The Sandbox adapter's host tests (#8, ADR-042): pods on the real
-      # runtime, the contract suite, the fail-closed outcomes.
+      # runtime, the contract suite, the fail-closed outcomes, and the
+      # host preflight's verdict on this runner (D9).
       - name: boneli-sandbox-linux host tests
+        env:
+          BONELI_SANDBOX_LINUX_EXPECT_REFUSED: ${{ matrix.expect-refused }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
-            env BONELI_SYS_TEST_CGROUP=self \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SANDBOX_LINUX_EXPECT_REFUSED="$BONELI_SANDBOX_LINUX_EXPECT_REFUSED" \
             cargo test -p boneli-sandbox-linux -- --ignored
       - name: No Python was called
         if: always()
