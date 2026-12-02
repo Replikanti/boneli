@@ -1614,6 +1614,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` (#156): the child of `spawn` closes every descriptor but its
+  three stdio sources, its listener socket and its report pipe right after
+  the clone, as an anchor's and a join's do (ADR-042 D3). Before, a child
+  in its setup held a copy of every descriptor of the runner until its
+  exec, among them another `spawn`'s report pipe, so that `spawn` waited
+  for this child's exec or setup timeout too. `Step::CloseFds` is now the
+  first step of `Step::SEQUENCE` (codes unchanged); the close-on-exec sweep
+  before the exec stays, now tested on its own by a test-only descriptor
+  the child opens after the early close. New host tests
+  `spawn_child_holds_no_runner_descriptor` and
+  `exec_sweep_keeps_late_descriptors_from_the_program` (also for a joined
+  exec).
 - `boneli-sys` (part 2 of #162, ADR-046 accepted): a sandbox cannot run a
   host file system's sync. Two seccomp rows answer EPERM and record the
   call: `FsSync` (`sync`, `syncfs`, `quotactl`, `quotactl_fd`) and

@@ -768,6 +768,13 @@ pub(crate) fn await_report(read: &OwnedFd, launched: &Launched, timeout: Duratio
 /// answers and records ([`Child::denials`], ADR-043). Returns once the
 /// program was exec'd and the supervisor runs.
 ///
+/// Like an anchor's and a join's (ADR-042, D3), the child first closes
+/// every descriptor but its stdio sources, its listener socket and its
+/// report pipe, so a child in its setup never holds a copy of the runner's
+/// descriptors, among them another `spawn`'s report pipe, whose end that
+/// `spawn` waits for (#156). This early close precedes the close-on-exec
+/// sweep of ADR-007 D4, whose sequence lists only that sweep.
+///
 /// Errors before the clone: [`Error::ZeroSetupTimeout`],
 /// [`Error::RelativeProgram`], [`Error::RunningAsRoot`],
 /// [`Error::SetuidCaller`], [`Error::Nul`], [`Error::InvalidEnvName`], and
@@ -1295,6 +1302,131 @@ mod tests {
         drop(s);
         assert!(pid > 0 && reaped(pid), "child {pid} reaped");
         assert_eq!(open_fds(), before, "no descriptor leaked");
+    }
+
+    /// The calls `libc::pause` blocks in, as `/proc/<pid>/syscall` names
+    /// them: `pause` where the kernel has it, else `ppoll` (musl, current
+    /// glibc) or `rt_sigsuspend` (older glibc).
+    #[cfg(target_arch = "x86_64")]
+    const PAUSE_CALLS: &[libc::c_long] = &[libc::SYS_pause];
+    #[cfg(not(target_arch = "x86_64"))]
+    const PAUSE_CALLS: &[libc::c_long] = &[libc::SYS_ppoll, libc::SYS_rt_sigsuspend];
+
+    /// Whether `pid` sleeps in [`Fault::Hang`]'s `pause`.
+    fn paused(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/syscall"))
+            .ok()
+            .and_then(|l| l.split_whitespace().next()?.parse::<libc::c_long>().ok())
+            .is_some_and(|n| PAUSE_CALLS.contains(&n))
+    }
+
+    #[test]
+    #[ignore = "host: unprivileged user namespaces"]
+    fn spawn_child_holds_no_runner_descriptor() {
+        // A pipe of the runner's, standing for another spawn's report pipe,
+        // open while a child is cloned. The child hangs at its first step
+        // after the early close; once it sleeps there, the pipe must have
+        // no writer left when the runner closes its end (#156, ADR-042 D3
+        // for anchors and joins). The order of events decides, not a time:
+        // the setup timeout only ends the hang.
+        let _host = crate::test_guard::host_lock();
+        let unit = crate::test_guard::UnitRoot::new();
+        let cg = crate::test_guard::sandbox_cgroup("spawn-fds");
+        let bound = Duration::from_secs(10);
+        let s = spec_on("/bin/true", bound, &unit.root, &cg);
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: fds is a valid array of two ints for pipe2 to fill.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe2 succeeded, so fds[0] is open and owned once.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above, for the write end.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let mut pid = 0;
+        let result = std::thread::scope(|scope| {
+            let spawned =
+                scope.spawn(|| spawn_inner(&s, Fault::Hang(Step::SetGroups), &mut pid).map(|_| ()));
+            // Until the child sleeps at SetGroups, so past the early close.
+            // The write end stays open until then: dropped before the
+            // clone, the hang-up below would be vacuous.
+            let mut held = false;
+            while !spawned.is_finished() {
+                if crate::test_guard::children().into_iter().any(paused) {
+                    held = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(write);
+            let mut pfd = libc::pollfd {
+                fd: read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd is one valid pollfd for the call's duration.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            let hung_up = rc > 0 && pfd.revents & libc::POLLHUP != 0;
+            (held, hung_up, spawned.join().expect("the spawn thread"))
+        });
+        let (held, hung_up, spawned) = result;
+        assert!(
+            held,
+            "inconclusive: the child never slept at SetGroups before the setup timeout: {spawned:?}"
+        );
+        assert!(hung_up, "the spawn child holds a copy of the runner's pipe");
+        assert!(
+            matches!(spawned, Err(Error::SetupTimeout(t)) if t == bound),
+            "{spawned:?}"
+        );
+        drop(s);
+        assert!(pid > 0 && reaped(pid), "child {pid} reaped");
+        cg.destroy().expect("destroy the cgroup");
+    }
+
+    /// The program's descriptor `INHERITABLE_FD` is closed: exit 0, else 1.
+    fn leak_check<'a>(timeout: Duration, root: &crate::Root, cgroup: &'a Cgroup) -> Spec<'a> {
+        let mut s = spec_on("/bin/sh", timeout, root, cgroup);
+        s.args = vec![
+            "-c".into(),
+            format!("[ ! -e /proc/self/fd/{} ]", crate::child::INHERITABLE_FD).into(),
+        ];
+        s
+    }
+
+    #[test]
+    #[ignore = "host: unprivileged user namespaces"]
+    fn exec_sweep_keeps_late_descriptors_from_the_program() {
+        // CVE-2024-21626 class, after the early close (#156): a descriptor
+        // a step opens without close-on-exec before the sweep never
+        // reaches the program. The control opens it after the sweep, which
+        // the program must see, so the check inside cannot pass vacuously.
+        let _host = crate::test_guard::host_lock();
+        let unit = crate::test_guard::UnitRoot::new();
+        let cg = crate::test_guard::sandbox_cgroup("sweep");
+        let s = leak_check(Duration::from_secs(10), &unit.root, &cg);
+        for (step, want, what) in [
+            (
+                Step::Stdio,
+                0,
+                "a descriptor opened before the sweep reached the program",
+            ),
+            (
+                Step::Listener,
+                1,
+                "control: the program did not see a descriptor opened after the sweep",
+            ),
+        ] {
+            let mut pid = 0;
+            let mut child = spawn_inner(&s, Fault::Inheritable(step), &mut pid)
+                .unwrap_or_else(|e| panic!("spawn with the descriptor at {step:?}: {e:?}"));
+            assert_eq!(
+                child.wait().expect("wait"),
+                ExitStatus::Exited(want),
+                "{what}"
+            );
+            assert_eq!(child.denials().failed(), None);
+        }
+        drop(s);
+        cg.destroy().expect("destroy the cgroup");
     }
 
     #[test]
