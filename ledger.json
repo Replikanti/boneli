@@ -2090,7 +2090,7 @@
    "title": "boneli-sys: measure whether fsync from a sandbox on ext4 with fast_commit holds host writes, and decide",
    "epic": null,
    "order": 81,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "1177f9a5",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2099,7 +2099,7 @@
    "parked": null,
    "pr": null,
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-02T08:33:51+00:00",
+   "updated_at": "2026-12-02T10:05:00+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T23:04:06+00:00",
-   "issue": 162,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "1e5b8ccb",
-   "note": "PR 1 merged (#170, 234d239); PR 2 (sync calls denied) next"
-  },
   {
    "at": "2026-12-01T23:07:19+00:00",
    "issue": 173,
@@ -2510,6 +2502,14 @@
    "to": "plan-review",
    "by": "0ae8fed0",
    "note": null
+  },
+  {
+   "at": "2026-12-02T10:05:00+00:00",
+   "issue": 179,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "1177f9a5",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:58:57+00:00",
+ "updated_at": "2026-12-02T10:05:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
