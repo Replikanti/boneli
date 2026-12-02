@@ -132,10 +132,24 @@ count is read through `$(( ))`. The encoder is the crate's own (RFC 4648
 §4, std only); its tests use `boneli-sigstore`'s strict decoder as an
 independent oracle.
 
+**Output.** An exec's stdout and stderr count against `output_bytes`, and
+an exec that passes it fails (ADR-042 D2), so a valid seed must not fail
+by what it prints. Every script sets `client_min_messages=warning` through
+`PGOPTIONS` (after the operator's own): a seed's `DROP ... IF EXISTS` and a
+`--clean --if-exists` dump print a NOTICE per object. The restores send
+query results to `/dev/null` (a plain `pg_dump` makes each large object
+with `SELECT lo_create`, `lo_open`, `lowrite` and `lo_close`, one result
+line each) and their error output to `<file>.err`, of which only the last
+64 KiB pass on, where the error `ON_ERROR_STOP` or `--exit-on-error`
+stopped at is; a seed may print a WARNING per row. 64 KiB is far more than
+an error with its context needs, and the acceptance's 1 MiB of
+`output_bytes` is 16 times it. The version check's psql keeps its stdout:
+that is the answer.
+
 ### D4. Template and copy
 
-One statement per `-c`, because `CREATE DATABASE` and `DROP DATABASE`
-cannot run in a transaction block:
+One statement per `-c`, each its own transaction, because `CREATE
+DATABASE` and `DROP DATABASE` cannot run in a transaction block:
 
 - load from a file: `CREATE DATABASE "<snap>" TEMPLATE template0`, then
   the restore into it;
@@ -153,6 +167,23 @@ more: PostgreSQL 13 is the first release with `DROP DATABASE ... WITH
 (FORCE)`; `IS_TEMPLATE` and `ALLOW_CONNECTIONS` need 9.5 and several
 `-c` 9.6. The output is ASCII digits and at most one line end, as a
 `u32`; anything else is `Failed`.
+
+**The server's own bound.** The sandbox's wall time kills psql, not the
+backend: a backend notices its client is gone only on socket I/O (unless
+`client_connection_check_interval` is set; it is off by default), so a
+`CREATE DATABASE` it already has runs on and commits, and under PG 15's
+`WAL_LOG` strategy it writes every block of the template to the WAL, so a
+large copy can take its time. Every `CREATE`, `ALTER` and `DROP DATABASE`
+therefore runs after `SET statement_timeout = <wall_ms / 2>` in the same
+session (at least 1 ms, since 0 turns it off; at most `INT_MAX`): a slow
+statement fails in the server, rolls back, and psql reports it while it
+still runs. The other half of the wall time is for psql's start, its
+connection and the error's way back on a starved host. The slowest exec
+measured was 0.27 to 0.50 s on CI and 6.0 s on the loaded dev host (D8),
+so the acceptance's 60 s is 10 times the latter. Such a session's
+`application_name` (libpq's `PGAPPNAME`, replacing one the configuration
+sets) is `boneli-data <name>`, so a cleanup can find a backend that a
+kill before the server's bound left running (D5).
 
 `CREATE DATABASE ... TEMPLATE` fails while another session is connected
 to the template. For `database:` that is the operator's or the
@@ -176,21 +207,43 @@ one `Mutex` that is never held across an exec. `sandbox_of(&copy)` tells
 the caller which pod to point the application at.
 
 - `load`: the source, the version, then the form's steps and the `ALTER`;
-  only then is the handle recorded. A failure after `CREATE` drops that
-  database best-effort, a failure after `prepare` removes the file, and
-  the first failure is returned. Only a database this call created is
-  dropped: a second adapter with the same prefix fails at its `CREATE`
-  ("already exists") and never drops the first adapter's snapshot.
+  only then is the handle recorded. A failure after `prepare` removes the
+  file, a failure once the database may exist removes it (the cleanup
+  below), and the first failure is returned. Only a database this call
+  may have created is removed: a second adapter with the same prefix
+  fails at its `CREATE` ("already exists", an answer from the server) and
+  never touches the first adapter's snapshot.
 - `copy`: a handle this adapter did not issue for a snapshot is
   `UnknownSnapshot` before any exec, so `template1`, another database of
-  the pod or a copy's handle cannot be cloned through it. On
+  the pod, a copy's handle or one shaped like the adapter's own that it
+  never issued (`k_s99` while `k_s1` is live) cannot be cloned through
+  it: the handle is looked up, never parsed for its shape. On
   `SandboxError::UnknownSandbox` the pod is gone and its databases with
   its memory (ADR-042 D4): the snapshot is forgotten and the result is
-  `UnknownSnapshot`. Other failures are `Failed`.
+  `UnknownSnapshot`. Other failures are `Failed`; one that may have
+  committed is cleaned up first.
 - `remove_copy`: the handle is taken out first, so a second call at the
   same time is `UnknownCopy`; then `DROP`. `UnknownSandbox` is `Ok`,
   because the copy died with its pod. Any other failure puts the handle
   back and is `Failed`, so a retry can still remove it.
+
+**Late kills.** psql's answer settles a step: exit 0, or exit 3, an
+error the server reported under `ON_ERROR_STOP`, after which it rolled
+the statement back. A step killed at its wall time or by a signal, one
+the sandbox lost, and psql's exit 2 (the connection broke, maybe after
+the statement reached the server) may have committed: before this rule a
+`copy` killed so left a whole database that no handle reached, one per
+retry of the caller, and a `load` killed at its `CREATE` or `ALTER` left
+its database, the latter a template that the cleanup's `DROP` could not
+remove (found at the PR's review). The cleanup of such a name runs in one
+session under the same bound: it ends every backend whose
+`application_name` is the name's (`pg_terminate_backend`, then waits until
+the server lists none; a `CREATE DATABASE` ended so rolls back), turns a
+template back into a plain database (`IS_TEMPLATE false`, only if it is
+one), and drops it `WITH (FORCE)`. Without the first step a `DROP` could
+run before a `CREATE` still running commits. A cleanup that fails too
+adds "the database <name> may remain" and its own detail to the first
+failure.
 
 There is no `remove_snapshot`: snapshots die with their pod.
 
@@ -198,7 +251,7 @@ There is no `remove_snapshot`: snapshots die with their pod.
 
 `DataError::Failed { detail }` names the step (`version`, `prepare`,
 `append chunk k of n`, `create`, `restore`, `make template`, `copy`,
-`remove`, `copy_out of "<path>"`) and how it ended (`exit code N`,
+`remove`, `cleanup`, `copy_out of "<path>"`) and how it ended (`exit code N`,
 `killed by signal N`, `timed out after <wall_ms> ms`, or the sandbox's
 error). It adds the error output through `escape_ascii`, because the
 workload chooses those bytes and they reach terminals and the run log,
@@ -216,10 +269,14 @@ order, `distinct-copies`, `unknown-snapshot`, `copies-independent`,
 `removed-copy-unknown`, `removed-copy-dropped` and `hostile-run-ids`:
 
 - `unknown-snapshot`: `copy` from `template1`, from the issued handle
-  with a byte more, and from a copy's handle is `UnknownSnapshot`. The
-  real adapter turns handles into SQL; one that passed an unknown handle
-  through would clone any database of the pod. Mutant `CopiesUnknown`
-  (an unknown handle copies the first snapshot) fails it.
+  with a byte more, from a copy's handle, and from the issued handle with
+  its last number raised by 1 and by 1,000 (never issued in the clause,
+  which gets a fresh adapter) is `UnknownSnapshot`. The real adapter
+  turns handles into SQL; one that passed an unknown handle through, or
+  judged it by its shape, would clone any database of the pod. Mutant
+  `CopiesUnknown` (an unknown handle copies the first snapshot) fails it;
+  so does an adapter that takes any `<prefix>_s<digits>`, the review's
+  mutant.
 - `removed-copy-dropped`: copy, change, remove; then the probe's new
   `exists` is false and a new copy does not show the change. Before it, an
   adapter that forgot the handle without `DROP` passed every clause, and
@@ -233,13 +290,18 @@ counts 85 clauses and 102 mutant cases (83 and 100 before).
 
 The crate's unit tests run on a fake pod that interprets exactly the
 adapter's scripts and statements over databases kept as row lists, with
-switches for a failing exec, a failing step and a lost chunk; they run
-the contract suite and pin every grammar, the chunk arithmetic, the
-version floor, the details and the flows above.
+switches for a failing exec, a failing step, a lost chunk, and two late
+kills: one after the server committed, and one whose statements commit
+after the next exec unless that exec ended their session, the latest a
+backend can commit. They run the contract suite and pin every grammar,
+the chunk arithmetic, the version floor, the details and the flows above;
+never-issued handles shaped like the adapter's are `UnknownSnapshot` with
+no exec. The scripts' output rules run through `sh` with stand-ins for
+psql and pg_restore that print 2 MiB of results and 2 MiB of warnings.
 
 ### D8. Real PostgreSQL: acceptance and its trigger
 
-`boneli-acceptance`'s pod target, `boneli_acceptance_sandbox`, gets two
+`boneli-acceptance`'s pod target, `boneli_acceptance_sandbox`, gets three
 tests on the pinned `postgres:17` index, in pods of two containers, `app`
 (first, holding the workspace) and `db`, both from that image, as user
 999, PostgreSQL started as a service with `-k /tmp -c
@@ -257,6 +319,13 @@ listen_addresses=127.0.0.1 -c max_wal_size=128MB`:
   second adapter with the same prefix; and `pg_dump -Fc` of a copy, read
   raw from exec stdout, loaded as `dump:seed.dump` in a second pod, giving
   the same rows.
+- `postgres_data_noise_and_late_kills`: a seed that prints about 3 MB of
+  query results, 2,000 `lo_create` results and about 2.4 MB each of
+  NOTICEs and WARNINGs (output limit 1 MiB) loads, and one that then
+  fails reports its error; a late kill after the server committed a
+  copy's `CREATE` or a snapshot's `ALTER`, and one while a copy's session
+  still sleeps before its `CREATE` (a service runs it), leave no database
+  of the adapter's prefix behind.
 
 The tests share one pull of `postgres:17` (index and manifest) into a
 store of their own while they run, 21 Docker Hub requests per
@@ -300,7 +369,9 @@ other sessions' builds and test suites running, load average about 10)
 and the two `oci-acceptance` legs of this PR (run 46965291387:
 `ubuntu-latest` and `ubuntu-24.04-arm`). MB/s is the seed's bytes over
 the appends' time; copy and remove are five each on the 250,000-byte
-snapshot. Both legs left 29 databases taking 232,647,443 bytes after the
+snapshot. Run 3 is after the review's changes (D4's `SET` and
+application name on every `CREATE`, `ALTER` and `DROP DATABASE`); its
+slowest exec took 0.763 s. Both legs left 29 databases taking 232,647,443 bytes after the
 contract run, and 9 databases taking 70,261,179 bytes after the forms
 test. A load of `sql:seed.sql` (250,000 bytes) is 8 execs: version,
 prepare, 3 appends, create, restore and alter.
@@ -309,6 +380,7 @@ prepare, 3 appends, create, restore and alter.
 |---|---|---|---|---|---|
 | dev host, run 1 | 6.42 s | 56.8 ms | 1.47 | 0.498 / 0.590 / 0.601 s | 0.393 / 0.411 / 1.017 s |
 | dev host, run 2 | 5.00 s | 60.9 ms | 1.37 | 0.495 / 0.586 / 0.609 s | 0.306 / 0.384 / 1.185 s |
+| dev host, run 3 (review changes, load average about 3) | 0.833 s | 7.1 ms | 11.67 | 0.083 / 0.093 / 0.132 s | 0.051 / 0.057 / 0.189 s |
 | CI x86_64 | 0.235 s | 3.1 ms | 27.21 | 0.029 / 0.029 / 0.033 s | 0.022 / 0.022 / 0.072 s |
 | CI arm64 | 0.529 s | 4.5 ms | 18.50 | 0.037 / 0.038 / 0.042 s | 0.028 / 0.028 / 0.090 s |
 

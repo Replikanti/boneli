@@ -14,6 +14,8 @@ use boneli_app::{
 };
 use boneli_sigstore::base64::decode;
 
+use crate::source::DbName;
+use crate::sql;
 use crate::transport::{APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_SQL};
 
 /// The one sandbox of a fake pod.
@@ -30,16 +32,39 @@ pub(crate) struct Call {
     pub(crate) script: String,
     /// The positional arguments after `$0`.
     pub(crate) args: Vec<String>,
+    /// The command's environment.
+    pub(crate) environment: Vec<(String, String)>,
 }
 
 impl Call {
-    /// The statement of a psql call, if any.
+    /// The last statement of a psql call, if any: the one a step is for.
     pub(crate) fn statement(&self) -> Option<&str> {
-        if self.script == PSQL {
-            self.args.get(2).map(String::as_str)
-        } else {
-            None
+        self.statements().last().copied()
+    }
+
+    /// Every statement of a psql call, in order.
+    pub(crate) fn statements(&self) -> Vec<&str> {
+        if self.script != PSQL {
+            return Vec::new();
         }
+        self.args
+            .iter()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .filter(|p| p.len() == 2 && p[0] == "-c")
+            .map(|p| p[1].as_str())
+            .collect()
+    }
+
+    /// The session's `application_name`: every `PGAPPNAME` of the
+    /// environment.
+    pub(crate) fn application(&self) -> Vec<&str> {
+        self.environment
+            .iter()
+            .filter(|(k, _)| k == "PGAPPNAME")
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 }
 
@@ -51,6 +76,14 @@ pub(crate) enum Outcome {
     Status(ExitStatus, Vec<u8>),
     /// The command runs nothing and exits 0 (a chunk lost on the way).
     Lost,
+    /// The command runs to its end in the pod, then the exec reports a
+    /// wall-time kill: a psql killed after the server committed.
+    Committed,
+    /// The exec reports a wall-time kill while the server still runs the
+    /// statements: they commit after the next exec ends, unless that exec
+    /// ended the session (`pg_terminate_backend`). The latest a backend a
+    /// killed psql left can commit.
+    Running,
 }
 
 type Matcher = Box<dyn Fn(&Call) -> bool + Send>;
@@ -76,12 +109,31 @@ struct Pod {
     databases: BTreeMap<String, Database>,
     calls: Vec<Call>,
     faults: Vec<Fault>,
+    /// Sessions a kill left running in the server.
+    running: Vec<Call>,
 }
 
 /// A fake pod with one sandbox, [`POD`], whose container `db` runs a
 /// PostgreSQL 17 with the database `postgres`.
 pub(crate) struct FakePod {
     pod: Mutex<Pod>,
+}
+
+/// The wall-time kill a [`Outcome::Committed`] or [`Outcome::Running`]
+/// reports.
+fn killed() -> Result<ExecResult, SandboxError> {
+    Ok(ExecResult {
+        status: ExitStatus::TimedOut,
+        stdout: vec![],
+        stderr: vec![],
+        refusals: Refusals::none(),
+    })
+}
+
+/// The text between `start` and the next `'` in `text`.
+fn between<'t>(text: &'t str, start: &str) -> Option<&'t str> {
+    let rest = &text[text.find(start)? + start.len()..];
+    Some(&rest[..rest.find('\'')?])
 }
 
 fn code(code: i32, stdout: &[u8], stderr: &str) -> Result<ExecResult, SandboxError> {
@@ -119,6 +171,7 @@ impl FakePod {
                 databases,
                 calls: Vec::new(),
                 faults: Vec::new(),
+                running: Vec::new(),
             }),
         }
     }
@@ -219,6 +272,33 @@ impl Pod {
             let version = self.version.clone();
             return code(0, &version, "");
         }
+        if let Some(ms) = statement.strip_prefix("SET statement_timeout = ") {
+            return match ms.parse::<u32>() {
+                Ok(1..=0x7fff_ffff) => code(0, b"", ""),
+                _ => code(3, b"", "ERROR: invalid value for statement_timeout"),
+            };
+        }
+        if statement.starts_with("DO $$") {
+            let target = between(statement, "application_name = 'boneli-data ")
+                .or_else(|| between(statement, "datname = '"))
+                .and_then(|n| DbName::parse(n).ok());
+            let Some(target) = target else {
+                return code(3, b"", "ERROR: syntax error");
+            };
+            if statement == sql::end_creators(&target) {
+                let creator = sql::creator(&target);
+                self.running
+                    .retain(|c| c.application() != [creator.as_str()]);
+                return code(0, b"", "");
+            }
+            if statement == sql::untemplate(&target) {
+                if let Some(d) = self.databases.get_mut(target.as_str()) {
+                    d.template = false;
+                }
+                return code(0, b"", "");
+            }
+            return code(3, b"", "ERROR: syntax error");
+        }
         if let Some(rest) = statement.strip_prefix("CREATE DATABASE ") {
             let Some((name, rest)) = quoted(rest) else {
                 return code(3, b"", "ERROR: syntax error");
@@ -310,10 +390,23 @@ impl Pod {
                     }
                     None => return code(2, b"", "FATAL: database does not exist"),
                 }
-                if arg(1) != "-c" || call.args.len() != 3 {
+                let pairs = &call.args[1..];
+                if pairs.is_empty()
+                    || !pairs.len().is_multiple_of(2)
+                    || pairs.chunks(2).any(|p| p[0] != "-c")
+                {
                     return code(2, b"", "psql: unexpected arguments");
                 }
-                self.statement(&arg(2))
+                // One session; ON_ERROR_STOP ends it at the first error.
+                let mut stdout = Vec::new();
+                for pair in pairs.chunks(2) {
+                    let result = self.statement(&pair[1])?;
+                    if result.status != ExitStatus::Code(0) {
+                        return Ok(result);
+                    }
+                    stdout.extend(result.stdout);
+                }
+                code(0, &stdout, "")
             }
             s if s == PREPARE => {
                 self.tmp.insert(arg(0), Vec::new());
@@ -390,6 +483,7 @@ impl Sandbox for FakePod {
             program: command.program.clone(),
             script: command.args.get(1).cloned().unwrap_or_default(),
             args: command.args.iter().skip(3).cloned().collect(),
+            environment: command.environment.clone(),
         };
         pod.calls.push(call.clone());
         if call.container != "db" {
@@ -417,9 +511,22 @@ impl Sandbox for FakePod {
                     refusals: Refusals::none(),
                 }),
                 Outcome::Lost => code(0, b"", ""),
+                Outcome::Committed => {
+                    let _ = pod.interpret(&call);
+                    killed()
+                }
+                Outcome::Running => {
+                    pod.running.push(call);
+                    killed()
+                }
             };
         }
-        pod.interpret(&call)
+        let result = pod.interpret(&call);
+        // What this exec did not end commits now.
+        for left in std::mem::take(&mut pod.running) {
+            let _ = pod.interpret(&left);
+        }
+        result
     }
 
     fn start(&self, _id: &SandboxId, _command: &Command) -> Result<(), SandboxError> {

@@ -24,11 +24,46 @@ pub(crate) const DIRECTORY: &str = "/tmp/boneli-data";
 /// `$0` of every script.
 pub(crate) const NAME: &str = "boneli-data";
 
+/// Keeps PostgreSQL's NOTICEs off every session the scripts open: they
+/// count against `output_bytes`, and an exec that passes it fails (ADR-042
+/// D2). A seed's `DROP ... IF EXISTS` or `--clean` dump prints one per
+/// object. An operator's own `PGOPTIONS` stay in front.
+macro_rules! quiet {
+    () => {
+        "PGOPTIONS=\"${PGOPTIONS:+$PGOPTIONS }-c client_min_messages=warning\"; export PGOPTIONS; "
+    };
+}
+
+/// The size check both restores start with: a size that differs (a lost
+/// chunk) removes the file and fails before the restore. busybox's `wc -c`
+/// pads its count with blanks, so the count is read through `$(( ))`.
+macro_rules! size_check {
+    () => {
+        concat!(
+            "size=$(wc -c < \"$1\") && [ \"$(($size))\" -eq \"$2\" ] || ",
+            "{ rm -f \"$1\"; echo \"boneli-data: $1 holds ${size:-no} bytes, expected $2\" >&2; exit 1; }; "
+        )
+    };
+}
+
+/// How a restore ends: the file and the error file are removed, also when
+/// the restore failed, and only the last 64 KiB of its error output are
+/// passed on, where the error that `ON_ERROR_STOP` or `--exit-on-error`
+/// stopped at is. A seed may print a warning per row; the whole would pass
+/// `output_bytes` and fail a load that succeeded. 64 KiB is far more than
+/// the last error with its context needs, and the acceptance's 1 MiB of
+/// `output_bytes` is 16 times that.
+macro_rules! restore_end {
+    () => {
+        "s=$?; rm -f \"$1\"; tail -c 65536 \"$1.err\" >&2; rm -f \"$1.err\"; exit \"$s\""
+    };
+}
+
 /// psql with every argument from the adapter: `-X` skips any `.psqlrc` an
 /// agent planted, `ON_ERROR_STOP` makes an error the exit status, `-A -t`
 /// prints a value as it is. Arguments: `--dbname=<name>`, then `-c` and one
-/// statement per pair.
-pub(crate) const PSQL: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 \"$@\"";
+/// statement per pair, run in one session.
+pub(crate) const PSQL: &str = concat!(quiet!(), "exec psql -X -q -A -t -v ON_ERROR_STOP=1 \"$@\"");
 
 /// Makes the directory and an empty file. `$1`: the file.
 pub(crate) const PREPARE: &str = "umask 077 && mkdir -p /tmp/boneli-data && : > \"$1\"";
@@ -37,27 +72,30 @@ pub(crate) const PREPARE: &str = "umask 077 && mkdir -p /tmp/boneli-data && : > 
 pub(crate) const APPEND: &str = "printf '%s' \"$2\" | base64 -d >> \"$1\"";
 
 /// Checks the size, runs the SQL file into the database and removes the
-/// file, also when psql failed; a size that differs (a lost chunk) removes
-/// the file and fails before psql. busybox's `wc -c` pads its count with
-/// blanks, so the count is read through `$(( ))`. `$1`: the file; `$2`: its expected size;
-/// `$3`: the database.
+/// file, also when psql failed. Query results go to `/dev/null`: a seed or
+/// a plain dump selects (`lo_create` and `lowrite` for every large object)
+/// and the snapshot needs none of it. `$1`: the file; `$2`: its expected
+/// size; `$3`: the database.
 pub(crate) const RESTORE_SQL: &str = concat!(
-    "size=$(wc -c < \"$1\") && [ \"$(($size))\" -eq \"$2\" ] || ",
-    "{ rm -f \"$1\"; echo \"boneli-data: $1 holds ${size:-no} bytes, expected $2\" >&2; exit 1; }; ",
-    "psql -X -q -v ON_ERROR_STOP=1 --dbname=\"$3\" --file=\"$1\"; s=$?; rm -f \"$1\"; exit \"$s\""
+    size_check!(),
+    quiet!(),
+    "psql -X -q -v ON_ERROR_STOP=1 --dbname=\"$3\" --file=\"$1\" >/dev/null 2>\"$1.err\"; ",
+    restore_end!()
 );
 
 /// The same for a custom-format archive: pg_restore without the dump's
 /// owners and grants, whose roles do not exist in the replica.
 pub(crate) const RESTORE_DUMP: &str = concat!(
-    "size=$(wc -c < \"$1\") && [ \"$(($size))\" -eq \"$2\" ] || ",
-    "{ rm -f \"$1\"; echo \"boneli-data: $1 holds ${size:-no} bytes, expected $2\" >&2; exit 1; }; ",
-    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" \"$1\"; ",
-    "s=$?; rm -f \"$1\"; exit \"$s\""
+    size_check!(),
+    quiet!(),
+    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" \"$1\" ",
+    ">/dev/null 2>\"$1.err\"; ",
+    restore_end!()
 );
 
-/// Removes a file, best effort after a failure. `$1`: the file.
-pub(crate) const REMOVE: &str = "rm -f \"$1\"";
+/// Removes a file and its error file, best effort after a failure. `$1`:
+/// the file.
+pub(crate) const REMOVE: &str = "rm -f \"$1\" \"$1.err\"";
 
 /// Every script the adapter runs.
 pub(crate) const SCRIPTS: [&str; 6] = [PSQL, PREPARE, APPEND, RESTORE_SQL, RESTORE_DUMP, REMOVE];
@@ -99,6 +137,143 @@ pub(crate) fn file_for(database: &str) -> String {
 mod tests {
     use super::*;
     use boneli_sigstore::base64::decode;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A stand-in for psql and pg_restore: records `PGOPTIONS`, prints
+    /// 2 MiB of results and 2 MiB of warnings, then the error it stops at,
+    /// and exits with `STUB_EXIT`.
+    const STUB: &str = "#!/bin/sh
+printf '%s\\n' \"$PGOPTIONS\" > \"$STUB_OUT\"
+line=$(printf '%0100d' 0)
+yes \"$line\" | head -c 2097152
+yes \"WARNING:  $line\" | head -c 2097152 >&2
+echo 'ERROR:  the last error' >&2
+exit \"$STUB_EXIT\"
+";
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "boneli-data-postgres-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).expect("scratch dir");
+        // Written by a child, so this process never holds a write
+        // descriptor that a process another test forks could inherit
+        // and make the exec fail with ETXTBSY.
+        for program in ["psql", "pg_restore"] {
+            let status = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(dir.join("bin").join(program))
+                .arg(STUB)
+                .status()
+                .expect("write the stub");
+            assert!(status.success(), "writing the {program} stub: {status}");
+        }
+        Scratch(dir)
+    }
+
+    /// Runs `script` as the adapter does, with the stubs first on `PATH`.
+    fn script(
+        dir: &Path,
+        script: &str,
+        args: &[&str],
+        options: Option<&str>,
+        exit: i32,
+    ) -> std::process::Output {
+        let path = format!(
+            "{}:{}",
+            dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg(NAME)
+            .args(args)
+            .env("PATH", path)
+            .env("STUB_OUT", dir.join("options"))
+            .env("STUB_EXIT", exit.to_string())
+            .env_remove("PGOPTIONS");
+        if let Some(options) = options {
+            command.env("PGOPTIONS", options);
+        }
+        command.output().expect("sh runs")
+    }
+
+    #[test]
+    fn restores_keep_their_output_small() {
+        let s = scratch("restore");
+        let file = s.0.join("k_s1");
+        let file_text = file.to_str().expect("UTF-8 scratch path");
+        for restore in [RESTORE_SQL, RESTORE_DUMP] {
+            for (exit, options) in [(0, None), (3, Some("-c work_mem=1MB"))] {
+                std::fs::write(&file, b"SELECT 1;\n").expect("seed");
+                let out = script(&s.0, restore, &[file_text, "10", "k_s1"], options, exit);
+                assert_eq!(out.status.code(), Some(exit), "{out:?}");
+                assert!(out.stdout.is_empty(), "results reached stdout");
+                assert!(out.stderr.len() <= 65_536, "{} bytes", out.stderr.len());
+                assert!(
+                    out.stderr.ends_with(b"ERROR:  the last error\n"),
+                    "the tail lost the error"
+                );
+                assert!(!file.exists(), "the seed file stayed");
+                assert!(!s.0.join("k_s1.err").exists(), "the error file stayed");
+                let seen = std::fs::read_to_string(s.0.join("options")).expect("options");
+                let want = match options {
+                    Some(o) => format!("{o} -c client_min_messages=warning\n"),
+                    None => String::from("-c client_min_messages=warning\n"),
+                };
+                assert_eq!(seen, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_chunk_stops_before_the_restore() {
+        let s = scratch("size");
+        let file = s.0.join("k_s1");
+        std::fs::write(&file, b"SELECT 1;\n").expect("seed");
+        let out = script(
+            &s.0,
+            RESTORE_SQL,
+            &[file.to_str().expect("UTF-8"), "11", "k_s1"],
+            None,
+            0,
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("holds 10 bytes, expected 11"),
+            "{out:?}"
+        );
+        assert!(!file.exists());
+        assert!(!s.0.join("options").exists(), "the restore ran");
+    }
+
+    #[test]
+    fn psql_sessions_keep_notices_off() {
+        let s = scratch("psql");
+        let out = script(&s.0, PSQL, &["--dbname=postgres"], Some("-c a=b"), 0);
+        assert_eq!(out.status.code(), Some(0));
+        // psql's results are the adapter's to read (the version).
+        assert_eq!(out.stdout.len(), 2_097_152);
+        let seen = std::fs::read_to_string(s.0.join("options")).expect("options");
+        assert_eq!(seen, "-c a=b -c client_min_messages=warning\n");
+    }
 
     #[test]
     fn base64_known_answers() {

@@ -4795,18 +4795,28 @@ pub mod data {
     /// real adapter turns handles into SQL (#31, ADR-048), so one that
     /// passed an unknown handle through would clone any database of the
     /// pod: `template1`, the issued handle with a byte more, and a copy's
-    /// handle used as a snapshot's are `UnknownSnapshot`. Each try has a
-    /// run id of its own, so an adapter that reuses a run's copy cannot
-    /// answer one with an earlier copy.
+    /// handle used as a snapshot's are `UnknownSnapshot`. So are handles
+    /// shaped like the issued one that were never issued (its last number
+    /// plus 1 and plus 1,000), which an adapter judging a handle by its
+    /// shape instead of by what it issued would take. Each try has a run id
+    /// of its own, so an adapter that reuses a run's copy cannot answer one
+    /// with an earlier copy.
     fn unknown_snapshot<D: DataSnapshot>(d: &Database<D>) -> Result<(), Violation> {
         let clause = "unknown-snapshot";
         let snapshot = load(d, clause)?;
         let a = copy(d, clause, &snapshot, "contract-a")?;
-        let unknown = [
+        let mut unknown = vec![
             SnapshotId::new(String::from("template1")),
             SnapshotId::new(format!("{}x", snapshot.as_str())),
             SnapshotId::new(String::from(a.as_str())),
         ];
+        unknown.extend(
+            [1, 1_000]
+                .into_iter()
+                .filter_map(|delta| renumbered(snapshot.as_str(), delta))
+                .filter(|h| h != snapshot.as_str() && h != a.as_str())
+                .map(SnapshotId::new),
+        );
         for (k, bogus) in unknown.iter().enumerate() {
             let run = RunId::new(format!("contract-unknown-{k}"));
             let got = d.adapter.copy(bogus, &run);
@@ -4815,6 +4825,18 @@ pub mod data {
             })?;
         }
         Ok(())
+    }
+
+    /// `handle` with its last run of ASCII digits raised by `delta`; `None`
+    /// when it has none or the number does not fit.
+    pub(super) fn renumbered(handle: &str, delta: u64) -> Option<String> {
+        let end = handle.rfind(|c: char| c.is_ascii_digit())? + 1;
+        let start = handle[..end]
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .len();
+        let n: u64 = handle[start..end].parse().ok()?;
+        let raised = n.checked_add(delta)?;
+        Some(format!("{}{raised}{}", &handle[..start], &handle[end..]))
     }
 
     /// #31's acceptance: a change in one copy is visible in neither another
@@ -4966,6 +4988,18 @@ pub mod data {
 mod tests {
     use super::*;
     use boneli_domain::EventKind;
+
+    #[test]
+    fn renumbered_raises_the_last_number() {
+        let r = data::renumbered;
+        assert_eq!(r("k_s1", 1).as_deref(), Some("k_s2"));
+        assert_eq!(r("snapshot-9", 1_000).as_deref(), Some("snapshot-1009"));
+        assert_eq!(r("a7b19c", 1).as_deref(), Some("a7b20c"));
+        assert_eq!(r("é12ü", 1).as_deref(), Some("é13ü"));
+        assert_eq!(r("42", 1).as_deref(), Some("43"));
+        assert_eq!(r("none", 1), None);
+        assert_eq!(r("x18446744073709551615", 1), None);
+    }
 
     #[test]
     fn round_trip_covers_every_event_kind() {

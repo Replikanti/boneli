@@ -39,6 +39,55 @@ pub(crate) fn drop(database: &DbName) -> String {
     format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", database.quoted())
 }
 
+/// The server's own bound on one statement of a `CREATE`, `ALTER` or
+/// `DROP DATABASE` run, sent first in the same session: half the exec's
+/// wall time, at least 1 ms (0 would turn the bound off) and at most
+/// PostgreSQL's `INT_MAX` ms (ADR-048, D4). The sandbox's wall time kills
+/// psql, not the backend, and a backend that has the statement runs on
+/// and commits; under this bound a slow statement fails in the server and
+/// psql reports it while it still runs. The other half is for psql's start,
+/// its connection and the error's way back on a starved host. The slowest
+/// measured exec is 0.27-0.50 s on CI and 6.0 s on a loaded dev host, so
+/// the acceptance's 60 s is 10 times the latter.
+pub(crate) fn statement_timeout(wall_ms: u64) -> String {
+    let ms = (wall_ms / 2).clamp(1, i32::MAX as u64);
+    format!("SET statement_timeout = {ms}")
+}
+
+/// The `application_name` of the session that creates or changes
+/// `database`, so that a cleanup can find a backend a killed psql left
+/// running. 12 + 38 bytes at most, under PostgreSQL's 63.
+pub(crate) fn creator(database: &DbName) -> String {
+    format!("boneli-data {}", database.as_str())
+}
+
+/// Ends every backend of [`creator`]'s name but its own and waits until
+/// they are gone: a `CREATE DATABASE` it ends rolls back and removes its
+/// files. Bounded by the session's `statement_timeout`.
+pub(crate) fn end_creators(database: &DbName) -> String {
+    let who = format!(
+        "application_name = '{}' AND pid <> pg_backend_pid()",
+        creator(database)
+    );
+    format!(
+        "DO $$BEGIN PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE {who}; \
+         WHILE EXISTS (SELECT 1 FROM pg_stat_activity WHERE {who}) LOOP \
+         PERFORM pg_sleep(0.01); PERFORM pg_stat_clear_snapshot(); END LOOP; END$$"
+    )
+}
+
+/// Turns a half-made snapshot back into a plain database, so `DROP` can
+/// remove it ("cannot drop a template database" otherwise); nothing when
+/// it does not exist or is no template.
+pub(crate) fn untemplate(database: &DbName) -> String {
+    format!(
+        "DO $$BEGIN IF EXISTS (SELECT 1 FROM pg_database WHERE datname = {} AND datistemplate) \
+         THEN ALTER DATABASE {} WITH IS_TEMPLATE false; END IF; END$$",
+        database.literal(),
+        database.quoted()
+    )
+}
+
 /// The server version from psql's output of [`SHOW_VERSION`]: ASCII digits
 /// and at most one line end, a `u32` of at least [`MIN_SERVER_VERSION`].
 pub(crate) fn server_version(stdout: &[u8]) -> Result<u32, String> {
@@ -107,5 +156,22 @@ mod tests {
             "ALTER DATABASE \"k_s1\" WITH ALLOW_CONNECTIONS false IS_TEMPLATE true"
         );
         assert_eq!(drop(&a), "DROP DATABASE IF EXISTS \"k_s1\" WITH (FORCE)");
+        assert_eq!(creator(&a), "boneli-data k_s1");
+        assert!(end_creators(&a).contains("application_name = 'boneli-data k_s1'"));
+        assert!(untemplate(&a).contains("datname = 'k_s1' AND datistemplate"));
+        assert!(untemplate(&a).contains("ALTER DATABASE \"k_s1\" WITH IS_TEMPLATE false"));
+    }
+
+    #[test]
+    fn statement_timeout_stays_inside_the_wall() {
+        assert_eq!(statement_timeout(120_000), "SET statement_timeout = 60000");
+        assert_eq!(statement_timeout(1_000), "SET statement_timeout = 500");
+        // 0 would turn the bound off.
+        assert_eq!(statement_timeout(1), "SET statement_timeout = 1");
+        assert_eq!(statement_timeout(0), "SET statement_timeout = 1");
+        assert_eq!(
+            statement_timeout(u64::MAX),
+            format!("SET statement_timeout = {}", i32::MAX)
+        );
     }
 }

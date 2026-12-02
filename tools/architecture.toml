@@ -46,7 +46,8 @@ support = ["boneli-sys", "boneli-http", "boneli-https", "boneli-json", "boneli-t
 # that the application replay (#3) needs.
 # boneli-acceptance is the test-only root of ADR-014 D12: live acceptance
 # tests that wire real adapters (boneli-git-cli and boneli-forge-github;
-# boneli-oci and boneli-sandbox-linux, ADR-042) against real services. It declares those adapters as regular
+# boneli-oci and boneli-sandbox-linux, ADR-042; boneli-data-postgres on
+# them, ADR-048) against real services. It declares those adapters as regular
 # dependencies, so this check holds it to the root rules, and as a leaf no
 # crate can depend on it.
 # boneli-arch-check is the tool root of ADR-015: the architecture checker

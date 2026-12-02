@@ -498,3 +498,244 @@ fn sandbox_errors_map_to_failed() {
         "{d}"
     );
 }
+
+/// A wall-time kill after the server committed, or while it still runs.
+fn late(running: bool) -> Outcome {
+    if running {
+        Outcome::Running
+    } else {
+        Outcome::Committed
+    }
+}
+
+/// Which of these databases the pod has.
+fn left(pod: &FakePod, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| pod.rows(n).is_some())
+        .map(|n| String::from(*n))
+        .collect()
+}
+
+/// A copy whose psql is killed at its wall time while the server finishes
+/// the `CREATE` (#188 review): every retry of the caller left a whole
+/// database no handle reached. Each is removed now, and the snapshot stays.
+#[test]
+fn late_killed_copy_leaves_no_database() {
+    for running in [false, true] {
+        let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+        let data = adapter(&pod, "k");
+        let snapshot = data
+            .load(&FakePod::id(), &src("sql:seed.sql"))
+            .expect("load");
+        pod.fail(
+            |c| {
+                c.statement()
+                    .is_some_and(|s| s.starts_with("CREATE DATABASE \"k_c"))
+            },
+            late(running),
+            3,
+        );
+        for k in 0..3 {
+            let d = detail(data.copy(&snapshot, &run(&format!("bug-{k}"))));
+            assert!(d.starts_with("copy: timed out after 1000 ms"), "{d}");
+        }
+        assert_eq!(left(&pod, &["k_c2", "k_c3", "k_c4"]), Vec::<String>::new());
+        assert!(pod.is_closed_template(snapshot.as_str()));
+        let copy = data.copy(&snapshot, &run("bug-3")).expect("copy");
+        assert_eq!(pod.rows(copy.as_str()), Some(vec![String::from("a")]));
+    }
+}
+
+/// The same for a load killed at its `CREATE` or at making the template:
+/// a half-made template is turned back into a database before the drop,
+/// which refuses a template.
+#[test]
+fn late_killed_load_leaves_no_database() {
+    for step in ["CREATE DATABASE \"k_s1\"", "ALTER DATABASE \"k_s1\""] {
+        for running in [false, true] {
+            let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+            let data = adapter(&pod, "k");
+            pod.fail(
+                move |c| c.statement().is_some_and(|s| s.starts_with(step)),
+                late(running),
+                1,
+            );
+            let d = detail(data.load(&FakePod::id(), &src("sql:seed.sql")));
+            assert!(d.contains("timed out after 1000 ms"), "{step}: {d}");
+            assert!(!d.contains("may remain"), "{step}: {d}");
+            assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new(), "{step}");
+            assert_eq!(pod.tmp_files(), Vec::<String>::new(), "{step}");
+            let snapshot = data
+                .load(&FakePod::id(), &src("sql:seed.sql"))
+                .expect("a later load");
+            assert!(pod.is_closed_template(snapshot.as_str()));
+        }
+    }
+}
+
+/// A `CREATE` the server answered with an error rolled back: nothing to
+/// remove, so no cleanup runs (and "already exists" never drops another
+/// adapter's database, `prefix_collision_drops_nothing`).
+#[test]
+fn answered_copy_failure_runs_no_cleanup() {
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    let data = adapter(&pod, "k");
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    pod.fail(
+        |c| c.statement().is_some_and(|s| s.starts_with("CREATE")),
+        Outcome::Status(
+            ExitStatus::Code(3),
+            b"ERROR: canceling statement due to statement timeout".to_vec(),
+        ),
+        1,
+    );
+    let before = pod.calls().len();
+    let d = detail(data.copy(&snapshot, &run("bug-1")));
+    assert!(d.contains("statement timeout"), "{d}");
+    assert_eq!(pod.calls().len(), before + 1, "only the CREATE ran");
+}
+
+/// psql's exit 2 is a broken connection, which may have come after the
+/// statement reached the server: cleaned up like a kill.
+#[test]
+fn broken_connection_is_cleaned_up() {
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    let data = adapter(&pod, "k");
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    pod.fail(
+        |c| c.statement().is_some_and(|s| s.starts_with("CREATE")),
+        Outcome::Status(
+            ExitStatus::Code(2),
+            b"server closed the connection unexpectedly".to_vec(),
+        ),
+        1,
+    );
+    let d = detail(data.copy(&snapshot, &run("bug-1")));
+    assert!(d.starts_with("copy: exit code 2"), "{d}");
+    assert!(
+        statements(&pod.calls()).contains(&String::from(
+            "DROP DATABASE IF EXISTS \"k_c2\" WITH (FORCE)"
+        )),
+        "no cleanup of k_c2"
+    );
+}
+
+/// A cleanup that fails too is named in the detail, with the database it
+/// may have left.
+#[test]
+fn failed_cleanup_is_reported() {
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    let data = adapter(&pod, "k");
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    pod.fail(
+        |c| c.statement().is_some_and(|s| s.starts_with("CREATE")),
+        Outcome::Committed,
+        1,
+    );
+    pod.fail(
+        |c| c.statement().is_some_and(|s| s.starts_with("DROP")),
+        Outcome::Status(ExitStatus::Code(3), b"ERROR: out of shared memory".to_vec()),
+        1,
+    );
+    let d = detail(data.copy(&snapshot, &run("bug-1")));
+    assert!(
+        d.starts_with("copy: timed out after 1000 ms;")
+            && d.contains("the database k_c2 may remain: cleanup: exit code 3")
+            && d.contains("out of shared memory"),
+        "{d}"
+    );
+}
+
+/// Every `CREATE`, `ALTER` and `DROP DATABASE` runs after the server's own
+/// bound in the same session, named after its database so a cleanup can
+/// end it; a `PGAPPNAME` of the configuration does not replace that name.
+#[test]
+fn ddl_runs_under_the_server_timeout() {
+    let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+    let mut c = config();
+    c.prefix = String::from("k");
+    c.environment
+        .push((String::from("PGAPPNAME"), String::from("operator")));
+    let data = PostgresData::new(Arc::clone(&pod), c).expect("config");
+    let snapshot = data
+        .load(&FakePod::id(), &src("sql:seed.sql"))
+        .expect("load");
+    let copy = data.copy(&snapshot, &run("bug-1")).expect("copy");
+    data.remove_copy(&copy).expect("remove");
+    let calls = pod.calls();
+    let mut ddl = 0;
+    for call in &calls {
+        let Some(last) = call.statement() else {
+            assert_eq!(call.application(), ["boneli-data"], "{call:?}");
+            continue;
+        };
+        let target = [
+            "CREATE DATABASE ",
+            "ALTER DATABASE ",
+            "DROP DATABASE IF EXISTS ",
+        ]
+        .iter()
+        .find_map(|p| last.strip_prefix(p))
+        .and_then(|rest| rest.split('"').nth(1));
+        match target {
+            Some(name) => {
+                ddl += 1;
+                assert_eq!(
+                    call.statements(),
+                    ["SET statement_timeout = 500", last],
+                    "{call:?}"
+                );
+                assert_eq!(
+                    call.application(),
+                    [format!("boneli-data {name}").as_str()],
+                    "{call:?}"
+                );
+            }
+            None => assert_eq!(call.application(), ["boneli-data"], "{call:?}"),
+        }
+    }
+    assert_eq!(ddl, 4, "create, make template, copy, remove");
+}
+
+/// Only a handle the adapter issued for a snapshot copies (#188 review):
+/// handles shaped like its own that it never issued, or issued for a copy,
+/// are `UnknownSnapshot` without an exec, also when such a database exists
+/// in the pod (the workload made it).
+#[test]
+fn never_issued_handles_are_unknown() {
+    let pod = Arc::new(
+        FakePod::new()
+            .with_database("seeded", &["s"])
+            .with_database("k_s99", &["planted"]),
+    );
+    let data = adapter(&pod, "k");
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    assert_eq!(snapshot.as_str(), "k_s1");
+    let copy = data.copy(&snapshot, &run("bug-1")).expect("copy");
+    let before = pod.calls().len();
+    for handle in [
+        "k_s2",
+        "k_s99",
+        "k_s0",
+        "k_s01",
+        copy.as_str(),
+        "K_s1",
+        "k_s1 ",
+    ] {
+        assert_eq!(
+            data.copy(&SnapshotId::new(String::from(handle)), &run("bug-2")),
+            Err(DataError::UnknownSnapshot),
+            "{handle}"
+        );
+    }
+    assert_eq!(pod.calls().len(), before, "an exec ran");
+}

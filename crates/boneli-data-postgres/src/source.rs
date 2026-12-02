@@ -40,6 +40,12 @@ impl DbName {
     pub(crate) fn quoted(&self) -> String {
         format!("\"{}\"", self.0)
     }
+
+    /// The name in an SQL string literal: the grammar has no quote and no
+    /// backslash, so nothing needs escaping.
+    pub(crate) fn literal(&self) -> String {
+        format!("'{}'", self.0)
+    }
 }
 
 /// A parsed [`SnapshotSource`].

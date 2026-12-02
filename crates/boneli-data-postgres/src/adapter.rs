@@ -113,23 +113,60 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         DbName::parse(&format!("{}_{tag}{n}", self.config.prefix)).map_err(failed)
     }
 
-    /// Runs one of the fixed scripts with these positional arguments.
+    /// Runs one of the fixed scripts with these positional arguments, as
+    /// the session `application_name` (libpq's `PGAPPNAME`, which replaces
+    /// one the configuration has).
+    fn run_as(
+        &self,
+        id: &SandboxId,
+        script: &str,
+        args: Vec<String>,
+        application: String,
+    ) -> Result<ExecResult, SandboxError> {
+        debug_assert!(SCRIPTS.contains(&script), "not one of the fixed scripts");
+        let mut argv = vec![String::from("-c"), String::from(script), String::from(NAME)];
+        argv.extend(args);
+        let mut environment: Vec<(String, String)> = self
+            .config
+            .environment
+            .iter()
+            .filter(|(k, _)| k != "PGAPPNAME")
+            .cloned()
+            .collect();
+        environment.push((String::from("PGAPPNAME"), application));
+        let command = Command {
+            container: self.config.container.clone(),
+            program: self.config.shell.clone(),
+            args: argv,
+            environment,
+        };
+        self.sandbox.exec(id, &command, &self.config.limits)
+    }
+
+    /// [`Self::run_as`] as the adapter's plain session name.
     fn run(
         &self,
         id: &SandboxId,
         script: &str,
         args: Vec<String>,
     ) -> Result<ExecResult, SandboxError> {
-        debug_assert!(SCRIPTS.contains(&script), "not one of the fixed scripts");
-        let mut argv = vec![String::from("-c"), String::from(script), String::from(NAME)];
-        argv.extend(args);
-        let command = Command {
-            container: self.config.container.clone(),
-            program: self.config.shell.clone(),
-            args: argv,
-            environment: self.config.environment.clone(),
-        };
-        self.sandbox.exec(id, &command, &self.config.limits)
+        self.run_as(id, script, args, String::from(NAME))
+    }
+
+    /// psql on `database` with these statements, in one session.
+    fn psql_all(
+        &self,
+        id: &SandboxId,
+        database: &DbName,
+        statements: Vec<String>,
+        application: String,
+    ) -> Result<ExecResult, SandboxError> {
+        let mut args = vec![format!("--dbname={}", database.as_str())];
+        for statement in statements {
+            args.push(String::from("-c"));
+            args.push(statement);
+        }
+        self.run_as(id, PSQL, args, application)
     }
 
     /// psql on `database` with one statement.
@@ -139,15 +176,50 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         database: &DbName,
         statement: String,
     ) -> Result<ExecResult, SandboxError> {
-        self.run(
+        self.psql_all(id, database, vec![statement], String::from(NAME))
+    }
+
+    /// A `CREATE`, `ALTER` or `DROP DATABASE` of `name`: under the
+    /// server's statement timeout, in a session named after `name`, so a
+    /// cleanup can end a backend a late kill left running (ADR-048, D4).
+    fn ddl(
+        &self,
+        id: &SandboxId,
+        name: &DbName,
+        statement: String,
+    ) -> Result<ExecResult, SandboxError> {
+        self.psql_all(
             id,
-            PSQL,
+            &self.maintenance,
             vec![
-                format!("--dbname={}", database.as_str()),
-                String::from("-c"),
+                sql::statement_timeout(self.config.limits.wall_ms),
                 statement,
             ],
+            sql::creator(name),
         )
+    }
+
+    /// Removes `name` whatever state a failed or killed step left it in:
+    /// ends a backend still creating or changing it, turns a template back
+    /// into a plain database, and drops it with its sessions. Nothing when
+    /// it does not exist.
+    fn discard(&self, id: &SandboxId, name: &DbName) -> Result<(), DataError> {
+        let result = self.psql_all(
+            id,
+            &self.maintenance,
+            vec![
+                sql::statement_timeout(self.config.limits.wall_ms),
+                sql::end_creators(name),
+                sql::untemplate(name),
+                sql::drop(name),
+            ],
+            String::from(NAME),
+        );
+        match result {
+            // The pod is gone, and the database with it.
+            Err(SandboxError::UnknownSandbox) => Ok(()),
+            result => self.checked("cleanup", result).map(|_| ()),
+        }
     }
 
     /// A step that must run and exit with 0.
@@ -164,14 +236,14 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         }
     }
 
-    /// Fills the new snapshot `name` from the source; `created` says
-    /// whether its database exists, so a failure knows what to drop.
+    /// Fills the new snapshot `name` from the source; `made` says whether
+    /// its database may exist, so a failure knows what to drop.
     fn fill(
         &self,
         id: &SandboxId,
         name: &DbName,
         source: &Source,
-        created: &mut bool,
+        made: &mut Made,
     ) -> Result<(), DataError> {
         match source {
             Source::Sql(path) | Source::Dump(path) => {
@@ -190,11 +262,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                         self.run(id, APPEND, vec![file.clone(), encode(chunk)]),
                     )?;
                 }
-                self.checked(
-                    "create",
-                    self.psql(id, &self.maintenance, sql::create_empty(name)),
-                )?;
-                *created = true;
+                self.create(id, name, sql::create_empty(name), made)?;
                 let restore = match source {
                     Source::Dump(_) => RESTORE_DUMP,
                     _ => RESTORE_SQL,
@@ -209,18 +277,63 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 )?;
             }
             Source::Database(template) => {
-                self.checked(
-                    "create",
-                    self.psql(id, &self.maintenance, sql::create_from(name, template)),
-                )?;
-                *created = true;
+                self.create(id, name, sql::create_from(name, template), made)?;
             }
         }
         self.checked(
             "make template",
-            self.psql(id, &self.maintenance, sql::make_template(name)),
+            self.ddl(id, name, sql::make_template(name)),
         )?;
         Ok(())
+    }
+
+    /// The snapshot's `CREATE DATABASE`. An answer from psql settles it:
+    /// created on exit 0, not created on any other code (so "already
+    /// exists", another adapter's database, is never dropped). A kill or a
+    /// sandbox error leaves it open.
+    fn create(
+        &self,
+        id: &SandboxId,
+        name: &DbName,
+        statement: String,
+        made: &mut Made,
+    ) -> Result<(), DataError> {
+        let result = self.ddl(id, name, statement);
+        if !settled(&result) {
+            *made = Made::Maybe;
+        }
+        self.checked("create", result)?;
+        *made = Made::Yes;
+        Ok(())
+    }
+}
+
+/// Whether a snapshot's database was made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    No,
+    /// Its `CREATE` was killed or lost: the server may have committed it.
+    Maybe,
+    Yes,
+}
+
+/// Whether psql's answer settles the step: exit 0, or an error the server
+/// reported (exit 3 under `ON_ERROR_STOP`), after which it rolled the
+/// statement back. A step killed at its wall time or by a signal, one the
+/// sandbox lost, and psql's exit 2 (the connection broke, maybe after the
+/// statement reached the server) may have committed there.
+fn settled(result: &Result<ExecResult, SandboxError>) -> bool {
+    matches!(result, Ok(r) if matches!(r.status, ExitStatus::Code(c) if c != 2))
+}
+
+/// `error`, with the note that its cleanup failed too.
+fn with_cleanup(error: DataError, cleanup: Result<(), DataError>, name: &DbName) -> DataError {
+    match (error, cleanup) {
+        (DataError::Failed { detail }, Err(DataError::Failed { detail: more })) => failed(format!(
+            "{detail}; the database {} may remain: {more}",
+            name.as_str()
+        )),
+        (error, _) => error,
     }
 }
 
@@ -235,13 +348,16 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
             from_exec("version", &version, &self.config.limits, Some(&problem))
         })?;
         let name = self.issue(Kind::Snapshot)?;
-        let mut created = false;
-        if let Err(error) = self.fill(sandbox, &name, &source, &mut created) {
+        let mut made = Made::No;
+        if let Err(mut error) = self.fill(sandbox, &name, &source, &mut made) {
             // Best effort: the first failure is the one reported. Only a
-            // database this call created is dropped, never one that was
-            // there before (another adapter's with the same prefix).
-            if created {
-                let _ = self.psql(sandbox, &self.maintenance, sql::drop(&name));
+            // database this call may have created is removed, never one
+            // that was there before (another adapter's with the same
+            // prefix); one whose CREATE or ALTER a late kill may have
+            // committed is (ADR-048, D5).
+            if made != Made::No {
+                let cleanup = self.discard(sandbox, &name);
+                error = with_cleanup(error, cleanup, &name);
             }
             if matches!(source, Source::Sql(_) | Source::Dump(_)) {
                 let _ = self.run(sandbox, REMOVE, vec![file_for(name.as_str())]);
@@ -263,7 +379,7 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
             .ok_or(DataError::UnknownSnapshot)?;
         let template = DbName::parse(snapshot.as_str()).map_err(failed)?;
         let name = self.issue(Kind::Copy)?;
-        match self.psql(&pod, &self.maintenance, sql::create_from(&name, &template)) {
+        match self.ddl(&pod, &name, sql::create_from(&name, &template)) {
             // The pod is gone, and its databases with its memory (ADR-042,
             // D4).
             Err(SandboxError::UnknownSandbox) => {
@@ -271,9 +387,20 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
                 Err(DataError::UnknownSnapshot)
             }
             result => {
-                self.checked("copy", result)?;
-                self.state().copies.insert(String::from(name.as_str()), pod);
-                Ok(DatabaseCopy::new(String::from(name.as_str())))
+                let open = !settled(&result);
+                match self.checked("copy", result) {
+                    Ok(_) => {
+                        self.state().copies.insert(String::from(name.as_str()), pod);
+                        Ok(DatabaseCopy::new(String::from(name.as_str())))
+                    }
+                    // Killed or lost: the server may have committed the
+                    // copy, which no handle would reach (ADR-048, D5).
+                    Err(error) if open => {
+                        let cleanup = self.discard(&pod, &name);
+                        Err(with_cleanup(error, cleanup, &name))
+                    }
+                    Err(error) => Err(error),
+                }
             }
         }
     }
@@ -287,7 +414,7 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
             .remove(copy.as_str())
             .ok_or(DataError::UnknownCopy)?;
         let outcome = match DbName::parse(copy.as_str()) {
-            Ok(name) => match self.psql(&pod, &self.maintenance, sql::drop(&name)) {
+            Ok(name) => match self.ddl(&pod, &name, sql::drop(&name)) {
                 // The copy died with its pod.
                 Err(SandboxError::UnknownSandbox) => Ok(()),
                 result => self.checked("remove", result).map(|_| ()),

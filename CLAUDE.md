@@ -413,7 +413,8 @@ second store's trim that keeps the pod's layers (ADR-042). The same
 target runs `boneli-data-postgres` on PostgreSQL in such pods (ADR-048):
 its contract suite (`postgres_data_passes_contract`, which prints the
 load, copy and remove timings) and its source forms, sessions and
-refusals (`postgres_data_forms_and_sessions`). It needs the network and a
+refusals (`postgres_data_forms_and_sessions`), and noisy seeds and late
+kills (`postgres_data_noise_and_late_kills`). It needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, so a change to the data adapter needs

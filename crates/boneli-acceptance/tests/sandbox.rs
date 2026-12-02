@@ -13,7 +13,8 @@
 //! The data tests (#31, ADR-048) run `boneli-data-postgres` on PostgreSQL
 //! in such a pod: its contract suite (`postgres_data_passes_contract`) and
 //! its source forms, sessions and refusals
-//! (`postgres_data_forms_and_sessions`). They share one pull of
+//! (`postgres_data_forms_and_sessions`), and noisy seeds and late kills
+//! (`postgres_data_noise_and_late_kills`). They share one pull of
 //! `postgres:17` into a store of their own while they run.
 //!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
@@ -494,11 +495,42 @@ impl PathRule for TreeRule {
 
 /// A workspace that holds one file.
 fn workspace_with(path: &str, data: Vec<u8>) -> WorkspaceBytes {
-    let path = TreePath::parse(path.as_bytes()).expect("a tree path");
+    workspace_of(vec![(path, data)])
+}
+
+/// A workspace that holds these files, in sorted order.
+fn workspace_of(files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
+    let entries = files.into_iter().map(|(path, data)| {
+        let path = TreePath::parse(path.as_bytes()).expect("a tree path");
+        (path, Kind::File, data)
+    });
     let workspace =
-        Workspace::<TreeRule>::from_sorted([(path, Kind::File, data)], DEFAULT_MAX_NODES)
-            .expect("one file");
+        Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES).expect("the files");
     WorkspaceBytes::new(workspace.encode())
+}
+
+/// A seed that prints far more than the 1 MiB of `output_bytes` (#188
+/// review): 3,000,000 bytes of query results, 2,000 large objects made the
+/// way a plain `pg_dump` makes them, 1,000 "does not exist, skipping"
+/// NOTICEs, 20,000 NOTICEs and 20,000 WARNINGs of 100 bytes each (about
+/// 2.4 MB each with psql's prefix), then the row it loads. `fail` ends it
+/// with an error instead.
+fn noisy_sql(fail: bool) -> Vec<u8> {
+    let mut out = String::from(
+        "CREATE TABLE seed (v text);\n\
+         SELECT repeat('r', 999) FROM generate_series(1, 3000);\n\
+         SELECT pg_catalog.lo_create(0) FROM generate_series(1, 2000);\n\
+         DO $$BEGIN FOR i IN 1..20000 LOOP RAISE NOTICE '%', repeat('n', 100); END LOOP; END$$;\n\
+         DO $$BEGIN FOR i IN 1..20000 LOOP RAISE WARNING '%', repeat('w', 100); END LOOP; END$$;\n",
+    );
+    for k in 0..1000 {
+        out.push_str(&format!("DROP TABLE IF EXISTS absent_{k};\n"));
+    }
+    if fail {
+        out.push_str("SELECT * FROM the_last_error;\n");
+    }
+    out.push_str("INSERT INTO seed VALUES ('loaded');\n");
+    out.into_bytes()
 }
 
 /// `postgres:17`, pulled once into the data tests' own store for as long
@@ -758,6 +790,163 @@ impl Sandbox for Timed {
             self.append_micros.fetch_add(micros, Ordering::SeqCst);
         }
         result
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.pod.seal(id, paths)
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+/// What [`Late`] does to the next psql run whose last statement starts
+/// with the text.
+enum Kill {
+    Nothing,
+    /// The run ends in the server, then the exec reports a wall-time
+    /// kill: the server committed.
+    After(String),
+    /// The run goes to a service that sleeps 5 s in its session before
+    /// the statements, and the exec reports a wall-time kill once the
+    /// server lists that session: a backend that runs on after its psql
+    /// was killed, and commits unless the adapter ends it.
+    Before(String),
+}
+
+/// The adapter's sandbox with a late kill to order (#188 review).
+struct Late {
+    pod: Arc<LinuxSandbox>,
+    kill: Mutex<Kill>,
+}
+
+impl Late {
+    fn arm(&self, kill: Kill) {
+        *self.kill.lock().unwrap_or_else(PoisonError::into_inner) = kill;
+    }
+
+    /// The order for `command`, taken once it matches.
+    fn take(&self, command: &Command) -> Kill {
+        let mut kill = self.kill.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = command.args.last().map_or("", String::as_str);
+        let matches = match &*kill {
+            Kill::After(p) | Kill::Before(p) => last.starts_with(p.as_str()),
+            Kill::Nothing => false,
+        };
+        if matches {
+            std::mem::replace(&mut *kill, Kill::Nothing)
+        } else {
+            Kill::Nothing
+        }
+    }
+
+    fn killed(refusals: Refusals) -> Result<ExecResult, SandboxError> {
+        Ok(ExecResult {
+            status: ExitStatus::TimedOut,
+            stdout: vec![],
+            stderr: vec![],
+            refusals,
+        })
+    }
+}
+
+impl Sandbox for Late {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        match self.take(command) {
+            Kill::Nothing => self.pod.exec(id, command, limits),
+            Kill::After(_) => {
+                let result = self.pod.exec(id, command, limits)?;
+                assert_eq!(result.status, ExitStatus::Code(0), "{}", shown(&result));
+                Late::killed(result.refusals)
+            }
+            Kill::Before(_) => {
+                let application = command
+                    .environment
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "PGAPPNAME")
+                    .map(|(_, v)| v.clone())
+                    .expect("the adapter names its session");
+                let mut args = vec![
+                    String::from("-c"),
+                    String::from(
+                        "psql -X -q -c 'SELECT pg_sleep(5)' \"$@\" >/dev/null 2>&1; \
+                         exec sleep 86400",
+                    ),
+                    String::from("late"),
+                ];
+                args.extend(command.args.iter().skip(3).cloned());
+                self.pod.start(
+                    id,
+                    &Command {
+                        container: command.container.clone(),
+                        program: String::from("/bin/sh"),
+                        args,
+                        environment: command.environment.clone(),
+                    },
+                )?;
+                let environment: Vec<_> = command
+                    .environment
+                    .iter()
+                    .filter(|(k, _)| k != "PGAPPNAME")
+                    .cloned()
+                    .collect();
+                let listed = Command {
+                    container: command.container.clone(),
+                    program: String::from("/bin/sh"),
+                    args: vec![
+                        String::from("-c"),
+                        String::from("exec psql -X -q -A -t -c \"$1\""),
+                        String::from("sh"),
+                        format!(
+                            "SELECT count(*) FROM pg_stat_activity \
+                             WHERE application_name = '{application}'"
+                        ),
+                    ],
+                    environment,
+                };
+                let started = Instant::now();
+                loop {
+                    let out = self.pod.exec(id, &listed, limits)?;
+                    if String::from_utf8_lossy(&out.stdout).trim() == "1" {
+                        break;
+                    }
+                    assert!(started.elapsed() < READY, "no session {application}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Late::killed(Refusals::none())
+            }
+        }
     }
 
     fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
@@ -1093,4 +1282,109 @@ fn postgres_data_forms_and_sessions() {
         Err(DataError::UnknownSnapshot)
     );
     second.sandbox.destroy(&second.id).expect("destroy");
+}
+
+/// The #188 review on real PostgreSQL. A seed that prints far more than
+/// `output_bytes` loads, and one that fails after as much noise reports
+/// its error. A late kill after the server committed a copy's `CREATE` or
+/// a snapshot's `ALTER` (a half-made template), and one while the server
+/// still runs a copy's session, leave no database behind.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_noise_and_late_kills() {
+    let image = data_image();
+    let pod = DbPod::start(
+        &image,
+        "late",
+        workspace_of(vec![
+            ("bad.sql", noisy_sql(true)),
+            ("noisy.sql", noisy_sql(false)),
+        ]),
+    );
+    let late = Arc::new(Late {
+        pod: Arc::clone(&pod.sandbox),
+        kill: Mutex::new(Kill::Nothing),
+    });
+    let data = PostgresData::new(Arc::clone(&late), pod.config("l")).expect("config");
+    let source = |text: &str| SnapshotSource::new(text.to_owned());
+    let run = |text: &str| RunId::new(text.to_owned());
+    let ours = || {
+        pod.query(
+            "postgres",
+            "SELECT datname FROM pg_database WHERE datname LIKE 'l\\_%' ORDER BY datname",
+        )
+    };
+    let sorted = |names: &[&str]| {
+        let mut names: Vec<String> = names.iter().map(|n| format!("{n}\n")).collect();
+        names.sort();
+        names.concat()
+    };
+
+    // Noise: neither results nor NOTICEs count, and the WARNINGs are cut
+    // to their tail.
+    let noisy = data
+        .load(&pod.id, &source("sql:noisy.sql"))
+        .unwrap_or_else(|e| panic!("load sql:noisy.sql: {e}"));
+    let copy = data.copy(&noisy, &run("bug-1")).expect("copy");
+    assert_eq!(pod.query(copy.as_str(), "SELECT v FROM seed"), "loaded\n");
+    match data.load(&pod.id, &source("sql:bad.sql")) {
+        Err(DataError::Failed { detail }) => {
+            println!(
+                "data acceptance: a noisy failing seed: {} bytes of detail",
+                detail.len()
+            );
+            assert!(detail.contains("the_last_error"), "{detail}");
+            assert!(detail.len() < 300_000, "{} bytes", detail.len());
+        }
+        other => panic!("sql:bad.sql gave {other:?}"),
+    }
+    assert_eq!(ours(), sorted(&[noisy.as_str(), copy.as_str()]));
+
+    // A copy's CREATE committed, then the kill.
+    pod.query("postgres", "CREATE DATABASE seeded");
+    pod.query(
+        "seeded",
+        "CREATE TABLE t (v text); INSERT INTO t VALUES ('a')",
+    );
+    let snapshot = data
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load database:seeded: {e}"));
+    let kept = sorted(&[noisy.as_str(), snapshot.as_str(), copy.as_str()]);
+    late.arm(Kill::After(String::from("CREATE DATABASE")));
+    match data.copy(&snapshot, &run("bug-2")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a late-killed copy gave {other:?}"),
+    }
+    assert_eq!(ours(), kept);
+
+    // A copy's session still running when the adapter cleans up: ended
+    // before its CREATE, which would otherwise commit 5 s later.
+    late.arm(Kill::Before(String::from("CREATE DATABASE")));
+    let started = Instant::now();
+    match data.copy(&snapshot, &run("bug-3")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a copy killed while running gave {other:?}"),
+    }
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
+    assert_eq!(ours(), kept);
+
+    // A snapshot's ALTER committed, then the kill: a closed template that
+    // the cleanup opens again to drop.
+    late.arm(Kill::After(String::from("ALTER DATABASE")));
+    match data.load(&pod.id, &source("database:seeded")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("make template: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a late-killed template gave {other:?}"),
+    }
+    assert_eq!(ours(), kept);
+    assert!(data.copy(&snapshot, &run("bug-4")).is_ok());
+    pod.sandbox.destroy(&pod.id).expect("destroy");
 }
