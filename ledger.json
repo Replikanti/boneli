@@ -2091,12 +2091,12 @@
    "owner": "1177f9a5",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
-   "parked": null,
+   "parked": true,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-02T08:32:31+00:00",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
+   "updated_at": "2026-12-02T08:33:51+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -2108,14 +2108,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T08:24:42+00:00",
-   "issue": 151,
-   "from": "pr-review",
-   "to": "done",
-   "by": "734ee990",
-   "note": null
-  },
   {
    "at": "2026-12-01T09:06:04+00:00",
    "issue": 165,
@@ -2507,6 +2499,14 @@
    "to": "claimed",
    "by": "1177f9a5",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-02T08:33:51+00:00",
+   "issue": 179,
+   "from": "claimed",
+   "to": "claimed",
+   "by": "dispatch",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:33:46+00:00",
+ "updated_at": "2026-12-02T08:33:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
