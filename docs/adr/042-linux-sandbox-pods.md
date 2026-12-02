@@ -1486,7 +1486,11 @@ run; ADR-047). The checks run before a pod starts, not while it runs.
 
 **The floor leg.** `floor.yml` builds and runs the adapter's host tests
 too (part 6's deviation 1: one executable, `boneli_sandbox_linux`, so
-three in all), with step 4 of the host-setup block in the guest.
+three in all), with step 4 of the host-setup block in the guest. All 70
+of the adapter's host tests passed on 6.1.0-56 in the first run, with the
+full timing report of D8 (a temporary branch, removed). That run took
+285 s for the whole job, so its timeout follows ADR-045's rule, 3 times
+the slowest measuring run: 855 s, 15 minutes instead of 11.
 
 ### D10. The record of refused calls: the port (part 5)
 

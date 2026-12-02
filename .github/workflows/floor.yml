@@ -74,8 +74,10 @@ jobs:
   floor:
     name: floor (${{ matrix.line }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # Three times the slowest measuring run (ADR-045, Numbers).
-    timeout-minutes: 11
+    # Three times the slowest measuring run (ADR-045, Numbers): with the
+    # adapter's host tests, 285 s, the run with its full timing report
+    # (ADR-042 D9), so 855 s, rounded up.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
