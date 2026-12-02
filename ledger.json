@@ -2063,7 +2063,7 @@
    "title": "boneli-sys: gate the test-only FIEMAP helper and skip its test where delayed allocation is absent",
    "epic": null,
    "order": 80,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "62d6804c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2072,7 +2072,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:41:19+00:00",
+   "updated_at": "2026-12-02T16:55:50+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T23:07:19+00:00",
-   "issue": 173,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-01T23:07:19+00:00",
    "issue": 173,
@@ -2510,6 +2502,14 @@
    "to": "plan-review",
    "by": "1177f9a5",
    "note": null
+  },
+  {
+   "at": "2026-12-02T16:55:50+00:00",
+   "issue": 180,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "62d6804c",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T10:05:00+00:00",
+ "updated_at": "2026-12-02T16:55:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2548,7 +2548,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796192162,
+  "at": 1796230550,
   "private": false
  },
  "schema": 2,
