@@ -401,11 +401,11 @@
    "title": "boneli-sandbox-linux: the Sandbox port on our own runtime, pods with a shared network namespace",
    "epic": 23,
    "order": 7,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "9c692a2a",
-   "pr": 169,
-   "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 (preflight, acceptance, floor leg, guide, ADR-042 accepted, Closes #8) in progress; inputs: comment 7332799585",
-   "updated_at": "2026-12-02T02:24:53+00:00",
+   "pr": 177,
+   "note": "PR #177 open",
+   "updated_at": "2026-12-02T03:25:51+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2037,14 +2037,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T05:52:17+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 5 of 7 = #160: run 2 findings fixed, main (#154) merged in (e7d1229); QA recheck + review run 3 of 3 running"
-  },
-  {
    "at": "2026-12-01T05:58:21+00:00",
    "issue": 155,
    "from": "pr-review",
@@ -2435,6 +2427,14 @@
    "to": "implementing",
    "by": "9c692a2a",
    "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 (preflight, acceptance, floor leg, guide, ADR-042 accepted, Closes #8) in progress; inputs: comment 7332799585"
+  },
+  {
+   "at": "2026-12-02T03:25:51+00:00",
+   "issue": 8,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #177 open"
   }
  ],
  "open": [
@@ -2464,7 +2464,7 @@
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T02:24:53+00:00",
+ "updated_at": "2026-12-02T03:25:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
