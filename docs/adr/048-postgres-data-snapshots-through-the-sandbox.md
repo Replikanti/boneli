@@ -1,6 +1,6 @@
 # ADR-048: PostgreSQL data snapshots through the sandbox
 
-- Status: proposed
+- Status: accepted (2026-12-02, with the PR for #31: its `oci-acceptance` runs passed on both legs)
 - Date: 2026-12-02
 
 Implements #31: `boneli-data-postgres`, the `DataSnapshot` port of ADR-004
@@ -276,10 +276,11 @@ writes.
 **Per-command limits.** 120,000 ms wall time, a hang bound, not a target;
 1 MiB of output, 8 MiB for the test's own `pg_dump`. The slowest exec of
 the contract test (90 execs, the restores of the seed's 6,249 single-row
-INSERTs among them) took 6.0 s on the dev host, so the bound is 20 times
-it; the CI legs' factors are under Measurements. A bound near the
-slowest step would fail loads on a loaded runner; one far above it only
-delays the failure of a hung step.
+INSERTs among them) took 0.269 s on CI x86_64 and 0.495 s on arm64, so
+the bound is 446 and 242 times it there, and 6.0 s on the loaded dev
+host, 20 times. A bound near the slowest step would fail loads on a
+loaded runner (the dev host was 12 to 22 times slower than CI); one far
+above it only delays the failure of a hung step.
 
 **Trigger.** `oci-acceptance.yml`'s `on.pull_request.paths` gains
 `crates/boneli-data-postgres/**`: the adapter has no host test of its
@@ -295,26 +296,31 @@ run `CLAUDE.md` asks for before a sandbox-adapter or lease change merges.
 ### Measurements
 
 Dev host (x86_64, Fedora 44, Linux 7.3.6, `heavy.slice` at 300 % CPU,
-other sessions' builds running) and the two `oci-acceptance` legs of
-this PR. A load of `sql:seed.sql` (250,000 bytes) is 8 execs: version,
+other sessions' builds and test suites running, load average about 10)
+and the two `oci-acceptance` legs of this PR (run 46965291387:
+`ubuntu-latest` and `ubuntu-24.04-arm`). MB/s is the seed's bytes over
+the appends' time; copy and remove are five each on the 250,000-byte
+snapshot. Both legs left 29 databases taking 232,647,443 bytes after the
+contract run, and 9 databases taking 70,261,179 bytes after the forms
+test. A load of `sql:seed.sql` (250,000 bytes) is 8 execs: version,
 prepare, 3 appends, create, restore and alter.
 
 | Host | Load (8 execs) | Append exec, each | Seed MB/s over the appends | Copy (min / median / max) | Remove (min / median / max) |
 |---|---|---|---|---|---|
 | dev host, run 1 | 6.42 s | 56.8 ms | 1.47 | 0.498 / 0.590 / 0.601 s | 0.393 / 0.411 / 1.017 s |
 | dev host, run 2 | 5.00 s | 60.9 ms | 1.37 | 0.495 / 0.586 / 0.609 s | 0.306 / 0.384 / 1.185 s |
-| CI x86_64 | TBD | TBD | TBD | TBD | TBD |
-| CI arm64 | TBD | TBD | TBD | TBD | TBD |
+| CI x86_64 | 0.235 s | 3.1 ms | 27.21 | 0.029 / 0.029 / 0.033 s | 0.022 / 0.022 / 0.072 s |
+| CI arm64 | 0.529 s | 4.5 ms | 18.50 | 0.037 / 0.038 / 0.042 s | 0.028 / 0.028 / 0.090 s |
 
 ## Consequences
 
 - The host never connects to a database; the adapter needs nothing but
   the `Sandbox` port and adds no external crate.
 - Throughput is bounded by one exec per 98,301 bytes: about 1,067 execs
-  per 100 MiB. An append took 57-61 ms on the dev host, against the
-  planning estimate of 10-15 ms (ADR-042 D8's idle `exec` of `true` plus
-  `sh` and `base64`), so 100 MiB would take about 61-65 s there; this is
-  extrapolated from 3 appends, not measured on 100 MiB. If #13's
+  per 100 MiB. An append took 3.1 ms on CI x86_64 and 4.5 ms on arm64
+  (the planning estimate was 10-15 ms), so 100 MiB would take about 3.3
+  to 4.8 s there, and 61-65 s on the loaded dev host at 57-61 ms; these
+  are extrapolated from 3 appends, not measured on 100 MiB. If #13's
   snapshots need more, the lever is an exec-stdin extension of the
   `Sandbox` port (rejected below for now).
 - **Template tampering.** The agent is superuser in its own pod and can
