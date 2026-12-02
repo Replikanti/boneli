@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 177,
-   "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 #177 open, CI green; QA + review run 1 of 3",
-   "updated_at": "2026-12-02T04:03:08+00:00",
+   "note": "PR 7 of 7 #177 head f6c2ac0: CI green, QA ✅, review 3 of 3 done (A findings fixed); STOP 2: follow-up for test-only delayed_allocation gating",
+   "updated_at": "2026-12-02T06:16:02+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2037,14 +2037,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T06:00:40+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 5 of 7 = #160: review capped (3 of 3); finding 1 being fixed, then targeted check; findings 2-4 -> STOP 2 as part 6 follow-ups; QA recheck of e7d1229 running"
-  },
-  {
    "at": "2026-12-01T06:11:15+00:00",
    "issue": 157,
    "from": "pr-review",
@@ -2435,6 +2427,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 #177 open, CI green; QA + review run 1 of 3"
+  },
+  {
+   "at": "2026-12-02T06:16:02+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PR 7 of 7 #177 head f6c2ac0: CI green, QA ✅, review 3 of 3 done (A findings fixed); STOP 2: follow-up for test-only delayed_allocation gating"
   }
  ],
  "open": [
@@ -2464,7 +2464,7 @@
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T04:03:08+00:00",
+ "updated_at": "2026-12-02T06:16:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2474,7 +2474,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796166439,
+  "at": 1796192162,
   "private": false
  },
  "schema": 2,
