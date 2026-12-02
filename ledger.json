@@ -1965,16 +1965,16 @@
    "title": "boneli-sys: three tests flake under a loaded host (cpu_limit_throttles, io_limit_holds_buffered_writes_at_floor, allocation_guard)",
    "epic": null,
    "order": 76,
-   "state": "pr-review",
-   "owner": "2943ca4d",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 168,
    "note": "host tests wait for cgroup2 remount (nsdelegate lost 21:28)",
-   "updated_at": "2026-12-01T20:55:29+00:00",
+   "updated_at": "2026-12-02T08:30:37+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2060,14 +2060,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T08:18:13+00:00",
-   "issue": 161,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "af37c023",
-   "note": null
-  },
   {
    "at": "2026-12-01T08:19:29+00:00",
    "issue": 166,
@@ -2459,6 +2451,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-02T08:30:37+00:00",
+   "issue": 165,
+   "from": "pr-review",
+   "to": "done",
+   "by": "2943ca4d",
+   "note": null
   }
  ],
  "open": [
@@ -2484,12 +2484,11 @@
   69,
   156,
   162,
-  165,
   175,
   178
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:29:55+00:00",
+ "updated_at": "2026-12-02T08:30:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
