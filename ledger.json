@@ -2013,16 +2013,16 @@
    "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
    "epic": null,
    "order": 78,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "32b593b4",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-02T00:00:52+00:00",
+   "note": "",
+   "updated_at": "2026-12-02T00:00:59+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2036,14 +2036,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T02:18:48+00:00",
-   "issue": 161,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "af37c023",
-   "note": null
-  },
   {
    "at": "2026-12-01T02:27:46+00:00",
    "issue": 162,
@@ -2435,6 +2427,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-02T00:00:59+00:00",
+   "issue": 175,
+   "from": "ready",
+   "to": "claimed",
+   "by": "32b593b4",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2465,7 +2465,7 @@
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T00:00:52+00:00",
+ "updated_at": "2026-12-02T00:00:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
