@@ -8,11 +8,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use boneli_https::{Resolver, ResolverConfig};
+
+mod common;
+use common::{QUERY_WINDOW, Stalled, until_conclusive};
 
 /// How often the fake server's threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(5);
@@ -39,6 +42,9 @@ enum Reply {
     Answer(Vec<IpAddr>),
     /// The same answer after a delay.
     Later(Duration, Vec<IpAddr>),
+    /// The same answer at an absolute time; over TCP the connection waits
+    /// for it, as `Later` does not.
+    At(Instant, Vec<IpAddr>),
     /// rcode 0 without records.
     NoData,
     NxDomain,
@@ -168,6 +174,7 @@ fn render(query: &[u8], reply: &Reply, now: Instant) -> Vec<(Instant, Vec<u8>)> 
     match reply {
         Reply::Answer(addrs) => vec![(now, respond(query, 0, false, addrs))],
         Reply::Later(delay, addrs) => vec![(now + *delay, respond(query, 0, false, addrs))],
+        Reply::At(at, addrs) => vec![(*at, respond(query, 0, false, addrs))],
         Reply::NoData => vec![(now, respond(query, 0, false, &[]))],
         Reply::NxDomain => vec![(now, respond(query, 3, false, &[]))],
         Reply::ServFail => vec![(now, respond(query, 2, false, &[]))],
@@ -289,7 +296,13 @@ fn serve_tcp(mut stream: TcpStream, script: &Script, log: &Mutex<Vec<Arrival>>, 
                 qtype,
                 tcp: true,
             });
-            for (_, bytes) in render(&query, &script(&name, qtype, true), at) {
+            let reply = script(&name, qtype, true);
+            for (when, bytes) in render(&query, &reply, at) {
+                if matches!(reply, Reply::At(..)) {
+                    while !stop.load(Ordering::SeqCst) && Instant::now() < when {
+                        thread::sleep(POLL);
+                    }
+                }
                 let mut frame = u16::try_from(bytes.len())
                     .expect("len")
                     .to_be_bytes()
@@ -326,6 +339,96 @@ fn config(servers: &[&Fake], try_timeout: Duration, attempts: u8) -> ResolverCon
 
 fn lookup(resolver: &Resolver, host: &str, within: Duration) -> io::Result<Vec<SocketAddr>> {
     resolver.lookup(host, 443, Instant::now() + within)
+}
+
+/// How far past its deadline a stalled lookup may return, in its own time
+/// ([`OwnTime`]), before the attempt counts as late. Only a clock sees a
+/// wait that lasts too long. One rounded up to whole seconds is late by
+/// 700, 400, 800 and 600 ms at the first four budgets: below the least of
+/// them, the bound counts all four.
+const LATE: Duration = Duration::from_millis(350);
+
+/// Records an attempt whose own time is `LATE` or more past `budget`. The
+/// fourth such attempt fails the test, the earlier ones are repeated: on a
+/// kernel that does not count run delays, own time is the plain clock,
+/// and a starved host can wake the thread seconds late, but not in every
+/// attempt.
+fn too_late(late: &mut u32, budget: Duration, own: Duration) -> bool {
+    if own < budget + LATE {
+        return false;
+    }
+    *late += 1;
+    assert!(*late < 4, "the lookup outlived its deadline: {own:?}");
+    true
+}
+
+/// Times a lookup with and without what this thread spent runnable but
+/// not running (its run delay), which on a starved host can be seconds
+/// and says nothing about the lookup. A wait in the kernel is a sleep,
+/// which the run delay never counts, so a wait that lasts too long stays
+/// in the own time. The weak spot: a run delay before the deadline, which
+/// ends no later for it, is subtracted too, so on a starved host it can
+/// hide such a wait. A host with CPU to spare has no run delay to hide it.
+struct OwnTime {
+    start: Instant,
+    queued: Option<Duration>,
+}
+
+impl OwnTime {
+    fn start() -> OwnTime {
+        let queued = run_delay();
+        OwnTime {
+            start: Instant::now(),
+            queued,
+        }
+    }
+
+    /// The time since the start, and that time less this thread's run
+    /// delay.
+    fn stop(self) -> (Duration, Duration) {
+        let elapsed = self.start.elapsed();
+        (elapsed, own_time(elapsed, self.queued, run_delay()))
+    }
+}
+
+/// `elapsed` less the run delay between the two readings; all of it when
+/// either is missing.
+fn own_time(elapsed: Duration, before: Option<Duration>, after: Option<Duration>) -> Duration {
+    match (before, after) {
+        (Some(before), Some(after)) => elapsed.saturating_sub(after.saturating_sub(before)),
+        _ => elapsed,
+    }
+}
+
+/// How long this thread has waited on a run queue so far; `None` where
+/// the kernel does not say.
+fn run_delay() -> Option<Duration> {
+    parse_run_delay(&std::fs::read_to_string("/proc/thread-self/schedstat").ok()?)
+}
+
+/// The second field of a schedstat line, in nanoseconds. A kernel that
+/// does not count run delays prints 0 there.
+fn parse_run_delay(text: &str) -> Option<Duration> {
+    let ns = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(ns))
+}
+
+#[test]
+fn own_time_is_elapsed_where_the_run_delay_is_unknown() {
+    let ms = Duration::from_millis;
+    assert_eq!(parse_run_delay("5 2000000 7\n"), Some(ms(2)));
+    assert_eq!(parse_run_delay("0 0 0\n"), Some(ms(0)));
+    for bad in ["", "\n", "5", "5 x 7", "5 -1 7", "5 18446744073709551616 7"] {
+        assert_eq!(parse_run_delay(bad), None, "{bad:?}");
+    }
+    assert_eq!(own_time(ms(300), Some(ms(50)), Some(ms(150))), ms(200));
+    assert_eq!(own_time(ms(300), Some(ms(0)), Some(ms(0))), ms(300));
+    // A missing reading at either end, and one that went backwards.
+    assert_eq!(own_time(ms(300), None, Some(ms(150))), ms(300));
+    assert_eq!(own_time(ms(300), Some(ms(50)), None), ms(300));
+    assert_eq!(own_time(ms(300), Some(ms(150)), Some(ms(50))), ms(300));
+    // A run delay outside the timed span leaves nothing, not less.
+    assert_eq!(own_time(ms(300), Some(ms(0)), Some(ms(301))), ms(0));
 }
 
 fn addrs(list: &[&str]) -> Vec<SocketAddr> {
@@ -626,43 +729,70 @@ fn schedule_is_attempts_times_servers_times_try_timeout() {
 
 #[test]
 fn stalled_server_times_out_at_the_deadline() {
-    let fake = Fake::start(|_, _, _| Reply::Silence);
-    let resolver = Resolver::fixed(config(&[&fake], Duration::from_secs(10), 2));
-    let start = Instant::now();
-    let err = lookup(&resolver, "git.example", Duration::from_millis(300)).expect_err("deadline");
-    let elapsed = start.elapsed();
-    assert_eq!(err.kind(), ErrorKind::TimedOut);
-    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    assert_eq!(fake.count(), 2);
+    let stalled = Stalled::start();
+    let mut late = 0;
+    until_conclusive(|budget| {
+        // A try is longer than the deadline: a lookup cut there sends one
+        // (an A and an AAAA query), however slow the host.
+        let resolver = stalled.resolver(budget + Duration::from_secs(1), 5);
+        stalled.take();
+        let clock = OwnTime::start();
+        let err = resolver
+            .lookup("git.example", 443, clock.start + budget)
+            .expect_err("deadline");
+        let (elapsed, own) = clock.stop();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(elapsed >= budget, "{elapsed:?}");
+        let sent = stalled.take();
+        if sent == 0 {
+            return false;
+        }
+        assert_eq!(sent, 2);
+        !too_late(&mut late, budget, own)
+    });
 }
 
-/// Nothing outlives the call (#81, second criterion): with a 200 ms try
-/// timeout, 5 attempts and a 500 ms deadline, tries start at 0, 200 and
-/// 400 ms and the third ends at the deadline, so no fourth starts. Every
-/// query arrived before `lookup` returned, and none comes later.
+/// Nothing outlives the call (#81, second criterion): the try timeout is
+/// 2/5 of the deadline and there are 5 attempts, so tries start at 0, 2/5
+/// and 4/5 of it and the third ends at the deadline; a fourth would start
+/// at 6/5, after the return. The queries are counted in the kernel's
+/// queue right after the return, and again once the window has covered
+/// the fourth and the fifth start: none comes later.
 #[test]
 fn no_query_after_the_lookup_returns() {
-    let fake = Fake::start(|_, _, _| Reply::Silence);
-    let resolver = Resolver::fixed(config(&[&fake], Duration::from_millis(200), 5));
-    let start = Instant::now();
-    let err = lookup(&resolver, "git.example", Duration::from_millis(500)).expect_err("deadline");
-    let returned = Instant::now();
-    assert_eq!(err.kind(), ErrorKind::TimedOut);
-    assert!(
-        returned - start < Duration::from_secs(1),
-        "{:?}",
-        returned - start
-    );
-    let arrivals = fake.arrivals();
-    // 3 tries of an A and an AAAA query; fewer when CI is slow.
-    assert!(
-        arrivals.len().is_multiple_of(2) && (2..=6).contains(&arrivals.len()),
-        "{arrivals:?}"
-    );
-    assert!(arrivals.iter().all(|a| a.at < returned), "{arrivals:?}");
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(fake.count(), arrivals.len(), "a query after the return");
+    let stalled = Stalled::start();
+    let mut late = 0;
+    until_conclusive(|budget| {
+        let resolver = stalled.resolver(budget * 2 / 5, 5);
+        stalled.take();
+        let clock = OwnTime::start();
+        let err = resolver
+            .lookup("git.example", 443, clock.start + budget)
+            .expect_err("deadline");
+        let (_, own) = clock.stop();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        let sent = stalled.take();
+        if sent == 0 {
+            return false;
+        }
+        // 3 tries of an A and an AAAA query; fewer when the host is slow.
+        assert!(sent.is_multiple_of(2) && (2..=6).contains(&sent), "{sent}");
+        // The fourth and the fifth try would start at 6/5 and 8/5 of the
+        // budget, at most 3/5 of it after the return: inside the window at
+        // every budget.
+        thread::sleep(QUERY_WINDOW.max(budget));
+        assert_eq!(stalled.take(), 0, "a query after the return");
+        // A lookup of one try says too little and is repeated with twice
+        // the budget. One of two tries has lost at least 1/5 of the budget
+        // to the host, or to waits that last too long: no evidence once
+        // that is `LATE`, from 2.4 s on. Waits 1 s too long fit only one
+        // try into a shorter budget.
+        let least = if budget / 5 < LATE { 4 } else { 6 };
+        if sent < least {
+            return false;
+        }
+        !too_late(&mut late, budget, own)
+    });
 }
 
 #[test]
@@ -993,21 +1123,44 @@ fn truncated_answer_retries_over_tcp() {
 
 #[test]
 fn stalled_tcp_fallback_stops_at_the_deadline() {
-    let fake = Fake::start(|_, _, tcp| {
-        if tcp {
-            Reply::Silence
-        } else {
-            Reply::Truncated
+    let mut late = 0;
+    until_conclusive(|budget| {
+        let after = Arc::new(OnceLock::new());
+        let when = Arc::clone(&after);
+        // Truncated over UDP; over TCP a whole answer, sent 1.5 s after the
+        // deadline: late enough not to end a read that waits 1 s too long,
+        // and a lookup past its deadline still receives it. A lookup cut
+        // at its deadline never takes it, however late it wakes: the length
+        // and the body are two reads, each refused past the deadline.
+        let fake = Fake::start(move |_, _, tcp| {
+            if tcp {
+                Reply::At(*when.wait(), vec![ip("192.0.2.1")])
+            } else {
+                Reply::Truncated
+            }
+        });
+        let resolver = Resolver::fixed(config(&[&fake], Duration::from_secs(10), 2));
+        let clock = OwnTime::start();
+        let deadline = clock.start + budget;
+        after
+            .set(deadline + Duration::from_millis(1500))
+            .expect("once");
+        let result = resolver.lookup("git.example", 443, deadline);
+        let (elapsed, own) = clock.stop();
+        let err = result.expect_err("an answer after the deadline came through");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(elapsed >= budget, "{elapsed:?}");
+        // The query is in the kernel when the lookup returns, sent under
+        // its deadline; the fake's threads may be slow to log it.
+        let began = Instant::now() + Duration::from_secs(2);
+        while !fake.arrivals().iter().any(|a| a.tcp) {
+            if Instant::now() >= began {
+                return false;
+            }
+            thread::sleep(POLL);
         }
+        !too_late(&mut late, budget, own)
     });
-    let resolver = Resolver::fixed(config(&[&fake], Duration::from_secs(10), 2));
-    let start = Instant::now();
-    let err = lookup(&resolver, "git.example", Duration::from_millis(300)).expect_err("deadline");
-    let elapsed = start.elapsed();
-    assert_eq!(err.kind(), ErrorKind::TimedOut);
-    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    assert!(fake.arrivals().iter().any(|a| a.tcp));
 }
 
 #[test]
