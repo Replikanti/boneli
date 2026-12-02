@@ -22,6 +22,9 @@
 //! Every program runs in a Landlock domain that allows execution beneath
 //! its root only, so it is never the runner's own binary unless that root
 //! is a single layer which holds it (ADR-047, known limits).
+//! For the shim (#9) it has a PID namespace's init, [`init::Init`], which
+//! reaps every child of its process and so refuses to exist anywhere but
+//! in PID 1 of a PID namespace (ADR-050).
 //! [`Child::collect`] runs a command to its end within a wall and an output
 //! limit (ADR-042, D8). It applies
 //! Landlock to the calling process ([`Ruleset`], ADR-007 D10), and it
@@ -51,6 +54,7 @@ mod ffi;
 pub mod fs;
 mod host;
 mod ids;
+pub mod init;
 mod keeper;
 mod landlock;
 mod layer;

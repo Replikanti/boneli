@@ -13,6 +13,8 @@
 //! (`CLONE_PARENT`), and reaps each through its own pidfd. Code in the
 //! same process that reaps with `waitpid(-1)` or sets `SIGCHLD` to
 //! `SIG_IGN` would take those exits; std does neither.
+//! `crate::init::Init` reaps that way, so it exists only in PID 1 of a PID
+//! namespace, which the runner never is (ADR-050).
 
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};

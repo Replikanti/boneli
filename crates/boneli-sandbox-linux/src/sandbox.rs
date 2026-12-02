@@ -17,8 +17,8 @@ use boneli_sys::Parent;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use crate::config::{
-    HostOverrides, LinuxSandboxConfig, OpenError, Overridden, Rootfs, create_root, require_no_swap,
-    runner_cgroup,
+    HostOverrides, LinuxSandboxConfig, OpenError, Overridden, Rootfs, check_shim, create_root,
+    require_no_swap, runner_cgroup, runner_uid,
 };
 use crate::faults::Faults;
 use crate::layers::{Layers, conflict, inodes, remove};
@@ -52,6 +52,8 @@ pub struct LinuxSandbox {
     rootfs: Box<dyn Rootfs>,
     /// The overrides the preflight honours.
     host: HostOverrides,
+    /// The shim bound into every container, checked by `new` (ADR-050).
+    shim: Option<PathBuf>,
     /// Where the preflight reads the host.
     pub(crate) sources: Sources,
     /// The runner's swap, if overridden at `new`, then what the last
@@ -74,6 +76,7 @@ impl fmt::Debug for LinuxSandbox {
             .field("parent", &self.parent)
             .field("root", &self.root)
             .field("host", &self.host)
+            .field("shim", &self.shim)
             .field("overridden", &self.overridden())
             .finish_non_exhaustive()
     }
@@ -125,6 +128,9 @@ impl LinuxSandbox {
         let mut overridden: Vec<Overridden> =
             require_no_swap(cgroup, config.host)?.into_iter().collect();
         overridden.extend(host);
+        if let Some(shim) = &config.shim {
+            check_shim(shim, runner_uid()?)?;
+        }
         let root = create_root(&config.root)?;
         for dir in [pods_dir(&root), layers_dir(&root)] {
             if let Err(source) = fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -138,6 +144,7 @@ impl LinuxSandbox {
             root,
             rootfs: config.rootfs,
             host: config.host,
+            shim: config.shim,
             sources,
             overridden: Mutex::new(overridden),
             prefix: prefix(),
@@ -233,6 +240,7 @@ impl LinuxSandbox {
             faults: &self.faults,
             dir: pods_dir(&self.root).join(n.to_string()),
             cgroup: format!("{}-{n}", self.prefix),
+            shim: self.shim.as_deref(),
         };
         builder.build(spec, &workspace, &dependencies, parts)?;
         Ok(caps)

@@ -1263,6 +1263,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`MODPROBE_INSTALL=1`) that writes the `install` lines for the running
   kernel's classifier and binfmt modules; CI sets it, and its AppArmor
   profile covers the acceptance pod's binary.
+- `boneli-sys` (part 1 of #9, ADR-050 proposed): `boneli_sys::init`, what
+  the shim needs to be PID 1 of an exec. `Init::take` refuses a process
+  that is not PID 1 of its PID namespace or has a second thread, blocks
+  `SIGCHLD` and the forwarded signals (`init::FORWARDED`, 20) behind a
+  `signalfd`, puts `SIGCHLD` back to its default disposition without
+  `SA_NOCLDWAIT` and ignores `SIGPIPE`; `Init::spawn` starts a program with
+  `fork` and `execve`, every signal at its default and none blocked, and
+  reports a failed `execve` as `Error::Exec` after reaping the child;
+  `reap` takes any ended child without waiting; `forward` refuses a pid of
+  0 or below. `init::poll` and `init::connect_unix` (non-blocking, a full
+  backlog is `None`) serve the relay. Host tests run the init in a probe
+  that is PID 1 of a sandbox, started from the test binary's `.init_array`
+  before libtest has a thread. `boneli_sys::fs::mounted_noexec` reads a
+  path's `ST_NOEXEC` mount flag.
+- `boneli-app`: `BROKER_DIR` and `BrokerName::socket_inside`, the one place
+  the adapter's bind and the shim's connect take a broker's socket path
+  from (ADR-050 D3).
+- `boneli-sandbox-linux` (part 1 of #9, ADR-050 D4): `LinuxSandboxConfig`
+  has a `shim` path, checked by `new` (`OpenError::Shim`: absolute and
+  resolved, a regular file owned by root or the runner, not writable by
+  group or others, executable by the runner, not on a `noexec` mount;
+  `OpenError::ShimAncestor` for a directory above it that breaks the
+  store roots' ancestor rule), and bound read-only at `SHIM_PATH`
+  (`/run/boneli/shim`) in every container of a pod.
+- `boneli-private-dir`: `check_ancestor_dirs`, the ancestor rule of a store
+  root on its own, for the directory of a file that is trusted in place
+  (the shim, ADR-050 D4).
 
 ### Changed
 

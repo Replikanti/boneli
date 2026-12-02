@@ -20,6 +20,7 @@ mod census;
 mod cgroups;
 mod exec_domain;
 mod host_setup;
+mod init;
 mod keeper;
 mod landlock;
 mod layer;
