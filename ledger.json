@@ -374,11 +374,11 @@
    "title": "boneli-shim: PID 1, reaper, Landlock and Unix socket forwarders",
    "epic": 23,
    "order": 8,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "d1d668e0",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T09:16:08+00:00",
+   "updated_at": "2026-12-02T16:56:18+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2112,14 +2112,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T23:44:26+00:00",
-   "issue": 162,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1e5b8ccb",
-   "note": "PR 2 of 2"
-  },
-  {
    "at": "2026-12-01T23:48:11+00:00",
    "issue": 8,
    "from": "pr-review",
@@ -2510,6 +2502,14 @@
    "to": "implementing",
    "by": "1177f9a5",
    "note": null
+  },
+  {
+   "at": "2026-12-02T16:56:18+00:00",
+   "issue": 9,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "d1d668e0",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T16:56:13+00:00",
+ "updated_at": "2026-12-02T16:56:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
