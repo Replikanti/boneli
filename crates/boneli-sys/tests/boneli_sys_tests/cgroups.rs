@@ -2150,8 +2150,13 @@ fn read_procs(path: &Path) -> String {
 ///
 /// From Linux 6.19 (commit d245698d727a) an exiting task leaves its css_set,
 /// which is what clears `populated`, only after its last context switch, so
-/// the parent's `waitid` can return and `cgroup.procs` and `cgroup.threads`
-/// can read empty while `cgroup.events` still says `populated 1`. Measured
+/// the parent's `waitid` can return while `cgroup.events` still says
+/// `populated 1`. `cgroup.procs` and `cgroup.threads` read empty in that
+/// window because commit a72f73c4dd9b (Linux 7.0, `Cc: stable # v6.19+`)
+/// hides tasks with `PF_EXITING` from them. A 6.19.y kernel without that
+/// backport lists the reaped child there during the window, so the
+/// `cgroup.procs` assertion before the wait fails on it; CI runs 7.0 and
+/// the 6.1 floor, where the unlink still precedes the reap. Measured
 /// on CI (issue #173): at the first read after a failed spawn, 44 of
 /// 60,000 spawns on arm64 Linux 7.0 (13 of 30,000 in the full suite, 31 of 30,000 beside 4
 /// spinning processes) and 51 of 59,000 on x86_64 7.0 saw `populated 1`
