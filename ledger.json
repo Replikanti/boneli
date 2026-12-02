@@ -693,11 +693,11 @@
    "title": "boneli-data-postgres: the DataSnapshot port for Postgres in the pod",
    "epic": 24,
    "order": 15,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "0ae8fed0",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T09:58:57+00:00",
+   "updated_at": "2026-12-02T17:29:41+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2112,14 +2112,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T23:56:45+00:00",
-   "issue": 173,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "fca723df",
-   "note": null
-  },
-  {
    "at": "2026-12-01T23:58:19+00:00",
    "issue": 175,
    "from": null,
@@ -2510,6 +2502,14 @@
    "to": "implementing",
    "by": "4a278e47",
    "note": null
+  },
+  {
+   "at": "2026-12-02T17:29:41+00:00",
+   "issue": 31,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "0ae8fed0",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T16:56:37+00:00",
+ "updated_at": "2026-12-02T17:29:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
