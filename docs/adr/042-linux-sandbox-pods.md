@@ -1182,7 +1182,11 @@ a layer path that is relative or has a symlink, with its index
 
 The contents are written into the pod's directory while the first anchor
 waits at its fill point, because only then is it known whether `lo` has
-`::1`, and bound read-only over the empty files
+`::1`, written back with their directories by the runner before any
+container resumes (part 7, review run 1: they are fresh host inodes, and
+an `fsync` of one in a pod would run its commit under the pod's CPU limit,
+the class of D6's durable layers; `name_files_are_written_back`), and bound
+read-only over the empty files
 (`name_files_are_read_only`: a write, `chmod`, `touch`, a rename over it,
 a removal and a mount over it all fail, as root and as a user inside, who
 owns the files). `/etc/hosts` lists `127.0.0.1` and, where `lo` has it,
@@ -1440,11 +1444,16 @@ creates its root and before `create` leases a root filesystem:
    (`create_runs_the_preflight` refuses a pod after a mountinfo without
    it). One read: 89 µs for 43 mounts on the dev host (part 6).
 3. **Module autoload.** It passes when `/proc/sys/kernel/modules_disabled`
-   reads `1`, or is missing (a kernel without modules), or when the running
-   release (`osrelease`) has no module tree under `/lib/modules` or
-   `/usr/lib/modules`. Otherwise every module that a `net-cls-*` or
-   `binfmt-*` alias of that tree's `modules.alias` names, or that its
-   `modules.dep` lists under `net/sched/cls_`, must be kept out by an
+   reads `1`, or is missing (a kernel without modules). Otherwise the
+   running release (`osrelease`) must have a module tree under
+   `/lib/modules` or `/usr/lib/modules`: one the runner cannot see may be
+   the host's, which the kernel's modprobe reads, so a missing tree refuses
+   (review run 1 of part 7: a unit with `TemporaryFileSystem=` over the
+   tree passed). Every module that a `net-cls-*` or `binfmt-*` alias of
+   that tree's `modules.alias` names, or whose file name in its
+   `modules.dep` starts with `cls_` in any directory (6.1 asks for
+   `cls_<kind>` by name, so an out-of-tree `updates/dkms/cls_x.ko` without
+   an alias loads too), must be kept out by an
    `install` line of kmod's configuration whose command is exactly
    `/bin/false`, `/bin/true`, `/usr/bin/false` or `/usr/bin/true`. The
    configuration is read as kmod 34 reads it (modprobe.d(5), and checked
@@ -1475,6 +1484,26 @@ creates its root and before `create` leases a root filesystem:
    read, an interpreter that cannot be looked at and a binfmt_misc that is
    not mounted (no `status`: what is registered stays in the kernel)
    refuse; a kernel without binfmt_misc and a disabled `status` pass.
+
+**The host's mount namespace.** The kernel runs modprobe through its
+usermode helper with the init task's root and mounts, and a binfmt_misc
+interpreter was opened where it was registered. So the module tree, kmod's
+configuration and the interpreters 3 and 5 read are the host's only when
+the runner runs in the host's mount namespace, which is a deployment
+requirement. Where the runner is detectably elsewhere, 3 (unless modules
+are disabled) and 5 (unless binfmt_misc is disabled) refuse, each under
+its own override: a user namespace other than the initial one (its
+`uid_map` is not the identity map of all 2^32 ids), or a
+`/proc/1/ns/mnt` the runner may read that differs from its own
+`/proc/self/ns/mnt`. An unprivileged runner may not read init's (EACCES,
+the normal case), and then nothing is decided on that ground. What stays
+undetectable is a private mount namespace in the initial user namespace,
+as a unit with `RootDirectory=`, `RootImage=`, `TemporaryFileSystem=` or
+`BindPaths=` sets one up, with its own `modprobe.d` or module tree: the
+operator guide makes the host's mount namespace an operator requirement
+instead (`preflight_host_mount_namespace` covers the refusals on
+fixtures; reproduced by the review with `unshare -Urm` and a tmpfs over
+the module tree or over `/etc/modprobe.d`).
 
 **Overrides.** 3, 4 and 5 each have one in `HostOverrides`
 (`allow_module_autoload`, `allow_supplementary_groups`,
@@ -1516,7 +1545,10 @@ the adapter, which holds the rest of the host's checks.
 
 **Known limits.** The module check does not follow an `alias` line of the
 configuration that points a classifier or handler name at another module,
-and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. A
+and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. A private
+mount namespace in the initial user namespace whose module tree, kmod
+configuration or interpreter paths differ from the host's is not detected
+(above). A
 root-owned `F` interpreter passes the binfmt check: from 6.9 it is
 expected to run inside a sandbox, and on 6.9 and 6.10 with the BPF LSM
 its `security.*` attributes to be settable (read from the source, not

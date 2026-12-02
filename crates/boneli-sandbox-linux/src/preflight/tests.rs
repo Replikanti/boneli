@@ -9,9 +9,13 @@ const RELEASE: &str = "6.1.0-test";
 
 const WITH_NSDELEGATE: &str = "30 1 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
 
-/// The four modules of the fixture's tree: two classifiers by alias, one by
-/// its path in `modules.dep` alone, and one binfmt handler.
-const WANTED: [&str; 4] = ["binfmt_aout", "cls_basic", "cls_fw", "cls_u32"];
+/// The five modules of the fixture's tree: two classifiers by alias, one by
+/// its path in `modules.dep` alone, one out of tree outside `net/sched`
+/// (6.1 asks for `cls_<kind>` by name), and one binfmt handler.
+const WANTED: [&str; 5] = ["binfmt_aout", "cls_basic", "cls_fw", "cls_u32", "cls_x"];
+
+/// The initial user namespace's `uid_map`.
+const IDENTITY: &str = "         0          0 4294967295\n";
 
 fn ok() -> Result<(), Vec<Missing>> {
     Ok(())
@@ -46,6 +50,7 @@ impl Fixture {
         let f = Fixture(dir);
         f.status(1000, 1000, "1000");
         f.write("proc/self/mountinfo", WITH_NSDELEGATE);
+        f.write("proc/self/uid_map", IDENTITY);
         f.write("proc/sys/kernel/modules_disabled", "0\n");
         f.write("proc/sys/kernel/osrelease", &format!("{RELEASE}\n"));
         f.write(
@@ -58,7 +63,8 @@ impl Fixture {
             &format!("modules/{RELEASE}/modules.dep"),
             "kernel/net/sched/cls_u32.ko.xz:\nkernel/net/sched/cls_basic.ko.xz:\n\
              kernel/net/sched/cls_fw.ko: kernel/net/sched/sch_x.ko\n\
-             kernel/net/sched/sch_x.ko:\nkernel/fs/binfmt_misc.ko.xz:\n",
+             kernel/net/sched/sch_x.ko:\nkernel/fs/binfmt_misc.ko.xz:\n\
+             updates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\n",
         );
         f.write("proc/sys/fs/binfmt_misc/status", "enabled\n");
         f.write("proc/sys/fs/binfmt_misc/register", "");
@@ -149,13 +155,18 @@ fn preflight_modprobe_rules() {
     assert!(text.contains("kernel.modules_disabled=1"), "{text}");
     // Aliases of other families and modules outside net/sched/cls_ are not
     // the check's.
-    assert!(!text.contains("sctp") && !text.contains("sch_x") && !text.contains("binfmt_misc"));
+    assert!(
+        !text.contains("sctp")
+            && !text.contains("sch_x")
+            && !text.contains("binfmt_misc")
+            && !text.contains("notcls")
+    );
 
     // Tabs, trailing blanks, a continuation and `-` for `_` parse like kmod.
     f.write(
         "etc/a.conf",
         "# comment\n\ninstall\tcls_u32\t/bin/false  \ninstall cls-basic \\\n /usr/bin/true\n\
-         install   cls_fw   /usr/bin/false\ninstall binfmt-aout /bin/true",
+         install   cls_fw   /usr/bin/false\ninstall binfmt-aout /bin/true\ninstall cls_x /bin/false",
     );
     assert_eq!(f.uncovered(), Vec::<String>::new());
     assert_eq!(f.modules(), Ok(()));
@@ -222,7 +233,7 @@ fn preflight_modprobe_rules() {
          install cls_basic] /bin/false\ninstall cls_[bf][aw]* /bin/false\n\
          install cls_u32 /bin/false\n",
     );
-    assert_eq!(f.uncovered(), all(&["binfmt_aout", "cls_u32"]));
+    assert_eq!(f.uncovered(), all(&["binfmt_aout", "cls_u32", "cls_x"]));
 
     // An unreadable file refuses, it does not pass.
     if !running_as_root() {
@@ -267,8 +278,24 @@ fn preflight_module_switches() {
     assert_eq!(f.modules(), Ok(()));
     f.write("proc/sys/kernel/modules_disabled", "0\n");
 
-    // No module tree of the running release: nothing can be loaded.
+    // No module tree of the running release, while modules are enabled:
+    // the host's tree may be one this runner cannot see, so refused.
     f.write("proc/sys/kernel/osrelease", "6.1.0-other\n");
+    match f.modules() {
+        Err(HostGap::ModuleCheck { why }) => {
+            assert!(why.contains("no module tree of 6.1.0-other"), "{why}")
+        }
+        other => panic!("no tree: {other:?}"),
+    }
+    // A tree without any classifier or binfmt module: nothing to keep out.
+    let empty = f.path("modules/6.1.0-other");
+    fs::create_dir_all(&empty).expect("mkdir");
+    fs::write(
+        empty.join("modules.alias"),
+        "alias net-pf-2-proto-132 sctp\n",
+    )
+    .expect("write");
+    fs::write(empty.join("modules.dep"), "kernel/net/sched/sch_x.ko:\n").expect("write");
     assert_eq!(f.modules(), Ok(()));
     // A release that is no single path component is not looked up.
     for odd in ["", "..\n", "a/b\n"] {
@@ -584,4 +611,71 @@ fn fnmatch_forms() {
     assert_eq!(fnmatch(b"cls_[[:alpha:]]", b"cls_u"), None);
     assert_eq!(fnmatch(b"cls_[u", b"cls_u"), None);
     assert_eq!(fnmatch(b"a\\", b"a"), None);
+}
+
+/// The module tree, kmod's configuration and the binfmt interpreters are
+/// the host's only in the host's mount namespace, where the kernel's
+/// modprobe helper and binfmt_misc resolve them; a runner detectably
+/// elsewhere is refused by both checks, under their overrides.
+#[test]
+fn preflight_host_mount_namespace() {
+    let f = Fixture::new("mountns");
+    f.cover_all();
+    let proc = f.path("proc");
+    let interpreter = f.path("qemu");
+    fs::write(&interpreter, "").expect("write");
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).expect("chmod");
+    f.status(
+        fs::metadata(&interpreter)
+            .expect("stat")
+            .uid()
+            .wrapping_add(1),
+        1000,
+        "",
+    );
+    f.write(
+        "proc/sys/fs/binfmt_misc/qemu-x",
+        &format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
+    );
+    let both = |f: &Fixture| (f.modules(), binfmt(&proc));
+    assert_eq!(both(&f), (Ok(()), Ok(())));
+    let refused = |f: &Fixture, what: &str| {
+        let (modules, binfmt) = both(f);
+        for gap in [modules.expect_err("modules"), binfmt.expect_err("binfmt")] {
+            let text = gap.to_string();
+            assert!(
+                text.contains(what) && text.contains("host's mount namespace"),
+                "{text}"
+            );
+        }
+    };
+    // A user namespace of its own.
+    f.write("proc/self/uid_map", "         0       1000          1\n");
+    refused(&f, "user namespace of its own");
+    f.write("proc/self/uid_map", "");
+    refused(&f, "user namespace of its own");
+    fs::remove_file(f.path("proc/self/uid_map")).expect("rm");
+    refused(&f, "uid_map cannot be read");
+    f.write("proc/self/uid_map", IDENTITY);
+    // init's mount namespace readable: compared with the runner's.
+    fs::create_dir_all(f.path("proc/1/ns")).expect("mkdir");
+    fs::create_dir_all(f.path("proc/self/ns")).expect("mkdir");
+    symlink("mnt:[4026531841]", f.path("proc/1/ns/mnt")).expect("symlink");
+    symlink("mnt:[4026532999]", f.path("proc/self/ns/mnt")).expect("symlink");
+    refused(&f, "is not init's");
+    fs::remove_file(f.path("proc/self/ns/mnt")).expect("rm");
+    refused(&f, "ns/mnt cannot be read");
+    symlink("mnt:[4026531841]", f.path("proc/self/ns/mnt")).expect("symlink");
+    assert_eq!(both(&f), (Ok(()), Ok(())));
+    // init's unreadable (the unprivileged case): not decided, not refused.
+    fs::remove_file(f.path("proc/1/ns/mnt")).expect("rm");
+    fs::remove_file(f.path("proc/self/ns/mnt")).expect("rm");
+    symlink("mnt:[4026532999]", f.path("proc/self/ns/mnt")).expect("symlink");
+    assert_eq!(both(&f), (Ok(()), Ok(())));
+    // Outside, but nothing the kernel could load or run: modules disabled,
+    // binfmt_misc disabled.
+    f.write("proc/self/uid_map", "0 1000 1\n");
+    f.write("proc/sys/kernel/modules_disabled", "1\n");
+    f.write("proc/sys/fs/binfmt_misc/status", "disabled\n");
+    assert_eq!(both(&f), (Ok(()), Ok(())));
 }

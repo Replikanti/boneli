@@ -303,8 +303,8 @@ fn block_waits_for_the_user_manager() {
 }
 
 /// Step 4 (`MODPROBE_INSTALL=1`, ADR-042 D9): an `install` line for every
-/// module a `net-cls-*` or `binfmt-*` alias names or `modules.dep` lists
-/// under `net/sched/cls_`, with `-` as `_`, sorted and once each; nothing
+/// module a `net-cls-*` or `binfmt-*` alias names or whose file name in
+/// `modules.dep` starts with `cls_`, in any directory, with `-` as `_`, sorted and once each; nothing
 /// without the opt-in, nothing for a kernel without a module tree, and no
 /// file at all when the lists cannot be read.
 #[test]
@@ -323,7 +323,7 @@ fn block_keeps_modules_out() {
     std::fs::write(
         modules.join("modules.dep"),
         "kernel/net/sched/cls_fw.ko.xz: kernel/net/sched/sch_x.ko\nkernel/net/sched/sch_x.ko:\n\
-         updates/net/sched/cls_route.ko:\n",
+         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\n",
     )
     .expect("write modules.dep");
     let conf = "/etc/modprobe.d/boneli-sandbox.conf";
@@ -353,7 +353,8 @@ fn block_keeps_modules_out() {
         tee(&run),
         [
             "install binfmt_aout /bin/false\ninstall cls_basic /bin/false\n\
-          install cls_fw /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n"
+          install cls_fw /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n\
+          install cls_x /bin/false\n"
         ]
     );
     // No module tree: nothing to keep out.

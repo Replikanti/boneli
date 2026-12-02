@@ -3,6 +3,7 @@
 //! it would do without it, so nothing here can be set through a
 //! configuration.
 
+use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -15,6 +16,8 @@ use crate::pod::Pod;
 use boneli_sys::End;
 #[cfg(test)]
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 #[cfg(test)]
@@ -45,6 +48,8 @@ pub(crate) enum Fault {
     /// The kill of an exec at its wall limit reports that it did not end it
     /// within the bound.
     KillTimesOut,
+    /// The write-back of a name file a pod is given fails.
+    SyncFails,
 }
 
 /// The injected faults.
@@ -52,6 +57,9 @@ pub(crate) enum Fault {
 pub(crate) struct Faults {
     #[cfg(test)]
     set: Mutex<BTreeSet<Fault>>,
+    /// What the runner wrote back for pods, in order.
+    #[cfg(test)]
+    synced: Mutex<Vec<PathBuf>>,
 }
 
 #[cfg(test)]
@@ -134,6 +142,26 @@ impl Faults {
         }
     }
 
+    /// Records a write-back of `path` for a pod, or fails it.
+    pub(crate) fn synced(&self, path: &Path) -> io::Result<()> {
+        if self.has(Fault::SyncFails) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.synced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Every path recorded by [`Faults::synced`], in order.
+    pub(crate) fn synced_paths(&self) -> Vec<PathBuf> {
+        self.synced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn thawed(
         &self,
         thawed: Result<(), boneli_sys::Error>,
@@ -172,6 +200,10 @@ impl Faults {
     }
 
     pub(crate) fn before_resume(&self, _: bool, _: &Path) {}
+
+    pub(crate) fn synced(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
 
     pub(crate) fn thawed(
         &self,

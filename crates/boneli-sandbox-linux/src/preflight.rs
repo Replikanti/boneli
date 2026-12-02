@@ -327,6 +327,58 @@ fn groups(proc: &Path) -> Result<(), HostGap> {
     }
 }
 
+/// Whether the runner is detectably outside the host's mount namespace,
+/// with why. The kernel's modprobe helper runs with the init task's root
+/// and mounts, and a binfmt_misc interpreter was opened where it was
+/// registered, so the module tree, kmod's configuration and the
+/// interpreters this preflight reads are the host's only there. Detectable:
+/// a user namespace other than the initial one (its `uid_map` is not the
+/// identity map of all 2^32 ids), or a `/proc/1/ns/mnt` this process may
+/// read that differs from its own. An unprivileged runner may not read
+/// init's (EACCES), and then nothing is decided on this ground: a private
+/// mount namespace in the initial user namespace stays an operator
+/// requirement (ADR-042, D9).
+fn outside_host_mounts(proc: &Path) -> Option<String> {
+    let file = proc.join("self/uid_map");
+    let map = match fs::read_to_string(&file) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", file.display())),
+        Ok(map) => map,
+    };
+    let lines: Vec<Vec<&str>> = map
+        .lines()
+        .map(|l| l.split_ascii_whitespace().collect())
+        .collect();
+    if lines != [["0", "0", "4294967295"]] {
+        return Some(format!(
+            "the runner is in a user namespace of its own ({} reads {:?}), so not in the host's \
+             mount namespace",
+            file.display(),
+            map.trim_end()
+        ));
+    }
+    let init = fs::read_link(proc.join("1/ns/mnt")).ok()?;
+    let own = proc.join("self/ns/mnt");
+    match fs::read_link(&own) {
+        Ok(own) if own == init => None,
+        Ok(own) => Some(format!(
+            "the runner's mount namespace {} is not init's {}",
+            own.display(),
+            init.display()
+        )),
+        Err(e) => Some(format!("{} cannot be read: {e}", own.display())),
+    }
+}
+
+/// The refusal text of a check whose sources are the host's only in the
+/// host's mount namespace.
+fn not_the_hosts(why: &str) -> String {
+    format!(
+        "{why}; the kernel's modprobe and binfmt_misc interpreters resolve in the host's mount \
+         namespace, so what this runner reads there is not what they use. Run the runner in the \
+         host's mount namespace"
+    )
+}
+
 /// The binfmt_misc entries a sandbox could change the interpreter of.
 fn binfmt(proc: &Path) -> Result<(), HostGap> {
     let gap = |why: String| HostGap::BinfmtInterpreter { why };
@@ -359,6 +411,9 @@ fn binfmt(proc: &Path) -> Result<(), HostGap> {
     };
     if read(&OsString::from("status"))?.trim_end() == "disabled" {
         return Ok(());
+    }
+    if let Some(why) = outside_host_mounts(proc) {
+        return Err(gap(not_the_hosts(&why)));
     }
     let status = read_status(proc).map_err(|e| gap(format!("the runner's uid is unknown: {e}")))?;
     let uid = status_id(&status, "Uid:", 1)
@@ -433,6 +488,9 @@ fn modules(sources: &Sources) -> Result<(), HostGap> {
             other => return Err(gap(format!("{} reads {other:?}", file.display()))),
         },
     }
+    if let Some(why) = outside_host_mounts(&sources.proc) {
+        return Err(gap(not_the_hosts(&why)));
+    }
     let file = sources.proc.join("sys/kernel/osrelease");
     let release = fs::read_to_string(&file).map_err(|e| gap(format!("{}: {e}", file.display())))?;
     let release = release.strip_suffix('\n').unwrap_or(&release);
@@ -461,8 +519,21 @@ fn modules(sources: &Sources) -> Result<(), HostGap> {
         wanted.extend(alias_modules(&read("modules.alias")?));
         wanted.extend(dep_modules(&read("modules.dep")?));
     }
-    // No module tree for the running kernel, or none of these modules in
-    // it: nothing to keep out.
+    // Modules are enabled, so the kernel has a tree somewhere: one this
+    // runner cannot see may be the host's, which modprobe reads.
+    if seen.is_empty() {
+        let bases: Vec<String> = sources
+            .modules
+            .iter()
+            .map(|b| b.display().to_string())
+            .collect();
+        return Err(gap(format!(
+            "kernel.modules_disabled is 0, but no module tree of {release} is under {}; \
+             modprobe reads the host's",
+            bases.join(" or ")
+        )));
+    }
+    // A tree without any of these modules: nothing to keep out.
     if wanted.is_empty() {
         return Ok(());
     }
@@ -500,17 +571,17 @@ fn alias_modules(text: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The modules a `modules.dep` text lists under `net/sched/cls_`: a path
-/// whose directory ends in `net/sched` and whose file name starts with
-/// `cls_`, the name being what comes before `.ko`.
+/// The modules a `modules.dep` text lists whose file name starts with
+/// `cls_`, in any directory: Linux 6.1 asks for `cls_<kind>` by module name
+/// (ADR-044 D4), so an out-of-tree classifier without a `net-cls-` alias
+/// (`updates/dkms/cls_x.ko`) loads too. The name is what comes before
+/// `.ko`.
 fn dep_modules(text: &[u8]) -> BTreeSet<String> {
     text.split(|b| *b == b'\n')
         .filter_map(|line| {
             let path = line.split(|b| *b == b':').next()?;
-            let slash = path.iter().rposition(|b| *b == b'/')?;
-            let (dir, file) = (&path[..slash], &path[slash + 1..]);
-            if !(dir.ends_with(b"/net/sched") || dir == b"net/sched") || !file.starts_with(b"cls_")
-            {
+            let file = path.rsplit(|b| *b == b'/').next()?;
+            if !file.starts_with(b"cls_") {
                 return None;
             }
             let end = file.windows(3).position(|w| w == b".ko")?;

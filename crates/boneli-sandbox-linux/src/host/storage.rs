@@ -118,6 +118,38 @@ fn sealed_layers_are_durable() {
     host.adapter.release(&layer).expect("release");
 }
 
+/// The name files are host inodes bound into the pod, so the runner writes
+/// them back, with their directories, before a container resumes (ADR-042
+/// D7; the class of ADR-046 D6); a failed write-back fails the `create`
+/// and leaves nothing.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn name_files_are_written_back() {
+    let _runs = shared();
+    let host = Host::new("names-synced");
+    let id = host.pod(&two());
+    let synced = host.adapter.faults.synced_paths();
+    let pod = host.scratch.path("root/pods/1");
+    let mut want = Vec::new();
+    for c in ["c0", "c1"] {
+        for file in ["hosts", "hostname", "resolv.conf"] {
+            want.push(pod.join(c).join(file));
+        }
+        want.push(pod.join(c));
+    }
+    want.push(pod.clone());
+    assert_eq!(synced, want);
+    host.adapter.destroy(&id).expect("destroy");
+    host.adapter.faults.inject(Fault::SyncFails);
+    let why = detail(host.adapter.create(&two()));
+    host.adapter.faults.clear();
+    assert!(
+        why.contains("hosts") && why.contains("Input/output error"),
+        "{why}"
+    );
+    assert_eq!(host.pod_dirs(), 0, "nothing was left");
+}
+
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn dependencies_are_read_only() {

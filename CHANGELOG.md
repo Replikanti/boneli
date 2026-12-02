@@ -1239,11 +1239,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (every tc classifier and binfmt handler module of the running kernel kept
   out by an `install` line, read as kmod reads its configuration, or
   `kernel.modules_disabled`), supplementary groups and binfmt_misc entries
-  with `F` whose interpreter a sandbox could change. The last three have
+  with `F` whose interpreter a sandbox could change; the module and binfmt
+  checks refuse a runner detectably outside the host's mount namespace,
+  and the module check a missing module tree while modules are enabled.
+  The last three have
   the reported overrides `allow_module_autoload`,
   `allow_supplementary_groups` and `allow_binfmt_interpreters`;
   `LinuxSandbox::overridden` now returns the last preflight's findings. A
-  sealed layer is synced (`syncfs`) before `seal` returns. The operator
+  sealed layer is synced (`syncfs`) before `seal` returns, and a pod's
+  name files and their directories are written back before it resumes. The operator
   guide is `docs/sandbox-linux.md`. `boneli_sys::Features::nsdelegate`
   checks a given mountinfo text, and `Features::probe_within` gives the
   probe's children the caller's hang bound.

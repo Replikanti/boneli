@@ -319,8 +319,9 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
    (30 s is a hang bound, not a target). Undo: `sudo loginctl disable-linger "$RUN_USER"`.
 4. **Module autoload** (opt-in, `MODPROBE_INSTALL=1`; CI sets it): an
    `install <module> /bin/false` line in
-   `/etc/modprobe.d/boneli-sandbox.conf` for every tc classifier and
-   binfmt handler module of the running kernel, the modules the
+   `/etc/modprobe.d/boneli-sandbox.conf` for every tc classifier (every
+   module whose name starts with `cls_`, in any directory) and binfmt
+   handler module of the running kernel, the modules the
    preflight of `LinuxSandbox` checks (ADR-042 D9; ADR-007 D2, residual
    risks 3 and 4). It changes what the host can load, so it is not run by
    default: the dev host keeps its modules (#8 STOP 1), and its host tests
@@ -379,7 +380,7 @@ if [ "${MODPROBE_INSTALL:-0}" = 1 ]; then
   if [ -d "$modules_dir" ]; then
     [ -r "$modules_dir/modules.alias" ] && [ -r "$modules_dir/modules.dep" ] || { echo "host-setup: no module lists in $modules_dir" >&2; exit 1; }
     { awk '$1 == "alias" && ($2 ~ /^net[-_]cls[-_]/ || $2 ~ /^binfmt[-_]/) { print $3 }' "$modules_dir/modules.alias"
-      awk -F: '$1 ~ /net\/sched\/cls_/ { n = split($1, p, "/"); sub(/\.ko.*$/, "", p[n]); print p[n] }' "$modules_dir/modules.dep"
+      awk -F: '{ n = split($1, p, "/") } p[n] ~ /^cls_/ { sub(/\.ko.*$/, "", p[n]); print p[n] }' "$modules_dir/modules.dep"
     } | tr - _ | sort -u | sed 's|.*|install & /bin/false|' | sudo tee /etc/modprobe.d/boneli-sandbox.conf >/dev/null
   fi
 fi
