@@ -2063,16 +2063,16 @@
    "title": "boneli-sys: gate the test-only FIEMAP helper and skip its test where delayed allocation is absent",
    "epic": null,
    "order": 80,
-   "state": "claimed",
-   "owner": "fb9793c2",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-02T08:32:31+00:00",
+   "note": "Waits for PR #177 (closes #8): delayed_allocation is not on main yet",
+   "updated_at": "2026-12-02T08:34:09+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2108,14 +2108,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T09:06:04+00:00",
-   "issue": 165,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "2943ca4d",
-   "note": null
-  },
   {
    "at": "2026-12-01T09:09:54+00:00",
    "issue": 161,
@@ -2507,6 +2499,14 @@
    "to": "claimed",
    "by": "dispatch",
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-02T08:34:09+00:00",
+   "issue": 180,
+   "from": "claimed",
+   "to": "ready",
+   "by": "fb9793c2",
+   "note": "Waits for PR #177 (closes #8): delayed_allocation is not on main yet"
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:33:51+00:00",
+ "updated_at": "2026-12-02T08:34:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
