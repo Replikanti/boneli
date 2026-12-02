@@ -644,27 +644,30 @@ fn tmpfs_modes_inside() {
     }
 }
 
-/// The disk the root file system is on, as `major:minor`, from
-/// `/proc/self/mountinfo` and, for a partition, its disk in `/sys`.
-fn root_disk() -> String {
-    let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
-    let device = info
-        .lines()
-        .find_map(|l| {
-            let f: Vec<&str> = l.split(' ').collect();
-            (f.get(4) == Some(&"/")).then(|| f[2].to_string())
+/// A disk of this host, as `major:minor`: the first one in `/sys/block`
+/// that is neither a loop, RAM nor optical device (a file system on top, such
+/// as btrfs, has an anonymous device that `io.max` refuses).
+fn a_disk() -> String {
+    let mut disks: Vec<String> = fs::read_dir("/sys/block")
+        .expect("list /sys/block")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
         })
-        .expect("a mount at /");
-    let sys = PathBuf::from(format!("/sys/dev/block/{device}"));
-    if sys.join("partition").exists() {
-        let disk = sys.canonicalize().expect("resolve").join("../dev");
-        fs::read_to_string(disk)
-            .expect("the disk's dev")
-            .trim()
-            .to_string()
-    } else {
-        device
-    }
+        .filter(|n| {
+            !["loop", "ram", "zram", "sr"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .collect();
+    disks.sort();
+    let disk = disks.first().expect("a disk in /sys/block");
+    fs::read_to_string(format!("/sys/block/{disk}/dev"))
+        .expect("its dev")
+        .trim()
+        .to_string()
 }
 
 /// A pod is not created under a cgroup with an `io.max` limit, which would
@@ -679,7 +682,7 @@ fn no_pod_under_an_io_limit() {
     let host = Host::new("io-limit");
     let parent = parent();
     let io = parent.path().join("io.max");
-    let disk = root_disk();
+    let disk = a_disk();
     fs::write(&io, format!("{disk} rbps=1000000000")).expect("set io.max");
     let why = detail(host.adapter.create(&spec()));
     fs::write(&io, format!("{disk} rbps=max")).expect("lift io.max");

@@ -409,7 +409,7 @@ fn host_binary() -> (u32, i64, i64, String) {
     use std::os::unix::fs::MetadataExt;
     let exe = std::env::current_exe().expect("current_exe");
     let m = fs::metadata(&exe).expect("stat");
-    let script = "my $nr = { x86_64 => 194, aarch64 => 14 }->{(POSIX::uname())[4]} // die; \
+    let script = "my $nr = { x86_64 => 194, aarch64 => 11 }->{(POSIX::uname())[4]} // die; \
         my $b = \"\\0\" x 65536; my $n = syscall($nr, $ARGV[0], $b, 65536); \
         die \"listxattr: $!\" if $n < 0; print substr($b, 0, $n);";
     let out = std::process::Command::new("/usr/bin/perl")
