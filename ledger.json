@@ -2039,7 +2039,7 @@
    "title": "boneli-sys: host-test time bounds fail on a host that starves one thread for minutes (CADENCE_STALL, SETUP_TIMEOUT, IO_BUF_HANG, reap after SetupTimeout)",
    "epic": null,
    "order": 79,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "3e89490c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2048,7 +2048,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:37:34+00:00",
+   "updated_at": "2026-12-02T08:56:31+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T20:32:48+00:00",
-   "issue": 162,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "1e5b8ccb",
-   "note": "fix round 1 of PR 1; dev host cgroup2 lost nsdelegate 2026-12-01 21:28, needs a root remount by the operator"
-  },
   {
    "at": "2026-12-01T20:32:53+00:00",
    "issue": 8,
@@ -2510,6 +2502,14 @@
    "to": "plan-review",
    "by": "4a278e47",
    "note": null
+  },
+  {
+   "at": "2026-12-02T08:56:31+00:00",
+   "issue": 178,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "3e89490c",
+   "note": null
   }
  ],
  "open": [
@@ -2540,7 +2540,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:43:05+00:00",
+ "updated_at": "2026-12-02T08:56:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
