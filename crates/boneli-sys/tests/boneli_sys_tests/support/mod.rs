@@ -8,6 +8,7 @@ pub mod domain;
 pub mod gated;
 pub mod probe;
 pub mod rootfs;
+pub mod run_delay;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -27,16 +28,26 @@ use boneli_sys::{Cgroup, Child, ExitStatus, Ids, Root, Spec, Stdio, spawn};
 pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 
 /// Setup timeout of the spawns in the host tests: a hang bound for the
-/// child's setup, which takes milliseconds. The setup runs inside the
-/// sandbox's cgroup: a quota that leaves it less CPU than it needs stretches
-/// it by its CPU debt, and with it every `spawn` whose report pipe the child
-/// was cloned with. A test that wants such a quota lowers `cpu.max` after
-/// `spawn` (#151). The exception is `cpu_limit_throttles`: it protects the
-/// write of `cpu.max` by `Cgroup::create`, so its quota is in force during
-/// the setup; it has a longer setup timeout and excludes the other spawns of
-/// its test binary ([`exclusive`]), so no other report pipe waits for it
-/// (#165).
-pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// child's setup, which takes milliseconds on an idle host. It is the setup
+/// bound `LinuxSandbox` derives from measured setups (ADR-042 D8, "Hang
+/// bounds"): `max(5 s, 10 × the slowest setup)`, over the slowest measured
+/// (32,498.0 ms, the dev host at the CPU floor) 324,980 ms, rounded up to
+/// 325 s. It covers the worst starvation measured: in #165 a sandbox child
+/// got 38 ms of CPU in 338 s, and at that rate the most CPU a setup was
+/// measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s. A shorter
+/// bound sends a starved setup into the kill and the reap after it, which
+/// waits for the child without a bound (ADR-048). A real setup hang still
+/// fails in 10 s in the unit tests of `src/spawn.rs` and `src/anchor.rs`,
+/// which keep their own bounds.
+///
+/// The setup runs inside the sandbox's cgroup: a quota that leaves it less
+/// CPU than it needs stretches it by its CPU debt, and with it every
+/// `spawn` whose report pipe the child was cloned with. A test that wants
+/// such a quota lowers `cpu.max` after `spawn` (#151).
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(325);
+
+// The bound covers the starved setup above (213,473 ms).
+const _: () = assert!(SETUP_TIMEOUT.as_millis() >= 24 * 338_000 / 38);
 
 /// Writes one line to the test's stderr directly. libtest captures the
 /// `print!` family, not writes to the stream itself, so the line shows in
@@ -125,6 +136,82 @@ pub fn wait_bounded(child: &mut Child, bound: Duration) -> ExitStatus {
             "poll on the pidfd failed"
         );
     }
+}
+
+/// What [`wait_own`] measured: the wait's wall time, the child's most
+/// delayed thread's run delay over it ([`run_delay::ProcessDelay`]) and the
+/// wall time less that delay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnWait {
+    /// From the call to the child's end.
+    pub wall: Duration,
+    /// `wall` less `delay`.
+    pub own: Duration,
+    /// `None`: the kernel did not say, so `own` is the plain clock.
+    pub delay: Option<Duration>,
+}
+
+/// Whether a wait of `wall` with `delay` has reached `bound` in its own
+/// time; inclusive, as [`wait_bounded`].
+pub fn own_wait_over(wall: Duration, delay: Option<Duration>, bound: Duration) -> bool {
+    run_delay::own_time(wall, delay) >= bound
+}
+
+/// [`wait_bounded`] in the child's own time: the wait fails once its wall
+/// time less the run delay of the child's most delayed thread since the
+/// call reaches `bound`. For a wait that a starved host stretches, not one
+/// that a test throttles on purpose: a throttled thread's wait for its
+/// quota counts as run delay, so that child would get a longer bound.
+pub fn wait_own(child: &mut Child, bound: Duration) -> (ExitStatus, OwnWait) {
+    let start = Instant::now();
+    let mut delay = run_delay::ProcessDelay::start(child.pid());
+    loop {
+        delay.sample();
+        let (wall, most) = (start.elapsed(), delay.most());
+        let own = run_delay::own_time(wall, most);
+        assert!(
+            !own_wait_over(wall, most, bound),
+            "child {} still running after {own:?} of its own time ({wall:?} of wall time, run \
+             delay {})",
+            child.pid(),
+            most.map_or("unknown".to_string(), |d| format!("{d:?}"))
+        );
+        let mut pfd = libc::pollfd {
+            fd: child.pidfd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // At most 100 ms between samples, so a thread that exits leaves
+        // little of its delay unread.
+        let step = bound.saturating_sub(own).min(Duration::from_millis(100));
+        let ms = i32::try_from(step.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: pfd is one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        if rc > 0 {
+            // The child has exited; what is left of it can still be read
+            // until it is reaped.
+            delay.sample();
+            let (wall, delay) = (start.elapsed(), delay.most());
+            let own = run_delay::own_time(wall, delay);
+            let status = child.wait().expect("wait for the child");
+            return (status, OwnWait { wall, own, delay });
+        }
+        assert!(
+            rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+            "poll on the pidfd failed"
+        );
+    }
+}
+
+#[test]
+fn own_wait_bound_is_inclusive() {
+    let s = Duration::from_secs;
+    let bound = s(120);
+    assert!(own_wait_over(s(120), None, bound));
+    assert!(!own_wait_over(Duration::from_millis(119_999), None, bound));
+    assert!(!own_wait_over(s(300), Some(s(200)), bound));
+    assert!(own_wait_over(s(320), Some(s(200)), bound));
+    assert!(!own_wait_over(s(10), Some(s(20)), bound));
 }
 
 /// The output of one program run in a sandbox.

@@ -801,7 +801,8 @@ process until the clone:
    restores its mask right after the clone (glibc's `posix_spawn` does
    the same).
 4. **Wait for the report** with `poll` until the setup timeout; on
-   timeout the child is killed through its pidfd and reaped.
+   timeout the child is killed through its pidfd and reaped. Why that
+   reap has no bound: ADR-048.
 
 The child runs a fixed sequence (`Step`): `deny` to `/proc/self/setgroups`,
 the gid map, the uid map; a new anonymous session keyring (D2, PR 4);
@@ -2064,7 +2065,8 @@ code.
   parent reads every 5 ms at 64 MiB there (M3, KP5), so it misses a
   kill with probability 1 % or less (R-S6). Since #142 the host pin
   judges wiring and liveness only (own file read in at least 5 of 20
-  slots, the parent's in at most 5, a stall bound of 3 s); the
+  slots, the parent's in at most 5, a stall bound of 3 s, since #178
+  judged on the largest gap less the keeper thread's run delay); the
   cadence (reads per period, late reads, longest gap) is pinned by unit
   tests of `run` on a fake clock (the real wait by the quickest of up
   to 200 one-period waits, under 1.5 periods), because under
@@ -2077,6 +2079,8 @@ code.
   times instead of 1 s, because a starved host wakes neither thread once
   per 5 ms; a witness that did not tick in the loop is the verdict
   `NoWitness`, before `KeeperIdle`, and is retried like `NotBuffered`.
+  Since #178 a wait for that read that its 120 s cap ends before 200
+  ticks is `NoWitness` too, not `KeeperStalled`.
 - **MK-P's result and the decision on it.** MK1 failed all three
   buffered tests with `OomKilled` on both CI legs (run 44756507651). MK-P
   (run 44756978618) failed `keeper_reads_its_own_sandbox` and

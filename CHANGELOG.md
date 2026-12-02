@@ -1740,6 +1740,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reason the Landlock tests whose `spawn`s fail
   (`a_program_is_never_the_runners_binary`,
   `the_spawn_fails_closed_at_every_call`) spawn on a root without it.
+- `boneli-sys` host tests (#178): three bounds no longer fail on a host
+  that starves one thread for minutes. `keeper_reads_its_own_sandbox`
+  judges its 3 s stall bound on the keeper's largest gap less the keeper
+  thread's run delay (and the creating thread's during `create`), read
+  from `schedstat`; the buffered writer's 120 s hang bound is its own time,
+  wall time less its most delayed thread's run delay (`support::wait_own`);
+  a wait for the keeper's next read that its 120 s cap ends before 200
+  witness ticks is inconclusive and retried, not `KeeperStalled`. Where the
+  kernel does not count run delays, the plain clock applies. The harness's
+  setup timeout is the 325 s setup bound of ADR-042 D8 instead of 10 s, so
+  a starved setup is not killed and reaped; that reap has no bound, and
+  ADR-048 says why. The new `wait_own_leaves_out_a_throttled_childs_delay`
+  pins that a throttled child's run delay can be read and counts.
 - `boneli-sys` host tests (#142): `keeper_reads_its_own_sandbox` no
   longer fails on a loaded host. It checks wiring and liveness (each
   keeper reads its own `memory.stat` in at least 5 of 20 slots, the

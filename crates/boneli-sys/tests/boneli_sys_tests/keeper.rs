@@ -11,6 +11,7 @@
 //! followed through inotify `IN_ACCESS` events on the files themselves,
 //! which every successful read raises, whoever holds the descriptor.
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -23,6 +24,10 @@ use boneli_sys::{
 
 use crate::support::cgroup::{self, highest_wbytes, highest_wbytes_of};
 use crate::support::rootfs::{Fixture, inside};
+use crate::support::run_delay::{
+    KEEPER_THREAD, KeeperThread, keeper_thread, own_run_delay, own_time, thread_comm, thread_ids,
+    thread_run_delay,
+};
 use crate::support::{self, dev_null, ids, report, wait_bounded};
 
 /// How long a test waits for something the keeper does every period or
@@ -161,6 +166,12 @@ const CADENCE_ATTEMPTS: usize = 3;
 /// 1.0 s, with 28 CPU spinners in the test's `CPUQuota=300%` scope, where
 /// CFS froze the scope for whole periods in a row; 3 s is three times
 /// that (#142).
+///
+/// Since #178 it is judged on the largest gap less the keeper thread's run
+/// delay and the creating thread's during `create`, where the first gap
+/// starts ([`keeper_delay`]). Own time can only shorten a pause, so the 3 s
+/// stay three times the largest honest wall pause; the pauses of up to
+/// 22.4 s at 100 %/16×2 (#165) were the host's.
 const CADENCE_STALL: Duration = Duration::from_secs(3);
 
 /// What one window of `keeper_reads_its_own_sandbox` saw of one keeper:
@@ -174,6 +185,7 @@ fn liveness_failure(
     slots: usize,
     before: KeeperReport,
     after: KeeperReport,
+    delay: Option<Duration>,
 ) -> Option<String> {
     let reads = after.reads.saturating_sub(before.reads);
     if let Some(errno) = after.failed {
@@ -194,10 +206,13 @@ fn liveness_failure(
         Some(format!(
             "the keeper of sandbox {name} read {reads} times in the window: it is not running"
         ))
-    } else if after.max_gap > CADENCE_STALL {
+    } else if own_time(after.max_gap, delay) > CADENCE_STALL {
         Some(format!(
-            "the keeper of sandbox {name} paused {:?} between two reads, over {CADENCE_STALL:?}",
-            after.max_gap
+            "the keeper of sandbox {name} paused {:?} between two reads, with a run delay of {}: \
+             {:?} of its own time, over {CADENCE_STALL:?}",
+            after.max_gap,
+            delay_text(delay),
+            own_time(after.max_gap, delay)
         ))
     } else {
         None
@@ -214,7 +229,8 @@ fn liveness_rule() {
         ..KeeperReport::default()
     };
     let before = keeper(10, 0, ms(5));
-    let rule = |slots: usize, after: KeeperReport| liveness_failure("a", slots, before, after);
+    let rule =
+        |slots: usize, after: KeeperReport| liveness_failure("a", slots, before, after, None);
     // An honest keeper on an idle host.
     assert_eq!(rule(READ_SLOTS, keeper(210, 0, ms(5))), None);
     // An honest keeper on a loaded host (#142): 60 % of the periods read,
@@ -245,6 +261,170 @@ fn liveness_rule() {
 }
 
 #[test]
+fn liveness_stall_in_own_time() {
+    let ms = Duration::from_millis;
+    let keeper = |reads: u64, max_gap: Duration| KeeperReport {
+        reads,
+        max_gap,
+        ..KeeperReport::default()
+    };
+    let before = keeper(10, ms(5));
+    let rule = |slots: usize, after: KeeperReport, delay: Option<Duration>| {
+        liveness_failure("a", slots, before, after, delay)
+    };
+    // The pause of 22.4 s measured at 100 %/16x2 (#165): its own time
+    // decides, inclusive at the bound.
+    let gap = ms(22_400);
+    assert_eq!(rule(READ_SLOTS, keeper(210, gap), Some(ms(19_400))), None);
+    let m = rule(READ_SLOTS, keeper(210, gap), Some(ms(19_399))).expect("a stall");
+    assert!(m.contains("22.4s"), "{m}");
+    assert!(m.contains("3.001s"), "{m}");
+    assert!(m.contains("19.399s"), "{m}");
+    // Without a delay the wall time decides, as before.
+    assert!(rule(READ_SLOTS, keeper(210, gap), None).is_some());
+    // A delay longer than the gap leaves nothing.
+    assert_eq!(rule(READ_SLOTS, keeper(210, gap), Some(ms(30_000))), None);
+    // A delay never excuses the slots, the reads or a failure.
+    let long = Some(ms(30_000));
+    let m = rule(4, keeper(210, ms(5)), long).expect("under a quarter of the slots");
+    assert!(m.contains("in 4 of 20 slots"), "{m}");
+    let m = rule(READ_SLOTS, keeper(10, ms(5)), long).expect("no read");
+    assert!(m.contains("read 0 times"), "{m}");
+    let mut failed = keeper(210, ms(5));
+    failed.failed = Some(libc::EIO);
+    let m = rule(READ_SLOTS, failed, long).expect("a failed keeper");
+    assert!(m.contains("failed (errno 5)"), "{m}");
+}
+
+#[test]
+fn keeper_delay_adds_the_creators() {
+    let s = Duration::from_secs;
+    assert_eq!(keeper_delay(Some(s(1)), Some(s(2))), Some(s(3)));
+    assert_eq!(keeper_delay(Some(s(1)), None), Some(s(1)));
+    assert_eq!(keeper_delay(None, Some(s(2))), None);
+    assert_eq!(keeper_delay(None, None), None);
+}
+
+#[test]
+fn a_keeper_that_read_has_its_thread() {
+    let keeper = |reads: u64, failed: Option<i32>| KeeperReport {
+        reads,
+        failed,
+        ..KeeperReport::default()
+    };
+    let (before, grew) = (keeper(10, None), keeper(11, None));
+    // Reads in the window and no thread of the name: the name changed.
+    let m = missing_keeper("a", KeeperThread::NotFound, before, grew).expect("no keeper thread");
+    assert_eq!(
+        m,
+        "no new thread named memcg-keeper after creating sandbox a"
+    );
+    // Found or ambiguous is no failure; neither is a keeper that did not
+    // read, or one that failed and so ended its thread: the liveness rule
+    // reports those.
+    assert_eq!(
+        missing_keeper("a", KeeperThread::Found(7), before, grew),
+        None
+    );
+    assert_eq!(
+        missing_keeper("a", KeeperThread::Ambiguous(2), before, grew),
+        None
+    );
+    assert_eq!(
+        missing_keeper("a", KeeperThread::NotFound, before, before),
+        None
+    );
+    let failed = keeper(11, Some(libc::EIO));
+    assert_eq!(
+        missing_keeper("a", KeeperThread::NotFound, before, failed),
+        None
+    );
+}
+
+/// The run delay subtracted from a keeper's largest gap: its own thread's
+/// plus the creating thread's during `create`, where the first gap starts
+/// (the synchronous first read). With the creator unknown, the keeper's
+/// alone; with the keeper unknown, none (the plain clock).
+fn keeper_delay(keeper: Option<Duration>, creator: Option<Duration>) -> Option<Duration> {
+    keeper.map(|k| k + creator.unwrap_or_default())
+}
+
+/// A run delay for a message; `none` when unknown (the plain clock).
+fn delay_text(delay: Option<Duration>) -> String {
+    delay.map_or("none".to_string(), |d| format!("{d:?}"))
+}
+
+/// A failure when no new thread named [`KEEPER_THREAD`] was found although
+/// that keeper read in the window and did not fail (a failed keeper ends
+/// its thread): a keeper that read has taken its name, so its name in
+/// `src/keeper.rs` changed.
+fn missing_keeper(
+    name: &str,
+    thread: KeeperThread,
+    before: KeeperReport,
+    after: KeeperReport,
+) -> Option<String> {
+    (thread == KeeperThread::NotFound && after.reads > before.reads && after.failed.is_none())
+        .then(|| format!("no new thread named {KEEPER_THREAD} after creating sandbox {name}"))
+}
+
+/// The threads and the creating thread's run delay around one
+/// `cgroup::sandbox`: what [`Created::delay`] needs to find its keeper.
+struct Created {
+    before: BTreeSet<i32>,
+    after: BTreeSet<i32>,
+    /// The creating thread's run delay during `create`.
+    creator: Option<Duration>,
+}
+
+/// A sandbox cgroup, and what [`Created`] saw around its creation.
+fn created() -> (Cgroup, Created) {
+    let (before, creator_before) = (thread_ids("self"), own_run_delay());
+    let cg = cgroup::sandbox("keeper-own");
+    let (after, creator_after) = (thread_ids("self"), own_run_delay());
+    let creator = creator_before
+        .zip(creator_after)
+        .map(|(b, a)| a.saturating_sub(b));
+    (
+        cg,
+        Created {
+            before,
+            after,
+            creator,
+        },
+    )
+}
+
+impl Created {
+    /// The run delay [`liveness_failure`] subtracts from this keeper's
+    /// largest gap, and what the report line says about its thread. No
+    /// keeper thread although it read fails the test ([`missing_keeper`]);
+    /// two or more give the plain clock.
+    fn delay(
+        &self,
+        name: &str,
+        before: KeeperReport,
+        after: KeeperReport,
+    ) -> (Option<Duration>, String) {
+        let thread = keeper_thread(&self.before, &self.after, |tid| thread_comm("self", tid));
+        if let Some(m) = missing_keeper(name, thread, before, after) {
+            panic!("{m}");
+        }
+        match thread {
+            KeeperThread::Found(tid) => (
+                keeper_delay(thread_run_delay("self", tid), self.creator),
+                format!("keeper thread {tid}, creator {}", delay_text(self.creator)),
+            ),
+            KeeperThread::Ambiguous(n) => (
+                None,
+                format!("{n} new {KEEPER_THREAD} threads, so the plain clock"),
+            ),
+            KeeperThread::NotFound => (None, "no keeper thread".to_string()),
+        }
+    }
+}
+
+#[test]
 #[ignore = "host: cgroup v2 delegation (cpu, io, memory, pids)"]
 fn keeper_reads_its_own_sandbox() {
     // H4 (ADR-007 D8): a read of the parent's memory.stat stops flushing
@@ -264,8 +444,8 @@ fn keeper_reads_its_own_sandbox() {
     let parent_before = descriptors_of(&parent_stat);
     let mut failures = Vec::new();
     for attempt in 1..=CADENCE_ATTEMPTS {
-        let a = cgroup::sandbox("keeper-own");
-        let b = cgroup::sandbox("keeper-own");
+        let (a, a_new) = created();
+        let (b, b_new) = created();
         let a_stat = a.path().join("memory.stat");
         let b_stat = b.path().join("memory.stat");
         assert_eq!(descriptors_of(&a_stat), 1, "{}", a_stat.display());
@@ -285,10 +465,14 @@ fn keeper_reads_its_own_sandbox() {
         let slots = read_slots(&[&a_stat, &b_stat, &parent_stat]);
         let window = start.elapsed();
         let (a1, b1) = (a.stats_keeper(), b.stats_keeper());
+        // After the reports, so every gap a report holds ended before its
+        // delay was read.
+        let (a_delay, a_thread) = a_new.delay("a", a0, a1);
+        let (b_delay, b_thread) = b_new.delay("b", b0, b1);
         report(&format!(
             "keeper_reads_its_own_sandbox: attempt {attempt}, slots of {:?} with a read, of \
              {READ_SLOTS}: sandbox a {}, sandbox b {}, parent {}; window {window:?}, reads a {} \
-             b {}, late a {} b {}; {a1:?} {b1:?}",
+             b {}, late a {} b {}; run delay a {} ({a_thread}), b {} ({b_thread}); {a1:?} {b1:?}",
             10 * STATS_KEEPER_PERIOD,
             slots[0],
             slots[1],
@@ -297,6 +481,8 @@ fn keeper_reads_its_own_sandbox() {
             b1.reads.saturating_sub(b0.reads),
             a1.late.saturating_sub(a0.late),
             b1.late.saturating_sub(b0.late),
+            delay_text(a_delay),
+            delay_text(b_delay),
         ));
         assert!(
             slots[2] * 4 <= READ_SLOTS,
@@ -305,8 +491,8 @@ fn keeper_reads_its_own_sandbox() {
             slots
         );
         let failed: Vec<String> = [
-            liveness_failure("a", slots[0], a0, a1),
-            liveness_failure("b", slots[1], b0, b1),
+            liveness_failure("a", slots[0], a0, a1, a_delay),
+            liveness_failure("b", slots[1], b0, b1, b_delay),
         ]
         .into_iter()
         .flatten()
