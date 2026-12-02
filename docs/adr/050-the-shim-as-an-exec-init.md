@@ -1,7 +1,7 @@
 # ADR-050: The shim: PID 1 of an exec, its own file-system domain and a loopback relay
 
-- Status: proposed
-- Date: 2026-12-02
+- Status: accepted
+- Date: 2026-12-02, accepted 2026-12-03 with part 2
 
 Implements #9 in two PRs: part 1 adds the runtime side (D2 to D4: the init
 primitives of `boneli-sys`, the broker path in `boneli-app`, the shim's
@@ -92,7 +92,15 @@ Every call beyond std goes into `boneli_sys::init`, so the shim has no
   `init_spawn_adds_no_refused_call`: no refused call through
   `Init::spawn`, exactly the `clone3` row through std's `Command` in the
   same sandbox. The static musl shim is measured by part 2's host tests
-  on its own artifact (D8).
+  on its own artifact (D8): `the_shim_adds_no_refusal` runs it with two
+  forwards, its domain, the fork of a program and a relayed connection,
+  and the record of refused calls must be empty; it is on x86_64
+  (measured), and the aarch64 `sandbox` leg runs the same test, where
+  `_Fork` is `clone`. On x86_64 the binary holds one fork-type call, the `fork` system call
+  (number 57; no `clone`, no `clone3`, read from its disassembly). The
+  probe there is perl without a thread: a glibc program that starts a
+  thread tries `clone3` first, a refusal of that program's own (ADR-047),
+  not the shim's.
 - **`next_signal`, `reap`, `forward`**: `reap` is `waitid(P_ALL, WEXITED |
   WNOHANG)` and returns `None` for "nothing ended" and "no child"; standard
   signals do not queue, so a `SIGCHLD` means "reap until `None`"
@@ -110,7 +118,8 @@ libtest runs every test on a thread of its own, so a libtest probe is
 refused by the one-thread rule (`init_refuses_a_second_thread`); the init
 probes run from the test binary's `.init_array`, before `main` starts
 libtest, and end the process there. No new test executable is needed, so
-the AppArmor profile and the kernel-floor leg are unchanged.
+the AppArmor profile and the kernel-floor leg are unchanged in part 1.
+Part 2 adds one test executable, `boneli_shim_tests` (D8).
 
 ### D3. One broker path (part 1)
 
@@ -201,7 +210,15 @@ broker's socket through `connect_unix`.
   ADR-006 D7); 2 × 16,384 × 64 = 2 MiB per forward, charged to the pod.
 - **No timeout of its own**: the broker owns idle and request timeouts
   (ADR-006 D7, D9), and the shim follows the broker's close.
-- **One task**: a thread per connection, as the egress relay has
+- **Half-close and resets carried over**: a side's end of stream becomes
+  `shutdown(Write)` on the other once its buffer is written; a reset or a
+  broken pipe closes the pair. Accepted clients get `TCP_NODELAY`: the
+  relay forwards what each side wrote as it came, and the endpoints chose
+  their segments already. Each ready connection is pumped at most 8
+  rounds per loop pass, so a busy one cannot hold up the others and the
+  signals; the listener is not polled while its forward holds 64
+  connections, and a refused or busy broker (full backlog) closes the
+  client at once.- **One task**: a thread per connection, as the egress relay has
   (ADR-006 D7), would be 1 + 2 × 64 × N tasks of the pod's `pids.max` at
   the cap (257 for N = 2); the loop is one task whatever the traffic.
 - **Descriptors**: `8 + 129 × N` must fit the soft "Max open files" (3
@@ -222,9 +239,18 @@ be executed, 127 when it does not exist (the `env(1)` convention).
 
 The shim's graph is `boneli-sys`, `boneli-app` and `libc`: no C code and
 no build script but `libc`'s (ADR-005), so the rustup musl targets link it
-with their self-contained musl objects. CI builds it natively on each
-`sandbox` leg and runs the shim's host tests on that artifact, the 6.1
-floor included. Release packaging waits for #32.
+with their self-contained musl objects; no `.cargo/config` and no C
+toolchain of its own (the x86_64 build: a static PIE of 722,528 bytes,
+unstripped). CI builds it natively on each `sandbox` leg
+(`cargo build --release --locked -p boneli-shim --target
+<arch>-unknown-linux-musl`) and runs the shim's host tests on that
+artifact, the 6.1 floor included; `binary::shim_binary_is_static` checks
+the artifact itself: no program interpreter, no `DT_NEEDED` entry, the
+leg's machine. The host tests are one new test executable,
+`boneli_shim_tests`, so the AppArmor profile of the host-setup block and
+the floor leg grow by it (four executables there). Release packaging
+waits for #32: release.yml ships glibc archives only (ADR-019), and the
+shim's archive needs a musl entry and musl's licence in its notices.
 
 ## Consequences
 

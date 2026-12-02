@@ -163,6 +163,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "boneli-shim"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-private-dir",
+ "boneli-sandbox-linux",
+ "boneli-sys",
+ "boneli-workspace",
+]
+
+[[package]]
 name = "boneli-sigstore"
 version = "0.0.0"
 dependencies = [

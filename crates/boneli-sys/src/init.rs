@@ -21,8 +21,8 @@
 //! `fork` uses `clone`; musl's `_Fork` uses the `fork` system call where
 //! the architecture has one (x86_64) and `clone` where it has none
 //! (aarch64). Both are allowed (`Own` in the census); the host tests
-//! measure glibc's, and the static musl shim of #9's second part is
-//! measured there.
+//! measure glibc's, and boneli-shim's host tests measure the static musl
+//! shim on its own artifact (`the_shim_adds_no_refusal`).
 
 use std::ffi::OsString;
 use std::fmt;

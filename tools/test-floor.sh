@@ -96,16 +96,50 @@ hex() {
 
 # --- executables, counts, glibc ------------------------------------------------
 
-three_test_executables() {
+four_test_executables() {
   # The real shape: boneli-sys's unit tests, integration tests and the
-  # harness-less one, and the adapter's unit tests, in that order whatever
-  # order cargo reports them in.
+  # harness-less one, the adapter's unit tests, and boneli-shim's host
+  # tests next to its unit tests (lib and bin), which are not taken, in
+  # that order whatever order cargo reports them in.
   accept test_executables "$fx/cargo-ok.json" || return 1
-  printf 'boneli_sys /w/target/debug/deps/boneli_sys-1a\nboneli_sys_tests /w/target/debug/deps/boneli_sys_tests-2b\nboneli_sandbox_linux /w/target/debug/deps/boneli_sandbox_linux-6f\n' > "$tmp/want"
+  printf 'boneli_sys /w/target/debug/deps/boneli_sys-1a\nboneli_sys_tests /w/target/debug/deps/boneli_sys_tests-2b\nboneli_sandbox_linux /w/target/debug/deps/boneli_sandbox_linux-6f\nboneli_shim_tests /w/target/debug/deps/boneli_shim_tests-8e\n' > "$tmp/want"
   cmp -s "$out" "$tmp/want" || fail_msg "got: $(cat "$out")" || return 1
-  for f in cargo-none.json cargo-one.json cargo-three.json cargo-repeated.json cargo-no-adapter.json cargo-adapter-extra.json; do
+  for f in cargo-none.json cargo-one.json cargo-three.json cargo-repeated.json cargo-no-adapter.json cargo-adapter-extra.json \
+    cargo-no-shim.json cargo-shim-units.json cargo-shim-repeated.json; do
     reject test_executables "$fx/$f" || return 1
   done
+}
+
+# The static shim the shim's host tests run in the guest (ADR-050): an
+# absolute path to an executable file, recorded for `copy`, which refuses
+# to run without it.
+shim_binary_recorded() {
+  w="$tmp/shimw"
+  mkdir -p "$w/target/release"
+  printf '#!/bin/sh\n' > "$w/target/release/boneli-shim"
+  chmod +x "$w/target/release/boneli-shim"
+  run env FLOOR_WORK="$w/work" sh "$vm" shim "$w/target/release/boneli-shim"
+  want_rc 0 || return 1
+  [ "$(cat "$w/work/shim")" = "$w/target/release/boneli-shim" ] || fail_msg "recorded: $(cat "$w/work/shim")" || return 1
+  printf 'data\n' > "$w/target/release/plain"
+  for bad in target/release/boneli-shim "$w/target/release/plain" "$w/target/release/no-such" "$w/target/a b" "$w/target/a,b"; do
+    run env FLOOR_WORK="$w/work" sh "$vm" shim "$bad"
+    want_rc 2 || return 1
+  done
+  run env FLOOR_WORK="$w/work" sh "$vm" shim "$w/target/release/boneli-shim" "$w/target/release/boneli-shim"
+  want_rc 2 || return 1
+  # copy: the executables and the block are there, the shim is not.
+  rm -f "$w/work/shim"
+  printf '%s\n' "$w/target/release/boneli-shim" > "$w/work/exes"
+  printf 'true\n' > "$w/work/host-setup.sh"
+  run env PATH="$fakes:$PATH" FLOOR_WORK="$w/work" sh "$vm" copy "$w/target"
+  want_rc 2 || return 1
+  has "$err" "run shim first" || return 1
+  # floor.yml records the static build and hands it to the guest.
+  # shellcheck disable=SC2016 # literal lines of the workflow
+  has "$root/.github/workflows/floor.yml" 'sh tools/floor-vm.sh shim "$GITHUB_WORKSPACE/target/$SHIM_TARGET/release/boneli-shim"' || return 1
+  # shellcheck disable=SC2016 # a literal line of the workflow
+  has "$root/.github/workflows/floor.yml" '"FLOOR_SHIM=$(cat "$FLOOR_WORK/shim")"'
 }
 
 test_count_parse() {
@@ -148,7 +182,7 @@ unprepared_runs_exactly_one_test() {
   unprep() {
     printf '#!/bin/sh\nprintf "test result: %s; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n"\nexit %s\n' "$1" "$2" > "$tmp/unprep/integ"
     chmod +x "$tmp/unprep/integ"
-    run env FLOOR_EXES="/bin/true,$tmp/unprep/integ,/bin/sh" FLOOR_EXPECT_MISSING=cgroup-not-delegated sh "$guest" unprepared
+    run env FLOOR_EXES="/bin/true,$tmp/unprep/integ,/bin/sh,/bin/ls" FLOOR_EXPECT_MISSING=cgroup-not-delegated sh "$guest" unprepared
   }
   unprep 'ok. 1 passed' 0
   want_rc 0 || return 1
@@ -191,43 +225,49 @@ modules_are_loaded() {
 }
 
 # The `tests` step as a whole: systemd-run runs what follows its options,
-# the three executables print what they are told.
+# the four executables print what they are told.
 host_tests_end_to_end() {
   mkdir -p "$tmp/ht"
   # shellcheck disable=SC2016 # the stub's own variables
   fake systemd-run 'while [ "$1" != env ]; do shift; done; exec "$@"'
   exe() {
     # shellcheck disable=SC2016 # the stub's own variables
-    printf '#!/bin/sh\necho "ran %s $* refused=$BONELI_SANDBOX_LINUX_EXPECT_REFUSED"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
+    printf '#!/bin/sh\necho "ran %s $* refused=$BONELI_SANDBOX_LINUX_EXPECT_REFUSED shim=$BONELI_SHIM_BINARY"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
     chmod +x "$tmp/ht/$1"
   }
   ok() { printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1s' "$1"; }
   ht() {
-    run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter" \
-      FLOOR_COUNTS="${counts:-3,5,7}" FLOOR_HOST_GAPS=syslog FLOOR_EXPECT_REFUSED=binfmt-interpreter \
-      sh "$guest" tests
+    run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter,$tmp/ht/shim" \
+      FLOOR_COUNTS="${counts:-3,5,7,9}" FLOOR_HOST_GAPS=syslog FLOOR_EXPECT_REFUSED=binfmt-interpreter \
+      FLOOR_SHIM="${shim-$tmp/ht/static}" sh "$guest" tests
   }
   good() {
     exe unit "$(ok 3)" 0
     exe integ "$(ok 5)" 0
     exe adapter "$(ok 7)" 0
+    exe shim "$(ok 9)" 0
   }
+  printf '#!/bin/sh\n' > "$tmp/ht/static"
+  chmod +x "$tmp/ht/static"
   good
   ht
   want_rc 0 || return 1
   has "$out" "ran unit --ignored" || return 1
   has "$out" "ran integ --ignored" || return 1
-  has "$out" "ran adapter --ignored refused=binfmt-interpreter" || return 1
+  has "$out" "ran adapter --ignored refused=binfmt-interpreter shim=$tmp/ht/static" || return 1
+  has "$out" "ran shim --ignored refused=binfmt-interpreter shim=$tmp/ht/static" || return 1
   has "$out" "floor-guest: $tmp/ht/unit: 3 of 3 host tests passed" || return 1
   has "$out" "floor-guest: $tmp/ht/integ: 5 of 5 host tests passed" || return 1
   has "$out" "floor-guest: $tmp/ht/adapter: 7 of 7 host tests passed" || return 1
+  has "$out" "floor-guest: $tmp/ht/shim: 9 of 9 host tests passed" || return 1
   # Each executable on its own: a failing exit code, a failed test with
   # exit code 0, a missing summary, too few and too many tests.
-  for which in unit integ adapter; do
+  for which in unit integ adapter shim; do
     case $which in
       unit) n=3 ;;
       integ) n=5 ;;
-      *) n=7 ;;
+      adapter) n=7 ;;
+      *) n=9 ;;
     esac
     for bad in exit failed none few many; do
       good
@@ -243,15 +283,26 @@ host_tests_end_to_end() {
       hasnt "$out" "ht/$which: $n of $n host tests passed" || return 1
     done
   done
-  # Two executables or two counts are refused.
+  # Three executables, five, three counts, or no shim are refused.
   good
-  run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ" FLOOR_COUNTS=3,5 \
-    FLOOR_HOST_GAPS=syslog sh "$guest" tests
+  run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter" FLOOR_COUNTS=3,5,7 \
+    FLOOR_HOST_GAPS=syslog FLOOR_SHIM="$tmp/ht/static" sh "$guest" tests
   want_rc 2 || return 1
-  counts=3,5
+  run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter,$tmp/ht/shim,$tmp/ht/unit" \
+    FLOOR_COUNTS=3,5,7,9,3 FLOOR_HOST_GAPS=syslog FLOOR_SHIM="$tmp/ht/static" sh "$guest" tests
+  want_rc 2 || return 1
+  run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter,$tmp/ht/unit" \
+    FLOOR_COUNTS=3,5,7,3 FLOOR_HOST_GAPS=syslog FLOOR_SHIM="$tmp/ht/static" sh "$guest" tests
+  want_rc 2 || return 1
+  counts=3,5,7
   ht
   counts=""
   want_rc 2 || return 1
+  for shim in "" "$tmp/ht/no-such"; do
+    ht
+    want_rc 2 || return 1
+  done
+  unset shim
   # A scope that does not start.
   good
   fake systemd-run 'exit 1'
@@ -889,7 +940,7 @@ bpfilter_state() {
     [ "$rc" != 0 ] || fail_msg "modules.builtin accepted: $f" || return 1
   done
   # Only `absent` is accepted, before anything runs.
-  run env FLOOR_EXES=/bin/true,/bin/sh,/bin/ls FLOOR_BPFILTER=present sh "$guest" bpfilter-check
+  run env FLOOR_EXES=/bin/true,/bin/sh,/bin/ls,/bin/cat FLOOR_BPFILTER=present sh "$guest" bpfilter-check
   want_rc 2 || return 1
   has "$err" "FLOOR_BPFILTER must be absent"
 }
@@ -909,7 +960,7 @@ bpfilter_check_end_to_end() {
     fake sudo 'echo "[    0.0] Linux version 6.1-x"'
   }
   bf() {
-    run env PATH="$fakes:$PATH" FLOOR_ROOT="$b/root" FLOOR_EXES="/bin/true,$b/integ,/bin/sh" FLOOR_BPFILTER=absent \
+    run env PATH="$fakes:$PATH" FLOOR_ROOT="$b/root" FLOOR_EXES="/bin/true,$b/integ,/bin/sh,/bin/ls" FLOOR_BPFILTER=absent \
       sh "$guest" bpfilter-check
   }
   fresh
@@ -964,7 +1015,8 @@ bpfilter_call_errno() {
   [ "$rc" != 0 ] || fail_msg "no answer accepted"
 }
 
-check three_test_executables
+check four_test_executables
+check shim_binary_recorded
 check test_count_parse
 check both_records_exit_codes
 check unprepared_runs_exactly_one_test

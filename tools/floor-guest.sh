@@ -7,12 +7,13 @@
 #   features         Host features, plus the facts of the floor kernel
 #   unprepared       probe::reports_expected_missing before the host is prepared
 #   prepare          the host-setup block, as users run it
-#   tests            the three executables' host tests in one delegated scope
+#   tests            the four executables' host tests in one delegated scope
 #   bpfilter-check   the kernel has no bpfilter, and the unfiltered call shows it
 #
 # Inputs from the environment: FLOOR_EXES (boneli-sys's unit and
-# integration test executables and boneli-sandbox-linux's unit tests,
-# comma-separated), FLOOR_COUNTS (their host test counts),
+# integration test executables, boneli-sandbox-linux's unit tests and
+# boneli-shim's host tests, comma-separated), FLOOR_COUNTS (their host
+# test counts), FLOOR_SHIM (the static shim, for the tests step),
 # FLOOR_EXPECT_MISSING, FLOOR_HOST_GAPS, FLOOR_EXPECT_REFUSED (optional,
 # empty when unset), FLOOR_TARGET_DIR, FLOOR_BPFILTER, FLOOR_MODULES.
 # Exits 2 on a refused input or a failed check, else with the failing
@@ -120,13 +121,20 @@ exes() {
   unit=${FLOOR_EXES%%,*}
   exes_rest=${FLOOR_EXES#*,}
   integ=${exes_rest%%,*}
-  adapter=${exes_rest#*,}
-  case $adapter in
-    *,*) refuse "FLOOR_EXES must name three executables" ;;
+  exes_rest=${exes_rest#*,}
+  adapter=${exes_rest%%,*}
+  shim_tests=${exes_rest#*,}
+  case $exes_rest in
+    *,*) ;;
+    *) refuse "FLOOR_EXES must name four executables" ;;
   esac
-  [ -x "$unit" ] && [ -x "$integ" ] && [ -x "$adapter" ] && [ "$unit" != "$integ" ] &&
-    [ "$integ" != "$adapter" ] && [ "$unit" != "$adapter" ] ||
-    refuse "FLOOR_EXES must name three executables"
+  case $shim_tests in
+    *,*) refuse "FLOOR_EXES must name four executables" ;;
+  esac
+  [ -x "$unit" ] && [ -x "$integ" ] && [ -x "$adapter" ] && [ -x "$shim_tests" ] ||
+    refuse "FLOOR_EXES must name four executables"
+  [ "$(printf '%s\n' "$unit" "$integ" "$adapter" "$shim_tests" | sort -u | wc -l)" = 4 ] ||
+    refuse "FLOOR_EXES must name four executables"
 }
 
 step_features() {
@@ -175,18 +183,20 @@ step_prepare() {
 step_tests() {
   exes
   need FLOOR_COUNTS
-  [ "$(printf '%s\n' "$FLOOR_COUNTS" | awk -F, '{ print NF }')" = 3 ] ||
-    refuse "FLOOR_COUNTS must hold three counts"
+  [ "$(printf '%s\n' "$FLOOR_COUNTS" | awk -F, '{ print NF }')" = 4 ] ||
+    refuse "FLOOR_COUNTS must hold four counts"
   need FLOOR_HOST_GAPS
+  need FLOOR_SHIM
+  [ -x "$FLOOR_SHIM" ] || refuse "FLOOR_SHIM is not an executable: $FLOOR_SHIM"
   out=$(mktemp -d)
   rc=0
   XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
     env BONELI_SYS_TEST_CGROUP=self BONELI_SYS_HOST_GAPS="$FLOOR_HOST_GAPS" \
-    BONELI_SANDBOX_LINUX_EXPECT_REFUSED="${FLOOR_EXPECT_REFUSED-}" \
-    sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" "$adapter" < /dev/null || rc=$?
+    BONELI_SANDBOX_LINUX_EXPECT_REFUSED="${FLOOR_EXPECT_REFUSED-}" BONELI_SHIM_BINARY="$FLOOR_SHIM" \
+    sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" "$adapter" "$shim_tests" < /dev/null || rc=$?
   [ "$rc" = 0 ] || refuse "the delegated scope failed ($rc)"
   n=1
-  for exe in "$unit" "$integ" "$adapter"; do
+  for exe in "$unit" "$integ" "$adapter" "$shim_tests"; do
     want=$(printf '%s\n' "$FLOOR_COUNTS" | cut -d, -f"$n")
     code=$(cat "$out/$n.rc")
     [ "$code" = 0 ] || { echo "floor-guest: $exe exited $code" >&2; rc=1; }

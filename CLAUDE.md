@@ -185,7 +185,8 @@ binary's `.init_array` before libtest starts, on `BONELI_SYS_PROBE=init-*`.
 **The kernel floor** (ADR-045): `.github/workflows/floor.yml` boots Debian
 12's generic cloud image (Linux 6.1) under QEMU with KVM, prepares it with
 the host-setup block below (step 4 included) and runs every host test of
-boneli-sys's two executables and of the adapter's one inside; it runs on PRs and main pushes that touch its inputs, every Monday
+boneli-sys's two executables, of the adapter's one and of the shim's one
+(on the static musl shim) inside; it runs on PRs and main pushes that touch its inputs, every Monday
 and on dispatch, and is not a required check. Its pins, gap list and
 expected-missing set are matrix literals in the workflow.
 `tools/floor-vm.sh` runs the plumbing on any x86_64 host with KVM (inputs:
@@ -250,6 +251,31 @@ systemd-run --user --scope -q -p Delegate=yes \
 The kernel-floor leg (`floor.yml`) runs this crate's host tests in its 6.1
 guest too.
 
+### Host tests (boneli-shim)
+
+The shim's host tests (`tests/boneli_shim_tests/`, ADR-050) run it in
+pods of the real adapter, built as the adapter's own host tests build
+theirs, and on `boneli_sys::spawn` for what a pod cannot have (a host file
+as stdin, a writable bind), each case next to the same program without
+the shim. They need the same host and the same `BONELI_SYS_TEST_CGROUP`
+as boneli-sys's, and `sh` and `perl` in `/usr/bin`. They run the binary
+named by `BONELI_SHIM_BINARY` (a relative path is taken from the
+workspace root), else cargo's build of the crate's binary, and print
+which one and whether it is static; `binary::shim_binary_is_static`
+fails, naming the variable, when it is unset. CI builds the static musl
+binary on each `sandbox` leg and on the floor leg and runs the suite on
+it. The relay's tests (`relay::tests`) and the argument, exit-code,
+mountinfo, rule and descriptor tables are unit tests on real sockets and
+run in every `cargo test`.
+
+```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  cargo test -p boneli-shim --test boneli_shim_tests -- --ignored
+```
+
 ### Host tests (boneli-oci)
 
 `boneli-oci`'s host and network tests live in one target,
@@ -299,13 +325,16 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
 
 1. **AppArmor** (only where `kernel.apparmor_restrict_unprivileged_userns`
    is 1): a profile that allows user namespaces for the test binaries of
-   `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux` and for the pod
-   acceptance of `boneli-acceptance` only,
+   `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux`, for the pod
+   acceptance of `boneli-acceptance` and for the host tests of
+   `boneli-shim` only,
    `boneli_{sys,oci,sandbox_linux,acceptance_sandbox}-<hash>` and
-   `boneli_{sys,oci}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
+   `boneli_{sys,oci,shim}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
    (cargo before 1.100) or
-   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance}/<hash>/out/`
-   (cargo 1.100's build directory layout). Everything else on the host keeps
+   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance,shim}/<hash>/out/`
+   (cargo 1.100's build directory layout). The shim binary itself
+   (`boneli_shim-<hash>`) is not matched: it runs inside the sandboxes
+   those tests create. Everything else on the host keeps
    the restriction; what the test binaries exec inherits the profile. Undo: `sudo apparmor_parser -R
    /etc/apparmor.d/boneli-sys-tests && sudo rm
    /etc/apparmor.d/boneli-sys-tests`. Builds with `--target <triple>` sit
@@ -359,12 +388,12 @@ check_target_dir() {
 check_target_dir "$TARGET_DIR"
 TARGET_DIR=$(realpath -e -- "$TARGET_DIR")
 check_target_dir "$TARGET_DIR"
-# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux and the pod acceptance only.
+# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux, the pod acceptance and the shim host tests only.
 if [ "${APPARMOR_USERNS:-$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)}" = 1 ]; then
   sudo tee /etc/apparmor.d/boneli-sys-tests >/dev/null <<EOF
 abi <abi/4.0>,
 include <tunables/global>
-profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox}-[0-9a-f]* flags=(unconfined) {
+profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,shim_tests}-[0-9a-f]* flags=(unconfined) {
   userns,
 }
 EOF

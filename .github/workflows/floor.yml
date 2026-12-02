@@ -6,8 +6,9 @@ name: floor
 # own 7.0 kernels; this workflow boots Debian 12's generic cloud image,
 # whose kernel is Debian's build of 6.1, under QEMU with KVM, prepares the
 # guest with the host-setup block of CLAUDE.md as users run it (step 4
-# included), and runs the two boneli-sys test executables and the
-# adapter's with --ignored inside. The image is pinned by the SHA-512 Debian publishes; its kernel
+# included), and runs the two boneli-sys test executables, the
+# adapter's and the shim's (on the static musl shim, #9, ADR-050) with
+# --ignored inside. The image is pinned by the SHA-512 Debian publishes; its kernel
 # files are checked on every run against Debian's signed archive, read
 # from the image without booting it. The tests are built on the runner
 # (glibc 2.35) and copied in: the guest has no compiler and no network.
@@ -29,6 +30,8 @@ on:
       - crates/boneli-domain/**
       - crates/boneli-workspace/**
       - crates/boneli-private-dir/**
+      # The shim, run in the adapter's pods (ADR-050).
+      - crates/boneli-shim/**
       - Cargo.toml
       - Cargo.lock
       # The host-setup block.
@@ -49,6 +52,7 @@ on:
       - crates/boneli-domain/**
       - crates/boneli-workspace/**
       - crates/boneli-private-dir/**
+      - crates/boneli-shim/**
       - Cargo.toml
       - Cargo.lock
       - CLAUDE.md
@@ -148,9 +152,13 @@ jobs:
       FLOOR_EXPECT_MISSING: ${{ matrix.expect-missing }}
       FLOOR_HOST_GAPS: ${{ matrix.host-gaps }}
       FLOOR_EXPECT_REFUSED: ${{ matrix.expect-refused }}
+      # The target the shim is built for (ADR-050, D8).
+      SHIM_TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       # The tooling's own cases, offline. The grep makes sure the suite ran
       # to its end.
       - name: Floor tooling
@@ -201,8 +209,12 @@ jobs:
         run: sh tools/floor-vm.sh verify-kernel
       - name: Build the host tests
         run: |
-          cargo test -p boneli-sys -p boneli-sandbox-linux --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
+          cargo test -p boneli-sys -p boneli-sandbox-linux -p boneli-shim --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
           sh tools/floor-vm.sh executables "$RUNNER_TEMP/cargo.json"
+          # The shim as it ships, static for musl (ADR-050, D8); the guest
+          # runs the shim's host tests on it.
+          cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+          sh tools/floor-vm.sh shim "$GITHUB_WORKSPACE/target/$SHIM_TARGET/release/boneli-shim"
           sh tools/floor-vm.sh glibc-check
           sh tools/floor-vm.sh count
       # The block users run, as ci.yml's sandbox job extracts it.
@@ -237,8 +249,8 @@ jobs:
           out="$RUNNER_TEMP/host-tests.out"
           sh tools/floor-vm.sh run tests "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
             "FLOOR_COUNTS=$(cat "$FLOOR_WORK/counts")" "FLOOR_HOST_GAPS=$FLOOR_HOST_GAPS" \
-            "FLOOR_EXPECT_REFUSED=$FLOOR_EXPECT_REFUSED" 2>&1 | tee "$out"
-          # All three executables ran, every test of the runner's own count:
+            "FLOOR_EXPECT_REFUSED=$FLOOR_EXPECT_REFUSED" "FLOOR_SHIM=$(cat "$FLOOR_WORK/shim")" 2>&1 | tee "$out"
+          # All four executables ran, every test of the runner's own count:
           # the step is not green because a script's exit code was lost.
           n=1
           while IFS= read -r exe; do
@@ -246,7 +258,7 @@ jobs:
             grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"
             n=$((n + 1))
           done < "$FLOOR_WORK/exes"
-          test "$n" = 4
+          test "$n" = 5
       - name: bpfilter on the floor kernel
         run: |
           sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \
