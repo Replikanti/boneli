@@ -66,6 +66,58 @@ fn pod_seal_round_trips() {
     assert_eq!(host.layer_dirs(), 0);
 }
 
+/// The bytes of the run's own cgroup that wait to be written: its
+/// `file_dirty` and `file_writeback`. The seal's copy is the runner's
+/// write, so its page cache is charged here.
+fn unwritten() -> u64 {
+    let stat = fs::read_to_string(own_cgroup().join("memory.stat")).expect("memory.stat");
+    ["file_dirty ", "file_writeback "]
+        .iter()
+        .map(|key| {
+            stat.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key}line"))
+                .parse::<u64>()
+                .expect("a number")
+        })
+        .sum()
+}
+
+/// A sealed layer is on disk before any pod can mount it (ADR-046 D6, a
+/// requirement on #8): the runner syncs its file system itself, outside
+/// every sandbox's cgroup, so that an `fsync` in a pod never commits the
+/// layer's nodes in a task under the pod's CPU limit. Without the sync most
+/// of the 128 MiB copy is still dirty here when `seal` returns (all of it,
+/// 134,332,416 bytes, on the dev host's btrfs, measured), with it none.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn sealed_layers_are_durable() {
+    // Alone: no other pod's seal may write in the run's cgroup meanwhile.
+    let _runs = exclusive();
+    let host = Host::new("durable");
+    let mut spec = prepare();
+    spec.limits.workspace_bytes = 160 << 20;
+    let id = host.pod(&spec);
+    host.sh(&id, "mkdir deps && head -c 134217728 /dev/zero > deps/big");
+    let layer = host
+        .adapter
+        .seal(&id, &[path("deps")])
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+    let left = unwritten();
+    report(&format!(
+        "sealed_layers_are_durable: {left} bytes of the run's page cache unwritten after a seal of 128 MiB"
+    ));
+    assert!(left < 16 << 20, "{left} bytes are not on disk yet");
+    host.adapter.destroy(&id).expect("destroy");
+    let id = host.pod(&with_layers(&[&layer]));
+    assert_eq!(
+        host.sh(&id, "wc -c < deps/big").trim(),
+        (128 << 20).to_string()
+    );
+    host.adapter.destroy(&id).expect("destroy");
+    host.adapter.release(&layer).expect("release");
+}
+
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn dependencies_are_read_only() {

@@ -181,8 +181,8 @@ their reason outside libtest's capture on every run.
 
 **The kernel floor** (ADR-045): `.github/workflows/floor.yml` boots Debian
 12's generic cloud image (Linux 6.1) under QEMU with KVM, prepares it with
-the host-setup block below and runs every host test of both executables
-inside; it runs on PRs and main pushes that touch its inputs, every Monday
+the host-setup block below (step 4 included) and runs every host test of
+boneli-sys's two executables and of the adapter's one inside; it runs on PRs and main pushes that touch its inputs, every Monday
 and on dispatch, and is not a required check. Its pins, gap list and
 expected-missing set are matrix literals in the workflow.
 `tools/floor-vm.sh` runs the plumbing on any x86_64 host with KVM (inputs:
@@ -204,7 +204,9 @@ listed gap is fixed, not listed. To refresh the pin:
 ### Host tests (boneli-sandbox-linux)
 
 The adapter's host tests (`src/host/`, ADR-042) run pods, with the same
-host needs and the same `BONELI_SYS_TEST_CGROUP` as boneli-sys's. They are
+host needs and the same `BONELI_SYS_TEST_CGROUP` as boneli-sys's. What a
+production host needs, the preflight's overrides and the runner's
+resources are in the operator guide, `docs/sandbox-linux.md`. They are
 unit tests: the faults they inject (a lost supervisor, a freeze without
 time) exist only under `cfg(test)`. A container's root is the host's `/usr`
 as a read-only layer, so a pod of these tests binds nothing of the host,
@@ -215,9 +217,17 @@ makes the calls a program without threads must make itself). The run sets
 ```sh
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_SANDBOX_LINUX_EXPECT_REFUSED=module-autoload,supplementary-groups \
   cargo test -p boneli-sandbox-linux -- --ignored
 ```
 
+- `BONELI_SANDBOX_LINUX_EXPECT_REFUSED`: the host preflight's checks
+  (ADR-042 D9: `features`, `nsdelegate`, `module-autoload`,
+  `supplementary-groups`, `binfmt-interpreter`) this host refuses without
+  overrides, exactly; unset or empty, none. `preflight_matches_this_host`
+  checks it; the command above has the dev host's value, and CI sets it
+  per leg in `ci.yml` and `floor.yml`. Every other host test overrides
+  the last three (`HostOverrides`), so it runs on hosts that fail them.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
   real adapter; its `wall-limit` runs a command of 20 s to its end.
 - `adapter_timing_report` prints the times ADR-042 D8's hang bounds come
@@ -227,7 +237,11 @@ systemd-run --user --scope -q -p Delegate=yes \
   bounds or what they bound changes.
 - `export_skips_dependency_mounts` (the tree reader, D5) runs itself again
   under `unshare -Urm`; the rest of the reader's tests need no host and run
-  in every `cargo test`.
+  in every `cargo test`, and so do the preflight's fixtures
+  (`preflight::tests`).
+
+The kernel-floor leg (`floor.yml`) runs this crate's host tests in its 6.1
+guest too.
 
 ### Host tests (boneli-oci)
 
@@ -278,11 +292,12 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
 
 1. **AppArmor** (only where `kernel.apparmor_restrict_unprivileged_userns`
    is 1): a profile that allows user namespaces for the test binaries of
-   `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux` only,
-   `boneli_{sys,oci,sandbox_linux}-<hash>` and
+   `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux` and for the pod
+   acceptance of `boneli-acceptance` only,
+   `boneli_{sys,oci,sandbox_linux,acceptance_sandbox}-<hash>` and
    `boneli_{sys,oci}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
    (cargo before 1.100) or
-   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux}/<hash>/out/`
+   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance}/<hash>/out/`
    (cargo 1.100's build directory layout). Everything else on the host keeps
    the restriction; what the test binaries exec inherits the profile. Undo: `sudo apparmor_parser -R
    /etc/apparmor.d/boneli-sys-tests && sudo rm
@@ -302,6 +317,14 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
    `systemd/private`, which `systemd-run --user --scope` connects to;
    hosts without `dbus-user-session` never get the D-Bus `bus` socket
    (30 s is a hang bound, not a target). Undo: `sudo loginctl disable-linger "$RUN_USER"`.
+4. **Module autoload** (opt-in, `MODPROBE_INSTALL=1`; CI sets it): an
+   `install <module> /bin/false` line in
+   `/etc/modprobe.d/boneli-sandbox.conf` for every tc classifier and
+   binfmt handler module of the running kernel, the modules the
+   preflight of `LinuxSandbox` checks (ADR-042 D9; ADR-007 D2, residual
+   risks 3 and 4). It changes what the host can load, so it is not run by
+   default: the dev host keeps its modules (#8 STOP 1), and its host tests
+   override the check. Undo: `sudo rm /etc/modprobe.d/boneli-sandbox.conf`.
 
 The checks on `TARGET_DIR` keep AppArmor glob and quoting characters out
 of the profile (the path must match `[A-Za-z0-9._/-]`, before and after
@@ -314,7 +337,9 @@ the block against a fake `sudo`.
 ```sh
 # Inputs: TARGET_DIR (cargo's target dir), RUN_USER (who runs the tests),
 # ENABLE_LINGER=1 on hosts without a login session (CI, servers);
-# APPARMOR_USERNS=1 or 0 overrides the sysctl check of step 1.
+# APPARMOR_USERNS=1 or 0 overrides the sysctl check of step 1;
+# MODPROBE_INSTALL=1 runs step 4, MODULES_DIR (default: the running
+# kernel's /lib/modules directory) is where it reads the module lists.
 set -eu
 export LC_ALL=C
 check_target_dir() {
@@ -325,12 +350,12 @@ check_target_dir() {
 check_target_dir "$TARGET_DIR"
 TARGET_DIR=$(realpath -e -- "$TARGET_DIR")
 check_target_dir "$TARGET_DIR"
-# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci and boneli-sandbox-linux only.
+# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux and the pod acceptance only.
 if [ "${APPARMOR_USERNS:-$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)}" = 1 ]; then
   sudo tee /etc/apparmor.d/boneli-sys-tests >/dev/null <<EOF
 abi <abi/4.0>,
 include <tunables/global>
-profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux}-[0-9a-f]* flags=(unconfined) {
+profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox}-[0-9a-f]* flags=(unconfined) {
   userns,
 }
 EOF
@@ -348,6 +373,16 @@ if [ "${ENABLE_LINGER:-0}" = 1 ]; then
     i=$((i + 1)); [ "$i" -le 30 ] || { echo "host-setup: no user manager socket after 30 s" >&2; exit 1; }; sleep 1
   done
 fi
+# 4. Opt-in (MODPROBE_INSTALL=1): keep this kernel's tc classifier and binfmt handler modules out (ADR-042 D9).
+if [ "${MODPROBE_INSTALL:-0}" = 1 ]; then
+  modules_dir=${MODULES_DIR:-/lib/modules/$(uname -r)}
+  if [ -d "$modules_dir" ]; then
+    [ -r "$modules_dir/modules.alias" ] && [ -r "$modules_dir/modules.dep" ] || { echo "host-setup: no module lists in $modules_dir" >&2; exit 1; }
+    { awk '$1 == "alias" && ($2 ~ /^net[-_]cls[-_]/ || $2 ~ /^binfmt[-_]/) { print $3 }' "$modules_dir/modules.alias"
+      awk -F: '$1 ~ /net\/sched\/cls_/ { n = split($1, p, "/"); sub(/\.ko.*$/, "", p[n]); print p[n] }' "$modules_dir/modules.dep"
+    } | tr - _ | sort -u | sed 's|.*|install & /bin/false|' | sudo tee /etc/modprobe.d/boneli-sandbox.conf >/dev/null
+  fi
+fi
 ```
 <!-- host-setup:end -->
 
@@ -362,6 +397,25 @@ credential path merges, and fails, naming the variable, when one of the
 
 ```sh
 cargo test -p boneli-acceptance --test github -- --ignored --nocapture
+```
+
+### Live test (the real-image pod)
+
+`boneli-acceptance`'s `tests/sandbox.rs` (target
+`boneli_acceptance_sandbox`) pulls `node:22` and `postgres:17` from Docker
+Hub with `boneli-oci` and runs them as one pod of `boneli-sandbox-linux`:
+PostgreSQL as a service with its data and socket under `/tmp`, node
+connecting to it on 127.0.0.1:5432, `localhost` resolving inside, no
+address outside loopback, every record of refused calls printed, and a
+second store's trim that keeps the pod's layers (ADR-042). It needs the
+network and a prepared host, as the host tests above, and runs in the
+weekly `oci-acceptance` workflow on both architectures; run it by hand
+before a change to the adapter or to the image store's leases merges.
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 ```
 
 ### Interop and live test (boneli-https)

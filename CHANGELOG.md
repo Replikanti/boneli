@@ -1233,6 +1233,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reported override `allow_runner_swap`. Host tests run the port's
   contract suite on it, and CI runs them on both architectures; the
   host-setup AppArmor profile covers the crate's test binary.
+- `boneli-sandbox-linux` (part 7 of #8, ADR-042 D9, now accepted): a host
+  preflight in `LinuxSandbox::new` and before every `create`:
+  `boneli-sys`'s probe, `nsdelegate` of the cgroup2 mount, module autoload
+  (every tc classifier and binfmt handler module of the running kernel kept
+  out by an `install` line, read as kmod reads its configuration, or
+  `kernel.modules_disabled`), supplementary groups and binfmt_misc entries
+  with `F` whose interpreter a sandbox could change. The last three have
+  the reported overrides `allow_module_autoload`,
+  `allow_supplementary_groups` and `allow_binfmt_interpreters`;
+  `LinuxSandbox::overridden` now returns the last preflight's findings. A
+  sealed layer is synced (`syncfs`) before `seal` returns. The operator
+  guide is `docs/sandbox-linux.md`. `boneli_sys::Features::nsdelegate`
+  checks a given mountinfo text.
+- `boneli-acceptance`: `pod_of_node_and_postgres` (target
+  `boneli_acceptance_sandbox`) runs `node:22` and `postgres:17` from Docker
+  Hub as one pod through the adapter's `Rootfs` seam over `boneli-oci`, in
+  the weekly `oci-acceptance` workflow on both architectures.
+- The host-setup block of `CLAUDE.md` has an opt-in step 4
+  (`MODPROBE_INSTALL=1`) that writes the `install` lines for the running
+  kernel's classifier and binfmt modules; CI sets it, and its AppArmor
+  profile covers the acceptance pod's binary.
 
 ### Changed
 
@@ -1243,6 +1264,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kernel files are checked against Debian's signed archive on every run.
   New: `tools/floor-vm.sh`, `tools/floor-guest.sh`, `tools/test-floor.sh`
   and `tools/host-features.sh`, which ci.yml's `sandbox` job runs too.
+- The kernel-floor leg also runs the host tests of `boneli-sandbox-linux`
+  (#8): three executables instead of two, and step 4 of the host-setup
+  block in the guest. `tools/host-features.sh` prints what the adapter's
+  preflight reads.
   What 6.1 showed: the host-setup block waits for the user manager's
   `systemd/private` socket, since a host without `dbus-user-session` never
   gets the D-Bus one; the host tests' `bpf` form is a map lookup on a bad

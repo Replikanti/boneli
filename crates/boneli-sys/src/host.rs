@@ -520,6 +520,16 @@ impl Features {
     pub fn require() -> Result<()> {
         Features::probe().map_err(Error::HostUnsupported)
     }
+
+    /// The `nsdelegate` part of [`Features::probe`] over a mountinfo text
+    /// the caller read: [`Missing::CgroupNsdelegate`] unless the last
+    /// cgroup2 mount at `/sys/fs/cgroup` has `nsdelegate`. Pure, so that a
+    /// caller can check it again before each sandbox it starts, against a
+    /// remount while it runs, and test that on a fixture (ADR-042, D9).
+    pub fn nsdelegate(mountinfo: &[u8]) -> std::result::Result<(), Missing> {
+        crate::cgroup::cgroup2_nsdelegate(mountinfo)
+            .map_err(|options| Missing::CgroupNsdelegate { options })
+    }
 }
 
 /// Both probe children, each on its own so that one missing feature does
@@ -855,11 +865,13 @@ fn probe_cgroup() -> Vec<Missing> {
     }
     let mut missing = Vec::new();
     let nsdelegate = match std::fs::read("/proc/self/mountinfo") {
-        Ok(text) => crate::cgroup::cgroup2_nsdelegate(&text),
-        Err(e) => Err(format!("/proc/self/mountinfo unreadable: {e}")),
+        Ok(text) => Features::nsdelegate(&text),
+        Err(e) => Err(Missing::CgroupNsdelegate {
+            options: format!("/proc/self/mountinfo unreadable: {e}"),
+        }),
     };
-    if let Err(options) = nsdelegate {
-        missing.push(Missing::CgroupNsdelegate { options });
+    if let Err(gap) = nsdelegate {
+        missing.push(gap);
     }
     let dir = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -1872,6 +1884,25 @@ mod tests {
         }
         dir.write("cgroup.controllers", controllers.as_bytes());
         dir
+    }
+
+    /// The public form of the check names the probe id and the options
+    /// it found, as the probe does (ADR-042, D9).
+    #[test]
+    fn nsdelegate_over_a_given_mountinfo() {
+        let with: &[u8] = b"30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        assert_eq!(Features::nsdelegate(with), Ok(()));
+        let without: &[u8] =
+            b"30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,memory_recursiveprot\n";
+        let gap = Features::nsdelegate(without).expect_err("no nsdelegate");
+        assert_eq!(gap.id(), MissingId::CgroupNsdelegate);
+        assert_eq!(
+            gap,
+            Missing::CgroupNsdelegate {
+                options: "rw,memory_recursiveprot".to_string()
+            }
+        );
+        assert!(Features::nsdelegate(b"").is_err());
     }
 
     #[test]

@@ -44,3 +44,5 @@ boneli-private-dir = { path = "crates/boneli-private-dir" }
 boneli-sigstore = { path = "crates/boneli-sigstore" }
 boneli-tuf = { path = "crates/boneli-tuf" }
 boneli-workspace = { path = "crates/boneli-workspace" }
+boneli-oci = { path = "crates/boneli-oci" }
+boneli-sandbox-linux = { path = "crates/boneli-sandbox-linux" }

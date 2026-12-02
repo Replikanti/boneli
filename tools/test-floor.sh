@@ -96,12 +96,14 @@ hex() {
 
 # --- executables, counts, glibc ------------------------------------------------
 
-two_test_executables() {
-  # The real shape: unit tests, integration tests, the harness-less one.
-  accept test_executables "$fx/cargo-two.json" || return 1
-  printf 'boneli_sys /w/target/debug/deps/boneli_sys-1a\nboneli_sys_tests /w/target/debug/deps/boneli_sys_tests-2b\n' > "$tmp/want"
+three_test_executables() {
+  # The real shape: boneli-sys's unit tests, integration tests and the
+  # harness-less one, and the adapter's unit tests, in that order whatever
+  # order cargo reports them in.
+  accept test_executables "$fx/cargo-ok.json" || return 1
+  printf 'boneli_sys /w/target/debug/deps/boneli_sys-1a\nboneli_sys_tests /w/target/debug/deps/boneli_sys_tests-2b\nboneli_sandbox_linux /w/target/debug/deps/boneli_sandbox_linux-6f\n' > "$tmp/want"
   cmp -s "$out" "$tmp/want" || fail_msg "got: $(cat "$out")" || return 1
-  for f in cargo-none.json cargo-one.json cargo-three.json cargo-repeated.json; do
+  for f in cargo-none.json cargo-one.json cargo-three.json cargo-repeated.json cargo-no-adapter.json cargo-adapter-extra.json; do
     reject test_executables "$fx/$f" || return 1
   done
 }
@@ -146,7 +148,7 @@ unprepared_runs_exactly_one_test() {
   unprep() {
     printf '#!/bin/sh\nprintf "test result: %s; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n"\nexit %s\n' "$1" "$2" > "$tmp/unprep/integ"
     chmod +x "$tmp/unprep/integ"
-    run env FLOOR_EXES="/bin/true,$tmp/unprep/integ" FLOOR_EXPECT_MISSING=cgroup-not-delegated sh "$guest" unprepared
+    run env FLOOR_EXES="/bin/true,$tmp/unprep/integ,/bin/sh" FLOOR_EXPECT_MISSING=cgroup-not-delegated sh "$guest" unprepared
   }
   unprep 'ok. 1 passed' 0
   want_rc 0 || return 1
@@ -189,36 +191,46 @@ modules_are_loaded() {
 }
 
 # The `tests` step as a whole: systemd-run runs what follows its options,
-# the two executables print what they are told.
+# the three executables print what they are told.
 host_tests_end_to_end() {
   mkdir -p "$tmp/ht"
   # shellcheck disable=SC2016 # the stub's own variables
   fake systemd-run 'while [ "$1" != env ]; do shift; done; exec "$@"'
   exe() {
-    printf '#!/bin/sh\necho "ran %s $*"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
+    # shellcheck disable=SC2016 # the stub's own variables
+    printf '#!/bin/sh\necho "ran %s $* refused=$BONELI_SANDBOX_LINUX_EXPECT_REFUSED"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
     chmod +x "$tmp/ht/$1"
   }
   ok() { printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1s' "$1"; }
   ht() {
-    run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ" FLOOR_COUNTS=3,5 \
-      FLOOR_HOST_GAPS=syslog sh "$guest" tests
+    run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter" \
+      FLOOR_COUNTS="${counts:-3,5,7}" FLOOR_HOST_GAPS=syslog FLOOR_EXPECT_REFUSED=binfmt-interpreter \
+      sh "$guest" tests
   }
-  exe unit "$(ok 3)" 0
-  exe integ "$(ok 5)" 0
+  good() {
+    exe unit "$(ok 3)" 0
+    exe integ "$(ok 5)" 0
+    exe adapter "$(ok 7)" 0
+  }
+  good
   ht
   want_rc 0 || return 1
   has "$out" "ran unit --ignored" || return 1
   has "$out" "ran integ --ignored" || return 1
+  has "$out" "ran adapter --ignored refused=binfmt-interpreter" || return 1
   has "$out" "floor-guest: $tmp/ht/unit: 3 of 3 host tests passed" || return 1
   has "$out" "floor-guest: $tmp/ht/integ: 5 of 5 host tests passed" || return 1
+  has "$out" "floor-guest: $tmp/ht/adapter: 7 of 7 host tests passed" || return 1
   # Each executable on its own: a failing exit code, a failed test with
   # exit code 0, a missing summary, too few and too many tests.
-  for which in unit integ; do
-    n=3
-    [ "$which" = unit ] || n=5
+  for which in unit integ adapter; do
+    case $which in
+      unit) n=3 ;;
+      integ) n=5 ;;
+      *) n=7 ;;
+    esac
     for bad in exit failed none few many; do
-      exe unit "$(ok 3)" 0
-      exe integ "$(ok 5)" 0
+      good
       case $bad in
         exit) exe "$which" "$(ok "$n")" 101 ;;
         failed) exe "$which" "test result: FAILED. $((n - 1)) passed; 1 failed; 0 ignored; 0 measured; 7 filtered out" 0 ;;
@@ -231,15 +243,36 @@ host_tests_end_to_end() {
       hasnt "$out" "ht/$which: $n of $n host tests passed" || return 1
     done
   done
+  # Two executables or two counts are refused.
+  good
+  run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ" FLOOR_COUNTS=3,5 \
+    FLOOR_HOST_GAPS=syslog sh "$guest" tests
+  want_rc 2 || return 1
+  counts=3,5
+  ht
+  counts=""
+  want_rc 2 || return 1
   # A scope that does not start.
-  exe unit "$(ok 3)" 0
-  exe integ "$(ok 5)" 0
+  good
   fake systemd-run 'exit 1'
   ht
   [ "$rc" != 0 ] || fail_msg "a failed scope accepted" || return 1
-  # floor.yml asserts both lines again, from the runner's own counts.
+  # floor.yml asserts the lines again, from the runner's own counts.
   # shellcheck disable=SC2016 # a literal line of the workflow
   has "$root/.github/workflows/floor.yml" 'grep -qxF "floor-guest: $exe: $want of $want host tests passed" "$out"'
+}
+
+# The `prepare` step runs the host-setup block as users run it, with step 4
+# (MODPROBE_INSTALL=1): the adapter's preflight then refuses nothing in the
+# guest, which floor.yml's empty expect-refused asserts.
+prepare_runs_step_4() {
+  mkdir -p "$tmp/prep"
+  cp "$guest" "$tmp/prep/floor-guest.sh"
+  # shellcheck disable=SC2016 # the stub's own variables
+  printf 'echo "setup TARGET_DIR=$TARGET_DIR RUN_USER=$RUN_USER ENABLE_LINGER=$ENABLE_LINGER MODPROBE_INSTALL=${MODPROBE_INSTALL-unset}"\n' > "$tmp/prep/host-setup.sh"
+  run env FLOOR_TARGET_DIR=/w/target sh "$tmp/prep/floor-guest.sh" prepare
+  want_rc 0 || return 1
+  has "$out" "setup TARGET_DIR=/w/target RUN_USER=runner ENABLE_LINGER=1 MODPROBE_INSTALL=1"
 }
 
 # The `features` step: the results of its two assertions reach its exit.
@@ -856,7 +889,7 @@ bpfilter_state() {
     [ "$rc" != 0 ] || fail_msg "modules.builtin accepted: $f" || return 1
   done
   # Only `absent` is accepted, before anything runs.
-  run env FLOOR_EXES=/bin/true,/bin/sh FLOOR_BPFILTER=present sh "$guest" bpfilter-check
+  run env FLOOR_EXES=/bin/true,/bin/sh,/bin/ls FLOOR_BPFILTER=present sh "$guest" bpfilter-check
   want_rc 2 || return 1
   has "$err" "FLOOR_BPFILTER must be absent"
 }
@@ -876,7 +909,7 @@ bpfilter_check_end_to_end() {
     fake sudo 'echo "[    0.0] Linux version 6.1-x"'
   }
   bf() {
-    run env PATH="$fakes:$PATH" FLOOR_ROOT="$b/root" FLOOR_EXES="/bin/true,$b/integ" FLOOR_BPFILTER=absent \
+    run env PATH="$fakes:$PATH" FLOOR_ROOT="$b/root" FLOOR_EXES="/bin/true,$b/integ,/bin/sh" FLOOR_BPFILTER=absent \
       sh "$guest" bpfilter-check
   }
   fresh
@@ -931,12 +964,13 @@ bpfilter_call_errno() {
   [ "$rc" != 0 ] || fail_msg "no answer accepted"
 }
 
-check two_test_executables
+check three_test_executables
 check test_count_parse
 check both_records_exit_codes
 check unprepared_runs_exactly_one_test
 check modules_are_loaded
 check host_tests_end_to_end
+check prepare_runs_step_4
 check features_end_to_end
 check glibc_version_order
 check glibc_too_new_refused

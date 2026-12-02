@@ -17,12 +17,14 @@ use boneli_sys::Parent;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use crate::config::{
-    LinuxSandboxConfig, OpenError, Overridden, Rootfs, create_root, require_no_swap, runner_cgroup,
+    HostOverrides, LinuxSandboxConfig, OpenError, Overridden, Rootfs, create_root, require_no_swap,
+    runner_cgroup,
 };
 use crate::faults::Faults;
 use crate::layers::{Layers, conflict, inodes, remove};
 use crate::outcome::KILL_BOUND;
 use crate::pod::{Builder, Leftover, Parts, Pod, Torn, failed, lock};
+use crate::preflight::{self, Sources};
 use crate::tree::{self, Caps, Workspace};
 
 /// The `Sandbox` port on the Linux runtime: pods of containers in one
@@ -35,6 +37,9 @@ use crate::tree::{self, Caps, Workspace};
 /// or the kill bound (ADR-042, D8) has passed, and removes its root, sealed
 /// layers included, unless one is still there.
 ///
+/// `new` and every `create` run the host preflight (ADR-042, D9), and
+/// [`LinuxSandbox::overridden`] says what its overrides let through.
+///
 /// The runner's process is the parent of every program, so nothing else in
 /// it may reap with `waitpid(-1)` or ignore `SIGCHLD`. A pod at rest holds
 /// 8 + 3n + 4s descriptors for n containers and s services, plus what its
@@ -45,7 +50,13 @@ pub struct LinuxSandbox {
     parent: Parent,
     root: PathBuf,
     rootfs: Box<dyn Rootfs>,
-    overridden: Vec<Overridden>,
+    /// The overrides the preflight honours.
+    host: HostOverrides,
+    /// Where the preflight reads the host.
+    pub(crate) sources: Sources,
+    /// The runner's swap, if overridden at `new`, then what the last
+    /// preflight let through.
+    overridden: Mutex<Vec<Overridden>>,
     /// The prefix of every cgroup name of this adapter.
     prefix: String,
     /// The number of the next pod, starting at 1; never reused.
@@ -62,7 +73,8 @@ impl fmt::Debug for LinuxSandbox {
         f.debug_struct("LinuxSandbox")
             .field("parent", &self.parent)
             .field("root", &self.root)
-            .field("overridden", &self.overridden)
+            .field("host", &self.host)
+            .field("overridden", &self.overridden())
             .finish_non_exhaustive()
     }
 }
@@ -96,18 +108,23 @@ fn layers_dir(root: &Path) -> PathBuf {
 }
 
 impl LinuxSandbox {
-    /// Sets the runner's own swap limit to 0 (ADR-042, D4) and creates the
-    /// root.
+    /// Runs the host preflight (ADR-042, D9), sets the runner's own swap
+    /// limit to 0 (D4) and creates the root.
     pub fn new(config: LinuxSandboxConfig) -> Result<LinuxSandbox, OpenError> {
-        LinuxSandbox::new_in(config, runner_cgroup())
+        LinuxSandbox::new_in(config, runner_cgroup(), Sources::host())
     }
 
-    /// [`LinuxSandbox::new`] with the runner's own cgroup at `cgroup`.
+    /// [`LinuxSandbox::new`] with the runner's own cgroup at `cgroup` and
+    /// the host read from `sources`.
     pub(crate) fn new_in(
         config: LinuxSandboxConfig,
         cgroup: Result<PathBuf, String>,
+        sources: Sources,
     ) -> Result<LinuxSandbox, OpenError> {
-        let overridden = require_no_swap(cgroup, config.host)?;
+        let host = preflight::check(&sources, config.host).map_err(OpenError::Host)?;
+        let mut overridden: Vec<Overridden> =
+            require_no_swap(cgroup, config.host)?.into_iter().collect();
+        overridden.extend(host);
         let root = create_root(&config.root)?;
         for dir in [pods_dir(&root), layers_dir(&root)] {
             if let Err(source) = fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -120,7 +137,9 @@ impl LinuxSandbox {
             layers: Layers::new(layers_dir(&root)),
             root,
             rootfs: config.rootfs,
-            overridden: overridden.into_iter().collect(),
+            host: config.host,
+            sources,
+            overridden: Mutex::new(overridden),
             prefix: prefix(),
             next: AtomicU64::new(1),
             pods: Mutex::new(BTreeMap::new()),
@@ -130,9 +149,22 @@ impl LinuxSandbox {
     }
 
     /// The host requirements that do not hold and run under an override of
-    /// the configuration, for the operator's log.
-    pub fn overridden(&self) -> &[Overridden] {
-        &self.overridden
+    /// the configuration, for the operator's log: the runner's swap as
+    /// `new` found it, and the preflight's as the last `new` or `create`
+    /// found them.
+    pub fn overridden(&self) -> Vec<Overridden> {
+        lock(&self.overridden).clone()
+    }
+
+    /// The host preflight of a `create` (ADR-042, D9): `Failed` with every
+    /// refused check, else what its overrides let through is reported.
+    fn preflight(&self) -> Result<(), SandboxError> {
+        let host = preflight::check(&self.sources, self.host)
+            .map_err(|gaps| failed(preflight::render(&gaps)))?;
+        let mut overridden = lock(&self.overridden);
+        overridden.retain(|o| matches!(o, Overridden::RunnerSwap { .. }));
+        overridden.extend(host);
+        Ok(())
     }
 
     /// The result of a teardown, with what the pod left kept for
@@ -207,6 +239,17 @@ impl LinuxSandbox {
     }
 }
 
+/// Makes a sealed layer durable before any pod can mount it, with a
+/// `syncfs` of its file system (ADR-046 D6, a requirement on #8). The
+/// runner does it itself, outside every sandbox's cgroup: a layer's nodes
+/// left dirty would let an `fsync` in a pod run their commit, on btrfs
+/// possibly a full one, in a task under the pod's CPU limit.
+fn durable(dir: &Path) -> Result<(), SandboxError> {
+    let layer = fs::File::open(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+    boneli_sys::sync_filesystem(&layer)
+        .map_err(|e| failed(format!("the sealed layer {}: {e}", dir.display())))
+}
+
 /// A broker's socket is a Unix socket at a path without a symlink: the
 /// sandbox binds whatever is there, read-only, where the shim connects.
 fn check_broker(broker: &Broker) -> Result<(), String> {
@@ -226,6 +269,7 @@ fn check_broker(broker: &Broker) -> Result<(), String> {
 impl Sandbox for LinuxSandbox {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
         self.sweep();
+        self.preflight()?;
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let mut parts = Parts::default();
         let pod = match self.build(spec, n, &mut parts) {
@@ -296,6 +340,8 @@ impl Sandbox for LinuxSandbox {
                 .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
             Ok(tree::copy_tree(root, paths, &dir, pod.caps())?)
         });
+        // After the thaw: the pod waits for no disk.
+        let sealed = sealed.and_then(|()| durable(&dir));
         match sealed {
             Ok(()) => {
                 self.layers.add(layer.clone(), dir, paths.to_vec());

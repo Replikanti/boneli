@@ -190,6 +190,8 @@ rule.
   Not run: any kernel between 6.1.192 and 7.2.10, a root-owned interpreter
   on 7.x, and 7.x through
   the runtime (registering in the host's instance takes root there).
+  ADR-042 (D9) closes the measured case: the runner refuses a host with an
+  enabled `F` entry whose interpreter its user owns or others may write.
 - **A root of exactly one layer** is a bind of that directory, so the rule
   names a host inode, and every host file beneath that very directory is
   beneath the rule too, through whichever mount it is reached. The

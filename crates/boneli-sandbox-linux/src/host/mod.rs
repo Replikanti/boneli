@@ -39,6 +39,7 @@ mod contract;
 mod lifecycle;
 mod network;
 mod outcomes;
+mod preflight;
 mod probe;
 mod storage;
 mod timing;
@@ -49,6 +50,21 @@ const TEST_CGROUP_VAR: &str = "BONELI_SYS_TEST_CGROUP";
 
 /// The name `Parent::vacate_and_delegate` moves the scope's processes to.
 const LEAF: &str = "leaf";
+
+/// The overrides of the host tests (ADR-042 D9, STOP 1 decision 3 of #8):
+/// the dev host and the CI runners have supplementary groups, the dev host
+/// has no `install` lines for the classifiers, and a host may have an
+/// interpreter registered with `F`. Not the runner's swap, which every
+/// host here can turn off. `preflight_matches_this_host` checks the verdict
+/// without them.
+fn overrides() -> HostOverrides {
+    HostOverrides {
+        allow_runner_swap: false,
+        allow_module_autoload: true,
+        allow_supplementary_groups: true,
+        allow_binfmt_interpreters: true,
+    }
+}
 
 /// The wall limit of a command that is to end by itself: a hang bound.
 const WALL_MS: u64 = 120_000;
@@ -360,7 +376,7 @@ impl Host {
                 images,
                 leases: Arc::clone(&shared),
             }),
-            host: HostOverrides::default(),
+            host: overrides(),
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
         Host {

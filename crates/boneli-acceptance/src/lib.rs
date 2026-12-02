@@ -8,4 +8,8 @@
 //!
 //! - `tests/github.rs`: `boneli-git-cli` and `boneli-forge-github` on the
 //!   operator's private test repository (`docs/forge-github.md`).
+//! - `tests/sandbox.rs` (target `boneli_acceptance_sandbox`): `node:22` and
+//!   `postgres:17` pulled by `boneli-oci` and run as one pod of
+//!   `boneli-sandbox-linux` (ADR-042); it needs the network and a prepared
+//!   host (`docs/sandbox-linux.md`).
 #![doc(test(attr(forbid(unsafe_code))))]

@@ -624,7 +624,8 @@ their own, added under the extension rule:
 **What the ports do not carry yet.** `Git::snapshot` produces a workspace
 and `Git::diff` takes one, but the `Sandbox` port has no operation to copy
 a workspace in or export one. #8 adds them under the extension rule, as it
-does the pods and phases of its own scope.
+does the pods and phases of its own scope. ADR-042 (D2) closes this: the
+workspace is a field of the spec, and `export` and `seal` read it back.
 
 Rejected: moving each port definition into its adapter issue, where a real
 implementation would check its shape. The issue asks for every port, its

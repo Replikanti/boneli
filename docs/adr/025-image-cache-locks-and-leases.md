@@ -162,6 +162,7 @@ default budget (PR 2).
     `closefrom`) drops the pins with no adversary at all, which is the
     orphaned-sandbox hole this contract closes.
   - `boneli-sys`'s `spawn` cannot start such a holder yet; #8 adds it.
+    ADR-042 (D3) does: each container's anchor is the holder.
   - A trim does not depend on #33's orphan sweep: an orphaned sandbox keeps
     its pins until it is gone, whoever opens the root.
   - Until #8 lands, nothing mounts layers outside a test, so nothing can
