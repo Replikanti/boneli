@@ -96,9 +96,13 @@ fn preflight_matches_this_host() {
     }
 }
 
-/// A procfs for the preflight: this host's status and mountinfo, modules
-/// disabled, no binfmt_misc. The host's own checks then decide nothing but
-/// `boneli-sys`'s probe, and a test changes one file.
+/// A procfs and sysfs for the preflight: this host's status and mountinfo,
+/// modules disabled, no binfmt_misc, and the file system of the tests'
+/// scratch directories as ext4 without fast commits on a device of its own,
+/// with the probe seam (ADR-049). The host's own checks then decide nothing
+/// but `boneli-sys`'s probe, the root check decides the same on every host
+/// (`fake_proc_root_check_is_host_independent`), and a test changes one
+/// file.
 struct FakeProc(Scratch);
 
 impl FakeProc {
@@ -116,6 +120,9 @@ impl FakeProc {
         }
         let fake = FakeProc(scratch);
         fake.write("proc/sys/kernel/modules_disabled", "1\n");
+        // Every scratch directory sits beside the test binary, on one file
+        // system: the adapters' roots too.
+        fake.ext4_at(&fake.0.path("."), (0, 0));
         fake
     }
 
@@ -125,9 +132,12 @@ impl FakeProc {
         fs::write(&path, content).expect("write");
     }
 
+    /// The fake procfs and sysfs, and the probe seam.
     fn sources(&self) -> Sources {
         Sources {
             proc: self.0.path("proc"),
+            sys: self.0.path("sys"),
+            probe: fixture_probe,
             ..Sources::host()
         }
     }
@@ -367,20 +377,36 @@ fn fc_info(commits: u64, ineligible: u64) -> String {
 }
 
 impl FakeProc {
-    /// The file system of `dir` as ext4 on device `vdz`: its mountinfo
-    /// lines replaced by one of type ext4, a sysfs link, and an `fc_info`
-    /// of `counters`. Returns the `fc_info` path.
+    /// The file system of `dir` as ext4 on device `vdz`: the type of its
+    /// mountinfo lines set to ext4 (the lines stay, the mount at `/` among
+    /// them), or one such line added where none names its device (a btrfs
+    /// subvolume); a sysfs link, and an `fc_info` of `counters`. Returns
+    /// the `fc_info` path.
     fn ext4_at(&self, dir: &Path, counters: (u64, u64)) -> PathBuf {
         let (major, minor) = preflight::dev_numbers(fs::metadata(dir).expect("stat").dev());
         let dev = format!("{major}:{minor}");
         let mountinfo = fs::read_to_string(self.0.path("proc/self/mountinfo")).expect("read");
-        let mut kept: String = mountinfo
+        let mut named = false;
+        let mut text: String = mountinfo
             .lines()
-            .filter(|l| l.split(' ').nth(2) != Some(dev.as_str()))
-            .map(|l| format!("{l}\n"))
+            .map(|l| {
+                let fields: Vec<&str> = l.split(' ').collect();
+                let Some(sep) = fields.iter().position(|f| *f == "-") else {
+                    return format!("{l}\n");
+                };
+                if fields.get(2) != Some(&dev.as_str()) || sep + 1 >= fields.len() {
+                    return format!("{l}\n");
+                }
+                named = true;
+                let mut fields = fields;
+                fields[sep + 1] = "ext4";
+                format!("{}\n", fields.join(" "))
+            })
             .collect();
-        kept.push_str(&format!("999 1 {dev} / /fake-ext4 rw - ext4 /dev/vdz rw\n"));
-        self.write("proc/self/mountinfo", &kept);
+        if !named {
+            text.push_str(&format!("999 1 {dev} / /fake-ext4 rw - ext4 /dev/vdz rw\n"));
+        }
+        self.write("proc/self/mountinfo", &text);
         let link = self.0.path(&format!("sys/dev/block/{dev}"));
         fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
         let _ = fs::remove_file(&link);
@@ -391,15 +417,6 @@ impl FakeProc {
     fn counters(&self, (commits, ineligible): (u64, u64)) -> PathBuf {
         self.write("proc/fs/ext4/vdz/fc_info", &fc_info(commits, ineligible));
         self.0.path("proc/fs/ext4/vdz/fc_info")
-    }
-
-    /// [`FakeProc::sources`] with the fake sysfs and the probe seam.
-    fn with_probe(&self) -> Sources {
-        Sources {
-            sys: self.0.path("sys"),
-            probe: fixture_probe,
-            ..self.sources()
-        }
     }
 }
 
@@ -415,7 +432,7 @@ fn refused_root_is_removed() {
     fake.groups(false);
     let scratch = Scratch::new("fast-commit-new-root");
     let info = fake.ext4_at(&scratch.path("."), (0, 1));
-    let sources = fake.with_probe();
+    let sources = fake.sources();
     let with = |host: HostOverrides| {
         LinuxSandbox::new_in(
             LinuxSandboxConfig {
@@ -475,7 +492,7 @@ fn refused_root_is_removed() {
     // they move, the next `create` refuses and starts nothing.
     let mut host = Host::new("fast-commit-create");
     let info = fake.ext4_at(&host.scratch.path("."), (0, 0));
-    host.adapter.sources = fake.with_probe();
+    host.adapter.sources = fake.sources();
     reset_probe(None, None);
     let id = host.pod(&spec());
     host.adapter.destroy(&id).expect("destroy");
@@ -488,4 +505,49 @@ fn refused_root_is_removed() {
     );
     assert_eq!(probe_calls(), 0, "create does not probe");
     assert_eq!(host.pod_dirs(), 0, "nothing was started");
+}
+
+/// The fixture of the preflight's host tests decides the root check the
+/// same way on every host, whatever file system the test binary sits on
+/// (btrfs, ext4 with or without fast commits, tmpfs): through its own
+/// device, its own `fc_info` and the probe seam, never the host's. A fake
+/// procfs without `fc_info` refused every root on an ext4 runner (review
+/// of PR #186).
+#[test]
+fn fake_proc_root_check_is_host_independent() {
+    let fake = FakeProc::new("fake-proc-root");
+    let root = fake.0.path("root");
+    fs::create_dir(&root).expect("mkdir root");
+    let check = || {
+        preflight::root_file_system(
+            &fake.sources(),
+            &root,
+            HostOverrides::default(),
+            preflight::FAST_COMMIT_PROBES,
+        )
+    };
+    // The fake's counters read 0: the seam probes as often as asked, and
+    // the check passes.
+    reset_probe(None, None);
+    assert_eq!(check(), Ok(None));
+    assert_eq!(
+        probe_calls(),
+        preflight::FAST_COMMIT_PROBES,
+        "the fake device's counters were read"
+    );
+    // The fake's counters decide: once they moved, the root is refused
+    // without a probe.
+    let info = fake.counters((1, 0));
+    reset_probe(None, None);
+    match check() {
+        Err(gap) => assert_eq!(gap.id(), ROOT_ID),
+        other => panic!("not refused: {other:?}"),
+    }
+    assert_eq!(probe_calls(), 0);
+    // Without its `fc_info` the fixture could not tell, on every host.
+    fs::remove_file(&info).expect("rm fc_info");
+    match check() {
+        Err(gap) => assert!(gap.to_string().contains("cannot be told"), "{gap}"),
+        other => panic!("not refused: {other:?}"),
+    }
 }

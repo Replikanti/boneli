@@ -245,8 +245,9 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
 - `workspace_inodes` is exact only where files carry no security label
   (D4).
 - The fast commit check refuses an ext4 root where `/proc/fs/ext4` is
-  hidden, passes a root on an overlay whose upper layer is on ext4 with
-  fast commits (it reads the type of the root's own mount), and the
-  probes at `new` can miss fast commits on a file system that a neighbour
-  makes commit many times a second; the first `create`'s own name files
-  then move the counters, and the next one refuses (ADR-049, D6).
+  hidden, passes a root on a stacking file system (overlayfs, ecryptfs)
+  over ext4 with fast commits (it reads the type of the root's own mount;
+  read in the source, not run), and the probes at `new` can miss fast
+  commits on a file system that a neighbour makes commit many times a
+  second; the first `create`'s own name files then move the counters, and
+  the next one refuses (ADR-049, D6).

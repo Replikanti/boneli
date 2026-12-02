@@ -282,6 +282,10 @@ development host (btrfs) passes without a probe (measured). CI's runners
 and the floor guest are expected to have their target directories on ext4
 without fast commits, so the real probe runs there and passes and no
 `expect-refused` value changes; the PR's runs print what they read.
+The fake procfs of the other preflight host tests shows the directory of
+the test binary as ext4 without fast commits on a device of its own, with
+the probe seam, so those tests decide the same on every host;
+`fake_proc_root_check_is_host_independent` pins it.
 
 Fifteen hand-applied mutants, each failing a test above: `ineligible`
 ignored, `commits` ignored, 2 probes, the probe skipped, one probe too
@@ -305,13 +309,17 @@ removed, its override not reported, and a `create` that probes.
   `/proc/fs/ext4` entry and is refused as "cannot be told" (the override).
   ext3 has had no driver of its own since 4.3, and a kernel built with
   `CONFIG_EXT4_USE_FOR_EXT2` mounts ext2 with the ext4 driver too.
-- A root on an overlayfs mount passes as `overlay`, also where its upper
-  layer is on ext4 with fast commits. `ovl_fsync` syncs the upper file in
-  the caller, so a pod's `fsync` of a sealed layer written through that
-  overlay reaches the ext4 file system beneath. The check reads the type of
-  the mount the root is on, not of the file systems a stacked one sits on.
-  Read in v7.2.10 `fs/overlayfs/file.c` (an overlay mounted `volatile`
-  syncs nothing), not run.
+- A root on a stacking file system passes on its own type, also where
+  the file system beneath is ext4 with fast commits: the check reads the
+  type of the mount the root is on, not of the file systems a stacked one
+  sits on. Two such file systems pass a pod's `fsync` down in the caller,
+  so it reaches the ext4 beneath. **overlayfs**: `ovl_fsync` syncs the
+  upper file, so a sealed layer written through an overlay root is
+  reached (v7.2.10 `fs/overlayfs/file.c`; an overlay mounted `volatile`
+  syncs nothing). **ecryptfs**: `ecryptfs_fsync` calls `vfs_fsync` on the
+  lower file (v6.1.192 `fs/ecryptfs/file.c:318` to `327`, the same in
+  v7.2.10), for example a root under an ecryptfs home directory. Both read
+  in the source, not run.
 - An overridden host keeps the measured bound: on 6.1, a pod can hold every
   write to the root's file system for seconds.
 - The VM's disk sat on a tmpfs, with no device latency. Device latency
