@@ -1458,8 +1458,9 @@ creates its root and before `create` leases a root filesystem:
    `modules.dep` starts with `cls_` in any directory (6.1 asks for
    `cls_<kind>` by name, which kmod resolves to a module of that name, an
    out-of-tree `updates/dkms/cls_x.ko` without an alias included, or
-   through a plain alias of it; a module's name is its file name before
-   `.ko` with `-` as `_`, so `cls-zz.ko` is `cls_zz`, review run 2), must be
+   through a plain alias of it; a module's name is its file name up to the
+   first `.` with `-` as `_`, so `cls-zz.ko` is `cls_zz`, review run 2, and
+   `cls_qq.v2.ko` is `cls_qq`, review run 3), must be
    kept out by an `install` line of kmod's configuration whose command is exactly
    `/bin/false`, `/bin/true`, `/usr/bin/false` or `/usr/bin/true`. The
    configuration is read as kmod 34 reads it (modprobe.d(5), and checked
@@ -1521,19 +1522,38 @@ namespaces have fixed inodes (uapi `linux/nsfs.h`, `enum init_ns_ino`;
   kernel; another one refuses on a release of 6.17 or newer, the one use
   of a kernel version in this preflight (`osrelease`, major and minor; a
   release that cannot be read so refuses); before 6.17 it decides
-  nothing, since the initial mount namespace has no fixed inode there.
+  nothing, since the initial mount namespace has no fixed inode there;
+- the mount at `/`, on every kernel: `/proc/1/mountinfo` is mode 0444,
+  and `mounts_open_common` (6.1 `fs/proc_namespace.c`) makes no ptrace
+  check, so an unprivileged runner reads init's view; with the PID check
+  above, PID 1 is the host's init, and the kernel's modprobe helper runs
+  with its root. Mount IDs come from one global allocator, so a copied
+  mount namespace has new ones, and a process whose root is no mount
+  point sees no `/` line at all, because the kernel skips mounts its root
+  cannot reach. So the last `/` line of `/proc/self/mountinfo` must have
+  init's mount ID and root field: another one refuses (a private mount
+  namespace, a chroot onto a mount point), and so does none (a chroot).
+  Measured on the dev host, unprivileged (review run 3, and probed again
+  for this part): mount 46 at `/` for both the runner and PID 1; mount 77
+  for the runner under `unshare -Urm`, PID 1 still 46; under `unshare
+  -Urm` and a `chroot` into a directory that is no mount point, 3 lines,
+  none of them `/`, while PID 1's view still has mount 46. Where
+  `/proc/1/mountinfo` cannot be read (`hidepid`), the initial mount inode
+  decides on 6.17 and newer, and before 6.17 the check refuses, under the
+  same override: nothing else there tells the namespaces apart.
 
 The first version of this check compared the `uid_map` text and a
 readable `/proc/1/ns/mnt` with the runner's (review run 1); both are
 replaced: the user inode is exact where the map text is not, and
 `/proc/1/ns/mnt` is readable only to a runner that may trace init, which on
 a host it may not (EACCES) and in a container is the container's own
-(review run 2). What stays undetectable is a private mount namespace in
-the initial user and PID namespaces on a kernel before 6.17, as a unit
-with `RootDirectory=`, `RootImage=`, `TemporaryFileSystem=` or
-`BindPaths=` sets one up: the operator guide makes the host's mount
-namespace an operator requirement there (`preflight_host_mount_namespace`
-covers each verdict on fixtures, the floor kernel's included).
+(review run 2). The second version took a private mount namespace on a
+kernel before 6.17 for undetectable, and a chroot passed on every kernel;
+the mount at `/` against init's sees both (review run 3).
+`preflight_host_mount_namespace` covers each verdict on fixtures: the same
+mount, another mount ID, another root field, no `/` (a chroot), init's
+mountinfo without `/`, and init's mountinfo unreadable on 6.1, 6.16 and
+7.2.
 
 **Overrides.** 3, 4 and 5 each have one in `HostOverrides`
 (`allow_module_autoload`, `allow_supplementary_groups`,
@@ -1575,10 +1595,10 @@ the adapter, which holds the rest of the host's checks.
 
 **Known limits.** The module check does not follow an `alias` line of the
 configuration that points a classifier or handler name at another module,
-and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. On a kernel
-before 6.17, a private mount namespace in the initial user and PID
-namespaces whose module tree, kmod configuration or interpreter paths
-differ from the host's is not detected (above). A
+and ignores `MODPROBE_OPTIONS` and `/proc/sys/kernel/modprobe`. On a
+kernel of 6.17 or newer whose `/proc/1/mountinfo` is hidden (`hidepid`),
+a chroot onto a mount point in the initial mount namespace is not
+detected: the initial inode passes, and init's `/` cannot be compared. A
 root-owned `F` interpreter passes the binfmt check: from 6.9 it is
 expected to run inside a sandbox, and on 6.9 and 6.10 with the BPF LSM
 its `security.*` attributes to be settable (read from the source, not

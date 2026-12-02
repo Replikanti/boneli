@@ -324,7 +324,8 @@ fn block_keeps_modules_out() {
     std::fs::write(
         modules.join("modules.dep"),
         "kernel/net/sched/cls_fw.ko.xz: kernel/net/sched/sch_x.ko\nkernel/net/sched/sch_x.ko:\n\
-         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n",
+         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n\
+         updates/dkms/cls_qq.v2.ko.xz:\n",
     )
     .expect("write modules.dep");
     let conf = "/etc/modprobe.d/boneli-sandbox.conf";
@@ -354,7 +355,7 @@ fn block_keeps_modules_out() {
         tee(&run),
         [
             "install binfmt_aout /bin/false\ninstall cls_basic /bin/false\n\
-          install cls_fw /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n\
+          install cls_fw /bin/false\ninstall cls_qq /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n\
           install cls_x /bin/false\ninstall cls_zz /bin/false\ninstall yy_driver /bin/false\n"
         ]
     );

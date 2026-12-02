@@ -367,19 +367,43 @@ fn release_of(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// The mount at `/` in a mountinfo text, as its mount ID and its root
+/// field: the last line whose mount point is `/`, since a later mount on
+/// the point hides the earlier ones. `None` when no line has it, which is
+/// what a process whose root is no mount point sees (a chroot: the kernel
+/// skips mounts its root cannot reach).
+fn root_mount(mountinfo: &str) -> Option<(String, String)> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let id = fields.next()?;
+            let root = fields.nth(2)?;
+            (fields.next()? == "/").then(|| (id.to_string(), root.to_string()))
+        })
+        .next_back()
+}
+
 /// Whether the runner is detectably outside the host's mount namespace,
 /// with why. The kernel's modprobe helper runs with the init task's root
 /// and mounts, and a binfmt_misc interpreter was opened where it was
 /// registered, so the module tree, kmod's configuration and the
-/// interpreters this preflight reads are the host's only there. The
-/// initial user and PID namespaces have fixed inodes on every supported
-/// kernel, and the initial mount namespace has one since 6.17, so:
-/// another user namespace refuses; another PID namespace refuses (a
-/// container, whose `/proc/1` is not the host's init); another mount
-/// namespace refuses from 6.17 on. Before 6.17 a mount namespace other
-/// than the initial one cannot be told apart from inside, and stays an
-/// operator requirement (ADR-042, D9). A release whose version cannot be
-/// read refuses, unless the mount namespace is the initial one.
+/// interpreters this preflight reads are the host's only there. In order:
+///
+/// - The initial user and PID namespaces have fixed inodes on every
+///   supported kernel: another one refuses (in a PID namespace of its own,
+///   `/proc/1` would be a container's init, not the host's).
+/// - The initial mount namespace has a fixed inode since 6.17: another one
+///   refuses there; a release whose version cannot be read so refuses.
+/// - The mount at `/` of `/proc/self/mountinfo` against `/proc/1/mountinfo`
+///   (mode 0444, no ptrace check; with the PID check above, PID 1 is the
+///   host's init): mount IDs come from one global allocator, so a copied
+///   mount namespace has its own, and a chroot shows no `/` at all, or
+///   another mount there. No `/` line, or another mount ID or root field,
+///   refuses on every kernel.
+/// - Where `/proc/1/mountinfo` cannot be read (`hidepid`), the initial
+///   mount inode decides on 6.17 and newer; before 6.17 nothing can, and it
+///   refuses.
 fn outside_host_mounts(proc: &Path) -> Option<String> {
     for (kind, initial) in [("user", USER_NS_INIT_INO), ("pid", PID_NS_INIT_INO)] {
         match ns_inode(proc, kind) {
@@ -395,7 +419,6 @@ fn outside_host_mounts(proc: &Path) -> Option<String> {
     }
     let mnt = match ns_inode(proc, "mnt") {
         Err(why) => return Some(why),
-        Ok(ino) if ino == MNT_NS_INIT_INO => return None,
         Ok(ino) => ino,
     };
     let file = proc.join("sys/kernel/osrelease");
@@ -404,18 +427,50 @@ fn outside_host_mounts(proc: &Path) -> Option<String> {
         Ok(text) => text,
     };
     let release = release.trim_end();
-    match release_of(release) {
-        None => Some(format!(
-            "{} reads {release:?}, so whether mnt:[{mnt}] is the initial mount namespace cannot \
-             be told",
-            file.display()
-        )),
-        Some(version) if version >= MNT_NS_INIT_INO_SINCE => Some(format!(
-            "the runner's mount namespace mnt:[{mnt}] is not the initial one, \
-             mnt:[{MNT_NS_INIT_INO}] on Linux 6.17 and newer ({release})"
-        )),
+    let fixed_inode = match release_of(release) {
+        _ if mnt == MNT_NS_INIT_INO => true,
+        None => {
+            return Some(format!(
+                "{} reads {release:?}, so whether mnt:[{mnt}] is the initial mount namespace \
+                 cannot be told",
+                file.display()
+            ));
+        }
+        Some(version) if version >= MNT_NS_INIT_INO_SINCE => {
+            return Some(format!(
+                "the runner's mount namespace mnt:[{mnt}] is not the initial one, \
+                 mnt:[{MNT_NS_INIT_INO}] on Linux 6.17 and newer ({release})"
+            ));
+        }
         // Before 6.17 the initial mount namespace has no fixed inode.
-        Some(_) => None,
+        Some(_) => false,
+    };
+    let own = proc.join("self/mountinfo");
+    let own = match fs::read_to_string(&own) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", own.display())),
+        Ok(text) => root_mount(&text),
+    };
+    let Some((own_id, own_root)) = own else {
+        return Some(String::from(
+            "the runner's mountinfo has no mount at /, so its root is no mount point (a chroot)",
+        ));
+    };
+    let init = proc.join("1/mountinfo");
+    match fs::read_to_string(&init) {
+        Ok(text) => match root_mount(&text) {
+            Some((id, root)) if id == own_id && root == own_root => None,
+            Some((id, root)) => Some(format!(
+                "the runner's / is mount {own_id} (root {own_root}), the host init's is mount \
+                 {id} (root {root})"
+            )),
+            None => Some(format!("{} has no mount at /", init.display())),
+        },
+        Err(_) if fixed_inode => None,
+        Err(e) => Some(format!(
+            "{} cannot be read ({e}), and before Linux 6.17 the mount namespace mnt:[{mnt}] \
+             cannot be told from the initial one without it",
+            init.display()
+        )),
     }
 }
 
@@ -632,15 +687,18 @@ fn alias_modules(text: &[u8]) -> BTreeSet<String> {
 /// The modules a `modules.dep` text lists whose name starts with `cls_`, in
 /// any directory: Linux 6.1 asks for `cls_<kind>` by module name (ADR-044
 /// D4), so an out-of-tree classifier without a `net-cls-` alias
-/// (`updates/dkms/cls_x.ko`) loads too. The name is the file name before
-/// `.ko` with `-` as `_`, as kmod names it.
+/// (`updates/dkms/cls_x.ko`) loads too. The name is the file name up to its
+/// first `.` with `-` as `_`, as kmod names it.
 fn dep_modules(text: &[u8]) -> BTreeSet<String> {
     text.split(|b| *b == b'\n')
         .filter_map(|line| {
             let path = line.split(|b| *b == b':').next()?;
             let file = path.rsplit(|b| *b == b'/').next()?;
-            let end = file.windows(3).position(|w| w == b".ko")?;
-            // kmod's module name: `-` is `_` (`cls-zz.ko` is `cls_zz`).
+            file.windows(3).position(|w| w == b".ko")?;
+            // kmod's module name: the file name up to its first `.`
+            // (`cls_qq.v2.ko` is `cls_qq`), `-` as `_` (`cls-zz.ko` is
+            // `cls_zz`).
+            let end = file.iter().position(|b| *b == b'.')?;
             let name = underscored(&String::from_utf8_lossy(&file[..end]));
             name.starts_with("cls_").then_some(name)
         })

@@ -381,7 +381,7 @@ if [ "${MODPROBE_INSTALL:-0}" = 1 ]; then
   if [ -d "$modules_dir" ]; then
     [ -r "$modules_dir/modules.alias" ] && [ -r "$modules_dir/modules.dep" ] || { echo "host-setup: no module lists in $modules_dir" >&2; exit 1; }
     { awk '$1 == "alias" && ($2 ~ /^net[-_]cls[-_]/ || $2 ~ /^binfmt[-_]/ || $2 ~ /^cls[-_]/) { print $3 }' "$modules_dir/modules.alias"
-      awk -F: '{ n = split($1, p, "/") } p[n] ~ /^cls[-_]/ { sub(/\.ko.*$/, "", p[n]); print p[n] }' "$modules_dir/modules.dep"
+      awk -F: '{ n = split($1, p, "/") } p[n] ~ /^cls[-_]/ { sub(/\..*$/, "", p[n]); print p[n] }' "$modules_dir/modules.dep"
     } | tr - _ | sort -u | sed 's|.*|install & /bin/false|' | sudo tee /etc/modprobe.d/boneli-sandbox.conf >/dev/null
   fi
 fi

@@ -7,16 +7,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const RELEASE: &str = "6.1.0-test";
 
-const WITH_NSDELEGATE: &str = "30 1 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
+const WITH_NSDELEGATE: &str = "46 1 0:37 /root / rw,relatime shared:1 - btrfs /dev/vda3 rw\n\
+     30 46 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
 
-/// The seven modules of the fixture's tree: two classifiers by alias, one
-/// by its path in `modules.dep` alone, two out of tree outside `net/sched`
-/// (6.1 asks for `cls_<kind>` by name), one of them with `-` in its file
-/// name, one module a plain `cls-` alias names, and one binfmt handler.
-const WANTED: [&str; 7] = [
+/// The eight modules of the fixture's tree: two classifiers by alias, one
+/// by its path in `modules.dep` alone, three out of tree outside
+/// `net/sched` (6.1 asks for `cls_<kind>` by name), one with `-` in its
+/// file name and one with a `.` before `.ko` (kmod names a module by its
+/// file name up to the first `.`), one module a plain `cls-` alias names,
+/// and one binfmt handler.
+const WANTED: [&str; 8] = [
     "binfmt_aout",
     "cls_basic",
     "cls_fw",
+    "cls_qq",
     "cls_u32",
     "cls_x",
     "cls_zz",
@@ -65,6 +69,7 @@ impl Fixture {
         let f = Fixture(dir);
         f.status(1000, 1000, "1000");
         f.write("proc/self/mountinfo", WITH_NSDELEGATE);
+        f.write("proc/1/mountinfo", WITH_NSDELEGATE);
         for (kind, ino) in [("user", USER_INIT), ("pid", PID_INIT), ("mnt", MNT_INIT)] {
             f.ns(kind, &format!("{kind}:[{ino}]"));
         }
@@ -81,7 +86,8 @@ impl Fixture {
             "kernel/net/sched/cls_u32.ko.xz:\nkernel/net/sched/cls_basic.ko.xz:\n\
              kernel/net/sched/cls_fw.ko: kernel/net/sched/sch_x.ko\n\
              kernel/net/sched/sch_x.ko:\nkernel/fs/binfmt_misc.ko.xz:\n\
-             updates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n",
+             updates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n\
+             updates/dkms/cls_qq.v2.ko.xz:\n",
         );
         f.write("proc/sys/fs/binfmt_misc/status", "enabled\n");
         f.write("proc/sys/fs/binfmt_misc/register", "");
@@ -193,7 +199,7 @@ fn preflight_modprobe_rules() {
         "etc/a.conf",
         "# comment\n\ninstall\tcls_u32\t/bin/false  \ninstall cls-basic \\\n /usr/bin/true\n\
          install   cls_fw   /usr/bin/false\ninstall binfmt-aout /bin/true\ninstall cls_x /bin/false\n\
-         install cls-zz /bin/false\ninstall yy_driver /bin/false",
+         install cls-zz /bin/false\ninstall yy_driver /bin/false\ninstall cls_qq /bin/false",
     );
     assert_eq!(f.uncovered(), Vec::<String>::new());
     assert_eq!(f.modules(), Ok(()));
@@ -262,7 +268,14 @@ fn preflight_modprobe_rules() {
     );
     assert_eq!(
         f.uncovered(),
-        all(&["binfmt_aout", "cls_u32", "cls_x", "cls_zz", "yy_driver"])
+        all(&[
+            "binfmt_aout",
+            "cls_qq",
+            "cls_u32",
+            "cls_x",
+            "cls_zz",
+            "yy_driver"
+        ])
     );
 
     // An unreadable file refuses, it does not pass.
@@ -646,9 +659,10 @@ fn fnmatch_forms() {
 /// The module tree, kmod's configuration and the binfmt interpreters are
 /// the host's only in the host's mount namespace, where the kernel's
 /// modprobe helper and binfmt_misc resolve them. A runner in another user
-/// or PID namespace, or, from Linux 6.17 on, in another mount namespace,
-/// is refused by both checks, under their overrides; before 6.17 another
-/// mount namespace cannot be told from the initial one.
+/// or PID namespace, from Linux 6.17 on in another mount namespace, and on
+/// every kernel with another mount at `/` than init's or none (a chroot),
+/// is refused by both checks, under their overrides; so is one whose
+/// init's mountinfo cannot be read before 6.17.
 #[test]
 fn preflight_host_mount_namespace() {
     let f = Fixture::new("mountns");
@@ -701,16 +715,61 @@ fn preflight_host_mount_namespace() {
     f.ns("pid", &format!("pid:[{OTHER}]"));
     refused(&f, "pid namespace of its own");
     f.ns("pid", &format!("pid:[{PID_INIT}]"));
-    // Another mount namespace: refused from 6.17 on, which has the fixed
-    // initial inode, undecidable before.
+    // The mount at `/`: another mount ID or root field than init's, or
+    // none (a chroot), refuses on every kernel; init's own view decides.
+    let root = |id: &str, root: &str| {
+        format!(
+            "{id} 1 0:37 {root} / rw,relatime shared:1 - btrfs /dev/vda3 rw\n\
+             30 {id} 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate\n"
+        )
+    };
+    for (rel, mnt) in [
+        ("7.2.10-200.fc44.x86_64", MNT_INIT),
+        ("6.16.9", OTHER),
+        (RELEASE, OTHER),
+    ] {
+        release(rel);
+        f.ns("mnt", &format!("mnt:[{mnt}]"));
+        // Before 6.17 the initial mount namespace has a boot-time inode, so
+        // the same mount at `/` as init's is the host's view.
+        passed(&f, rel);
+        f.write("proc/self/mountinfo", &root("77", "/root"));
+        refused(
+            &f,
+            "/ is mount 77 (root /root), the host init's is mount 46",
+        );
+        f.write("proc/self/mountinfo", &root("46", "/srv/jail"));
+        refused(&f, "/ is mount 46 (root /srv/jail)");
+        f.write(
+            "proc/self/mountinfo",
+            "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n",
+        );
+        refused(&f, "has no mount at /, so its root is no mount point");
+        f.write("proc/self/mountinfo", WITH_NSDELEGATE);
+        f.write(
+            "proc/1/mountinfo",
+            "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        );
+        refused(&f, "1/mountinfo has no mount at /");
+        f.write("proc/1/mountinfo", WITH_NSDELEGATE);
+        passed(&f, rel);
+    }
+    // init's mountinfo unreadable (hidepid): from 6.17 the initial mount
+    // inode decides, before it nothing can.
+    fs::remove_file(f.path("proc/1/mountinfo")).expect("rm");
+    refused(&f, "1/mountinfo cannot be read");
+    release("6.16.9");
+    refused(&f, "1/mountinfo cannot be read");
+    release("7.2.10-200.fc44.x86_64");
+    f.ns("mnt", &format!("mnt:[{MNT_INIT}]"));
+    passed(&f, "init's mountinfo unreadable on 7.2");
+    f.write("proc/1/mountinfo", WITH_NSDELEGATE);
+    // Another mount namespace inode from 6.17 on, even beside the same
+    // mount at `/`, and a release that cannot be read.
     f.ns("mnt", &format!("mnt:[{OTHER}]"));
     refused(&f, "is not the initial one");
     release("6.17.0");
     refused(&f, "is not the initial one");
-    release("6.16.9");
-    passed(&f, "another mount namespace on 6.16");
-    release(RELEASE);
-    passed(&f, "another mount namespace on the floor");
     release("x");
     refused(&f, "cannot be told");
     fs::remove_file(f.path("proc/self/ns/mnt")).expect("rm");
@@ -731,5 +790,26 @@ fn kernel_release_forms() {
     assert_eq!(release_of("6.17.0"), Some((6, 17)));
     for odd in ["", "x", "6", "6.x", "-6.1"] {
         assert_eq!(release_of(odd), None, "{odd:?}");
+    }
+}
+
+#[test]
+fn root_mount_forms() {
+    assert_eq!(
+        root_mount("46 1 0:37 /root / rw - btrfs x rw\n30 46 0:26 / /sys rw - sysfs x rw\n"),
+        Some((String::from("46"), String::from("/root")))
+    );
+    // The last mount on `/` hides the earlier ones.
+    assert_eq!(
+        root_mount("46 1 0:37 /root / rw - btrfs x rw\n90 46 0:50 / / rw - tmpfs x rw\n"),
+        Some((String::from("90"), String::from("/")))
+    );
+    for none in [
+        "",
+        "30 1 0:26 / /sys rw - sysfs x rw\n",
+        "46 1 0:37 /root",
+        "46 1 0:37 / /x\\040y rw",
+    ] {
+        assert_eq!(root_mount(none), None, "{none:?}");
     }
 }

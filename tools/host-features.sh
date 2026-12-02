@@ -60,6 +60,7 @@ echo "kernel.modules_disabled = $(cat /proc/sys/kernel/modules_disabled 2>/dev/n
 echo "modprobe.d install lines: $(cat /etc/modprobe.d/*.conf /run/modprobe.d/*.conf /usr/local/lib/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf /lib/modprobe.d/*.conf 2>/dev/null | grep -c '^install ' || true)"
 echo "groups: $(id -G)"
 echo "namespaces: $(readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt | tr '\n' ' ')"
+echo "mount at /: own $(awk '$5 == "/" { m = $1 " " $4 } END { print m }' /proc/self/mountinfo), pid 1 $(awk '$5 == "/" { m = $1 " " $4 } END { print m }' /proc/1/mountinfo 2>/dev/null || echo unreadable)"
 if [ -e /proc/sys/fs/binfmt_misc/status ]; then
   echo "binfmt_misc: $(cat /proc/sys/fs/binfmt_misc/status)"
   for e in /proc/sys/fs/binfmt_misc/*; do

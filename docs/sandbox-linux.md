@@ -27,7 +27,7 @@ the host tests and the real-image pod (`boneli-acceptance`) are its callers.
 | The runner's own `memory.swap.max` at 0 | copied-in workspaces are the runner's pages (D4) | `cat <cgroup>/memory.swap.max` |
 | No module a sandbox can make the kernel load | the tc classifier and binfmt residuals (ADR-007 D2, risks 3 and 4) | the preflight |
 | A runner user in no group but its own | supplementary groups stay effective inside (ADR-007 D1) | `id -G` |
-| The runner in the host's user, PID and mount namespaces | the kernel's modprobe and binfmt_misc interpreters resolve there, so the module and binfmt checks read the host's files only there (ADR-042 D9) | `readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt` as the runner: `user:[4026531837]`, `pid:[4026531836]`, and from Linux 6.17 `mnt:[4026531832]` |
+| The runner in the host's user, PID and mount namespaces | the kernel's modprobe and binfmt_misc interpreters resolve there, so the module and binfmt checks read the host's files only there (ADR-042 D9) | `readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt` as the runner: `user:[4026531837]`, `pid:[4026531836]`, and from Linux 6.17 `mnt:[4026531832]`; the `/` line of `/proc/self/mountinfo` equal to `/proc/1/mountinfo`'s |
 | No binfmt_misc entry with `F` whose interpreter the runner's user owns or others may write | a sandbox runs it and can change it (ADR-047) | `cat /proc/sys/fs/binfmt_misc/*` |
 
 `boneli-sys`'s `Features::probe` tries the first five itself (ADR-007 D3).
@@ -58,12 +58,13 @@ through modprobe with init's root and mounts and runs binfmt_misc
 interpreters from where they were registered, so the module tree, the
 kmod configuration and the interpreters the preflight reads must be the
 host's. The module and binfmt checks refuse a runner whose user or PID
-namespace is not the initial one (a container), and, on Linux 6.17 and
-newer, whose mount namespace is not the initial one: their inodes are
-fixed (`readlink /proc/self/ns/mnt` reads `mnt:[4026531832]` in the
-host's). On a kernel before 6.17 a private mount namespace in the
-initial user and PID namespaces cannot be seen from inside, and keeping
-the runner out of one is the operator's part.
+namespace is not the initial one (a container); on Linux 6.17 and newer
+one whose mount namespace is not the initial one (its inode is fixed:
+`readlink /proc/self/ns/mnt` reads `mnt:[4026531832]` in the host's); and
+on every kernel one whose mount at `/` is not PID 1's, or that has none
+(a chroot), by `/proc/self/mountinfo` against `/proc/1/mountinfo`. A host
+that hides `/proc/1` from the runner (`hidepid`) leaves only the inode,
+so before 6.17 such a host is refused unless overridden.
 
 `Delegate=` gives the service's cgroup to the runner's user; the runner
 moves its own processes into a `leaf/` child and creates every pod's cgroup
@@ -118,8 +119,8 @@ seccomp rule can stop either (ADR-007, residual risks 3 and 4). Either:
   The modules are every one that a `net-cls-*`, `binfmt-*` or `cls-*`
   alias of the running kernel's `modules.alias` names or whose name in its
   `modules.dep` starts with `cls_`, in any directory (an out-of-tree
-  classifier under `updates/` too; a module's name is its file name with
-  `-` as `_`). With modules enabled, the running
+  classifier under `updates/` too; a module's name is its file name up to
+  the first `.`, with `-` as `_`). With modules enabled, the running
   kernel's tree must be visible to the runner, or the check refuses. The preflight's refusal lists exactly the lines
   this host lacks. A `blacklist` line does not count: Linux 6.1 asks for
   `cls_<kind>` by module name, and `blacklist` only hides a module's
@@ -221,9 +222,8 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
 
 - The module check reads the running kernel's own lists and the `install`
   lines of kmod's five configuration directories as the runner sees them;
-  on a kernel before 6.17, a private mount namespace in the initial user
-  and PID namespaces that shows other files there than the host has is
-  not detected (see the unit above). It does not follow an
+  on Linux 6.17 or newer with `/proc/1` hidden (`hidepid`), a chroot onto
+  a mount point is not detected (see the unit above). It does not follow an
   `alias` line of the configuration that points a classifier or handler
   name at another module, it ignores `MODPROBE_OPTIONS` and
   `/proc/sys/kernel/modprobe`, and a pattern it cannot decide (a bracket
