@@ -374,11 +374,11 @@
    "title": "boneli-shim: PID 1, reaper, Landlock and Unix socket forwarders",
    "epic": 23,
    "order": 8,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "d1d668e0",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:37:18+00:00",
+   "updated_at": "2026-12-02T08:37:34+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -390,10 +390,10 @@
     "sandbox"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -1864,16 +1864,16 @@
    "title": "boneli-sys: close the runner's descriptors first in the child of spawn",
    "epic": null,
    "order": 72,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "4a278e47",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-02T08:37:18+00:00",
+   "note": "",
+   "updated_at": "2026-12-02T08:37:34+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2039,16 +2039,16 @@
    "title": "boneli-sys: host-test time bounds fail on a host that starves one thread for minutes (CADENCE_STALL, SETUP_TIMEOUT, IO_BUF_HANG, reap after SetupTimeout)",
    "epic": null,
    "order": 79,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3e89490c",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-02T08:29:55+00:00",
+   "note": "",
+   "updated_at": "2026-12-02T08:37:34+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -2063,16 +2063,16 @@
    "title": "boneli-sys: gate the test-only FIEMAP helper and skip its test where delayed allocation is absent",
    "epic": null,
    "order": 80,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "62d6804c",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "Waits for PR #177 (closes #8): delayed_allocation is not on main yet",
-   "updated_at": "2026-12-02T08:37:18+00:00",
+   "note": "",
+   "updated_at": "2026-12-02T08:37:34+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,38 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T16:41:26+00:00",
-   "issue": 8,
-   "from": "accepting",
-   "to": "implementing",
-   "by": "9c692a2a",
-   "note": "PRs 1-5 merged (#146 #147 #150 #153 #160, plus #158); PR 6 of 7 (the adapter) in progress"
-  },
-  {
-   "at": "2026-12-01T16:45:39+00:00",
-   "issue": 166,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "5508e62c",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T17:07:15+00:00",
-   "issue": 165,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "2943ca4d",
-   "note": null
-  },
-  {
-   "at": "2026-12-01T18:21:16+00:00",
-   "issue": 165,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #168 open"
-  },
   {
    "at": "2026-12-01T20:04:27+00:00",
    "issue": 162,
@@ -2510,6 +2478,38 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-02T08:37:34+00:00",
+   "issue": 9,
+   "from": "ready",
+   "to": "claimed",
+   "by": "d1d668e0",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-02T08:37:34+00:00",
+   "issue": 156,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4a278e47",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-02T08:37:34+00:00",
+   "issue": 178,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3e89490c",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-02T08:37:34+00:00",
+   "issue": 180,
+   "from": "ready",
+   "to": "claimed",
+   "by": "62d6804c",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2540,7 +2540,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:37:18+00:00",
+ "updated_at": "2026-12-02T08:37:34+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
