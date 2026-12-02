@@ -2013,7 +2013,7 @@
    "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
    "epic": null,
    "order": 78,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "32b593b4",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2022,7 +2022,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T00:05:26+00:00",
+   "updated_at": "2026-12-02T08:29:39+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2036,14 +2036,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T06:11:15+00:00",
-   "issue": 157,
-   "from": "pr-review",
-   "to": "done",
-   "by": "6b567d2a",
-   "note": null
-  },
   {
    "at": "2026-12-01T06:49:03+00:00",
    "issue": 8,
@@ -2435,6 +2427,14 @@
    "to": "pr-review",
    "by": "9c692a2a",
    "note": "PR 7 of 7 #177 head f6c2ac0: CI green, QA ✅, review 3 of 3 done (A findings fixed); STOP 2: follow-up for test-only delayed_allocation gating"
+  },
+  {
+   "at": "2026-12-02T08:29:39+00:00",
+   "issue": 175,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "32b593b4",
+   "note": null
   }
  ],
  "open": [
@@ -2464,7 +2464,7 @@
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T06:16:02+00:00",
+ "updated_at": "2026-12-02T08:29:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
