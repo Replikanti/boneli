@@ -1251,8 +1251,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sealed layer is synced (`syncfs`) before `seal` returns, and a pod's
   name files and their directories are written back before it resumes. The operator
   guide is `docs/sandbox-linux.md`. `boneli_sys::Features::nsdelegate`
-  checks a given mountinfo text, and `Features::probe_within` gives the
-  probe's children the caller's hang bound.
+  checks a given mountinfo text, `Features::probe_within` gives the
+  probe's children the caller's hang bound, and
+  `boneli_sys::fs::delayed_allocation` asks FIEMAP whether a file still
+  has data held back from the device.
 - `boneli-acceptance`: `pod_of_node_and_postgres` (target
   `boneli_acceptance_sandbox`) runs `node:22` and `postgres:17` from Docker
   Hub as one pod through the adapter's `Rootfs` seam over `boneli-oci`, in

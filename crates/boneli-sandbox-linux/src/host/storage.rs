@@ -4,6 +4,7 @@
 use super::*;
 use crate::faults::Fault;
 use boneli_app::{Broker, BrokerName, LayerRef};
+use std::os::fd::AsFd;
 use std::sync::mpsc;
 
 /// A pod of the phase that can be sealed, with this workspace.
@@ -118,53 +119,40 @@ fn sealed_layers_are_durable() {
     host.adapter.release(&layer).expect("release");
 }
 
-/// What the write-back of the name files removes from the page cache. A
-/// create also leaves the file system's own metadata dirty, which differs
-/// between file systems (none on the dev host's btrfs, 28 pages on the
-/// floor guest's ext4), so the test compares two creates of four
-/// containers: one with the write-back left out and one as it runs. The
-/// 12 name files are at least a page each, 48 KiB; the test asks for half
-/// of that less dirty with the write-back. `memory.stat` counts a change
-/// this small only after the kernel's periodic flush of its statistics
-/// (every 2 s), so each read waits 4 s.
+/// The name files are on the device once `create` returns: none is held
+/// as delayed allocation (FIEMAP, `boneli_sys::fs::delayed_allocation`),
+/// which is how ext4 and btrfs keep data that is only in the page cache.
+/// The control, a create with the write-back left out, shows that the same
+/// question sees such files. A cgroup's dirty bytes could not tell: on the
+/// floor guest's ext4 the write-back itself leaves the journal's metadata
+/// dirty (118,784 bytes with it, 49,152 without, run 46815052098).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn name_files_leave_nothing_dirty() {
-    // Alone: no other pod may write in the run's cgroup meanwhile.
-    let _runs = exclusive();
+    let _runs = shared();
     let host = Host::new("names-clean");
-    let mut spec = two();
-    spec.containers = (0..4)
-        .map(|k| container(&format!("c{k}"), "rootfs-1"))
-        .collect();
-    let scratch = fs::File::open(&host.scratch.0).expect("open the scratch directory");
-    let settled = || std::thread::sleep(std::time::Duration::from_secs(4));
-    // What one create leaves dirty, from a written-back start.
-    let dirtied = || {
-        boneli_sys::sync_filesystem(&scratch).expect("syncfs");
-        settled();
-        let before = unwritten();
-        let id = host.pod(&spec);
-        settled();
-        let left = unwritten();
-        host.adapter.destroy(&id).expect("destroy");
-        left.saturating_sub(before)
+    let held = |n: u64| -> Vec<String> {
+        let pod = host.scratch.path(&format!("root/pods/{n}"));
+        let mut held = Vec::new();
+        for c in ["c0", "c1"] {
+            for file in ["hosts", "hostname", "resolv.conf"] {
+                let path = pod.join(c).join(file);
+                let f = fs::File::open(&path).expect("open a name file");
+                if boneli_sys::fs::delayed_allocation(f.as_fd()).expect("fiemap") {
+                    held.push(format!("{c}/{file}"));
+                }
+            }
+        }
+        held
     };
-    // A first pod makes the adapter's directories.
-    dirtied();
     host.adapter.faults.inject(Fault::SkipWriteBack);
-    let without = dirtied();
+    let id = host.pod(&two());
     host.adapter.faults.clear();
-    let with = dirtied();
-    report(&format!(
-        "name_files_leave_nothing_dirty: a create of 4 containers leaves {without} bytes \
-         unwritten without the write-back, {with} with it"
-    ));
-    assert!(
-        without >= with + (24 << 10),
-        "the write-back removes {} bytes of {without}",
-        without.saturating_sub(with)
-    );
+    assert_eq!(held(1).len(), 6, "the control: unwritten files are seen");
+    host.adapter.destroy(&id).expect("destroy");
+    let id = host.pod(&two());
+    assert_eq!(held(2), Vec::<String>::new());
+    host.adapter.destroy(&id).expect("destroy");
 }
 
 /// The name files are host inodes bound into the pod, so the runner writes
