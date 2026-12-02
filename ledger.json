@@ -1938,16 +1938,16 @@
    "title": "boneli-https: three stalled-resolver tests (stalled_server_times_out, stalled_tcp_fallback, no_query_after_the_lookup_returns) flake under a loaded host",
    "epic": null,
    "order": 75,
-   "state": "pr-review",
-   "owner": "5508e62c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 171,
    "note": "",
-   "updated_at": "2026-12-01T21:37:38+00:00",
+   "updated_at": "2026-12-02T00:00:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2013,7 +2013,7 @@
    "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
    "epic": null,
    "order": 78,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2022,7 +2022,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-01T23:58:19+00:00",
+   "updated_at": "2026-12-02T00:00:52+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2036,22 +2036,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T00:44:17+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 5 of 7 = #160: review run 1 of 3: 11 findings, fix round running; QA running"
-  },
-  {
-   "at": "2026-12-01T02:09:08+00:00",
-   "issue": 144,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "1429a1ef",
-   "note": "round 2: run 2 of 3 found 5 (device nodes of Mount::Dev writable on 6.1 + glue tests), being fixed; then QA recheck and reviewer run 3 of 3"
-  },
   {
    "at": "2026-12-01T02:18:48+00:00",
    "issue": 161,
@@ -2435,6 +2419,22 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-02T00:00:49+00:00",
+   "issue": 166,
+   "from": "pr-review",
+   "to": "done",
+   "by": "5508e62c",
+   "note": null
+  },
+  {
+   "at": "2026-12-02T00:00:52+00:00",
+   "issue": 175,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2461,12 +2461,11 @@
   156,
   162,
   165,
-  166,
   173,
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-01T23:58:19+00:00",
+ "updated_at": "2026-12-02T00:00:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
