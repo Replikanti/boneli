@@ -2033,17 +2033,33 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 178,
+   "title": "boneli-sys: host-test time bounds fail on a host that starves one thread for minutes (CADENCE_STALL, SETUP_TIMEOUT, IO_BUF_HANG, reap after SetupTimeout)",
+   "epic": null,
+   "order": 79,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-02T08:29:55+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T06:49:03+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "accepting",
-   "by": "9c692a2a",
-   "note": "PR 5 of 7 = #160 (093f784): QA ok, review capped 3 of 3; STOP 2: findings 2-4 of run 3 as part 6 follow-ups"
-  },
   {
    "at": "2026-12-01T08:18:13+00:00",
    "issue": 161,
@@ -2435,6 +2451,14 @@
    "to": "implementing",
    "by": "32b593b4",
    "note": null
+  },
+  {
+   "at": "2026-12-02T08:29:55+00:00",
+   "issue": 178,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2461,10 +2485,11 @@
   156,
   162,
   165,
-  175
+  175,
+  178
  ],
  "xopen": [],
- "updated_at": "2026-12-02T08:29:39+00:00",
+ "updated_at": "2026-12-02T08:29:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
