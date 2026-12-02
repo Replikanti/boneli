@@ -627,8 +627,9 @@ fn buffered_inconclusive(v: BufferedHold) -> bool {
 
 /// Runs `run` until a run is conclusive ([`buffered_inconclusive`]), at
 /// most [`BUFFERED_ATTEMPTS`] times, reports every run, and fails unless
-/// the conclusive run is [`BufferedHold::Held`]; every verdict but
-/// `NotBuffered` decides at once, and `NotBuffered` on every attempt fails.
+/// the conclusive run is [`BufferedHold::Held`]; every verdict but the
+/// inconclusive ones (`NotBuffered`, `NoWitness`) decides at once, and an
+/// inconclusive run on every attempt fails.
 fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) {
     let mut inconclusive = std::collections::BTreeMap::new();
     let mut last = None;
@@ -1089,8 +1090,8 @@ fn keeper_need(w: WitnessCount) -> u64 {
 /// ticks) in every phase. Over T ticks such a keeper reads at most
 /// ⌊T/20⌋ + 1 times and its largest gap holds at most 19 ticks, so with R
 /// ticks outside it T ≤ R + 19, and it fails where ⌊(R + 19)/20⌋ + 1 <
-/// ⌊R/10⌋. That holds for R = 40 to 44 and for every R from 50 on, not for
-/// 45 to 49 (at 49: 4 reads, need 4), so 50. A slower keeper has a longer
+/// ⌊R/10⌋. That holds for R = 40 and for every R from 50 on, not for 41
+/// to 49 (at 49: 4 reads, need 4), so 50. A slower keeper has a longer
 /// gap; it is then judged on the whole span or, outside it, on at least 50
 /// ticks, where it needs 5 reads and has at most ⌊(50 + gap)/n⌋ + 1.
 /// Whether K20 is seen at all depends on the span, not on this: judged whole
