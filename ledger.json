@@ -374,11 +374,11 @@
    "title": "boneli-shim: PID 1, reaper, Landlock and Unix socket forwarders",
    "epic": 23,
    "order": 8,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "d1d668e0",
-   "pr": 187,
+   "pr": 189,
    "note": "PR 1 #187 merged; PR 2 (crate, musl CI, floor) in progress",
-   "updated_at": "2026-12-02T23:05:47+00:00",
+   "updated_at": "2026-12-02T23:43:13+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2138,14 +2138,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T02:24:53+00:00",
-   "issue": 8,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "9c692a2a",
-   "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 (preflight, acceptance, floor leg, guide, ADR-042 accepted, Closes #8) in progress; inputs: comment 7332799585"
-  },
-  {
    "at": "2026-12-02T03:25:51+00:00",
    "issue": 8,
    "from": "implementing",
@@ -2536,6 +2528,14 @@
    "to": "implementing",
    "by": "d1d668e0",
    "note": "PR 1 #187 merged; PR 2 (crate, musl CI, floor) in progress"
+  },
+  {
+   "at": "2026-12-02T23:43:13+00:00",
+   "issue": 9,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "d1d668e0",
+   "note": null
   }
  ],
  "open": [
@@ -2564,7 +2564,7 @@
   182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T23:05:47+00:00",
+ "updated_at": "2026-12-02T23:43:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
