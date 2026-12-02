@@ -2108,25 +2108,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 182,
+   "title": "Deliver a customer's anonymized database snapshot into a pod (data ladder step 2)",
+   "epic": null,
+   "order": 82,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-02T17:31:50+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    31
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T23:58:19+00:00",
-   "issue": 175,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-01T23:58:19+00:00",
-   "issue": 175,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-02T00:00:49+00:00",
    "issue": 166,
@@ -2510,6 +2520,22 @@
    "to": "implementing",
    "by": "0ae8fed0",
    "note": null
+  },
+  {
+   "at": "2026-12-02T17:31:50+00:00",
+   "issue": 182,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-02T17:31:50+00:00",
+   "issue": 182,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2535,10 +2561,11 @@
   156,
   178,
   179,
-  180
+  180,
+  182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T17:29:41+00:00",
+ "updated_at": "2026-12-02T17:31:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
