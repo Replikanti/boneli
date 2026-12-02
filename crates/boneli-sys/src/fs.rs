@@ -407,8 +407,9 @@ mod tests {
     /// [`delayed_allocation`] answer on a file just written: `None` when it
     /// can (`Ok(true)`); a reason for `Ok(false)` (ext4 with `nodelalloc`,
     /// `data=journal` or `inline_data`, ZFS) and for a file system without
-    /// FIEMAP (EOPNOTSUPP from tmpfs and ZFS, ENOTTY); any other error is
-    /// returned as it is, never a skip.
+    /// FIEMAP (EOPNOTSUPP from tmpfs and ZFS); any other error is returned
+    /// as it is, never a skip. ENOTTY is one of them: it answers an ioctl
+    /// number the kernel does not know, so a wrong `FS_IOC_FIEMAP` fails.
     fn fiemap_gap(first: Result<bool>) -> Result<Option<String>> {
         match first {
             Ok(true) => Ok(None),
@@ -416,7 +417,7 @@ mod tests {
                 "the file system reports no delayed allocation".to_string(),
             )),
             Err(Error::Sys {
-                errno: libc::EOPNOTSUPP | libc::ENOTTY,
+                errno: libc::EOPNOTSUPP,
                 ..
             }) => Ok(Some("the file system has no FIEMAP".to_string())),
             Err(e) => Err(e),
@@ -477,16 +478,17 @@ mod tests {
             fiemap_gap(Ok(false)),
             Ok(Some(r)) if r == "the file system reports no delayed allocation"
         ));
-        for errno in [libc::EOPNOTSUPP, libc::ENOTTY] {
-            assert!(
-                matches!(
-                    fiemap_gap(sys(errno)),
-                    Ok(Some(r)) if r == "the file system has no FIEMAP"
-                ),
-                "errno {errno}"
-            );
-        }
-        for errno in [libc::EIO, libc::EBADF, libc::EFAULT, libc::EINVAL] {
+        assert!(matches!(
+            fiemap_gap(sys(libc::EOPNOTSUPP)),
+            Ok(Some(r)) if r == "the file system has no FIEMAP"
+        ));
+        for errno in [
+            libc::ENOTTY,
+            libc::EIO,
+            libc::EBADF,
+            libc::EFAULT,
+            libc::EINVAL,
+        ] {
             assert!(
                 matches!(
                     fiemap_gap(sys(errno)),
@@ -502,7 +504,7 @@ mod tests {
     }
 
     /// A file system without FIEMAP (`/dev/shm`, tmpfs on common hosts)
-    /// fails with the call and EOPNOTSUPP or ENOTTY, which [`fiemap_gap`]
+    /// fails with the call and EOPNOTSUPP, which [`fiemap_gap`]
     /// names as a skip. Where `/dev/shm` is missing or answers FIEMAP, there
     /// is nothing to check.
     #[test]
@@ -518,7 +520,7 @@ mod tests {
                         e,
                         Error::Sys {
                             call: "ioctl(FS_IOC_FIEMAP)",
-                            errno: libc::EOPNOTSUPP | libc::ENOTTY,
+                            errno: libc::EOPNOTSUPP,
                         }
                     ),
                     "{e:?}"
