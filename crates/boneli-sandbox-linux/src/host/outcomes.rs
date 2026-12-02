@@ -401,18 +401,29 @@ fn hostile_comm_is_escaped() {
 }
 
 /// The host's binary behind this process, which the pod's programs are
-/// clones of until their `execve`: its mode and times. A change of an
-/// attribute changes its ctime too.
-fn host_binary() -> (u32, i64, i64, i64, i64) {
+/// clones of until their `execve`: its mode, its times of change and the
+/// names of its extended attributes (`listxattr` through perl, whose call
+/// number is the architecture's). Not its ctime: the other tests link the
+/// same file into their images.
+fn host_binary() -> (u32, i64, i64, String) {
     use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(std::env::current_exe().expect("current_exe")).expect("stat");
-    (
-        m.mode(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    )
+    let exe = std::env::current_exe().expect("current_exe");
+    let m = fs::metadata(&exe).expect("stat");
+    let script = "my $nr = { x86_64 => 194, aarch64 => 14 }->{(POSIX::uname())[4]} // die; \
+        my $b = \"\\0\" x 65536; my $n = syscall($nr, $ARGV[0], $b, 65536); \
+        die \"listxattr: $!\" if $n < 0; print substr($b, 0, $n);";
+    let out = std::process::Command::new("/usr/bin/perl")
+        .args(["-MPOSIX", "-e", script])
+        .arg(&exe)
+        .output()
+        .expect("run perl");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names = String::from_utf8_lossy(&out.stdout).replace('\0', " ");
+    (m.mode(), m.mtime(), m.mtime_nsec(), names)
 }
 
 /// A program, a symlink or a `#!` line that names `/proc/self/exe` would run
