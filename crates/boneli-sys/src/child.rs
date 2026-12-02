@@ -39,11 +39,15 @@ pub enum Step {
     Signals = 5,
     /// `dup2` of the three stdio descriptors; the item is the target fd.
     Stdio = 6,
-    /// `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`. For an anchor and a
-    /// join (ADR-042, D3): item 0 every descriptor but the kept ones closed
-    /// right after the clone, item 1 an anchor's close down to its pins
-    /// and report pipe before the release, item 2 a later anchor's close
-    /// down to its own after the inner clone.
+    /// Item 0: every descriptor but the kept ones closed right after the
+    /// clone, for an anchor and a join (ADR-042, D3) and for `spawn`'s
+    /// child, which keeps its stdio sources, listener socket and report
+    /// pipe (#156); then, before a program's exec (`spawn` and a joined
+    /// exec), `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` under the same
+    /// item, the close-on-exec sweep of ADR-007 D4, whose sequence lists
+    /// only that sweep. Item 1 an anchor's close down to its pins and
+    /// report pipe before the release, item 2 a later anchor's close down
+    /// to its own after the inner clone.
     CloseFds = 7,
     /// `execve` of the program.
     Exec = 8,
@@ -188,9 +192,13 @@ impl Step {
         Step::ExecDomain,
     ];
 
-    /// The steps of `spawn` in the order the child runs them.
-    /// [`Step::MountTarget`] precedes each mount.
+    /// The steps of `spawn` in the order the child runs them: the
+    /// descriptors it does not keep closed first (#156), as for an anchor
+    /// and a join. [`Step::MountTarget`] precedes each mount; the
+    /// close-on-exec sweep before the privilege steps is the second
+    /// injection point of [`Step::CloseFds`].
     pub const SEQUENCE: [Step; 31] = [
+        Step::CloseFds,
         Step::SetGroups,
         Step::GidMap,
         Step::UidMap,
@@ -212,7 +220,6 @@ impl Step {
         Step::Setsid,
         Step::Signals,
         Step::Stdio,
-        Step::CloseFds,
         Step::Securebits,
         Step::CapBoundingSet,
         Step::CapAmbient,
@@ -891,6 +898,18 @@ pub(crate) fn close_except(keep: &[c_int]) -> Result<(), i32> {
     close_gap(from, u32::MAX)
 }
 
+/// What a `spawn` child keeps through its first close: its three stdio
+/// sources, its listener socket and its report pipe, ascending as
+/// [`close_except`] needs them. A fixed array sorted in place: the child
+/// neither allocates nor locks (ADR-007, D4). Equal entries stay; the
+/// close passes over them.
+fn spawn_keep(exec: &ExecPlan<'_>, report_fd: c_int) -> [c_int; 5] {
+    let [stdin, stdout, stderr] = exec.stdio;
+    let mut keep = [stdin, stdout, stderr, exec.listener_sock, report_fd];
+    keep.sort_unstable();
+    keep
+}
+
 fn close_gap(first: u32, last: u32) -> Result<(), i32> {
     // SAFETY: close_range takes plain integers.
     let rc = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) };
@@ -958,7 +977,14 @@ fn steps(plan: &ChildPlan<'_>) -> Result<(), Failure> {
             inject(fault, Step::CloseFds)?;
             close_except(anchor.keep).map_err(|e| fail(Step::CloseFds, 0, e))?;
         }
-        Action::Exec(_) | Action::ProbeIds => {}
+        Action::Exec(exec) => {
+            // As for an anchor (ADR-042, D3): another spawn in its own setup
+            // would otherwise wait for this child's exec on its report pipe.
+            inject(fault, Step::CloseFds)?;
+            close_except(&spawn_keep(exec, plan.report_fd))
+                .map_err(|e| fail(Step::CloseFds, 0, e))?;
+        }
+        Action::ProbeIds => {}
     }
 
     inject(fault, Step::SetGroups)?;
@@ -1353,7 +1379,9 @@ fn exec_tail(exec: &ExecPlan<'_>, fault: Fault) -> Result<(), Failure> {
 
     // Every other descriptor, inherited or leaked by another thread, closes
     // at exec (CVE-2024-21626 class). CLOEXEC instead of closing keeps the
-    // report pipe open until the exec itself.
+    // report pipe open until the exec itself. The early close right after
+    // the clone already dropped the runner's descriptors; this sweep
+    // covers what the steps since opened or a joined exec's stages kept.
     inject(fault, Step::CloseFds)?;
     // SAFETY: close_range takes plain integers.
     let rc = unsafe {
@@ -1488,11 +1516,20 @@ mod tests {
         }
         assert_eq!(Step::ExecDomain.code(), 37);
         assert_eq!(Step::Release.code(), 36);
+        // spawn's child closes the runner's descriptors first (#156), as
+        // anchors and joins do (ADR-042, D3).
+        for sequence in [
+            &Step::SEQUENCE[..],
+            &Step::ANCHOR_SEQUENCE,
+            &Step::JOIN_SEQUENCE,
+            &Step::EXEC_SEQUENCE,
+        ] {
+            assert_eq!(sequence[0], Step::CloseFds, "{sequence:?}");
+        }
         let n = Step::SEQUENCE.len();
         assert_eq!(
-            Step::SEQUENCE[n - 10..],
+            Step::SEQUENCE[n - 9..],
             [
-                Step::CloseFds,
                 Step::Securebits,
                 Step::CapBoundingSet,
                 Step::CapAmbient,
@@ -1507,5 +1544,29 @@ mod tests {
         assert_eq!(Step::Listener.code(), 30);
         assert_eq!(Step::Listener.name(), "listener");
         assert_eq!(Step::from_code(9999), None);
+    }
+
+    #[test]
+    fn spawn_keep_is_ascending_and_complete() {
+        let plan = |stdio: [c_int; 3], listener_sock: c_int| ExecPlan {
+            program: c"/bin/true",
+            argv: &[],
+            envp: &[],
+            stdio,
+            ops: &[],
+            cgroup: -1,
+            privileges: PrivilegeDrop {
+                cap_last_cap: 0,
+                filter: &[],
+                listener: true,
+            },
+            listener_sock,
+        };
+        // Unsorted sources: close_except needs them ascending, or it would
+        // close the gap below a smaller number it already passed.
+        assert_eq!(spawn_keep(&plan([9, 7, 8], 5), 4), [4, 5, 7, 8, 9]);
+        assert_eq!(spawn_keep(&plan([3, 4, 5], 11), 10), [3, 4, 5, 10, 11]);
+        // Equal sources stay: five entries, the close passes over them.
+        assert_eq!(spawn_keep(&plan([6, 6, 6], 2), 1), [1, 2, 6, 6, 6]);
     }
 }

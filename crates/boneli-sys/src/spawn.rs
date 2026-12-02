@@ -768,6 +768,13 @@ pub(crate) fn await_report(read: &OwnedFd, launched: &Launched, timeout: Duratio
 /// answers and records ([`Child::denials`], ADR-043). Returns once the
 /// program was exec'd and the supervisor runs.
 ///
+/// Like an anchor's and a join's (ADR-042, D3), the child first closes
+/// every descriptor but its stdio sources, its listener socket and its
+/// report pipe, so a child in its setup never holds a copy of the runner's
+/// descriptors, among them another `spawn`'s report pipe, whose end that
+/// `spawn` waits for (#156). This early close precedes the close-on-exec
+/// sweep of ADR-007 D4, whose sequence lists only that sweep.
+///
 /// Errors before the clone: [`Error::ZeroSetupTimeout`],
 /// [`Error::RelativeProgram`], [`Error::RunningAsRoot`],
 /// [`Error::SetuidCaller`], [`Error::Nul`], [`Error::InvalidEnvName`], and
@@ -1295,6 +1302,62 @@ mod tests {
         drop(s);
         assert!(pid > 0 && reaped(pid), "child {pid} reaped");
         assert_eq!(open_fds(), before, "no descriptor leaked");
+    }
+
+    #[test]
+    #[ignore = "host: unprivileged user namespaces"]
+    fn spawn_child_holds_no_runner_descriptor() {
+        // A pipe of the runner's, standing for another spawn's report pipe,
+        // open while a child is cloned. The child hangs at its first step
+        // after the early close; the pipe must still see its last writer go
+        // when the runner closes it (#156, ADR-042 D3 for anchors and
+        // joins).
+        let _host = crate::test_guard::host_lock();
+        let unit = crate::test_guard::UnitRoot::new();
+        let cg = crate::test_guard::sandbox_cgroup("spawn-fds");
+        let bound = Duration::from_secs(3);
+        let s = spec_on("/bin/true", bound, &unit.root, &cg);
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: fds is a valid array of two ints for pipe2 to fill.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe2 succeeded, so fds[0] is open and owned once.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above, for the write end.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let mut pid = 0;
+        let result = std::thread::scope(|scope| {
+            let spawned =
+                scope.spawn(|| spawn_inner(&s, Fault::Hang(Step::SetGroups), &mut pid).map(|_| ()));
+            // Until the child exists; dropping the write end before the
+            // clone would make the hang-up below vacuous.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while crate::test_guard::children().is_empty() {
+                assert!(Instant::now() < deadline, "no child");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(write);
+            let mut pfd = libc::pollfd {
+                fd: read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd is one valid pollfd for the call's duration.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            let hung_up = rc > 0 && pfd.revents & libc::POLLHUP != 0;
+            (hung_up, spawned.join().expect("the spawn thread"))
+        });
+        assert!(
+            result.0,
+            "the spawn child holds a copy of the runner's pipe"
+        );
+        assert!(
+            matches!(result.1, Err(Error::SetupTimeout(t)) if t == bound),
+            "{:?}",
+            result.1
+        );
+        drop(s);
+        assert!(pid > 0 && reaped(pid), "child {pid} reaped");
+        cg.destroy().expect("destroy the cgroup");
     }
 
     #[test]
