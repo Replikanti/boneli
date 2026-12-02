@@ -1,0 +1,182 @@
+//! The fault injections of this crate's tests (ADR-042, D8). Outside
+//! `cfg(test)` there are none: the value is empty and every hook does what
+//! it would do without it, so nothing here can be set through a
+//! configuration.
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use boneli_sys::{Child, Collected};
+
+use crate::pod::Pod;
+
+#[cfg(test)]
+use boneli_sys::End;
+#[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
+
+/// A fault a test injects.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Fault {
+    /// The supervisor of the next exec stops right after its start.
+    LoseExecSupervisor,
+    /// The statistics keeper of a new pod stops before its first check.
+    KeeperFailsInCreate,
+    /// A freeze has no time.
+    ZeroFreezeBound,
+    /// The pod's `destroy` begins right after the next exec's program was
+    /// placed in the cgroup and too late for its kill to end it.
+    DestroyBegins,
+    /// A start waits until its service has ended.
+    ServiceEndsAtOnce,
+    /// A name file of the pod's last container is gone before its anchor
+    /// resumes.
+    LastResume,
+    /// A drop does not wait for pods that were left.
+    ZeroLeftoverBound,
+    /// A thaw reports a failure after it thawed.
+    ThawFails,
+    /// The kill of an exec at its wall limit reports that it did not end it
+    /// within the bound.
+    KillTimesOut,
+}
+
+/// The injected faults.
+#[derive(Debug, Default)]
+pub(crate) struct Faults {
+    #[cfg(test)]
+    set: Mutex<BTreeSet<Fault>>,
+}
+
+#[cfg(test)]
+impl Faults {
+    /// Injects `fault` until [`Faults::clear`].
+    pub(crate) fn inject(&self, fault: Fault) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(fault);
+    }
+
+    /// Removes every fault.
+    pub(crate) fn clear(&self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn has(&self, fault: Fault) -> bool {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&fault)
+    }
+
+    pub(crate) fn exec_started(&self, child: &mut Child, destroying: &AtomicBool) {
+        if self.has(Fault::LoseExecSupervisor) {
+            child.fail_supervisor();
+        }
+        if self.has(Fault::DestroyBegins) {
+            destroying.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn created(&self, pod: &Pod) {
+        if self.has(Fault::KeeperFailsInCreate) {
+            pod.fail_keeper(5);
+        }
+    }
+
+    pub(crate) fn service_started(&self, child: &Child) {
+        while self.has(Fault::ServiceEndsAtOnce) && !child.exited().expect("look at the pidfd") {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) fn freeze_bound(&self, bound: Duration) -> Duration {
+        if self.has(Fault::ZeroFreezeBound) {
+            Duration::ZERO
+        } else {
+            bound
+        }
+    }
+
+    pub(crate) fn leftover_bound(&self, bound: Duration) -> Duration {
+        if self.has(Fault::ZeroLeftoverBound) {
+            Duration::ZERO
+        } else {
+            bound
+        }
+    }
+
+    pub(crate) fn collected(
+        &self,
+        got: Result<Collected, boneli_sys::Error>,
+    ) -> Result<Collected, boneli_sys::Error> {
+        match got {
+            Ok(c) if c.end == End::TimedOut && self.has(Fault::KillTimesOut) => {
+                Err(boneli_sys::Error::KillTimeout(crate::outcome::KILL_BOUND))
+            }
+            got => got,
+        }
+    }
+
+    pub(crate) fn before_resume(&self, last: bool, files: &Path) {
+        if last && self.has(Fault::LastResume) {
+            std::fs::remove_file(files.join("hosts")).expect("remove the hosts file");
+        }
+    }
+
+    pub(crate) fn thawed(
+        &self,
+        thawed: Result<(), boneli_sys::Error>,
+    ) -> Result<(), boneli_sys::Error> {
+        if self.has(Fault::ThawFails) {
+            return Err(boneli_sys::Error::CgroupFile {
+                file: "cgroup.freeze",
+                errno: 5,
+            });
+        }
+        thawed
+    }
+}
+
+#[cfg(not(test))]
+impl Faults {
+    pub(crate) fn exec_started(&self, _: &mut Child, _: &AtomicBool) {}
+
+    pub(crate) fn created(&self, _: &Pod) {}
+
+    pub(crate) fn service_started(&self, _: &Child) {}
+
+    pub(crate) fn freeze_bound(&self, bound: Duration) -> Duration {
+        bound
+    }
+
+    pub(crate) fn leftover_bound(&self, bound: Duration) -> Duration {
+        bound
+    }
+
+    pub(crate) fn collected(
+        &self,
+        got: Result<Collected, boneli_sys::Error>,
+    ) -> Result<Collected, boneli_sys::Error> {
+        got
+    }
+
+    pub(crate) fn before_resume(&self, _: bool, _: &Path) {}
+
+    pub(crate) fn thawed(
+        &self,
+        thawed: Result<(), boneli_sys::Error>,
+    ) -> Result<(), boneli_sys::Error> {
+        thawed
+    }
+}

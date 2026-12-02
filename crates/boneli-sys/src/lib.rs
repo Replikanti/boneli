@@ -63,7 +63,9 @@ mod spawn;
 mod thread;
 
 pub use anchor::{Anchor, AnchorSpec, ExecSpec, Families, Fill};
-pub use cgroup::{Cgroup, CpuMax, Frozen, Limits, OomKills, Parent, leaked_cgroups};
+pub use cgroup::{
+    Cgroup, CpuMax, Frozen, Limits, OomKills, Parent, forget_removed_cgroup, leaked_cgroups,
+};
 pub use child::Step;
 pub use collect::{Collected, End, Stream};
 pub use error::{Error, ListenerError, ProtocolError, Result};

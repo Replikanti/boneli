@@ -996,34 +996,15 @@ impl Anchor {
     /// this process records ([`Child::denials`], ADR-043). The program is
     /// PID 1 of its namespace and takes its orphans; it ends with them.
     ///
+    /// A service is the same; the caller keeps the [`Child`] and watches its
+    /// pidfd, and dropping it kills the service. What it gets as `stdio` is
+    /// the workload's to change through the mount it was opened on, so it
+    /// must be no file of the host on a writable mount (ADR-045, D7).
+    ///
     /// Errors as `spawn`'s, and [`Error::InvalidAnchor`] unless the anchor
     /// holds.
     pub fn exec(&self, spec: &ExecSpec, stdio: Stdio) -> Result<Child> {
         self.exec_inner(spec, stdio, Fault::None, Seam::None)
-    }
-
-    /// A service (ADR-042, D2): [`Anchor::exec`] with `/dev/null` as its
-    /// three standard descriptors, since its output is discarded. The
-    /// caller keeps the [`Child`] and watches its pidfd; dropping it kills
-    /// the service.
-    pub fn start(&self, spec: &ExecSpec) -> Result<Child> {
-        let null = || -> Result<OwnedFd> {
-            std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/null")
-                .map(OwnedFd::from)
-                .map_err(|e| Error::Sys {
-                    call: "open(/dev/null)",
-                    errno: e.raw_os_error().unwrap_or(libc::EIO),
-                })
-        };
-        let stdio = Stdio {
-            stdin: null()?,
-            stdout: null()?,
-            stderr: null()?,
-        };
-        self.exec(spec, stdio)
     }
 
     pub(crate) fn exec_inner(

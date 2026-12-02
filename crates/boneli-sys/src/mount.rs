@@ -1886,6 +1886,50 @@ mod tests {
         ));
     }
 
+    /// Whatever its container's root mounts, an exec joined to it mounts
+    /// procfs alone, so it has no bind or overlay of its own (ADR-042, D4).
+    #[test]
+    fn joined_operations_mount_procfs_alone() {
+        let root = root_with(
+            &["/l/a"],
+            vec![
+                Mount::Bind {
+                    source: PathBuf::from("/host"),
+                    target: p("/bound"),
+                    writable: true,
+                },
+                Mount::Overlay {
+                    lower: PathBuf::from("/l"),
+                    upper: PathBuf::from("/u"),
+                    work: PathBuf::from("/w"),
+                    target: p("/over"),
+                },
+                Mount::Tmpfs {
+                    target: p("/tmp"),
+                    size_bytes: 1 << 20,
+                    inodes: None,
+                    mode: 0o1777,
+                },
+                proc_at("/proc"),
+                Mount::Dev {
+                    target: p("/dev"),
+                    shm_size_bytes: 1 << 20,
+                },
+                Mount::Cgroup2 {
+                    target: p("/sys/fs/cgroup"),
+                },
+            ],
+        );
+        let ops = plan_joined(&root, &p("/workspace")).expect("plan");
+        assert!(
+            matches!(
+                &ops[..],
+                [Op::CurrentRoot, Op::Proc { index: 3, .. }, Op::Cwd { .. }]
+            ),
+            "{ops:?}"
+        );
+    }
+
     #[test]
     fn joined_operations_cover_every_procfs() {
         let root = root_with(

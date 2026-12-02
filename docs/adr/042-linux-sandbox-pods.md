@@ -12,8 +12,10 @@ still lacked come as part 5, before the adapter, part 6), and this ADR
 grows with them: each PR adds the decision it implements, and the last
 one accepts the ADR. This revision holds D1, from part 1, D2, from part
 2 with the clauses of part 5, D3, from part 3 with two follow-ups of its
-review in part 4, D5 and the copier of D6, from part 4, and the remover
-of D6, the runtime calls of D8 and the port side of D10, from part 5.
+review in part 4, D5 and the copier of D6, from part 4, the remover of
+D6, the runtime calls of D8 and the port side of D10, from part 5, and
+D4, the lock and the freeze of D5, the rest of D6, D7, D8's outcomes and
+D10's adapter side, from part 6. D9, the host preflight, is part 7's.
 
 The sandbox copies a workspace in when a sandbox is created and exports
 one when the agent is done (ADR-004, D11). The format is ADR-010's (D2):
@@ -187,9 +189,12 @@ brokers; the others (a database, a cache) get their own root, `/tmp` and
 - `n = 0`;
 - any size of 0: for a tmpfs, 0 means unlimited (ADR-007);
 - `workspace_bytes + n × (tmp_bytes + shm_bytes) > memory_bytes`, or a sum
-  past 2^64. Every writable file system of the pod is a tmpfs charged to
-  the pod's `memory.max` (D4); a tmpfs cap above `memory.max` never fires
-  before the OOM kill, so it would bound nothing;
+  past 2^64. Every writable file system of the pod is a tmpfs, and what
+  the pod writes there is charged to its `memory.max` (D4; the copied-in
+  bytes are the runner's until the pod rewrites them, and it can rewrite
+  all of them, so the sum stays what it is); a tmpfs cap above
+  `memory.max` never fires before the OOM kill, so it would bound
+  nothing;
 - `processes < n + 2`. Each container's anchor (D3) is one task for the
   pod's life, and an exec needs two while it starts: the joining process
   and the program it clones. With `n + 1` the first exec cannot start;
@@ -343,7 +348,15 @@ after one that timed out), `CapsCounts` (at 2), `RefusalsInVerifyOnly` and
 `service-refusals-reported`, `CommandsReachServices`,
 `LosesRefusalsNextToServices`, `AgainCarriesServices`,
 `SettledCarriesServices` and `TimeoutClearsServices`: no refused command
-had run next to a service.
+had run next to a service. Its last three findings came with part 6
+(STOP 2 of part 5): `ListsUnexecutedStarts` (a start that failed at its
+program has a record; the clause had only failed starts in unknown
+containers, so the fixture has an `unstartable` command now), an `end`
+command that ran must end with `Code(0)` (an `end` that is no program
+ended no service and passed), and the fixture's documentation says that a
+command is PID 1 of its PID namespace, so `refused_kinds` must end by a
+fault: the kernel drops a signal PID 1 sends itself with the default
+action.
 
 `copy-out-no-symlink` closes what ADR-004 (D11) left to #8. It requires
 `Failed`, not `NotFound`: an adapter cannot report a refused symlink as a
@@ -428,7 +441,7 @@ The real adapter needs what `spawn` (ADR-007, D4) cannot give: several
 containers that share one loopback, commands that run in a container
 that already exists, and a holder for the layer pins of ADR-025 (D2)
 that lives exactly as long as the pod. Part 3 adds this to `boneli-sys`
-(`src/anchor.rs`, `src/release.rs`); the adapter that uses it is part 6.
+(`src/anchor.rs`, `src/release.rs`); the adapter of part 6 uses it.
 
 **A pod** is one user namespace with ADR-007's single id mapping (D1)
 and one network namespace with only `lo`, inside one cgroup (ADR-007,
@@ -444,8 +457,7 @@ mount, UTS and IPC namespaces and holds its pins as open descriptors.
   its fill point which loopback addresses exist (`/etc/hosts` lists
   `::1` only where `lo` has it, D7).
 - **A later anchor** (`Anchor::join`) and **every command**
-  (`Anchor::exec`, and `Anchor::start` for a service, whose three
-  standard descriptors are `/dev/null`) start in two stages. Stage 1 is
+  (`Anchor::exec`, for a service too) start in two stages. Stage 1 is
   cloned into the pod's cgroup with no namespace. It calls `setns` on
   the anchor's pidfd and then `unshare`, then clones stage 2 with
   `CLONE_PARENT | CLONE_PARENT_SETTID`, records its pid and exits:
@@ -492,7 +504,7 @@ then `openat2` beneath it with `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS |
 RESOLVE_NO_MAGICLINKS`, so a symlink in an image cannot point the runner,
 which holds the git token, at a host path (`fill_follows_no_symlink`).
 There it copies the workspace in and creates the mount points of the
-dependency binds (part 6). Then it resumes the anchor, which mounts the
+dependency binds (D4, D6). Then it resumes the anchor, which mounts the
 rest, pivots, sets its hostname, calls `setsid`, drops every privilege
 (ADR-007, D9) and loads the plain seccomp program. An anchor installs it
 without a listener: it runs no workload, so there is no denied call to
@@ -739,8 +751,103 @@ Known limit: the kernel behaviour this relies on (`setns` with several
 namespaces through a pidfd, Linux 5.8; a new procfs over the anchor's
 in a mount namespace of the same user namespace, whose mounts are not
 locked; `CLONE_PARENT_SETTID` with `clone3`) is verified on the dev host
-(Linux 7.2) and the CI legs only, not on the 6.1 floor (ADR-044), as
-ADR-007 states for unswept kernels.
+(Linux 7.2), on the CI legs and, since #144 (ADR-045), on the 6.1 floor,
+whose leg runs boneli-sys's host suite with the anchor tests; the kernels
+between stay unswept, as ADR-007 says. The adapter's own suite joins that
+leg in part 7.
+
+**No program runs the runner's binary** (ADR-047, from review run 1 of
+part 6). Until its `execve` a program is a clone of the runner, so a
+program path, a symlink, a `#!` line or an ELF interpreter that names
+`/proc/self/exe` made the runner's binary the program, through the host's
+writable mount (the class of CVE-2019-5736). Every program now runs in a
+Landlock domain that allows execution beneath its root only; the pod's
+cases are refused with EACCES, an exec `Failed` and a start without a
+service, in each container, as root and as a user, and the host binary
+keeps its mode and times (`the_runners_binary_never_runs`). A debugger
+inside one program, and renames and links across directories, work as
+before (`a_debugger_works_inside_one_exec`,
+`renames_and_links_across_directories`). ADR-047's known limits hold for
+pods as they are: a host interpreter registered in binfmt_misc with the
+flag `F` still runs for files of its magic (the runner's view of the
+host, not the pod's choice); a pod has no root of one layer (D7); and no
+process of a pod with the runner's `exe_file` shares a PID namespace with
+a program: anchors and first stages are in PID namespaces of their own,
+and the second stage is the program itself.
+
+### D4. Writable storage is tmpfs only (part 6)
+
+`/workspace` (the first container only: `workspace_bytes`, `nr_inodes` =
+`workspace_inodes`, mode 0700, which `materialize` requires of its
+target), `/tmp` and `/dev/shm` of each container are tmpfs of the sizes
+the spec gives; the root stays read-only. Nothing a workload writes
+reaches the host's disk except through `seal`, which is bounded (D6), and
+a pod ends with its memory: no file outlives it, and it has no file on a
+host file system to write, so ADR-007 D8's buffered-writeback OOM and the
+release of `O_DIRECT` bios after the lift have nothing to arise from. That
+is not the same as no block-device write: `sync(2)` in a pod runs the host
+file system's own writeback in the pod's task (#157), and part 2 of #162
+denies it. `memory.swap.max` of the pod is 0, because swap would move its
+tmpfs pages onto the disk. PostgreSQL keeps its data and its socket
+directory under `/tmp`, which is the command line of #13 and #31.
+
+**No `io.max`, for reads either** (requirements from #157 and #162,
+operator 2026-12-01; the plan had a `LinuxSandboxConfig::io` for reads of
+the layers). A limit on a task is a limit on whatever that task carries for
+the host: beside a pod at `wbps` 8 MiB/s a host `fdatasync` took 2.8 and
+4.3 s instead of 0.05 to 0.10 s (btrfs), and beside a read limit alone
+11.3 to 12.6 s instead of 0.2 to 0.9 s (ext4; both measured in those
+issues). So the adapter sets none, and no `memory.max` is sized from one.
+
+**One function builds every mount list** (`pod::mounts`), and it has one
+place that makes a bind, read-only. A requirement from #144: before Linux
+6.11 a sandboxed process can change `security.*` attributes of any file
+in a writable bind (ADR-045, D7). `no_pod_mount_is_a_writable_bind` takes
+the list of every container, with and without dependencies and brokers
+(the phase changes nothing else), and fails on a writable bind or
+overlay. The overlay is a requirement of its own, from #165: the last
+unmount of a writable overlay syncs the whole file system of its `upper`,
+also from a process that exits with it. An exec and a service have no list
+but the procfs mounts of a joined process
+(`joined_operations_mount_procfs_alone`). The host tests need no bind of the host either: a container's
+root there is the host's `/usr` as a read-only layer, so the test-only
+host binds the plan had are gone.
+
+**Who pays for the copy-in.** A tmpfs page is charged to the cgroup of
+the process that first writes it, and the copy-in is the runner's.
+Measured on the dev host (2026-11-30): 100 MiB a process of cgroup
+`runner` wrote through `/proc/<pid>/root` into a tmpfs of cgroup `pod`
+were 104,857,600 bytes of `shmem` in `runner` and 0 in `pod`, also after
+the pod rewrote half of it in place; after it truncated the file and
+wrote 50 MiB, 0 and 52,428,800. `copied_in_bytes_are_not_the_pods` pins
+it on the adapter: 0 bytes of `shmem` in a pod with 64 MiB copied in
+(dev host; the test asks for less than 32 MiB, half). So up to
+`workspace_bytes` per live pod sit in the runner's cgroup, and the
+runner's memory must hold the sum over its live pods, besides the exports
+(Consequences).
+
+**The runner must not swap.** The pod's swap limit does not reach those
+pages, and a pod can rewrite them in place. So `LinuxSandbox::new` writes
+`0` to `memory.swap.max` of the runner's own cgroup (the `0::` line of
+`/proc/self/cgroup`) and reads it back; what it reads decides, so a
+service with `MemorySwapMax=0` whose cgroup is not the runner's to write
+passes too. Otherwise it refuses, naming that setting and the override
+`HostOverrides::allow_runner_swap` (the operator's decision of
+2026-11-30), and what an override lets through is in
+`LinuxSandbox::overridden`, for the runner's log. Exports and the git
+token stay out of swap with it. Rejected: a copy-in by a process of the
+pod's cgroup, which is a write protocol in new unsafe child code or the
+exec'd helper STOP 1 decision 2 rejected; and documenting it only, which
+gives the guarantee up.
+
+Known limit: `nr_inodes` counts more than inodes. Since Linux 6.6 the
+kernel charges an inode's security label to the same budget
+(`shmem_initxattrs`, 1,024 bytes an inode), so where files are labelled
+(SELinux) a workspace of exactly `workspace_inodes` does not fit: on the
+dev host a snapshot of 12 inodes needs 14, and with 12 the copy-in fails
+with ENOSPC, which fails the `create` (`workspace_inodes_cover_snapshot`).
+Adding the label's size was rejected: it is the host policy's, and on a
+host without labels it would admit more inodes than the spec says.
 
 ### D5. Reading the trees a pod wrote: `copy_out`, `export`, `seal`
 
@@ -908,9 +1015,35 @@ task enters, so a workload that changes its mode through a cgroup2 mount
 of its own cannot keep a freeze or a thaw from landing (the reason
 ADR-007 D8 gives for the kill). A frozen task still dies of SIGKILL, so
 `destroy` and the OOM group kill work on a frozen pod. The bound is one
-of D8's hang bounds, fixed with them in part 6. Operations on one pod are
-serialized by a per-pod lock, so a freeze never lands inside an `exec` of
-the same pod; the lock is the pod's, part 6.
+of D8's hang bounds, fixed with them in part 6.
+
+**The lock and the freeze (part 6).** The adapter holds a map of its pods
+under a mutex, and each pod a mutex over its state, so different pods run
+in parallel (`pods_run_in_parallel`) and `create` builds outside the map's
+lock. `exec`, `start`, `copy_out`, `export` and `seal` hold the pod's
+mutex for their whole run, so a freeze never lands inside an `exec` of the
+same pod (`export_waits_for_a_running_exec`). The three reads freeze under
+it, read, and thaw before D8's checks (`reads_thaw_on_success_and_error`);
+`export_is_consistent_while_a_service_writes` exports a file a service
+rewrites without a pause and sees one content or the other, never a mix.
+A freeze or a thaw that fails fails the pod for good: what its next
+command gives might be a verdict about processes that stand still. The
+reads go through the descriptor of the workspace's root that the fill
+point gave, before the dependency binds, so a bind above it answers EXDEV.
+
+`destroy` must not wait for a running command, because the runner kills
+the sandbox when the budget is exceeded (ARCHITECTURE). It takes the id
+out of the map, sets a flag, calls `Cgroup::kill` and only then takes the
+pod's lock, so the cgroup sits outside the state, under a read-write lock
+that only the teardown takes for writing. The exec it cut off is `Failed`
+and names the destroy; of two `destroy`s at once one is `Ok` and one
+`UnknownSandbox` (`destroy_ends_a_running_exec`). `cgroup.kill` reaches
+only what is in the cgroup, so an exec looks at the flag once its program
+was placed there: set after that look, the kill came after the program;
+set before, the exec leaves the program to the teardown, which kills again
+(`destroy_during_a_setup_ends_the_exec`). `service_refusals` takes only
+the list of services, so it answers while an exec runs
+(`service_refusals_answer_during_an_exec`).
 
 **A test seam for the keeper.** `Cgroup::fail_stats_keeper(errno)` makes
 the keeper fail as a read with that errno would (`KeeperReport::failed`,
@@ -972,9 +1105,24 @@ could plant a symlink while the copy runs. Being path-based, they take
 the layer directory's own path from `PATH_MAX`, so an entry whose path
 there is longer fails with ENAMETOOLONG, which is closed (the tests seal
 1,500 levels). On an error the target may
-hold part of the copy, and the pod removes it. The binds at `create`,
-the refusal of a dependency path over a tracked file and the release
-rules are part 6.
+hold part of the copy, and the pod removes it
+(`failed_seal_leaves_no_layer`).
+
+**At `create` (part 6)** the paths of every layer of the spec are compared
+with each other (`overlapping_paths`, m15) and with every entry of the
+decoded workspace: a path at, above or beneath an entry is refused (m14),
+before a root filesystem is leased or a process runs
+(`colliding_dependencies_start_nothing`). Mounted over an entry, the layer
+would hide a tracked file, the export would skip it, and the diff would
+delete it; `materialize`, which makes the mount points as it makes
+gitlinks, refuses the same as the second layer. So is a workspace with
+more nodes, mount points and their parents, plus the root, than
+`workspace_inodes`. Each directory is then bound read-only at its path
+(`dependencies_are_read_only`). A layer counts as mounted from before the
+first check until the pod's teardown, and `release` refuses it until then;
+a failed `create` gives the count back. Handles are `layer-<n>` from a
+counter, never reused, and the directory `<root>/layers/<n>` is the
+adapter's, so nothing outside can name one.
 
 **The remover.** A released layer, and the partial copy of a failed seal,
 are removed by `boneli_private_dir::remove_tree` (part 5). std's
@@ -984,7 +1132,7 @@ are removed by `boneli_private_dir::remove_tree` (part 5). std's
 admits 2,047 levels of an install script's making. `boneli-oci` had the
 remover that holds one descriptor whatever the depth, for its layers; it
 moves with its test into the support crate that `boneli-oci`
-links and the sandbox adapter will (part 6); not `boneli-workspace`,
+and the sandbox adapter link; not `boneli-workspace`,
 which holds a format, nor `boneli-sys` (D1's reasons). A copy in the adapter was rejected: two removers that run over
 hostile trees as the runner user. `remove_tree_deep_under_low_nofile`
 removes 1,500 levels, what the seal's test makes, under a soft limit of
@@ -995,11 +1143,156 @@ that ends in `/`, `.` or `..` is refused, because the kernel resolves it to
 what a symlink there leads to, and the tree behind the link would go
 (review run 1 of part 5; `removal_refuses_a_top_that_follows`).
 
+### D7. Name files and the top layer (part 6)
+
+Each container's root gets a generated top layer: the mount points, so an
+image needs none of them, and empty `etc/hosts`, `etc/hostname` and
+`etc/resolv.conf`. With it the root is always an overlay, never the bind
+of one directory that `boneli-sys` makes of a root of one layer. That
+matters for ADR-047 (a requirement on #8 from it): every program runs in a
+Landlock domain that allows execution only beneath its root, and the root
+of a bind is a host directory, beneath which every host file would be
+allowed, the runner's binary through `/proc/self/exe` included where it
+lies there. An overlay's root is an inode of its own
+(`container_roots_have_two_layers_at_least`,
+`roots_are_overlays_of_two_layers_at_least`, also for an image of one
+layer). So an image has
+at most 162 layers (ADR-007 D7's 163 minus one; ADR-025's `MAX_LAYERS` of
+128 fits); more, or none, is refused before anything is mounted, and so is
+a layer path that is relative or has a symlink, with its index
+(`root_layer_cap`, `layer_paths_are_checked`).
+
+The contents are written into the pod's directory while the first anchor
+waits at its fill point, because only then is it known whether `lo` has
+`::1`, and bound read-only over the empty files
+(`name_files_are_read_only`: a write, `chmod`, `touch`, a rename over it,
+a removal and a mount over it all fail, as root and as a user inside, who
+owns the files). `/etc/hosts` lists `127.0.0.1` and, where `lo` has it,
+`::1`, each with `localhost` and every container's name of the pod, because
+compose files address services by name; one name per line, since musl's
+resolver reads lines of at most 1,023 bytes and a pod has no container
+cap. A pod whose `lo` has no `127.0.0.1` is refused. `/etc/hostname` and
+the UTS name are the container's name. `/etc/resolv.conf` names no server
+and has `options attempts:1 timeout:1`: there is no DNS, the egress proxy
+resolves `CONNECT` names itself (ADR-006), and without a server a resolver
+asks 127.0.0.1, where nothing answers. `localhost_resolves_inside` finds
+`localhost` and every container's name with `getent`, and requires a
+foreign name to fail within 10 s, between the 2 s this file allows (one
+attempt of 1 s for each of two address families) and the 20 s of the
+resolver's defaults, on a loaded host too.
+
+### D8. Fail closed: the outcomes (part 6)
+
+After every operation on a pod, `create` included, the adapter checks, in
+this order:
+
+1. `Cgroup::oom_kills`: both counts are 0 in a new cgroup and only grow,
+   so any other value is an OOM kill;
+2. `Cgroup::stats_keeper().failed`;
+3. `Denials::failed` of the exec that just ended and of every service;
+4. every service's pidfd: a service runs until `destroy`, so one that
+   ended, whatever its status, is a hit;
+5. every anchor's pidfd.
+
+A check that cannot be made, such as an unreadable `memory.events`, is a
+hit. Any hit makes the operation `Failed`, whatever it gave, with a detail
+that lists every check that hit, the OOM kill first, because a group kill
+trips 3 to 5 as well. The pod has then failed for good: every later
+operation but `service_refusals` (D10) and `destroy`, which is still `Ok`,
+says so. For an OOM kill the detail adds the keeper's `max_gap` when it
+exceeds 10 × `STATS_KEEPER_PERIOD`, 50 ms, to say that the kill is
+unverified: ADR-007 D8's own tests call a kill beside a longer gap
+`KeeperStalled`, not `OomKilled`, because the keeper, not the workload, is
+then its first suspect.
+
+A command that fails by itself (no such program, output past its cap) does
+not fail the pod. A `start` adds its service to the list after the checks
+of its own call: one that died of a refused call at once then has the
+record that says why, which only a start that returned `Ok` has
+(`records_of_a_service_that_died_at_once`), and the next operation finds
+it dead.
+
+**A kill that does not end.** `Child::collect` waits at most the kill
+bound after its SIGKILL; past it the pod has failed and the child stays in
+it, because dropping a `Child` waits for it without a bound. `destroy`
+runs the cgroup's teardown first (it lifts the CPU limit and kills again),
+then closes the workspace's descriptor, which alone would keep the tmpfs,
+then drops children and anchors, then the leases, whose layers they had
+mounted (`pins_live_until_destroy_returns`), then removes the pod's
+directory. If the cgroup could not be removed, something may run in it: the
+children, the anchors and the leases are kept instead of waited for, the
+directory stays, the layers count as mounted, and the error names the
+cgroup.
+
+**A pod that is slow to end.** `Cgroup::destroy` waits 10 s for an empty
+cgroup (ADR-007, D8), which is outside the rule below; a host slow enough
+for a 23.7 s setup can be slow enough for that. Past it `destroy` is
+`Failed` and the handle unknown, and the pod is kept as above. It is not
+lost: every later `create`, `destroy` and `release` kills what is left in
+the cgroup again, tries to remove it, and then ends the rest of the pod
+(`a_pod_slow_to_end_is_ended_later`). Dropping the adapter destroys every
+live pod, then tries the kept ones every 20 ms until they are gone or the
+kill bound has passed, and removes its root; only a pod that outlives that
+stays, with its cgroup, its directory and the root, for #33
+(`a_drop_ends_a_pod_that_was_left`). Rejected: a longer wait in `destroy`,
+which would hold the caller that ends a run over its budget.
+
+**Standard descriptors.** What a process holds a descriptor of, it can
+change through the mount that was opened on: `utime` on the host's
+`/dev/null` as an exec's input moved the host's times (review run 1 of part
+6), and before Linux 6.11 the same reaches `security.*` (ADR-045, D7). So
+an exec gets pipes, its input one that is at its end, and a service an
+ended pipe and the container's own `/dev/null`, opened through the
+container's `/dev` on its read-only mount, once per descriptor. No host
+file is a `Stdio` (`stdio_reaches_no_host_inode`), and `boneli-sys` has no
+call that opens one: `Anchor::start`, which did, is gone.
+
+One teardown ends a failed `create` and a `destroy`: after a failure at
+the second lease, at the second container's mounts, at the copy-in, at a
+broker that is no socket and at the last resume, the cgroup parent, the
+pod directory, the descriptors, the threads and the leases are as before
+(`partial_create_cleans_up`).
+
+**Hang bounds.** The waits for a setup, a kill and a freeze are bounds
+against a hang, by the rule fixed at STOP 1: `max(5 s, 10 × the slowest
+run)`, rounded up to the next whole second. Too low fails a healthy pod on
+a loaded host (#142, #151); too high only holds a worker thread longer in a
+real hang. The stages of a setup run inside the pod's CPU quota, so two
+conditions join the idle one: the floor, `cpu_millis` 10 with 1 GiB of
+dirty heap in the runner (the first stage of an exec is a clone of the
+runner, and its copy of the address space is torn down inside the quota),
+and 8 CPU spinners per CPU at `cpu_millis` 1,000. `adapter_timing_report`
+times whole operations (a create of two containers, an exec of `true`, an
+exec killed at once, a read of a running pod), so each number is at least
+what its bound is for. The slowest of each:
+
+| Condition | create | exec | exec killed | freeze, read, thaw |
+| --- | --- | --- | --- | --- |
+| CI x86_64, 50 runs: idle | 6.2 ms | 1.7 ms | 1.5 ms | 12.0 ms |
+| CI x86_64, 50 runs: floor | 5,243.4 ms | 4,100.2 ms | 4,900.4 ms | 2,389.0 ms |
+| CI x86_64, 50 runs: 32 spinners | 63.2 ms | 19.2 ms | 57.0 ms | 3.9 ms |
+| CI arm64, 50 runs: idle | 7.2 ms | 2.0 ms | 2.7 ms | 11.1 ms |
+| CI arm64, 50 runs: floor | 5,298.8 ms | 4,100.3 ms | 4,700.4 ms | 2,987.4 ms |
+| CI arm64, 50 runs: 32 spinners | 75.2 ms | 33.0 ms | 28.1 ms | 9.1 ms |
+| dev host, shared: 50 runs idle | 66.3 ms | 49.9 ms | 51.8 ms | 29.9 ms |
+| dev host, shared: 3 runs floor | 23,683.7 ms | 20,806.2 ms | 15,697.8 ms | 8,597.6 ms |
+| dev host, shared: 1 run floor (review of part 6) | 28.7 s | | | |
+| dev host, shared: 1 run floor (head of part 6 after #172) | 32,498.0 ms | 26,801.0 ms | 19,699.5 ms | 99.9 ms |
+
+The dev host's rows are not those of an idle host: it ran other builds in
+the same 300 % slice, which is also why its floor has 3 runs and its
+spinner condition none. They are the slowest all the same, so they set the
+bounds: 325 s for a setup (the create's time, whose four phases are each
+bounded), 197 s for a kill and 86 s for a freeze. The factor 10 is over
+the worst case measured, on a host that was loaded while it was measured.
+Copy-in time is not counted, because the anchor waits at its fill point
+while the runner writes. CI prints the idle condition over 50 runs and the
+floor once on every run.
+
 ### D8. Fail closed: the runtime calls (part 5)
 
-The adapter's outcome rules (what fails a pod, the hang bounds) come with
-part 6. Part 5 adds the calls of `boneli-sys` they rest on, so that all
-`unsafe` the adapter needs is merged before it.
+Part 5 adds the calls of `boneli-sys` that the outcomes rest on, so that
+all `unsafe` the adapter needs was merged before it.
 
 - **`Child::collect`** (`src/collect.rs`) runs a command to its end: one
   `poll` loop over its pidfd and the read ends of its two output pipes.
@@ -1113,9 +1406,9 @@ stayed refused, and the entries are what it saw. An exec of the Linux
 adapter never returns it false, because D8 fails that exec;
 `service_refusals` reports through it, and so do later adapters (#49). The
 contract makes the services' recorders stop through a hook of `run`
-(`lose`): the in-memory adapter's is a method, and the Linux adapter's will
-be a seam over `Child::fail_supervisor`, which part 6 needs for D8's third
-check anyway. No hook reaches the recorder of an exec, which lives only
+(`lose`): the in-memory adapter's is a method, and the Linux adapter's a
+test seam over `Child::fail_supervisor`, which the test of D8's third
+check uses too. No hook reaches the recorder of an exec, which lives only
 inside the call, so what an exec does whose own recorder stops (the Linux
 adapter fails it) stays a host test of part 6
 (`supervisor_failure_fails_the_exec`). So does a read of the records while
@@ -1135,7 +1428,24 @@ requirement names: the next exec's result, because there is none, and
 `export`, because a failed pod has none either. At `destroy` the agent is
 already gone.
 
-**The runner's resources** (item 5) are the adapter's, part 6.
+**The adapter (part 6).** The record of an exec is its own supervisor's,
+read after the program was reaped; a service's is read at any time from
+the list of services, also on a failed pod.
+
+**The runner's resources** (item 5), pinned by
+`runner_resources_are_accounted` in a process of its own: a pod of n
+containers and s services holds 8 + 3n + 4s descriptors at rest. Seven are
+the cgroup's (its directory, its parent, `cgroup.kill`, `cgroup.events`,
+`cgroup.freeze`, `memory.events` and the keeper's `memory.stat`), one is
+the workspace's root, three are each container's (its anchor's pidfd and
+cgroup, and its `/dev`, for the standard descriptors of services) and four each
+service's (pidfd, listener, both ends of the supervisor's stop pipe). A
+running exec adds those four and the read ends of its two pipes, and a
+lease what the store holds (`boneli-oci`: one per distinct layer). Threads:
+one `memcg-keeper` per pod and one `seccomp-notify` per service or running
+exec, which ends with it, also when the wall limit or `destroy` ended it.
+Its CPU time is the runner's: a workload that spins on denied calls costs
+at most one runner core per exec or service (ADR-043, accepted).
 
 Rejected:
 
@@ -1170,10 +1480,28 @@ Rejected:
   caller that sized memory per command now sizes the pod, and has to fit
   the storage sum of D2 into `memory_bytes`; all pod storage is memory
   (D4, STOP 1 decision 1).
-- Until part 6 lands, the suite runs on `MemorySandbox` and the mutants
-  only; the real adapter must pass the same 28 clauses on the host. One
-  clause, `wall-limit`, runs its fixture's command to its end once, so it
-  costs the 20 `wall_ms` the fixture chooses.
+- The suite's 28 clauses run on `MemorySandbox` in every `cargo test` and
+  on the real adapter in its host tests (`linux_sandbox_passes_contract`).
+  One clause, `wall-limit`, runs its fixture's command to its end once, so
+  it costs the 20 `wall_ms` the fixture chooses: 20 s on the host.
+- The adapter's host tests are unit tests of the crate, so the faults they
+  inject (a lost supervisor, a freeze without time, a vanished name file)
+  exist only under `cfg(test)` and no configuration reaches them. An
+  integration target would have needed a feature of the crate that the
+  crate enables on itself, an adapter-to-adapter edge for rule
+  `graph-adapter`. Their programs that make a raw call are `perl`
+  one-liners: a libtest binary has threads, which adds a `Clone3` refusal
+  to every record, and Rust needs `unsafe` for a raw call, which this
+  crate forbids.
+- Every user inside gets a group id equal to its user id: the port has no
+  group, and one id is mapped (ADR-007, D1).
+- `nsdelegate` is checked when the parent cgroup is opened, not at each
+  `create`: a host that remounts cgroup2 without it under a running adapter
+  is not noticed until part 7's preflight, which runs the host's features at
+  every `create` (D9). What it guards is the second layer: a pod has no
+  cgroup2 mount and no capability to make one.
+- A runner that is killed leaves its pods' anchors, cgroups, the adapter's
+  root and the sealed layers behind (#33).
 - The in-memory adapter cannot export a symlink: its snapshot format
   holds files only. No clause exports one, and the real adapter carries
   symlinks raw (D5).
@@ -1185,7 +1513,7 @@ Rejected:
   an anchor starts a thread of the runner for the clone, on a 1 MiB
   mapping that is unmapped once the thread has been joined.
 - An anchor's root needs a procfs and a minimal `/dev` (D3); the adapter
-  of part 6 always mounts both, and `Anchor::create` refuses a root
+  always mounts both, and `Anchor::create` refuses a root
   without them before the clone.
 - `Mount::Tmpfs` has a new field, `inodes`; the existing mounts pass
   `None`, which is the kernel's default and the behaviour before.
@@ -1204,7 +1532,7 @@ Rejected:
 - A tree with more than 400,000 names, or a path longer than 4,095
   bytes, cannot be exported or sealed (D5).
 - `export_skips_dependency_mounts` needs `unshare -Urm`; it is a host
-  test and runs with part 6's CI step.
+  test and runs with the adapter's (CI job `sandbox`).
 
 ## Alternatives considered
 

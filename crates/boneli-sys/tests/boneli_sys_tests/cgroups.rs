@@ -2146,6 +2146,205 @@ fn read_procs(path: &Path) -> String {
     std::fs::read_to_string(path.join("cgroup.procs")).expect("read cgroup.procs")
 }
 
+/// Hang bound of the wait for `populated 0` after a failed spawn (#173).
+///
+/// From Linux 6.19 (commit d245698d727a) an exiting task leaves its css_set,
+/// which is what clears `populated`, only after its last context switch, so
+/// the parent's `waitid` can return while `cgroup.events` still says
+/// `populated 1`. `cgroup.procs` and `cgroup.threads` read empty in that
+/// window because commit a72f73c4dd9b (Linux 7.0, `Cc: stable # v6.19+`)
+/// hides tasks with `PF_EXITING` from them. A 6.19.y kernel without that
+/// backport lists the reaped child there during the window, so the
+/// `cgroup.procs` assertion before the wait fails on it; CI runs 7.0 and
+/// the 6.1 floor, where the unlink still precedes the reap. Measured
+/// on CI (issue #173): at the first read after a failed spawn, 44 of
+/// 60,000 spawns on arm64 Linux 7.0 (13 of 30,000 in the full suite, 31 of 30,000 beside 4
+/// spinning processes) and 51 of 59,000 on x86_64 7.0 saw `populated 1`
+/// with both lists empty; all cleared within 8,982 us (median 1,020 us);
+/// 0 of 78,000 on arm64 Linux 6.8. The bound is 100 times that longest
+/// window, rounded up to a whole second, and not below 1 s: a pass never
+/// waits for it, and only a task that really stays waits for it once. A
+/// bound under the window brings the flake back; a much longer one only
+/// delays the report of a leak, which the `cgroup.procs` assertion before
+/// the wait reports at once anyway.
+const UNPOPULATED_WAIT: Duration = Duration::from_secs(1);
+
+/// Pause between two reads of `cgroup.events` in that wait: about the
+/// median window, so a pass reads the file a few times at most.
+const UNPOPULATED_PAUSE: Duration = Duration::from_millis(1);
+
+/// Reads `ready` until it is `Ok`: at once, then every `pause`, and once
+/// more after `bound` has passed. Returns how long that took, or the last
+/// state `ready` gave.
+fn wait_until(
+    bound: Duration,
+    pause: Duration,
+    mut ready: impl FnMut() -> Result<(), String>,
+) -> Result<Duration, String> {
+    let start = Instant::now();
+    loop {
+        // Taken before the read, so the read that starts after the bound
+        // is the last one.
+        let last = start.elapsed() >= bound;
+        match ready() {
+            Ok(()) => return Ok(start.elapsed()),
+            Err(state) if last => return Err(state),
+            Err(_) => std::thread::sleep(pause),
+        }
+    }
+}
+
+/// The failure of [`wait_unpopulated`]: all three files, so a task left
+/// behind can be told from one still on its way out.
+fn unpopulated_message(events: &str, procs: &str, threads: &str, bound: Duration) -> String {
+    format!(
+        "still populated after {bound:?}: cgroup.events {events:?}, \
+         cgroup.procs {procs:?}, cgroup.threads {threads:?}"
+    )
+}
+
+/// Waits until `cg` reads `populated 0`, at most [`UNPOPULATED_WAIT`], and
+/// returns how long that took.
+fn wait_unpopulated(cg: &Cgroup) -> Duration {
+    wait_until(UNPOPULATED_WAIT, UNPOPULATED_PAUSE, || {
+        let events = read(cg, "cgroup.events");
+        if keyed(&events, "populated") == 0 {
+            Ok(())
+        } else {
+            Err(events)
+        }
+    })
+    .unwrap_or_else(|events| {
+        panic!(
+            "{}",
+            unpopulated_message(
+                &events,
+                &read(cg, "cgroup.procs"),
+                &read(cg, "cgroup.threads"),
+                UNPOPULATED_WAIT
+            )
+        )
+    })
+}
+
+/// A `ready` for [`wait_until`] that fails its first `fails` reads with
+/// the read's number, and counts every read in `reads`.
+fn ready_after(fails: usize, reads: &mut usize) -> impl FnMut() -> Result<(), String> + '_ {
+    move || {
+        *reads += 1;
+        if *reads > fails {
+            Ok(())
+        } else {
+            Err(format!("read {reads}"))
+        }
+    }
+}
+
+#[test]
+fn wait_until_returns_without_sleeping_when_ready() {
+    // A pause long enough that a sleep before the first read shows.
+    let pause = Duration::from_secs(5);
+    let mut reads = 0;
+    let waited = wait_until(Duration::from_secs(60), pause, ready_after(0, &mut reads));
+    assert_eq!(reads, 1);
+    assert!(waited.expect("ready at once") < pause);
+}
+
+#[test]
+fn wait_until_returns_when_the_state_clears() {
+    let pause = Duration::from_millis(5);
+    let mut reads = 0;
+    let waited = wait_until(Duration::from_secs(60), pause, ready_after(3, &mut reads));
+    assert_eq!(reads, 4);
+    assert!(waited.expect("ready at the fourth read") >= 3 * pause);
+}
+
+#[test]
+fn wait_until_times_out_with_the_last_state() {
+    let bound = Duration::from_millis(50);
+    let mut reads = 0;
+    let start = Instant::now();
+    let last = wait_until(
+        bound,
+        Duration::from_millis(5),
+        ready_after(usize::MAX, &mut reads),
+    )
+    .expect_err("never ready");
+    assert!(start.elapsed() >= bound);
+    assert_eq!(last, format!("read {reads}"));
+    assert!(reads >= 2, "{reads} reads");
+}
+
+#[test]
+fn wait_until_reads_once_more_at_the_bound() {
+    // Ready from the bound on, by a clock started before the wait's: only a
+    // read after the bound has passed sees it.
+    let bound = Duration::from_millis(30);
+    let start = Instant::now();
+    let mut reads = 0;
+    let waited = wait_until(bound, Duration::from_millis(10), || {
+        reads += 1;
+        if start.elapsed() >= bound {
+            Ok(())
+        } else {
+            Err(format!("read {reads}"))
+        }
+    });
+    assert!(waited.expect("the read after the bound") >= bound);
+}
+
+#[test]
+fn wait_until_reads_again_after_a_read_that_crossed_the_bound() {
+    // A read that began before the bound and ended after it (a host that
+    // stalled during the read) is not the last one.
+    let bound = Duration::from_millis(20);
+    let mut reads = 0;
+    let waited = wait_until(bound, Duration::from_millis(1), || {
+        reads += 1;
+        if reads == 1 {
+            std::thread::sleep(2 * bound);
+            Err("read 1".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(waited.is_ok(), "{waited:?}");
+    assert_eq!(reads, 2);
+}
+
+#[test]
+fn wait_until_zero_bound_reads_once() {
+    let pause = Duration::from_secs(5);
+    let mut reads = 0;
+    let last = wait_until(Duration::ZERO, pause, ready_after(usize::MAX, &mut reads));
+    assert_eq!((last, reads), (Err("read 1".to_string()), 1));
+    let mut reads = 0;
+    let waited = wait_until(Duration::ZERO, pause, ready_after(0, &mut reads));
+    assert_eq!(reads, 1);
+    assert!(waited.expect("ready at the one read") < pause);
+}
+
+#[test]
+fn unpopulated_message_names_every_file() {
+    let message = unpopulated_message(
+        "populated 1\nfrozen 0\n",
+        "",
+        "4242\n",
+        Duration::from_secs(1),
+    );
+    for part in [
+        "cgroup.events",
+        "\"populated 1\\nfrozen 0\\n\"",
+        "cgroup.procs",
+        "\"\"",
+        "cgroup.threads",
+        "\"4242\\n\"",
+        "1s",
+    ] {
+        assert!(message.contains(part), "{part} in {message}");
+    }
+}
+
 #[test]
 #[ignore = "host: cgroup v2 delegation, user namespaces"]
 fn failed_spawn_leaves_no_cgroup_process() {
@@ -2181,8 +2380,13 @@ fn failed_spawn_leaves_no_cgroup_process() {
             }
             other => panic!("{program}: {other:?}"),
         }
+        // A task still listed is a leak: it fails here at once.
         assert_eq!(read(&cg, "cgroup.procs").trim(), "", "{program}");
-        assert_eq!(populated(&cg), 0, "{program}");
+        let waited = wait_unpopulated(&cg);
+        report(&format!(
+            "failed_spawn_leaves_no_cgroup_process: {program} unpopulated after {} us",
+            waited.as_micros()
+        ));
         let path = cg.path().to_path_buf();
         cg.destroy().expect("destroy");
         assert!(!path.exists(), "{}", path.display());

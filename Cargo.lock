@@ -143,6 +143,7 @@ name = "boneli-sandbox-linux"
 version = "0.0.0"
 dependencies = [
  "boneli-app",
+ "boneli-private-dir",
  "boneli-sys",
  "boneli-workspace",
 ]

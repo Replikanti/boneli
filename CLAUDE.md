@@ -203,16 +203,31 @@ listed gap is fixed, not listed. To refresh the pin:
 
 ### Host tests (boneli-sandbox-linux)
 
-The tree reader of part 4 of #8 (ADR-042, D5) is tested on plain host
-directories in every `cargo test`. The one case that needs a mount point,
-`export_skips_dependency_mounts`, is `#[ignore = "host: ..."]` and runs
-itself again under `unshare -Urm`, so it needs unprivileged user
-namespaces (`unshare` and `mount` on PATH) and nothing else; part 6 adds
-the pod's host tests and their CI step.
+The adapter's host tests (`src/host/`, ADR-042) run pods, with the same
+host needs and the same `BONELI_SYS_TEST_CGROUP` as boneli-sys's. They are
+unit tests: the faults they inject (a lost supervisor, a freeze without
+time) exist only under `cfg(test)`. A container's root is the host's `/usr`
+as a read-only layer, so a pod of these tests binds nothing of the host,
+and they need `sh`, `unshare`, `getent` and `perl` in `/usr/bin` (`perl`
+makes the calls a program without threads must make itself). The run sets
+`memory.swap.max` of its own `leaf/` to 0, as the adapter does.
 
 ```sh
-cargo test -p boneli-sandbox-linux -- --ignored
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  cargo test -p boneli-sandbox-linux -- --ignored
 ```
+
+- `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
+  real adapter; its `wall-limit` runs a command of 20 s to its end.
+- `adapter_timing_report` prints the times ADR-042 D8's hang bounds come
+  from: 50 runs idle, and 3 at the CPU floor (`cpu_millis` 10) with 1 GiB
+  of dirty heap in the runner. `BONELI_SANDBOX_LINUX_TIMING=full` runs the
+  floor 50 times and adds 8 CPU spinners per CPU; run it by hand when the
+  bounds or what they bound changes.
+- `export_skips_dependency_mounts` (the tree reader, D5) runs itself again
+  under `unshare -Urm`; the rest of the reader's tests need no host and run
+  in every `cargo test`.
 
 ### Host tests (boneli-oci)
 
@@ -262,10 +277,12 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
 `ENABLE_LINGER=1` on hosts without a login session.
 
 1. **AppArmor** (only where `kernel.apparmor_restrict_unprivileged_userns`
-   is 1): a profile that allows user namespaces for the `boneli-sys` and
-   `boneli-oci` test binaries only, `boneli_{sys,oci}-<hash>` and
+   is 1): a profile that allows user namespaces for the test binaries of
+   `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux` only,
+   `boneli_{sys,oci,sandbox_linux}-<hash>` and
    `boneli_{sys,oci}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
-   (cargo before 1.100) or `$TARGET_DIR/<profile>/build/boneli-{sys,oci}/<hash>/out/`
+   (cargo before 1.100) or
+   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux}/<hash>/out/`
    (cargo 1.100's build directory layout). Everything else on the host keeps
    the restriction; what the test binaries exec inherits the profile. Undo: `sudo apparmor_parser -R
    /etc/apparmor.d/boneli-sys-tests && sudo rm
@@ -308,12 +325,12 @@ check_target_dir() {
 check_target_dir "$TARGET_DIR"
 TARGET_DIR=$(realpath -e -- "$TARGET_DIR")
 check_target_dir "$TARGET_DIR"
-# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the boneli-sys and boneli-oci test binaries only.
+# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci and boneli-sandbox-linux only.
 if [ "${APPARMOR_USERNS:-$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)}" = 1 ]; then
   sudo tee /etc/apparmor.d/boneli-sys-tests >/dev/null <<EOF
 abi <abi/4.0>,
 include <tunables/global>
-profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out}/boneli_{sys,oci}{,_tests}-[0-9a-f]* flags=(unconfined) {
+profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux}-[0-9a-f]* flags=(unconfined) {
   userns,
 }
 EOF
