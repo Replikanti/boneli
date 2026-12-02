@@ -776,15 +776,17 @@ pub fn leaked_cgroups() -> Vec<PathBuf> {
 /// Takes `path` off [`leaked_cgroups`] once it is gone after all: a caller
 /// that kept what a failed [`Cgroup::destroy`] left removes the directory
 /// later (ADR-042, D8). A path that still exists, or cannot be looked at,
-/// stays listed; true if it was listed and is taken off.
+/// stays listed; true if it was listed and is taken off. The path is looked
+/// at under the list's lock, so a leak of the same path recorded meanwhile
+/// is judged by the state after it.
 pub fn forget_removed_cgroup(path: &Path) -> bool {
+    let mut leaked = LEAKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let gone = matches!(
         std::fs::symlink_metadata(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
-    let mut leaked = LEAKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = leaked.len();
     if gone {
         leaked.retain(|p| p != path);
@@ -1860,8 +1862,16 @@ mod tests {
     fn a_removed_leak_is_forgotten_and_a_present_one_kept() {
         let gone = PathBuf::from("/nonexistent/boneli-sys/forget-removed-cgroup");
         let here = PathBuf::from("/");
+        // ENOTDIR, not ENOENT: it cannot be looked at, so it stays listed.
+        let unknown = PathBuf::from("/dev/null/boneli-sys/forget-removed-cgroup");
         record_leak(&gone);
         record_leak(&here);
+        record_leak(&unknown);
+        assert!(
+            !forget_removed_cgroup(&unknown),
+            "a failed look is not gone"
+        );
+        assert!(leaked_cgroups().contains(&unknown));
         assert!(forget_removed_cgroup(&gone));
         assert!(!leaked_cgroups().contains(&gone));
         assert!(!forget_removed_cgroup(&gone), "listed once");
@@ -1870,7 +1880,7 @@ mod tests {
         LEAKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|p| *p != here);
+            .retain(|p| *p != here && *p != unknown);
     }
 
     #[test]
