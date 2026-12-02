@@ -227,9 +227,10 @@ the caller which pod to point the application at.
   because the copy died with its pod. Any other failure puts the handle
   back and is `Failed`, so a retry can still remove it.
 
-**Late kills.** psql's answer settles a step: exit 0, or exit 3, an
-error the server reported under `ON_ERROR_STOP`, after which it rolled
-the statement back. A step killed at its wall time or by a signal, one
+**Late kills.** psql's answer settles a step: exit 0, or exit 1, an
+error the server reported for a `-c` statement (exit 3 is a `--file`
+script's under `ON_ERROR_STOP`; CI shows `create: exit code 1`), after
+which it rolled the statement back. A step killed at its wall time or by a signal, one
 the sandbox lost, and psql's exit 2 (the connection broke, maybe after
 the statement reached the server) may have committed: before this rule a
 `copy` killed so left a whole database that no handle reached, one per

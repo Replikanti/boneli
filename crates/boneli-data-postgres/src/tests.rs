@@ -587,7 +587,7 @@ fn answered_copy_failure_runs_no_cleanup() {
     pod.fail(
         |c| c.statement().is_some_and(|s| s.starts_with("CREATE")),
         Outcome::Status(
-            ExitStatus::Code(3),
+            ExitStatus::Code(1),
             b"ERROR: canceling statement due to statement timeout".to_vec(),
         ),
         1,
@@ -641,13 +641,13 @@ fn failed_cleanup_is_reported() {
     );
     pod.fail(
         |c| c.statement().is_some_and(|s| s.starts_with("DROP")),
-        Outcome::Status(ExitStatus::Code(3), b"ERROR: out of shared memory".to_vec()),
+        Outcome::Status(ExitStatus::Code(1), b"ERROR: out of shared memory".to_vec()),
         1,
     );
     let d = detail(data.copy(&snapshot, &run("bug-1")));
     assert!(
         d.starts_with("copy: timed out after 1000 ms;")
-            && d.contains("the database k_c2 may remain: cleanup: exit code 3")
+            && d.contains("the database k_c2 may remain: cleanup: exit code 1")
             && d.contains("out of shared memory"),
         "{d}"
     );

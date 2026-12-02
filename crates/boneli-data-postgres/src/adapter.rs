@@ -318,8 +318,8 @@ enum Made {
 }
 
 /// Whether psql's answer settles the step: exit 0, or an error the server
-/// reported (exit 3 under `ON_ERROR_STOP`), after which it rolled the
-/// statement back. A step killed at its wall time or by a signal, one the
+/// reported (exit 1 for a `-c` statement; 3 would be a `--file` script
+/// under `ON_ERROR_STOP`), after which it rolled the statement back. A step killed at its wall time or by a signal, one the
 /// sandbox lost, and psql's exit 2 (the connection broke, maybe after the
 /// statement reached the server) may have committed there.
 fn settled(result: &Result<ExecResult, SandboxError>) -> bool {

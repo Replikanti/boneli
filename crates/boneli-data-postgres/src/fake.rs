@@ -275,7 +275,7 @@ impl Pod {
         if let Some(ms) = statement.strip_prefix("SET statement_timeout = ") {
             return match ms.parse::<u32>() {
                 Ok(1..=0x7fff_ffff) => code(0, b"", ""),
-                _ => code(3, b"", "ERROR: invalid value for statement_timeout"),
+                _ => code(1, b"", "ERROR: invalid value for statement_timeout"),
             };
         }
         if statement.starts_with("DO $$") {
@@ -283,7 +283,7 @@ impl Pod {
                 .or_else(|| between(statement, "datname = '"))
                 .and_then(|n| DbName::parse(n).ok());
             let Some(target) = target else {
-                return code(3, b"", "ERROR: syntax error");
+                return code(1, b"", "ERROR: syntax error");
             };
             if statement == sql::end_creators(&target) {
                 let creator = sql::creator(&target);
@@ -297,22 +297,22 @@ impl Pod {
                 }
                 return code(0, b"", "");
             }
-            return code(3, b"", "ERROR: syntax error");
+            return code(1, b"", "ERROR: syntax error");
         }
         if let Some(rest) = statement.strip_prefix("CREATE DATABASE ") {
             let Some((name, rest)) = quoted(rest) else {
-                return code(3, b"", "ERROR: syntax error");
+                return code(1, b"", "ERROR: syntax error");
             };
             let template = match rest {
                 " TEMPLATE template0" => None,
                 _ => match rest.strip_prefix(" TEMPLATE ").and_then(quoted) {
                     Some((t, "")) => Some(t),
-                    _ => return code(3, b"", "ERROR: syntax error"),
+                    _ => return code(1, b"", "ERROR: syntax error"),
                 },
             };
             if self.databases.contains_key(name) {
                 return code(
-                    3,
+                    1,
                     b"",
                     &format!("ERROR: database \"{name}\" already exists"),
                 );
@@ -323,7 +323,7 @@ impl Pod {
                     Some(d) => d.rows.clone(),
                     None => {
                         return code(
-                            3,
+                            1,
                             b"",
                             &format!("ERROR: template database \"{t}\" does not exist"),
                         );
@@ -349,25 +349,25 @@ impl Pod {
                             d.allow_connections = false;
                             code(0, b"", "")
                         }
-                        None => code(3, b"", "ERROR: database does not exist"),
+                        None => code(1, b"", "ERROR: database does not exist"),
                     }
                 }
-                _ => code(3, b"", "ERROR: syntax error"),
+                _ => code(1, b"", "ERROR: syntax error"),
             };
         }
         if let Some(rest) = statement.strip_prefix("DROP DATABASE IF EXISTS ") {
             return match quoted(rest) {
                 Some((name, " WITH (FORCE)")) => {
                     if self.databases.get(name).is_some_and(|d| d.template) {
-                        return code(3, b"", "ERROR: cannot drop a template database");
+                        return code(1, b"", "ERROR: cannot drop a template database");
                     }
                     self.databases.remove(name);
                     code(0, b"", "")
                 }
-                _ => code(3, b"", "ERROR: syntax error"),
+                _ => code(1, b"", "ERROR: syntax error"),
             };
         }
-        code(3, b"", "ERROR: syntax error")
+        code(1, b"", "ERROR: syntax error")
     }
 
     fn interpret(&mut self, call: &Call) -> Result<ExecResult, SandboxError> {
