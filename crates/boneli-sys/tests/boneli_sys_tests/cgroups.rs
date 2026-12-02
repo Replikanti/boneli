@@ -4,6 +4,8 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use boneli_sys::{
@@ -235,102 +237,249 @@ fn pids_limit_exact() {
 }
 
 #[test]
-#[ignore = "host: cgroup v2 delegation (cpu), user namespaces; timing"]
+#[ignore = "host: cgroup v2 delegation (cpu), user namespaces"]
 fn cpu_limit_throttles() {
-    // Half a CPU. The probe spins on four threads for 1.0 s of wall time
-    // and reads its own cpu.stat before and after. 650,000 = 500,000
-    // (0.5 x 1 s) + 100,000 (the window can straddle one period refill) +
-    // 50,000 accounting slack. The quota caps the whole cgroup, so the
-    // bound does not depend on the thread count; four threads demand four
-    // CPUs, so a loaded host that gives the probe less than a whole one
-    // still lets it reach the quota (one thread got 0.3 CPU on the loaded
-    // dev host, two threads 0.27-0.40 CPU under other sessions' load,
-    // measured). A run with nr_throttled 0 and usage below 500,000 never
-    // reached the quota: the host starved it, which proves nothing either
-    // way, so it is retried, up to 3 attempts in all; three starved
-    // attempts fail with that reason, never pass. Any other run decides.
+    // CPU_QUOTA_US per CPU_PERIOD_US, four spinning threads, judged from
+    // the host by the kernel's own count of periods, not by a wall time
+    // (#165). The kernel refills the quota only where it counts a period
+    // (`nr_periods`), so the usage stays within one quota per counted
+    // period plus the one the group started with, at any host load; without
+    // a limit it counts none. The bound is checked at every poll, so a
+    // limit that does not hold fails at once. The periods and the throttled
+    // ones that decide are counted from the moment the spinners run, so the
+    // setup, which runs on debt, cannot supply them.
+    //
+    // The quota used to be half a CPU, which the group never reached where
+    // its share of a busy host was smaller (0.12 to 0.22 CPU, measured), so
+    // the limit was not tested. This one is 0.05 CPU.
+    //
+    // What a pass shows depends on the host. It always shows that a limit
+    // is in force (the kernel counted periods and throttled the spinners)
+    // and that the group stayed within the bound. Every period allows one
+    // more quota, used or not, so a wrong quota, twice the value for
+    // example, is seen only where the group gets the CPU to use it: an idle
+    // host, not one that starves it. That the value written is the one
+    // asked for is pinned by the read-backs, `limit_files_render_and_read_back`
+    // and `limits_written_before_entry`, at any load. A host that never lets
+    // the spinners use up one quota fails the test with "host starved the
+    // probe".
+    //
     // The run excludes the other sandbox runs of this binary.
     let _alone = support::exclusive();
-    let cg = cgroup::create("cpu", &limits(256 << 20, 16, (50_000, 100_000)));
+    // Declared before the cgroup, as in destroy_lifts_cpu_throttle: a panic
+    // drops the cgroup first, which lifts cpu.max, then reaps the child.
+    let mut spinner = None;
+    let cg = cgroup::create("cpu", &limits(256 << 20, 16, (CPU_QUOTA_US, CPU_PERIOD_US)));
     let fixture = Fixture::new("cpu");
-    let mut starved = Vec::new();
-    for attempt in 1..=CPU_ATTEMPTS {
-        let p = run_probe_in(
-            "spin",
-            ids(0, 0),
-            &[("BONELI_PROBE_MS", "1000"), ("BONELI_PROBE_THREADS", "4")],
-            root_with_cgroup(&fixture),
-            &cg,
+    let mut s = spin_spec(&fixture, &cg);
+    // Not SETUP_TIMEOUT: the setup runs under the quota here (see there).
+    s.setup_timeout = CPU_WAIT;
+    let start = Instant::now();
+    let child = spinner.insert(spawn(&s).expect("spawn the spinner"));
+    let spawned = start.elapsed();
+    drop(s);
+    let pid = child.pid();
+    let spinning = wait_for_cpu("the spinners to start", || {
+        assert_ne!(populated(&cg), 0, "the probe ended before its spin");
+        let n = spinners(pid);
+        (n == SPINNERS).then_some(()).ok_or(format!(
+            "host starved the probe before its spin, {n} spinners"
+        ))
+    });
+    let spun = Instant::now();
+    let base = CpuStat::read(&cg);
+    let mut throttled_after = None;
+    let mut last = String::new();
+    let held = wait_for_cpu("the CPU limit to show", || {
+        assert_ne!(populated(&cg), 0, "the probe ended in its spin");
+        let now = CpuStat::read(&cg);
+        let (periods, throttled) = now.since(&base);
+        if throttled >= 1 {
+            throttled_after.get_or_insert_with(|| spun.elapsed());
+        }
+        last = format!(
+            "{now:?} (bound {}), of those before the spin {base:?}",
+            cpu_bound(now.nr_periods)
         );
-        p.assert_ok();
-        let usage: u64 = p.get("usage_usec").parse().expect("usage_usec");
-        let throttled: u64 = p.get("nr_throttled").parse().expect("nr_throttled");
-        report(&format!(
-            "cpu_limit_throttles: attempt {attempt}: usage_usec {usage} (bound 650000, margin {}), nr_throttled {throttled}",
-            650_000i64 - usage as i64
-        ));
-        match cpu_verdict(usage, throttled) {
-            CpuVerdict::Starved => starved.push(usage),
-            CpuVerdict::Held => {
-                cg.destroy().expect("destroy");
-                return;
-            }
+        match cpu_verdict(&base, &now) {
+            CpuVerdict::Held => Ok(()),
+            CpuVerdict::Undecided => Err(format!("{}: {last}", cpu_undecided(periods, throttled))),
             CpuVerdict::Exceeded => panic!(
-                "the probe used {usage} us of CPU in 1 s, over the 650,000 bound: {}",
-                p.raw
-            ),
-            CpuVerdict::NotThrottled => panic!(
-                "the probe used {usage} us, at least the quota, and was never throttled: {}",
-                p.raw
+                "the CPU limit does not hold: {last} after {:?}",
+                start.elapsed()
             ),
         }
-    }
-    panic!(
-        "host starved the probe: {CPU_ATTEMPTS} attempts never reached the 0.5 CPU quota \
-         (usage_usec {starved:?}, nr_throttled 0 each), so the limit was not tested; \
-         rerun on a host with half a CPU to spare"
+    });
+    report(&format!(
+        "cpu_limit_throttles: spawn took {spawned:?}, {SPINNERS} spinners after {spinning:?}, throttled {throttled_after:?} and decided {held:?} after that: {last}"
+    ));
+    cg.destroy().expect("destroy");
+    assert_eq!(
+        wait_bounded(child, CPU_REAP),
+        ExitStatus::Signaled(libc::SIGKILL),
+        "the probe ended by itself"
     );
 }
 
-/// Attempts of `cpu_limit_throttles` before a starved host fails it.
-const CPU_ATTEMPTS: usize = 3;
+/// The quota of `cpu_limit_throttles` per [`CPU_PERIOD_US`]: 0.05 CPU, a
+/// share that a starved group still gets. The setup runs under it too; it
+/// used at most 24,097 us (measured for #151), five periods.
+const CPU_QUOTA_US: u64 = 5_000;
+/// Its period, the kernel's default.
+const CPU_PERIOD_US: u64 = 100_000;
+/// What the group may use over the refilled quota: the kernel work of the
+/// setup runs on debt (24,097 us, the largest setup measured for #151), and
+/// each of the probe's six tasks (main, libtest's thread, four spinners)
+/// can run until the next tick (4 ms at HZ 250) before it is throttled:
+/// 24,097 + 6 x 4,000 = 48,097, rounded up.
+const CPU_SLACK_US: u64 = 50_000;
+/// The periods of the spin the test waits for. A group that gets twice its
+/// quota in every period is over the bound from
+/// P > 1 + CPU_SLACK_US / CPU_QUOTA_US = 11 periods on; at 20 it used
+/// 200,000 us against 155,000.
+const CPU_PERIODS: u64 = 20;
 
-/// What one `cpu_limit_throttles` run shows.
+/// The counters of a group's `cpu.stat`. The kernel prints the usage before
+/// the periods, so a period that ends in between only raises the bound.
+#[derive(Debug, Clone, Copy)]
+struct CpuStat {
+    usage_usec: u64,
+    nr_periods: u64,
+    nr_throttled: u64,
+}
+
+impl CpuStat {
+    fn read(cg: &Cgroup) -> CpuStat {
+        let stat = read(cg, "cpu.stat");
+        CpuStat {
+            usage_usec: keyed(&stat, "usage_usec"),
+            nr_periods: keyed(&stat, "nr_periods"),
+            nr_throttled: keyed(&stat, "nr_throttled"),
+        }
+    }
+
+    /// The periods and the throttled periods since `base`.
+    fn since(&self, base: &CpuStat) -> (u64, u64) {
+        (
+            self.nr_periods.saturating_sub(base.nr_periods),
+            self.nr_throttled.saturating_sub(base.nr_throttled),
+        )
+    }
+}
+
+/// What the group's `cpu.stat` shows so far.
 #[derive(Debug, PartialEq, Eq)]
 enum CpuVerdict {
-    /// Throttled, within the bound: the limit holds.
+    /// [`CPU_PERIODS`] periods of the spin, at least one throttled, within
+    /// the bound: a limit is in force and was not exceeded.
     Held,
     /// Over the bound: the limit does not hold.
     Exceeded,
-    /// At least the quota used and never throttled: the limit does not hold.
-    NotThrottled,
-    /// Never throttled and under the quota: the host gave the probe less
-    /// than the limit, so the run says nothing.
-    Starved,
+    /// Within the bound and not decided yet.
+    Undecided,
 }
 
-fn cpu_verdict(usage_usec: u64, nr_throttled: u64) -> CpuVerdict {
-    if usage_usec > 650_000 {
+/// The most CPU time the group may have used after `nr_periods` periods:
+/// the quota it started with, one per refill, and [`CPU_SLACK_US`]. Over the
+/// group's whole life, the setup included: what the group had not used of
+/// earlier quotas when the spin began has no bound of its own that holds on
+/// any number of CPUs (the kernel leaves up to 1 ms on each CPU that went
+/// idle and up to one 5 ms slice on each that still has a runnable task).
+fn cpu_bound(nr_periods: u64) -> u64 {
+    CPU_QUOTA_US
+        .saturating_mul(nr_periods.saturating_add(1))
+        .saturating_add(CPU_SLACK_US)
+}
+
+/// `base`: the counters when the spin began.
+fn cpu_verdict(base: &CpuStat, now: &CpuStat) -> CpuVerdict {
+    let (periods, throttled) = now.since(base);
+    if now.usage_usec > cpu_bound(now.nr_periods) {
         CpuVerdict::Exceeded
-    } else if nr_throttled >= 1 {
+    } else if periods >= CPU_PERIODS && throttled >= 1 {
         CpuVerdict::Held
-    } else if usage_usec < 500_000 {
-        CpuVerdict::Starved
     } else {
-        CpuVerdict::NotThrottled
+        CpuVerdict::Undecided
+    }
+}
+
+/// Why a group did not decide within the hang bound, from the periods and
+/// the throttled periods of its spin.
+fn cpu_undecided(periods: u64, throttled: u64) -> &'static str {
+    if periods == 0 {
+        "no bandwidth limit is in force, or the spinners got no CPU at all: the kernel counted \
+         no period"
+    } else if throttled == 0 {
+        "host starved the probe: it never used up its quota, so the limit was not tested; \
+         rerun on a host with 0.05 CPU to spare"
+    } else {
+        "too few periods: the group was throttled, but the kernel counted fewer periods than \
+         the test needs"
     }
 }
 
 #[test]
 fn cpu_verdicts() {
-    assert_eq!(cpu_verdict(521_330, 10), CpuVerdict::Held);
-    assert_eq!(cpu_verdict(650_000, 1), CpuVerdict::Held);
-    assert_eq!(cpu_verdict(650_001, 10), CpuVerdict::Exceeded);
-    assert_eq!(cpu_verdict(1_000_000, 0), CpuVerdict::Exceeded);
-    assert_eq!(cpu_verdict(368_488, 0), CpuVerdict::Starved);
-    assert_eq!(cpu_verdict(499_999, 0), CpuVerdict::Starved);
-    assert_eq!(cpu_verdict(500_000, 0), CpuVerdict::NotThrottled);
-    assert_eq!(cpu_verdict(600_000, 0), CpuVerdict::NotThrottled);
+    let stat = |(usage_usec, nr_periods, nr_throttled)| CpuStat {
+        usage_usec,
+        nr_periods,
+        nr_throttled,
+    };
+    let at = |base, now| cpu_verdict(&stat(base), &stat(now));
+    for (usage, periods, throttled, verdict) in [
+        // 5,000 x 21 + 50,000, inclusive.
+        (155_000, 20, 1, CpuVerdict::Held),
+        (155_001, 20, 1, CpuVerdict::Exceeded),
+        // Never throttled.
+        (155_000, 20, 0, CpuVerdict::Undecided),
+        (0, 20, 0, CpuVerdict::Undecided),
+        // Too few periods, whatever the throttling.
+        (110_000, 19, 19, CpuVerdict::Undecided),
+        (150_000, 19, 1, CpuVerdict::Undecided),
+        (150_001, 19, 1, CpuVerdict::Exceeded),
+        // Before the first period: the first quota and the slack.
+        (55_000, 0, 0, CpuVerdict::Undecided),
+        (55_001, 0, 0, CpuVerdict::Exceeded),
+        // A quota doubled in every period is over the bound from 12 periods
+        // on, so it never reaches Held.
+        (11 * 10_000, 11, 11, CpuVerdict::Undecided),
+        (12 * 10_000, 12, 12, CpuVerdict::Exceeded),
+        // No overflow.
+        (u64::MAX, 20, 1, CpuVerdict::Exceeded),
+        (u64::MAX, u64::MAX, 1, CpuVerdict::Held),
+        (0, u64::MAX, u64::MAX, CpuVerdict::Held),
+    ] {
+        assert_eq!(
+            at((0, 0, 0), (usage, periods, throttled)),
+            verdict,
+            "({usage}, {periods}, {throttled})"
+        );
+    }
+    // The setup took 40 periods, 3 of them throttled: they decide nothing.
+    let base = (30_000, 40, 3);
+    assert_eq!(at(base, (30_000, 40, 3)), CpuVerdict::Undecided);
+    assert_eq!(at(base, (90_000, 60, 3)), CpuVerdict::Undecided);
+    assert_eq!(at(base, (90_000, 59, 4)), CpuVerdict::Undecided);
+    assert_eq!(at(base, (90_000, 60, 4)), CpuVerdict::Held);
+    // The bound is the whole life's: 5,000 x 61 + 50,000.
+    assert_eq!(at(base, (355_000, 60, 4)), CpuVerdict::Held);
+    assert_eq!(at(base, (355_001, 60, 4)), CpuVerdict::Exceeded);
+    // Counters that went back read as none.
+    assert_eq!(at(base, (0, 0, 0)), CpuVerdict::Undecided);
+}
+
+#[test]
+fn cpu_starved_messages() {
+    for (periods, throttled, message) in [
+        (0, 0, "no bandwidth limit is in force"),
+        (1, 0, "host starved the probe"),
+        (u64::MAX, 0, "host starved the probe"),
+        (1, 1, "too few periods"),
+        (CPU_PERIODS - 1, CPU_PERIODS - 1, "too few periods"),
+    ] {
+        let m = cpu_undecided(periods, throttled);
+        assert!(m.starts_with(message), "({periods}, {throttled}): {m}");
+    }
 }
 
 #[test]
@@ -451,31 +600,38 @@ fn buffered_case(memory_max: u64, size: u64) -> BufferedFacts {
     f
 }
 
-/// Attempts of a buffered write test while its runs are inconclusive.
-/// Nothing slows the writeback, so the last MiB can drain between the loop's end and its statistics read
-/// (one run on the dev host left 1 MiB dirty, #142), which reads as
-/// [`BufferedHold::NotBuffered`]. 0 of 24 loaded runs of
-/// `buffered_writes_without_io_max_are_not_killed` were inconclusive,
-/// so the chance per run is under 3 / 24 = 12.5 % (rule of three, 95 %),
-/// and five inconclusive runs in a row under 0.125^5, about 3 in 10^5.
-/// Five runs of 1.3 to 5 s stay far under [`IO_BUF_HANG`] each. The
-/// precedent is `cpu_limit_throttles` and `CADENCE_ATTEMPTS` (ADR-007 D8).
+/// Attempts of a buffered write test while its runs are inconclusive
+/// ([`buffered_inconclusive`]). Nothing slows the writeback, so the last MiB
+/// can drain between the loop's end and its statistics read (one run on the
+/// dev host left 1 MiB dirty, #142), which reads as
+/// [`BufferedHold::NotBuffered`]; and a host can starve the witness for a
+/// whole loop, which reads as [`BufferedHold::NoWitness`]. 0 of 24 loaded
+/// runs were inconclusive (#142). For #165, at 100 %/16×2 (a child slice of
+/// 100 % holding 16 scopes of 2 busy loops), 6 of 95 attempts were: 5
+/// `NotBuffered`, 1 `NoWitness`, at most 2 in one test. At 6.3 %, if the
+/// attempts were independent, five in a row would come about once in 10^6.
+/// Each run has its own hang bound ([`IO_BUF_HANG`]). The precedent is
+/// `CADENCE_ATTEMPTS` (ADR-007 D8).
 const BUFFERED_ATTEMPTS: usize = 5;
 
-/// Whether a buffered run says nothing about the keeper: only
+/// Whether a buffered run says nothing about the keeper:
 /// [`BufferedHold::NotBuffered`], the write was not buffered when the test
-/// looked. A dead keeper or a writer that syncs is `NotBuffered` or a
-/// keeper verdict on every attempt, so a retry cannot pass it.
+/// looked, and [`BufferedHold::NoWitness`], the host gave the witness no
+/// tick in the whole loop, so nothing says how often the keeper could have
+/// read. A dead keeper, a writer that syncs or a dead witness is
+/// inconclusive or a keeper verdict on every attempt, so a retry cannot pass
+/// it.
 fn buffered_inconclusive(v: BufferedHold) -> bool {
-    v == BufferedHold::NotBuffered
+    matches!(v, BufferedHold::NotBuffered | BufferedHold::NoWitness)
 }
 
 /// Runs `run` until a run is conclusive ([`buffered_inconclusive`]), at
 /// most [`BUFFERED_ATTEMPTS`] times, reports every run, and fails unless
-/// the conclusive run is [`BufferedHold::Held`]; every verdict but
-/// `NotBuffered` decides at once, and `NotBuffered` on every attempt fails.
+/// the conclusive run is [`BufferedHold::Held`]; every verdict but the
+/// inconclusive ones (`NotBuffered`, `NoWitness`) decides at once, and an
+/// inconclusive run on every attempt fails.
 fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) {
-    let mut inconclusive = 0;
+    let mut inconclusive = std::collections::BTreeMap::new();
     let mut last = None;
     for attempt in 1..=BUFFERED_ATTEMPTS {
         let f = run();
@@ -492,53 +648,186 @@ fn buffered_assert_retrying(name: &str, mut run: impl FnMut() -> BufferedFacts) 
             );
             return;
         }
-        inconclusive += 1;
+        *inconclusive.entry(format!("{v:?}")).or_insert(0) += 1;
         last = Some((v, f));
     }
     let (v, f) = last.expect("BUFFERED_ATTEMPTS is at least 1");
+    let kinds: Vec<String> = inconclusive
+        .iter()
+        .map(|(v, n)| format!("{n} {v}"))
+        .collect();
     panic!(
-        "{name}: inconclusive in all {inconclusive} attempts: {}",
+        "{name}: inconclusive in all {BUFFERED_ATTEMPTS} attempts ({}), the last: {}",
+        kinds.join(", "),
         buffered_failure(v, &f)
     );
 }
 
 /// One run of the buffered writer: its output, the keeper's report before
-/// the spawn, when the loop ended and once the writer ended, and the run's
-/// wall time from the spawn to the writer's end.
+/// the spawn, when the loop ended and once the writer ended, what the
+/// [`Witness`] ticked over the same spans, and the run's wall time from the
+/// spawn to the writer's end.
 struct BufferedRun {
     probe: support::Probe,
     keeper_before: KeeperReport,
     keeper_at_loop_end: Option<KeeperReport>,
     keeper_after: KeeperReport,
+    /// What the witness counted from `keeper_before` to
+    /// `keeper_at_loop_end`.
+    witness_loop: Option<WitnessCount>,
+    /// The same to `keeper_after`.
+    witness_run: WitnessCount,
     run_ms: u64,
-    /// The report once the keeper read again after `keeper_after`, or
-    /// failed, or [`KEEPER_RESUME`] passed without either.
-    keeper_settled: KeeperReport,
-    /// When the keeper's next read after `keeper_after` was seen, if it
-    /// came within [`KEEPER_RESUME`].
-    keeper_resumed_ms: Option<u64>,
+    /// What [`keeper_resume`] saw after `keeper_after`.
+    resume: KeeperResume,
 }
 
-/// How long a buffered case waits after the writer's end for the keeper's
-/// next read: 200 periods of 5 ms. A keeper that reads at all reads again
-/// within one or a few periods (the largest gap a loaded dev host showed
-/// was about 56 ms); one that stopped never does. A stop shows nowhere
-/// else: `max_gap` grows only when the next read lands, and the read
-/// counts run from before the spawn (#78 review, run 2).
-const KEEPER_RESUME: Duration = Duration::from_secs(1);
+/// What a [`Witness`] counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WitnessCount {
+    /// How often it woke.
+    ticks: u64,
+    /// The most wake-ups in a row over which the keeper did not read: the
+    /// keeper's largest gap, counted in the witness's ticks. The gap still
+    /// open counts.
+    silent: u64,
+}
 
-/// Waits up to [`KEEPER_RESUME`] for a read after `after` or a failure,
-/// and returns the last report and when a read was seen.
-fn keeper_resume(cg: &Cgroup, after: KeeperReport) -> (KeeperReport, Option<u64>) {
-    let start = Instant::now();
-    loop {
-        let r = cg.stats_keeper();
-        let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if r.reads > after.reads {
-            return (r, Some(waited));
+impl WitnessCount {
+    /// The same count from `before` ticks on.
+    fn since(self, before: u64) -> WitnessCount {
+        WitnessCount {
+            ticks: self.ticks.saturating_sub(before),
+            ..self
         }
-        if r.failed.is_some() || start.elapsed() >= KEEPER_RESUME {
-            return (r, None);
+    }
+}
+
+/// The state behind a [`WitnessCount`].
+#[derive(Debug, Default)]
+struct WitnessState {
+    count: WitnessCount,
+    /// The keeper's reads at the last wake-up.
+    reads: u64,
+    /// Wake-ups since the keeper's reads last rose.
+    silent_now: u64,
+}
+
+impl WitnessState {
+    /// One wake-up, with the keeper's reads so far.
+    fn tick(&mut self, reads: u64) {
+        self.count.ticks = self.count.ticks.saturating_add(1);
+        self.silent_now = if reads > self.reads {
+            0
+        } else {
+            self.silent_now.saturating_add(1)
+        };
+        self.reads = reads;
+        self.count.silent = self.count.silent.max(self.silent_now);
+    }
+}
+
+/// A thread of the test process that waits one keeper period and counts,
+/// again and again, until it is dropped (stopped and joined). It shows how
+/// often a thread on the keeper's schedule could run: on a starved host
+/// neither can wake once per 5 ms of wall time, however well the keeper
+/// works (#165). It waits by itself, so a keeper that reads too seldom does
+/// not slow it; it only looks at the keeper's reads, to count the keeper's
+/// largest gap in its own ticks.
+struct Witness<'scope> {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<WitnessState>>,
+    thread: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl<'scope> Witness<'scope> {
+    fn start(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        reads: impl Fn() -> u64 + Send + 'scope,
+    ) -> Witness<'scope> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(WitnessState::default()));
+        let (stopped, counter) = (stop.clone(), state.clone());
+        let thread = std::thread::Builder::new()
+            .name("keeper-witness".to_string())
+            .spawn_scoped(scope, move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    std::thread::sleep(STATS_KEEPER_PERIOD);
+                    let reads = reads();
+                    lock(&counter).tick(reads);
+                }
+            })
+            .expect("start the witness thread");
+        Witness {
+            stop,
+            state,
+            thread: Some(thread),
+        }
+    }
+
+    fn count(&self) -> WitnessCount {
+        lock(&self.state).count
+    }
+}
+
+fn lock(state: &Mutex<WitnessState>) -> std::sync::MutexGuard<'_, WitnessState> {
+    state.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Drop for Witness<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            // A panic of the thread would end it, and the scope reports it.
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How many [`Witness`] ticks a buffered case waits after the writer's end
+/// for the keeper's next read: 200 periods of 5 ms. A keeper that reads at
+/// all reads again within one or a few wake-ups of a thread on its
+/// schedule; one that stopped never does. Counted in ticks, not in wall
+/// time, because a starved host held honest keepers for up to 17.7 s
+/// (measured, #165). A stop shows nowhere else: `max_gap` grows only when
+/// the next read lands, and the read counts run from before the spawn (#78
+/// review, run 2).
+const KEEPER_RESUME_TICKS: u64 = 200;
+
+/// What the wait for the keeper's next read after the writer's end saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeeperResume {
+    /// The report once the keeper read again, or failed, or the wait ended
+    /// without either.
+    settled: KeeperReport,
+    /// When the next read was seen, if it was.
+    read_ms: Option<u64>,
+    /// The witness ticks waited.
+    ticks: u64,
+}
+
+/// Waits for a read after `after` or a failure until the witness has ticked
+/// [`KEEPER_RESUME_TICKS`] times, at most `hang`. The ticks are read before
+/// the report, so a read within the last tick counts.
+fn keeper_resume(
+    after: KeeperReport,
+    hang: Duration,
+    mut report: impl FnMut() -> KeeperReport,
+    mut ticks: impl FnMut() -> u64,
+) -> KeeperResume {
+    let start = Instant::now();
+    let first = ticks();
+    loop {
+        let waited = start.elapsed();
+        let ticks = ticks().saturating_sub(first);
+        let settled = report();
+        let read = settled.reads > after.reads;
+        if read || settled.failed.is_some() || ticks >= KEEPER_RESUME_TICKS || waited >= hang {
+            return KeeperResume {
+                settled,
+                read_ms: read.then(|| u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
+                ticks,
+            };
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -551,10 +840,10 @@ fn keeper_resume(cg: &Cgroup, after: KeeperReport) -> (KeeperReport, Option<u64>
 /// timeout. Not files: the probe's output written to a file is a dirty
 /// page charged to the sandbox, which hid a loop that synced every write
 /// from the not-buffered guard (mutant MD, measured: 4,096 bytes). The
-/// stdout reader takes the keeper's report as the `loop_ms` line arrives;
-/// a writer killed in its loop prints none, so the report after the
-/// writer's end is what shows whether the keeper read during such a run
-/// (#54 review).
+/// stdout reader takes the keeper's report and the witness's count as the
+/// `loop_ms` line arrives; a writer killed in its loop prints none, so the
+/// report after the writer's end is what shows whether the keeper read
+/// during such a run (#54 review).
 fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun {
     let _runs = support::shared();
     let (out_r, out_w) = support::pipe();
@@ -576,13 +865,19 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
     .iter()
     .map(|(k, v)| (OsString::from(k), OsString::from(v)))
     .collect();
-    let keeper_before = cg.stats_keeper();
-    let started = Instant::now();
-    let mut child = spawn(&s).expect("spawn the buffered writer");
-    // The write ends live in the spec; dropping it leaves the child as the
-    // only writer, so the reads end when it exits.
-    drop(s);
     std::thread::scope(|scope| {
+        // The witness is read inside each pair of keeper reports, so a
+        // thread frozen between the two reads makes its span shorter than
+        // the keeper's, never longer.
+        let witness = Witness::start(scope, || cg.stats_keeper().reads);
+        let keeper_before = cg.stats_keeper();
+        let ticks_before = witness.count().ticks;
+        let started = Instant::now();
+        let mut child = spawn(&s).expect("spawn the buffered writer");
+        // The write ends live in the spec; dropping it leaves the child as
+        // the only writer, so the reads end when it exits.
+        drop(s);
+        let state = witness.state.clone();
         let out = scope.spawn(move || {
             use std::io::BufRead;
             let mut r = std::io::BufReader::new(std::fs::File::from(out_r));
@@ -596,7 +891,8 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
                     break;
                 }
                 if at_loop_end.is_none() && text.contains("BONELI_PROBE loop_ms=") {
-                    at_loop_end = Some(cg.stats_keeper());
+                    let count = lock(&state).count.since(ticks_before);
+                    at_loop_end = Some((count, cg.stats_keeper()));
                 }
             }
             (text, at_loop_end)
@@ -610,10 +906,18 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
         let status = wait_bounded(&mut child, IO_BUF_HANG);
         // The keeper runs until the cgroup is destroyed, so this report
         // covers the whole run, a killed one too.
+        let witness_run = witness.count().since(ticks_before);
         let keeper_after = cg.stats_keeper();
         let run_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (keeper_settled, keeper_resumed_ms) = keeper_resume(cg, keeper_after);
-        let (stdout, keeper_at_loop_end) = out.join().expect("the stdout reader");
+        let resume = keeper_resume(
+            keeper_after,
+            IO_BUF_HANG,
+            || cg.stats_keeper(),
+            || witness.count().ticks,
+        );
+        // The reader may take its counts late, on a starved host after the
+        // writer's end; they are complete once it is joined.
+        let (stdout, at_loop_end) = out.join().expect("the stdout reader");
         let stderr = err.join().expect("the stderr reader");
         BufferedRun {
             probe: support::parse_probe(support::Output {
@@ -623,11 +927,12 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
                 denials: Default::default(),
             }),
             keeper_before,
-            keeper_at_loop_end,
+            keeper_at_loop_end: at_loop_end.map(|(_, report)| report),
             keeper_after,
+            witness_loop: at_loop_end.map(|(count, _)| count),
+            witness_run,
             run_ms,
-            keeper_settled,
-            keeper_resumed_ms,
+            resume,
         }
     })
 }
@@ -662,13 +967,15 @@ struct BufferedFacts {
     keeper_at_loop_end: Option<KeeperReport>,
     /// The keeper's report once the writer ended.
     keeper_after: KeeperReport,
+    /// What the witness counted from before the spawn to the loop's end;
+    /// `None`: the writer printed no loop end.
+    witness_loop: Option<WitnessCount>,
+    /// What it counted from before the spawn to the writer's end.
+    witness_run: WitnessCount,
     /// From the spawn to the writer's end.
     run_ms: u64,
-    /// The keeper's report once it read again after the run, failed, or
-    /// [`KEEPER_RESUME`] passed.
-    keeper_settled: KeeperReport,
-    /// When that next read was seen; `None`: not within [`KEEPER_RESUME`].
-    keeper_resumed_ms: Option<u64>,
+    /// What the wait for the keeper's next read after the run saw.
+    resume: KeeperResume,
 }
 
 /// The facts from the probe's keys (a missing number reads 0, a missing
@@ -709,9 +1016,10 @@ fn buffered_facts(
         keeper_before: run.keeper_before,
         keeper_at_loop_end: run.keeper_at_loop_end,
         keeper_after: run.keeper_after,
+        witness_loop: run.witness_loop,
+        witness_run: run.witness_run,
         run_ms: run.run_ms,
-        keeper_settled: run.keeper_settled,
-        keeper_resumed_ms: run.keeper_resumed_ms,
+        resume: run.resume,
     }
 }
 
@@ -721,9 +1029,9 @@ enum BufferedHold {
     /// The sandbox's statistics keeper failed, before, during or after the
     /// run: nothing protected the writer, so nothing else is said.
     KeeperFailed,
-    /// The keeper stopped: no read within [`KEEPER_RESUME`] after the
+    /// The keeper stopped: no read within [`KEEPER_RESUME_TICKS`] after the
     /// writer's end, in any run. Or an OOM kill while the keeper stalled:
-    /// it read less than once per 10 periods of the run, or paused longer
+    /// it read less than [`keeper_need`] asks for the run, or paused longer
     /// than 10 periods. The keeper, not the kernel, is the first suspect
     /// (ADR-007 D8, "What could still defeat it" (4)).
     KeeperStalled,
@@ -742,46 +1050,89 @@ enum BufferedHold {
     NotBuffered,
     /// No disk saw every byte.
     OffDevice,
-    /// The keeper did not read at least once per 10 periods of the loop.
+    /// The witness did not tick once during the loop, so nothing says how
+    /// often the keeper could have read: the host starved the witness, an
+    /// inconclusive run ([`buffered_inconclusive`]).
+    NoWitness,
+    /// The keeper did not read at least once per 10 witness ticks of the
+    /// loop, its largest gap left out ([`keeper_need`]).
     KeeperIdle,
     /// Written through the page cache, not killed.
     Held,
 }
 
+/// The least reads a keeper must have done while the witness counted `w`:
+/// one per 10 ticks, at least one. A tenth of what it should read: a keeper
+/// that reads at all reads about as often as the witness ticks, one at 20
+/// periods (K20) showed 0.05 of it (measured, #165).
+///
+/// The keeper's largest gap is left out when the ticks outside it are at
+/// least [`GAP_LEFT_OUT_FROM`], because nothing pairs the two threads: on a
+/// host that starves single threads an honest keeper paused 17.7 s of a
+/// 49.7 s loop (measured, #165; that it had no CPU is inferred). Such a
+/// pause says nothing about the keeper's schedule; that the keeper did not
+/// stop in it is [`keeper_stopped`]'s, and a pause that matters shows as an
+/// OOM kill. Below that the whole span is judged, so one long pause over
+/// most of a short span can fail an honest keeper (none of the 65 Held loops
+/// measured for #165 would have; the span was 3 to 634 ticks).
+fn keeper_need(w: WitnessCount) -> u64 {
+    let rest = w.ticks.saturating_sub(w.silent);
+    let judged = if rest >= GAP_LEFT_OUT_FROM {
+        rest
+    } else {
+        w.ticks
+    };
+    (judged / 10).max(1)
+}
+
+/// From how many ticks outside the keeper's largest gap that gap is left
+/// out: the least at which leaving it out still fails K20 (one read per 20
+/// ticks) in every phase. Over T ticks such a keeper reads at most
+/// ⌊T/20⌋ + 1 times and its largest gap holds at most 19 ticks, so with R
+/// ticks outside it T ≤ R + 19, and it fails where ⌊(R + 19)/20⌋ + 1 <
+/// ⌊R/10⌋. That holds for R = 40 and for every R from 50 on, not for 41
+/// to 49 (at 49: 4 reads, need 4), so 50. A slower keeper has a longer
+/// gap; it is then judged on the whole span or, outside it, on at least 50
+/// ticks, where it needs 5 reads and has at most ⌊(50 + gap)/n⌋ + 1.
+/// Whether K20 is seen at all depends on the span, not on this: judged whole
+/// it fails in every phase from 30 ticks on (⌊T/20⌋ + 1 < ⌊T/10⌋), under
+/// any rule of a tenth. A fast host's floor test loop can be shorter: on an
+/// idle dev host K20 passed it in 4 of 6 runs at 13 to 18 ticks and failed
+/// at 40, while `buffered_writes_without_io_max_are_not_killed` failed it
+/// in 6 of 6 at 72 to 212 ticks (measured, #165).
+const GAP_LEFT_OUT_FROM: u64 = 50;
+
 /// The keeper's reads from before the spawn to the loop's end, and the
-/// least it must have done: one per 10 keeper periods of the loop, at
-/// least one. A tenth of what it should read: a keeper that reads at all
-/// reads far more, one that stopped or stalls for good reads less.
+/// least it must have done ([`keeper_need`]). Without a tick the need is 1
+/// and [`BufferedHold::NoWitness`] decides.
 fn keeper_reads(f: &BufferedFacts) -> (u64, u64) {
     let done = f
         .keeper_at_loop_end
         .map_or(0, |r| r.reads.saturating_sub(f.keeper_before.reads));
-    let ten_periods = 10 * STATS_KEEPER_PERIOD.as_millis() as u64;
-    let need = (f.loop_ms.unwrap_or(0) / ten_periods).max(1);
-    (done, need)
+    (done, keeper_need(f.witness_loop.unwrap_or_default()))
 }
 
 /// The keeper's reads from before the spawn to the writer's end, and the
-/// least it must have done: one per 10 keeper periods of the run, at least
-/// one (the measure of [`keeper_reads`], over the whole run).
+/// least it must have done (the measure of [`keeper_reads`], over the whole
+/// run).
 fn keeper_run_reads(f: &BufferedFacts) -> (u64, u64) {
     let done = f.keeper_after.reads.saturating_sub(f.keeper_before.reads);
-    let ten_periods = 10 * STATS_KEEPER_PERIOD.as_millis() as u64;
-    (done, (f.run_ms / ten_periods).max(1))
+    (done, keeper_need(f.witness_run))
 }
 
 /// The keeper read less than [`keeper_run_reads`] asks, or its largest gap
 /// between two reads, over its whole life, is over 10 periods, or it
-/// stopped ([`keeper_stopped`]).
+/// stopped ([`keeper_stopped`]). It only names the suspect of a run that
+/// fails anyway, so the gap stays a wall time.
 fn keeper_stalled(f: &BufferedFacts) -> bool {
     let (done, need) = keeper_run_reads(f);
     done < need || f.keeper_after.max_gap > 10 * STATS_KEEPER_PERIOD || keeper_stopped(f)
 }
 
-/// No read within [`KEEPER_RESUME`] after the writer's end: the gap still
-/// open when the run was judged.
+/// No read within [`KEEPER_RESUME_TICKS`] after the writer's end: the gap
+/// still open when the run was judged.
 fn keeper_stopped(f: &BufferedFacts) -> bool {
-    f.keeper_settled.reads <= f.keeper_after.reads
+    f.resume.settled.reads <= f.keeper_after.reads
 }
 
 /// The first `errno` a keeper report shows, before, at the loop's end or
@@ -791,7 +1142,7 @@ fn keeper_failure(f: &BufferedFacts) -> Option<i32> {
         Some(f.keeper_before),
         f.keeper_at_loop_end,
         Some(f.keeper_after),
-        Some(f.keeper_settled),
+        Some(f.resume.settled),
     ]
     .into_iter()
     .flatten()
@@ -823,6 +1174,8 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
         BufferedHold::NotBuffered
     } else if f.wbytes < f.setup.size {
         BufferedHold::OffDevice
+    } else if f.witness_loop.unwrap_or_default().ticks == 0 {
+        BufferedHold::NoWitness
     } else if done < need {
         BufferedHold::KeeperIdle
     } else {
@@ -830,7 +1183,7 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
     }
 }
 
-fn opt_ms(v: Option<u64>) -> String {
+fn opt_number(v: Option<u64>) -> String {
     v.map_or("none".to_string(), |v| v.to_string())
 }
 
@@ -853,15 +1206,16 @@ fn buffered_text(f: &BufferedFacts) -> String {
          last progress {}, loop wbytes {}, loop file_dirty {}, loop file_writeback {}, \
          wbytes {} after fdatasync, io.stat [{}], size {}, memory.max {}, \
          keeper reads in the loop {done} (need {need}), in the run {run_done} (need {run_need}) \
-         over run_ms {}, keeper before [{}], at the loop's end [{}], after the run [{}], \
+         over run_ms {}, witness ticks in the loop {}, in the run {}, \
+         keeper before [{}], at the loop's end [{}], after the run [{}], \
          next read after the run {}, settled [{}], period {:?}",
         f.kernel,
         f.status,
         f.oom_kill,
         f.max_events,
         f.loop_start,
-        opt_ms(f.loop_ms),
-        opt_ms(f.elapsed_ms),
+        opt_number(f.loop_ms),
+        opt_number(f.elapsed_ms),
         f.last_progress.as_deref().unwrap_or("none"),
         f.loop_wbytes,
         f.loop_file_dirty,
@@ -871,20 +1225,29 @@ fn buffered_text(f: &BufferedFacts) -> String {
         f.setup.size,
         f.setup.memory_max,
         f.run_ms,
+        witness_text(f.witness_loop),
+        witness_text(Some(f.witness_run)),
         keeper_text(Some(f.keeper_before)),
         keeper_text(f.keeper_at_loop_end),
         keeper_text(Some(f.keeper_after)),
-        resumed_text(f.keeper_resumed_ms),
-        keeper_text(Some(f.keeper_settled)),
+        resumed_text(f.resume),
+        keeper_text(Some(f.resume.settled)),
         boneli_sys::STATS_KEEPER_PERIOD,
     )
 }
 
+/// The witness's ticks and how many of them the keeper's largest gap took.
+fn witness_text(w: Option<WitnessCount>) -> String {
+    w.map_or("none".to_string(), |w| {
+        format!("{} ({} in the keeper's largest gap)", w.ticks, w.silent)
+    })
+}
+
 /// When the keeper's next read after the run came.
-fn resumed_text(ms: Option<u64>) -> String {
-    ms.map_or_else(
-        || format!("none within {KEEPER_RESUME:?}"),
-        |ms| format!("{ms} ms"),
+fn resumed_text(r: KeeperResume) -> String {
+    r.read_ms.map_or_else(
+        || format!("none within {} witness ticks", r.ticks),
+        |ms| format!("{ms} ms ({} witness ticks)", r.ticks),
     )
 }
 
@@ -907,23 +1270,27 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
                 "the statistics keeper stopped".to_string()
             };
             format!(
-                "{killed}: {done} reads in the run's {} ms (need {need}, one per 10 keeper \
-                 periods), largest gap {:?} (bound {:?}), next read after the run {}; suspect \
-                 the keeper first (ADR-007 D8)",
+                "{killed}: {done} reads in the run's {} ms (need {need}, one per 10 witness \
+                 ticks ({}), the largest gap left out from 50 others), largest gap {:?} (bound {:?}), next read after the run {}; \
+                 suspect the keeper first (ADR-007 D8)",
                 f.run_ms,
+                witness_text(Some(f.witness_run)),
                 f.keeper_after.max_gap,
                 10 * STATS_KEEPER_PERIOD,
-                resumed_text(f.keeper_resumed_ms)
+                resumed_text(f.resume)
             )
         }
         BufferedHold::OomKilled => {
             let (done, need) = keeper_run_reads(f);
             format!(
                 "the buffered writer was OOM-killed (memory.events oom_kill {}) although the \
-                 statistics keeper read {done} times in the run's {} ms (need {need}), largest \
-                 gap {:?}: dirty throttling did not slow it in time, so a read of memory.stat \
+                 statistics keeper read {done} times in the run's {} ms (need {need}, one per 10 \
+                 witness ticks ({}), the largest gap left out from 50 others), largest gap {:?}: dirty throttling did not slow it in time, so a read of memory.stat \
                  may no longer flush the statistics (ADR-007 D8)",
-                f.oom_kill, f.run_ms, f.keeper_after.max_gap
+                f.oom_kill,
+                f.run_ms,
+                witness_text(Some(f.witness_run)),
+                f.keeper_after.max_gap
             )
         }
         BufferedHold::WriterFailed => "the buffered writer failed".to_string(),
@@ -938,16 +1305,28 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
              the most, under the {} bytes written",
             f.wbytes, f.setup.size
         ),
+        BufferedHold::NoWitness => format!(
+            "the witness thread did not tick during the loop's {} ms, so the run does not show \
+             how often the statistics keeper could have read",
+            opt_number(f.loop_ms)
+        ),
         BufferedHold::KeeperIdle => {
             let (done, need) = keeper_reads(f);
             format!(
                 "the statistics keeper read {done} times during the loop, under the {need} \
-                 (one per 10 keeper periods): it ran but did not read"
+                 (one per 10 witness ticks ({}), the largest gap left out from 50 others): it ran \
+                 but did not read",
+                witness_text(f.witness_loop)
             )
         }
         BufferedHold::Held => "the buffered write was held".to_string(),
     };
     format!("{why}: {}", buffered_text(f))
+}
+
+/// A witness that woke `ticks` times, each time after another read.
+fn ticks(ticks: u64) -> WitnessCount {
+    WitnessCount { ticks, silent: 0 }
 }
 
 /// A held run at 512 MiB and 256 MiB with `loop_ms` (measured shape: M1's
@@ -985,10 +1364,16 @@ fn buffered_facts_for(loop_ms: Option<u64>) -> BufferedFacts {
         keeper_at_loop_end: Some(keeper(100 + loop_ms.unwrap_or(0) / 10)),
         // A keeper that read every period of the run.
         keeper_after: keeper(100 + run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
+        // A witness that ticked every period too.
+        witness_loop: loop_ms.map(|l| ticks(l / STATS_KEEPER_PERIOD.as_millis() as u64)),
+        witness_run: ticks(run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
         run_ms,
         // It read again one period after the run.
-        keeper_settled: keeper(101 + run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
-        keeper_resumed_ms: Some(STATS_KEEPER_PERIOD.as_millis() as u64),
+        resume: KeeperResume {
+            settled: keeper(101 + run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
+            read_ms: Some(STATS_KEEPER_PERIOD.as_millis() as u64),
+            ticks: 1,
+        },
     }
 }
 
@@ -1002,39 +1387,95 @@ fn buffered_verdicts() {
     assert_eq!(buffered_verdict(&g), BufferedHold::OffDevice);
     g.wbytes = 536_870_912;
     assert_eq!(buffered_verdict(&g), BufferedHold::Held);
-    // The keeper's reads during the loop: one per 10 periods, at least
-    // one. A 7,500 ms loop needs 150 at 5 ms and 75 at 10 ms.
-    let need = match STATS_KEEPER_PERIOD.as_millis() {
-        5 => 150,
-        10 => 75,
-        25 => 30,
-        50 => 15,
-        p => panic!("no case for a period of {p} ms"),
+    // The keeper's reads during the loop: one per 10 witness ticks, at
+    // least one, whatever the loop's time.
+    let with = |loop_ms: u64, reads: u64, witness: Option<WitnessCount>| {
+        let mut g = f(Some(loop_ms));
+        g.elapsed_ms = Some(loop_ms + 8_500);
+        let mut at_end = g.keeper_before;
+        at_end.reads += reads;
+        g.keeper_at_loop_end = Some(at_end);
+        g.witness_loop = witness;
+        g
     };
-    let mut g = f(Some(7500));
-    g.elapsed_ms = Some(16_000);
-    let mut at_end = g.keeper_before;
-    at_end.reads += need;
-    g.keeper_at_loop_end = Some(at_end);
+    let judge = |loop_ms, reads, n, silent| {
+        buffered_verdict(&with(
+            loop_ms,
+            reads,
+            Some(WitnessCount { ticks: n, silent }),
+        ))
+    };
+    assert_eq!(judge(7500, 150, 1500, 0), BufferedHold::Held);
+    assert_eq!(judge(7500, 149, 1500, 0), BufferedHold::KeeperIdle);
+    assert_eq!(judge(7500, 149, 1499, 0), BufferedHold::Held);
+    // A short loop needs 1.
+    assert_eq!(judge(40, 0, 8, 8), BufferedHold::KeeperIdle);
+    assert_eq!(judge(40, 1, 8, 0), BufferedHold::Held);
+    // A starved host: 203 reads in 15,100 ms, where a thread on the keeper's
+    // schedule woke 213 times (measured, #165; the wall clock would ask for
+    // 302).
+    assert_eq!(judge(15_100, 203, 213, 0), BufferedHold::Held);
+    // One starved thread (#165, review run 1). A pause of 17.7 s in a loop
+    // of 49.7 s (reads and ticks measured, the pause's ticks computed from
+    // the mean): 142 ticks outside it, so it is left out.
+    assert_eq!(judge(49_700, 68, 220, 78), BufferedHold::Held);
+    // The gap is left out from 50 ticks outside it on, not from 49: then
+    // the whole span is judged.
+    assert_eq!(judge(16_000, 5, 128, 78), BufferedHold::Held);
+    assert_eq!(judge(16_000, 4, 128, 78), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 5, 127, 78), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 12, 127, 78), BufferedHold::Held);
+    // The known limit: a pause over most of a short span is judged with it
+    // (6 reads before a pause of 65 of 78 ticks, computed).
+    assert_eq!(judge(16_000, 6, 78, 65), BufferedHold::KeeperIdle);
+    assert_eq!(judge(16_000, 7, 78, 65), BufferedHold::Held);
+    // A keeper at 20 periods (reads and ticks measured, #165, on the floor
+    // test of the time, which had an io.max, and on the test without one;
+    // its gap is 20 ticks).
+    assert_eq!(judge(11_050, 111, 2215, 20), BufferedHold::KeeperIdle);
+    assert_eq!(judge(7500, 5, 97, 20), BufferedHold::KeeperIdle);
+    assert_eq!(judge(450, 5, 97, 20), BufferedHold::KeeperIdle);
+    // A keeper that never read, and one that read in one burst of 10 ticks.
+    assert_eq!(judge(7500, 0, 1500, 1500), BufferedHold::KeeperIdle);
+    assert_eq!(judge(7500, 10, 2000, 1490), BufferedHold::KeeperIdle);
+    // A keeper that stopped for good after 300 reads keeps the rule: the
+    // wait for its next read sees it.
+    let mut g = with(
+        14_600,
+        300,
+        Some(WitnessCount {
+            ticks: 2900,
+            silent: 2600,
+        }),
+    );
     assert_eq!(buffered_verdict(&g), BufferedHold::Held);
-    at_end.reads -= 1;
-    g.keeper_at_loop_end = Some(at_end);
-    assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
-    // A 40 ms loop needs 1.
-    let mut g = f(Some(40));
-    let mut at_end = g.keeper_before;
-    g.keeper_at_loop_end = Some(at_end);
-    assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
-    at_end.reads += 1;
-    g.keeper_at_loop_end = Some(at_end);
-    assert_eq!(buffered_verdict(&g), BufferedHold::Held);
+    g.keeper_after = g.keeper_at_loop_end.expect("a report");
+    g.resume = no_resume(&g);
+    assert_eq!(buffered_verdict(&g), BufferedHold::KeeperStalled);
+    // A witness that never ticked decides nothing, whatever the keeper read.
+    for reads in [0, 1, 1500] {
+        assert_eq!(judge(7500, reads, 0, 0), BufferedHold::NoWitness);
+        assert_eq!(
+            buffered_verdict(&with(7500, reads, None)),
+            BufferedHold::NoWitness
+        );
+    }
     // No report at the loop's end: no reads counted.
+    let mut g = with(40, 1, Some(ticks(8)));
     g.keeper_at_loop_end = None;
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
+    // No loop end printed: no witness at the loop's end either, and the
+    // verdict is the writer's or the OOM kill's.
+    let mut g = f(None);
+    g.keeper_at_loop_end = None;
+    assert_eq!(g.witness_loop, None);
+    assert_eq!(buffered_verdict(&g), BufferedHold::WriterFailed);
+    g.oom_kill = 1;
+    assert_eq!(buffered_verdict(&g), BufferedHold::OomKilled);
 
     // Precedence: KeeperFailed > KeeperStalled > OomKilled > WriterFailed >
-    // NotBuffered > OffDevice > KeeperIdle > Held, each over everything
-    // after.
+    // NotBuffered > OffDevice > NoWitness > KeeperIdle > Held, each over
+    // everything after.
     let mut all = f(None);
     all.status = ExitStatus::Signaled(9);
     all.oom_kill = 1;
@@ -1093,10 +1534,13 @@ fn buffered_verdicts() {
     g.loop_file_writeback = 0;
     g.wbytes = 0;
     g.keeper_at_loop_end = None;
+    g.witness_loop = Some(ticks(0));
     assert_eq!(buffered_verdict(&g), BufferedHold::NotBuffered);
     g.loop_file_writeback = 4096;
     assert_eq!(buffered_verdict(&g), BufferedHold::OffDevice);
     g.wbytes = IO_BUF_SIZE;
+    assert_eq!(buffered_verdict(&g), BufferedHold::NoWitness);
+    g.witness_loop = Some(ticks(1));
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperIdle);
     // A disk counted every byte by the loop's end: the loop synced
     // (mutant MD), whatever the statistics still show. One byte short is
@@ -1135,6 +1579,15 @@ fn retried(script: Vec<BufferedFacts>) -> (Option<String>, usize) {
     (message, runs.get())
 }
 
+/// The wait after the run that saw no further read of the keeper.
+fn no_resume(f: &BufferedFacts) -> KeeperResume {
+    KeeperResume {
+        settled: f.keeper_after,
+        read_ms: None,
+        ticks: KEEPER_RESUME_TICKS,
+    }
+}
+
 #[test]
 fn buffered_retry() {
     let held = || buffered_facts_for(Some(14_600));
@@ -1156,8 +1609,39 @@ fn buffered_retry() {
     assert_eq!(runs, BUFFERED_ATTEMPTS);
     assert_eq!(runs, 5);
     let m = m.expect("five inconclusive runs fail");
-    assert!(m.contains("inconclusive in all 5 attempts"), "{m}");
+    assert!(
+        m.contains("inconclusive in all 5 attempts (5 NotBuffered), the last: "),
+        "{m}"
+    );
     assert!(m.contains("not a buffered write"), "{m}");
+    // A witness that got no tick is inconclusive too: retried, and failing
+    // only when every attempt is inconclusive; the message counts each kind
+    // by name and names the last attempt's reason.
+    let no_witness = || {
+        let mut g = held();
+        g.witness_loop = Some(ticks(0));
+        g
+    };
+    assert_eq!(buffered_verdict(&no_witness()), BufferedHold::NoWitness);
+    assert_eq!(retried(vec![no_witness(), held()]), (None, 2));
+    let (m, runs) = retried((0..6).map(|_| no_witness()).collect());
+    assert_eq!(runs, 5);
+    let m = m.expect("a dead witness fails");
+    assert!(m.contains("inconclusive in all 5 attempts (5 NoWitness), the last: the witness thread did not tick"), "{m}");
+    let mixed = vec![
+        not_buffered(),
+        no_witness(),
+        not_buffered(),
+        not_buffered(),
+        no_witness(),
+    ];
+    let (m, runs) = retried(mixed);
+    assert_eq!(runs, 5);
+    let m = m.expect("five inconclusive runs fail");
+    assert!(
+        m.contains("(2 NoWitness, 3 NotBuffered), the last: the witness thread did not tick"),
+        "{m}"
+    );
     // A deciding verdict after an inconclusive one fails at once.
     let mut oom = held();
     oom.oom_kill = 1;
@@ -1171,8 +1655,7 @@ fn buffered_retry() {
     let mut off = held();
     off.wbytes = IO_BUF_SIZE - 1;
     let mut stalled = held();
-    stalled.keeper_settled = stalled.keeper_after;
-    stalled.keeper_resumed_ms = None;
+    stalled.resume = no_resume(&stalled);
     let mut failed = held();
     failed.keeper_after.failed = Some(libc::EIO);
     let mut writer = held();
@@ -1190,7 +1673,7 @@ fn buffered_retry() {
         assert_eq!(runs, 1, "{v:?} was retried");
         assert!(m.is_some(), "{v:?} passed");
     }
-    // Only NotBuffered is inconclusive.
+    // Only NotBuffered and NoWitness are inconclusive.
     for v in [
         BufferedHold::KeeperFailed,
         BufferedHold::KeeperStalled,
@@ -1203,44 +1686,43 @@ fn buffered_retry() {
         assert!(!buffered_inconclusive(v), "{v:?}");
     }
     assert!(buffered_inconclusive(BufferedHold::NotBuffered));
+    assert!(buffered_inconclusive(BufferedHold::NoWitness));
 }
 
 #[test]
 fn buffered_keeper_stalled() {
     // An OOM kill is the keeper's (KeeperStalled) when it read less than
-    // once per 10 periods of the run or paused longer than 10 periods,
-    // and the kernel's (OomKilled) otherwise (#54 review, finding 1).
+    // once per 10 witness ticks of the run or paused longer than 10
+    // periods, and the kernel's (OomKilled) otherwise (#54 review, finding
+    // 1).
     let ten = 10 * STATS_KEEPER_PERIOD;
-    let ten_ms = ten.as_millis() as u64;
-    let killed = |run_ms: u64, reads: u64, max_gap: Duration| {
+    let killed = |n: u64, reads: u64, max_gap: Duration| {
         let mut g = buffered_facts_for(None);
         g.oom_kill = 1;
         g.keeper_at_loop_end = None;
-        g.run_ms = run_ms;
+        g.witness_run = ticks(n);
         g.keeper_after = g.keeper_before;
         g.keeper_after.reads += reads;
         g.keeper_after.max_gap = max_gap;
         // It read again after the run.
-        g.keeper_settled = g.keeper_after;
-        g.keeper_settled.reads += 1;
+        g.resume.settled = g.keeper_after;
+        g.resume.settled.reads += 1;
         buffered_verdict(&g)
     };
     let gap = Duration::from_millis(6);
-    // Reads: one per 10 periods of the run, inclusive.
-    assert_eq!(killed(470, 470 / ten_ms, gap), BufferedHold::OomKilled);
-    assert_eq!(
-        killed(470, 470 / ten_ms - 1, gap),
-        BufferedHold::KeeperStalled
-    );
-    // At least one, also for a run shorter than 10 periods.
-    assert_eq!(killed(ten_ms - 1, 1, gap), BufferedHold::OomKilled);
+    // Reads: one per 10 witness ticks of the run, inclusive.
+    assert_eq!(killed(94, 9, gap), BufferedHold::OomKilled);
+    assert_eq!(killed(94, 8, gap), BufferedHold::KeeperStalled);
+    // At least one, also for a run of fewer than 10 ticks, and of none.
+    assert_eq!(killed(9, 1, gap), BufferedHold::OomKilled);
+    assert_eq!(killed(0, 1, gap), BufferedHold::OomKilled);
     assert_eq!(killed(0, 0, gap), BufferedHold::KeeperStalled);
     // The keeper that stopped reading at the spawn.
-    assert_eq!(killed(470, 0, gap), BufferedHold::KeeperStalled);
+    assert_eq!(killed(94, 0, gap), BufferedHold::KeeperStalled);
     // The largest gap, inclusive at 10 periods.
-    assert_eq!(killed(470, 94, ten), BufferedHold::OomKilled);
+    assert_eq!(killed(94, 94, ten), BufferedHold::OomKilled);
     assert_eq!(
-        killed(470, 94, ten + Duration::from_nanos(1)),
+        killed(94, 94, ten + Duration::from_nanos(1)),
         BufferedHold::KeeperStalled
     );
     // No OOM kill: a stalled keeper is not a verdict of its own there
@@ -1250,22 +1732,22 @@ fn buffered_keeper_stalled() {
     g.keeper_after.max_gap = Duration::from_secs(1);
     assert_eq!(buffered_verdict(&g), BufferedHold::Held);
     // A keeper that stopped, whatever it read before: no read within
-    // KEEPER_RESUME after the writer's end (#78 review, run 2: a keeper
+    // KEEPER_RESUME_TICKS after the writer's end (#78 review, run 2: a keeper
     // hung after 300 reads read 299 in a 2,814 ms run, largest gap 6 ms).
     let stopped = |mut g: BufferedFacts| {
-        g.keeper_settled = g.keeper_after;
-        g.keeper_resumed_ms = None;
+        g.resume = no_resume(&g);
         g
     };
     let mut g = buffered_facts_for(None);
     g.oom_kill = 1;
     g.keeper_at_loop_end = None;
     g.run_ms = 2814;
+    g.witness_run = ticks(2814 / 5);
     g.keeper_after = g.keeper_before;
     g.keeper_after.reads += 299;
     g.keeper_after.max_gap = Duration::from_micros(6256);
-    g.keeper_settled = g.keeper_after;
-    g.keeper_settled.reads += 1;
+    g.resume.settled = g.keeper_after;
+    g.resume.settled.reads += 1;
     assert_eq!(buffered_verdict(&g), BufferedHold::OomKilled);
     let g = stopped(g);
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperStalled);
@@ -1277,7 +1759,10 @@ fn buffered_keeper_stalled() {
         ),
         "{m}"
     );
-    assert!(m.contains("next read after the run none within 1s"), "{m}");
+    assert!(
+        m.contains("next read after the run none within 200 witness ticks"),
+        "{m}"
+    );
     // Also without an OOM kill: a held run with a stopped keeper is not Held.
     let g = stopped(buffered_facts_for(Some(14_600)));
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperStalled);
@@ -1285,12 +1770,12 @@ fn buffered_keeper_stalled() {
     assert!(m.starts_with("the statistics keeper stopped: "), "{m}");
     // One more read is enough, however late within the bound.
     let mut g = stopped(buffered_facts_for(Some(14_600)));
-    g.keeper_settled.reads += 1;
-    g.keeper_resumed_ms = Some(KEEPER_RESUME.as_millis() as u64);
+    g.resume.settled.reads += 1;
+    g.resume.read_ms = Some(2_700);
     assert_eq!(buffered_verdict(&g), BufferedHold::Held);
     // A failure seen while waiting for that read is a failure.
     let mut g = stopped(buffered_facts_for(Some(14_600)));
-    g.keeper_settled.failed = Some(libc::EIO);
+    g.resume.settled.failed = Some(libc::EIO);
     assert_eq!(buffered_verdict(&g), BufferedHold::KeeperFailed);
 
     // A failure wins over a stall.
@@ -1304,6 +1789,267 @@ fn buffered_keeper_stalled() {
         "{}",
         buffered_failure(BufferedHold::KeeperFailed, &g)
     );
+}
+
+#[test]
+fn keeper_need_follows_the_witness() {
+    for (n, silent, need) in [
+        (0, 0, 1),
+        (1, 0, 1),
+        (9, 0, 1),
+        (10, 0, 1),
+        (19, 0, 1),
+        (20, 0, 2),
+        (20, 1, 2),
+        (69, 19, 5),
+        (69, 20, 6),
+        (2662, 0, 266),
+        (2662, 662, 200),
+        (2662, 2612, 5),
+        (2662, 2613, 266),
+        (2662, 2662, 266),
+        (u64::MAX, 0, u64::MAX / 10),
+        (1, u64::MAX, 1),
+    ] {
+        let w = WitnessCount { ticks: n, silent };
+        assert_eq!(keeper_need(w), need, "{w:?}");
+        // Both spans use it, each with its own ticks, whatever the times.
+        let mut f = buffered_facts_for(Some(14_600));
+        f.witness_loop = Some(w);
+        f.witness_run = ticks(7);
+        assert_eq!((keeper_reads(&f).1, keeper_run_reads(&f).1), (need, 1));
+        f.witness_loop = Some(ticks(7));
+        f.witness_run = w;
+        assert_eq!((keeper_reads(&f).1, keeper_run_reads(&f).1), (1, need));
+        if n == 0 {
+            f.witness_loop = Some(w);
+            assert_eq!(buffered_verdict(&f), BufferedHold::NoWitness);
+            continue;
+        }
+        // Reads equal to the need are Held, one less is KeeperIdle.
+        let mut f = buffered_facts_for(Some(14_600));
+        f.witness_loop = Some(w);
+        f.keeper_before.reads = 0;
+        for (reads, verdict) in [
+            (need, BufferedHold::Held),
+            (need - 1, BufferedHold::KeeperIdle),
+        ] {
+            f.keeper_at_loop_end = Some(KeeperReport {
+                reads,
+                ..f.keeper_before
+            });
+            assert_eq!(buffered_verdict(&f), verdict, "{reads} of {w:?}");
+        }
+    }
+}
+
+/// [`keeper_resume`] with a witness that ticks once per look, and a keeper
+/// that shows `reads` reads (or `failed`) from tick `at` on.
+fn resume_at(at: u64, reads: u64, failed: Option<i32>) -> KeeperResume {
+    let after = buffered_facts_for(None).keeper_after;
+    let tick = std::cell::Cell::new(1000);
+    keeper_resume(
+        after,
+        IO_BUF_HANG,
+        || {
+            // The last look was one tick ago.
+            let now = tick.get() - 1 - 1000;
+            let mut r = after;
+            if now >= at {
+                r.reads += reads;
+                r.failed = failed;
+            }
+            r
+        },
+        || tick.replace(tick.get() + 1),
+    )
+}
+
+#[test]
+fn keeper_resume_counts_witness_ticks() {
+    // A read at tick 199 and at 200 is seen, at once.
+    for at in [1, 199, 200] {
+        let r = resume_at(at, 1, None);
+        assert!(r.read_ms.is_some(), "{at}: {r:?}");
+        assert_eq!(r.ticks, at, "{r:?}");
+    }
+    // None at 200: stopped, and the wait ends there.
+    for at in [201, u64::MAX] {
+        let r = resume_at(at, 1, None);
+        assert_eq!((r.read_ms, r.ticks), (None, 200), "{at}");
+        let mut f = buffered_facts_for(Some(14_600));
+        f.keeper_after = r.settled;
+        f.resume = r;
+        assert_eq!(buffered_verdict(&f), BufferedHold::KeeperStalled);
+    }
+    // A failure while waiting ends the wait.
+    let r = resume_at(3, 0, Some(libc::EIO));
+    assert_eq!((r.read_ms, r.ticks), (None, 3));
+    assert_eq!(r.settled.failed, Some(libc::EIO));
+    let mut f = buffered_facts_for(Some(14_600));
+    f.resume = r;
+    assert_eq!(buffered_verdict(&f), BufferedHold::KeeperFailed);
+    // A witness that never ticks does not hold the wait beyond its hang
+    // bound, and time alone does not end it before.
+    let after = buffered_facts_for(None).keeper_after;
+    let hang = Duration::from_millis(20);
+    let start = Instant::now();
+    let r = keeper_resume(after, hang, || after, || 7);
+    assert!(start.elapsed() >= hang);
+    assert_eq!((r.read_ms, r.ticks, r.settled), (None, 0, after));
+}
+
+#[test]
+fn witness_stops_on_drop() {
+    // It ticks, and it is gone with its counter once dropped. A thread that
+    // does not stop holds the join, and this test, for good; one that is
+    // not joined still holds its counter. The drop runs also when a spawn
+    // in the witness's scope panics.
+    let wait_for_tick = |w: &Witness<'_>| {
+        let start = Instant::now();
+        while w.count().ticks < 2 {
+            assert!(start.elapsed() < IO_BUF_HANG, "the witness does not tick");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // Reads that never rise: every tick is in the keeper's gap.
+    let state = std::thread::scope(|scope| {
+        let w = Witness::start(scope, || 0);
+        wait_for_tick(&w);
+        let WitnessCount { ticks, silent } = w.count();
+        assert_eq!(ticks, silent);
+        let state = w.state.clone();
+        drop(w);
+        assert_eq!(Arc::strong_count(&state), 1, "the thread is gone");
+        state
+    });
+    let stopped = lock(&state).count;
+    std::thread::sleep(2 * STATS_KEEPER_PERIOD);
+    assert_eq!(lock(&state).count, stopped);
+    // Reads that rise every time: no tick is.
+    let mut state = None;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let reads = std::sync::atomic::AtomicU64::new(1);
+            let w = Witness::start(scope, move || reads.fetch_add(1, Ordering::Relaxed));
+            state = Some(w.state.clone());
+            wait_for_tick(&w);
+            assert_eq!(w.count().silent, 0);
+            panic!("the spawn failed (expected)");
+        })
+    }));
+    let message = panicked.expect_err("the panic goes on");
+    assert_eq!(
+        message.downcast_ref::<&str>(),
+        Some(&"the spawn failed (expected)")
+    );
+    let state = state.expect("the witness started");
+    assert_eq!(Arc::strong_count(&state), 1, "the thread is gone");
+}
+
+/// What a keeper that reads once per `n` ticks shows over `span` ticks when
+/// its first read in the span comes at tick `phase` (0-based): its reads
+/// and the witness's count, as the test takes them.
+fn slow_keeper(n: u64, span: u64, phase: u64) -> (u64, WitnessCount) {
+    let mut w = WitnessState::default();
+    // The keeper read before the span, as it does before the spawn.
+    let mut reads = 100;
+    w.tick(reads);
+    let first = w.count.ticks;
+    let mut done = 0;
+    for t in 0..span {
+        if t % n == phase {
+            reads += 1;
+            done += 1;
+        }
+        w.tick(reads);
+    }
+    (done, w.count.since(first))
+}
+
+#[test]
+fn slow_keepers_fail_in_every_phase() {
+    // K20, the plan's mutant, fails at the 6.1 floor's span (69 ticks), at
+    // every span from 30 ticks on, and in every phase; so do keepers 50 and
+    // 200 times too slow at 20 ticks and more.
+    for (n, from) in [(20, 30), (50, 20), (200, 20)] {
+        for span in (from..=700).chain([69, 228]) {
+            for phase in 0..n {
+                let (done, w) = slow_keeper(n, span, phase);
+                assert!(
+                    done < keeper_need(w),
+                    "K{n} over {span} ticks, phase {phase}: {done} reads, {w:?}, need {}",
+                    keeper_need(w)
+                );
+            }
+        }
+    }
+    // Below 30 ticks K20 can pass in some phase, with or without the gap
+    // left out: the rule of a tenth cannot see it there.
+    let passes = |span| {
+        (0..20).any(|p| {
+            let (done, w) = slow_keeper(20, span, p);
+            done >= keeper_need(w)
+        })
+    };
+    assert!(passes(29));
+    // With the gap always left out, K20 passed the floor test on an idle
+    // host at 39 ticks with 2 reads (review run 2 of PR 168, measured); in
+    // the same phases it fails now.
+    let always = |w: WitnessCount| (w.ticks.saturating_sub(w.silent) / 10).max(1);
+    let phases = |need: &dyn Fn(WitnessCount) -> u64| {
+        (0..20)
+            .filter(|&p| {
+                let (done, w) = slow_keeper(20, 39, p);
+                done >= need(w)
+            })
+            .count()
+    };
+    assert!(phases(&always) > 0);
+    assert_eq!(phases(&keeper_need), 0);
+}
+
+/// The keeper's largest gap in ticks: the longest run of wake-ups without a
+/// new read, the open one included, and the span's start cut off the ticks
+/// only.
+#[test]
+fn witness_counts_the_largest_gap() {
+    let mut w = WitnessState::default();
+    let mut seen = Vec::new();
+    for reads in [3, 3, 3, 4, 4, 4, 4, 9, 9] {
+        w.tick(reads);
+        seen.push((w.count.ticks, w.count.silent));
+    }
+    assert_eq!(
+        seen,
+        [
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 3),
+            (8, 3),
+            (9, 3)
+        ]
+    );
+    // Open at the end, and longer than any before.
+    for _ in 0..3 {
+        w.tick(9);
+    }
+    let silent = 4;
+    assert_eq!(w.count, WitnessCount { ticks: 12, silent });
+    assert_eq!(w.count.since(2), WitnessCount { ticks: 10, silent });
+    assert_eq!(w.count.since(20), WitnessCount { ticks: 0, silent });
+    // A keeper at 20 periods beside a witness at one.
+    let mut w = WitnessState::default();
+    for n in 0..400u64 {
+        w.tick(n / 20);
+    }
+    assert_eq!(w.count.ticks, 400);
+    assert!((19..=20).contains(&w.count.silent), "{w:?}");
+    assert_eq!(keeper_need(w.count), 38);
 }
 
 #[test]
@@ -1328,9 +2074,10 @@ fn buffered_failure_messages() {
             keeper_before: before,
             keeper_at_loop_end: None,
             keeper_after: f(None).keeper_after,
+            witness_loop: None,
+            witness_run: ticks(94),
             run_ms: 470,
-            keeper_settled: f(None).keeper_settled,
-            keeper_resumed_ms: f(None).keeper_resumed_ms,
+            resume: f(None).resume,
         },
         f(None).setup,
         1,
@@ -1353,11 +2100,9 @@ fn buffered_failure_messages() {
     stalled.keeper_after = stalled.keeper_before;
     let mut idle = f(Some(14_600));
     idle.keeper_at_loop_end = Some(idle.keeper_before);
-    let idle_prefix = format!(
-        "the statistics keeper read 0 times during the loop, under the {} \
-         (one per 10 keeper periods)",
-        14_600 / (10 * STATS_KEEPER_PERIOD.as_millis())
-    );
+    idle.witness_loop = Some(ticks(2662));
+    let mut no_witness = f(Some(14_600));
+    no_witness.witness_loop = Some(ticks(0));
     let cases = [
         (
             BufferedHold::KeeperFailed,
@@ -1389,7 +2134,16 @@ fn buffered_failure_messages() {
             &off,
             "the buffered bytes reached no disk: 4096 after fdatasync on the io.stat line with the most, under the 536870912 bytes written",
         ),
-        (BufferedHold::KeeperIdle, &idle, idle_prefix.as_str()),
+        (
+            BufferedHold::NoWitness,
+            &no_witness,
+            "the witness thread did not tick during the loop's 14600 ms",
+        ),
+        (
+            BufferedHold::KeeperIdle,
+            &idle,
+            "the statistics keeper read 0 times during the loop, under the 266 (one per 10 witness ticks (2662 (0 in the keeper's largest gap)), the largest gap left out from 50 others)",
+        ),
     ];
     for (v, facts, prefix) in cases {
         let m = buffered_failure(v, facts);
@@ -1399,8 +2153,8 @@ fn buffered_failure_messages() {
             format!("status {:?}", facts.status),
             format!("oom_kill {}", facts.oom_kill),
             format!("loop_start {}", facts.loop_start),
-            format!("loop_ms {}", opt_ms(facts.loop_ms)),
-            format!("elapsed_ms {}", opt_ms(facts.elapsed_ms)),
+            format!("loop_ms {}", opt_number(facts.loop_ms)),
+            format!("elapsed_ms {}", opt_number(facts.elapsed_ms)),
             format!(
                 "last progress {}",
                 facts.last_progress.as_deref().unwrap_or("none")
@@ -1418,10 +2172,12 @@ fn buffered_failure_messages() {
             format!("after the run [{}]", keeper_text(Some(facts.keeper_after))),
             format!("over run_ms {}", facts.run_ms),
             format!(
-                "next read after the run {}",
-                resumed_text(facts.keeper_resumed_ms)
+                "witness ticks in the loop {}, in the run {}",
+                witness_text(facts.witness_loop),
+                witness_text(Some(facts.witness_run))
             ),
-            format!("settled [{}]", keeper_text(Some(facts.keeper_settled))),
+            format!("next read after the run {}", resumed_text(facts.resume)),
+            format!("settled [{}]", keeper_text(Some(facts.resume.settled))),
         ] {
             assert!(m.contains(&part), "{v:?}: {part:?} missing in {m}");
         }
@@ -1434,13 +2190,25 @@ fn buffered_failure_messages() {
     assert!(m.contains("loop_ms none"), "{m}");
     assert!(m.contains("last progress 48:12:470"), "{m}");
     assert!(m.contains("at the loop's end [none]"), "{m}");
+    assert!(
+        m.contains("witness ticks in the loop none, in the run 94 (0 in the keeper's"),
+        "{m}"
+    );
     assert!(m.contains("reads 100 late 0"), "{m}");
     // A killed run still shows what the keeper did during it.
     let reads = 470 / STATS_KEEPER_PERIOD.as_millis();
     assert_eq!(buffered_verdict(&oom), BufferedHold::OomKilled);
     assert!(
-        m.contains(&format!("read {reads} times in the run's 470 ms")),
+        m.contains(&format!(
+            "read {reads} times in the run's 470 ms (need 9, one per 10 witness ticks (94 (0 in"
+        )),
         "{m}"
+    );
+    // A stopped or stalled keeper's message names the witness too.
+    let s = buffered_failure(BufferedHold::KeeperStalled, &stalled);
+    assert!(
+        s.contains("(need 9, one per 10 witness ticks (94 (0 in"),
+        "{s}"
     );
     assert!(
         m.contains(&format!("after the run [reads {}", 100 + reads)),
@@ -2393,24 +3161,55 @@ fn failed_spawn_leaves_no_cgroup_process() {
     }
 }
 
-/// Hang bound of each wait in `destroy_lifts_cpu_throttle`.
-const CPU_KILL_WAIT: Duration = Duration::from_secs(60);
+/// Hang bound of each wait in `cpu_limit_throttles` and
+/// `destroy_lifts_cpu_throttle`.
+const CPU_WAIT: Duration = Duration::from_secs(60);
 
-/// Hang bound of its wait for the killed spinner after the destroy.
-const CPU_KILL_REAP: Duration = Duration::from_secs(30);
+/// Hang bound of their wait for the killed spinner after the destroy.
+const CPU_REAP: Duration = Duration::from_secs(30);
 
-/// Reads `ready` every 20 ms until it is `Ok`, at most [`CPU_KILL_WAIT`];
+/// Threads of their spinning probe.
+const SPINNERS: usize = 4;
+
+/// The probe spinning on [`SPINNERS`] threads in `cg`.
+fn spin_spec<'a>(fixture: &Fixture, cg: &'a Cgroup) -> Spec<'a> {
+    // stdout stays /dev/null: a closed pipe there made libtest in the probe
+    // panic (exit 101) on its first line, before the spin (CI, measured).
+    let mut s = spec(
+        root_with_cgroup(fixture),
+        cg,
+        crate::support::rootfs::PROBE,
+        &["--exact", "probe", "--nocapture", "--quiet"],
+    );
+    // The spin outlasts the hang bounds of both tests; the kill ends it. A
+    // killed test binary takes the probe with it once the probe has asked
+    // for that (`spin`). Killed before, it leaves the probe for at most
+    // this long after its start.
+    let lifetime = (2 * CPU_WAIT + CPU_REAP).as_millis().to_string();
+    let threads = SPINNERS.to_string();
+    s.env = [
+        (support::probe::ACTION_VAR, "spin"),
+        ("BONELI_PROBE_MS", lifetime.as_str()),
+        ("BONELI_PROBE_THREADS", threads.as_str()),
+    ]
+    .iter()
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+    .collect();
+    s
+}
+
+/// Reads `ready` every 20 ms until it is `Ok`, at most [`CPU_WAIT`];
 /// returns how long that took. The panic at the bound names `what` and the
 /// last state read.
-fn wait_in_cpu_kill(what: &str, mut ready: impl FnMut() -> Result<(), String>) -> Duration {
+fn wait_for_cpu(what: &str, mut ready: impl FnMut() -> Result<(), String>) -> Duration {
     let start = Instant::now();
     loop {
         let Err(state) = ready() else {
             return start.elapsed();
         };
         assert!(
-            start.elapsed() < CPU_KILL_WAIT,
-            "waited {CPU_KILL_WAIT:?} for {what}: {state}"
+            start.elapsed() < CPU_WAIT,
+            "waited {CPU_WAIT:?} for {what}: {state}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2458,7 +3257,6 @@ fn destroy_lifts_cpu_throttle() {
     // because the spinners already run when it is read.
     const PIDS_MAX: u64 = 16;
     const PERIOD_US: u64 = 1_000_000;
-    const SPINNERS: usize = 4;
     let _alone = support::exclusive();
     // Declared before the cgroup: a panic drops the cgroup first, which
     // lifts cpu.max, then reaps the child.
@@ -2468,28 +3266,9 @@ fn destroy_lifts_cpu_throttle() {
         &limits(256 << 20, PIDS_MAX, (PIDS_MAX * PERIOD_US, PERIOD_US)),
     );
     let fixture = Fixture::new("cpu-kill");
-    // stdout stays /dev/null: a closed pipe there made libtest in the probe
-    // panic (exit 101) on its first line, before the spin (CI, measured).
-    let mut s = spec(
-        root_with_cgroup(&fixture),
-        &cg,
-        crate::support::rootfs::PROBE,
-        &["--exact", "probe", "--nocapture", "--quiet"],
-    );
-    let threads = SPINNERS.to_string();
-    // The spin outlasts the hang bounds below; the kill ends it. A killed
-    // test binary takes the probe with it once the probe has asked for that
-    // (`spin`). Killed before, it leaves the probe for at most this long
-    // after its start, and unthrottled, because cpu.max is lowered later.
-    let lifetime = (2 * CPU_KILL_WAIT + CPU_KILL_REAP).as_millis().to_string();
-    s.env = [
-        (support::probe::ACTION_VAR, "spin"),
-        ("BONELI_PROBE_MS", lifetime.as_str()),
-        ("BONELI_PROBE_THREADS", threads.as_str()),
-    ]
-    .iter()
-    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-    .collect();
+    // A test binary killed before the probe asked to be taken with it
+    // leaves the spin unthrottled, because cpu.max is lowered later.
+    let s = spin_spec(&fixture, &cg);
     let start = Instant::now();
     let child = spinner.insert(spawn(&s).expect("spawn the spinner"));
     let spawned = start.elapsed();
@@ -2502,14 +3281,14 @@ fn destroy_lifts_cpu_throttle() {
         0,
         "the setup was throttled: spawn took {spawned:?}, {setup:?}"
     );
-    let spinning = wait_in_cpu_kill("the spinners to start", || {
+    let spinning = wait_for_cpu("the spinners to start", || {
         let n = spinners(pid);
         assert_ne!(populated(&cg), 0, "the probe ended before its spin ({n})");
         (n == SPINNERS).then_some(()).ok_or(format!("{n} spinners"))
     });
     std::fs::write(cg.path().join("cpu.max"), "1000 1000000").expect("lower cpu.max");
     assert_eq!(read(&cg, "cpu.max").trim(), "1000 1000000");
-    let throttling = wait_in_cpu_kill("the first throttled period", || {
+    let throttling = wait_for_cpu("the first throttled period", || {
         let stat = read(&cg, "cpu.stat");
         (keyed(&stat, "nr_throttled") >= 1)
             .then_some(())
@@ -2537,7 +3316,7 @@ fn destroy_lifts_cpu_throttle() {
     report(&format!(
         "destroy_lifts_cpu_throttle: spawn took {spawned:?} ({setup_usage} us CPU, 0 throttled periods), {SPINNERS} spinners after {spinning:?}, throttled after {throttling:?}, destroy took {took:?}: {result:?}"
     ));
-    let status = wait_bounded(child, CPU_KILL_REAP);
+    let status = wait_bounded(child, CPU_REAP);
     match result {
         Err(Error::CgroupTeardown {
             path: p,

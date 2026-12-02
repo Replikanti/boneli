@@ -1628,6 +1628,31 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cpu_lift_precedes_the_wait`.
   `destroy_kills_all_and_removes`, unchanged, failed with it: the throttled
   child held a copy of its sleepers' report pipe.
+- `boneli-sys` host tests (#165): `cpu_limit_throttles` no longer fails on
+  a host that gives its group less than half a CPU. Its quota is 0.05 CPU,
+  it judges the group's usage by the periods the kernel counted instead of
+  in a 1 s window, and the three ways not to decide within the hang bound
+  have three messages. On a starved host a pass shows that a limit is in
+  force and was not exceeded, not that its value is right (that is read
+  back by other tests).
+- `boneli-sys` host tests (#165): the buffered write tests judge the
+  statistics keeper by the ticks of a witness thread on its schedule, its
+  largest gap left out once 50 other ticks remain, instead of by wall time,
+  which a starved host gives to neither; so does their wait for its next
+  read (200 ticks, at most 120 s, instead of 1 s). A run in which the
+  witness got no tick is inconclusive and retried, like one that was not
+  buffered.
+- `boneli-sys` unit tests (#165): tests that wait for the end of the report
+  pipe no longer run into their bounds beside another cgroup's throttled
+  writes (`allocation_guard_covers_anchors_and_second_stages`,
+  `setup_timeout_kills_hung_child`, `hung_stages_time_out`). Their root has
+  no writable overlay, whose unmount syncs the whole host file system
+  before the dead child's descriptors close. Only the three tests that fail
+  every mount step have one, and `every_step_failure_is_reported` only up to
+  the overlay's own step, so that its child never mounts it. For the same
+  reason the Landlock tests whose `spawn`s fail
+  (`a_program_is_never_the_runners_binary`,
+  `the_spawn_fails_closed_at_every_call`) spawn on a root without it.
 - `boneli-sys` host tests (#142): `keeper_reads_its_own_sandbox` no
   longer fails on a loaded host. It checks wiring and liveness (each
   keeper reads its own `memory.stat` in at least 5 of 20 slots, the

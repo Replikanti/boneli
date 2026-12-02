@@ -152,8 +152,7 @@ fn read_slots(files: &[&Path]) -> Vec<usize> {
 /// How many windows `keeper_reads_its_own_sandbox` tries, each with fresh
 /// keepers, before it fails: a host that starves the keeper thread for a
 /// moment fails one window, a keeper that reads the wrong file, stopped
-/// or hangs fails every one (the precedent is `cpu_limit_throttles`,
-/// ADR-007 D8).
+/// or hangs fails every one (ADR-007 D8).
 const CADENCE_ATTEMPTS: usize = 3;
 
 /// The longest pause a window allows between two reads: 600 periods. A
