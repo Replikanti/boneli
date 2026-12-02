@@ -2013,16 +2013,16 @@
    "title": "boneli-https: stalled_resolver_times_out_at_the_deadline (revocation fetch) flakes under a loaded host",
    "epic": null,
    "order": 78,
-   "state": "pr-review",
-   "owner": "32b593b4",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 181,
    "note": "",
-   "updated_at": "2026-12-02T09:35:33+00:00",
+   "updated_at": "2026-12-02T09:49:15+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T21:40:33+00:00",
-   "issue": 162,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "1e5b8ccb",
-   "note": "PR 1: review 2/3 approve, QA ok; arm64 EBUSY in vacate_and_delegate being traced and fixed; dev host cgroup2 needs a root remount by the operator"
-  },
   {
    "at": "2026-12-01T22:52:53+00:00",
    "issue": 8,
@@ -2510,6 +2502,14 @@
    "to": "claimed",
    "by": "0ae8fed0",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-02T09:49:15+00:00",
+   "issue": 175,
+   "from": "pr-review",
+   "to": "done",
+   "by": "32b593b4",
+   "note": null
   }
  ],
  "open": [
@@ -2533,13 +2533,12 @@
   49,
   69,
   156,
-  175,
   178,
   179,
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T09:41:07+00:00",
+ "updated_at": "2026-12-02T09:49:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
