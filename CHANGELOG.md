@@ -1245,7 +1245,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `LinuxSandbox::overridden` now returns the last preflight's findings. A
   sealed layer is synced (`syncfs`) before `seal` returns. The operator
   guide is `docs/sandbox-linux.md`. `boneli_sys::Features::nsdelegate`
-  checks a given mountinfo text.
+  checks a given mountinfo text, and `Features::probe_within` gives the
+  probe's children the caller's hang bound.
 - `boneli-acceptance`: `pod_of_node_and_postgres` (target
   `boneli_acceptance_sandbox`) runs `node:22` and `postgres:17` from Docker
   Hub as one pod through the adapter's `Rootfs` seam over `boneli-oci`, in

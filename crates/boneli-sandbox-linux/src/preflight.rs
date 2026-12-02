@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use boneli_sys::{Features, Missing};
 
 use crate::config::{HostOverrides, Overridden};
+use crate::outcome::SETUP_BOUND;
 
 /// kmod's configuration directories, highest precedence first
 /// (modprobe.d(5)): of two files with the same name, the one in the earlier
@@ -75,9 +76,18 @@ impl Sources {
             proc: PathBuf::from("/proc"),
             modprobe: MODPROBE_DIRS.iter().map(PathBuf::from).collect(),
             modules: MODULE_BASES.iter().map(PathBuf::from).collect(),
-            features: Features::probe,
+            features,
         }
     }
+}
+
+/// `boneli-sys`'s host check with the setup bound of D8 for its probe
+/// children instead of their own 10 s: on a host loaded enough to starve
+/// them past 10 s (96 CPU spinners beside the runner on the dev host,
+/// measured) they report `probe-failed`, which says nothing about the
+/// host, and every `create` would be refused that its own setup admits.
+fn features() -> Result<(), Vec<Missing>> {
+    Features::probe_within(SETUP_BOUND)
 }
 
 /// A host requirement that does not hold. Its text names the fix, and the
@@ -438,7 +448,10 @@ fn modules(sources: &Sources) -> Result<(), HostGap> {
             Err(e) => return Err(gap(format!("{}: {e}", dir.display()))),
             Ok(meta) => meta,
         };
-        if !meta.is_dir() || !seen.insert((meta.dev(), meta.ino())) {
+        if !meta.is_dir() {
+            return Err(gap(format!("{} is no directory", dir.display())));
+        }
+        if !seen.insert((meta.dev(), meta.ino())) {
             continue;
         }
         let read = |name: &str| {
@@ -448,7 +461,8 @@ fn modules(sources: &Sources) -> Result<(), HostGap> {
         wanted.extend(alias_modules(&read("modules.alias")?));
         wanted.extend(dep_modules(&read("modules.dep")?));
     }
-    // No module tree for the running kernel: nothing can be loaded.
+    // No module tree for the running kernel, or none of these modules in
+    // it: nothing to keep out.
     if wanted.is_empty() {
         return Ok(());
     }

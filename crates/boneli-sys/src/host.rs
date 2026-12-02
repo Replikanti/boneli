@@ -501,8 +501,18 @@ impl Features {
     /// Returns every missing feature with its cause. Without `clone3` the
     /// user namespace is not tried.
     pub fn probe() -> std::result::Result<(), Vec<Missing>> {
+        Features::probe_within(PROBE_TIMEOUT)
+    }
+
+    /// [`Features::probe`] with `bound` as the hang bound of its two probe
+    /// children instead of 10 s. A caller that probes before every sandbox
+    /// gives them the bound of a sandbox's own setup: on a host loaded
+    /// enough to starve them past 10 s they report `probe-failed`, which
+    /// says nothing about the host's features, and would refuse a sandbox
+    /// that its setup bound admits (ADR-042, D9).
+    pub fn probe_within(bound: Duration) -> std::result::Result<(), Vec<Missing>> {
         let mut missing = Vec::new();
-        missing.extend(probe_children(Fault::None, Fault::None, PROBE_TIMEOUT));
+        missing.extend(probe_children(Fault::None, Fault::None, bound));
         missing.extend(probe_close_range());
         missing.extend(probe_seccomp());
         missing.extend(probe_seccomp_notify());
@@ -1992,6 +2002,34 @@ mod tests {
                 other => panic!("expected probe-failed, got {other:?}"),
             }
         }
+    }
+
+    /// The bound reaches both probe children: with none, neither can report
+    /// in time. The user-namespace child is then `probe-failed` at the
+    /// report, and the filter child's hung install a missing filter, as
+    /// their classifiers say (ADR-042, D9).
+    #[test]
+    #[ignore = "host: unprivileged user namespaces, seccomp filters"]
+    fn probe_within_bounds_its_children() {
+        let _host = crate::test_guard::host_lock();
+        let missing = Features::probe_within(Duration::ZERO).expect_err("no time to report");
+        assert!(
+            missing.iter().any(|m| matches!(
+                m,
+                Missing::ProbeFailed {
+                    probe: "user-namespace",
+                    stage: "report",
+                    ..
+                }
+            )),
+            "{missing:?}"
+        );
+        assert!(
+            missing.contains(&Missing::SeccompFilter {
+                errno: libc::ETIMEDOUT
+            }),
+            "{missing:?}"
+        );
     }
 
     #[test]

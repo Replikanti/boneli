@@ -298,6 +298,12 @@ fn preflight_module_switches() {
     symlink(f.path("modules"), f.path("usr-modules")).expect("symlink");
     assert_eq!(f.uncovered(), all(&WANTED));
 
+    // A tree that is no directory refuses.
+    fs::remove_file(f.path("usr-modules")).expect("rm");
+    fs::create_dir(f.path("usr-modules")).expect("mkdir");
+    fs::write(f.path(&format!("usr-modules/{RELEASE}")), "").expect("write");
+    assert!(matches!(f.modules(), Err(HostGap::ModuleCheck { .. })));
+    fs::remove_dir_all(f.path("usr-modules")).expect("rm");
     // A tree whose lists cannot be read refuses.
     fs::remove_file(f.path(&format!("modules/{RELEASE}/modules.dep"))).expect("rm");
     match f.modules() {

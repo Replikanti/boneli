@@ -1296,16 +1296,45 @@ what its bound is for. The slowest of each:
 | dev host, shared: 3 runs floor | 23,683.7 ms | 20,806.2 ms | 15,697.8 ms | 8,597.6 ms |
 | dev host, shared: 1 run floor (review of part 6) | 28.7 s | | | |
 | dev host, shared: 1 run floor (head of part 6 after #172) | 32,498.0 ms | 26,801.0 ms | 19,699.5 ms | 99.9 ms |
+| floor guest (6.1.0-56, 4 CPUs under KVM on CI x86_64), 50 runs: idle | 46.9 ms | 3.0 ms | 2.6 ms | 16.1 ms |
+| floor guest, 50 runs: floor | 498.3 ms | 400.1 ms | 499.5 ms | 98.5 ms |
+| floor guest, 50 runs: 32 spinners | 698.1 ms | 93.5 ms | 109.0 ms | 0.2 ms |
+| dev host, shared: 50 runs idle (part 7) | 69.2 ms | 8.8 ms | 8.1 ms | 12.5 ms |
+| dev host, shared: 50 runs floor (part 7) | 18,526.9 ms | 19,200.9 ms | 13,400.2 ms | 0.2 ms |
 
 The dev host's rows are not those of an idle host: it ran other builds in
-the same 300 % slice, which is also why its floor has 3 runs and its
-spinner condition none. They are the slowest all the same, so they set the
-bounds: 325 s for a setup (the create's time, whose four phases are each
-bounded), 197 s for a kill and 86 s for a freeze. The factor 10 is over
-the worst case measured, on a host that was loaded while it was measured.
-Copy-in time is not counted, because the anchor waits at its fill point
-while the runner writes. CI prints the idle condition over 50 runs and the
-floor once on every run.
+the same 300 % slice, which is also why part 6 measured its floor 3 times
+and once. They are the slowest all the same, so they set the bounds: 325 s
+for a setup (the create's time, whose four phases are each bounded), 197 s
+for a kill and 86 s for a freeze. The factor 10 is over the worst case
+measured, on a host that was loaded while it was measured. Copy-in time is
+not counted, because the anchor waits at its fill point while the runner
+writes. CI prints the idle condition over 50 runs and the floor once on
+every run.
+
+**Rechecked against 50 runs (part 7).** The kernel floor's guest ran every
+condition 50 times (through a temporary branch of `floor.yml`, removed
+since), the dev host the idle condition and the floor (beside other
+sessions' builds and tests in the same slice). By the rule over those sets
+alone, the slowest setup is the dev host's exec at the floor, 19,200.9 ms,
+so 193 s; the slowest kill 13,400.2 ms, so 135 s; and the slowest freeze
+CI arm64's 2,987.4 ms, so 30 s. Each is below the bound part 6 set, so no
+50-run set undercuts a bound. The bounds stay at 325, 197 and 86 s,
+because the smaller samples of part 6 on the same host measured slower
+(32,498.0, 19,699.5 and 8,597.6 ms) and the factor 10 is over the worst
+case measured: a bound from the 50-run sets alone would leave a freeze
+that was seen to take 8.6 s a margin of 3.5. The guest's floor is about a
+tenth of CI's on the host kernels (498.3 against 5,298.8 ms for a
+create). The dev host's spinner condition did not finish: under 96
+spinners in the shared slice a pod's processes took longer than
+`Cgroup::destroy`'s 10 s to end, so `destroy` was `Failed` and the pod
+kept, as "A pod that is slow to end" says. Its first attempt found the
+preflight's probe children starved past their own 10 s; since then the
+preflight gives them the setup bound (D9).
+
+Since part 7 a `create` includes the preflight (D9): idle creates of two
+containers take 32 to 38 ms on CI and 19 to 21 ms in the floor guest in a
+debug build, against 6 to 7 ms before.
 
 ### D8. Fail closed: the runtime calls (part 5)
 
@@ -1396,7 +1425,14 @@ creates its root and before `create` leases a root filesystem:
 
 1. **`boneli-sys`'s host check**, `Features::probe` (ADR-007 D3; since
    ADR-044 it refuses a kernel below 6.1 as `kernel-floor`, read from
-   `pids.peak`, so the preflight never parses a kernel version).
+   `pids.peak`, so the preflight never parses a kernel version), as
+   `Features::probe_within(SETUP_BOUND)`: its two probe children get the
+   setup bound of D8 instead of their own 10 s. With 10 s, 96 CPU spinners
+   beside the runner on the dev host starved the user-namespace child past
+   it, and every `create` was refused as `probe-failed`, which says
+   nothing about the host; the setup bound is what a pod's own setup gets
+   on the same host (`probe_within_bounds_its_children` pins that the
+   bound reaches both children).
 2. **`nsdelegate`**, from `/proc/self/mountinfo` through
    `Features::nsdelegate`, the parser `Parent::open` uses, made public for
    this; no second parser. The probe of 1 reads it too; 2 exists so that
@@ -1461,9 +1497,11 @@ and nothing on the floor guest, whose user has no group but its own.
 
 **Cost.** One preflight is 6.1 ms median (5.2 to 10.8 ms over 20) in a
 release build on the dev host, most of it the scan of 2.1 MB of module
-lists, and 1.9 ms of it the probe's two children (debug build). Against
-an idle `create` of two containers of 6 to 7 ms on CI it is about as much
-again, once per pod. Rejected: the preflight at `new` only, which would
+lists, and 1.9 ms of it the probe's two children (debug build). In the
+debug builds of the tests it is 31.0 and 31.9 ms median on the CI legs and
+17.9 ms in the floor guest, which is what an idle `create` there grew by
+(D8). Against an idle `create` of two containers of 6 to 7 ms on CI before
+it, a release build adds about as much again, once per pod. Rejected: the preflight at `new` only, which would
 miss every change of the host while the runner lives, the remount of
 2026-12-01 among them; a cache of the module lists keyed by their files'
 identity, a second state to keep right for 5 ms.
