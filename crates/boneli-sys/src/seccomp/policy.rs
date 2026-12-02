@@ -4,8 +4,8 @@
 
 use super::bpf::{self, AsmError, Insn, Label, Op, Target};
 use super::table::{
-    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BPFILTER_OPTIONS, BTRFS_IOC_SYNC, CEILING,
-    CLONE_NEWUSER, ENOPROTOOPT as ENOPROTOOPT_ERRNO, FS_CRYPTO_IOCTLS, IPPROTO_ICMP,
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BPFILTER_OPTIONS, CEILING, CLONE_NEWUSER,
+    ENOPROTOOPT as ENOPROTOOPT_ERRNO, FS_CRYPTO_IOCTLS, FS_SYNC_IOCTLS, IPPROTO_ICMP,
     IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, MAP_HUGETLB, MFD_HUGETLB, MODULE_IOCTLS,
     NETLINK_ROUTE, SHM_HUGETLB, SOCK_PACKET_TYPES, SOL_SOCKET, SOL_TLS, TCP_SIGNATURE_OPTIONS,
     TIOCSETD,
@@ -96,7 +96,8 @@ pub enum Row {
     /// `sync`, `syncfs`, `quotactl`, `quotactl_fd`, which can run a host
     /// file system's sync in the caller: EPERM (ADR-046, D8).
     FsSync,
-    /// `ioctl` with `BTRFS_IOC_SYNC` in the low word of arg 1: EPERM
+    /// `ioctl` with `BTRFS_IOC_SYNC` or `BCH_IOCTL_SUBVOLUME_CREATE` in the
+    /// low word of arg 1: EPERM
     /// (ADR-046, D8).
     FsSyncIoctl,
 }
@@ -411,7 +412,8 @@ impl Policy {
             Op::Jeq(FS_CRYPTO_IOCTLS[0], deny(Row::FsCryptoIoctl), NEXT),
             Op::Jeq(FS_CRYPTO_IOCTLS[1], deny(Row::FsCryptoIoctl), NEXT),
             Op::Jeq(FS_CRYPTO_IOCTLS[2], deny(Row::FsCryptoIoctl), NEXT),
-            Op::Jeq(BTRFS_IOC_SYNC, deny(Row::FsSyncIoctl), to(ALLOW)),
+            Op::Jeq(FS_SYNC_IOCTLS[0], deny(Row::FsSyncIoctl), NEXT),
+            Op::Jeq(FS_SYNC_IOCTLS[1], deny(Row::FsSyncIoctl), to(ALLOW)),
             // Rows Ktls, TcpSignature and Bpfilter: `level` and `optname`
             // are ints. Every other level and option is judged by the
             // kernel.

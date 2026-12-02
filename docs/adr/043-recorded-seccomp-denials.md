@@ -337,7 +337,7 @@ denied call's key is in the set). Where the table bounds come from: 46 is
 424 (Linux 5.1, 2019) to 471 (7.2) Linux added 48 numbers in about seven
 years, so 40 cover about five to six years of new syscalls before they
 share one key, and the raw number of the first stays in the entry. ADR-046
-D8 adds 5 keys, so 728, and its two rows make the program 111 instructions.
+D8 adds 6 keys, so 729, and its two rows make the program 112 instructions.
 A key
 is taken from the low word of each selector argument, as the filter reads
 it; the raw 64-bit values stay in the first occurrence.

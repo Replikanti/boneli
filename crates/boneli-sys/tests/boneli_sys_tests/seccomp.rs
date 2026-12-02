@@ -984,8 +984,11 @@ fn fs_sync_rows() {
 
 #[test]
 fn fs_sync_ioctl_row() {
-    // `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` (`linux/btrfs.h`).
+    // `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` (`linux/btrfs.h`), and
+    // `BCH_IOCTL_SUBVOLUME_CREATE`, `_IOW(0xbc, 16, 32 bytes)`
+    // (`fs/bcachefs/bcachefs_ioctl.h`, 6.7 to 6.17).
     const BTRFS_IOC_SYNC: u64 = 0x9408;
+    const BCH_IOCTL_SUBVOLUME_CREATE: u64 = 0x4020_bc10;
     for arch in Arch::ALL {
         let prog = program(arch);
         let n = numbers(arch);
@@ -1000,14 +1003,18 @@ fn fs_sync_ioctl_row() {
                     .arg(2, arg),
             )
         };
-        for fd in [0, 3, 0xFFFF_FFFF, u64::MAX] {
-            assert_eq!(ioctl(fd, BTRFS_IOC_SYNC, 0), EPERM, "{name}: fd {fd}");
-            assert_eq!(ioctl(fd, BTRFS_IOC_SYNC, u64::MAX), EPERM, "{name}");
-        }
-        // `cmd` is an unsigned int: the high word is not part of it.
-        for high in [1 << 32, 0xFFFF_FFFF << 32, 0x9408 << 32] {
-            assert_eq!(ioctl(3, high | BTRFS_IOC_SYNC, 0), EPERM, "{name}");
-            assert_eq!(ioctl(3, high, 0), ALLOW, "{name}");
+        for cmd in [BTRFS_IOC_SYNC, BCH_IOCTL_SUBVOLUME_CREATE] {
+            for fd in [0, 3, 0xFFFF_FFFF, u64::MAX] {
+                assert_eq!(ioctl(fd, cmd, 0), EPERM, "{name}: {cmd:#x} fd {fd}");
+                assert_eq!(ioctl(fd, cmd, u64::MAX), EPERM, "{name}: {cmd:#x}");
+            }
+            // `cmd` is an unsigned int: the high word is not part of it.
+            for high in [1 << 32, 0xFFFF_FFFF << 32, cmd << 32] {
+                assert_eq!(ioctl(3, high | cmd, 0), EPERM, "{name}: {cmd:#x}");
+                assert_eq!(ioctl(3, high, 0), ALLOW, "{name}");
+            }
+            // The number in another argument selects nothing.
+            assert_eq!(ioctl(cmd, 0, cmd), ALLOW, "{name}: {cmd:#x}");
         }
         // The neighbours, the same number with a direction or a size, and
         // the other btrfs ioctls: BTRFS_IOC_TRANS_START 0x9406 and
@@ -1030,11 +1037,23 @@ fn fs_sync_ioctl_row() {
             0x9308,
             0x08,
             0x1_9408,
+            // bcachefs: the numbers next to it of the same type and size
+            // (BCH_IOCTL_SUBVOLUME_DESTROY 0x4020bc11 syncs nothing), the
+            // same number with another size or direction, and types 0xbb
+            // and 0xbd.
+            0x4020_bc0f,
+            0x4020_bc11,
+            0x4021_bc10,
+            0x401f_bc10,
+            0x8020_bc10,
+            0xc020_bc10,
+            0x0020_bc10,
+            0x4020_bd10,
+            0x4020_bb10,
+            0x0000_bc10,
         ] {
             assert_eq!(ioctl(3, cmd, 0), ALLOW, "{name}: cmd {cmd:#x}");
         }
-        // The number in another argument selects nothing.
-        assert_eq!(ioctl(BTRFS_IOC_SYNC, 0, BTRFS_IOC_SYNC), ALLOW, "{name}");
         // The rows before it keep their answers.
         assert_eq!(ioctl(3, 0x5423, 0), EPERM, "{name}: TIOCSETD");
         assert_eq!(ioctl(3, 0x89a3, 0), EPERM, "{name}: SIOCBRDELIF");
@@ -1043,6 +1062,7 @@ fn fs_sync_ioctl_row() {
     // The library builds the number with the asm-generic encoding.
     use boneli_sys::seccomp::table::ioc;
     assert_eq!(u64::from(ioc(0, 0x94, 8, 0)), BTRFS_IOC_SYNC);
+    assert_eq!(u64::from(ioc(1, 0xbc, 16, 32)), BCH_IOCTL_SUBVOLUME_CREATE);
 }
 
 #[test]
@@ -1083,8 +1103,8 @@ fn program_shape() {
 
 /// The assembler's instruction count: ADR-007 D2 recorded 88 with five
 /// shared errno returns, ADR-043 D2 104 with one per errno row, ADR-046 D8
-/// 111 with the two file system sync rows.
-const PROGRAM_LEN: usize = 111;
+/// 112 with the two file system sync rows.
+const PROGRAM_LEN: usize = 112;
 
 /// The kernel rows (ADR-007, D2): the probe's id for each call and the
 /// result the policy must give inside, an errno or 0 for an allowed call.
@@ -1127,15 +1147,17 @@ const KERNEL_ROWS: &[(&str, i32)] = &[
     ("quotactl", libc::EPERM),
     ("quotactl-fd", libc::EPERM),
     ("ioctl-btrfs-sync", libc::EPERM),
+    ("ioctl-bcachefs-subvolume-create", libc::EPERM),
 ];
 
 /// The kernel rows of ADR-046 D8, whose baseline the test prints.
-const FS_SYNC_ROWS: [&str; 5] = [
+const FS_SYNC_ROWS: [&str; 6] = [
     "sync",
     "syncfs",
     "quotactl",
     "quotactl-fd",
     "ioctl-btrfs-sync",
+    "ioctl-bcachefs-subvolume-create",
 ];
 
 /// What one kernel row showed on this host.
@@ -1853,12 +1875,12 @@ fn key_space_is_bounded() {
         (Row::Bpfilter, 8),
         (Row::FsCryptoIoctl, 3),
         (Row::FsSync, 4),
-        (Row::FsSyncIoctl, 1),
+        (Row::FsSyncIoctl, 2),
     ];
     // ADR-043's 723 (10 + 41 + 2 + 1 + 43 + 1 + 32 + 520 + 46 + 3 + 1 + 8 +
-    // 3 + 1 + 3 + 8) and ADR-046's 4 + 1.
-    assert_eq!(per_row.iter().map(|(_, n)| n).sum::<usize>(), 728);
-    assert_eq!(KEY_SPACE, 728);
+    // 3 + 1 + 3 + 8) and ADR-046's 4 + 2.
+    assert_eq!(per_row.iter().map(|(_, n)| n).sum::<usize>(), 729);
+    assert_eq!(KEY_SPACE, 729);
     for arch in Arch::ALL {
         let all = Key::all(arch);
         assert_eq!(all.len(), KEY_SPACE, "{}", arch.name());
@@ -1921,6 +1943,8 @@ fn key_space_is_bounded() {
             0x4080_6685,
             0x9408,
             (1 << 32) | 0x9408,
+            0x4020_bc10,
+            0x4020_bc11,
             282,
         ];
         let a2 = [0, 1, 12, 14, 32, 38, 58, 64, 67, 68, 132, 262, 263, 0o4000];
@@ -1987,7 +2011,18 @@ fn key_space_is_bounded() {
         }
         let ioctl = numbers(arch).ioctl;
         let sync = [3, 0x9408, 0, 0, 0, 0];
-        assert!(of(Row::FsSyncIoctl, ioctl, sync).is_some());
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, sync).map(|k| k.selector()),
+            Some(Selector::Value(0x9408))
+        );
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, [3, 0x4020_bc10, 0, 0, 0, 0]).map(|k| k.selector()),
+            Some(Selector::Value(0x4020_bc10))
+        );
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, [3, 0x4020_bc11, 0, 0, 0, 0]),
+            None
+        );
         assert_eq!(of(Row::FsSyncIoctl, ioctl, [3, 0x9409, 0, 0, 0, 0]), None);
         assert_eq!(of(Row::FsSyncIoctl, ioctl + 1, sync), None);
     }
@@ -2323,7 +2358,7 @@ fn decode_sockopt_and_ioctl() {
         None,
         "SOL_SOCKET is allowed"
     );
-    let ioctls: [(u64, &str, Row); 13] = [
+    let ioctls: [(u64, &str, Row); 14] = [
         (0x5423, "TIOCSETD", Row::LineDiscipline),
         (0x8940, "SIOCGIFBR", Row::ModuleIoctl),
         (0x8941, "SIOCSIFBR", Row::ModuleIoctl),
@@ -2341,6 +2376,7 @@ fn decode_sockopt_and_ioctl() {
         ),
         (0x4080_6685, "FS_IOC_ENABLE_VERITY", Row::FsCryptoIoctl),
         (0x9408, "BTRFS_IOC_SYNC", Row::FsSyncIoctl),
+        (0x4020_bc10, "BCH_IOCTL_SUBVOLUME_CREATE", Row::FsSyncIoctl),
     ];
     let p = plain(arch);
     for (cmd, name, row) in ioctls {

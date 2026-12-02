@@ -14,13 +14,14 @@ use std::time::Duration;
 use super::bpf::Data;
 use super::policy::Row;
 use super::table::{
-    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BPFILTER_OPTIONS, BTRFS_IOC_SYNC, CEILING,
-    CLONE_NEWUSER, ENOPROTOOPT, FS_CRYPTO_IOCTLS, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_ENABLE_VERITY,
-    FS_IOC_SET_ENCRYPTION_POLICY, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP,
-    IPPROTO_UDP, MAP_HUGETLB, MFD_HUGETLB, MODULE_IOCTLS, NETLINK_ROUTE, SHM_HUGETLB, SIOCBRADDBR,
-    SIOCBRADDIF, SIOCBRDELBR, SIOCBRDELIF, SIOCGIFBR, SIOCGIFVLAN, SIOCSIFBR, SIOCSIFVLAN,
-    SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_PACKET, SOCK_PACKET_TYPES, SOL_SOCKET, SOL_TLS, Syscalls,
-    TCP_AO_ADD_KEY, TCP_MD5SIG, TCP_MD5SIG_EXT, TCP_SIGNATURE_OPTIONS, TIOCSETD,
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Arch, BCH_IOCTL_SUBVOLUME_CREATE, BPFILTER_OPTIONS,
+    BTRFS_IOC_SYNC, CEILING, CLONE_NEWUSER, ENOPROTOOPT, FS_CRYPTO_IOCTLS,
+    FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_ENABLE_VERITY, FS_IOC_SET_ENCRYPTION_POLICY, FS_SYNC_IOCTLS,
+    IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, MAP_HUGETLB, MFD_HUGETLB,
+    MODULE_IOCTLS, NETLINK_ROUTE, SHM_HUGETLB, SIOCBRADDBR, SIOCBRADDIF, SIOCBRDELBR, SIOCBRDELIF,
+    SIOCGIFBR, SIOCGIFVLAN, SIOCSIFBR, SIOCSIFVLAN, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_PACKET,
+    SOCK_PACKET_TYPES, SOL_SOCKET, SOL_TLS, Syscalls, TCP_AO_ADD_KEY, TCP_MD5SIG, TCP_MD5SIG_EXT,
+    TCP_SIGNATURE_OPTIONS, TIOCSETD,
 };
 
 /// The highest syscall number above [`CEILING`] with a key of its own;
@@ -48,7 +49,7 @@ pub const INET_PROTOCOL_LAST: u32 = 262;
 
 /// The number of keys [`Key::all`] gives on each architecture: the bound
 /// on a record's entries (ADR-043, D6 and D8; ADR-046, D8).
-pub const KEY_SPACE: usize = 728;
+pub const KEY_SPACE: usize = 729;
 
 /// The bytes of `/proc/<pid>/status` that [`parse_status`] reads: the dev
 /// host's longest status file was 1,542 bytes, so this is a 5.3× margin,
@@ -209,9 +210,8 @@ impl Key {
             Row::LineDiscipline => {
                 (data.nr == n.ioctl && low(a, 1) == TIOCSETD).then_some(Selector::Only)?
             }
-            Row::FsSyncIoctl => {
-                (data.nr == n.ioctl && low(a, 1) == BTRFS_IOC_SYNC).then_some(Selector::Only)?
-            }
+            Row::FsSyncIoctl => (data.nr == n.ioctl && FS_SYNC_IOCTLS.contains(&low(a, 1)))
+                .then_some(Selector::Value(low(a, 1)))?,
             Row::ModuleIoctl => (data.nr == n.ioctl && MODULE_IOCTLS.contains(&low(a, 1)))
                 .then_some(Selector::Value(low(a, 1)))?,
             Row::FsCryptoIoctl => (data.nr == n.ioctl && FS_CRYPTO_IOCTLS.contains(&low(a, 1)))
@@ -296,6 +296,11 @@ impl Key {
                         push(row, Selector::Value(cmd));
                     }
                 }
+                Row::FsSyncIoctl => {
+                    for cmd in FS_SYNC_IOCTLS {
+                        push(row, Selector::Value(cmd));
+                    }
+                }
                 Row::TcpSignature => {
                     for opt in TCP_SIGNATURE_OPTIONS {
                         push(row, Selector::Value(opt));
@@ -314,8 +319,7 @@ impl Key {
                 | Row::HugetlbShmget
                 | Row::HugetlbMemfd
                 | Row::LineDiscipline
-                | Row::Ktls
-                | Row::FsSyncIoctl => push(row, Selector::Only),
+                | Row::Ktls => push(row, Selector::Only),
             }
         }
         keys
@@ -755,7 +759,7 @@ const _: () = assert!(HUGE_SHIFT == libc::MFD_HUGE_SHIFT);
 const _: () = assert!((21 << HUGE_SHIFT) == libc::MAP_HUGE_2MB as u32);
 
 /// The ioctl numbers the rows test.
-const IOCTLS: [(u32, &str); 13] = [
+const IOCTLS: [(u32, &str); 14] = [
     (TIOCSETD, "TIOCSETD"),
     (SIOCGIFBR, "SIOCGIFBR"),
     (SIOCSIFBR, "SIOCSIFBR"),
@@ -769,6 +773,7 @@ const IOCTLS: [(u32, &str); 13] = [
     (FS_IOC_SET_ENCRYPTION_POLICY, "FS_IOC_SET_ENCRYPTION_POLICY"),
     (FS_IOC_ENABLE_VERITY, "FS_IOC_ENABLE_VERITY"),
     (BTRFS_IOC_SYNC, "BTRFS_IOC_SYNC"),
+    (BCH_IOCTL_SUBVOLUME_CREATE, "BCH_IOCTL_SUBVOLUME_CREATE"),
 ];
 
 /// Socket option levels: the ones the rows test (`SOL_SOCKET`,

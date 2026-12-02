@@ -16,9 +16,9 @@ use boneli_sys::seccomp::{Arch, Data, Decision, Denials, Key, Policy, Row, Selec
 use boneli_sys::{ExitStatus, Spec, Stdio, spawn};
 
 use crate::support::probe::{
-    BTRFS_IOC_SYNC, CEILING_FORMS, CHILD_COMM, COST_CALLS, MODULE_BRIDGE_VAR, MODULE_IOCTL_FORMS,
-    MODULE_PACKET_VAR, PLAIN_FILTER_VAR, PREFIX, QUOTA_GETFMT, TCP_MD5SIG_EXT, UNTRIED,
-    bpfilter_forms,
+    BCH_IOCTL_SUBVOLUME_CREATE, BTRFS_IOC_SYNC, CEILING_FORMS, CHILD_COMM, COST_CALLS,
+    MODULE_BRIDGE_VAR, MODULE_IOCTL_FORMS, MODULE_PACKET_VAR, PLAIN_FILTER_VAR, PREFIX,
+    QUOTA_GETFMT, TCP_MD5SIG_EXT, UNTRIED, bpfilter_forms,
 };
 use crate::support::{
     self, Probe, cgroup, dev_null, ids, pipe, report, rootfs, run_probe, run_probe_host,
@@ -194,6 +194,10 @@ fn form_call(id: &str) -> Option<(u32, [u64; 6])> {
         "quotactl" => (n.quotactl, [QUOTA_GETFMT, 0, 0, 0, 0, 0]),
         "quotactl-fd" => (n.quotactl_fd, [c(-1), QUOTA_GETFMT, 0, 0, 0, 0]),
         "ioctl-btrfs-sync" => (n.ioctl, [0, u64::from(BTRFS_IOC_SYNC), 0, 0, 0, 0]),
+        "ioctl-bcachefs-subvolume-create" => (
+            n.ioctl,
+            [0, u64::from(BCH_IOCTL_SUBVOLUME_CREATE), 0, 0, 0, 0],
+        ),
         _ => {
             if let Some((_, cmd)) = MODULE_IOCTL_FORMS.iter().find(|(f, _)| *f == id) {
                 (n.ioctl, [0, u64::from(*cmd), 0, 0, 0, 0])

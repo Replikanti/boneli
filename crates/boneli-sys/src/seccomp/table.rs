@@ -152,10 +152,17 @@ pub const FS_CRYPTO_IOCTLS: [u32; 3] = [
     FS_IOC_ENABLE_VERITY,
 ];
 
-/// `BTRFS_IOC_SYNC`, `include/uapi/linux/btrfs.h`: `_IO(0x94, 8)`, the one
-/// ioctl that syncs a whole file system in the caller (ADR-046, D8). libc
-/// 0.2.191 lacks it.
+/// `BTRFS_IOC_SYNC`, `include/uapi/linux/btrfs.h`: `_IO(0x94, 8)`, which
+/// syncs a whole btrfs in the caller (ADR-046, D8). libc 0.2.191 lacks it.
 pub const BTRFS_IOC_SYNC: u32 = ioc(0, 0x94, 8, 0);
+/// `BCH_IOCTL_SUBVOLUME_CREATE`, `fs/bcachefs/bcachefs_ioctl.h` (Linux 6.7
+/// to 6.17): `_IOW(0xbc, 16, struct bch_ioctl_subvolume)`, 32 bytes. With
+/// `BCH_SUBVOL_SNAPSHOT_CREATE` it writes back every inode of the file
+/// system in the caller before any permission check (ADR-046, D8).
+pub const BCH_IOCTL_SUBVOLUME_CREATE: u32 = ioc(1, 0xbc, 16, 32);
+/// The ioctls that sync a whole file system in the caller without a
+/// capability or write access.
+pub const FS_SYNC_IOCTLS: [u32; 2] = [BTRFS_IOC_SYNC, BCH_IOCTL_SUBVOLUME_CREATE];
 
 /// An ioctl number in the encoding x86 and arm64 share
 /// (`include/uapi/asm-generic/ioctl.h`): the direction in bits 30-31
@@ -169,6 +176,7 @@ const _: () = assert!(FS_IOC_ADD_ENCRYPTION_KEY == 0xc050_6617);
 const _: () = assert!(FS_IOC_SET_ENCRYPTION_POLICY == 0x800c_6613);
 const _: () = assert!(FS_IOC_ENABLE_VERITY == 0x4080_6685);
 const _: () = assert!(BTRFS_IOC_SYNC == 0x9408);
+const _: () = assert!(BCH_IOCTL_SUBVOLUME_CREATE == 0x4020_bc10);
 const _: () = assert!(ENOPROTOOPT == libc::ENOPROTOOPT);
 const _: () = assert!(SOL_TLS == libc::SOL_TLS as u32);
 const _: () = assert!(SOL_SOCKET == libc::SOL_SOCKET as u32);

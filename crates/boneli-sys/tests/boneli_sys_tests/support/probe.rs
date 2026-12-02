@@ -1543,6 +1543,11 @@ fn seccomp_rows() {
     row("quotactl-fd", rc_errno(rc));
     // btrfs alone knows the number: ENOTTY from shmem.
     row("ioctl-btrfs-sync", memfd_ioctl(BTRFS_IOC_SYNC, 0));
+    // bcachefs alone knows this one; a zeroed argument of its size.
+    row(
+        "ioctl-bcachefs-subvolume-create",
+        memfd_ioctl(BCH_IOCTL_SUBVOLUME_CREATE, 32),
+    );
 }
 
 /// `QCMD(Q_GETFMT, USRQUOTA)`, `include/uapi/linux/quota.h`.
@@ -1550,6 +1555,10 @@ pub const QUOTA_GETFMT: u64 = 0x80_0004 << 8;
 
 /// `BTRFS_IOC_SYNC`, `_IO(0x94, 8)`, `include/uapi/linux/btrfs.h`.
 pub const BTRFS_IOC_SYNC: u32 = 0x9408;
+
+/// `BCH_IOCTL_SUBVOLUME_CREATE`, `_IOW(0xbc, 16, struct
+/// bch_ioctl_subvolume)`, `fs/bcachefs/bcachefs_ioctl.h` (6.7 to 6.17).
+pub const BCH_IOCTL_SUBVOLUME_CREATE: u32 = 0x4020_bc10;
 
 /// `syncfs` on a new memfd: its errno.
 fn memfd_syncfs() -> i32 {

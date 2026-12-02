@@ -1554,10 +1554,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-sys` (part 2 of #162, ADR-046 accepted): a sandbox cannot run a
   host file system's sync. Two seccomp rows answer EPERM and record the
   call: `FsSync` (`sync`, `syncfs`, `quotactl`, `quotactl_fd`) and
-  `FsSyncIoctl` (`ioctl(BTRFS_IOC_SYNC)`). Under a CPU quota on Linux 6.1
+  `FsSyncIoctl` (`ioctl` with `BTRFS_IOC_SYNC` or bcachefs's
+  `BCH_IOCTL_SUBVOLUME_CREATE`). Under a CPU quota on Linux 6.1
   these held a host `fdatasync` for up to 30.8 s (btrfs) and 5.8 s (ext4).
   `fsync`, `fdatasync`, `msync` and `sync_file_range` stay allowed, and
-  `sync` the program still exits 0. 111 instructions, 728 record keys.
+  `sync` the program still exits 0. 112 instructions, 729 record keys.
 - `boneli-sys` (ADR-046 D7): `Parent::vacate_and_delegate` retries EBUSY
   every millisecond for up to 1 s, not 3 times at once. An exiting thread of
   a moved process keeps the cgroup busy for up to 3 ms, so 1.5 % of the

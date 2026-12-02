@@ -133,8 +133,24 @@ C says so. "Again" marks what this PR read again in v6.1 and v7.2.
   write access). The other ioctls of `fs/btrfs/ioctl.c` that commit in the
   caller (again: snapshot, subvolume flags, received subvolume, resize,
   label, features) need write access to the mount or `CAP_SYS_ADMIN`, and
-  `BTRFS_IOC_START_SYNC` hands the commit to the transaction thread. The
-  ioctls of file systems other than btrfs and nilfs2 were not searched.
+  `BTRFS_IOC_START_SYNC` hands the commit to the transaction thread.
+- bcachefs (in mainline from 6.7 to 6.17, so inside the supported range):
+  `ioctl(BCH_IOCTL_SUBVOLUME_CREATE)`, `_IOW(0xbc, 16, struct
+  bch_ioctl_subvolume)` = 0x4020bc10, with `BCH_SUBVOL_SNAPSHOT_CREATE`
+  runs `sync_inodes_sb` of the whole file system in the caller, under
+  `s_umount`, before `user_path_create`, `inode_permission` or any
+  capability check (`bch2_ioctl_subvolume_create`, read in 6.7, 6.12 and
+  6.17, the same number in every release from 6.7 to 6.17; found at the
+  review of this PR). The call fails afterwards, the writeback done. Any
+  descriptor on the file system will do: `bch2_fs_file_ioctl` serves files
+  and directories. `BCH_IOCTL_SUBVOLUME_DESTROY` syncs nothing, the
+  shutdown ioctl needs `CAP_SYS_ADMIN`, and the device ioctls behind
+  `bch2_fs_ioctl` sync nothing.
+- Searched at the review of this PR and found nothing else that syncs a
+  file system in the caller without a capability or write access: the
+  ioctls of xfs, ext4, gfs2, ocfs2, f2fs and FUSE, and btrfs 7.2's
+  `GET_CSUMS`, `SUBVOL_SYNC_WAIT` and `SHUTDOWN` (read in 6.1, 6.12 and
+  7.2).
 - `quotactl(Q_SYNC)` and `quotactl_fd` (again). `check_quotactl_permission`
   lists `Q_SYNC` among the commands that "do not require any special"
   privilege, and `quotactl_cmd_write` among those that need no write access.
@@ -369,19 +385,51 @@ blamed the keeper (review of this PR).
 - **`fsync` and `fdatasync` stay allowed** (D8). Through a read-only bind
   they run a host inode's log commit in the caller, and btrfs turns some of
   them into a full commit (#157: a file in a subvolume made by the same
-  transaction; under a write limit, 3.1 s). Only an inode that changed since
-  the last commit has anything to write, and the inodes bound into a pod do
-  not change while it lives, so it takes a file made just before the pod
-  starts, once per file: in ADR-042's pods that is the generated `hosts`,
-  `hostname` and `resolv.conf`. What `cpu.max` does to such a call on 6.1
-  was not measured.
+  transaction; under a write limit, 3.1 s). What `cpu.max` does to such a
+  call on 6.1 was not measured. On btrfs only an inode that changed since
+  the last commit has anything to write (an old file: 0 bytes, C), and the
+  inodes bound into a pod do not change while it lives, so it takes a file
+  made just before the pod starts, once per file and pod. In ADR-042's pods
+  those are the generated `hosts`, `hostname` and `resolv.conf`, and every
+  node of a sealed dependency layer, up to 200,000 per layer
+  (`DEFAULT_MAX_NODES`), written by `seal` into the runner's store seconds
+  before the next pod binds it, with its data possibly still dirty: one
+  log commit in the caller per node, or one per directory for its new
+  entries, each under the file system's shared log mutex. **Closed for the
+  layers by a requirement on part 6 of #8:** the runner makes a sealed layer
+  durable (a `syncfs` of its file system, or an `fsync` of every file and
+  directory) itself, outside any sandbox's cgroup, before a pod binds it,
+  so an `fsync` from inside finds nothing to commit. The three name files
+  stay, three inodes per pod, which a pod cannot make anew.
+- **ext4 with `fast_commit`** (not the mke2fs default). The sentence above
+  does not hold on ext4: `__ext4_iget` sets `i_sync_tid` and
+  `i_datasync_tid` of an inode read from disk to the running transaction,
+  "as we cannot be sure that the inode … isn't part of the transaction"
+  (v6.1 `fs/ext4/inode.c:4925`, v7.2 `:5463`), so an `fsync` of any bound
+  host file not yet in the cache has a transaction to wait for. Without
+  `fast_commit` that is `jbd2_complete_transaction`, a commit in the jbd2
+  thread, not in the caller (but one a pod can ask for again and again,
+  and on 7.2 `fsync` of a directory is `ext4_force_commit` every time).
+  With `fast_commit`, `ext4_fc_commit` runs the fast commit in the caller:
+  on 6.1 `jbd2_fc_begin_commit` takes `jbd2_journal_lock_updates`, which
+  holds every new handle on the file system until the fast commit ends,
+  and on 7.2 the lock is taken in `ext4_fc_perform_commit` for a shorter
+  part, while `JBD2_FAST_COMMIT_ONGOING` still parks other fast commits and
+  the full commit. Each newly read inode can do it again until the next
+  full commit. Read in v6.1 and v7.2, not run. Planned follow-up: measure
+  it in a VM under `cpu.max` on 6.1 and 7.2, and decide.
+- **f2fs**, `fsync` of a directory, or of a file with more than one link:
+  `need_do_checkpoint` returns `CP_NON_REGULAR` or `CP_HARDLINK`, and
+  `f2fs_sync_file` runs `f2fs_sync_fs`, which with `checkpoint_merge` off
+  (on by default in 6.1 and 7.2) writes the checkpoint in the caller (read,
+  not run).
 - CPU throttling of a task that holds another lock of a host file system
   (a lookup, a read) on kernels that throttle inside the kernel. D8 denies
   the calls that were seen to hold one for seconds, not the class.
 - The sync at exit of a writable overlay on a host file system (E): no
   sandbox may mount one.
-- Ioctls of file systems other than btrfs and nilfs2, and file systems
-  outside the kernel tree, were not searched for another such call (E).
+- Ioctls of file systems other than those E names, and file systems
+  outside the kernel tree, were not searched for another such call.
 - Who is charged for a btrfs commit (C) is not known.
 
 ### D7. Vacating retries for a second while the cgroup is busy
@@ -436,7 +484,7 @@ like every errno row (ADR-043):
 | Row | Match | Why |
 |---|---|---|
 | `FsSync` | `sync`, `syncfs`, `quotactl`, `quotactl_fd`, every form | D and E. Nothing a pod may need: its own storage is tmpfs, where these calls write nothing, and what it must flush it flushes with `fsync`. The quota calls are denied whole although only `Q_SYNC` syncs: no other command is of use to a pod, which has no file system with quotas, and Docker's profile denies both calls. |
-| `FsSyncIoctl` | `ioctl` with low32(arg 1) = `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` = 0x9408 | The same commit through a read-only descriptor (C, E). The low word, because `cmd` is an `unsigned int`. Type 0x94 is registered to btrfs alone (`ioctl-number.rst` in 7.2); the numbers in it that other file systems serve too (`FICLONE` 0x40049409, `FICLONERANGE` 0x4020940d) stay allowed. |
+| `FsSyncIoctl` | `ioctl` with low32(arg 1) = `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` = 0x9408, or `BCH_IOCTL_SUBVOLUME_CREATE`, `_IOW(0xbc, 16, 32)` = 0x4020bc10 | The same commit, or for bcachefs a writeback of every inode, through a read-only descriptor (C, E). The low word, because `cmd` is an `unsigned int`. Type 0x94 is registered to btrfs alone (`ioctl-number.rst` in 7.2); the numbers in it that other file systems serve too (`FICLONE` 0x40049409, `FICLONERANGE` 0x4020940d) stay allowed. bcachefs's command is refused whole, its snapshot flag being behind a pointer; a pod never creates a subvolume, which needs write access to the mount anyway. Type 0xbc is registered to nobody (`ioctl-number.rst` in 6.12 and 7.2 lists neither it nor bcachefs), so a driver that happened to use the same number would get EPERM; none was looked for. bcachefs left the tree in 6.18, and the number stays in the row for kernels that build it from outside the tree. |
 
 | Call | x86_64 | aarch64 |
 |---|---|---|
@@ -457,11 +505,12 @@ PostgreSQL that is the non-default `recovery_init_sync_method=syncfs` (17:
 `--sync-method=syncfs`). What `sync -f` and `sync FILE` do is their
 implementation's choice, printed by the test.
 
-**Numbers.** Rows 22 → 24. Program 104 → 111 instructions on both
-architectures: 4 compares for the calls, 1 for the ioctl and 2 returns;
-the longest jump goes from 101 to 108, below the 8-bit limit of 255. Keys
-723 → 728: 4 for `FsSync`, by syscall number, and 1 for `FsSyncIoctl`, so
-the record's bound is 728 × 144 bytes = 104,832 bytes per sandbox. The
+**Numbers.** Rows 22 → 24. Program 104 → 112 instructions on both
+architectures: 4 compares for the calls, 2 for the ioctls and 2 returns;
+the longest jump goes from 101 to 109, below the 8-bit limit of 255. Keys
+723 → 729: 4 for `FsSync`, by syscall number, and 2 for `FsSyncIoctl`, by
+command, so the record's bound is 729 × 144 bytes = 104,976 bytes per
+sandbox. The
 planning estimate of about 93 instructions counted from ADR-007's 88;
 ADR-043 had made it 104.
 
@@ -482,14 +531,16 @@ answers the quota calls with ENOSYS, which is not the row's EPERM, so it is
 no host gap (the plan expected one).
 
 What each call gave without the filter, and what the programs did inside
-(2026-12-02, a temporary branch, runs 46768313558 and 46768312156):
+(2026-12-02, temporary branches, runs 46768313558 and 46768312156; the
+bcachefs column runs 46776906999 and 46776907511, on 7.0.0-1020-azure for
+both CI legs and the same floor VM):
 
-| Host | `sync` | `syncfs` (memfd) | `quotactl` (`Q_GETFMT`, no device) | `quotactl_fd(-1)` | `ioctl(BTRFS_IOC_SYNC)` (memfd) |
-|---|---|---|---|---|---|
-| CI x86_64, 7.0.0-1018-aws | 0 | 0 | ENODEV | EBADF | ENOTTY |
-| CI arm64, 7.0.0-1020-azure | 0 | 0 | ENODEV | EBADF | ENOTTY |
-| Floor VM, 6.1.0-56-amd64 | 0 | 0 | ENODEV | EBADF | ENOTTY |
-| Every one of them inside, ids 0 and 999 | EPERM | EPERM | EPERM | EPERM | EPERM |
+| Host | `sync` | `syncfs` (memfd) | `quotactl` (`Q_GETFMT`, no device) | `quotactl_fd(-1)` | `ioctl(BTRFS_IOC_SYNC)` (memfd) | `ioctl(BCH_IOCTL_SUBVOLUME_CREATE)` (memfd) |
+|---|---|---|---|---|---|---|
+| CI x86_64, 7.0.0-1018-aws | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| CI arm64, 7.0.0-1020-azure | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| Floor VM, 6.1.0-56-amd64 | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| Every one of them inside, ids 0 and 999 | EPERM | EPERM | EPERM | EPERM | EPERM | EPERM |
 
 | Program inside, ids 0 and 999 | GNU coreutils (9.4 on CI arm64; Debian 12's in the floor VM) | uutils coreutils 0.10.0 (CI x86_64) |
 |---|---|---|
