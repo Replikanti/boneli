@@ -1642,6 +1642,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `#!` line or an ELF interpreter could name the runner's binary. Anchors
   have no domain. No new host requirement: Landlock ABI 2 was required
   already. `AccessFs::REFER` is new.
+- `boneli-sys` host tests (#173): `failed_spawn_leaves_no_cgroup_process`
+  no longer fails when `cgroup.events` still says `populated 1` after the
+  failed child was reaped. From Linux 6.19 an exiting task clears
+  `populated` only after its last context switch, a window measured at up
+  to 9 ms on CI (0 of 78,000 on Linux 6.8). The test still asserts an
+  empty `cgroup.procs` at once, then waits for `populated 0` for at most
+  1 s and names `cgroup.events`, `cgroup.procs` and `cgroup.threads` if it
+  never comes.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed
