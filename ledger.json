@@ -404,8 +404,8 @@
    "state": "pr-review",
    "owner": "9c692a2a",
    "pr": 169,
-   "note": "PRs 1-5 + extra #172 (ADR-047 exec domain) merged; PR 6 of 7 (#169) being rebased over #170 and #172, then QA recheck and review run 2 of 3",
-   "updated_at": "2026-12-01T23:48:11+00:00",
+   "note": "PRs 1-5 + extra #172 merged; PR 6 of 7 (#169) brought over #170/#172 (a0d9653, CI green), QA recheck + review run 2 of 3 running",
+   "updated_at": "2026-12-02T00:41:39+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2037,14 +2037,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-01T03:40:41+00:00",
-   "issue": 144,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "1429a1ef",
-   "note": "round 2 fixed (143c6df, CI green); reviewer run 3 of 3 + QA recheck running"
-  },
-  {
    "at": "2026-12-01T04:01:22+00:00",
    "issue": 157,
    "from": "implementing",
@@ -2435,6 +2427,14 @@
    "to": "plan-review",
    "by": "32b593b4",
    "note": null
+  },
+  {
+   "at": "2026-12-02T00:41:39+00:00",
+   "issue": 8,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "9c692a2a",
+   "note": "PRs 1-5 + extra #172 merged; PR 6 of 7 (#169) brought over #170/#172 (a0d9653, CI green), QA recheck + review run 2 of 3 running"
   }
  ],
  "open": [
@@ -2465,7 +2465,7 @@
   175
  ],
  "xopen": [],
- "updated_at": "2026-12-02T00:05:26+00:00",
+ "updated_at": "2026-12-02T00:41:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
