@@ -2039,7 +2039,7 @@
    "title": "boneli-sys: host-test time bounds fail on a host that starves one thread for minutes (CADENCE_STALL, SETUP_TIMEOUT, IO_BUF_HANG, reap after SetupTimeout)",
    "epic": null,
    "order": 79,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "3e89490c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2048,7 +2048,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-02T08:56:31+00:00",
+   "updated_at": "2026-12-02T16:55:55+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -2111,14 +2111,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-01T23:07:19+00:00",
-   "issue": 173,
-   "from": "ready",
-   "to": "claimed",
-   "by": "fca723df",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-01T23:15:16+00:00",
    "issue": 173,
@@ -2510,6 +2502,14 @@
    "to": "implementing",
    "by": "62d6804c",
    "note": null
+  },
+  {
+   "at": "2026-12-02T16:55:55+00:00",
+   "issue": 178,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "3e89490c",
+   "note": null
   }
  ],
  "open": [
@@ -2538,7 +2538,7 @@
   180
  ],
  "xopen": [],
- "updated_at": "2026-12-02T16:55:50+00:00",
+ "updated_at": "2026-12-02T16:55:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
