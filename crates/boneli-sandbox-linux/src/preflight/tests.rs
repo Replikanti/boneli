@@ -2,6 +2,7 @@
 //! module, group, binfmt and nsdelegate checks, and the overrides.
 
 use super::*;
+use std::cell::RefCell;
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -131,6 +132,8 @@ impl Fixture {
             modprobe: vec![self.path("etc"), self.path("run"), self.path("usr")],
             modules: vec![self.path("modules"), self.path("usr-modules")],
             features: ok,
+            sys: self.path("sys"),
+            probe: fixture_probe,
         }
     }
 
@@ -505,6 +508,7 @@ fn preflight_nsdelegate_and_features_have_no_override() {
         allow_module_autoload: true,
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
+        allow_ext4_fast_commit: true,
     };
     assert_eq!(check(&f.sources(), HostOverrides::default()), Ok(vec![]));
     // A remount without nsdelegate, while the runner lives.
@@ -812,4 +816,442 @@ fn root_mount_forms() {
     ] {
         assert_eq!(root_mount(none), None, "{none:?}");
     }
+}
+
+/// What the probe seam of the fixtures does, per test thread:
+/// `root_file_system` calls the probe on the caller's thread.
+#[derive(Default)]
+struct Probe {
+    /// How often the probe ran.
+    calls: u32,
+    /// The call that makes the counters move: `fc_info` gets one commit.
+    moves_on: Option<u32>,
+    /// The `fc_info` file the move writes.
+    fc_info: Option<PathBuf>,
+    /// The probe fails.
+    fails: bool,
+}
+
+thread_local! {
+    static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
+}
+
+/// The fixtures' probe: counts the call, and fails or moves the counters
+/// when the test says so.
+fn fixture_probe(_root: &Path) -> io::Result<()> {
+    PROBE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.calls += 1;
+        if p.fails {
+            return Err(io::Error::other("the fixture's probe fails"));
+        }
+        if p.moves_on == Some(p.calls) {
+            let file = p.fc_info.clone().expect("an fc_info to move");
+            fs::write(file, fc_info(1, 0)).expect("write fc_info");
+        }
+        Ok(())
+    })
+}
+
+/// Resets the probe seam of this thread.
+fn reset_probe(moves_on: Option<u32>, fc_info: Option<PathBuf>, fails: bool) {
+    PROBE.with(|p| {
+        *p.borrow_mut() = Probe {
+            calls: 0,
+            moves_on,
+            fc_info,
+            fails,
+        };
+    });
+}
+
+fn probe_calls() -> u32 {
+    PROBE.with(|p| p.borrow().calls)
+}
+
+/// An `fc_info` text as Linux 6.1 and 7.2 print it.
+fn fc_info(commits: u64, ineligible: u64) -> String {
+    format!(
+        "fc stats:\n{commits} commits\n{ineligible} ineligible\n0 numblks\n0us avg_commit_time\n\
+         Ineligible reasons:\n\"Extended attributes changed\":\t0\n\"Cross rename\":\t0\n"
+    )
+}
+
+/// The device of the fixture's adapter root as mountinfo names it.
+const DEVICE: &str = "vdz";
+
+impl Fixture {
+    /// The adapter root, a real directory: its `st_dev` is what the check
+    /// looks up.
+    fn root(&self) -> PathBuf {
+        let root = self.path("root");
+        fs::create_dir_all(&root).expect("mkdir root");
+        root
+    }
+
+    /// The `<major>:<minor>` of the root's device.
+    fn root_dev(&self) -> String {
+        let (major, minor) = dev_numbers(fs::metadata(self.root()).expect("stat").dev());
+        format!("{major}:{minor}")
+    }
+
+    /// The root on a file system of type `kind`, device [`DEVICE`], with
+    /// its sysfs link and an `fc_info` of `counters` (none: no file).
+    fn on(&self, kind: &str, counters: Option<(u64, u64)>) {
+        let dev = self.root_dev();
+        self.write(
+            "proc/self/mountinfo",
+            &format!(
+                "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n\
+                 61 1 {dev} / /srv rw,relatime shared:7 - {kind} /dev/{DEVICE} rw\n"
+            ),
+        );
+        let link = self.path(&format!("sys/dev/block/{dev}"));
+        fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
+        let _ = fs::remove_file(&link);
+        symlink(format!("../../devices/virtual/block/{DEVICE}"), &link).expect("symlink");
+        if let Some((commits, ineligible)) = counters {
+            self.write(
+                &format!("proc/fs/ext4/{DEVICE}/fc_info"),
+                &fc_info(commits, ineligible),
+            );
+        }
+    }
+
+    fn fc_info_path(&self) -> PathBuf {
+        self.path(&format!("proc/fs/ext4/{DEVICE}/fc_info"))
+    }
+
+    fn root_check(&self, host: HostOverrides, probes: u32) -> Result<Option<Overridden>, HostGap> {
+        root_file_system(&self.sources(), &self.root(), host, probes)
+    }
+}
+
+fn ext4_gap_text(result: Result<Option<Overridden>, HostGap>) -> String {
+    match result {
+        Err(gap @ HostGap::Ext4FastCommit { .. }) => {
+            assert_eq!(gap.id(), "ext4-fast-commit");
+            gap.to_string()
+        }
+        other => panic!("not refused for fast commits: {other:?}"),
+    }
+}
+
+/// Counters already above 0, a used file system with fast commits, refuse
+/// without a probe; so does `ineligible` alone, the first `fsync` since the
+/// mount, and `commits` alone.
+#[test]
+fn fast_commit_counters_refuse() {
+    for (commits, ineligible) in [(3, 0), (0, 1), (5, 2)] {
+        let f = Fixture::new("fc-refuse");
+        f.on("ext4", Some((commits, ineligible)));
+        reset_probe(None, None, false);
+        let text = ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert_eq!(probe_calls(), 0, "no probe once the counters moved");
+        assert!(
+            text.contains(DEVICE)
+                && text.contains(&format!("{commits} commits"))
+                && text.contains(&format!("{ineligible} ineligible")),
+            "{text}"
+        );
+        assert!(
+            text.contains("11.6 s")
+                && text.contains("ADR-049")
+                && text.contains("allow_ext4_fast_commit"),
+            "{text}"
+        );
+    }
+}
+
+/// The probe runs until the counters move, the last of the three included.
+#[test]
+fn fast_commit_probe_until_counters_move() {
+    for moves_on in 1..=FAST_COMMIT_PROBES {
+        let f = Fixture::new("fc-probe");
+        f.on("ext4", Some((0, 0)));
+        reset_probe(Some(moves_on), Some(f.fc_info_path()), false);
+        ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert_eq!(probe_calls(), moves_on);
+    }
+    assert_eq!(FAST_COMMIT_PROBES, 3);
+}
+
+/// Counters that stay 0 pass after exactly the probes asked for, and
+/// without any when none is asked for (every `create`).
+#[test]
+fn fast_commit_absent_after_three_probes() {
+    let f = Fixture::new("fc-absent");
+    f.on("ext4", Some((0, 0)));
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), 3);
+    reset_probe(None, None, false);
+    assert_eq!(f.root_check(HostOverrides::default(), 0), Ok(None));
+    assert_eq!(probe_calls(), 0);
+}
+
+/// Whatever cannot be read or parsed refuses ("cannot be told"), and the
+/// override lets each through, reported.
+#[test]
+fn fast_commit_cannot_tell_refuses() {
+    type Setup = fn(&Fixture);
+    let cases: Vec<(&str, Setup)> = vec![
+        ("no sysfs link", |f| {
+            fs::remove_file(f.path(&format!("sys/dev/block/{}", f.root_dev()))).expect("rm");
+        }),
+        ("no fs/ext4 directory", |f| {
+            fs::remove_dir_all(f.path("proc/fs/ext4")).expect("rm");
+        }),
+        ("an empty fc_info", |f| {
+            fs::write(f.fc_info_path(), "").expect("write");
+        }),
+        ("no ineligible line", |f| {
+            fs::write(f.fc_info_path(), "fc stats:\n0 commits\n0 numblks\n").expect("write");
+        }),
+        ("no commits line", |f| {
+            fs::write(f.fc_info_path(), "fc stats:\n0 ineligible\n").expect("write");
+        }),
+        ("the commits line twice", |f| {
+            fs::write(f.fc_info_path(), "0 commits\n0 ineligible\n0 commits\n").expect("write");
+        }),
+        ("a negative count", |f| {
+            fs::write(f.fc_info_path(), "-1 commits\n0 ineligible\n").expect("write");
+        }),
+        ("a count with a sign", |f| {
+            fs::write(f.fc_info_path(), "+1 commits\n0 ineligible\n").expect("write");
+        }),
+        ("a count in exponent form", |f| {
+            fs::write(f.fc_info_path(), "1e3 commits\n0 ineligible\n").expect("write");
+        }),
+        ("a count above u64::MAX", |f| {
+            fs::write(
+                f.fc_info_path(),
+                "0 commits\n18446744073709551616 ineligible\n",
+            )
+            .expect("write");
+        }),
+        ("lines that disagree", |f| {
+            let dev = f.root_dev();
+            f.write(
+                "proc/self/mountinfo",
+                &format!(
+                    "61 1 {dev} / /srv rw - ext4 /dev/{DEVICE} rw\n\
+                     62 1 {dev} / /mnt rw - xfs /dev/{DEVICE} rw\n"
+                ),
+            );
+        }),
+        ("a device line without a type", |f| {
+            let dev = f.root_dev();
+            f.write("proc/self/mountinfo", &format!("61 1 {dev} / /srv rw\n"));
+        }),
+        ("no mountinfo", |f| {
+            fs::remove_file(f.path("proc/self/mountinfo")).expect("rm");
+        }),
+    ];
+    for (what, setup) in cases {
+        let f = Fixture::new("fc-unknown");
+        f.on("ext4", Some((0, 0)));
+        setup(&f);
+        reset_probe(None, None, false);
+        let text = ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert!(text.contains("cannot be told"), "{what}: {text}");
+        let over = HostOverrides {
+            allow_ext4_fast_commit: true,
+            ..HostOverrides::default()
+        };
+        reset_probe(None, None, false);
+        match f.root_check(over, FAST_COMMIT_PROBES) {
+            Ok(Some(Overridden::Host(gap))) => assert_eq!(gap.id(), "ext4-fast-commit", "{what}"),
+            other => panic!("{what}: not overridden: {other:?}"),
+        }
+    }
+    // A probe that fails.
+    let f = Fixture::new("fc-unknown");
+    f.on("ext4", Some((0, 0)));
+    reset_probe(None, None, true);
+    let text = ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+    assert!(
+        text.contains("cannot be told") && text.contains("probe"),
+        "{text}"
+    );
+    assert_eq!(probe_calls(), 1);
+}
+
+/// A root on another file system, or on a device without a mountinfo line
+/// (a btrfs subvolume's own device number), passes: no probe and no read
+/// of `fc_info`, which the fixture does not have.
+#[test]
+fn fast_commit_other_file_systems_pass() {
+    for kind in [
+        "btrfs",
+        "xfs",
+        "tmpfs",
+        "overlay",
+        "f2fs",
+        "ext4dev",
+        "fuse.ext4",
+    ] {
+        let f = Fixture::new("fc-other");
+        f.on(kind, None);
+        fs::remove_dir_all(f.path("sys")).expect("rm sys");
+        reset_probe(None, None, false);
+        assert_eq!(
+            f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES),
+            Ok(None),
+            "{kind}"
+        );
+        assert_eq!(probe_calls(), 0, "{kind}");
+    }
+    let f = Fixture::new("fc-other");
+    f.on("ext4", None);
+    f.write(
+        "proc/self/mountinfo",
+        "46 1 0:37 /root / rw - btrfs /dev/vda3 rw\n",
+    );
+    if f.root_dev() != "0:37" {
+        reset_probe(None, None, false);
+        assert_eq!(
+            f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES),
+            Ok(None)
+        );
+        assert_eq!(probe_calls(), 0);
+    }
+}
+
+/// ext2 and ext3 mounts run on the ext4 driver too, so all three go to
+/// `fc_info`.
+#[test]
+fn fast_commit_ext_types_checked() {
+    for kind in ["ext2", "ext3", "ext4"] {
+        let f = Fixture::new("fc-ext");
+        f.on(kind, Some((1, 0)));
+        reset_probe(None, None, false);
+        let text = ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert!(text.contains(kind), "{kind}: {text}");
+        let f = Fixture::new("fc-ext");
+        f.on(kind, None);
+        let text = ext4_gap_text(f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert!(text.contains("cannot be told"), "{kind}: {text}");
+    }
+}
+
+#[test]
+fn mountinfo_type_of_device() {
+    // Optional fields before the separator.
+    assert_eq!(
+        mount_type(
+            "61 1 8:1 / /srv rw,relatime shared:1 master:2 - ext4 /dev/sda1 rw\n",
+            8,
+            1
+        ),
+        Ok(Some(String::from("ext4")))
+    );
+    // A mount point with an escaped blank, and a line without optional
+    // fields.
+    assert_eq!(
+        mount_type("61 1 8:1 / /srv\\040x rw - ext4 /dev/sda1 rw\n", 8, 1),
+        Ok(Some(String::from("ext4")))
+    );
+    // Bind mounts of the same device agree: one verdict.
+    assert_eq!(
+        mount_type(
+            "61 1 253:300 / /srv rw - ext4 /dev/dm-3 rw\n\
+             70 61 253:300 /pods /var/lib/x rw shared:4 - ext4 /dev/dm-3 rw\n",
+            253,
+            300
+        ),
+        Ok(Some(String::from("ext4")))
+    );
+    // Same minor, another major, and the other way round: not the device.
+    let text = "61 1 9:1 / /a rw - xfs /dev/md1 rw\n\
+                62 1 8:10 / /b rw - btrfs /dev/sda10 rw\n\
+                63 1 8:1 / /c rw - ext4 /dev/sda1 rw\n";
+    assert_eq!(mount_type(text, 8, 1), Ok(Some(String::from("ext4"))));
+    assert_eq!(mount_type(text, 9, 1), Ok(Some(String::from("xfs"))));
+    assert_eq!(mount_type(text, 1, 8), Ok(None));
+    // No line: not a file system on a block device.
+    assert_eq!(mount_type("", 8, 1), Ok(None));
+    // Lines that disagree, and a line without a type.
+    assert!(
+        mount_type(
+            "61 1 8:1 / /a rw - ext4 x rw\n62 1 8:1 / /b rw - xfs x rw\n",
+            8,
+            1
+        )
+        .is_err()
+    );
+    assert!(mount_type("61 1 8:1 / /a rw -\n", 8, 1).is_err());
+    assert!(mount_type("61 1 8:1 / /a rw\n", 8, 1).is_err());
+}
+
+#[test]
+fn dev_numbers_split_like_glibc() {
+    assert_eq!(dev_numbers(0x801), (8, 1));
+    assert_eq!(dev_numbers(0x1_0302), (259, 2));
+    assert_eq!(dev_numbers(0x10_fd2c), (253, 300));
+    assert_eq!(dev_numbers(0x1000_0000_0000), (4096, 0));
+    // A shift without the mask reads minor 0x1_0000_0100 here.
+    assert_eq!(dev_numbers(0x1000_0010_0000), (4096, 256));
+    assert_eq!(dev_numbers(0), (0, 0));
+    assert_eq!(dev_numbers(u64::MAX), (u32::MAX, u32::MAX));
+}
+
+#[test]
+fn fc_info_counters() {
+    assert_eq!(fc_counters(&fc_info(7, 2)), Ok((7, 2)));
+    assert_eq!(fc_counters(&fc_info(u64::MAX, 0)), Ok((u64::MAX, 0)));
+    for bad in [
+        "",
+        "0 commits\n",
+        "0 ineligible\n",
+        "0 commits\n0 ineligible\n1 ineligible\n",
+        "x commits\n0 ineligible\n",
+        " commits\n0 ineligible\n",
+    ] {
+        assert!(fc_counters(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The new override is reported like the other three: its id, its name and
+/// the text in `Overridden`'s Display.
+#[test]
+fn fast_commit_override_is_reported() {
+    let f = Fixture::new("fc-override");
+    f.on("ext4", Some((2, 1)));
+    let over = HostOverrides {
+        allow_ext4_fast_commit: true,
+        ..HostOverrides::default()
+    };
+    reset_probe(None, None, false);
+    let Ok(Some(overridden)) = f.root_check(over, FAST_COMMIT_PROBES) else {
+        panic!("not overridden");
+    };
+    let Overridden::Host(gap) = &overridden else {
+        panic!("not a preflight gap: {overridden}");
+    };
+    assert_eq!(gap.id(), "ext4-fast-commit");
+    assert_eq!(
+        gap.override_name(),
+        Some("HostOverrides::allow_ext4_fast_commit")
+    );
+    let said = overridden.to_string();
+    assert!(
+        said.starts_with("allow_ext4_fast_commit: ") && said.contains("2 commits"),
+        "{said}"
+    );
+    // The other overrides do not let it through.
+    let others = HostOverrides {
+        allow_runner_swap: true,
+        allow_module_autoload: true,
+        allow_supplementary_groups: true,
+        allow_binfmt_interpreters: true,
+        allow_ext4_fast_commit: false,
+    };
+    ext4_gap_text(f.root_check(others, FAST_COMMIT_PROBES));
+    // Not needed: not reported.
+    f.on("xfs", None);
+    assert_eq!(f.root_check(over, FAST_COMMIT_PROBES), Ok(None));
 }

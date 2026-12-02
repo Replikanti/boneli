@@ -418,7 +418,9 @@ blamed the keeper (review of this PR).
   part, while `JBD2_FAST_COMMIT_ONGOING` still parks other fast commits and
   the full commit. Each newly read inode can do it again until the next
   full commit. Read in v6.1 and v7.2, not run. Planned follow-up: measure
-  it in a VM under `cpu.max` on 6.1 and 7.2, and decide.
+  it in a VM under `cpu.max` on 6.1 and 7.2, and decide. Measured on 6.1
+  and 7.2 and closed by ADR-049 (#179): an adapter root on such a file
+  system is refused.
 - **f2fs**, `fsync` of a directory, or of a file with more than one link:
   `need_do_checkpoint` returns `CP_NON_REGULAR` or `CP_HARDLINK`, and
   `f2fs_sync_file` runs `f2fs_sync_fs`, which with `checkpoint_merge` off

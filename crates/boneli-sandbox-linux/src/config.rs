@@ -66,6 +66,11 @@ pub struct HostOverrides {
     /// interpreter that a sandbox could change through `/proc/self/exe`
     /// (ADR-047, known limits; ADR-042, D9).
     pub allow_binfmt_interpreters: bool,
+    /// Run although the adapter root is on ext4 with fast commits, or
+    /// although that cannot be told: on Linux 6.1 a pod's `fsync` of a host
+    /// file it read held every write to that file system for up to 11.6 s
+    /// (ADR-049).
+    pub allow_ext4_fast_commit: bool,
 }
 
 /// What a [`LinuxSandbox`](crate::LinuxSandbox) is built from. No field has

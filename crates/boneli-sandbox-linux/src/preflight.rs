@@ -17,7 +17,12 @@
 //!   file and can change it through `/proc/self/exe` (ADR-047, known
 //!   limits).
 //!
-//! The last three have an override each in
+//! - The adapter root on ext4 with fast commits: on Linux 6.1 a pod's
+//!   `fsync` of a host file it read held every write to that file system
+//!   for seconds (ADR-049). Unlike the others it looks at the root, so it
+//!   runs apart from [`check`], in [`root_file_system`].
+//!
+//! The last four have an override each in
 //! [`HostOverrides`](crate::HostOverrides), and what an override lets
 //! through is reported.
 
@@ -25,9 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use boneli_sys::{Features, Missing};
@@ -67,6 +72,11 @@ pub(crate) struct Sources {
     pub(crate) modules: Vec<PathBuf>,
     /// `boneli-sys`'s host check.
     pub(crate) features: fn() -> Result<(), Vec<Missing>>,
+    /// The sysfs: `dev/block/<major>:<minor>`.
+    pub(crate) sys: PathBuf,
+    /// One probe of the fast commit check: a write and an `fdatasync` in
+    /// the adapter root.
+    pub(crate) probe: fn(&Path) -> io::Result<()>,
 }
 
 impl Sources {
@@ -77,6 +87,8 @@ impl Sources {
             modprobe: MODPROBE_DIRS.iter().map(PathBuf::from).collect(),
             modules: MODULE_BASES.iter().map(PathBuf::from).collect(),
             features,
+            sys: PathBuf::from("/sys"),
+            probe,
         }
     }
 }
@@ -126,6 +138,13 @@ pub enum HostGap {
         /// Which entries and why.
         why: String,
     },
+    /// The adapter root is on ext4 with fast commits, or whether it is
+    /// cannot be told (ADR-049).
+    /// [`HostOverrides::allow_ext4_fast_commit`].
+    Ext4FastCommit {
+        /// The device and its counters, or what could not be read.
+        why: String,
+    },
 }
 
 impl HostGap {
@@ -138,6 +157,7 @@ impl HostGap {
             HostGap::ModuleAutoload { .. } | HostGap::ModuleCheck { .. } => "module-autoload",
             HostGap::SupplementaryGroups { .. } => "supplementary-groups",
             HostGap::BinfmtInterpreter { .. } => "binfmt-interpreter",
+            HostGap::Ext4FastCommit { .. } => "ext4-fast-commit",
         }
     }
 
@@ -152,6 +172,7 @@ impl HostGap {
                 Some("HostOverrides::allow_supplementary_groups")
             }
             HostGap::BinfmtInterpreter { .. } => Some("HostOverrides::allow_binfmt_interpreters"),
+            HostGap::Ext4FastCommit { .. } => Some("HostOverrides::allow_ext4_fast_commit"),
         }
     }
 
@@ -164,6 +185,7 @@ impl HostGap {
             }
             HostGap::SupplementaryGroups { .. } => host.allow_supplementary_groups,
             HostGap::BinfmtInterpreter { .. } => host.allow_binfmt_interpreters,
+            HostGap::Ext4FastCommit { .. } => host.allow_ext4_fast_commit,
         }
     }
 }
@@ -222,6 +244,15 @@ impl fmt::Display for HostGap {
                  others may write; or accept it with the override \
                  HostOverrides::allow_binfmt_interpreters"
             ),
+            HostGap::Ext4FastCommit { why } => write!(
+                f,
+                "{why}. On Linux 6.1 a pod held every write to such a file system for up to \
+                 11.6 s through `fsync` of host files it read, and on 7.2 nothing measurable \
+                 (ADR-049). Fix: put the root on a file system without ext4 fast commits \
+                 (mke2fs does not enable them by default; `dumpe2fs -h <device>` lists \
+                 `fast_commit` among the features where they are on), or accept it with the \
+                 override HostOverrides::allow_ext4_fast_commit"
+            ),
         }
     }
 }
@@ -259,6 +290,195 @@ pub(crate) fn render(gaps: &[HostGap]) -> String {
         "the host preflight refused (ADR-042, D9): {}",
         texts.join("; ")
     )
+}
+
+/// How many probes `new` runs while the counters of `fc_info` read 0
+/// (ADR-049, D4). A probe is missed only when a full commit lands between
+/// its write and its `fdatasync`: the fast commit is then skipped, and
+/// `fc_info` does not print skipped ones. The highest commit rate measured
+/// in ADR-049's runs was 24.2 per second; with an assumed gap of 1 ms
+/// between the two calls one probe misses with at most 0.024, three in a
+/// row with at most 1.4 × 10⁻⁵. A miss lets through at most the first pod:
+/// its own name files move the counters, and the next `create` refuses.
+pub(crate) const FAST_COMMIT_PROBES: u32 = 3;
+
+/// The file a probe writes in the adapter root, and removes.
+const PROBE_FILE: &str = "fast-commit-probe";
+
+/// The file system types the ext4 driver mounts.
+const EXT_TYPES: [&str; 3] = ["ext2", "ext3", "ext4"];
+
+/// One probe: a new file of one byte in `root`, written back with
+/// `fdatasync`, then removed. On ext4 with fast commits that is a fast
+/// commit, which `fc_info` counts.
+fn probe(root: &Path) -> io::Result<()> {
+    let path = root.join(PROBE_FILE);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let written = file.write_all(b"\0").and_then(|()| file.sync_data());
+    drop(file);
+    let removed = fs::remove_file(&path);
+    written.and(removed)
+}
+
+/// The fast commit check of the adapter root (ADR-049): the root's file
+/// system, from its device number and `self/mountinfo`; for an ext2, ext3
+/// or ext4 mount, the counters of `fs/ext4/<device>/fc_info`, which move
+/// only where fast commits are on. While they read 0 it runs up to
+/// `probes` probes and reads them again. What it cannot read or parse
+/// refuses. `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
+/// since its own name files are a probe and fast commits cannot be turned
+/// on by a remount.
+pub(crate) fn root_file_system(
+    sources: &Sources,
+    root: &Path,
+    host: HostOverrides,
+    probes: u32,
+) -> Result<Option<Overridden>, HostGap> {
+    match fast_commits(sources, root, probes) {
+        Ok(()) => Ok(None),
+        Err(gap) if gap.overridden_by(host) => Ok(Some(Overridden::Host(gap))),
+        Err(gap) => Err(gap),
+    }
+}
+
+fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostGap> {
+    let unknown = |what: String| HostGap::Ext4FastCommit {
+        why: format!(
+            "whether the file system of the adapter root {} has ext4 fast commits cannot be \
+             told: {what}",
+            root.display()
+        ),
+    };
+    let meta = fs::metadata(root)
+        .map_err(|e| unknown(format!("{} cannot be looked at: {e}", root.display())))?;
+    let (major, minor) = dev_numbers(meta.dev());
+    let file = sources.proc.join("self/mountinfo");
+    let mountinfo = fs::read_to_string(&file)
+        .map_err(|e| unknown(format!("{} cannot be read: {e}", file.display())))?;
+    // No line names a device number a file system gives its files on its
+    // own (a btrfs subvolume); ext4 reports its block device in `st_dev`
+    // and in mountinfo alike.
+    let Some(kind) = mount_type(&mountinfo, major, minor).map_err(unknown)? else {
+        return Ok(());
+    };
+    if !EXT_TYPES.contains(&kind.as_str()) {
+        return Ok(());
+    }
+    let link = sources.sys.join(format!("dev/block/{major}:{minor}"));
+    let target = fs::read_link(&link)
+        .map_err(|e| unknown(format!("{} cannot be read: {e}", link.display())))?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| unknown(format!("{} reads {}", link.display(), target.display())))?;
+    let info = sources.proc.join("fs/ext4").join(name).join("fc_info");
+    let mut done = 0;
+    loop {
+        let text = fs::read_to_string(&info)
+            .map_err(|e| unknown(format!("{} cannot be read: {e}", info.display())))?;
+        let (commits, ineligible) =
+            fc_counters(&text).map_err(|e| unknown(format!("{}: {e}", info.display())))?;
+        if commits > 0 || ineligible > 0 {
+            return Err(HostGap::Ext4FastCommit {
+                why: format!(
+                    "the adapter root {} is on {kind} with fast commits: {} of device {name} \
+                     reads {commits} commits and {ineligible} ineligible",
+                    root.display(),
+                    info.display()
+                ),
+            });
+        }
+        if done >= probes {
+            return Ok(());
+        }
+        (sources.probe)(root).map_err(|e| {
+            unknown(format!(
+                "the probe write and fdatasync in {} failed: {e}",
+                root.display()
+            ))
+        })?;
+        done += 1;
+    }
+}
+
+/// A device number's major and minor, as glibc's `gnu_dev_major` and
+/// `gnu_dev_minor` split it: the major is bits 8 to 19 and 44 to 63, the
+/// minor bits 0 to 7 and 20 to 43.
+pub(crate) fn dev_numbers(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    // Both are masked to 32 bits.
+    (major as u32, minor as u32)
+}
+
+/// The file system type of the device `<major>:<minor>` in a mountinfo
+/// text: the field after the ` - ` separator of every line whose third
+/// field names the device. `None` when no line does; an error when the
+/// lines disagree or one has no type.
+pub(crate) fn mount_type(
+    mountinfo: &str,
+    major: u32,
+    minor: u32,
+) -> Result<Option<String>, String> {
+    let dev = format!("{major}:{minor}");
+    let mut found: Option<&str> = None;
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ');
+        if fields.nth(2) != Some(dev.as_str()) {
+            continue;
+        }
+        // The root and the mount point start with `/`, and no option or
+        // optional field is `-`, so the first `-` is the separator.
+        let kind = fields
+            .skip_while(|f| *f != "-")
+            .nth(1)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| format!("a mountinfo line of device {dev} has no type: {line:?}"))?;
+        match found {
+            None => found = Some(kind),
+            Some(seen) if seen == kind => {}
+            Some(seen) => {
+                return Err(format!(
+                    "the mountinfo lines of device {dev} name the types {seen} and {kind}"
+                ));
+            }
+        }
+    }
+    Ok(found.map(String::from))
+}
+
+/// The `commits` and `ineligible` counters of an `fc_info` text: exactly
+/// one `<n> commits` and one `<n> ineligible` line each, `<n>` a decimal
+/// `u64` (Linux 6.1 and 7.2 print `%ld`).
+pub(crate) fn fc_counters(text: &str) -> Result<(u64, u64), String> {
+    let count = |key: &str| -> Result<u64, String> {
+        let mut found = None;
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(n), Some(k), None) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
+            };
+            if k != key {
+                continue;
+            }
+            if found.is_some() {
+                return Err(format!("more than one {key} line"));
+            }
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("{key} reads {n:?}, not a decimal count"));
+            }
+            let value = n
+                .parse()
+                .map_err(|_| format!("{key} reads {n:?}, more than a u64"))?;
+            found = Some(value);
+        }
+        found.ok_or_else(|| format!("no {key} line"))
+    };
+    Ok((count("commits")?, count("ineligible")?))
 }
 
 fn nsdelegate(proc: &Path) -> Result<(), HostGap> {
