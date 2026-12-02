@@ -2066,7 +2066,9 @@ code.
   kill with probability 1 % or less (R-S6). Since #142 the host pin
   judges wiring and liveness only (own file read in at least 5 of 20
   slots, the parent's in at most 5, a stall bound of 3 s, since #178
-  judged on the largest gap less the keeper thread's run delay); the
+  judged on the largest gap less the keeper thread's run delay inside
+  that gap, read after every slot, or on the plain gap where it was not
+  measured); the
   cadence (reads per period, late reads, longest gap) is pinned by unit
   tests of `run` on a fake clock (the real wait by the quickest of up
   to 200 one-period waits, under 1.5 periods), because under
@@ -2080,7 +2082,8 @@ code.
   per 5 ms; a witness that did not tick in the loop is the verdict
   `NoWitness`, before `KeeperIdle`, and is retried like `NotBuffered`.
   Since #178 a wait for that read that its 120 s cap ends before 200
-  ticks is `NoWitness` too, not `KeeperStalled`.
+  ticks makes a run that would otherwise be `Held` `NoWitness` too, not
+  `KeeperStalled`; a run already judged by the loop keeps that verdict.
 - **MK-P's result and the decision on it.** MK1 failed all three
   buffered tests with `OomKilled` on both CI legs (run 44756507651). MK-P
   (run 44756978618) failed `keeper_reads_its_own_sandbox` and

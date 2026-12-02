@@ -1743,15 +1743,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-sys` host tests (#178): three bounds no longer fail on a host
   that starves one thread for minutes. `keeper_reads_its_own_sandbox`
   judges its 3 s stall bound on the keeper's largest gap less the keeper
-  thread's run delay (and the creating thread's during `create`), read
-  from `schedstat`; the buffered writer's 120 s hang bound is its own time,
-  wall time less its most delayed thread's run delay (`support::wait_own`);
-  a wait for the keeper's next read that its 120 s cap ends before 200
-  witness ticks is inconclusive and retried, not `KeeperStalled`. Where the
-  kernel does not count run delays, the plain clock applies. The harness's
-  setup timeout is the 325 s setup bound of ADR-042 D8 instead of 10 s, so
-  a starved setup is not killed and reaped; that reap has no bound, and
-  ADR-048 says why. The new `wait_own_leaves_out_a_throttled_childs_delay`
+  thread's run delay inside that gap, read from `schedstat` after every
+  slot (the plain gap where that delay was not measured); the buffered
+  writer's 120 s hang bound is its own time, wall time less its most
+  delayed thread's run delay (`support::wait_own`), with a wall-clock
+  ceiling of 10 times the bound; a run that would be `Held` but whose wait
+  for the keeper's next read its 120 s cap ends before 200 witness ticks
+  is inconclusive and retried, not `KeeperStalled`. Where the kernel does
+  not count run delays, the plain clock applies. Every spawn of the
+  integration host tests takes the 325 s setup bound of ADR-042 D8 instead
+  of 10 s (a test pins it), so a starved setup is not killed and reaped;
+  that reap has no bound, and ADR-048 says why. The new `wait_own_leaves_out_a_throttled_childs_delay`
   pins that a throttled child's run delay can be read and counts.
 - `boneli-sys` host tests (#142): `keeper_reads_its_own_sandbox` no
   longer fails on a loaded host. It checks wiring and liveness (each

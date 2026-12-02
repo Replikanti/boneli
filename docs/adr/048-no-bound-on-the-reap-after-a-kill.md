@@ -56,13 +56,25 @@ Either is a leak per occurrence, and either breaks the contract that
 `spawn` states: "in every error case it was reaped". The same holds for
 the anchors.
 
-The host tests keep starved setups off this path instead: since #178 their
-setup timeout (`SETUP_TIMEOUT`) is the setup bound `LinuxSandbox` derives
-from measured setups, 325 s (ADR-042 D8, "Hang bounds"), not 10 s. Over the
-measured starvation (38 ms of CPU in 338 s) the most CPU a setup was
-measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s, below it. A
-real setup hang still fails in 10 s in the unit tests of `src/spawn.rs`
-and `src/anchor.rs`, which keep their own bounds.
+The integration host tests (`tests/boneli_sys_tests`) keep starved setups
+off this path instead: since #178 every spawn there takes the harness's
+setup timeout (`support::SETUP_TIMEOUT`), the setup bound `LinuxSandbox`
+derives from measured setups, 325 s (ADR-042 D8, "Hang bounds"), not 10 s.
+Over the measured starvation (38 ms of CPU in 338 s) the most CPU a setup
+was measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s, below it.
+`concurrent_spawns_from_threads` and the probe behind
+`report_survives_closed_stdio` set their own 10 s until the #184 review;
+the test `every_spawn_takes_the_harness_setup_timeout` now fails on any
+setup timeout in that target other than `SETUP_TIMEOUT`.
+
+The unit host tests in `src/spawn.rs`, `src/anchor.rs` and `src/host.rs`
+keep their bounds on purpose: they are where a setup hang is named within
+10 s, and three of them drive the setup timeout itself (200 ms to 1.5 s:
+`setup_timeout_kills_hung_child`, `hung_stages_time_out`,
+`parent_handlers_never_run_in_the_child`), which a 325 s bound would not
+test. So they keep this flake class: under a starvation like #165's, one
+of them can reach its timeout, kill the child and wait in this reap until
+the job's timeout ends it.
 
 ## Consequences
 
@@ -75,6 +87,9 @@ and `src/anchor.rs`, which keep their own bounds.
 - A real setup hang in an integration host test now costs up to 325 s
   before it fails, where it cost 10 s. CI is red either way; the unit tests
   name such a hang in 10 s.
+- The unit host tests can still hang in this reap on a host that starves
+  them for minutes, as above; their failure then is the job's timeout, with
+  no message from the test.
 
 ## Alternatives considered
 

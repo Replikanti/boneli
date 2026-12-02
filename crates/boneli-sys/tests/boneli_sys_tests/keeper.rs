@@ -25,8 +25,7 @@ use boneli_sys::{
 use crate::support::cgroup::{self, highest_wbytes, highest_wbytes_of};
 use crate::support::rootfs::{Fixture, inside};
 use crate::support::run_delay::{
-    KEEPER_THREAD, KeeperThread, keeper_thread, own_run_delay, own_time, thread_comm, thread_ids,
-    thread_run_delay,
+    KEEPER_THREAD, KeeperThread, keeper_thread, own_time, thread_comm, thread_ids, thread_run_delay,
 };
 use crate::support::{self, dev_null, ids, report, wait_bounded};
 
@@ -141,15 +140,18 @@ impl ReadWatch {
 const READ_SLOTS: usize = 20;
 
 /// Watches `files` for [`READ_SLOTS`] slots of 10 keeper periods each and
-/// returns, per file, in how many slots it was read.
-fn read_slots(files: &[&Path]) -> Vec<usize> {
+/// returns, per file, in how many slots it was read. Calls `look` at the
+/// start and after every slot.
+fn read_slots(files: &[&Path], mut look: impl FnMut()) -> Vec<usize> {
     let w = ReadWatch::new(files);
     let mut slots = vec![0; files.len()];
+    look();
     for _ in 0..READ_SLOTS {
         std::thread::sleep(10 * STATS_KEEPER_PERIOD);
         for (n, read) in slots.iter_mut().zip(w.drain()) {
             *n += usize::from(read);
         }
+        look();
     }
     slots
 }
@@ -168,10 +170,13 @@ const CADENCE_ATTEMPTS: usize = 3;
 /// that (#142).
 ///
 /// Since #178 it is judged on the largest gap less the keeper thread's run
-/// delay and the creating thread's during `create`, where the first gap
-/// starts ([`keeper_delay`]). Own time can only shorten a pause, so the 3 s
-/// stay three times the largest honest wall pause; the pauses of up to
-/// 22.4 s at 100 %/16×2 (#165) were the host's.
+/// delay inside that gap, as far as the looks after every slot measured it
+/// ([`gap_delay`]): a part of it, never more, so a stall that is a sleep
+/// (no run delay) is judged whole however much delay the keeper had
+/// elsewhere. Where the delay inside the gap is not measured (the gap
+/// closed before the window, or the thread is unknown) the plain gap is
+/// judged. The 3 s stay three times the largest honest wall pause; the
+/// pauses of up to 22.4 s at 100 %/16×2 (#165) were the host's.
 const CADENCE_STALL: Duration = Duration::from_secs(3);
 
 /// What one window of `keeper_reads_its_own_sandbox` saw of one keeper:
@@ -208,8 +213,8 @@ fn liveness_failure(
         ))
     } else if own_time(after.max_gap, delay) > CADENCE_STALL {
         Some(format!(
-            "the keeper of sandbox {name} paused {:?} between two reads, with a run delay of {}: \
-             {:?} of its own time, over {CADENCE_STALL:?}",
+            "the keeper of sandbox {name} paused {:?} between two reads, with a run delay of {} \
+             inside that gap: {:?} of its own time, over {CADENCE_STALL:?}",
             after.max_gap,
             delay_text(delay),
             own_time(after.max_gap, delay)
@@ -296,13 +301,115 @@ fn liveness_stall_in_own_time() {
     assert!(m.contains("failed (errno 5)"), "{m}");
 }
 
+/// A look at a keeper `at_ms` into the window whose report shows
+/// `max_gap_ms` and whose thread shows `delay_ms` of run delay; the look
+/// takes 1 ms.
+fn look(at_ms: u64, delay_ms: Option<u64>, max_gap_ms: u64) -> Look {
+    let ms = Duration::from_millis;
+    Look {
+        before_delay: ms(at_ms),
+        delay: delay_ms.map(ms),
+        after_report: ms(at_ms + 1),
+        report: KeeperReport {
+            reads: at_ms,
+            max_gap: ms(max_gap_ms),
+            ..KeeperReport::default()
+        },
+    }
+}
+
 #[test]
-fn keeper_delay_adds_the_creators() {
-    let s = Duration::from_secs;
-    assert_eq!(keeper_delay(Some(s(1)), Some(s(2))), Some(s(3)));
-    assert_eq!(keeper_delay(Some(s(1)), None), Some(s(1)));
-    assert_eq!(keeper_delay(None, Some(s(2))), None);
-    assert_eq!(keeper_delay(None, None), None);
+fn stall_delay_is_the_gaps_own() {
+    let ms = Duration::from_millis;
+    // #184 review, run 1: 2.56 s of run delay spread over the keeper's
+    // reads in the first second, then a real stall of 5.5 s, a sleep, which
+    // adds no run delay. Only the delay inside the gap counts: none, so the
+    // 5.5 s stall fails. The keeper's whole-life delay would have let it
+    // pass at 5.5 - 2.56 = 2.94 s.
+    let mut looks: Vec<Look> = (0..=20).map(|i| look(i * 50, Some(i * 128), 10)).collect();
+    looks.extend((21..=130).map(|i| look(i * 50, Some(2_560), 10)));
+    looks.push(look(6_551, Some(2_560), 5_500));
+    let gap = looks.last().expect("a look").report;
+    let delay = gap_delay(&looks);
+    assert_eq!(delay, Some(Duration::ZERO));
+    let before = KeeperReport::default();
+    let m = liveness_failure("a", READ_SLOTS, before, gap, delay).expect("a 5.5 s stall");
+    assert!(m.contains("paused 5.5s"), "{m}");
+    assert!(liveness_failure("a", READ_SLOTS, before, gap, Some(ms(2_560))).is_none());
+    // A pause the host made: 19.6 s of the 22.4 s gap were run delay. The
+    // looks inside it read all of that but what fell between the gap's ends
+    // and the nearest look inside it: a part, never more. The own gap left,
+    // under 3 s, passes.
+    let host = |inside: u64| {
+        let mut looks = vec![look(0, Some(100), 10), look(50, Some(100), 10)];
+        looks.extend((2..=449).map(|i| look(i * 50, Some(100 + (i - 1) * inside / 448), 10)));
+        looks.push(look(22_451, Some(100 + inside), 22_400));
+        looks
+    };
+    let looks = host(19_600);
+    let gap = looks.last().expect("a look").report;
+    let delay = gap_delay(&looks).expect("measured");
+    assert!(delay <= ms(19_600), "{delay:?}");
+    assert!(delay >= ms(19_500), "{delay:?}");
+    assert_eq!(
+        liveness_failure("a", READ_SLOTS, before, gap, Some(delay)),
+        None
+    );
+}
+
+#[test]
+fn stall_delay_falls_back_to_the_plain_gap() {
+    // The largest gap closed before the first look: nothing measured it.
+    let looks = [look(0, Some(0), 900), look(50, Some(30), 900)];
+    assert_eq!(gap_delay(&looks), None);
+    // The keeper's thread unknown at either end of the looks inside.
+    let looks = [
+        look(0, Some(0), 10),
+        look(200, None, 10),
+        look(300, Some(100), 10),
+        look(4_000, Some(3_000), 3_900),
+    ];
+    assert_eq!(gap_delay(&looks), None);
+    let looks = [
+        look(0, Some(0), 10),
+        look(200, Some(100), 10),
+        look(300, None, 10),
+        look(4_000, Some(3_000), 3_900),
+    ];
+    assert_eq!(gap_delay(&looks), None);
+    // No look inside the gap: the 3.9 s gap ended by 4,001 ms, so it began
+    // at 101 ms or later, after both earlier looks.
+    let looks = [
+        look(0, Some(0), 10),
+        look(50, Some(40), 10),
+        look(4_000, Some(3_000), 3_900),
+    ];
+    assert_eq!(gap_delay(&looks), None);
+    // No look at all, and one only.
+    assert_eq!(gap_delay(&[]), None);
+    assert_eq!(gap_delay(&[look(0, Some(9), 10)]), None);
+    // A look before the gap began does not count: delay before the gap is
+    // not the gap's. The gap of 3.9 s ended by 4,001 ms, so it began at
+    // 101 ms or later; the look at 50 ms is before that, the one at 2,000
+    // ms inside.
+    let looks = [
+        look(0, Some(0), 10),
+        look(50, Some(1_000), 10),
+        look(2_000, Some(1_500), 10),
+        look(3_000, Some(2_000), 10),
+        look(4_000, Some(3_000), 3_900),
+    ];
+    assert_eq!(gap_delay(&looks), Some(Duration::from_millis(500)));
+    // The gap grew in an earlier look and then stayed: that look decides,
+    // not the delay after it (1.0 s here).
+    let looks = [
+        look(0, Some(0), 10),
+        look(1_200, Some(100), 10),
+        look(1_500, Some(300), 10),
+        look(2_000, Some(900), 900),
+        look(3_000, Some(1_900), 900),
+    ];
+    assert_eq!(gap_delay(&looks), Some(Duration::from_millis(200)));
 }
 
 #[test]
@@ -341,12 +448,43 @@ fn a_keeper_that_read_has_its_thread() {
     );
 }
 
-/// The run delay subtracted from a keeper's largest gap: its own thread's
-/// plus the creating thread's during `create`, where the first gap starts
-/// (the synchronous first read). With the creator unknown, the keeper's
-/// alone; with the keeper unknown, none (the plain clock).
-fn keeper_delay(keeper: Option<Duration>, creator: Option<Duration>) -> Option<Duration> {
-    keeper.map(|k| k + creator.unwrap_or_default())
+/// One look at a keeper during a window of `keeper_reads_its_own_sandbox`:
+/// its thread's run delay, then its report, with the times around them,
+/// counted from the window's start.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// Just before the run delay was read.
+    before_delay: Duration,
+    /// The keeper thread's run delay; `None` where it is unknown.
+    delay: Option<Duration>,
+    /// Just after the report was read.
+    after_report: Duration,
+    report: KeeperReport,
+}
+
+/// The run delay of the keeper's thread inside its largest gap, as far as
+/// `looks` measured it, for [`liveness_failure`]; `None` where they did not
+/// (the plain gap is judged then).
+///
+/// The largest gap first shows in look `i`, so it ended after look `i - 1`
+/// read its report, which is after that look read the delay, and no later
+/// than look `i`'s report: it began at `after_report[i] - gap` or earlier.
+/// So the delay read by the first look `j` that began at or after that
+/// time, up to the delay read by look `i - 1`, lies inside the gap. That
+/// is a part of the gap's run delay, never more, so the own gap judged is
+/// never shorter than the true one. A gap that closed before the first
+/// look, one with no look inside it, or a delay unknown at either end is
+/// not measured.
+fn gap_delay(looks: &[Look]) -> Option<Duration> {
+    let gap = looks.last()?.report.max_gap;
+    let i = looks
+        .windows(2)
+        .rposition(|w| w[0].report.max_gap < gap && w[1].report.max_gap == gap)?
+        + 1;
+    let began_by = looks[i].after_report.checked_sub(gap).unwrap_or_default();
+    let j = looks[..i].iter().position(|l| l.before_delay >= began_by)?;
+    let (from, to) = (looks[j].delay?, looks[i - 1].delay?);
+    Some(to.saturating_sub(from))
 }
 
 /// A run delay for a message; `none` when unknown (the plain clock).
@@ -368,59 +506,69 @@ fn missing_keeper(
         .then(|| format!("no new thread named {KEEPER_THREAD} after creating sandbox {name}"))
 }
 
-/// The threads and the creating thread's run delay around one
-/// `cgroup::sandbox`: what [`Created::delay`] needs to find its keeper.
-struct Created {
+/// One keeper followed through a window: the threads of this process
+/// before and after its `cgroup::sandbox`, its thread once found by name,
+/// and the looks at it ([`Look`]).
+struct Follow {
     before: BTreeSet<i32>,
     after: BTreeSet<i32>,
-    /// The creating thread's run delay during `create`.
-    creator: Option<Duration>,
+    thread: KeeperThread,
+    looks: Vec<Look>,
 }
 
-/// A sandbox cgroup, and what [`Created`] saw around its creation.
-fn created() -> (Cgroup, Created) {
-    let (before, creator_before) = (thread_ids("self"), own_run_delay());
+/// A sandbox cgroup, and its keeper to follow.
+fn created() -> (Cgroup, Follow) {
+    let before = thread_ids("self");
     let cg = cgroup::sandbox("keeper-own");
-    let (after, creator_after) = (thread_ids("self"), own_run_delay());
-    let creator = creator_before
-        .zip(creator_after)
-        .map(|(b, a)| a.saturating_sub(b));
-    (
-        cg,
-        Created {
-            before,
-            after,
-            creator,
-        },
-    )
+    let follow = Follow {
+        before,
+        after: thread_ids("self"),
+        thread: KeeperThread::NotFound,
+        looks: Vec::new(),
+    };
+    (cg, follow)
 }
 
-impl Created {
-    /// The run delay [`liveness_failure`] subtracts from this keeper's
-    /// largest gap, and what the report line says about its thread. No
-    /// keeper thread although it read fails the test ([`missing_keeper`]);
-    /// two or more give the plain clock.
-    fn delay(
-        &self,
-        name: &str,
-        before: KeeperReport,
-        after: KeeperReport,
-    ) -> (Option<Duration>, String) {
-        let thread = keeper_thread(&self.before, &self.after, |tid| thread_comm("self", tid));
-        if let Some(m) = missing_keeper(name, thread, before, after) {
+impl Follow {
+    /// Reads the keeper thread's run delay, then `cg`'s report. The thread
+    /// is looked for by name until found: a new thread names itself when it
+    /// first runs, which a starved host can hold back.
+    fn look(&mut self, cg: &Cgroup, start: Instant) {
+        if !matches!(self.thread, KeeperThread::Found(_)) {
+            self.thread = keeper_thread(&self.before, &self.after, |tid| thread_comm("self", tid));
+        }
+        let before_delay = start.elapsed();
+        let delay = match self.thread {
+            KeeperThread::Found(tid) => thread_run_delay("self", tid),
+            _ => None,
+        };
+        let report = cg.stats_keeper();
+        self.looks.push(Look {
+            before_delay,
+            delay,
+            after_report: start.elapsed(),
+            report,
+        });
+    }
+
+    /// The last look's report, the run delay inside the keeper's largest
+    /// gap ([`gap_delay`]) and what the report line says about the thread.
+    /// No keeper thread although it read fails the test
+    /// ([`missing_keeper`]); two or more give the plain clock.
+    fn judged(&self, name: &str, before: KeeperReport) -> (KeeperReport, Option<Duration>, String) {
+        let after = self.looks.last().expect("a look at the keeper").report;
+        if let Some(m) = missing_keeper(name, self.thread, before, after) {
             panic!("{m}");
         }
-        match thread {
-            KeeperThread::Found(tid) => (
-                keeper_delay(thread_run_delay("self", tid), self.creator),
-                format!("keeper thread {tid}, creator {}", delay_text(self.creator)),
-            ),
-            KeeperThread::Ambiguous(n) => (
-                None,
-                format!("{n} new {KEEPER_THREAD} threads, so the plain clock"),
-            ),
-            KeeperThread::NotFound => (None, "no keeper thread".to_string()),
-        }
+        let delay = gap_delay(&self.looks);
+        let text = match self.thread {
+            KeeperThread::Found(tid) => format!("keeper thread {tid}, {} looks", self.looks.len()),
+            KeeperThread::Ambiguous(n) => {
+                format!("{n} new {KEEPER_THREAD} threads, so the plain clock")
+            }
+            KeeperThread::NotFound => "no keeper thread".to_string(),
+        };
+        (after, delay, text)
     }
 }
 
@@ -444,8 +592,8 @@ fn keeper_reads_its_own_sandbox() {
     let parent_before = descriptors_of(&parent_stat);
     let mut failures = Vec::new();
     for attempt in 1..=CADENCE_ATTEMPTS {
-        let (a, a_new) = created();
-        let (b, b_new) = created();
+        let (a, mut a_keeper) = created();
+        let (b, mut b_keeper) = created();
         let a_stat = a.path().join("memory.stat");
         let b_stat = b.path().join("memory.stat");
         assert_eq!(descriptors_of(&a_stat), 1, "{}", a_stat.display());
@@ -461,18 +609,22 @@ fn keeper_reads_its_own_sandbox() {
         // in this test reads it; a host's monitor may, about once a
         // second; a keeper that reads it every period fills every slot).
         let (a0, b0) = (a.stats_keeper(), b.stats_keeper());
+        // The keepers' thread delays and reports are looked at after every
+        // slot, so the delay inside each largest gap can be told apart from
+        // the rest ([`gap_delay`]).
         let start = Instant::now();
-        let slots = read_slots(&[&a_stat, &b_stat, &parent_stat]);
+        let slots = read_slots(&[&a_stat, &b_stat, &parent_stat], || {
+            a_keeper.look(&a, start);
+            b_keeper.look(&b, start);
+        });
         let window = start.elapsed();
-        let (a1, b1) = (a.stats_keeper(), b.stats_keeper());
-        // After the reports, so every gap a report holds ended before its
-        // delay was read.
-        let (a_delay, a_thread) = a_new.delay("a", a0, a1);
-        let (b_delay, b_thread) = b_new.delay("b", b0, b1);
+        let (a1, a_delay, a_thread) = a_keeper.judged("a", a0);
+        let (b1, b_delay, b_thread) = b_keeper.judged("b", b0);
         report(&format!(
             "keeper_reads_its_own_sandbox: attempt {attempt}, slots of {:?} with a read, of \
              {READ_SLOTS}: sandbox a {}, sandbox b {}, parent {}; window {window:?}, reads a {} \
-             b {}, late a {} b {}; run delay a {} ({a_thread}), b {} ({b_thread}); {a1:?} {b1:?}",
+             b {}, late a {} b {}; run delay in the largest gap a {} ({a_thread}), b {} \
+             ({b_thread}); {a1:?} {b1:?}",
             10 * STATS_KEEPER_PERIOD,
             slots[0],
             slots[1],

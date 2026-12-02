@@ -52,11 +52,6 @@ pub fn thread_comm(proc: &str, tid: i32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{proc}/task/{tid}/comm")).ok()
 }
 
-/// The calling thread's run delay so far.
-pub fn own_run_delay() -> Option<Duration> {
-    parse_run_delay(&std::fs::read_to_string("/proc/thread-self/schedstat").ok()?)
-}
-
 /// The run delay a thread added since `base`, its reading at the start:
 /// `now` when there is no base or `now` is below it, because then the tid
 /// was reused, and a new thread starts at 0.

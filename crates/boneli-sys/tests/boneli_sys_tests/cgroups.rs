@@ -522,7 +522,8 @@ const KEEPER_FLOOR: u64 = 64 << 20;
 /// idle host, where own time is about wall time). In wall time a starved
 /// host stretched its loop to 88 s and the run past 120 s at 100 %/16×2
 /// (#165, #178); own time leaves out what the writer spent waiting for a
-/// CPU, so the same run finishes.
+/// CPU, so the same run finishes. A hang still ends at the wall-clock
+/// ceiling of 10 times this, 20 min ([`support::own_wait_ceiling`]).
 const IO_BUF_HANG: Duration = Duration::from_secs(120);
 
 /// Cap of the wait for the keeper's next read after the writer's end
@@ -1067,8 +1068,8 @@ enum BufferedHold {
     OffDevice,
     /// The host starved the witness, an inconclusive run
     /// ([`buffered_inconclusive`]): it did not tick once during the loop,
-    /// so nothing says how often the keeper could have read; or, with no
-    /// OOM kill and a writer that did not fail, it ticked fewer than
+    /// so nothing says how often the keeper could have read; or, in a run
+    /// that would otherwise be [`BufferedHold::Held`], it ticked fewer than
     /// [`KEEPER_RESUME_TICKS`] times before the wait for the keeper's next
     /// read reached its cap ([`resume_unjudged`]), so nothing says whether
     /// the keeper stopped (#178).
@@ -1198,9 +1199,6 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
     else {
         return BufferedHold::WriterFailed;
     };
-    if resume_unjudged(f) {
-        return BufferedHold::NoWitness;
-    }
     let (done, need) = keeper_reads(f);
     if f.loop_file_dirty.saturating_add(f.loop_file_writeback) == 0 || f.loop_wbytes >= f.setup.size
     {
@@ -1211,6 +1209,10 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
         BufferedHold::NoWitness
     } else if done < need {
         BufferedHold::KeeperIdle
+    } else if resume_unjudged(f) {
+        // Only a run that would be Held: the wait says nothing about the
+        // loop's reads or the bytes on the disk.
+        BufferedHold::NoWitness
     } else {
         BufferedHold::Held
     }
@@ -1344,12 +1346,16 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
              the most, under the {} bytes written",
             f.wbytes, f.setup.size
         ),
-        BufferedHold::NoWitness if resume_unjudged(f) => format!(
-            "the witness thread ticked {} of {KEEPER_RESUME_TICKS} times before the wait for the \
+        BufferedHold::NoWitness
+            if f.witness_loop.unwrap_or_default().ticks > 0 && resume_unjudged(f) =>
+        {
+            format!(
+                "the witness thread ticked {} of {KEEPER_RESUME_TICKS} times before the wait for the \
              keeper's next read ended at its cap of {KEEPER_RESUME_CAP:?}, so the run does not \
              show whether the statistics keeper stopped",
-            f.resume.ticks
-        ),
+                f.resume.ticks
+            )
+        }
         BufferedHold::NoWitness => format!(
             "the witness thread did not tick during the loop's {} ms, so the run does not show \
              how often the statistics keeper could have read",
@@ -1630,12 +1636,39 @@ fn buffered_verdicts() {
     g.status = ExitStatus::Exited(1);
     g.resume = unjudged(&g);
     assert_eq!(buffered_verdict(&g), BufferedHold::WriterFailed);
-    // Otherwise it is NoWitness, before NotBuffered and the rest.
+    // A run that would be Held is NoWitness instead.
     g.status = ExitStatus::Exited(0);
     assert_eq!(buffered_verdict(&g), BufferedHold::NoWitness);
+    // The loop's verdicts come first (#184 review, run 1): the resume wait
+    // says only whether the keeper stopped after the run, nothing about the
+    // loop's reads or the bytes on the disk. A keeper that read 149 times
+    // where 1,500 witness ticks ask for 150 is idle, capped wait or not;
+    // and so is a run whose bytes reached no disk off the device.
+    let mut idle = with(7500, 149, Some(ticks(1500)));
+    assert_eq!(buffered_verdict(&idle), BufferedHold::KeeperIdle);
+    idle.resume = unjudged(&idle);
+    assert!(resume_unjudged(&idle));
+    assert_eq!(buffered_verdict(&idle), BufferedHold::KeeperIdle);
+    let mut off = f(Some(14_600));
+    off.wbytes = IO_BUF_SIZE - 1;
+    off.resume = unjudged(&off);
+    assert_eq!(buffered_verdict(&off), BufferedHold::OffDevice);
+    // The inconclusive ones stay inconclusive, under their own name.
+    let mut g = f(Some(14_600));
+    g.resume = unjudged(&g);
     g.loop_file_dirty = 0;
     g.loop_file_writeback = 0;
+    assert_eq!(buffered_verdict(&g), BufferedHold::NotBuffered);
+    let mut g = f(Some(14_600));
+    g.resume = unjudged(&g);
+    g.witness_loop = Some(ticks(0));
     assert_eq!(buffered_verdict(&g), BufferedHold::NoWitness);
+    assert!(
+        buffered_failure(BufferedHold::NoWitness, &g)
+            .starts_with("the witness thread did not tick during the loop's 14600 ms"),
+        "{}",
+        buffered_failure(BufferedHold::NoWitness, &g)
+    );
 }
 
 /// The wait after the run that its cap ended at tick 7, with no read.
