@@ -2063,16 +2063,16 @@
    "title": "boneli-sys: gate the test-only FIEMAP helper and skip its test where delayed allocation is absent",
    "epic": null,
    "order": 80,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "62d6804c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 183,
    "note": "",
-   "updated_at": "2026-12-02T16:55:50+00:00",
+   "updated_at": "2026-12-02T19:42:10+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2137,14 +2137,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T00:00:49+00:00",
-   "issue": 166,
-   "from": "pr-review",
-   "to": "done",
-   "by": "5508e62c",
-   "note": null
-  },
   {
    "at": "2026-12-02T00:00:52+00:00",
    "issue": 175,
@@ -2536,6 +2528,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-02T19:42:10+00:00",
+   "issue": 180,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "62d6804c",
+   "note": null
   }
  ],
  "open": [
@@ -2565,7 +2565,7 @@
   182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T17:31:50+00:00",
+ "updated_at": "2026-12-02T19:42:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
