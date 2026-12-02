@@ -31,7 +31,11 @@ pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 /// sandbox's cgroup: a quota that leaves it less CPU than it needs stretches
 /// it by its CPU debt, and with it every `spawn` whose report pipe the child
 /// was cloned with. A test that wants such a quota lowers `cpu.max` after
-/// `spawn` (#151).
+/// `spawn` (#151). The exception is `cpu_limit_throttles`: it protects the
+/// write of `cpu.max` by `Cgroup::create`, so its quota is in force during
+/// the setup; it has a longer setup timeout and excludes the other spawns of
+/// its test binary ([`exclusive`]), so no other report pipe waits for it
+/// (#165).
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Writes one line to the test's stderr directly. libtest captures the

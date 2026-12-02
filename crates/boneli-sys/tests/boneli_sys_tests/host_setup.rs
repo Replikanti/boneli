@@ -120,6 +120,11 @@ impl Harness {
     /// Runs the block with `TARGET_DIR` set to `target` (unset for None),
     /// from the harness directory.
     fn run(&self, target: Option<&OsStr>) -> Run {
+        self.run_with(target, &[])
+    }
+
+    /// [`Harness::run`] with more variables set.
+    fn run_with(&self, target: Option<&OsStr>, vars: &[(&str, &OsStr)]) -> Run {
         let log = TempDir::new("host-setup-log");
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut full = OsString::from(&self.fakebin);
@@ -135,9 +140,14 @@ impl Harness {
             .env("FAKE_SUDO_DIR", log.path())
             .env_remove("TARGET_DIR")
             .env_remove("ENABLE_LINGER")
-            .env_remove("RUN_USER");
+            .env_remove("RUN_USER")
+            .env_remove("MODPROBE_INSTALL")
+            .env_remove("MODULES_DIR");
         if let Some(t) = target {
             cmd.env("TARGET_DIR", t);
+        }
+        for (k, v) in vars {
+            cmd.env(k, v);
         }
         let out = cmd.output().expect("run the block");
         let mut calls = Vec::new();
@@ -165,7 +175,7 @@ impl Harness {
 
 fn golden_profile(target: &Path) -> String {
     format!(
-        "abi <abi/4.0>,\ninclude <tunables/global>\nprofile boneli-sys-tests {}/*/{{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out}}/boneli_{{sys,sys_tests,oci,oci_tests,sandbox_linux}}-[0-9a-f]* flags=(unconfined) {{\n  userns,\n}}\n",
+        "abi <abi/4.0>,\ninclude <tunables/global>\nprofile boneli-sys-tests {}/*/{{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out}}/boneli_{{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox}}-[0-9a-f]* flags=(unconfined) {{\n  userns,\n}}\n",
         target.display()
     )
 }
@@ -290,4 +300,82 @@ fn block_waits_for_the_user_manager() {
             "the block names a D-Bus socket path: {line}"
         );
     }
+}
+
+/// Step 4 (`MODPROBE_INSTALL=1`, ADR-042 D9): an `install` line for every
+/// module a `net-cls-*`, `binfmt-*` or `cls-*` alias names or whose name in
+/// `modules.dep` starts with `cls_` or `cls-`, in any directory, with `-` as `_`, sorted and once each; nothing
+/// without the opt-in, nothing for a kernel without a module tree, and no
+/// file at all when the lists cannot be read.
+#[test]
+fn block_keeps_modules_out() {
+    let h = Harness::new();
+    let target = h.base().join("target");
+    std::fs::create_dir_all(&target).expect("mkdir target");
+    let modules = h.base().join("modules");
+    std::fs::create_dir_all(&modules).expect("mkdir modules");
+    std::fs::write(
+        modules.join("modules.alias"),
+        "alias net-cls-u32 cls_u32\nalias net-cls-basic cls_basic\nalias binfmt-0064 binfmt-aout\n\
+         alias fs-binfmt_misc binfmt_misc\nalias net-pf-2-proto-132 sctp\nalias net-cls-u32 cls_u32\n\
+         alias cls-yy yy-driver\nalias clsx-nope nope\n",
+    )
+    .expect("write modules.alias");
+    std::fs::write(
+        modules.join("modules.dep"),
+        "kernel/net/sched/cls_fw.ko.xz: kernel/net/sched/sch_x.ko\nkernel/net/sched/sch_x.ko:\n\
+         updates/net/sched/cls_route.ko:\nupdates/dkms/cls_x.ko.zst:\nkernel/foo/notcls_y.ko:\nupdates/dkms/cls-zz.ko.xz:\n\
+         updates/dkms/cls_qq.v2.ko.xz:\n",
+    )
+    .expect("write modules.dep");
+    let conf = "/etc/modprobe.d/boneli-sandbox.conf";
+    let tee = |run: &Run| {
+        run.calls
+            .iter()
+            .filter(|(argv, _)| argv == &["tee", conf])
+            .map(|(_, stdin)| stdin.clone())
+            .collect::<Vec<_>>()
+    };
+    let off = h.run_with(
+        Some(target.as_os_str()),
+        &[("MODULES_DIR", modules.as_os_str())],
+    );
+    assert!(off.ok, "{}", off.stderr);
+    assert!(tee(&off).is_empty(), "written without the opt-in");
+    let on = OsStr::new("1");
+    let run = h.run_with(
+        Some(target.as_os_str()),
+        &[
+            ("MODPROBE_INSTALL", on),
+            ("MODULES_DIR", modules.as_os_str()),
+        ],
+    );
+    assert!(run.ok, "{}", run.stderr);
+    assert_eq!(
+        tee(&run),
+        [
+            "install binfmt_aout /bin/false\ninstall cls_basic /bin/false\n\
+          install cls_fw /bin/false\ninstall cls_qq /bin/false\ninstall cls_route /bin/false\ninstall cls_u32 /bin/false\n\
+          install cls_x /bin/false\ninstall cls_zz /bin/false\ninstall yy_driver /bin/false\n"
+        ]
+    );
+    // No module tree: nothing to keep out.
+    let none = h.base().join("no-modules");
+    let run = h.run_with(
+        Some(target.as_os_str()),
+        &[("MODPROBE_INSTALL", on), ("MODULES_DIR", none.as_os_str())],
+    );
+    assert!(run.ok, "{}", run.stderr);
+    assert!(tee(&run).is_empty());
+    // A tree without its lists fails before anything is written there.
+    std::fs::remove_file(modules.join("modules.dep")).expect("rm");
+    let run = h.run_with(
+        Some(target.as_os_str()),
+        &[
+            ("MODPROBE_INSTALL", on),
+            ("MODULES_DIR", modules.as_os_str()),
+        ],
+    );
+    assert!(!run.ok, "the block accepted a tree without modules.dep");
+    assert!(tee(&run).is_empty());
 }

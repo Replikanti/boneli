@@ -195,6 +195,57 @@ pub fn read_link(link: BorrowedFd<'_>) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Whether the file system still holds data of the file `file` that it has
+/// not placed on the device: an extent `FS_IOC_FIEMAP` reports as delayed
+/// allocation (`FIEMAP_EXTENT_DELALLOC`). ext4 and btrfs report data that
+/// is only in the page cache this way, until it is written back. Asked
+/// without `FIEMAP_FLAG_SYNC`, so the question writes nothing back. A file
+/// system without FIEMAP (tmpfs: EOPNOTSUPP) fails with [`Error::Sys`] and
+/// the call `ioctl(FS_IOC_FIEMAP)`.
+pub fn delayed_allocation(file: BorrowedFd<'_>) -> Result<bool> {
+    let mut start = 0u64;
+    loop {
+        let mut map = Box::new(ffi::Fiemap {
+            start,
+            length: u64::MAX - start,
+            extent_count: ffi::FIEMAP_EXTENTS as u32,
+            ..ffi::Fiemap::default()
+        });
+        // SAFETY: map is a valid, writable struct fiemap followed by room
+        // for the extent_count extents it announces, alive for the call;
+        // file is open.
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                ffi::FS_IOC_FIEMAP as _,
+                &mut *map as *mut ffi::Fiemap,
+            )
+        };
+        if rc < 0 {
+            return Err(Error::last("ioctl(FS_IOC_FIEMAP)"));
+        }
+        let mapped = (map.mapped_extents as usize).min(ffi::FIEMAP_EXTENTS);
+        let extents = &map.extents[..mapped];
+        if extents
+            .iter()
+            .any(|e| e.flags & ffi::FIEMAP_EXTENT_DELALLOC != 0)
+        {
+            return Ok(true);
+        }
+        match extents.last() {
+            None => return Ok(false),
+            Some(e) if e.flags & ffi::FIEMAP_EXTENT_LAST != 0 => return Ok(false),
+            Some(e) => {
+                let next = e.logical.saturating_add(e.length);
+                if next <= start || next == u64::MAX {
+                    return Ok(false);
+                }
+                start = next;
+            }
+        }
+    }
+}
+
 /// Bytes read per `getdents64`: room for at least 128 entries of the
 /// longest name (255 bytes, 280 bytes a record), so a directory costs one
 /// call per 128 entries at worst.
@@ -311,6 +362,43 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             crate::test_guard::remove_tree(&self.0);
+        }
+    }
+
+    /// A file just written is held as delayed allocation until it is
+    /// written back, and is not after `fsync`; several extents are walked,
+    /// and a file system without FIEMAP is an error. Runs on the target
+    /// directory's file system (ext4 on CI, btrfs on the dev host).
+    #[test]
+    fn delayed_allocation_follows_the_write_back() {
+        use std::io::Write;
+        let s = Scratch::new("fiemap");
+        let empty = std::fs::File::create(s.0.join("empty")).expect("create");
+        assert!(!delayed_allocation(empty.as_fd()).expect("fiemap"));
+        let mut file = std::fs::File::create(s.0.join("data")).expect("create");
+        file.write_all(b"pod name file\n").expect("write");
+        assert!(delayed_allocation(file.as_fd()).expect("fiemap"));
+        file.sync_all().expect("fsync");
+        assert!(!delayed_allocation(file.as_fd()).expect("fiemap"));
+        // A written-back start, then data far behind it: more than one
+        // extent, the last of them delayed.
+        let mut sparse = std::fs::File::create(s.0.join("sparse")).expect("create");
+        sparse.write_all(&[1u8; 8192]).expect("write");
+        sparse.sync_all().expect("fsync");
+        std::io::Seek::seek(&mut sparse, std::io::SeekFrom::Start(64 << 20)).expect("seek");
+        sparse.write_all(&[2u8; 8192]).expect("write");
+        assert!(delayed_allocation(sparse.as_fd()).expect("fiemap"));
+        sparse.sync_all().expect("fsync");
+        assert!(!delayed_allocation(sparse.as_fd()).expect("fiemap"));
+        // /dev/shm is tmpfs, which has no FIEMAP.
+        if let Ok(shm) = std::fs::File::open("/dev/shm") {
+            assert!(matches!(
+                delayed_allocation(shm.as_fd()),
+                Err(Error::Sys {
+                    call: "ioctl(FS_IOC_FIEMAP)",
+                    ..
+                })
+            ));
         }
     }
 

@@ -177,6 +177,16 @@ pub enum Mount {
     },
     /// A writable overlay of one host directory, `nosuid,nodev`; writes go
     /// to `upper`.
+    ///
+    /// Its unmount at the exit of the sandbox's last process syncs the whole
+    /// file system of `upper`, other cgroups' dirty data included, and the
+    /// exiting process closes its descriptors only after that (measured on
+    /// Linux 7.2, #165). Whoever waits for the end of a pipe the sandbox
+    /// holds, or for the sandbox's end, waits for that sync. No sandbox has
+    /// an `io.max` (ADR-046), but other writers on the same file system can
+    /// still make it long: 15 s beside two writers under `io.max` before
+    /// ADR-046, 0.3 to 0.4 s beside 0.6 to 1 GiB of another process's dirty
+    /// data without one (both measured, #165).
     Overlay {
         /// The read-only lower directory.
         lower: PathBuf,

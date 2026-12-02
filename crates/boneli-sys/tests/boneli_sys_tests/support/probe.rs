@@ -835,26 +835,13 @@ fn pids() {
     }
 }
 
-/// `usage_usec` and `nr_throttled` of the sandbox's own `cpu.stat`.
-fn cpu_stat() -> (u64, u64) {
-    let text = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
-        .unwrap_or_else(|e| fail(3, &format!("read cpu.stat: {e}")));
-    let get = |key: &str| -> u64 {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| fail(3, &format!("no {key} in cpu.stat")))
-    };
-    (get("usage_usec"), get("nr_throttled"))
-}
-
 /// The name of `spin`'s threads, at most 15 bytes. A thread takes it as its
 /// first act (it inherits its parent's name at the clone), so a thread of
 /// this name is spinning or about to.
 pub const SPINNER: &str = "boneli-spinner";
 
 /// Spins on `BONELI_PROBE_THREADS` threads for `BONELI_PROBE_MS` of wall
-/// time and prints the cpu.stat deltas over the spin.
+/// time.
 fn spin() {
     // A killed test binary must not leave the spin behind. The parent is
     // the test's thread, which outlives the probe in a run that is not
@@ -869,7 +856,6 @@ fn spin() {
     let threads: usize = input("BONELI_PROBE_THREADS")
         .parse()
         .unwrap_or_else(|_| fail(2, "BONELI_PROBE_THREADS is not a number"));
-    let (usage0, throttled0) = cpu_stat();
     let start = std::time::Instant::now();
     let until = std::time::Duration::from_millis(ms);
     let spinners: Vec<_> = (0..threads)
@@ -889,9 +875,6 @@ fn spin() {
     for s in spinners {
         let _ = s.join();
     }
-    let (usage1, throttled1) = cpu_stat();
-    put("usage_usec", &(usage1 - usage0).to_string());
-    put("nr_throttled", &(throttled1 - throttled0).to_string());
 }
 
 /// How much `io-write` writes at once: 1 MiB.

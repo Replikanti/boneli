@@ -182,3 +182,47 @@ const _: () = assert!(core::mem::offset_of!(FdMessage, fds) == CMSG_LEN_0);
 const _: () = assert!(CMSG_LEN_0 == 16 && CMSG_LEN_1 == 20 && CMSG_SPACE_1 == 24);
 // SAFETY: as above.
 const _: () = assert!(core::mem::size_of::<FdMessage>() == unsafe { libc::CMSG_SPACE(8) } as usize);
+
+/// `FS_IOC_FIEMAP`, `include/uapi/linux/fs.h`: `_IOWR('f', 11, struct
+/// fiemap)`, the header of 32 bytes.
+pub(crate) const FS_IOC_FIEMAP: u32 = 0xC020_660B;
+
+/// `FIEMAP_EXTENT_LAST`, `include/uapi/linux/fiemap.h`: the file's last
+/// extent.
+pub(crate) const FIEMAP_EXTENT_LAST: u32 = 0x1;
+
+/// `FIEMAP_EXTENT_DELALLOC`, `include/uapi/linux/fiemap.h`: data that is
+/// not yet placed on the device (delayed allocation).
+pub(crate) const FIEMAP_EXTENT_DELALLOC: u32 = 0x4;
+
+/// The extents one `FS_IOC_FIEMAP` call of this crate asks for.
+pub(crate) const FIEMAP_EXTENTS: usize = 32;
+
+/// `struct fiemap_extent`, `include/uapi/linux/fiemap.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FiemapExtent {
+    pub logical: u64,
+    pub physical: u64,
+    pub length: u64,
+    pub reserved64: [u64; 2],
+    pub flags: u32,
+    pub reserved: [u32; 3],
+}
+
+/// `struct fiemap` with room for [`FIEMAP_EXTENTS`] extents after its
+/// header, `include/uapi/linux/fiemap.h`.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Fiemap {
+    pub start: u64,
+    pub length: u64,
+    pub flags: u32,
+    pub mapped_extents: u32,
+    pub extent_count: u32,
+    pub reserved: u32,
+    pub extents: [FiemapExtent; FIEMAP_EXTENTS],
+}
+
+const _: () = assert!(core::mem::size_of::<FiemapExtent>() == 56);
+const _: () = assert!(core::mem::offset_of!(Fiemap, extents) == 32);
