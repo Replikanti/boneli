@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use boneli_app::RootfsRef;
@@ -82,6 +83,13 @@ pub struct LinuxSandboxConfig {
     pub rootfs: Box<dyn Rootfs>,
     /// The host requirements the operator overrides.
     pub host: HostOverrides,
+    /// The shim (#9, ADR-050), bound read-only at
+    /// [`SHIM_PATH`](crate::SHIM_PATH) in every container, or `None` for
+    /// pods without it. An absolute path without any symlink to a regular
+    /// file owned by root or the runner's user, writable by its owner at
+    /// most and executable by the runner ([`LinuxSandbox::new`](crate::LinuxSandbox::new)
+    /// checks it).
+    pub shim: Option<PathBuf>,
 }
 
 impl fmt::Debug for LinuxSandboxConfig {
@@ -90,6 +98,7 @@ impl fmt::Debug for LinuxSandboxConfig {
             .field("parent", &self.parent)
             .field("root", &self.root)
             .field("host", &self.host)
+            .field("shim", &self.shim)
             .finish_non_exhaustive()
     }
 }
@@ -147,6 +156,13 @@ pub enum OpenError {
     /// The host preflight refused (ADR-042, D9): every check that does not
     /// hold and has no override set.
     Host(Vec<HostGap>),
+    /// The shim breaks a rule of [`LinuxSandboxConfig::shim`] (ADR-050).
+    Shim {
+        /// The path.
+        path: PathBuf,
+        /// The rule.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for OpenError {
@@ -164,6 +180,9 @@ impl fmt::Display for OpenError {
                  HostOverrides::allow_runner_swap"
             ),
             OpenError::Host(gaps) => f.write_str(&crate::preflight::render(gaps)),
+            OpenError::Shim { path, reason } => {
+                write!(f, "the shim {}: {reason}", path.display())
+            }
         }
     }
 }
@@ -172,7 +191,10 @@ impl StdError for OpenError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             OpenError::Io { source, .. } => Some(source),
-            OpenError::Root { .. } | OpenError::RunnerSwap { .. } | OpenError::Host(_) => None,
+            OpenError::Root { .. }
+            | OpenError::RunnerSwap { .. }
+            | OpenError::Host(_)
+            | OpenError::Shim { .. } => None,
         }
     }
 }
@@ -213,6 +235,65 @@ pub(crate) fn create_root(root: &Path) -> Result<PathBuf, OpenError> {
         });
     }
     Ok(boneli_private_dir::create_new_root(root, &text_rule)?)
+}
+
+/// The owner and mode rule of the shim (ADR-050), for a file owned by
+/// `owner` with `mode` and a runner of uid `runner`: owned by root or the
+/// runner, so no other user can replace what every container executes;
+/// writable by its owner at most; and executable by the runner through
+/// the owner bit when the runner owns it, else the others bit (the
+/// preflight refuses a runner with supplementary groups unless overridden,
+/// ADR-042 D9, so the group bit is not counted on).
+pub(crate) fn shim_owner_and_mode(owner: u32, mode: u32, runner: u32) -> Result<(), &'static str> {
+    if owner != 0 && owner != runner {
+        return Err("must be owned by root or the runner's user");
+    }
+    if mode & 0o022 != 0 {
+        return Err("must not be writable by group or others");
+    }
+    let execute = if owner == runner { 0o100 } else { 0o001 };
+    if mode & execute == 0 {
+        return Err("must be executable by the runner");
+    }
+    Ok(())
+}
+
+/// Checks the shim of a configuration (ADR-050) for a runner of uid
+/// `runner`: an absolute path that is its own resolved path, so no symlink
+/// in it, of a regular file under [`shim_owner_and_mode`].
+pub(crate) fn check_shim(path: &Path, runner: u32) -> Result<(), OpenError> {
+    let refuse = |reason: &'static str| OpenError::Shim {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if !path.is_absolute() {
+        return Err(refuse("must be an absolute path"));
+    }
+    match path.canonicalize() {
+        Ok(real) if real == path => {}
+        Ok(_) => return Err(refuse("must be its resolved path, without any symlink")),
+        Err(_) => return Err(refuse("does not exist or cannot be resolved")),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|source| OpenError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(refuse("must be a regular file"));
+    }
+    shim_owner_and_mode(meta.uid(), meta.mode(), runner).map_err(refuse)
+}
+
+/// The runner's effective uid: the owner of `/proc/self`, as
+/// `boneli-private-dir` reads it (ADR-021, D1).
+pub(crate) fn runner_uid() -> Result<u32, OpenError> {
+    let me = Path::new("/proc/self");
+    fs::metadata(me)
+        .map(|m| m.uid())
+        .map_err(|source| OpenError::Io {
+            path: me.to_path_buf(),
+            source,
+        })
 }
 
 /// The directory of this process's own cgroup, from a `/proc/self/cgroup`
@@ -427,5 +508,88 @@ mod tests {
             require_no_swap(Ok(scratch.0.clone()), over).expect("at 0"),
             None
         );
+    }
+
+    /// The path rules of the shim (ADR-050): an absolute, resolved path of
+    /// a regular file; the owner and mode rules are
+    /// `shim_owner_and_mode`'s, since a test cannot `chown`.
+    #[test]
+    fn shim_path_rules() {
+        let scratch = Scratch::new("shim");
+        let dir = &scratch.0;
+        let me = runner_uid().expect("the runner's uid");
+        let shim = dir.join("shim");
+        fs::write(&shim, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::create_dir(dir.join("real")).expect("mkdir");
+        fs::copy(&shim, dir.join("real/shim")).expect("copy");
+        symlink(dir.join("real"), dir.join("link")).expect("symlink");
+        symlink(&shim, dir.join("last")).expect("symlink");
+        fs::create_dir(dir.join("dir")).expect("mkdir");
+        fs::set_permissions(dir.join("dir"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let refused = [
+            (PathBuf::from("shim"), "absolute"),
+            (PathBuf::from("~/shim"), "absolute"),
+            (dir.join("last"), "resolved"),
+            (dir.join("link/shim"), "resolved"),
+            (dir.join("real/../shim"), "resolved"),
+            (dir.join("dir"), "regular file"),
+            (dir.join("missing"), "does not exist"),
+        ];
+        for (path, rule) in refused {
+            match check_shim(&path, me) {
+                Err(e @ OpenError::Shim { .. }) => {
+                    let text = e.to_string();
+                    assert!(text.contains(rule), "{}: {text}", path.display());
+                }
+                other => panic!("{} was not refused: {other:?}", path.display()),
+            }
+        }
+        check_shim(&shim, me).expect("the runner's own 0755 file");
+        check_shim(&dir.join("real/shim"), me).expect("a resolved path");
+        // The mode as it is on disk decides.
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o775)).expect("chmod");
+        assert!(matches!(check_shim(&shim, me), Err(OpenError::Shim { .. })));
+        // Another runner, for whom the file is neither root's nor its own.
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(matches!(
+            check_shim(&shim, me.wrapping_add(1)),
+            Err(OpenError::Shim { .. })
+        ));
+    }
+
+    #[test]
+    fn shim_owner_and_mode() {
+        const RUNNER: u32 = 1000;
+        let accepted = [
+            (0, 0o755),
+            (0, 0o555),
+            (0, 0o711),
+            (RUNNER, 0o755),
+            (RUNNER, 0o500),
+        ];
+        for (owner, mode) in accepted {
+            assert_eq!(
+                super::shim_owner_and_mode(owner, 0o100_000 | mode, RUNNER),
+                Ok(()),
+                "{owner} {mode:o}"
+            );
+        }
+        let refused = [
+            (1001, 0o755, "owned"),
+            (65534, 0o555, "owned"),
+            (0, 0o644, "executable"),
+            (0, 0o750, "executable"),
+            (RUNNER, 0o644, "executable"),
+            (RUNNER, 0o455, "executable"),
+            (0, 0o775, "writable"),
+            (0, 0o757, "writable"),
+            (RUNNER, 0o777, "writable"),
+        ];
+        for (owner, mode, rule) in refused {
+            let why = super::shim_owner_and_mode(owner, 0o100_000 | mode, RUNNER)
+                .expect_err(&format!("{owner} {mode:o}"));
+            assert!(why.contains(rule), "{owner} {mode:o}: {why}");
+        }
     }
 }

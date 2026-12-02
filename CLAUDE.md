@@ -177,7 +177,10 @@ signals around the receive) are unit tests in
 `src/seccomp/notify.rs`, which re-run the unit-test binary in the
 sandbox; `notification_cost` prints what a denied call costs with and
 without the listener. `Unproven` census entries print with
-their reason outside libtest's capture on every run.
+their reason outside libtest's capture on every run. The tests of
+`boneli_sys::init` (`tests/boneli_sys_tests/init.rs`, ADR-050) need a
+probe of one thread that is PID 1, so their probes run from the test
+binary's `.init_array` before libtest starts, on `BONELI_SYS_PROBE=init-*`.
 
 **The kernel floor** (ADR-045): `.github/workflows/floor.yml` boots Debian
 12's generic cloud image (Linux 6.1) under QEMU with KVM, prepares it with

@@ -226,3 +226,9 @@ pub(crate) struct Fiemap {
 
 const _: () = assert!(core::mem::size_of::<FiemapExtent>() == 56);
 const _: () = assert!(core::mem::offset_of!(Fiemap, extents) == 32);
+
+/// `sizeof(struct signalfd_siginfo)`, `include/uapi/linux/signalfd.h`: a
+/// read of a `signalfd` returns whole records of this size.
+pub(crate) const SIGNALFD_SIGINFO_SIZE: usize = 128;
+
+const _: () = assert!(core::mem::size_of::<libc::signalfd_siginfo>() == SIGNALFD_SIGINFO_SIZE);

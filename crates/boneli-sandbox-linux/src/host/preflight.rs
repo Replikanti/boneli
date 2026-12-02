@@ -228,6 +228,7 @@ fn new_runs_the_preflight() {
                     leases: SharedLeases::default(),
                 }),
                 host,
+                shim: None,
             },
             Ok(own_cgroup()),
             fake.sources(),

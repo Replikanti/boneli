@@ -596,6 +596,7 @@ fn runner_swap_refused_without_override() {
                 allow_runner_swap,
                 ..overrides()
             },
+            shim: None,
         };
         LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")), Sources::host())
     };
@@ -663,6 +664,63 @@ fn tmpfs_modes_inside() {
         );
         assert_eq!(writable, "/dev/shm /tmp /workspace ");
     }
+}
+
+/// The shim (ADR-050) is bound read-only at `/run/boneli/shim` in every
+/// container and runs there; nothing inside changes the host's file: a
+/// scratch copy of `/usr/bin/true` owned by the runner, which a pod's user
+/// 1000 is, so only the read-only bind stands between them.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn the_shim_runs_in_every_container() {
+    use std::os::unix::fs::MetadataExt;
+    let _runs = shared();
+    let host = Host::with_shim("shim", |scratch| {
+        let shim = scratch.path("shim");
+        fs::copy("/usr/bin/true", &shim).expect("copy true");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        shim
+    });
+    let shim = host.scratch.path("shim");
+    let facts = |m: fs::Metadata| {
+        (
+            m.mode(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = facts(fs::metadata(&shim).expect("stat"));
+    let id = host.pod(&two());
+    for container in ["app", "db"] {
+        let ran = host.run(
+            &id,
+            &Command {
+                container: name(container),
+                ..command(crate::SHIM_PATH, &[])
+            },
+        );
+        assert_eq!(ran.status, ExitStatus::Code(0), "{container}: {ran:?}");
+        let refused = host.sh_in(
+            &id,
+            container,
+            "touch /tmp/x; \
+             for step in 'printf x > /run/boneli/shim' 'chmod 0777 /run/boneli/shim' \
+               'touch /run/boneli/shim' 'mv /tmp/x /run/boneli/shim' 'rm -f /run/boneli/shim' \
+               'ln -f /tmp/x /run/boneli/shim'; do \
+               if (eval \"$step\") 2>/dev/null; then echo \"done: $step\"; fi; done; \
+             stat -c '%a %s' /run/boneli/shim",
+        );
+        assert_eq!(refused, format!("755 {}\n", before.1), "{container}");
+    }
+    host.adapter.destroy(&id).expect("destroy");
+    assert_eq!(
+        facts(fs::metadata(&shim).expect("stat")),
+        before,
+        "the host's file"
+    );
 }
 
 /// A disk of this host, as `major:minor`: the first one in `/sys/block`

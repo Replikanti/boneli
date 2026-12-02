@@ -20,8 +20,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use boneli_app::{
-    Broker, Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, PodLimits,
-    SandboxError, SandboxSpec, ServiceRefusals,
+    BROKER_DIR, Broker, Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase,
+    PodLimits, SandboxError, SandboxSpec, ServiceRefusals,
 };
 use boneli_sys::seccomp::Denials;
 use boneli_sys::{
@@ -40,10 +40,16 @@ use crate::tree::{Caps, Workspace};
 /// Where the workspace is in the first container.
 const WORKSPACE: &str = "/workspace";
 
-/// Where a broker's socket is bound (ADR-042, D2).
+/// Where a broker's socket is bound (ADR-042, D2): where the shim
+/// connects to it (ADR-050).
 fn broker_path(broker: &Broker) -> String {
-    format!("/run/boneli/{}.sock", broker.name.as_str())
+    broker.name.socket_inside()
 }
+
+/// Where the shim is bound in every container of a pod whose adapter has
+/// one (ADR-050): next to the broker sockets, which end in `.sock`, so no
+/// broker name can take its place.
+pub const SHIM_PATH: &str = "/run/boneli/shim";
 
 pub(crate) fn failed(detail: String) -> SandboxError {
     SandboxError::Failed { detail }
@@ -200,6 +206,8 @@ pub(crate) struct Builder<'a> {
     pub dir: PathBuf,
     /// The name of the pod's cgroup, which does not exist yet.
     pub cgroup: String,
+    /// The shim bound into every container, if any (ADR-050).
+    pub shim: Option<&'a Path>,
 }
 
 /// Creates a directory of mode `mode`, whatever the umask.
@@ -230,8 +238,9 @@ fn container_dir(pod: &Path, k: usize) -> PathBuf {
 }
 
 /// The generated top layer of a container (D7): the mount points, so a root
-/// needs none of its own, whatever the image has there.
-fn make_top(top: &Path, first: bool, brokers: &[Broker]) -> io::Result<()> {
+/// needs none of its own, whatever the image has there. `shim` says whether
+/// the shim is bound into it (ADR-050).
+fn make_top(top: &Path, first: bool, brokers: &[Broker], shim: bool) -> io::Result<()> {
     make_dir(top, 0o755)?;
     for dir in ["proc", "dev", "tmp", "etc"] {
         make_dir(&top.join(dir), 0o755)?;
@@ -239,16 +248,20 @@ fn make_top(top: &Path, first: bool, brokers: &[Broker]) -> io::Result<()> {
     for file in ["hosts", "hostname", "resolv.conf"] {
         make_file(&top.join("etc").join(file), "")?;
     }
+    let brokers = if first { brokers } else { &[] };
+    if shim || !brokers.is_empty() {
+        make_dir(&top.join("run"), 0o755)?;
+        make_dir(&top.join(BROKER_DIR.trim_start_matches('/')), 0o755)?;
+    }
+    if shim {
+        make_file(&top.join(SHIM_PATH.trim_start_matches('/')), "")?;
+    }
     if !first {
         return Ok(());
     }
     make_dir(&top.join("workspace"), 0o755)?;
-    if !brokers.is_empty() {
-        make_dir(&top.join("run"), 0o755)?;
-        make_dir(&top.join("run/boneli"), 0o755)?;
-        for broker in brokers {
-            make_file(&top.join(broker_path(broker).trim_start_matches('/')), "")?;
-        }
+    for broker in brokers {
+        make_file(&top.join(broker_path(broker).trim_start_matches('/')), "")?;
     }
     Ok(())
 }
@@ -263,6 +276,8 @@ pub(crate) struct ContainerMounts<'a> {
     pub files: &'a Path,
     pub dependencies: &'a [Dependency],
     pub brokers: &'a [Broker],
+    /// The shim's host path, bound into every container (ADR-050).
+    pub shim: Option<&'a Path>,
 }
 
 /// The mounts of one container and how many come before the fill point:
@@ -310,6 +325,9 @@ pub(crate) fn mounts(c: &ContainerMounts<'_>) -> Result<(Vec<Mount>, usize), bon
     };
     for file in ["hosts", "hostname", "resolv.conf"] {
         bind(c.files.join(file), &format!("/etc/{file}"))?;
+    }
+    if let Some(shim) = c.shim {
+        bind(shim.to_path_buf(), SHIM_PATH)?;
     }
     if c.first {
         for dependency in c.dependencies {
@@ -392,7 +410,7 @@ impl Builder<'_> {
             let dir = container_dir(&self.dir, k);
             make_dir(&dir, 0o700).map_err(io)?;
             make_dir(&dir.join("root"), 0o755).map_err(io)?;
-            make_top(&dir.join("top"), k == 0, &spec.brokers).map_err(io)?;
+            make_top(&dir.join("top"), k == 0, &spec.brokers, self.shim.is_some()).map_err(io)?;
         }
         let limits = boneli_sys::Limits {
             memory_max: spec.limits.memory_bytes,
@@ -417,6 +435,7 @@ impl Builder<'_> {
                 files: &dir,
                 dependencies,
                 brokers: &spec.brokers,
+                shim: self.shim,
             })
             .map_err(sys)?;
             let layers = root_layers(layers, dir.join("top"));
@@ -1007,8 +1026,8 @@ mod tests {
     }
 
     /// Every mount list of a pod, of each container, with and without
-    /// dependencies and brokers; the list does not depend on the phase, and
-    /// a verify pod is one without brokers.
+    /// dependencies, brokers and the shim; the list does not depend on the
+    /// phase, and a verify pod is one without brokers.
     fn every_list() -> Vec<(Vec<Mount>, usize)> {
         let dependencies = [dependency("node_modules"), dependency("a/b")];
         let brokers = [broker("sql"), broker("egress")];
@@ -1016,14 +1035,17 @@ mod tests {
         for first in [true, false] {
             for dependencies in [&dependencies[..], &[]] {
                 for brokers in [&brokers[..], &[]] {
-                    let list = mounts(&ContainerMounts {
-                        first,
-                        limits: &limits(),
-                        files: Path::new("/root/pods/1/c0"),
-                        dependencies,
-                        brokers,
-                    });
-                    lists.push(list.expect("a mount list"));
+                    for shim in [Some(Path::new("/opt/boneli/shim")), None] {
+                        let list = mounts(&ContainerMounts {
+                            first,
+                            limits: &limits(),
+                            files: Path::new("/root/pods/1/c0"),
+                            dependencies,
+                            brokers,
+                            shim,
+                        });
+                        lists.push(list.expect("a mount list"));
+                    }
                 }
             }
         }
@@ -1058,10 +1080,10 @@ mod tests {
                 }
             }
         }
-        // Three name files in each of eight lists, two dependencies and two
-        // brokers in two of the first container's four each: the
-        // assertion above saw all of them.
-        assert_eq!(binds, 8 * 3 + 2 * 2 + 2 * 2);
+        // Three name files in each of sixteen lists, the shim in eight of
+        // them, two dependencies and two brokers in four of the first
+        // container's eight each: the assertion above saw all of them.
+        assert_eq!(binds, 16 * 3 + 8 + 4 * 2 + 4 * 2);
     }
 
     #[test]
@@ -1072,6 +1094,7 @@ mod tests {
             files: Path::new("/f"),
             dependencies: &[dependency("a/b")],
             brokers: &[broker("sql")],
+            shim: None,
         })
         .expect("a list");
         let targets = |list: &[Mount]| -> Vec<String> {
@@ -1125,6 +1148,7 @@ mod tests {
             files: Path::new("/f"),
             dependencies: &[dependency("a/b")],
             brokers: &[broker("sql")],
+            shim: None,
         })
         .expect("a list");
         assert_eq!(targets(&other[..fill_at]), ["/tmp", "/proc", "/dev"]);
@@ -1133,6 +1157,78 @@ mod tests {
             targets(&other[fill_at..]),
             ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
         );
+    }
+
+    /// The shim (ADR-050) is bound read-only at `/run/boneli/shim` in every
+    /// container, after the fill point like every bind; a broker named
+    /// `shim` gets `/run/boneli/shim.sock` next to it, and the top layer has
+    /// a mount point for each.
+    #[test]
+    fn the_shim_is_bound_read_only_in_every_container() {
+        assert_eq!(SHIM_PATH, format!("{BROKER_DIR}/shim"));
+        let shim = Path::new("/opt/boneli/shim");
+        let brokers = [broker("shim")];
+        for first in [true, false] {
+            let (list, fill_at) = mounts(&ContainerMounts {
+                first,
+                limits: &limits(),
+                files: Path::new("/f"),
+                dependencies: &[],
+                brokers: &brokers,
+                shim: Some(shim),
+            })
+            .expect("a list");
+            let binds: Vec<(&Path, &str, bool)> = list[fill_at..]
+                .iter()
+                .filter_map(|m| match m {
+                    Mount::Bind {
+                        source,
+                        target,
+                        writable,
+                    } => Some((source.as_path(), target.as_str(), *writable)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                binds.len(),
+                list.len() - fill_at,
+                "only binds after the fill point"
+            );
+            assert!(
+                binds.contains(&(shim, "/run/boneli/shim", false)),
+                "first {first}: {binds:?}"
+            );
+            let socket = (
+                Path::new("/run/brokers/shim"),
+                "/run/boneli/shim.sock",
+                false,
+            );
+            assert_eq!(binds.contains(&socket), first, "first {first}: {binds:?}");
+            assert!(
+                !list[..fill_at]
+                    .iter()
+                    .any(|m| m.target().as_str().starts_with(BROKER_DIR)),
+                "nothing of /run/boneli before the fill point"
+            );
+        }
+        // The mount points, in the first container and in another one.
+        let dir = std::env::current_exe()
+            .expect("current_exe")
+            .parent()
+            .expect("its directory")
+            .join(format!("bslp-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("mkdir");
+        for (k, first) in [(0, true), (1, false)] {
+            let top = dir.join(format!("top{k}"));
+            make_top(&top, first, &brokers, true).expect("a top layer");
+            assert!(top.join("run/boneli/shim").is_file(), "{k}");
+            assert_eq!(top.join("run/boneli/shim.sock").is_file(), first, "{k}");
+            let none = dir.join(format!("none{k}"));
+            make_top(&none, first, &[], false).expect("a top layer");
+            assert!(!none.join("run").exists(), "{k}: no /run without either");
+        }
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]
