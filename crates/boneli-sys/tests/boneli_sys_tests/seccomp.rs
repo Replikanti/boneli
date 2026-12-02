@@ -22,7 +22,7 @@ const KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 /// The numbers the rows name, per architecture (ADR-007 D2 and the huge
 /// page rows), as the ADR's table writes them.
 struct Numbers {
-    deny_eperm: [u32; 10],
+    deny_eperm: [u32; 14],
     clone: u32,
     unshare: u32,
     clone3: u32,
@@ -37,9 +37,12 @@ struct Numbers {
 }
 
 /// x86_64: io_uring_setup/enter/register, bpf, userfaultfd,
-/// perf_event_open, add_key, request_key, keyctl, syslog.
+/// perf_event_open, add_key, request_key, keyctl, syslog, and since
+/// ADR-046 D8 sync, syncfs, quotactl, quotactl_fd.
 const X86_64: Numbers = Numbers {
-    deny_eperm: [425, 426, 427, 321, 323, 298, 248, 249, 250, 103],
+    deny_eperm: [
+        425, 426, 427, 321, 323, 298, 248, 249, 250, 103, 162, 306, 179, 443,
+    ],
     clone: 56,
     unshare: 272,
     clone3: 435,
@@ -55,7 +58,9 @@ const X86_64: Numbers = Numbers {
 
 /// aarch64, in the same order.
 const AARCH64: Numbers = Numbers {
-    deny_eperm: [425, 426, 427, 280, 282, 241, 217, 218, 219, 116],
+    deny_eperm: [
+        425, 426, 427, 280, 282, 241, 217, 218, 219, 116, 81, 267, 60, 443,
+    ],
     clone: 220,
     unshare: 97,
     clone3: 435,
@@ -897,6 +902,169 @@ fn fs_crypto_ioctl_rows() {
     assert_eq!(u64::from(ioc(1, 0x66, 133, 128)), REFUSED[2]);
 }
 
+/// The calls that can run a host file system's sync in the caller
+/// (ADR-046, D8), written out: `sync`, `syncfs`, `quotactl`,
+/// `quotactl_fd`.
+fn fs_sync_numbers(arch: Arch) -> [u32; 4] {
+    match arch {
+        Arch::X86_64 => [162, 306, 179, 443],
+        Arch::Aarch64 => [81, 267, 60, 443],
+    }
+}
+
+/// The calls that flush only what a descriptor or a mapping of the caller
+/// names, which stay allowed: `fsync`, `fdatasync`, `msync`,
+/// `sync_file_range`.
+fn own_sync_numbers(arch: Arch) -> [u32; 4] {
+    match arch {
+        Arch::X86_64 => [74, 75, 26, 277],
+        Arch::Aarch64 => [82, 83, 227, 84],
+    }
+}
+
+#[test]
+fn fs_sync_rows() {
+    // Q_SYNC (0x800001) and Q_GETQUOTA (0x800007) in `quotactl`'s command
+    // word, for user quotas (type 0).
+    const Q_SYNC: u64 = 0x80_0001 << 8;
+    const Q_GETQUOTA: u64 = 0x80_0007 << 8;
+    for arch in Arch::ALL {
+        let prog = program(arch);
+        let audit = arch.audit_arch();
+        let name = arch.name();
+        let table = extract(arch);
+        for (call, nr) in ["sync", "syncfs", "quotactl", "quotactl_fd"]
+            .into_iter()
+            .zip(fs_sync_numbers(arch))
+        {
+            assert_eq!(table.number(call), Some(nr), "{name}: {call}");
+            for args in [
+                [0; 6],
+                // `syncfs(-1)`, as an int and as 64 bits: the row answers
+                // before the kernel looks the descriptor up (EBADF).
+                [0xFFFF_FFFF, 0, 0, 0, 0, 0],
+                [u64::MAX; 6],
+                [3, 1, 2, 3, 4, 5],
+                [Q_SYNC, 0, 0, 0, 0, 0],
+                [3, Q_SYNC, 0, 0, 0, 0],
+                [Q_GETQUOTA, 0x7fff_0000_0000, 1000, 0x7fff_0000_1000, 0, 0],
+                [1 << 32, 1 << 32, 1 << 32, 1 << 32, 1 << 32, 1 << 32],
+            ] {
+                let data = Data {
+                    nr,
+                    arch: audit,
+                    args,
+                };
+                assert_eq!(run(&prog, &data), EPERM, "{name}: {call} {args:x?}");
+            }
+            // The neighbours in the table are other calls.
+            for other in [nr - 1, nr + 1] {
+                if !fs_sync_numbers(arch).contains(&other) {
+                    let want = expected_zeroed(arch, other);
+                    assert_eq!(run(&prog, &Data::call(audit, other)), want, "{name}");
+                }
+            }
+        }
+        for (call, nr) in ["fsync", "fdatasync", "msync", "sync_file_range"]
+            .into_iter()
+            .zip(own_sync_numbers(arch))
+        {
+            assert_eq!(table.number(call), Some(nr), "{name}: {call}");
+            for args in [[0; 6], [3, 0, 4096, 7, 0, 0], [u64::MAX; 6]] {
+                let data = Data {
+                    nr,
+                    arch: audit,
+                    args,
+                };
+                assert_eq!(run(&prog, &data), ALLOW, "{name}: {call} {args:x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fs_sync_ioctl_row() {
+    // `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` (`linux/btrfs.h`), and
+    // `BCH_IOCTL_SUBVOLUME_CREATE`, `_IOW(0xbc, 16, 32 bytes)`
+    // (`fs/bcachefs/bcachefs_ioctl.h`, 6.7 to 6.17).
+    const BTRFS_IOC_SYNC: u64 = 0x9408;
+    const BCH_IOCTL_SUBVOLUME_CREATE: u64 = 0x4020_bc10;
+    for arch in Arch::ALL {
+        let prog = program(arch);
+        let n = numbers(arch);
+        let audit = arch.audit_arch();
+        let name = arch.name();
+        let ioctl = |fd: u64, cmd: u64, arg: u64| {
+            run(
+                &prog,
+                &Data::call(audit, n.ioctl)
+                    .arg(0, fd)
+                    .arg(1, cmd)
+                    .arg(2, arg),
+            )
+        };
+        for cmd in [BTRFS_IOC_SYNC, BCH_IOCTL_SUBVOLUME_CREATE] {
+            for fd in [0, 3, 0xFFFF_FFFF, u64::MAX] {
+                assert_eq!(ioctl(fd, cmd, 0), EPERM, "{name}: {cmd:#x} fd {fd}");
+                assert_eq!(ioctl(fd, cmd, u64::MAX), EPERM, "{name}: {cmd:#x}");
+            }
+            // `cmd` is an unsigned int: the high word is not part of it.
+            for high in [1 << 32, 0xFFFF_FFFF << 32, cmd << 32] {
+                assert_eq!(ioctl(3, high | cmd, 0), EPERM, "{name}: {cmd:#x}");
+                assert_eq!(ioctl(3, high, 0), ALLOW, "{name}");
+            }
+            // The number in another argument selects nothing.
+            assert_eq!(ioctl(cmd, 0, cmd), ALLOW, "{name}: {cmd:#x}");
+        }
+        // The neighbours, the same number with a direction or a size, and
+        // the other btrfs ioctls: BTRFS_IOC_TRANS_START 0x9406 and
+        // BTRFS_IOC_TRANS_END 0x9407 (gone since 4.20), FICLONE
+        // 0x40049409, FICLONERANGE 0x4020940d, BTRFS_IOC_START_SYNC
+        // 0x80089418, BTRFS_IOC_WAIT_SYNC 0x40089416.
+        for cmd in [
+            0x9406,
+            0x9407,
+            0x9409,
+            0x4004_9409,
+            0x4020_940d,
+            0x8008_9418,
+            0x4008_9416,
+            0x4004_9408,
+            0x8004_9408,
+            0xc004_9408,
+            0x0004_9408,
+            0x9508,
+            0x9308,
+            0x08,
+            0x1_9408,
+            // bcachefs: the numbers next to it of the same type and size
+            // (BCH_IOCTL_SUBVOLUME_DESTROY 0x4020bc11 syncs nothing), the
+            // same number with another size or direction, and types 0xbb
+            // and 0xbd.
+            0x4020_bc0f,
+            0x4020_bc11,
+            0x4021_bc10,
+            0x401f_bc10,
+            0x8020_bc10,
+            0xc020_bc10,
+            0x0020_bc10,
+            0x4020_bd10,
+            0x4020_bb10,
+            0x0000_bc10,
+        ] {
+            assert_eq!(ioctl(3, cmd, 0), ALLOW, "{name}: cmd {cmd:#x}");
+        }
+        // The rows before it keep their answers.
+        assert_eq!(ioctl(3, 0x5423, 0), EPERM, "{name}: TIOCSETD");
+        assert_eq!(ioctl(3, 0x89a3, 0), EPERM, "{name}: SIOCBRDELIF");
+        assert_eq!(ioctl(3, 0x4080_6685, 0), EPERM, "{name}: ENABLE_VERITY");
+    }
+    // The library builds the number with the asm-generic encoding.
+    use boneli_sys::seccomp::table::ioc;
+    assert_eq!(u64::from(ioc(0, 0x94, 8, 0)), BTRFS_IOC_SYNC);
+    assert_eq!(u64::from(ioc(1, 0xbc, 16, 32)), BCH_IOCTL_SUBVOLUME_CREATE);
+}
+
 #[test]
 fn program_shape() {
     for arch in Arch::ALL {
@@ -918,7 +1086,7 @@ fn program_shape() {
                 other => panic!("{}: opcode {other:#x} at {at}", arch.name()),
             }
         }
-        // The count ADR-043 D2 records; a change to the rows updates it.
+        // The count ADR-046 D8 records; a change to the rows updates it.
         assert_eq!(
             len,
             PROGRAM_LEN,
@@ -934,8 +1102,9 @@ fn program_shape() {
 }
 
 /// The assembler's instruction count: ADR-007 D2 recorded 88 with five
-/// shared errno returns, ADR-043 D2 records 104 with one per errno row.
-const PROGRAM_LEN: usize = 104;
+/// shared errno returns, ADR-043 D2 104 with one per errno row, ADR-046 D8
+/// 112 with the two file system sync rows.
+const PROGRAM_LEN: usize = 112;
 
 /// The kernel rows (ADR-007, D2): the probe's id for each call and the
 /// result the policy must give inside, an errno or 0 for an allowed call.
@@ -973,6 +1142,22 @@ const KERNEL_ROWS: &[(&str, i32)] = &[
     ("ioctl-fscrypt-add-key", libc::EPERM),
     ("ioctl-fscrypt-set-policy", libc::EPERM),
     ("ioctl-fsverity-enable", libc::EPERM),
+    ("sync", libc::EPERM),
+    ("syncfs", libc::EPERM),
+    ("quotactl", libc::EPERM),
+    ("quotactl-fd", libc::EPERM),
+    ("ioctl-btrfs-sync", libc::EPERM),
+    ("ioctl-bcachefs-subvolume-create", libc::EPERM),
+];
+
+/// The kernel rows of ADR-046 D8, whose baseline the test prints.
+const FS_SYNC_ROWS: [&str; 6] = [
+    "sync",
+    "syncfs",
+    "quotactl",
+    "quotactl-fd",
+    "ioctl-btrfs-sync",
+    "ioctl-bcachefs-subvolume-create",
 ];
 
 /// What one kernel row showed on this host.
@@ -1204,6 +1389,11 @@ fn seccomp_rows() {
             }
             let base = row_value(&baseline, id);
             let got = row_value(&filtered, id);
+            if inside == 0 && FS_SYNC_ROWS.contains(&id) {
+                report(&format!(
+                    "seccomp_rows: {id} without the filter gave errno {base}"
+                ));
+            }
             let outcome = if id == "setsockopt-tls" {
                 tls_row_outcome(tls_ulp, base, got)
             } else {
@@ -1220,6 +1410,40 @@ fn seccomp_rows() {
                 )),
                 Ok(_) => {}
                 Err(e) => failures.push(format!("inside id {inside}: {e}")),
+            }
+        }
+    }
+    // `sync` the program exits 0 although its call is refused: sync(2)
+    // cannot report an error, so no caller looks. What `sync FILE` and
+    // `sync -f` do with theirs is the program's own choice (GNU coreutils
+    // and uutils differ), printed for the record (ADR-046, D8).
+    let nr = Arch::NATIVE.syscalls().sync;
+    let refusal = key(Arch::NATIVE, Row::FsSync, nr, [0; 6]);
+    for inside in [0, 999] {
+        for args in [&[][..], &["/tmp"], &["-f", "/tmp"]] {
+            let out = support::run(
+                std::path::Path::new("/usr/bin/sync"),
+                args,
+                ids(inside, inside),
+                &[],
+            );
+            let recorded: Vec<String> = out
+                .denials
+                .entries()
+                .iter()
+                .filter(|d| d.row == Row::FsSync)
+                .map(|d| d.render(Arch::NATIVE))
+                .collect();
+            let shown = format!(
+                "/usr/bin/sync {args:?} as {inside}: {:?}, {:?}, refused: {recorded:?}",
+                out.status,
+                out.stderr.trim()
+            );
+            report(&format!("seccomp_rows: {shown}"));
+            let exits_0 = out.status == boneli_sys::ExitStatus::Exited(0);
+            let made_the_call = out.denials.entries().iter().any(|d| d.key == refusal);
+            if args.is_empty() && !(exits_0 && made_the_call) {
+                failures.push(shown);
             }
         }
     }
@@ -1240,6 +1464,34 @@ fn seccomp_rows() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What a database does to its own files stays allowed: every flush of a
+/// file, a mapping or a directory of the sandbox's own tmpfs succeeds, and
+/// none of them is recorded.
+#[test]
+#[ignore = "host: user namespaces, cgroup v2 delegation, seccomp filters"]
+fn own_file_sync_allowed() {
+    for inside in [0, 999] {
+        let p = run_probe("own-sync", ids(inside, inside), &[]);
+        p.assert_ok();
+        for call in [
+            "fsync",
+            "fdatasync",
+            "sync_file_range",
+            "msync",
+            "fsync-dir",
+        ] {
+            assert_eq!(p.get(&format!("own:{call}")), "0", "{call}: {}", p.raw);
+        }
+        let recorded: Vec<_> = p
+            .denials
+            .entries()
+            .iter()
+            .filter(|d| d.row != Row::Clone3)
+            .collect();
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
 }
 
 #[test]
@@ -1335,7 +1587,7 @@ fn notifying_program_differs_only_in_errno_returns() {
             assert_eq!(a.k, errno_action(row.errno().expect("an errno row")));
             assert_eq!(b.k, USER_NOTIF, "{}: {at}", arch.name());
         }
-        assert_eq!(differ.len(), 21, "{}", arch.name());
+        assert_eq!(differ.len(), 23, "{}", arch.name());
         // The kill return and both allow returns are the same in both.
         for prog in [pi, ni] {
             let rets = |k: u32| prog.iter().filter(|i| i.code == 0x06 && i.k == k).count();
@@ -1371,7 +1623,7 @@ fn every_errno_row_has_its_own_return() {
             let rows: Vec<Row> = seen.keys().copied().collect();
             assert_eq!(rows, errno_rows(), "{}", arch.name());
             let at: BTreeSet<usize> = seen.values().copied().collect();
-            assert_eq!(at.len(), 21);
+            assert_eq!(at.len(), 23);
             assert_eq!(prog.row_at(insns.len()), None);
             assert_eq!(prog.row_at(usize::MAX), None);
         }
@@ -1401,6 +1653,7 @@ fn allowed_forms(n: &Numbers) -> Vec<(u32, [u64; 6])> {
         (n.shmget, [0, 4096, 0o1666, 0, 0, 0]),
         (n.memfd_create, [0, 1, 0, 0, 0, 0]),
         (n.ioctl, [0, 0x5424, 0, 0, 0, 0]),
+        (n.ioctl, [0, 0x9409, 0, 0, 0, 0]),
         (n.setsockopt, [3, 1, 2, 0, 0, 0]),
         (n.getsockopt, [3, 1, 64, 0, 0, 0]),
     ]
@@ -1621,10 +1874,13 @@ fn key_space_is_bounded() {
         (Row::TcpSignature, 3),
         (Row::Bpfilter, 8),
         (Row::FsCryptoIoctl, 3),
+        (Row::FsSync, 4),
+        (Row::FsSyncIoctl, 2),
     ];
-    // 10 + 41 + 2 + 1 + 43 + 1 + 32 + 520 + 46 + 3 + 1 + 8 + 3 + 1 + 3 + 8.
-    assert_eq!(per_row.iter().map(|(_, n)| n).sum::<usize>(), 723);
-    assert_eq!(KEY_SPACE, 723);
+    // ADR-043's 723 (10 + 41 + 2 + 1 + 43 + 1 + 32 + 520 + 46 + 3 + 1 + 8 +
+    // 3 + 1 + 3 + 8) and ADR-046's 4 + 2.
+    assert_eq!(per_row.iter().map(|(_, n)| n).sum::<usize>(), 729);
+    assert_eq!(KEY_SPACE, 729);
     for arch in Arch::ALL {
         let all = Key::all(arch);
         assert_eq!(all.len(), KEY_SPACE, "{}", arch.name());
@@ -1685,6 +1941,10 @@ fn key_space_is_bounded() {
             0x89a3,
             0xc050_6617,
             0x4080_6685,
+            0x9408,
+            (1 << 32) | 0x9408,
+            0x4020_bc10,
+            0x4020_bc11,
             282,
         ];
         let a2 = [0, 1, 12, 14, 32, 38, 58, 64, 67, 68, 132, 262, 263, 0o4000];
@@ -1730,6 +1990,41 @@ fn key_space_is_bounded() {
             "{}: the sweep denied only {denied}",
             arch.name()
         );
+    }
+    // A call the two sync rows do not deny has no key of theirs.
+    for arch in Arch::ALL {
+        let of = |row: Row, nr: u32, args: [u64; 6]| Key::of(arch, row, &sdata(arch, nr, args));
+        for (call, nr) in ["sync", "syncfs", "quotactl", "quotactl_fd"]
+            .into_iter()
+            .zip(fs_sync_numbers(arch))
+        {
+            let args = [u64::MAX; 6];
+            let key = of(Row::FsSync, nr, args).expect("a key");
+            assert_eq!(key.selector(), Selector::Value(nr), "{call}");
+            assert_eq!(
+                describe_call(arch, Row::FsSync, nr, &args),
+                format!("{call}()")
+            );
+        }
+        for nr in own_sync_numbers(arch) {
+            assert_eq!(of(Row::FsSync, nr, [0; 6]), None, "{}: {nr}", arch.name());
+        }
+        let ioctl = numbers(arch).ioctl;
+        let sync = [3, 0x9408, 0, 0, 0, 0];
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, sync).map(|k| k.selector()),
+            Some(Selector::Value(0x9408))
+        );
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, [3, 0x4020_bc10, 0, 0, 0, 0]).map(|k| k.selector()),
+            Some(Selector::Value(0x4020_bc10))
+        );
+        assert_eq!(
+            of(Row::FsSyncIoctl, ioctl, [3, 0x4020_bc11, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(of(Row::FsSyncIoctl, ioctl, [3, 0x9409, 0, 0, 0, 0]), None);
+        assert_eq!(of(Row::FsSyncIoctl, ioctl + 1, sync), None);
     }
     // The record's memory bound: KEY_SPACE entries of this size.
     let size = std::mem::size_of::<Denial>();
@@ -2063,7 +2358,7 @@ fn decode_sockopt_and_ioctl() {
         None,
         "SOL_SOCKET is allowed"
     );
-    let ioctls: [(u64, &str, Row); 12] = [
+    let ioctls: [(u64, &str, Row); 14] = [
         (0x5423, "TIOCSETD", Row::LineDiscipline),
         (0x8940, "SIOCGIFBR", Row::ModuleIoctl),
         (0x8941, "SIOCSIFBR", Row::ModuleIoctl),
@@ -2080,6 +2375,8 @@ fn decode_sockopt_and_ioctl() {
             Row::FsCryptoIoctl,
         ),
         (0x4080_6685, "FS_IOC_ENABLE_VERITY", Row::FsCryptoIoctl),
+        (0x9408, "BTRFS_IOC_SYNC", Row::FsSyncIoctl),
+        (0x4020_bc10, "BCH_IOCTL_SUBVOLUME_CREATE", Row::FsSyncIoctl),
     ];
     let p = plain(arch);
     for (cmd, name, row) in ioctls {
@@ -2201,7 +2498,7 @@ fn refusal_parts_match_render() {
     let arch = Arch::X86_64;
     let n = &X86_64;
     // (row, nr, syscall, arguments, errno) for the census form of each row.
-    let table: [(Row, u32, &str, &str, &str); 21] = [
+    let table: [(Row, u32, &str, &str, &str); 23] = [
         (Row::Ceiling, 472, "syscall", "nr=472", "ENOSYS"),
         (Row::IoUring, 425, "io_uring_setup", "", "EPERM"),
         (Row::BpfUserfaultfdPerf, 321, "bpf", "", "EPERM"),
@@ -2307,6 +2604,14 @@ fn refusal_parts_match_render() {
             "cmd=FS_IOC_ADD_ENCRYPTION_KEY",
             "EPERM",
         ),
+        (Row::FsSync, 162, "sync", "", "EPERM"),
+        (
+            Row::FsSyncIoctl,
+            n.ioctl,
+            "ioctl",
+            "cmd=BTRFS_IOC_SYNC",
+            "EPERM",
+        ),
     ];
     let p = plain(arch);
     let mut seen = BTreeSet::new();
@@ -2397,7 +2702,7 @@ fn render_one_entry_per_row() {
     let arch = Arch::X86_64;
     let n = &X86_64;
     // (row, nr) for the census form of each errno row.
-    let forms: [(Row, u32); 21] = [
+    let forms: [(Row, u32); 23] = [
         (Row::Ceiling, 472),
         (Row::IoUring, 425),
         (Row::BpfUserfaultfdPerf, 321),
@@ -2419,9 +2724,11 @@ fn render_one_entry_per_row() {
         (Row::TcpSignature, n.setsockopt),
         (Row::Bpfilter, n.getsockopt),
         (Row::FsCryptoIoctl, n.ioctl),
+        (Row::FsSync, 306),
+        (Row::FsSyncIoctl, n.ioctl),
     ];
     let tail = ", first at +1.234s, pid 17, comm \"probe\"";
-    let golden: [&str; 21] = [
+    let golden: [&str; 23] = [
         "syscall(nr=472) -> ENOSYS, row Ceiling, 1 call",
         "io_uring_setup() -> EPERM, row IoUring, 1 call",
         "bpf() -> EPERM, row BpfUserfaultfdPerf, 1 call",
@@ -2443,6 +2750,8 @@ fn render_one_entry_per_row() {
         "setsockopt(level=SOL_TCP, optname=TCP_AO_ADD_KEY) -> ENOPROTOOPT, row TcpSignature, 1 call",
         "getsockopt(level=SOL_IP, optname=BPFILTER_IPT_SO_GET_INFO) -> ENOPROTOOPT, row Bpfilter, 1 call",
         "ioctl(cmd=FS_IOC_ADD_ENCRYPTION_KEY) -> EPERM, row FsCryptoIoctl, 1 call",
+        "syncfs() -> EPERM, row FsSync, 1 call",
+        "ioctl(cmd=BTRFS_IOC_SYNC) -> EPERM, row FsSyncIoctl, 1 call",
     ];
     let p = plain(arch);
     let mut seen = BTreeSet::new();
@@ -2472,7 +2781,7 @@ fn render_one_entry_per_row() {
         assert!(line.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{line}");
         seen.insert(row);
     }
-    assert_eq!(seen.len(), 21);
+    assert_eq!(seen.len(), 23);
     // Unknown pid and comm, a count above 1, a hostile comm.
     let k = key(arch, Row::SocketFamily, n.socket, [40, 1, 0, 0, 0, 0]);
     let mut rec = Record::new();

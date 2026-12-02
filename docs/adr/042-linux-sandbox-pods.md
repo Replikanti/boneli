@@ -1629,8 +1629,9 @@ Refusal { row, syscall, arguments, errno, count: u64,
           pid: Option<u32>, comm: Option<String> }
 ```
 
-one entry per kind of call in the order first seen, at most 723 (ADR-043,
-D6). A kind is the key of ADR-043 (D6): the row and, for a row that covers
+one entry per kind of call in the order first seen, at most 729 (ADR-043,
+D6, with ADR-046 D8's 6). A kind is the key of ADR-043 (D6): the row and,
+for a row that covers
 several, the value it tells them apart by, the syscall's number for
 `NewUserNamespace` or the family for `SocketFamily`. The arguments are not
 part of it: the entry shows the first call's, as it does its errno, pid and

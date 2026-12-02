@@ -612,7 +612,7 @@ pub struct Refusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusals {
     /// One entry per kind, in the order the kinds were first seen; at most
-    /// 723 for the Linux adapter (ADR-043, D6).
+    /// 729 for the Linux adapter (ADR-043, D6; ADR-046, D8).
     pub entries: Vec<Refusal>,
     /// Whether the record holds every refused call. `false` when the
     /// recorder stopped early: the calls stayed refused, and the entries

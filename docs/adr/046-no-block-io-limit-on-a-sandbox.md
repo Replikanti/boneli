@@ -1,13 +1,15 @@
-# ADR-046: No block IO limit on a sandbox
+# ADR-046: No block IO limit on a sandbox, and no host file system sync from one
 
-- Status: proposed (2026-12-01, with part 1 of #162)
+- Status: accepted (2026-12-02, with part 2 of #162)
 - Date: 2026-12-01
 
-Implements part 1 of #162: the runtime sets no `io.max` and refuses to run
-under one. Part 2 of #162 adds the decision on the calls that run a host
-file system's sync in the caller ("D. The CPU quota" below is its evidence)
-and accepts this ADR. Amends ADR-007 D8: the `io` limit, the lift of
-`io.max`, the device mapping and the IO timing tests no longer apply.
+Implements #162. Part 1: the runtime sets no `io.max` and refuses to run
+under one (D1 to D7). Part 2: the sandbox is denied the calls that run a
+host file system's sync in the caller (D8; "D. The CPU quota" and "E" below
+are its evidence). Amends ADR-007 D8: the `io` limit, the lift of `io.max`,
+the device mapping and the IO timing tests no longer apply. Amends ADR-007
+D2 by two rows and four census verdicts, and ADR-043's program length and
+key count (D8).
 
 ## Context
 
@@ -115,7 +117,78 @@ loops in its cgroup while another process dirties metadata:
 
 On 7.2 no effect can be told from the controls. Between 6.1 and 7.2 nothing
 was measured. So removing `io.max` does not by itself close the calls that
-commit in the caller on the floor kernel; that is part 2 of #162.
+commit in the caller on the floor kernel; D8 does.
+
+### E. Every way to sync a host file system
+
+Read in the v7.2 source at planning, unless marked. Not run, except where
+C says so. "Again" marks what this PR read again in v6.1 and v7.2.
+
+**In the caller, on the whole file system: denied by D8.**
+
+- `sync` (again: `ksys_sync` calls `iterate_supers(sync_fs_one_sb)` in the
+  caller) and `syncfs`, whose descriptor may be read-only and may name a
+  directory.
+- `ioctl(BTRFS_IOC_SYNC)` (again: `btrfs_sync_fs`, no capability check, no
+  write access). The other ioctls of `fs/btrfs/ioctl.c` that commit in the
+  caller (again: snapshot, subvolume flags, received subvolume, resize,
+  label, features) need write access to the mount or `CAP_SYS_ADMIN`, and
+  `BTRFS_IOC_START_SYNC` hands the commit to the transaction thread.
+- bcachefs (in mainline from 6.7 to 6.17, so inside the supported range):
+  `ioctl(BCH_IOCTL_SUBVOLUME_CREATE)`, `_IOW(0xbc, 16, struct
+  bch_ioctl_subvolume)` = 0x4020bc10, with `BCH_SUBVOL_SNAPSHOT_CREATE`
+  runs `sync_inodes_sb` of the whole file system in the caller, under
+  `s_umount`, before `user_path_create`, `inode_permission` or any
+  capability check (`bch2_ioctl_subvolume_create`, read in 6.7, 6.12 and
+  6.17, the same number in every release from 6.7 to 6.17; found at the
+  review of this PR). The call fails afterwards, the writeback done. Any
+  descriptor on the file system will do: `bch2_fs_file_ioctl` serves files
+  and directories. `BCH_IOCTL_SUBVOLUME_DESTROY` syncs nothing, the
+  shutdown ioctl needs `CAP_SYS_ADMIN`, and the device ioctls behind
+  `bch2_fs_ioctl` sync nothing.
+- Searched at the review of this PR and found nothing else that syncs a
+  file system in the caller without a capability or write access: the
+  ioctls of xfs, ext4, gfs2, ocfs2, f2fs and FUSE, and btrfs 7.2's
+  `GET_CSUMS`, `SUBVOL_SYNC_WAIT` and `SHUTDOWN` (read in 6.1, 6.12 and
+  7.2).
+- `quotactl(Q_SYNC)` and `quotactl_fd` (again). `check_quotactl_permission`
+  lists `Q_SYNC` among the commands that "do not require any special"
+  privilege, and `quotactl_cmd_write` among those that need no write access.
+  `dquot_quota_sync` calls `sync_fs` and `sync_blockdev` unless the file
+  system's quota files are hidden (`DQUOT_QUOTA_SYS_FILE`); it does not ask
+  whether quotas are on. ext4 without its `quota` feature is one such file
+  system on any kernel with `CONFIG_QUOTA`, because it sets `s_quota_types`
+  for every mount. With no device named, `quota_sync_all` walks all of them.
+  (The plan had "on a file system with quota files", which is too narrow.
+  The census called both calls gated by `CAP_SYS_ADMIN`, which `Q_SYNC` is
+  not.)
+- nilfs2's `NILFS_IOCTL_SYNC` (again) has no capability check either, but
+  only wakes the log writer thread and waits (`nilfs_segctor_sync`), so
+  nothing of the caller's is held; it stays allowed.
+
+**Not the whole file system, or not in the caller: allowed.**
+
+- `fsync`, `fdatasync`: one inode, a host file on a read-only bind
+  included; a database must be able to call them (C has the numbers, D6 the
+  limit). On an overlay without an upper layer neither reaches the lower
+  file.
+- `sync_file_range`, `FIEMAP_FLAG_SYNC`: one inode's data, charged to its
+  owner, no commit.
+- `msync`: a shared mapping of a read-only descriptor loses `VM_SHARED`, so
+  nothing is synced.
+- AIO `IOCB_CMD_FSYNC`: runs in a kernel worker.
+- `close`, `rename`, exit, and the unmounts of the sandbox's tmpfs, its
+  binds (not the file system's last mount) and an overlay without an upper
+  layer: no sync of a host file system.
+- Reclaim: the pod owns no dirty pages of a block device, and swap is 0.
+
+**At exit, with a writable overlay: no row can deny it.** The last unmount
+of `Mount::Overlay` whose `upper` is on a host file system runs
+`sync_filesystem` on all of that file system, in the exiting task, without
+any call (measured on 7.2.10 and btrfs, #165: 0.3 and 0.4 s with no limit
+set). So what this ADR decides holds only while no sandbox mounts one. No
+production code does, and the requirement that no pod does is on #8; the
+host tests of `mounts.rs` do.
 
 ## Decision
 
@@ -309,8 +382,55 @@ blamed the keeper (review of this PR).
   not measured. Neither is `io.low`, which is `blk-throttle` itself on
   kernels built with `CONFIG_BLK_DEV_THROTTLING_LOW` (6.1 has the option;
   not run).
-- The calls of table D on kernels that throttle inside the kernel: part 2
-  of #162.
+- **`fsync` and `fdatasync` stay allowed** (D8). Through a read-only bind
+  they run a host inode's log commit in the caller, and btrfs turns some of
+  them into a full commit (#157: a file in a subvolume made by the same
+  transaction; under a write limit, 3.1 s). What `cpu.max` does to such a
+  call on 6.1 was not measured. On btrfs only an inode that changed since
+  the last commit has anything to write (an old file: 0 bytes, C), and the
+  inodes bound into a pod do not change while it lives, so it takes a file
+  made just before the pod starts, once per file and pod. In ADR-042's pods
+  those are the generated `hosts`, `hostname` and `resolv.conf`, and every
+  node of a sealed dependency layer, up to 200,000 per layer
+  (`DEFAULT_MAX_NODES`), written by `seal` into the runner's store seconds
+  before the next pod binds it, with its data possibly still dirty: one
+  log commit in the caller per node, or one per directory for its new
+  entries, each under the file system's shared log mutex. **Closed by
+  part 7 of #8** (a requirement from this ADR): `seal` ends with a `syncfs`
+  of the layer's file system (`durable` in `boneli-sandbox-linux`'s
+  `sandbox.rs`), and the name files are written back with `fsync` before
+  any container resumes (`write_names`, `pod.rs`), both by the runner,
+  outside every sandbox's cgroup, so an `fsync` from inside finds nothing
+  to commit on btrfs.
+- **ext4 with `fast_commit`** (not the mke2fs default). The sentence above
+  does not hold on ext4: `__ext4_iget` sets `i_sync_tid` and
+  `i_datasync_tid` of an inode read from disk to the running transaction,
+  "as we cannot be sure that the inode … isn't part of the transaction"
+  (v6.1 `fs/ext4/inode.c:4925`, v7.2 `:5463`), so an `fsync` of any bound
+  host file not yet in the cache has a transaction to wait for. Without
+  `fast_commit` that is `jbd2_complete_transaction`, a commit in the jbd2
+  thread, not in the caller (but one a pod can ask for again and again,
+  and on 7.2 `fsync` of a directory is `ext4_force_commit` every time).
+  With `fast_commit`, `ext4_fc_commit` runs the fast commit in the caller:
+  on 6.1 `jbd2_fc_begin_commit` takes `jbd2_journal_lock_updates`, which
+  holds every new handle on the file system until the fast commit ends,
+  and on 7.2 the lock is taken in `ext4_fc_perform_commit` for a shorter
+  part, while `JBD2_FAST_COMMIT_ONGOING` still parks other fast commits and
+  the full commit. Each newly read inode can do it again until the next
+  full commit. Read in v6.1 and v7.2, not run. Planned follow-up: measure
+  it in a VM under `cpu.max` on 6.1 and 7.2, and decide.
+- **f2fs**, `fsync` of a directory, or of a file with more than one link:
+  `need_do_checkpoint` returns `CP_NON_REGULAR` or `CP_HARDLINK`, and
+  `f2fs_sync_file` runs `f2fs_sync_fs`, which with `checkpoint_merge` off
+  (on by default in 6.1 and 7.2) writes the checkpoint in the caller (read,
+  not run).
+- CPU throttling of a task that holds another lock of a host file system
+  (a lookup, a read) on kernels that throttle inside the kernel. D8 denies
+  the calls that were seen to hold one for seconds, not the class.
+- The sync at exit of a writable overlay on a host file system (E): no
+  sandbox may mount one.
+- Ioctls of file systems other than those E names, and file systems
+  outside the kernel tree, were not searched for another such call.
 - Who is charged for a btrfs commit (C) is not known.
 
 ### D7. Vacating retries for a second while the cgroup is busy
@@ -357,10 +477,88 @@ on a fake clock; `vacate_gives_up_on_a_busy_cgroup` pins the bound, the
 error and the moves at each attempt on the host, with a process of another
 PID namespace that cannot be moved.
 
+### D8. No host file system sync in the caller
+
+Two rows of the seccomp policy, both EPERM, and both answered and recorded
+like every errno row (ADR-043):
+
+| Row | Match | Why |
+|---|---|---|
+| `FsSync` | `sync`, `syncfs`, `quotactl`, `quotactl_fd`, every form | D and E. Nothing a pod may need: its own storage is tmpfs, where these calls write nothing, and what it must flush it flushes with `fsync`. The quota calls are denied whole although only `Q_SYNC` syncs: no other command is of use to a pod, which has no file system with quotas, and Docker's profile denies both calls. |
+| `FsSyncIoctl` | `ioctl` with low32(arg 1) = `BTRFS_IOC_SYNC`, `_IO(0x94, 8)` = 0x9408, or `BCH_IOCTL_SUBVOLUME_CREATE`, `_IOW(0xbc, 16, 32)` = 0x4020bc10 | The same commit, or for bcachefs a writeback of every inode, through a read-only descriptor (C, E). The low word, because `cmd` is an `unsigned int`. Type 0x94 is registered to btrfs alone (`ioctl-number.rst` in 7.2); the numbers in it that other file systems serve too (`FICLONE` 0x40049409, `FICLONERANGE` 0x4020940d) stay allowed. bcachefs's command is refused whole, its snapshot flag being behind a pointer; a pod never creates a subvolume, which needs write access to the mount anyway. Type 0xbc is registered to nobody (`ioctl-number.rst` in 6.12 and 7.2 lists neither it nor bcachefs), so a driver that happened to use the same number would get EPERM; none was looked for. bcachefs left the tree in 6.18, and the number stays in the row for kernels that build it from outside the tree. |
+
+| Call | x86_64 | aarch64 |
+|---|---|---|
+| `sync` / `syncfs` | 162 / 306 | 81 / 267 |
+| `quotactl` / `quotactl_fd` | 179 / 443 | 60 / 443 |
+
+**Why EPERM and not success.** A row can only answer an errno: seccomp's
+errno 0 would be a success the call did not have, which ADR-043 D5 keeps out
+of the supervisor for good, and a program that relies on `syncfs` should
+see that it did nothing. Not ENOSYS: that would say the kernel lacks the
+call, and EPERM says that a policy refused it; it is also what Docker's
+profile answers for the quota calls.
+
+**What a program sees.** `sync(2)` cannot report an error, so `sync` the
+program exits 0 and no caller notices (`seccomp_rows` runs it). A program
+that checks `syncfs` fails or warns; the refusal is in the run's record. Of
+PostgreSQL that is the non-default `recovery_init_sync_method=syncfs` (17:
+`--sync-method=syncfs`). What `sync -f` and `sync FILE` do is their
+implementation's choice, printed by the test.
+
+**Numbers.** Rows 22 → 24. Program 104 → 112 instructions on both
+architectures: 4 compares for the calls, 2 for the ioctls and 2 returns;
+the longest jump goes from 101 to 109, below the 8-bit limit of 255. Keys
+723 → 729: 4 for `FsSync`, by syscall number, and 2 for `FsSyncIoctl`, by
+command, so the record's bound is 729 × 144 bytes = 104,976 bytes per
+sandbox. The
+planning estimate of about 93 instructions counted from ADR-007's 88;
+ADR-043 had made it 104.
+
+**Census** (385 names): `Row` 21 → 25, `NeedsCap` 83 → 81, `Own` 267 → 265,
+`NotImplemented` 14. `quotactl` and `quotactl_fd` were two of the four
+`Unproven` entries. The comparison with Docker's profile loses their two
+rows (67 → 65, with an aarch64 number 51 → 49); `sync` and `syncfs` Docker
+allows, so there this policy is the stricter one.
+
+**Tests.** `fs_sync_rows` and `fs_sync_ioctl_row` run every form through
+the interpreter on both architectures; `seccomp_rows` makes the calls in
+the kernel as ids 0 and 999 against the same calls without the filter, and
+`notified_rows_answer_as_plain_filter` with and without the supervisor;
+`own_file_sync_allowed` flushes the sandbox's own tmpfs file and directory
+in every allowed way. The unfiltered baseline makes one `sync` per run of
+`seccomp_rows` and never a `Q_SYNC`. A kernel without `CONFIG_QUOTACTL`
+answers the quota calls with ENOSYS, which is not the row's EPERM, so it is
+no host gap (the plan expected one).
+
+What each call gave without the filter, and what the programs did inside
+(2026-12-02, temporary branches, runs 46768313558 and 46768312156; the
+bcachefs column runs 46776906999 and 46776907511, on 7.0.0-1020-azure for
+both CI legs and the same floor VM):
+
+| Host | `sync` | `syncfs` (memfd) | `quotactl` (`Q_GETFMT`, no device) | `quotactl_fd(-1)` | `ioctl(BTRFS_IOC_SYNC)` (memfd) | `ioctl(BCH_IOCTL_SUBVOLUME_CREATE)` (memfd) |
+|---|---|---|---|---|---|---|
+| CI x86_64, 7.0.0-1018-aws | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| CI arm64, 7.0.0-1020-azure | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| Floor VM, 6.1.0-56-amd64 | 0 | 0 | ENODEV | EBADF | ENOTTY | ENOTTY |
+| Every one of them inside, ids 0 and 999 | EPERM | EPERM | EPERM | EPERM | EPERM | EPERM |
+
+| Program inside, ids 0 and 999 | GNU coreutils (9.4 on CI arm64; Debian 12's in the floor VM) | uutils coreutils 0.10.0 (CI x86_64) |
+|---|---|---|
+| `sync` | exits 0, `sync` refused | exits 0, `sync` refused |
+| `sync /tmp` | exits 0, nothing refused (`fsync`) | exits 0, `sync` refused: it calls `sync` for a file too |
+| `sync -f /tmp` | exits 1, "Operation not permitted" | exits 1, "Permission denied" |
+
+The development host was not measured: its cgroup2 mount lacked `nsdelegate`
+that day, which the host tests need.
+
 ## Consequences
 
 - A sandbox's queued IO is never held back by a limit, so it holds nobody
   else's locks for longer than the disk takes.
+- No call of a sandbox runs a commit of a whole host file system in a task
+  that its CPU quota can stop (D8), with the limits of D6.
+- A program that treats a failing `syncfs` as fatal fails in a sandbox.
 - A pod can read layers at full disk speed (D4).
 - A host whose runner unit or slice has an IO limit no longer starts
   sandboxes. The error names the cgroup and the properties to remove.
@@ -397,8 +595,17 @@ PID namespace that cannot be moved.
   would need the stall it guards against, and the runs above show what a
   loaded host does to such a bound.
 
+- **For D8: `sync` and `syncfs` alone.** Both other ways run the same
+  commit (E).
+- **For D8: deny `Q_SYNC` only** (a row on the command word): the rest of
+  the quota calls buys a pod nothing.
+- **For D8: deny `fsync` and `fdatasync` too.** A database under debugging
+  must flush its files; `own_file_sync_allowed` holds that.
+- **For D8: deny every btrfs ioctl** (type 0x94): `FICLONE` is one, and
+  `cp` uses it.
+
 ## Accept when
 
 Part 2 of #162 adds its decision here (the calls that run a host file
 system's sync in the caller) with its tests green on CI and on the floor
-leg.
+leg. Met with D8.
