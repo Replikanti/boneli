@@ -1094,8 +1094,11 @@ fn keeper_need(w: WitnessCount) -> u64 {
 /// gap; it is then judged on the whole span or, outside it, on at least 50
 /// ticks, where it needs 5 reads and has at most ⌊(50 + gap)/n⌋ + 1.
 /// Whether K20 is seen at all depends on the span, not on this: judged whole
-/// it fails in every phase from 30 ticks on (⌊T/20⌋ + 1 < ⌊T/10⌋), and a
-/// fast host's floor test loop can be shorter (11 to 39 ticks, measured).
+/// it fails in every phase from 30 ticks on (⌊T/20⌋ + 1 < ⌊T/10⌋), under
+/// any rule of a tenth. A fast host's floor test loop can be shorter: on an
+/// idle dev host K20 passed it in 4 of 6 runs at 13 to 18 ticks and failed
+/// at 40, while `buffered_writes_without_io_max_are_not_killed` failed it
+/// in 6 of 6 at 72 to 212 ticks (measured, #165).
 const GAP_LEFT_OUT_FROM: u64 = 50;
 
 /// The keeper's reads from before the spawn to the loop's end, and the
