@@ -1864,16 +1864,16 @@
    "title": "boneli-sys: close the runner's descriptors first in the child of spawn",
    "epic": null,
    "order": 72,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "4a278e47",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 185,
    "note": "",
-   "updated_at": "2026-12-02T16:56:37+00:00",
+   "updated_at": "2026-12-02T19:46:37+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2137,14 +2137,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T00:00:52+00:00",
-   "issue": 175,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-02T00:00:59+00:00",
    "issue": 175,
@@ -2536,6 +2528,14 @@
    "to": "pr-review",
    "by": "62d6804c",
    "note": null
+  },
+  {
+   "at": "2026-12-02T19:46:37+00:00",
+   "issue": 156,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "4a278e47",
+   "note": null
   }
  ],
  "open": [
@@ -2565,7 +2565,7 @@
   182
  ],
  "xopen": [],
- "updated_at": "2026-12-02T19:42:10+00:00",
+ "updated_at": "2026-12-02T19:46:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
