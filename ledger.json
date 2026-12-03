@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "0cc9fde2",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T02:01:42+00:00",
+   "updated_at": "2026-12-03T03:13:55+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -276,10 +276,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2241,14 +2241,6 @@
   {
    "at": "2026-12-02T17:31:50+00:00",
    "issue": 182,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-02T17:31:50+00:00",
-   "issue": 182,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -2637,6 +2629,14 @@
    "to": "done",
    "by": "a994ac16",
    "note": null
+  },
+  {
+   "at": "2026-12-03T03:13:55+00:00",
+   "issue": 13,
+   "from": "ready",
+   "to": "claimed",
+   "by": "0cc9fde2",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2662,7 +2662,7 @@
   196
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:13:47+00:00",
+ "updated_at": "2026-12-03T03:13:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
