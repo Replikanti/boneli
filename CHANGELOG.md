@@ -1290,6 +1290,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-private-dir`: `check_ancestor_dirs`, the ancestor rule of a store
   root on its own, for the directory of a file that is trusted in place
   (the shim, ADR-050 D4).
+- `boneli-shim` (part 2 of #9, ADR-050 accepted): the binary that runs as
+  PID 1 of an exec, `boneli-shim [--forward <broker>=<port>]... --
+  <program> [<arg>...]`. It refuses to run unless it is PID 1 of its PID
+  namespace with one thread, checks each broker's socket under
+  `/run/boneli`, the descriptor budget (`8 + 130 × N` within the soft
+  open-file limit) and `/proc/self/mountinfo` (`/tmp` and `/dev/shm`
+  read-write tmpfs, `/dev` tmpfs, `/workspace` absent or a read-write
+  tmpfs, each a whole file system of its own as `stat` sees it, `/proc` the
+  procfs of its own PID namespace, no other writable mount beneath them),
+  below Landlock ABI 3, where `truncate` is not handled, also that it
+  holds only pipes, sockets and character devices and that no writable
+  mount exists outside the pod's memory, binds `127.0.0.1:<port>` and
+  `[::1]:<port>` (where loopback has it) per forward, puts itself
+  in a file-system-only Landlock domain (read and execute beneath `/`,
+  every handled right beneath `/tmp`, `/dev`, `/proc` and `/workspace`,
+  `RESOLVE_UNIX` beneath `/run/boneli` at ABI 9), starts the program with
+  a clean signal state and only stdio, then reaps every child, forwards
+  signals and relays connections to the brokers in one single-threaded
+  `poll` loop (64 connections per forward, 16 KiB per direction,
+  half-close carried over, a refused or busy broker closes the client, a
+  failed `accept` rests the forward's listeners for 100 ms or until a
+  connection closes).
+  Exit codes: the program's, 128 + n for a signal, 125 for the shim's own
+  failure, 126 and 127 for a program that cannot be executed or does not
+  exist. CI builds it as a static musl binary on both `sandbox` legs and
+  on the floor leg, checks that it is static
+  (`binary::shim_binary_is_static`) and runs its host tests on it
+  (`boneli_shim_tests`): each in a pod of the real adapter or on
+  `boneli_sys::spawn` next to the same program without the shim, incl. an
+  empty record of refused calls and 14 Landlock domains left to the
+  workload. The AppArmor profile of the host-setup block and the floor
+  leg (now four test executables and the shim) take the new executable.
 
 - `boneli-data-postgres` (#31, ADR-048): the `DataSnapshot` port on
   PostgreSQL in a pod, every command through the `Sandbox` port. Sources

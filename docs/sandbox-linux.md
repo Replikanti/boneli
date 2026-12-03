@@ -208,7 +208,17 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   entries of (any directory above it owned by another user, or writable
   by group or others without the sticky bit, `OpenError::ShimAncestor`);
   or on a `noexec` mount. Install it root-owned with mode 0755 in a
-  root-owned directory such as `/usr/local/libexec/boneli`.
+  root-owned directory such as `/usr/local/libexec/boneli`. Until a
+  release ships it (#32), build it from the repository with `cargo build
+  --release --locked -p boneli-shim --target <arch>-unknown-linux-musl`
+  (x86_64 or aarch64; `rustup target add` the target once). A command
+  runs through it as `/run/boneli/shim [--forward <broker>=<port>]...
+  -- <program> [<arg>...]`; it exits 125 for its own failure (not PID 1
+  of the exec, a missing broker socket, a mount that is not the pod's, too
+  few descriptors, a forwarded port taken on `127.0.0.1` or `[::1]`, and on
+  kernels whose Landlock lacks ABI 3 (Linux 6.1, 6.2) a descriptor that is
+  a file or directory or a writable mount outside the pod's memory), with a line on stderr that starts `boneli-shim: `
+  (ADR-050 D5 to D7).
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most
