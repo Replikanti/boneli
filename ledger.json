@@ -2134,33 +2134,60 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 191,
+   "title": "boneli-data-postgres: cleanup after a killed psql under misconfiguration, and per-row warning seeds",
+   "epic": null,
+   "order": 83,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T00:27:23+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    31,
+    188
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 190,
+   "title": "boneli-sandbox-linux: apply the ext4 fast-commit root check through stacking file systems (overlayfs, ecryptfs)",
+   "epic": null,
+   "order": 84,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T00:27:23+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T03:25:51+00:00",
-   "issue": 8,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #177 open"
-  },
-  {
-   "at": "2026-12-02T04:03:08+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PRs 1-6 merged (#146 #147 #150 #153 #160 #169, plus #158 and the extra #172); PR 7 of 7 #177 open, CI green; QA + review run 1 of 3"
-  },
-  {
-   "at": "2026-12-02T06:16:02+00:00",
-   "issue": 8,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "9c692a2a",
-   "note": "PR 7 of 7 #177 head f6c2ac0: CI green, QA ✅, review 3 of 3 done (A findings fixed); STOP 2: follow-up for test-only delayed_allocation gating"
-  },
   {
    "at": "2026-12-02T08:29:39+00:00",
    "issue": 175,
@@ -2536,6 +2563,30 @@
    "to": "pr-review",
    "by": "d1d668e0",
    "note": null
+  },
+  {
+   "at": "2026-12-03T00:27:23+00:00",
+   "issue": 191,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T00:27:23+00:00",
+   "issue": 190,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T00:27:23+00:00",
+   "issue": 191,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2561,10 +2612,12 @@
   178,
   179,
   180,
-  182
+  182,
+  190,
+  191
  ],
  "xopen": [],
- "updated_at": "2026-12-02T23:43:13+00:00",
+ "updated_at": "2026-12-03T00:27:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
