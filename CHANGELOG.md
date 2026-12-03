@@ -1700,6 +1700,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `io.max` limit and measured or lifted it are gone;
   `buffered_writes_at_floor_are_not_killed` takes over the statistics
   keeper's floor (64 MiB), without a limit.
+- `boneli-data-postgres` (#191, ADR-052): PostgreSQL 15 or later is
+  needed (13 before). Every `CREATE DATABASE` chooses its OID
+  (`CREATE DATABASE ... OID`, drawn per call from [16,384, 2^31 - 1]),
+  and the cleanup after a late kill drops a name only while it has that
+  OID: a database of the name with another OID (another adapter's under
+  the same prefix, or the workload's) is left as it was, and the detail
+  says so. Each `CREATE`, `ALTER` and `DROP DATABASE` session is named
+  `boneli-data <name> <oid>` and first checks that the server lists it
+  under exactly that name, so a service file or another setting that
+  renames it fails the call instead of hiding a running `CREATE` from the
+  cleanup. The restores pipe their error output through `tail -c 65536`
+  instead of a `.err` file in the pod, so a seed with a warning per row
+  no longer grows a file on the pod's tmpfs, and still loads.
 
 ### Fixed
 

@@ -14,7 +14,7 @@ use boneli_app::{
 };
 use boneli_sigstore::base64::decode;
 
-use crate::source::DbName;
+use crate::source::{DbName, DbOid};
 use crate::sql;
 use crate::transport::{APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_SQL};
 
@@ -99,7 +99,12 @@ struct Database {
     rows: Vec<String>,
     template: bool,
     allow_connections: bool,
+    oid: u32,
 }
+
+/// The first OID a `CREATE DATABASE ... OID` may choose, and the first the
+/// fake gives a database the test makes (`FirstNormalObjectId`).
+const FIRST_NORMAL_OID: u32 = 16_384;
 
 struct Pod {
     files: BTreeMap<String, Result<Vec<u8>, SandboxError>>,
@@ -107,6 +112,11 @@ struct Pod {
     gone: bool,
     tmp: BTreeMap<String, Vec<u8>>,
     databases: BTreeMap<String, Database>,
+    /// The OID of the next database made without one.
+    next_oid: u32,
+    /// Service name → the `application_name` its entry in the service
+    /// file sets.
+    services: BTreeMap<String, String>,
     calls: Vec<Call>,
     faults: Vec<Fault>,
     /// Sessions a kill left running in the server.
@@ -159,6 +169,7 @@ impl FakePod {
             String::from("postgres"),
             Database {
                 allow_connections: true,
+                oid: 5,
                 ..Database::default()
             },
         );
@@ -169,6 +180,8 @@ impl FakePod {
                 gone: false,
                 tmp: BTreeMap::new(),
                 databases,
+                next_oid: FIRST_NORMAL_OID,
+                services: BTreeMap::new(),
                 calls: Vec::new(),
                 faults: Vec::new(),
                 running: Vec::new(),
@@ -204,17 +217,51 @@ impl FakePod {
         self
     }
 
-    /// A database that is already there, open for connections.
+    /// A database that is already there, open for connections, with the
+    /// next OID from 16,384.
     pub(crate) fn with_database(self, name: &str, rows: &[&str]) -> FakePod {
-        self.pod().databases.insert(
-            String::from(name),
-            Database {
-                rows: rows.iter().map(|r| String::from(*r)).collect(),
-                template: false,
-                allow_connections: true,
-            },
-        );
+        self.pod().made(name, rows, false);
         self
+    }
+
+    /// A closed template that is already there, as another adapter's
+    /// snapshot, with the next OID from 16,384.
+    pub(crate) fn with_template(self, name: &str, rows: &[&str]) -> FakePod {
+        self.pod().made(name, rows, true);
+        self
+    }
+
+    /// A service file entry: a session whose environment names `service`
+    /// in `PGSERVICE` is listed as `application`, whatever its
+    /// `PGAPPNAME` says (libpq applies a service before the environment).
+    pub(crate) fn with_service(self, service: &str, application: &str) -> FakePod {
+        self.pod()
+            .services
+            .insert(String::from(service), String::from(application));
+        self
+    }
+
+    /// A session a killed psql left running in the server, listed as
+    /// `application`, that runs `statements` on the maintenance database
+    /// after the next exec, unless that exec ends it.
+    pub(crate) fn running(&self, application: &str, statements: &[String]) {
+        let mut args = vec![String::from("--dbname=postgres")];
+        for statement in statements {
+            args.push(String::from("-c"));
+            args.push(statement.clone());
+        }
+        self.pod().running.push(Call {
+            container: String::from("db"),
+            program: String::from("/bin/sh"),
+            script: String::from(PSQL),
+            args,
+            environment: vec![(String::from("PGAPPNAME"), String::from(application))],
+        });
+    }
+
+    /// The OID of a database, if it exists.
+    pub(crate) fn oid_of(&self, database: &str) -> Option<u32> {
+        self.pod().databases.get(database).map(|d| d.oid)
     }
 
     /// The next `times` calls that match end as `outcome` says.
@@ -267,7 +314,117 @@ impl FakePod {
 }
 
 impl Pod {
-    fn statement(&mut self, statement: &str) -> Result<ExecResult, SandboxError> {
+    /// A database the test makes, with the next OID.
+    fn made(&mut self, name: &str, rows: &[&str], template: bool) {
+        let oid = self.next_oid;
+        self.next_oid += 1;
+        self.databases.insert(
+            String::from(name),
+            Database {
+                rows: rows.iter().map(|r| String::from(*r)).collect(),
+                template,
+                allow_connections: !template,
+                oid,
+            },
+        );
+    }
+
+    /// The `application_name` the server lists for the session of `call`:
+    /// a service's, which libpq applies before the environment, or else
+    /// `PGAPPNAME`, or else psql's own.
+    fn listed(&self, call: &Call) -> String {
+        let service = call
+            .environment
+            .iter()
+            .find(|(k, _)| k == "PGSERVICE")
+            .and_then(|(_, v)| self.services.get(v));
+        match service {
+            Some(name) => name.clone(),
+            None => call
+                .application()
+                .first()
+                .map_or_else(|| String::from("psql"), |a| String::from(*a)),
+        }
+    }
+
+    /// The adapter's catalog statements, each recognized only in the exact
+    /// form `sql` writes: the session guard, the end of a name's creators,
+    /// `identify`, `require_ours` and `untemplate`.
+    fn catalog(&mut self, statement: &str, listed: &str) -> Result<ExecResult, SandboxError> {
+        if let Some(marker) = between(statement, "IS DISTINCT FROM '")
+            && statement == sql::guard(marker)
+        {
+            return if listed == marker {
+                code(0, b"", "")
+            } else {
+                code(
+                    1,
+                    b"",
+                    &format!(
+                        "ERROR:  this session is listed as \"{listed}\", not as \"{marker}\"; \
+                         a service file (PGSERVICE) or another setting may set application_name"
+                    ),
+                )
+            };
+        }
+        if let Some(marker) = between(statement, "application_name = '")
+            && statement == sql::end_creators(marker)
+        {
+            let running = std::mem::take(&mut self.running);
+            self.running = running
+                .into_iter()
+                .filter(|c| self.listed(c) != marker)
+                .collect();
+            return code(0, b"", "");
+        }
+        let Some(name) = between(statement, "datname = '").and_then(|n| DbName::parse(n).ok())
+        else {
+            return code(1, b"", "ERROR: syntax error");
+        };
+        if statement == sql::untemplate(&name) {
+            if let Some(d) = self.databases.get_mut(name.as_str()) {
+                d.template = false;
+            }
+            return code(0, b"", "");
+        }
+        let oid = statement.find("oid = ").and_then(|at| {
+            let digits: String = statement[at + 6..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<u32>().ok()
+        });
+        let Some(oid) = oid.filter(|o| *o >= FIRST_NORMAL_OID) else {
+            return code(1, b"", "ERROR: syntax error");
+        };
+        let ours = DbOid::from_random(u64::from(oid - FIRST_NORMAL_OID));
+        let found = self.databases.get(name.as_str()).map(|d| d.oid);
+        if statement == sql::identify(&name, ours) {
+            let answer: &[u8] = match found {
+                None => b"absent\n",
+                Some(o) if o == oid => b"ours\n",
+                Some(_) => b"other\n",
+            };
+            return code(0, answer, "");
+        }
+        if statement == sql::require_ours(&name, ours) {
+            return if found == Some(oid) {
+                code(0, b"", "")
+            } else {
+                code(
+                    1,
+                    b"",
+                    &format!(
+                        "ERROR:  the database {} is not the one this call created",
+                        name.as_str()
+                    ),
+                )
+            };
+        }
+        code(1, b"", "ERROR: syntax error")
+    }
+
+    fn statement(&mut self, statement: &str, listed: &str) -> Result<ExecResult, SandboxError> {
         if statement == "SHOW server_version_num" {
             let version = self.version.clone();
             return code(0, &version, "");
@@ -278,31 +435,36 @@ impl Pod {
                 _ => code(1, b"", "ERROR: invalid value for statement_timeout"),
             };
         }
-        if statement.starts_with("DO $$") {
-            let target = between(statement, "application_name = 'boneli-data ")
-                .or_else(|| between(statement, "datname = '"))
-                .and_then(|n| DbName::parse(n).ok());
-            let Some(target) = target else {
-                return code(1, b"", "ERROR: syntax error");
-            };
-            if statement == sql::end_creators(&target) {
-                let creator = sql::creator(&target);
-                self.running
-                    .retain(|c| c.application() != [creator.as_str()]);
-                return code(0, b"", "");
-            }
-            if statement == sql::untemplate(&target) {
-                if let Some(d) = self.databases.get_mut(target.as_str()) {
-                    d.template = false;
-                }
-                return code(0, b"", "");
-            }
-            return code(1, b"", "ERROR: syntax error");
+        if statement.starts_with("DO $$") || statement.starts_with("SELECT coalesce(") {
+            return self.catalog(statement, listed);
         }
         if let Some(rest) = statement.strip_prefix("CREATE DATABASE ") {
             let Some((name, rest)) = quoted(rest) else {
                 return code(1, b"", "ERROR: syntax error");
             };
+            // `OID <o>` last, as the adapter writes it; without it the
+            // server chooses one.
+            let (rest, chosen) = match rest.rsplit_once(" OID ") {
+                Some((rest, digits)) => {
+                    match digits
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        .then(|| digits.parse::<u32>().ok())
+                        .flatten()
+                    {
+                        Some(oid) => (rest, Some(oid)),
+                        None => return code(1, b"", "ERROR: syntax error"),
+                    }
+                }
+                None => (rest, None),
+            };
+            if chosen.is_some_and(|oid| oid < FIRST_NORMAL_OID) {
+                return code(
+                    1,
+                    b"",
+                    "ERROR: OIDs less than 16384 are reserved for system objects",
+                );
+            }
             let template = match rest {
                 " TEMPLATE template0" => None,
                 _ => match rest.strip_prefix(" TEMPLATE ").and_then(quoted) {
@@ -315,6 +477,15 @@ impl Pod {
                     1,
                     b"",
                     &format!("ERROR: database \"{name}\" already exists"),
+                );
+            }
+            if let Some(oid) = chosen
+                && let Some((other, _)) = self.databases.iter().find(|(_, d)| d.oid == oid)
+            {
+                return code(
+                    1,
+                    b"",
+                    &format!("ERROR: database OID {oid} is already in use by database \"{other}\""),
                 );
             }
             let rows = match template {
@@ -330,12 +501,18 @@ impl Pod {
                     }
                 },
             };
+            let oid = chosen.unwrap_or_else(|| {
+                let oid = self.next_oid;
+                self.next_oid += 1;
+                oid
+            });
             self.databases.insert(
                 String::from(name),
                 Database {
                     rows,
                     template: false,
                     allow_connections: true,
+                    oid,
                 },
             );
             return code(0, b"", "");
@@ -397,14 +574,17 @@ impl Pod {
                 {
                     return code(2, b"", "psql: unexpected arguments");
                 }
-                // One session; ON_ERROR_STOP ends it at the first error.
+                // One session; ON_ERROR_STOP ends it at the first error,
+                // after psql printed what the earlier statements returned.
+                let listed = self.listed(call);
                 let mut stdout = Vec::new();
                 for pair in pairs.chunks(2) {
-                    let result = self.statement(&pair[1])?;
+                    let mut result = self.statement(&pair[1], &listed)?;
+                    stdout.append(&mut result.stdout);
                     if result.status != ExitStatus::Code(0) {
+                        result.stdout = stdout;
                         return Ok(result);
                     }
-                    stdout.extend(result.stdout);
                 }
                 code(0, &stdout, "")
             }

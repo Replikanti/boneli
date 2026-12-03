@@ -228,13 +228,13 @@ fn malformed_source_runs_nothing() {
 fn old_server_is_refused() {
     let pod = Arc::new(
         FakePod::new()
-            .with_version(b"120017\n")
+            .with_version(b"140025\n")
             .with_database("seeded", &[]),
     );
     let data = adapter(&pod, "k");
     let d = detail(data.load(&FakePod::id(), &src("database:seeded")));
     assert!(
-        d.starts_with("version: exit code 0; the server is version 120017"),
+        d.starts_with("version: exit code 0; the server is version 140025; PostgreSQL 15"),
         "{d}"
     );
     assert_eq!(pod.calls().len(), 1);
@@ -263,10 +263,13 @@ fn scripts_are_fixed() {
         assert!(SCRIPTS.contains(&call.script.as_str()), "{call:?}");
         assert_eq!(call.program, "/bin/sh");
         for arg in &call.args {
-            for h in hostile {
-                if h != "'" && h != "\"" {
+            for (k, h) in hostile.iter().enumerate() {
+                // The adapter's own statements hold quotes and `;`.
+                if !["'", "\"", ";"].contains(h) {
                     assert!(!arg.contains(h), "{h:?} in {arg:?}");
                 }
+                let path = format!("s{k}{h}.sql");
+                assert!(!arg.contains(&path), "{path:?} in {arg:?}");
             }
         }
     }
@@ -517,6 +520,37 @@ fn left(pod: &FakePod, names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The OID the `CREATE` of `name` chose, and the cleanup of `name` reads
+/// and ends that OID's database and session, not another.
+fn cleanup_follows_its_create(calls: &[Call], name: &str) {
+    let create = format!("CREATE DATABASE \"{name}\" ");
+    let oids: Vec<u32> = calls
+        .iter()
+        .filter_map(|c| c.statement())
+        .filter(|s| s.starts_with(&create))
+        .filter_map(|s| s.rsplit_once(" OID ").and_then(|(_, o)| o.parse().ok()))
+        .collect();
+    assert_eq!(oids.len(), 1, "{name}: {oids:?}");
+    let oid = crate::source::DbOid::from_random(u64::from(oids[0] - 16_384));
+    let db = crate::source::DbName::parse(name).expect("a name");
+    let cleanups: Vec<Vec<&str>> = calls
+        .iter()
+        .map(Call::statements)
+        .filter(|s| s.iter().any(|s| s.contains(&format!("datname = '{name}'"))))
+        .collect();
+    assert_eq!(cleanups.len(), 1, "{name}: {cleanups:?}");
+    let marker = crate::sql::creator(&db, oid);
+    assert_eq!(
+        cleanups[0][1..4],
+        [
+            crate::sql::end_creators(&marker).as_str(),
+            crate::sql::identify(&db, oid).as_str(),
+            crate::sql::require_ours(&db, oid).as_str(),
+        ],
+        "{name}"
+    );
+}
+
 /// A copy whose psql is killed at its wall time while the server finishes
 /// the `CREATE` (#188 review): every retry of the caller left a whole
 /// database no handle reached. Each is removed now, and the snapshot stays.
@@ -541,6 +575,9 @@ fn late_killed_copy_leaves_no_database() {
             assert!(d.starts_with("copy: timed out after 1000 ms"), "{d}");
         }
         assert_eq!(left(&pod, &["k_c2", "k_c3", "k_c4"]), Vec::<String>::new());
+        for name in ["k_c2", "k_c3", "k_c4"] {
+            cleanup_follows_its_create(&pod.calls(), name);
+        }
         assert!(pod.is_closed_template(snapshot.as_str()));
         let copy = data.copy(&snapshot, &run("bug-3")).expect("copy");
         assert_eq!(pod.rows(copy.as_str()), Some(vec![String::from("a")]));
@@ -565,6 +602,7 @@ fn late_killed_load_leaves_no_database() {
             assert!(d.contains("timed out after 1000 ms"), "{step}: {d}");
             assert!(!d.contains("may remain"), "{step}: {d}");
             assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new(), "{step}");
+            cleanup_follows_its_create(&pod.calls(), "k_s1");
             assert_eq!(pod.tmp_files(), Vec::<String>::new(), "{step}");
             let snapshot = data
                 .load(&FakePod::id(), &src("sql:seed.sql"))
@@ -654,8 +692,9 @@ fn failed_cleanup_is_reported() {
 }
 
 /// Every `CREATE`, `ALTER` and `DROP DATABASE` runs after the server's own
-/// bound in the same session, named after its database so a cleanup can
-/// end it; a `PGAPPNAME` of the configuration does not replace that name.
+/// bound and the session guard in the same session, named after its
+/// database and the OID its `CREATE` chose, so a cleanup can end it; a
+/// `PGAPPNAME` of the configuration does not replace that name.
 #[test]
 fn ddl_runs_under_the_server_timeout() {
     let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
@@ -663,7 +702,10 @@ fn ddl_runs_under_the_server_timeout() {
     c.prefix = String::from("k");
     c.environment
         .push((String::from("PGAPPNAME"), String::from("operator")));
-    let data = PostgresData::new(Arc::clone(&pod), c).expect("config");
+    // k_s1 gets the OID 16,385, k_c2 16,386.
+    let data = PostgresData::new(Arc::clone(&pod), c)
+        .expect("config")
+        .drawing(&[1, 2]);
     let snapshot = data
         .load(&FakePod::id(), &src("sql:seed.sql"))
         .expect("load");
@@ -687,16 +729,15 @@ fn ddl_runs_under_the_server_timeout() {
         match target {
             Some(name) => {
                 ddl += 1;
+                let oid = if name == "k_s1" { 16_385 } else { 16_386 };
+                let marker = format!("boneli-data {name} {oid}");
+                let guard = crate::sql::guard(&marker);
                 assert_eq!(
                     call.statements(),
-                    ["SET statement_timeout = 500", last],
+                    ["SET statement_timeout = 500", guard.as_str(), last],
                     "{call:?}"
                 );
-                assert_eq!(
-                    call.application(),
-                    [format!("boneli-data {name}").as_str()],
-                    "{call:?}"
-                );
+                assert_eq!(call.application(), [marker.as_str()], "{call:?}");
             }
             None => assert_eq!(call.application(), ["boneli-data"], "{call:?}"),
         }
@@ -738,4 +779,280 @@ fn never_issued_handles_are_unknown() {
         );
     }
     assert_eq!(pod.calls().len(), before, "an exec ran");
+}
+
+/// Every way a step can end without settling whether its `CREATE`
+/// committed: the server ran it before the kill (here it answered
+/// "already exists"), it still runs, a wall-time kill, psql's exit 2, and
+/// an exec the sandbox lost.
+fn unsettled() -> Vec<(&'static str, Outcome)> {
+    vec![
+        ("committed", Outcome::Committed),
+        ("running", Outcome::Running),
+        ("timed out", Outcome::Status(ExitStatus::TimedOut, vec![])),
+        (
+            "exit 2",
+            Outcome::Status(
+                ExitStatus::Code(2),
+                b"server closed the connection unexpectedly".to_vec(),
+            ),
+        ),
+        (
+            "lost",
+            Outcome::Error(SandboxError::Failed {
+                detail: String::from("the exec was lost"),
+            }),
+        ),
+    ]
+}
+
+/// A database that already has the name a killed `CREATE` was for is not
+/// this call's, and its cleanup leaves it as it was (#191, case 1): another
+/// adapter's closed template under a killed load, and a database the
+/// workload made under a killed copy.
+#[test]
+fn existing_name_survives_a_killed_create() {
+    for (what, outcome) in unsettled() {
+        let pod = Arc::new(
+            FakePod::new()
+                .with_template("k_s1", &["theirs"])
+                .with_database("seeded", &["s"]),
+        );
+        let oid = pod.oid_of("k_s1");
+        pod.fail(
+            |c| {
+                c.statement()
+                    .is_some_and(|s| s.starts_with("CREATE DATABASE \"k_s1\""))
+            },
+            outcome,
+            1,
+        );
+        let data = adapter(&pod, "k");
+        let d = detail(data.load(&FakePod::id(), &src("database:seeded")));
+        assert!(d.starts_with("create: "), "{what}: {d}");
+        assert!(d.contains("not the one this call created"), "{what}: {d}");
+        assert!(!d.contains("may remain"), "{what}: {d}");
+        assert_eq!(
+            pod.rows("k_s1"),
+            Some(vec![String::from("theirs")]),
+            "{what}"
+        );
+        assert!(pod.is_closed_template("k_s1"), "{what}");
+        assert_eq!(pod.oid_of("k_s1"), oid, "{what}");
+    }
+    for (what, outcome) in unsettled() {
+        let pod = Arc::new(
+            FakePod::new()
+                .with_database("seeded", &["s"])
+                .with_database("k_c2", &["workload"]),
+        );
+        let oid = pod.oid_of("k_c2");
+        let data = adapter(&pod, "k");
+        let snapshot = data
+            .load(&FakePod::id(), &src("database:seeded"))
+            .expect("load");
+        pod.fail(
+            |c| {
+                c.statement()
+                    .is_some_and(|s| s.starts_with("CREATE DATABASE \"k_c2\""))
+            },
+            outcome,
+            1,
+        );
+        let d = detail(data.copy(&snapshot, &run("bug-1")));
+        assert!(d.starts_with("copy: "), "{what}: {d}");
+        assert!(d.contains("not the one this call created"), "{what}: {d}");
+        assert!(d.contains("prefix k"), "{what}: {d}");
+        assert_eq!(
+            pod.rows("k_c2"),
+            Some(vec![String::from("workload")]),
+            "{what}"
+        );
+        assert_eq!(pod.oid_of("k_c2"), oid, "{what}");
+        assert!(pod.is_closed_template(snapshot.as_str()), "{what}");
+    }
+}
+
+/// A configuration whose service file sets `application_name` would hide
+/// a session's `CREATE` from the cleanup (#191, case 2): every session
+/// that creates or changes a database checks that the server lists it
+/// under the whole marker and stops before its DDL otherwise. Near misses
+/// of the marker are refused like any other name.
+#[test]
+fn overridden_application_name_creates_nothing() {
+    // r = 1,000 draws the OID 17,384.
+    let marker = "boneli-data k_s1 17384";
+    let listed_names = [
+        String::from("operator"),
+        format!("{marker} "),
+        String::from("boneli-data k_s1\u{200B} 17384"),
+        String::from("bonel\u{0456}-data k_s1 17384"),
+        String::from("boneli-data k_s1"),
+    ];
+    let configured = |pod: &Arc<FakePod>| {
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.environment
+            .push((String::from("PGSERVICE"), String::from("boneli")));
+        PostgresData::new(Arc::clone(pod), c)
+            .expect("config")
+            .drawing(&[1_000])
+    };
+    for listed in &listed_names {
+        let pod = Arc::new(
+            FakePod::new()
+                .with_file("seed.sql", &seed(&["a"]))
+                .with_service("boneli", listed),
+        );
+        let data = configured(&pod);
+        let d = detail(data.load(&FakePod::id(), &src("sql:seed.sql")));
+        assert!(d.starts_with("create: exit code 1"), "{listed:?}: {d}");
+        let shown = listed.as_bytes().escape_ascii().to_string();
+        assert!(d.contains(&shown) && d.contains(marker), "{listed:?}: {d}");
+        assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new(), "{listed:?}");
+        assert!(pod.tmp_files().is_empty(), "{listed:?}");
+    }
+    // A session a kill left running under the override: the cleanup
+    // cannot find it by the marker, and its own check stops it.
+    let pod = Arc::new(
+        FakePod::new()
+            .with_file("seed.sql", &seed(&["a"]))
+            .with_service("boneli", "operator"),
+    );
+    pod.fail(
+        |c| {
+            c.statement()
+                .is_some_and(|s| s.starts_with("CREATE DATABASE \"k_s1\""))
+        },
+        Outcome::Running,
+        1,
+    );
+    let data = configured(&pod);
+    let d = detail(data.load(&FakePod::id(), &src("sql:seed.sql")));
+    assert!(d.starts_with("create: timed out"), "{d}");
+    assert!(!d.contains("may remain"), "{d}");
+    // One more exec, after which anything still running has run.
+    let _ = data.load(&FakePod::id(), &src("database:absent"));
+    assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new());
+}
+
+/// Two sessions create the same name at once (same-prefix adapters, the
+/// second's own cleanup failed): the cleanup of one ends only the session
+/// that carries its own OID, and the other's `CREATE` commits after it.
+#[test]
+fn cleanup_ends_only_its_own_creator() {
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    // k_s1 gets 16,484, k_c2 16,400.
+    let data = adapter(&pod, "k").drawing(&[100, 16]);
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    let other = crate::source::DbOid::from_random(116);
+    let k_c2 = crate::source::DbName::parse("k_c2").expect("a name");
+    let marker = crate::sql::creator(&k_c2, other);
+    pod.running(
+        &marker,
+        &[
+            crate::sql::guard(&marker),
+            crate::sql::create_from(&k_c2, &k_c2, other).replace(
+                "TEMPLATE \"k_c2\"",
+                &format!("TEMPLATE \"{}\"", snapshot.as_str()),
+            ),
+        ],
+    );
+    pod.fail(
+        |c| {
+            c.statement()
+                .is_some_and(|s| s.starts_with("CREATE DATABASE \"k_c2\""))
+        },
+        Outcome::Running,
+        1,
+    );
+    let d = detail(data.copy(&snapshot, &run("bug-1")));
+    assert!(d.starts_with("copy: timed out"), "{d}");
+    assert!(!d.contains("may remain"), "{d}");
+    assert_eq!(pod.oid_of("k_c2"), Some(16_500), "the other session ended");
+}
+
+/// The OID a call draws may be another database's: the server answers
+/// (exit 1), the call fails with its message, and no cleanup runs.
+#[test]
+fn oid_in_use_is_answered() {
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    assert_eq!(pod.oid_of("seeded"), Some(16_384));
+    let data = adapter(&pod, "k").drawing(&[100, 0]);
+    let snapshot = data
+        .load(&FakePod::id(), &src("database:seeded"))
+        .expect("load");
+    let before = pod.calls().len();
+    let d = detail(data.copy(&snapshot, &run("bug-1")));
+    assert!(
+        d.starts_with("copy: exit code 1")
+            && d.contains("database OID 16384 is already in use by database \\\"seeded\\\""),
+        "{d}"
+    );
+    assert_eq!(pod.calls().len(), before + 1, "a cleanup ran");
+    assert_eq!(pod.rows("seeded"), Some(vec![String::from("s")]));
+    assert_eq!(left(&pod, &["k_c2"]), Vec::<String>::new());
+}
+
+/// The longest marker, a 16-byte prefix, `_s`, `u64::MAX - 1` and the
+/// highest OID, is 61 bytes, within PostgreSQL's 63.
+#[test]
+fn longest_marker_fits() {
+    let name = crate::source::DbName::parse(&format!(
+        "{}_s{}",
+        "a".repeat(crate::MAX_PREFIX),
+        u64::MAX - 1
+    ))
+    .expect("the longest name");
+    let oid = crate::source::DbOid::from_random(2_147_467_263);
+    assert_eq!(oid.get(), 2_147_483_647);
+    let marker = crate::sql::creator(&name, oid);
+    assert_eq!(marker.len(), 61, "{marker}");
+    assert!(marker.len() <= 63);
+}
+
+/// The cleanup's answer is read exactly, and anything but the three
+/// known answers is a failed cleanup, never a removal and never a panic.
+#[test]
+fn cleanup_answer_is_strict() {
+    use crate::adapter::{Cleanup, cleanup_answer};
+    let answer = |status: ExitStatus, stdout: &[u8]| {
+        cleanup_answer(&boneli_app::ExecResult {
+            status,
+            stdout: stdout.to_vec(),
+            stderr: vec![],
+            refusals: boneli_app::Refusals::none(),
+        })
+    };
+    assert_eq!(
+        answer(ExitStatus::Code(0), b"ours\n"),
+        Some(Cleanup::Removed)
+    );
+    assert_eq!(
+        answer(ExitStatus::Code(1), b"absent\n"),
+        Some(Cleanup::Removed)
+    );
+    assert_eq!(
+        answer(ExitStatus::Code(1), b"other\n"),
+        Some(Cleanup::Other)
+    );
+    for (status, stdout) in [
+        (ExitStatus::Code(0), &b""[..]),
+        (ExitStatus::Code(0), b"absent\n"),
+        (ExitStatus::Code(0), b"ours"),
+        (ExitStatus::Code(0), b"ours\nours\n"),
+        (ExitStatus::Code(0), b"OURS\n"),
+        (ExitStatus::Code(0), b" ours\n"),
+        (ExitStatus::Code(0), b"other\n"),
+        (ExitStatus::Code(1), b"ours\n"),
+        (ExitStatus::Code(1), b""),
+        (ExitStatus::Code(2), b"other\n"),
+        (ExitStatus::Code(2), b"absent\n"),
+        (ExitStatus::TimedOut, b"ours\n"),
+        (ExitStatus::Signal(9), b"absent\n"),
+    ] {
+        assert_eq!(answer(status, stdout), None, "{status:?} {stdout:?}");
+    }
 }

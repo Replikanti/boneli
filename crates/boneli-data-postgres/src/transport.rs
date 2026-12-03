@@ -46,16 +46,32 @@ macro_rules! size_check {
     };
 }
 
-/// How a restore ends: the file and the error file are removed, also when
-/// the restore failed, and only the last 64 KiB of its error output are
-/// passed on, where the error that `ON_ERROR_STOP` or `--exit-on-error`
-/// stopped at is. A seed may print a warning per row; the whole would pass
-/// `output_bytes` and fail a load that succeeded. 64 KiB is far more than
-/// the last error with its context needs, and the acceptance's 1 MiB of
-/// `output_bytes` is 16 times that.
+/// How a restore runs (ADR-052, amending ADR-048 D3): its query results go
+/// to `/dev/null`, and its error output goes through a pipe into `tail -c
+/// 65536`, so only the last 64 KiB are passed on, where the error that
+/// `ON_ERROR_STOP` or `--exit-on-error` stopped at is, and nothing in the
+/// pod grows with it. A seed may print a warning per row; the whole would
+/// pass `output_bytes` and fail a load that succeeded. 64 KiB is far more
+/// than the last error with its context needs, and the acceptance's 1 MiB
+/// of `output_bytes` is 16 times that.
+///
+/// The restore's own status leaves the pipe on descriptor 3, which only
+/// the left side holds (POSIX sh has no `pipefail`): `restore_start!`,
+/// the restore command, then `restore_end!`, which removes the file, also
+/// when the restore failed, and exits with that status.
+macro_rules! restore_start {
+    () => {
+        "s=$( { { "
+    };
+}
+
+/// See [`restore_start`].
 macro_rules! restore_end {
     () => {
-        "s=$?; rm -f \"$1\"; tail -c 65536 \"$1.err\" >&2; rm -f \"$1.err\"; exit \"$s\""
+        concat!(
+            " 2>&1 >/dev/null 3>&-; echo \"$?\" >&3; } | tail -c 65536 >&2 3>&-; } 3>&1 ); ",
+            "rm -f \"$1\"; exit \"$s\""
+        )
     };
 }
 
@@ -79,7 +95,8 @@ pub(crate) const APPEND: &str = "printf '%s' \"$2\" | base64 -d >> \"$1\"";
 pub(crate) const RESTORE_SQL: &str = concat!(
     size_check!(),
     quiet!(),
-    "psql -X -q -v ON_ERROR_STOP=1 --dbname=\"$3\" --file=\"$1\" >/dev/null 2>\"$1.err\"; ",
+    restore_start!(),
+    "psql -X -q -v ON_ERROR_STOP=1 --dbname=\"$3\" --file=\"$1\"",
     restore_end!()
 );
 
@@ -88,14 +105,13 @@ pub(crate) const RESTORE_SQL: &str = concat!(
 pub(crate) const RESTORE_DUMP: &str = concat!(
     size_check!(),
     quiet!(),
-    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" \"$1\" ",
-    ">/dev/null 2>\"$1.err\"; ",
+    restore_start!(),
+    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" \"$1\"",
     restore_end!()
 );
 
-/// Removes a file and its error file, best effort after a failure. `$1`:
-/// the file.
-pub(crate) const REMOVE: &str = "rm -f \"$1\" \"$1.err\"";
+/// Removes a file, best effort after a failure. `$1`: the file.
+pub(crate) const REMOVE: &str = "rm -f \"$1\"";
 
 /// Every script the adapter runs.
 pub(crate) const SCRIPTS: [&str; 6] = [PSQL, PREPARE, APPEND, RESTORE_SQL, RESTORE_DUMP, REMOVE];
@@ -142,13 +158,18 @@ mod tests {
 
     /// A stand-in for psql and pg_restore: records `PGOPTIONS`, prints
     /// 2 MiB of results and 2 MiB of warnings, then the error it stops at,
-    /// and exits with `STUB_EXIT`.
+    /// records how many bytes the seed directory `STUB_SEEDS` holds then,
+    /// and exits with `STUB_EXIT`, or kills itself for `kill`. For
+    /// `quiet` it prints nothing and exits with 0.
     const STUB: &str = "#!/bin/sh
 printf '%s\\n' \"$PGOPTIONS\" > \"$STUB_OUT\"
+[ \"$STUB_EXIT\" = quiet ] && exit 0
 line=$(printf '%0100d' 0)
 yes \"$line\" | head -c 2097152
 yes \"WARNING:  $line\" | head -c 2097152 >&2
 echo 'ERROR:  the last error' >&2
+cat \"$STUB_SEEDS\"/* 2>/dev/null | wc -c > \"$STUB_SIZE\"
+[ \"$STUB_EXIT\" = kill ] && kill -9 $$
 exit \"$STUB_EXIT\"
 ";
 
@@ -167,6 +188,7 @@ exit \"$STUB_EXIT\"
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).expect("scratch dir");
+        std::fs::create_dir_all(dir.join("seeds")).expect("seed dir");
         // Written by a child, so this process never holds a write
         // descriptor that a process another test forks could inherit
         // and make the exec fail with ETXTBSY.
@@ -192,7 +214,7 @@ exit \"$STUB_EXIT\"
         script: &str,
         args: &[&str],
         options: Option<&str>,
-        exit: i32,
+        exit: &str,
     ) -> std::process::Output {
         let path = format!(
             "{}:{}",
@@ -207,7 +229,9 @@ exit \"$STUB_EXIT\"
             .args(args)
             .env("PATH", path)
             .env("STUB_OUT", dir.join("options"))
-            .env("STUB_EXIT", exit.to_string())
+            .env("STUB_EXIT", exit)
+            .env("STUB_SEEDS", dir.join("seeds"))
+            .env("STUB_SIZE", dir.join("size"))
             .env_remove("PGOPTIONS");
         if let Some(options) = options {
             command.env("PGOPTIONS", options);
@@ -215,24 +239,40 @@ exit \"$STUB_EXIT\"
         command.output().expect("sh runs")
     }
 
+    /// A restore's error output goes through a 64 KiB tail, not a file
+    /// (#191, case 3): while the restore runs, the seed directory holds
+    /// the 10-byte seed and nothing that grows with the 2 MiB of
+    /// warnings; the script exits with the restore's own status (0, 1, 3
+    /// and a SIGKILL, 128 + 9), and a restore that prints nothing gives
+    /// no error output.
     #[test]
     fn restores_keep_their_output_small() {
         let s = scratch("restore");
-        let file = s.0.join("k_s1");
+        let file = s.0.join("seeds").join("k_s1");
         let file_text = file.to_str().expect("UTF-8 scratch path");
         for restore in [RESTORE_SQL, RESTORE_DUMP] {
-            for (exit, options) in [(0, None), (3, Some("-c work_mem=1MB"))] {
+            for (exit, code, options) in [
+                ("0", 0, None),
+                ("1", 1, None),
+                ("3", 3, Some("-c work_mem=1MB")),
+                ("kill", 137, None),
+            ] {
                 std::fs::write(&file, b"SELECT 1;\n").expect("seed");
+                let _ = std::fs::remove_file(s.0.join("size"));
                 let out = script(&s.0, restore, &[file_text, "10", "k_s1"], options, exit);
-                assert_eq!(out.status.code(), Some(exit), "{out:?}");
+                assert_eq!(out.status.code(), Some(code), "{exit}: {out:?}");
                 assert!(out.stdout.is_empty(), "results reached stdout");
                 assert!(out.stderr.len() <= 65_536, "{} bytes", out.stderr.len());
                 assert!(
                     out.stderr.ends_with(b"ERROR:  the last error\n"),
                     "the tail lost the error"
                 );
-                assert!(!file.exists(), "the seed file stayed");
-                assert!(!s.0.join("k_s1.err").exists(), "the error file stayed");
+                let held = std::fs::read_to_string(s.0.join("size")).expect("size");
+                assert_eq!(held.trim(), "10", "{exit}: the seed directory grew");
+                let left: Vec<_> = std::fs::read_dir(s.0.join("seeds"))
+                    .expect("seed dir")
+                    .collect();
+                assert!(left.is_empty(), "{exit}: files stayed: {left:?}");
                 let seen = std::fs::read_to_string(s.0.join("options")).expect("options");
                 let want = match options {
                     Some(o) => format!("{o} -c client_min_messages=warning\n"),
@@ -240,6 +280,20 @@ exit \"$STUB_EXIT\"
                 };
                 assert_eq!(seen, want);
             }
+            std::fs::write(&file, b"SELECT 1;\n").expect("seed");
+            let out = script(&s.0, restore, &[file_text, "10", "k_s1"], None, "quiet");
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+            assert!(!file.exists(), "the seed file stayed");
+        }
+    }
+
+    /// No script names an error file: nothing in the pod grows with a
+    /// seed's error output (#191, case 3).
+    #[test]
+    fn scripts_hold_no_error_file() {
+        for script in SCRIPTS {
+            assert!(!script.contains(".err"), "{script}");
         }
     }
 
@@ -253,7 +307,7 @@ exit \"$STUB_EXIT\"
             RESTORE_SQL,
             &[file.to_str().expect("UTF-8"), "11", "k_s1"],
             None,
-            0,
+            "0",
         );
         assert_eq!(out.status.code(), Some(1));
         assert!(
@@ -267,7 +321,7 @@ exit \"$STUB_EXIT\"
     #[test]
     fn psql_sessions_keep_notices_off() {
         let s = scratch("psql");
-        let out = script(&s.0, PSQL, &["--dbname=postgres"], Some("-c a=b"), 0);
+        let out = script(&s.0, PSQL, &["--dbname=postgres"], Some("-c a=b"), "0");
         assert_eq!(out.status.code(), Some(0));
         // psql's results are the adapter's to read (the version).
         assert_eq!(out.stdout.len(), 2_097_152);
