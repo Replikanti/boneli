@@ -2140,16 +2140,16 @@
    "title": "boneli-data-postgres: cleanup after a killed psql under misconfiguration, and per-row warning seeds",
    "epic": null,
    "order": 83,
-   "state": "pr-review",
-   "owner": "a994ac16",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 193,
    "note": "",
-   "updated_at": "2026-12-03T02:47:51+00:00",
+   "updated_at": "2026-12-03T03:13:44+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2238,14 +2238,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T17:29:41+00:00",
-   "issue": 31,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0ae8fed0",
-   "note": null
-  },
   {
    "at": "2026-12-02T17:31:50+00:00",
    "issue": 182,
@@ -2637,6 +2629,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-03T03:13:44+00:00",
+   "issue": 191,
+   "from": "pr-review",
+   "to": "done",
+   "by": "a994ac16",
+   "note": null
   }
  ],
  "open": [
@@ -2659,11 +2659,10 @@
   69,
   182,
   190,
-  191,
   196
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:13:17+00:00",
+ "updated_at": "2026-12-03T03:13:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
