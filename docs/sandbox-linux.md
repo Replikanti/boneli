@@ -30,7 +30,7 @@ callers.
 | A runner user in no group but its own | supplementary groups stay effective inside (ADR-007 D1) | `id -G` |
 | The runner in the host's user, PID and mount namespaces | the kernel's modprobe and binfmt_misc interpreters resolve there, so the module and binfmt checks read the host's files only there (ADR-042 D9) | `readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt` as the runner: `user:[4026531837]`, `pid:[4026531836]`, and from Linux 6.17 `mnt:[4026531832]`; the `/` line of `/proc/self/mountinfo` equal to `/proc/1/mountinfo`'s |
 | No binfmt_misc entry with `F` whose interpreter the runner's user owns or others may write | a sandbox runs it and can change it (ADR-047) | `cat /proc/sys/fs/binfmt_misc/*` |
-| The adapter root not on ext4 with fast commits | on Linux 6.1 a pod's `fsync` of a host file it read held every write to that file system for up to 11.6 s (ADR-049) | `dumpe2fs -h <device>` as root lists `fast_commit` among the features; the preflight reads `/proc/fs/ext4/<device>/fc_info` |
+| The adapter root not on ext4 with fast commits, nor on overlayfs or ecryptfs over such a file system; for an overlay root, its upper directory searchable by the runner's user | on Linux 6.1 a pod's `fsync` of a host file it read held every write to that file system for up to 11.6 s, and overlayfs and ecryptfs pass that `fsync` to the file system beneath (ADR-049, D7) | `findmnt -no FSTYPE,SOURCE,OPTIONS -T <root>` shows the root's type, and for overlay `upperdir=`, for ecryptfs the lower directory as its source; `dumpe2fs -h <device>` of that file system as root lists `fast_commit` among the features; the preflight reads `/proc/fs/ext4/<device>/fc_info` |
 
 `boneli-sys`'s `Features::probe` tries the first five itself (ADR-007 D3).
 The host-setup block in `CLAUDE.md` prepares a test host; a production
@@ -159,7 +159,16 @@ it back (D4). The root check reads the counters of
 `/proc/fs/ext4/<device>/fc_info`, which move only where fast commits are
 on; on a fresh ext4 file system where they read 0, `new` writes and syncs
 up to three one-byte files `fast-commit-probe` in the new root first, and
-every `create` reads them again. A check that fails refuses: `new` with
+every `create` reads them again. On a root on overlayfs or ecryptfs the check reads
+the file system of the upper or lower directory instead (ADR-049, D7). For
+an overlay it first proves that `upperdir=` still names the upper
+directory: at `new` and at every `create` it makes an empty file
+`stack-mark-<pid>-<n>` in the root, looks for it there and removes it (no
+data, no sync); an ecryptfs root is proved by the inode number and the
+`statfs` file system id of its mount point, which must be the source's.
+An upper or lower directory on a FUSE, network or stacking file system
+cannot be told: mounted over that path, such a file system shows the
+files of the real directory, so the mark proves nothing about it. A check that fails refuses: `new` with
 `OpenError::Host`, `create` with `SandboxError::Failed`; the text names the
 fix and the override. A host changed while the runner lives (a remount, a
 new binfmt entry, a module configuration removed) refuses the next `create`.
@@ -176,7 +185,7 @@ at start and after creates.
 | `allow_module_autoload` | modules a sandbox can make the kernel load | a classifier's or handler's code runs in the host kernel at a sandbox's request; no capability inside makes use of it, the risk is the code itself |
 | `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
 | `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
-| `allow_ext4_fast_commit` | a root on ext4 with fast commits, or one where that cannot be told | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
+| `allow_ext4_fast_commit` | a root on ext4 with fast commits, or on overlayfs or ecryptfs over one, or one where that cannot be told (an overlay whose upper directory the runner cannot look up or that a mark does not prove, an ecryptfs whose source a file system id does not prove, an upper or lower directory on a stacking, FUSE or network file system, aufs, shiftfs) | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
 
 `boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
 seccomp) and `nsdelegate` have no override: the runtime refuses such a host
@@ -266,9 +275,11 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
 - `workspace_inodes` is exact only where files carry no security label
   (D4).
 - The fast commit check refuses an ext4 root where `/proc/fs/ext4` is
-  hidden, passes a root on a stacking file system (overlayfs, ecryptfs)
-  over ext4 with fast commits (it reads the type of the root's own mount;
-  read in the source, not run), and the probes at `new` can miss fast
-  commits on a file system that a neighbour makes commit many times a
-  second; the first `create`'s own name files then move the counters, and
-  the next one refuses (ADR-049, D6).
+  hidden; it resolves one stacking level of overlayfs and ecryptfs and
+  refuses an upper or lower directory on a stacking, FUSE or network file
+  system, aufs and shiftfs as "cannot be told", while other
+  out-of-tree stacking file systems pass on their own type; ecryptfs is
+  tested on fixtures only (ADR-049, D6 and D7). The probes at `new` can
+  miss fast commits on a file system that a neighbour makes commit many
+  times a second; the first `create`'s own name files then move the
+  counters, and the next one refuses (ADR-049, D6).

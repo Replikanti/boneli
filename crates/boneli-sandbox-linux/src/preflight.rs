@@ -19,8 +19,10 @@
 //!
 //! - The adapter root on ext4 with fast commits: on Linux 6.1 a pod's
 //!   `fsync` of a host file it read held every write to that file system
-//!   for seconds (ADR-049). Unlike the others it looks at the root, so it
-//!   runs apart from [`check`], in [`root_file_system`].
+//!   for seconds (ADR-049). A root on overlayfs or ecryptfs is judged by
+//!   the file system of its upper or lower directory, which a pod's `fsync`
+//!   reaches (D7). Unlike the others it looks at the root, so it runs apart
+//!   from [`check`], in [`root_file_system`].
 //!
 //! The last four have an override each in
 //! [`HostOverrides`](crate::HostOverrides), and what an override lets
@@ -31,9 +33,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use boneli_sys::{Features, Missing};
 
@@ -77,6 +80,14 @@ pub(crate) struct Sources {
     /// One probe of the fast commit check: a write and an `fdatasync` in
     /// the adapter root.
     pub(crate) probe: fn(&Path) -> io::Result<()>,
+    /// `stat` of a path, symlinks followed: its device and inode.
+    pub(crate) stat: fn(&Path) -> io::Result<(u64, u64)>,
+    /// The proof of a stacked root's backing directory: whether a file
+    /// made in the root (first) appears in the directory (second).
+    pub(crate) mark: fn(&Path, &Path) -> io::Result<bool>,
+    /// The file system id `statfs` reports for a path (0: none); through
+    /// ecryptfs, its lower file system's.
+    pub(crate) fs_id: fn(&Path) -> io::Result<u64>,
 }
 
 impl Sources {
@@ -89,6 +100,9 @@ impl Sources {
             features,
             sys: PathBuf::from("/sys"),
             probe,
+            stat,
+            mark,
+            fs_id,
         }
     }
 }
@@ -248,8 +262,9 @@ impl fmt::Display for HostGap {
                 f,
                 "{why}. On Linux 6.1 a pod held every write to such a file system for up to \
                  11.6 s through `fsync` of host files it read, and on 7.2 nothing measurable \
-                 (ADR-049). Fix: put the root on a file system without ext4 fast commits \
-                 (mke2fs does not enable them by default; `dumpe2fs -h <device>` lists \
+                 (ADR-049). Fix: put the root on a file system without ext4 fast commits, and \
+                 a root on overlayfs or ecryptfs also its upper or lower directory (mke2fs \
+                 does not enable them by default; `dumpe2fs -h <device>` lists \
                  `fast_commit` among the features where they are on), or accept it with the \
                  override HostOverrides::allow_ext4_fast_commit"
             ),
@@ -308,6 +323,43 @@ const PROBE_FILE: &str = "fast-commit-probe";
 /// The file system types the ext4 driver mounts.
 const EXT_TYPES: [&str; 3] = ["ext2", "ext3", "ext4"];
 
+/// The stacking file systems whose backing directory the check resolves
+/// (ADR-049, D7): both pass a pod's `fsync` down in the caller, overlay to
+/// the upper file (`ovl_fsync`), ecryptfs to the lower one
+/// (`ecryptfs_fsync`).
+const STACKED: [&str; 2] = ["overlay", "ecryptfs"];
+
+/// Out-of-tree stacking file systems known to pass `fsync` down, whose
+/// backing directory the check does not resolve: a root on one cannot be
+/// told (ADR-049, D7).
+const UNRESOLVED: [&str; 2] = ["aufs", "shiftfs"];
+
+/// Network file systems: a directory on one can be another directory of
+/// this host, exported back (ADR-049, D7).
+const NETWORK: [&str; 10] = [
+    "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "ceph", "afs", "coda", "orangefs",
+];
+
+/// What kind of file system `kind` is when a directory on it can show the
+/// files of another one, which then gets the writes: a stacking, a FUSE
+/// or a network file system. Beneath a stacked root such a backing
+/// directory cannot be told: the mark and the inode see through it, and
+/// its own device is not the one a pod's `fsync` reaches (ADR-049, D7).
+fn mirror(kind: &str) -> Option<&'static str> {
+    if STACKED.contains(&kind) || UNRESOLVED.contains(&kind) {
+        Some("a stacking file system")
+    } else if kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.") {
+        Some("a FUSE file system")
+    } else if NETWORK.contains(&kind) {
+        Some("a network file system")
+    } else {
+        None
+    }
+}
+
+/// The name a mark file starts with, before the process id and a counter.
+const MARK_FILE: &str = "stack-mark-";
+
 /// One probe: a new file of one byte in `root`, written back with
 /// `fdatasync`, then removed. On ext4 with fast commits that is a fast
 /// commit, which `fc_info` counts.
@@ -329,7 +381,11 @@ fn probe(root: &Path) -> io::Result<()> {
 /// or ext4 mount, the counters of `fs/ext4/<device>/fc_info`, which move
 /// only where fast commits are on. While they read 0 it runs up to
 /// `probes` probes and reads them again. What it cannot read or parse
-/// refuses. `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
+/// refuses. On an overlay or ecryptfs root it judges the file system of the
+/// upper or lower directory instead, once it proved that directory
+/// ([`stacked_backing`]); the probes still go through the root. `aufs` and
+/// `shiftfs` roots, and a backing directory on a stacking, FUSE or network
+/// file system ([`mirror`]), cannot be told (ADR-049, D7). `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
 /// since its own name files are a probe and fast commits cannot be turned
 /// on by a remount.
 pub(crate) fn root_file_system(
@@ -353,21 +409,106 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
             root.display()
         ),
     };
-    let meta = fs::metadata(root)
+    let (dev, _) = (sources.stat)(root)
         .map_err(|e| unknown(format!("{} cannot be looked at: {e}", root.display())))?;
-    let (major, minor) = dev_numbers(meta.dev());
+    let (major, minor) = dev_numbers(dev);
     let file = sources.proc.join("self/mountinfo");
     let mountinfo = fs::read_to_string(&file)
         .map_err(|e| unknown(format!("{} cannot be read: {e}", file.display())))?;
+    let lines = mount_lines(&mountinfo, major, minor).map_err(unknown)?;
     // No line names a device number a file system gives its files on its
     // own (a btrfs subvolume); ext4 reports its block device in `st_dev`
     // and in mountinfo alike.
-    let Some(kind) = mount_type(&mountinfo, major, minor).map_err(unknown)? else {
+    let Some(kind) = agreed_type(&lines, major, minor).map_err(unknown)? else {
         return Ok(());
     };
-    if !EXT_TYPES.contains(&kind.as_str()) {
+    if UNRESOLVED.contains(&kind) {
+        return Err(unknown(format!(
+            "it is on {kind}, a stacking file system whose lower file system this check does \
+             not resolve (ADR-049, D7)"
+        )));
+    }
+    if !STACKED.contains(&kind) {
+        if !EXT_TYPES.contains(&kind) {
+            return Ok(());
+        }
+        let subject = format!("the adapter root {}", root.display());
+        return counters(
+            sources,
+            root,
+            probes,
+            (major, minor),
+            kind,
+            &subject,
+            &unknown,
+        );
+    }
+    let Some(backing) = stacked_backing(sources, root, dev, kind, &lines).map_err(unknown)? else {
+        return Ok(());
+    };
+    // One level is resolved: the backing directory's own file system, by
+    // the same steps as a plain root's.
+    let chain = format!(
+        "it is on {kind}, whose {} directory {}",
+        backing.role,
+        backing.named.display()
+    );
+    let (back_dev, _) = (sources.stat)(&backing.dir).map_err(|e| {
+        unknown(format!(
+            "{chain}: {} cannot be looked at: {e}",
+            backing.dir.display()
+        ))
+    })?;
+    let (back_major, back_minor) = dev_numbers(back_dev);
+    let back_lines = mount_lines(&mountinfo, back_major, back_minor)
+        .map_err(|e| unknown(format!("{chain}: {e}")))?;
+    let Some(back_kind) = agreed_type(&back_lines, back_major, back_minor)
+        .map_err(|e| unknown(format!("{chain}: {e}")))?
+    else {
+        return Ok(());
+    };
+    if let Some(class) = mirror(back_kind) {
+        return Err(unknown(format!(
+            "{chain} is on {back_kind}, {class}, which can show the files of another \
+             directory: a second stacking level, or a mount over that directory made after \
+             the {kind} mount, so its own device need not be the one a write there reaches \
+             (ADR-049, D7)"
+        )));
+    }
+    if !EXT_TYPES.contains(&back_kind) {
         return Ok(());
     }
+    let subject = format!(
+        "the adapter root {} is on {kind}, whose {} directory {}",
+        root.display(),
+        backing.role,
+        backing.named.display()
+    );
+    let unknown_below = |what: String| unknown(format!("{chain} is on {back_kind}: {what}"));
+    counters(
+        sources,
+        root,
+        probes,
+        (back_major, back_minor),
+        back_kind,
+        &subject,
+        &unknown_below,
+    )
+}
+
+/// The counters of the ext2, ext3 or ext4 file system on device
+/// `<major>:<minor>`, and the probes through `root` while they read 0
+/// (ADR-049, D2 steps 3 to 5). `subject` names what is on that file system
+/// in a refusal: the root, or the root and its upper or lower directory.
+fn counters(
+    sources: &Sources,
+    root: &Path,
+    probes: u32,
+    (major, minor): (u32, u32),
+    kind: &str,
+    subject: &str,
+    unknown: &dyn Fn(String) -> HostGap,
+) -> Result<(), HostGap> {
     let link = sources.sys.join(format!("dev/block/{major}:{minor}"));
     let target = fs::read_link(&link)
         .map_err(|e| unknown(format!("{} cannot be read: {e}", link.display())))?;
@@ -385,9 +526,8 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         if commits > 0 || ineligible > 0 {
             return Err(HostGap::Ext4FastCommit {
                 why: format!(
-                    "the adapter root {} is on {kind} with fast commits: {} of device {name} \
-                     reads {commits} commits and {ineligible} ineligible",
-                    root.display(),
+                    "{subject} is on {kind} with fast commits: {} of device {name} reads \
+                     {commits} commits and {ineligible} ineligible",
                     info.display()
                 ),
             });
@@ -395,6 +535,8 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         if done >= probes {
             return Ok(());
         }
+        // Through the root, so through the stacking layer where there is
+        // one: what a pod's `fsync` takes.
         (sources.probe)(root).map_err(|e| {
             unknown(format!(
                 "the probe write and fdatasync in {} failed: {e}",
@@ -403,6 +545,267 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         })?;
         done += 1;
     }
+}
+
+/// The directory beneath a stacked root whose file system its `fsync`
+/// reaches: for overlay the root's place in the upper directory, for
+/// ecryptfs the lower directory.
+struct Backing {
+    /// `upper` or `lower`.
+    role: &'static str,
+    /// The directory as the mount names it: `upperdir=` or the source.
+    named: PathBuf,
+    /// The directory to stat.
+    dir: PathBuf,
+}
+
+/// The backing directory of `root` on the stacked mount `kind` of device
+/// `dev`, whose mountinfo lines are `lines`, proved to be the one the
+/// kernel writes to (ADR-049, D7); `None` for an overlay without an upper
+/// layer, which is read-only. An error is a "cannot be told".
+fn stacked_backing(
+    sources: &Sources,
+    root: &Path,
+    dev: u64,
+    kind: &str,
+    lines: &[MountLine],
+) -> Result<Option<Backing>, String> {
+    // One superblock: every mount of it shows its source and its super
+    // options.
+    let first = &lines[0];
+    if lines
+        .iter()
+        .any(|l| l.source != first.source || l.options != first.options)
+    {
+        return Err(format!(
+            "it is on {kind}, and the mountinfo lines of its device disagree on the source or \
+             the options"
+        ));
+    }
+    // The mount the root is reached through: the deepest mount point that
+    // holds it, component by component.
+    let mut holding: Option<(&MountLine, &Path)> = None;
+    for line in lines {
+        let Ok(rest) = root.strip_prefix(&line.point) else {
+            continue;
+        };
+        match holding {
+            Some((seen, _))
+                if seen.point.components().count() > line.point.components().count() => {}
+            Some((seen, _)) if seen.point == line.point => {
+                if seen.root != line.root {
+                    return Err(format!(
+                        "it is on {kind}, and two mounts of it at {} have the mount roots {} and \
+                         {}",
+                        line.point.display(),
+                        seen.root.display(),
+                        line.root.display()
+                    ));
+                }
+            }
+            _ => holding = Some((line, rest)),
+        }
+    }
+    let Some((line, rest)) = holding else {
+        return Err(format!(
+            "it is on {kind}, and no mountinfo line of its device has a mount point that holds it"
+        ));
+    };
+    if kind == "overlay" {
+        overlay_backing(sources, root, line, rest)
+    } else {
+        ecryptfs_backing(sources, dev, lines).map(Some)
+    }
+}
+
+/// An overlay's upper directory: the `upperdir=` option, with the mount
+/// root and the rest of the root's path below it, proved by a mark made in
+/// the root that appears there.
+fn overlay_backing(
+    sources: &Sources,
+    root: &Path,
+    line: &MountLine,
+    rest: &Path,
+) -> Result<Option<Backing>, String> {
+    let Some(upper) = overlay_upper(&line.options).map_err(|e| format!("it is on overlay: {e}"))?
+    else {
+        // The kernel forces an overlay without an upper layer read-only:
+        // no write and no `fsync` reaches a layer.
+        if line.options.split(',').next() == Some("ro") {
+            return Ok(None);
+        }
+        return Err(String::from(
+            "it is on overlay, whose mount has no upperdir= option and is not read-only",
+        ));
+    };
+    let named = PathBuf::from(OsString::from_vec(upper.clone()));
+    // The kernel looked the string up relative to the mounter's working
+    // directory, after its own unescaping of `\`: neither can be read back.
+    if upper.first() != Some(&b'/') {
+        return Err(format!(
+            "it is on overlay, whose upperdir= {:?} is not an absolute path",
+            named.display()
+        ));
+    }
+    if upper.contains(&b'\\') {
+        return Err(format!(
+            "it is on overlay, whose upperdir= {} holds a `\\`, which the kernel unescaped \
+             before its lookup",
+            named.display()
+        ));
+    }
+    let Ok(below) = line.root.strip_prefix("/") else {
+        return Err(format!(
+            "it is on overlay, whose mount root {} is not absolute",
+            line.root.display()
+        ));
+    };
+    let mut dir = named.clone();
+    for part in below.components().chain(rest.components()) {
+        dir.push(part);
+    }
+    let chain = format!(
+        "it is on overlay, whose upper directory {}",
+        named.display()
+    );
+    match (sources.mark)(root, &dir) {
+        Ok(true) => Ok(Some(Backing {
+            role: "upper",
+            named,
+            dir,
+        })),
+        Ok(false) => Err(format!(
+            "{chain}: a file made in the root did not appear in {}, so {} is not this overlay's \
+             upper directory now",
+            dir.display(),
+            named.display()
+        )),
+        Err(e) => Err(format!(
+            "{chain}: a file made in the root to find in {} failed: {e}",
+            dir.display()
+        )),
+    }
+}
+
+/// ecryptfs's lower directory: its source, proved by a mount of its root,
+/// which reports the lower directory's inode number (`ecryptfs_getattr`)
+/// and the lower file system's id (`ecryptfs_statfs`): the source must have
+/// both, on a device other than this mount's.
+fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<Backing, String> {
+    let named = PathBuf::from(OsString::from_vec(lines[0].source.clone()));
+    if !named.is_absolute() {
+        return Err(format!(
+            "it is on ecryptfs, whose source {:?} is not an absolute path",
+            named.display()
+        ));
+    }
+    let chain = format!(
+        "it is on ecryptfs, whose lower directory {}",
+        named.display()
+    );
+    let top = lines
+        .iter()
+        .find(|l| l.root == Path::new("/"))
+        .ok_or_else(|| format!("{chain}: no mountinfo line of it has the mount root /"))?;
+    let (point_dev, point_ino) = (sources.stat)(&top.point)
+        .map_err(|e| format!("{chain}: {} cannot be looked at: {e}", top.point.display()))?;
+    let (lower_dev, lower_ino) =
+        (sources.stat)(&named).map_err(|e| format!("{chain}: it cannot be looked at: {e}"))?;
+    // The source path reaches this mount itself (`mount -t ecryptfs /d /d`,
+    // or a bind of the mount over the source): the lower directory is
+    // hidden under the mount and cannot be reached by its path.
+    if lower_dev == dev {
+        return Err(format!(
+            "{chain}: the path reaches this ecryptfs mount itself, so the lower directory is \
+             hidden under the mount"
+        ));
+    }
+    if point_dev != dev || point_ino != lower_ino {
+        return Err(format!(
+            "{chain}: its mount point {} has inode {point_ino} on device {}:{} and the source \
+             inode {lower_ino}, so the source is not this mount's lower directory now",
+            top.point.display(),
+            dev_numbers(point_dev).0,
+            dev_numbers(point_dev).1
+        ));
+    }
+    // The inode number alone does not name a file system (every ext4 root
+    // is inode 2, a btrfs subvolume root 256). ecryptfs reports its lower
+    // file system's id (`ecryptfs_statfs`); the source's must be that one,
+    // and an id of 0 proves nothing.
+    let point_id = (sources.fs_id)(&top.point).map_err(|e| {
+        format!(
+            "{chain}: the file system id of {} cannot be read: {e}",
+            top.point.display()
+        )
+    })?;
+    let lower_id = (sources.fs_id)(&named)
+        .map_err(|e| format!("{chain}: its file system id cannot be read: {e}"))?;
+    if point_id == 0 {
+        return Err(format!(
+            "{chain}: its mount point {} reports no file system id (0), so the source cannot \
+             be proved to be this mount's lower directory",
+            top.point.display()
+        ));
+    }
+    if point_id != lower_id {
+        return Err(format!(
+            "{chain}: its mount point {} reports the file system id {point_id:#x} and the \
+             source {lower_id:#x}, so the source is not this mount's lower directory now",
+            top.point.display()
+        ));
+    }
+    Ok(Backing {
+        role: "lower",
+        dir: named.clone(),
+        named,
+    })
+}
+
+/// The name of the next mark file: unique per process and call, so
+/// concurrent checks of one root never collide.
+pub(crate) fn mark_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{MARK_FILE}{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The proof of an overlay's upper directory: an empty file made in `root`
+/// is a regular file in `backing` too. Nothing is written or synced; the
+/// file is removed through `root` whatever the lookup found.
+pub(crate) fn mark(root: &Path, backing: &Path) -> io::Result<bool> {
+    let name = mark_name();
+    let path = root.join(&name);
+    drop(
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?,
+    );
+    let seen = match fs::symlink_metadata(backing.join(&name)) {
+        Ok(meta) => Ok(meta.file_type().is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let removed = fs::remove_file(&path);
+    let seen = seen?;
+    removed?;
+    Ok(seen)
+}
+
+/// `stat` with symlinks followed, as the kernel looked up `upperdir=` and
+/// an ecryptfs source (`LOOKUP_FOLLOW`).
+fn stat(path: &Path) -> io::Result<(u64, u64)> {
+    fs::metadata(path).map(|m| (m.dev(), m.ino()))
+}
+
+/// `statfs`'s file system id, from `boneli-sys`.
+fn fs_id(path: &Path) -> io::Result<u64> {
+    boneli_sys::fs::file_system_id(path).map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// A device number's major and minor, as glibc's `gnu_dev_major` and
@@ -415,40 +818,151 @@ pub(crate) fn dev_numbers(dev: u64) -> (u32, u32) {
     (major as u32, minor as u32)
 }
 
+/// One line of `self/mountinfo` (proc(5)), with the mount root, the mount
+/// point and the source decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MountLine {
+    /// The directory of the file system that is the root of this mount.
+    pub(crate) root: PathBuf,
+    /// Where it is mounted.
+    pub(crate) point: PathBuf,
+    /// The file system type.
+    pub(crate) kind: String,
+    /// The source: a device, a directory, or anything the mounter passed.
+    pub(crate) source: Vec<u8>,
+    /// The super options as printed: their values are escaped, and a `,`
+    /// in one is `\054`.
+    pub(crate) options: String,
+}
+
+/// The mountinfo lines of the device `<major>:<minor>`, in order. An error
+/// when such a line is cut short or holds an escape the kernel does not
+/// print.
+pub(crate) fn mount_lines(
+    mountinfo: &str,
+    major: u32,
+    minor: u32,
+) -> Result<Vec<MountLine>, String> {
+    let dev = format!("{major}:{minor}");
+    let mut found = Vec::new();
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.get(2) != Some(&dev.as_str()) {
+            continue;
+        }
+        // The root and the mount point start with `/`, and no option or
+        // optional field is `-`, so the first `-` is the separator.
+        let sep = fields.iter().skip(3).position(|f| *f == "-").map(|i| i + 3);
+        let kind = sep
+            .and_then(|s| fields.get(s + 1))
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| format!("a mountinfo line of device {dev} has no type: {line:?}"))?;
+        let (Some(root), Some(point), Some(source), Some(options)) = (
+            fields.get(3),
+            fields.get(4),
+            sep.and_then(|s| fields.get(s + 2)),
+            sep.and_then(|s| fields.get(s + 3)),
+        ) else {
+            return Err(format!(
+                "a mountinfo line of device {dev} is cut short: {line:?}"
+            ));
+        };
+        let decoded = |field: &str| {
+            unescape(field).map_err(|e| format!("a mountinfo line of device {dev}: {e}"))
+        };
+        found.push(MountLine {
+            root: PathBuf::from(OsString::from_vec(decoded(root)?)),
+            point: PathBuf::from(OsString::from_vec(decoded(point)?)),
+            kind: (*kind).to_string(),
+            source: decoded(source)?,
+            options: (*options).to_string(),
+        });
+    }
+    Ok(found)
+}
+
+/// The one type of the lines of a device: `None` when there is no line,
+/// an error when they disagree.
+fn agreed_type(lines: &[MountLine], major: u32, minor: u32) -> Result<Option<&str>, String> {
+    let mut found: Option<&str> = None;
+    for line in lines {
+        match found {
+            None => found = Some(&line.kind),
+            Some(seen) if seen == line.kind => {}
+            Some(seen) => {
+                return Err(format!(
+                    "the mountinfo lines of device {major}:{minor} name the types {seen} and {}",
+                    line.kind
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The file system type of the device `<major>:<minor>` in a mountinfo
 /// text: the field after the ` - ` separator of every line whose third
 /// field names the device. `None` when no line does; an error when the
-/// lines disagree or one has no type.
+/// lines disagree or one has no type. The check itself reads
+/// [`mount_lines`]; this is the tests' view.
+#[cfg(test)]
 pub(crate) fn mount_type(
     mountinfo: &str,
     major: u32,
     minor: u32,
 ) -> Result<Option<String>, String> {
-    let dev = format!("{major}:{minor}");
-    let mut found: Option<&str> = None;
-    for line in mountinfo.lines() {
-        let mut fields = line.split(' ');
-        if fields.nth(2) != Some(dev.as_str()) {
+    let lines = mount_lines(mountinfo, major, minor)?;
+    agreed_type(&lines, major, minor).map(|k| k.map(String::from))
+}
+
+/// A mountinfo field decoded: the kernel prints a byte it escapes as `\`
+/// and exactly three octal digits (`seq_escape`, `mangle`), never `\000`.
+/// Any other `\` is an error.
+pub(crate) fn unescape(field: &str) -> Result<Vec<u8>, String> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
             continue;
         }
-        // The root and the mount point start with `/`, and no option or
-        // optional field is `-`, so the first `-` is the separator.
-        let kind = fields
-            .skip_while(|f| *f != "-")
-            .nth(1)
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| format!("a mountinfo line of device {dev} has no type: {line:?}"))?;
-        match found {
-            None => found = Some(kind),
-            Some(seen) if seen == kind => {}
-            Some(seen) => {
-                return Err(format!(
-                    "the mountinfo lines of device {dev} name the types {seen} and {kind}"
-                ));
-            }
-        }
+        let byte = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .map(|d| d.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0')))
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| *v != 0)
+            .ok_or_else(|| {
+                format!("{field:?} has a `\\` that is not an octal escape of a byte from 1 to 255")
+            })?;
+        out.push(byte);
+        i += 4;
     }
-    Ok(found.map(String::from))
+    Ok(out)
+}
+
+/// The decoded value of an overlay's `upperdir=` super option: `None`
+/// without one; an error when it is there twice, has no value or does not
+/// decode. The key is compared byte for byte after decoding.
+pub(crate) fn overlay_upper(options: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut found = None;
+    for option in options.split(',') {
+        let (key, value) = match option.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (option, None),
+        };
+        if unescape(key)? != b"upperdir" {
+            continue;
+        }
+        let value = value.ok_or("its upperdir option has no value")?;
+        if found.is_some() {
+            return Err(String::from("its options name upperdir= twice"));
+        }
+        found = Some(unescape(value)?);
+    }
+    Ok(found)
 }
 
 /// The `commits` and `ineligible` counters of an `fc_info` text: exactly

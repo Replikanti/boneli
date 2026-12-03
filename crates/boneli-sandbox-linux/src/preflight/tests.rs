@@ -134,6 +134,9 @@ impl Fixture {
             features: ok,
             sys: self.path("sys"),
             probe: fixture_probe,
+            stat: fixture_stat,
+            mark: fixture_mark,
+            fs_id: fixture_fs_id,
         }
     }
 
@@ -830,6 +833,8 @@ struct Probe {
     fc_info: Option<PathBuf>,
     /// The probe fails.
     fails: bool,
+    /// The root of every call, in order.
+    roots: Vec<PathBuf>,
 }
 
 thread_local! {
@@ -838,10 +843,11 @@ thread_local! {
 
 /// The fixtures' probe: counts the call, and fails or moves the counters
 /// when the test says so.
-fn fixture_probe(_root: &Path) -> io::Result<()> {
+fn fixture_probe(root: &Path) -> io::Result<()> {
     PROBE.with(|p| {
         let mut p = p.borrow_mut();
         p.calls += 1;
+        p.roots.push(root.to_path_buf());
         if p.fails {
             return Err(io::Error::other("the fixture's probe fails"));
         }
@@ -861,6 +867,7 @@ fn reset_probe(moves_on: Option<u32>, fc_info: Option<PathBuf>, fails: bool) {
             moves_on,
             fc_info,
             fails,
+            roots: Vec::new(),
         };
     });
 }
@@ -1089,10 +1096,10 @@ fn fast_commit_other_file_systems_pass() {
         "btrfs",
         "xfs",
         "tmpfs",
-        "overlay",
         "f2fs",
         "ext4dev",
         "fuse.ext4",
+        "fuse.fuse-overlayfs",
     ] {
         let f = Fixture::new("fc-other");
         f.on(kind, None);
@@ -1254,4 +1261,1252 @@ fn fast_commit_override_is_reported() {
     // Not needed: not reported.
     f.on("xfs", None);
     assert_eq!(f.root_check(over, FAST_COMMIT_PROBES), Ok(None));
+}
+
+// --- Stacked roots (#190, ADR-049 D7) ------------------------------------
+
+/// The anonymous device of the fixtures' overlay or ecryptfs mount, and
+/// the block device beneath it ([`DEVICE`] in the fixture's sysfs).
+const STACK_DEV: (u32, u32) = (0, 77);
+const BACK_DEV: (u32, u32) = (253, 9);
+
+/// The fixtures' paths. They do not exist: the stat and mark seams answer
+/// for them, and the probe seam writes nothing.
+const OVL_POINT: &str = "/bf-fixture/srv";
+const OVL_ROOT: &str = "/bf-fixture/srv/pods/root";
+const UPPER: &str = "/bf-fixture/disk/upper";
+const UPPER_ROOT: &str = "/bf-fixture/disk/upper/pods/root";
+const ECR_POINT: &str = "/bf-fixture/home";
+const ECR_ROOT: &str = "/bf-fixture/home/pods/root";
+const LOWER: &str = "/bf-fixture/disk/.private";
+
+/// An overlay's super options with [`UPPER`] as its upper directory.
+const OVL_OPTS: &str =
+    "rw,lowerdir=/bf-fixture/lower,upperdir=/bf-fixture/disk/upper,workdir=/bf-fixture/disk/work";
+
+/// glibc's `makedev`, the inverse of [`dev_numbers`].
+fn makedev((major, minor): (u32, u32)) -> u64 {
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
+}
+
+/// What the stat seam answers for a path: its device and inode, or an error.
+type Stat = Result<(u64, u64), ErrorKind>;
+
+thread_local! {
+    /// What the stat seam answers per path; any other path is stat'ed.
+    static STATS: RefCell<BTreeMap<PathBuf, Stat>> = const { RefCell::new(BTreeMap::new()) };
+    static MARK: RefCell<Mark> = RefCell::new(Mark::default());
+    /// What the file system id seam answers per path; any other path is
+    /// an error, so a test that reads one it did not set fails.
+    static FS_IDS: RefCell<BTreeMap<PathBuf, Result<u64, ErrorKind>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn fixture_fs_id(path: &Path) -> io::Result<u64> {
+    match FS_IDS.with(|s| s.borrow().get(path).copied()) {
+        Some(Ok(id)) => Ok(id),
+        Some(Err(kind)) => Err(io::Error::from(kind)),
+        None => Err(io::Error::other(format!(
+            "no fixture file system id for {}",
+            path.display()
+        ))),
+    }
+}
+
+fn set_fs_id(path: &str, id: Result<u64, ErrorKind>) {
+    FS_IDS.with(|s| s.borrow_mut().insert(PathBuf::from(path), id));
+}
+
+/// The file system id of the fixtures' lower file system.
+const LOWER_ID: u64 = 0x5d1c_77a0_93e4_0b12;
+
+fn fixture_stat(path: &Path) -> io::Result<(u64, u64)> {
+    match STATS.with(|s| s.borrow().get(path).copied()) {
+        Some(Ok(found)) => Ok(found),
+        Some(Err(kind)) => Err(io::Error::from(kind)),
+        None => fs::metadata(path).map(|m| (m.dev(), m.ino())),
+    }
+}
+
+fn set_stat(path: &str, dev: (u32, u32), ino: u64) {
+    STATS.with(|s| {
+        s.borrow_mut()
+            .insert(PathBuf::from(path), Ok((makedev(dev), ino)))
+    });
+}
+
+fn fail_stat(path: &str, kind: ErrorKind) {
+    STATS.with(|s| s.borrow_mut().insert(PathBuf::from(path), Err(kind)));
+}
+
+/// The mark seam: a file made in the root appears in one directory, the
+/// true upper directory, and nowhere else; or making it fails.
+#[derive(Default)]
+struct Mark {
+    seen_in: Option<PathBuf>,
+    fails: Option<ErrorKind>,
+    /// Every call: the root, and the directory looked in.
+    calls: Vec<(PathBuf, PathBuf)>,
+}
+
+fn fixture_mark(root: &Path, backing: &Path) -> io::Result<bool> {
+    MARK.with(|m| {
+        let mut m = m.borrow_mut();
+        m.calls.push((root.to_path_buf(), backing.to_path_buf()));
+        match m.fails {
+            Some(kind) => Err(io::Error::from(kind)),
+            None => Ok(m.seen_in.as_deref() == Some(backing)),
+        }
+    })
+}
+
+fn reset_mark(seen_in: Option<&str>, fails: Option<ErrorKind>) {
+    MARK.with(|m| {
+        *m.borrow_mut() = Mark {
+            seen_in: seen_in.map(PathBuf::from),
+            fails,
+            calls: Vec::new(),
+        };
+    });
+}
+
+fn mark_calls() -> Vec<(PathBuf, PathBuf)> {
+    MARK.with(|m| m.borrow().calls.clone())
+}
+
+fn probe_roots() -> Vec<PathBuf> {
+    PROBE.with(|p| p.borrow().roots.clone())
+}
+
+/// A value as `seq_escape` prints it: the bytes of `set` as `\ooo`.
+fn kernel_escape(value: &[u8], set: &[u8]) -> String {
+    value
+        .iter()
+        .map(|b| {
+            if set.contains(b) {
+                format!("\\{b:03o}")
+            } else {
+                char::from(*b).to_string()
+            }
+        })
+        .collect()
+}
+
+impl Fixture {
+    /// The mountinfo of a stacked root: the lines `stacked` (device
+    /// [`STACK_DEV`]), and a line of `backing` type for [`BACK_DEV`] at
+    /// `/bf-fixture/disk` (none: no line), with its sysfs link and an
+    /// `fc_info` of `counters` (none: no file).
+    fn stacked(&self, stacked: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
+        let (major, minor) = BACK_DEV;
+        let mut text =
+            String::from("30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n");
+        if let Some(kind) = backing {
+            text.push_str(&format!(
+                "61 1 {major}:{minor} / /bf-fixture/disk rw,relatime shared:7 - {kind} /dev/{DEVICE} rw\n"
+            ));
+        }
+        text.push_str(stacked);
+        self.write("proc/self/mountinfo", &text);
+        let link = self.path(&format!("sys/dev/block/{major}:{minor}"));
+        fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
+        let _ = fs::remove_file(&link);
+        symlink(format!("../../devices/virtual/block/{DEVICE}"), &link).expect("symlink");
+        if let Some((commits, ineligible)) = counters {
+            self.write(
+                &format!("proc/fs/ext4/{DEVICE}/fc_info"),
+                &fc_info(commits, ineligible),
+            );
+        }
+    }
+
+    /// [`OVL_ROOT`] on an overlay at [`OVL_POINT`] with the super options
+    /// `options`; its upper directory [`UPPER`] on `backing`. A mark made
+    /// in the root appears in [`UPPER_ROOT`].
+    fn on_overlay(&self, options: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
+        let (major, minor) = STACK_DEV;
+        self.stacked(
+            &format!(
+                "70 1 {major}:{minor} / {OVL_POINT} rw,relatime shared:9 - overlay overlay {options}\n"
+            ),
+            backing,
+            counters,
+        );
+        set_stat(OVL_ROOT, STACK_DEV, 11);
+        set_stat(UPPER_ROOT, BACK_DEV, 12);
+        reset_mark(Some(UPPER_ROOT), None);
+    }
+
+    /// [`ECR_ROOT`] on ecryptfs at [`ECR_POINT`] with the source `source`;
+    /// its lower directory [`LOWER`] on `backing`, with the inode of the
+    /// mount point (`ecryptfs_getattr` reports the lower inode's number).
+    fn on_ecryptfs(&self, source: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
+        let (major, minor) = STACK_DEV;
+        self.stacked(
+            &format!(
+                "72 1 {major}:{minor} / {ECR_POINT} rw,relatime shared:11 - ecryptfs {source} \
+                 rw,ecryptfs_sig=0123456789abcdef,ecryptfs_cipher=aes,ecryptfs_key_bytes=16\n"
+            ),
+            backing,
+            counters,
+        );
+        set_stat(ECR_ROOT, STACK_DEV, 21);
+        set_stat(ECR_POINT, STACK_DEV, 4242);
+        set_stat(LOWER, BACK_DEV, 4242);
+        // ecryptfs reports its lower file system's id.
+        set_fs_id(ECR_POINT, Ok(LOWER_ID));
+        set_fs_id(LOWER, Ok(LOWER_ID));
+        reset_mark(None, None);
+    }
+
+    fn stack_check(
+        &self,
+        root: &str,
+        host: HostOverrides,
+        probes: u32,
+    ) -> Result<Option<Overridden>, HostGap> {
+        root_file_system(&self.sources(), Path::new(root), host, probes)
+    }
+}
+
+fn fast_commit_override() -> HostOverrides {
+    HostOverrides {
+        allow_ext4_fast_commit: true,
+        ..HostOverrides::default()
+    }
+}
+
+/// The text of the gap the override let through.
+fn overridden_text(result: Result<Option<Overridden>, HostGap>) -> String {
+    match result {
+        Ok(Some(o @ Overridden::Host(HostGap::Ext4FastCommit { .. }))) => o.to_string(),
+        other => panic!("not overridden: {other:?}"),
+    }
+}
+
+#[test]
+fn mountinfo_lines_decode() {
+    // Escapes in the mount root, the mount point and the source; the
+    // options stay as printed; optional fields before the separator.
+    let text = "70 1 0:77 /a\\040b /mnt/x\\134y rw,relatime shared:9 master:3 - overlay \
+                over\\043lay rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w\n\
+                71 1 8:1 / /srv rw - ext4 /dev/sda1 rw";
+    let lines = mount_lines(text, 0, 77).expect("decoded");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].root, Path::new("/a b"));
+    assert_eq!(lines[0].point, Path::new("/mnt/x\\y"));
+    assert_eq!(lines[0].kind, "overlay");
+    assert_eq!(lines[0].source, b"over#lay");
+    assert_eq!(
+        lines[0].options,
+        "rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w"
+    );
+    // A last line without a newline.
+    let lines = mount_lines(text, 8, 1).expect("decoded");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].point, Path::new("/srv"));
+    assert_eq!(lines[0].source, b"/dev/sda1");
+    // No line of the device.
+    assert!(mount_lines(text, 8, 2).expect("decoded").is_empty());
+    // A byte above 0x7f stays a byte.
+    let lines = mount_lines("70 1 0:77 / /m\\377 rw - overlay s rw\n", 0, 77).expect("decoded");
+    assert_eq!(lines[0].point.as_os_str().as_bytes(), b"/m\xff");
+    // Every malformed escape is an error, never a panic: in the middle, at
+    // the end of a line, and at the end of the text.
+    for bad in [
+        "\\400", "\\9", "\\0", "\\04", "\\", "\\000", "\\0a1", "\\x41", "\\8000",
+    ] {
+        for text in [
+            format!("70 1 0:77 / /m{bad} rw - overlay s rw\n"),
+            format!("70 1 0:77 / /m rw - overlay s{bad} rw\n"),
+            format!("70 1 0:77 /r{bad} /m rw - overlay s rw"),
+            format!("70 1 0:77 / /m rw - overlay s{bad}"),
+        ] {
+            assert!(mount_lines(&text, 0, 77).is_err(), "{text:?}");
+        }
+        assert!(unescape(&format!("a{bad}")).is_err(), "{bad:?}");
+    }
+    // Lines cut short: no type, no source, no options.
+    for short in [
+        "70 1 0:77 / /m rw -\n",
+        "70 1 0:77 / /m rw\n",
+        "70 1 0:77 / /m rw - overlay\n",
+        "70 1 0:77 / /m rw - overlay overlay\n",
+        "70 1 0:77\n",
+    ] {
+        assert!(mount_lines(short, 0, 77).is_err(), "{short:?}");
+    }
+    assert_eq!(
+        unescape("a\\054b\\040c\\134d\\043e"),
+        Ok(b"a,b c\\d#e".to_vec())
+    );
+    assert_eq!(unescape(""), Ok(Vec::new()));
+}
+
+#[test]
+fn octal_unescape_round_trips_every_byte() {
+    // The sets seq_show_option escapes in a name and in a value, mangle()
+    // in a source, and seq_path/seq_dentry in a root and a mount point.
+    let sets: [&[u8]; 4] = [b",= \t\n\\", b", \t\n\\", b" \t\n\\#", b" \t\n\\"];
+    for b in 1..=255u8 {
+        assert_eq!(unescape(&format!("\\{b:03o}")), Ok(vec![b]), "{b}");
+        if b.is_ascii() {
+            for set in sets {
+                let printed = kernel_escape(&[b'/', b, b'x'], set);
+                assert_eq!(
+                    unescape(&printed),
+                    Ok(vec![b'/', b, b'x']),
+                    "{b} as {printed:?}"
+                );
+            }
+        }
+    }
+    let all: Vec<u8> = (1..=255u8).collect();
+    let printed = kernel_escape(&all, &all);
+    assert_eq!(unescape(&printed), Ok(all));
+    assert!(unescape("\\000").is_err());
+}
+
+#[test]
+fn overlay_upperdir_option() {
+    assert_eq!(
+        overlay_upper("rw,lowerdir=/l,upperdir=/u,workdir=/w"),
+        Ok(Some(b"/u".to_vec()))
+    );
+    // The value decoded: an escaped comma and blank, and `=` kept.
+    assert_eq!(
+        overlay_upper("rw,upperdir=/a\\054b\\040c=d,workdir=/w"),
+        Ok(Some(b"/a,b c=d".to_vec()))
+    );
+    // The key compared after decoding.
+    assert_eq!(
+        overlay_upper("rw,upper\\144ir=/u"),
+        Ok(Some(b"/u".to_vec()))
+    );
+    // An empty value is a value (refused later: not absolute).
+    assert_eq!(overlay_upper("rw,upperdir="), Ok(Some(Vec::new())));
+    // None, and look-alike keys, are not the option.
+    for options in [
+        "rw,lowerdir=/l",
+        "ro,lowerdir=/l:/m",
+        "rw,upp\u{435}rdir=/u",
+        "rw,upperdir\u{200b}=/u",
+        "rw,upperdir\\040=/u",
+        "rw,xupperdir=/u",
+        "rw,upperdir+=/u",
+        "rw,UPPERDIR=/u",
+    ] {
+        assert_eq!(overlay_upper(options), Ok(None), "{options:?}");
+    }
+    // Twice, without a value, or with a malformed escape.
+    for options in [
+        "rw,upperdir=/u,upperdir=/u",
+        "rw,upperdir=/u,upperdir=/v",
+        "rw,upperdir",
+        "rw,upperdir=/u\\400",
+        "rw,upperdir=/u\\",
+    ] {
+        assert!(overlay_upper(options).is_err(), "{options:?}");
+    }
+}
+
+/// An overlay whose upper directory is on ext4 with fast commits refuses:
+/// at once where the counters moved, else after the probe that moves
+/// them, each probe through the root. One mark per check.
+#[test]
+fn stacked_overlay_fast_commit_refuses() {
+    let f = Fixture::new("st-ovl-fc");
+    f.on_overlay(OVL_OPTS, Some("ext4"), Some((0, 1)));
+    reset_probe(None, None, false);
+    let text = ext4_gap_text(f.stack_check(OVL_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES));
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(
+        mark_calls(),
+        vec![(PathBuf::from(OVL_ROOT), PathBuf::from(UPPER_ROOT))]
+    );
+    assert!(
+        text.contains(&format!(
+            "the adapter root {OVL_ROOT} is on overlay, whose upper directory {UPPER} is on ext4 \
+             with fast commits"
+        )) && text.contains(DEVICE)
+            && text.contains("0 commits and 1 ineligible")
+            && text.contains("overlayfs or ecryptfs"),
+        "{text}"
+    );
+    for moves_on in 1..=FAST_COMMIT_PROBES {
+        let f = Fixture::new("st-ovl-fc");
+        f.on_overlay(OVL_OPTS, Some("ext4"), Some((0, 0)));
+        reset_probe(Some(moves_on), Some(f.fc_info_path()), false);
+        ext4_gap_text(f.stack_check(OVL_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert_eq!(probe_calls(), moves_on);
+        assert_eq!(
+            probe_roots(),
+            vec![PathBuf::from(OVL_ROOT); moves_on as usize]
+        );
+        assert_eq!(mark_calls().len(), 1);
+    }
+    // ext2 and ext3 on the ext4 driver too.
+    for kind in ["ext2", "ext3"] {
+        let f = Fixture::new("st-ovl-fc");
+        f.on_overlay(OVL_OPTS, Some(kind), Some((4, 0)));
+        let text = ext4_gap_text(f.stack_check(OVL_ROOT, HostOverrides::default(), 0));
+        assert!(
+            text.contains(&format!("is on {kind} with fast commits")),
+            "{text}"
+        );
+    }
+    // The override lets it through, reported with the chain.
+    let f = Fixture::new("st-ovl-fc");
+    f.on_overlay(OVL_OPTS, Some("ext4"), Some((3, 1)));
+    reset_probe(None, None, false);
+    let said = overridden_text(f.stack_check(OVL_ROOT, fast_commit_override(), FAST_COMMIT_PROBES));
+    assert!(
+        said.starts_with("allow_ext4_fast_commit: ")
+            && said.contains(&format!("is on overlay, whose upper directory {UPPER}")),
+        "{said}"
+    );
+}
+
+/// An overlay whose upper directory has no fast commits passes: after the
+/// three probes on ext4, at once on another file system or a device
+/// without a mountinfo line. One mark per check.
+#[test]
+fn stacked_overlay_without_fast_commit_passes() {
+    let f = Fixture::new("st-ovl-nofc");
+    f.on_overlay(OVL_OPTS, Some("ext4"), Some((0, 0)));
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.stack_check(OVL_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), FAST_COMMIT_PROBES);
+    assert_eq!(probe_roots(), vec![PathBuf::from(OVL_ROOT); 3]);
+    assert_eq!(mark_calls().len(), 1);
+    for backing in [
+        Some("btrfs"),
+        Some("xfs"),
+        Some("tmpfs"),
+        Some("f2fs"),
+        None,
+    ] {
+        let f = Fixture::new("st-ovl-other");
+        f.on_overlay(OVL_OPTS, backing, None);
+        fs::remove_dir_all(f.path("sys")).expect("rm sys");
+        reset_probe(None, None, false);
+        assert_eq!(
+            f.stack_check(OVL_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES),
+            Ok(None),
+            "{backing:?}"
+        );
+        assert_eq!(probe_calls(), 0, "{backing:?}");
+        assert_eq!(mark_calls().len(), 1, "{backing:?}");
+    }
+}
+
+/// ecryptfs whose lower directory is on ext4 with fast commits refuses,
+/// with no mark: its proof is the inode of its mount point.
+#[test]
+fn stacked_ecryptfs_fast_commit_refuses() {
+    let f = Fixture::new("st-ecr-fc");
+    f.on_ecryptfs(LOWER, Some("ext4"), Some((2, 0)));
+    reset_probe(None, None, false);
+    let text = ext4_gap_text(f.stack_check(ECR_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES));
+    assert!(
+        text.contains(&format!(
+            "the adapter root {ECR_ROOT} is on ecryptfs, whose lower directory {LOWER} is on \
+             ext4 with fast commits"
+        )),
+        "{text}"
+    );
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(mark_calls(), vec![]);
+    let f = Fixture::new("st-ecr-fc");
+    f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+    reset_probe(Some(2), Some(f.fc_info_path()), false);
+    ext4_gap_text(f.stack_check(ECR_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES));
+    assert_eq!(probe_roots(), vec![PathBuf::from(ECR_ROOT); 2]);
+    assert_eq!(mark_calls(), vec![]);
+    // A source with an escaped `#`.
+    let f = Fixture::new("st-ecr-fc");
+    f.on_ecryptfs("/bf-fixture/disk/a\\043b", Some("ext4"), Some((1, 0)));
+    set_stat("/bf-fixture/disk/a#b", BACK_DEV, 4242);
+    set_fs_id("/bf-fixture/disk/a#b", Ok(LOWER_ID));
+    let text = ext4_gap_text(f.stack_check(ECR_ROOT, HostOverrides::default(), 0));
+    assert!(
+        text.contains("lower directory /bf-fixture/disk/a#b is on ext4"),
+        "{text}"
+    );
+    let said = overridden_text(f.stack_check(ECR_ROOT, fast_commit_override(), 0));
+    assert!(
+        said.contains("is on ecryptfs, whose lower directory"),
+        "{said}"
+    );
+}
+
+#[test]
+fn stacked_ecryptfs_without_fast_commit_passes() {
+    let f = Fixture::new("st-ecr-nofc");
+    f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.stack_check(ECR_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), FAST_COMMIT_PROBES);
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.stack_check(ECR_ROOT, HostOverrides::default(), 0),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(mark_calls(), vec![]);
+    for backing in [Some("xfs"), Some("btrfs"), None] {
+        let f = Fixture::new("st-ecr-other");
+        f.on_ecryptfs(LOWER, backing, None);
+        reset_probe(None, None, false);
+        assert_eq!(
+            f.stack_check(ECR_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES),
+            Ok(None),
+            "{backing:?}"
+        );
+        assert_eq!(probe_calls(), 0, "{backing:?}");
+    }
+}
+
+/// The directory the mark looks in for `root` on an overlay of device
+/// [`STACK_DEV`] with the `(mount root, mount point)` lines `lines`, both
+/// as the kernel prints them.
+fn mark_dir(lines: &[(&str, &str)], root: &str) -> PathBuf {
+    let f = Fixture::new("st-map");
+    let (major, minor) = STACK_DEV;
+    let text: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (mount_root, point))| {
+            format!(
+                "{} 1 {major}:{minor} {mount_root} {point} rw - overlay overlay {OVL_OPTS}\n",
+                70 + i
+            )
+        })
+        .collect();
+    f.stacked(&text, Some("xfs"), None);
+    set_stat(root, STACK_DEV, 11);
+    reset_mark(None, None);
+    let _ = f.stack_check(root, HostOverrides::default(), 0);
+    let calls = mark_calls();
+    assert_eq!(calls.len(), 1, "{lines:?} {root}: {calls:?}");
+    assert_eq!(calls[0].0, Path::new(root));
+    calls[0].1.clone()
+}
+
+#[test]
+fn stacked_overlay_maps_root_into_upper() {
+    // An overlay at `/` (a live system).
+    assert_eq!(
+        mark_dir(&[("/", "/")], OVL_ROOT),
+        Path::new("/bf-fixture/disk/upper/bf-fixture/srv/pods/root")
+    );
+    // A bind of a subdirectory of the overlay.
+    assert_eq!(
+        mark_dir(&[("/sub", OVL_POINT)], OVL_ROOT),
+        Path::new("/bf-fixture/disk/upper/sub/pods/root")
+    );
+    // The root is the mount point.
+    assert_eq!(mark_dir(&[("/", OVL_POINT)], OVL_POINT), Path::new(UPPER));
+    // A mount point and a mount root with escaped blanks.
+    assert_eq!(
+        mark_dir(&[("/s\\040t", "/bf-fixture/a\\040b")], "/bf-fixture/a b/r"),
+        Path::new("/bf-fixture/disk/upper/s t/r")
+    );
+    // Components, not strings: `/srv/a` does not hold `/srv/ab`.
+    assert_eq!(
+        mark_dir(
+            &[("/x", "/bf-fixture/srv/a"), ("/", "/bf-fixture/srv")],
+            "/bf-fixture/srv/ab/r"
+        ),
+        Path::new("/bf-fixture/disk/upper/ab/r")
+    );
+    // The deepest of three nested lines, wherever it is listed.
+    let nested = [
+        ("/p", "/bf-fixture/srv"),
+        ("/q", "/bf-fixture/srv/a/b"),
+        ("/", "/"),
+    ];
+    assert_eq!(
+        mark_dir(&nested, "/bf-fixture/srv/a/b/c"),
+        Path::new("/bf-fixture/disk/upper/q/c")
+    );
+    assert_eq!(
+        mark_dir(&nested, "/bf-fixture/srv/a/c"),
+        Path::new("/bf-fixture/disk/upper/p/a/c")
+    );
+}
+
+/// An overlay without an upper layer is read-only (the kernel forces it):
+/// it passes with no mark and no probe.
+#[test]
+fn stacked_read_only_overlay_without_upper_passes() {
+    let f = Fixture::new("st-ro");
+    f.on_overlay(
+        "ro,relatime,lowerdir=/bf-fixture/l1:/bf-fixture/l2",
+        Some("ext4"),
+        Some((5, 5)),
+    );
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.stack_check(OVL_ROOT, HostOverrides::default(), FAST_COMMIT_PROBES),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(mark_calls(), vec![]);
+}
+
+/// Every stacked root whose backing directory cannot be found or proved
+/// refuses as "cannot be told", naming the stacking type; the override
+/// lets each through, reported.
+#[test]
+fn stacked_cannot_tell_refuses() {
+    type Setup = fn(&Fixture) -> &'static str;
+    // (what, the stacking type named, the reason, the setup)
+    fn overlay(f: &Fixture, options: &str) -> &'static str {
+        f.on_overlay(options, Some("ext4"), Some((0, 0)));
+        OVL_ROOT
+    }
+    let cases: Vec<(&str, &str, &str, Setup)> = vec![
+        (
+            "a rw overlay without upperdir=",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,lowerdir=/bf-fixture/l"),
+        ),
+        (
+            "a Cyrillic e in the key",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,upp\u{435}rdir=/bf-fixture/disk/upper,workdir=/w"),
+        ),
+        (
+            "a zero-width space after the key",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,upperdir\u{200b}=/bf-fixture/disk/upper,workdir=/w"),
+        ),
+        (
+            "an escaped blank after the key",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,upperdir\\040=/bf-fixture/disk/upper,workdir=/w"),
+        ),
+        (
+            "a prefix before the key",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,xupperdir=/bf-fixture/disk/upper,workdir=/w"),
+        ),
+        (
+            "a sign after the key",
+            "overlay",
+            "no upperdir= option and is not read-only",
+            |f| overlay(f, "rw,upperdir+=/bf-fixture/disk/upper,workdir=/w"),
+        ),
+        (
+            "a relative upperdir",
+            "overlay",
+            "is not an absolute path",
+            |f| overlay(f, "rw,upperdir=upper,workdir=/w"),
+        ),
+        ("upperdir ./", "overlay", "is not an absolute path", |f| {
+            overlay(f, "rw,upperdir=./u,workdir=/w")
+        }),
+        ("upperdir ../", "overlay", "is not an absolute path", |f| {
+            overlay(f, "rw,upperdir=../u,workdir=/w")
+        }),
+        ("upperdir ~/", "overlay", "is not an absolute path", |f| {
+            overlay(f, "rw,upperdir=~/u,workdir=/w")
+        }),
+        (
+            "an empty upperdir",
+            "overlay",
+            "is not an absolute path",
+            |f| overlay(f, "rw,upperdir=,workdir=/w"),
+        ),
+        ("upperdir twice", "overlay", "upperdir= twice", |f| {
+            overlay(
+                f,
+                "rw,upperdir=/bf-fixture/disk/upper,upperdir=/bf-fixture/disk/upper",
+            )
+        }),
+        (
+            "a backslash in upperdir",
+            "overlay",
+            "which the kernel unescaped before its lookup",
+            |f| overlay(f, "rw,upperdir=/bf-fixture/disk/up\\134per,workdir=/w"),
+        ),
+        (
+            "a malformed escape in upperdir",
+            "overlay",
+            "not an octal escape",
+            |f| overlay(f, "rw,upperdir=/bf-fixture/disk/up\\400per,workdir=/w"),
+        ),
+        (
+            "a removed descriptor layer",
+            "overlay",
+            "did not appear",
+            |f| {
+                overlay(
+                    f,
+                    "rw,upperdir=/bf-fixture/disk/upper\\040(deleted),workdir=/w",
+                )
+            },
+        ),
+        ("a stale upperdir", "overlay", "did not appear", |f| {
+            overlay(f, "rw,upperdir=/bf-fixture/disk/old,workdir=/w")
+        }),
+        (
+            "a missing upper directory",
+            "overlay",
+            "did not appear",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                reset_mark(None, None);
+                root
+            },
+        ),
+        (
+            "an upper directory that cannot be searched",
+            "overlay",
+            "a file made in the root to find in",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                reset_mark(Some(UPPER_ROOT), Some(ErrorKind::PermissionDenied));
+                root
+            },
+        ),
+        (
+            "a mark that cannot be made",
+            "overlay",
+            "a file made in the root to find in",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                reset_mark(Some(UPPER_ROOT), Some(ErrorKind::StorageFull));
+                root
+            },
+        ),
+        (
+            "an upper directory that cannot be stat'ed",
+            "overlay",
+            "cannot be looked at",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                fail_stat(UPPER_ROOT, ErrorKind::PermissionDenied);
+                root
+            },
+        ),
+        (
+            "lines that disagree on the type",
+            "overlay",
+            "name the types overlay and aufs",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                let (major, minor) = STACK_DEV;
+                append_line(
+                    f,
+                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - aufs none rw"),
+                );
+                root
+            },
+        ),
+        (
+            "lines that disagree on the source",
+            "overlay",
+            "disagree on the source or the options",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                let (major, minor) = STACK_DEV;
+                append_line(
+                    f,
+                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - overlay other {OVL_OPTS}"),
+                );
+                root
+            },
+        ),
+        (
+            "lines that disagree on the options",
+            "overlay",
+            "disagree on the source or the options",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                let (major, minor) = STACK_DEV;
+                append_line(
+                    f,
+                    &format!(
+                        "80 1 {major}:{minor} / /bf-fixture/b rw - overlay overlay \
+                     rw,upperdir=/bf-fixture/disk/old"
+                    ),
+                );
+                root
+            },
+        ),
+        (
+            "no line holds the root",
+            "overlay",
+            "has a mount point that holds it",
+            |f| {
+                overlay(f, OVL_OPTS);
+                set_stat("/bf-fixture/elsewhere/root", STACK_DEV, 13);
+                "/bf-fixture/elsewhere/root"
+            },
+        ),
+        (
+            "one mount point, two mount roots",
+            "overlay",
+            "have the mount roots",
+            |f| {
+                let root = overlay(f, OVL_OPTS);
+                let (major, minor) = STACK_DEV;
+                append_line(
+                    f,
+                    &format!(
+                        "80 70 {major}:{minor} /sub {OVL_POINT} rw - overlay overlay {OVL_OPTS}"
+                    ),
+                );
+                root
+            },
+        ),
+        (
+            "an upper directory on overlay",
+            "overlay",
+            "a stacking file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("overlay"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on ecryptfs",
+            "overlay",
+            "a stacking file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("ecryptfs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on aufs",
+            "overlay",
+            "a stacking file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("aufs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a root on aufs",
+            "aufs",
+            "whose lower file system this check does not resolve",
+            |f| {
+                let (major, minor) = STACK_DEV;
+                f.stacked(
+                    &format!("70 1 {major}:{minor} / {OVL_POINT} rw - aufs none rw,br:/a=rw\n"),
+                    Some("ext4"),
+                    Some((0, 0)),
+                );
+                set_stat(OVL_ROOT, STACK_DEV, 11);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a root on shiftfs",
+            "shiftfs",
+            "whose lower file system this check does not resolve",
+            |f| {
+                let (major, minor) = STACK_DEV;
+                f.stacked(
+                    &format!("70 1 {major}:{minor} / {OVL_POINT} rw - shiftfs /a rw\n"),
+                    Some("ext4"),
+                    Some((0, 0)),
+                );
+                set_stat(OVL_ROOT, STACK_DEV, 11);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a relative ecryptfs source",
+            "ecryptfs",
+            "is not an absolute path",
+            |f| {
+                f.on_ecryptfs("private", Some("ext4"), Some((0, 0)));
+                ECR_ROOT
+            },
+        ),
+        (
+            "an ecryptfs source of none",
+            "ecryptfs",
+            "is not an absolute path",
+            |f| {
+                f.on_ecryptfs("none", Some("ext4"), Some((0, 0)));
+                ECR_ROOT
+            },
+        ),
+        (
+            "no ecryptfs line with the mount root /",
+            "ecryptfs",
+            "has the mount root /",
+            |f| {
+                let (major, minor) = STACK_DEV;
+                f.stacked(
+                    &format!("72 1 {major}:{minor} /sub {ECR_POINT} rw - ecryptfs {LOWER} rw\n"),
+                    Some("ext4"),
+                    Some((0, 0)),
+                );
+                set_stat(ECR_ROOT, STACK_DEV, 21);
+                set_stat(ECR_POINT, STACK_DEV, 4242);
+                set_stat(LOWER, BACK_DEV, 4242);
+                ECR_ROOT
+            },
+        ),
+        (
+            "an inode that does not match",
+            "ecryptfs",
+            "is not this mount's lower directory now",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_stat(LOWER, BACK_DEV, 4243);
+                ECR_ROOT
+            },
+        ),
+        (
+            "a mount point on another device",
+            "ecryptfs",
+            "is not this mount's lower directory now",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_stat(ECR_POINT, BACK_DEV, 4242);
+                ECR_ROOT
+            },
+        ),
+        (
+            "a source that cannot be stat'ed",
+            "ecryptfs",
+            "it cannot be looked at",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                fail_stat(LOWER, ErrorKind::NotFound);
+                ECR_ROOT
+            },
+        ),
+        (
+            "ecryptfs lines that disagree on the source",
+            "ecryptfs",
+            "disagree on the source or the options",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                let (major, minor) = STACK_DEV;
+                append_line(
+                    f,
+                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - ecryptfs /bf-fixture/x rw"),
+                );
+                ECR_ROOT
+            },
+        ),
+        (
+            "a lower directory on overlay",
+            "ecryptfs",
+            "a stacking file system, which can show the files of another directory",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("overlay"), None);
+                ECR_ROOT
+            },
+        ),
+        // A mirror over the upper directory's path, made after the
+        // overlay: the mark shows through it (review run 1 of #190).
+        (
+            "an upper directory under bindfs",
+            "fuse.bindfs",
+            "a FUSE file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse.bindfs"), Some((2, 0)));
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory under fuse-overlayfs",
+            "fuse.fuse-overlayfs",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse.fuse-overlayfs"), Some((2, 0)));
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on fuse",
+            "fuse",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on fuseblk",
+            "fuseblk",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuseblk"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on nfs4",
+            "nfs4",
+            "a network file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("nfs4"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on virtiofs",
+            "virtiofs",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("virtiofs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on 9p",
+            "9p",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("9p"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on cifs",
+            "cifs",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("cifs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a lower directory under bindfs",
+            "fuse.bindfs",
+            "a FUSE file system",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("fuse.bindfs"), None);
+                ECR_ROOT
+            },
+        ),
+        (
+            "a lower directory on nfs",
+            "nfs",
+            "a network file system",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("nfs"), None);
+                ECR_ROOT
+            },
+        ),
+        // Another file system over the source path whose root has the
+        // same inode number (review run 1 of #190): ext4 roots are 2.
+        (
+            "a source with the inode on another file system",
+            "ecryptfs",
+            "reports the file system id 0x5d1c77a093e40b12 and the source 0x1111, so the source \
+             is not this mount's lower directory now",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("xfs"), None);
+                set_stat(ECR_POINT, STACK_DEV, 2);
+                set_stat(LOWER, BACK_DEV, 2);
+                set_fs_id(LOWER, Ok(0x1111));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a mount point without a file system id",
+            "ecryptfs",
+            "reports no file system id (0)",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Ok(0));
+                set_fs_id(LOWER, Ok(0));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a mount point whose file system id cannot be read",
+            "ecryptfs",
+            "the file system id of /bf-fixture/home cannot be read",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Err(ErrorKind::PermissionDenied));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a source whose file system id cannot be read",
+            "ecryptfs",
+            "its file system id cannot be read",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(LOWER, Err(ErrorKind::NotFound));
+                ECR_ROOT
+            },
+        ),
+        // `mount -t ecryptfs /d /d`: the source path is the mount itself
+        // (review run 1 of #190).
+        (
+            "ecryptfs mounted over its own lower directory",
+            "ecryptfs",
+            "the path reaches this ecryptfs mount itself, so the lower directory is hidden \
+             under the mount",
+            |f| {
+                f.on_ecryptfs(ECR_POINT, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Ok(LOWER_ID));
+                ECR_ROOT
+            },
+        ),
+    ];
+    for (what, kind, reason, setup) in cases {
+        let f = Fixture::new("st-unknown");
+        let root = setup(&f);
+        reset_probe(None, None, false);
+        let text = ext4_gap_text(f.stack_check(root, HostOverrides::default(), FAST_COMMIT_PROBES));
+        assert!(
+            text.contains("cannot be told")
+                && text.contains(root)
+                && text.contains(kind)
+                && text.contains(reason),
+            "{what}: {text}"
+        );
+        // The self-mount has no second level, and its refusal says none.
+        if reason.contains("hidden under the mount") {
+            assert!(!text.contains("stacking"), "{what}: {text}");
+        }
+        assert_eq!(
+            probe_calls(),
+            0,
+            "{what}: no probe on a root that cannot be told"
+        );
+        let said = overridden_text(f.stack_check(root, fast_commit_override(), FAST_COMMIT_PROBES));
+        assert!(
+            said.contains("cannot be told") && said.contains(kind),
+            "{what}: {said}"
+        );
+    }
+}
+
+fn append_line(f: &Fixture, line: &str) {
+    let mut text = fs::read_to_string(f.path("proc/self/mountinfo")).expect("read");
+    text.push_str(line);
+    text.push('\n');
+    f.write("proc/self/mountinfo", &text);
+}
+
+/// At `create` (no probe) an overlay root is marked once and its upper's
+/// counters read; a plain root is not marked, at `new` or `create`.
+#[test]
+fn stacked_create_marks_without_probe() {
+    let f = Fixture::new("st-create");
+    f.on_overlay(OVL_OPTS, Some("ext4"), Some((0, 0)));
+    reset_probe(None, None, false);
+    assert_eq!(
+        f.stack_check(OVL_ROOT, HostOverrides::default(), 0),
+        Ok(None)
+    );
+    assert_eq!(
+        f.stack_check(OVL_ROOT, HostOverrides::default(), 0),
+        Ok(None)
+    );
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(mark_calls().len(), 2, "one mark per check");
+    fs::write(f.fc_info_path(), fc_info(1, 0)).expect("move the counters");
+    reset_mark(Some(UPPER_ROOT), None);
+    ext4_gap_text(f.stack_check(OVL_ROOT, HostOverrides::default(), 0));
+    assert_eq!(probe_calls(), 0);
+    assert_eq!(mark_calls().len(), 1);
+    // A plain root: no mark at `new` or at `create`.
+    for kind in ["ext4", "xfs"] {
+        let f = Fixture::new("st-create-plain");
+        f.on(kind, Some((0, 0)));
+        reset_mark(None, None);
+        reset_probe(None, None, false);
+        assert_eq!(f.root_check(HostOverrides::default(), 0), Ok(None));
+        assert_eq!(probe_calls(), 0);
+        assert_eq!(
+            f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES),
+            Ok(None)
+        );
+        assert_eq!(probe_calls(), if kind == "ext4" { 3 } else { 0 });
+        assert_eq!(mark_calls(), vec![], "{kind}");
+    }
+}
+
+/// The real mark: seen in the root's own directory (directly or through a
+/// symlink), not in another one or a missing one; an error where a lookup
+/// or the create fails; and never a file left behind.
+#[test]
+fn mark_is_seen_only_in_its_own_directory() {
+    let f = Fixture::new("mark");
+    let root = f.path("r");
+    let other = f.path("o");
+    fs::create_dir(&root).expect("mkdir");
+    fs::create_dir(&other).expect("mkdir");
+    symlink(&root, f.path("link")).expect("symlink");
+    fs::write(f.path("file"), "").expect("write");
+    assert!(mark(&root, &root).expect("mark"));
+    assert!(mark(&root, &f.path("link")).expect("mark"));
+    assert!(!mark(&root, &other).expect("mark"));
+    assert!(!mark(&root, &f.path("missing")).expect("mark"));
+    // A lookup that fails after the create: ENOTDIR.
+    assert!(mark(&root, &f.path("file")).is_err());
+    // A create that fails.
+    assert!(mark(&f.path("gone"), &root).is_err());
+    if !running_as_root() {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("chmod");
+        assert!(mark(&root, &root).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    for dir in [&root, &other] {
+        assert_eq!(
+            fs::read_dir(dir).expect("read_dir").count(),
+            0,
+            "{} is not empty",
+            dir.display()
+        );
+    }
+}
+
+/// Concurrent checks of one root never collide on the mark's name.
+#[test]
+fn mark_names_are_unique_across_threads() {
+    let f = Fixture::new("mark-threads");
+    let root = f.path("r");
+    fs::create_dir(&root).expect("mkdir");
+    let names: BTreeSet<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    (0..50)
+                        .map(|_| {
+                            assert!(mark(&root, &root).expect("mark"));
+                            mark_name()
+                        })
+                        .collect::<Vec<String>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a thread"))
+            .collect()
+    });
+    assert_eq!(names.len(), 400);
+    let prefix = format!("stack-mark-{}-", std::process::id());
+    assert!(names.iter().all(|n| n.starts_with(&prefix)), "{names:?}");
+    assert_eq!(fs::read_dir(&root).expect("read_dir").count(), 0);
 }

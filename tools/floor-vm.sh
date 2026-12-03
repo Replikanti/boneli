@@ -18,6 +18,8 @@
 #   tools/floor-vm.sh boot                   QEMU with KVM, wait for SSH, check `uname -r`
 #   tools/floor-vm.sh copy <target-dir>      executables, shim and guest scripts into the guest
 #   tools/floor-vm.sh run <step> [NAME=value...]   a floor-guest.sh step in the guest
+#                                            (features, unprepared, prepare, stacked,
+#                                            tests, bpfilter-check)
 #   tools/floor-vm.sh logs                   serial log tail, guest journal and dmesg
 #   tools/floor-vm.sh stop                   stop the VM
 #
@@ -706,7 +708,7 @@ cmd_run() {
   step=$1
   shift
   case $step in
-    features | unprepared | prepare | tests | bpfilter-check) ;;
+    features | unprepared | prepare | stacked | tests | bpfilter-check) ;;
     *) refuse "unknown guest step $step" ;;
   esac
   assign=""
