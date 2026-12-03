@@ -1291,6 +1291,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   root on its own, for the directory of a file that is trusted in place
   (the shim, ADR-050 D4).
 
+- `boneli-data-postgres` (#31, ADR-048): the `DataSnapshot` port on
+  PostgreSQL in a pod, every command through the `Sandbox` port. Sources
+  `sql:<path>` and `dump:<path>` (a file in the workspace, read with
+  `copy_out` and written into the database container's `/tmp` as base64
+  chunks of 98,301 bytes, one exec argument each) and `database:<name>`.
+  A snapshot is a template database without connections, a copy
+  `CREATE DATABASE ... TEMPLATE`, removed with `DROP DATABASE ... WITH
+  (FORCE)`; names come from the adapter's counter under a configured
+  prefix, never from the run id. PostgreSQL 13 or later. Every `CREATE`,
+  `ALTER` and `DROP DATABASE` runs under a server `statement_timeout` of
+  half the exec's wall time, and a step a kill may have left committed
+  is cleaned up (its session ended, a half-made template opened, then
+  dropped). NOTICEs and restore results stay out of the exec's output,
+  and a restore passes on the last 64 KiB of its error output. Failure
+  details name the step and status, escape the error output and list
+  refused calls. The `DataSnapshot` contract gains `unknown-snapshot`
+  and `removed-copy-dropped` with their mutants (85 clauses, 102 mutant
+  cases). `boneli-acceptance` runs the contract, the source forms and
+  sessions, and noisy seeds and late kills on PostgreSQL 17 in a pod,
+  and `oci-acceptance` now also runs on pull requests that touch
+  `crates/boneli-data-postgres/**`.
+
 ### Changed
 
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind

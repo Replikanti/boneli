@@ -10,21 +10,35 @@
 //!   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 //! ```
 //!
-//! CI runs it in the weekly `oci-acceptance` workflow on x86_64 and arm64.
+//! The data tests (#31, ADR-048) run `boneli-data-postgres` on PostgreSQL
+//! in such a pod: its contract suite (`postgres_data_passes_contract`) and
+//! its source forms, sessions and refusals
+//! (`postgres_data_forms_and_sessions`), and noisy seeds and late kills
+//! (`postgres_data_noise_and_late_kills`). They share one pull of
+//! `postgres:17` into a store of their own while they run.
+//!
+//! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
+//! arm64: weekly, and on every pull request that touches
+//! `crates/boneli-data-postgres/**`.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use boneli_app::contract;
 use boneli_app::{
-    Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, Limits, Phase, PodLimits, Refusals, RootfsRef, Sandbox, SandboxSpec,
-    WorkspaceBytes,
+    Command, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, ExecResult,
+    ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase,
+    PodLimits, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
+    ServiceRefusals, SnapshotId, SnapshotSource, TreePath, TreePathProblem, WorkspaceBytes,
 };
+use boneli_data_postgres::{PostgresConfig, PostgresData};
+use boneli_domain::RunId;
 use boneli_https::{ConnectOptions, Roots, TlsConfig};
 use boneli_oci::{
     AgentExemption, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore, SignaturePolicy,
@@ -34,7 +48,7 @@ use boneli_sandbox_linux::{
     HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
 };
 use boneli_sys::Parent;
-use boneli_workspace::MAGIC;
+use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, PathRule, Workspace};
 
 /// `library/node:22`, the index boneli-oci's acceptance pins (measured
 /// 2026-11-16, ADR-009).
@@ -109,21 +123,37 @@ impl Drop for Scratch {
 /// The delegated parent of the pods' cgroups, as the host tests of
 /// `boneli-sys` and `boneli-sandbox-linux` make it: only with
 /// `BONELI_SYS_TEST_CGROUP=self`, so a terminal's cgroup is never
-/// reorganized.
+/// reorganized. The first caller vacates and delegates the run's own
+/// cgroup; every later one opens the same path, because a second vacate
+/// would move the test process into `leaf/leaf`.
 fn parent() -> Parent {
-    let mode = std::env::var("BONELI_SYS_TEST_CGROUP").unwrap_or_default();
-    assert_eq!(
-        mode, "self",
-        "this test needs BONELI_SYS_TEST_CGROUP=self in a delegated scope of its own \
-         (systemd-run --user --scope -p Delegate=yes, CLAUDE.md \"Host tests\")"
-    );
-    let text = fs::read_to_string("/proc/self/cgroup").expect("/proc/self/cgroup");
-    let own = text
-        .lines()
-        .find_map(|l| l.strip_prefix("0::"))
-        .expect("a cgroup v2 line");
-    let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
-    Parent::vacate_and_delegate(&own).unwrap_or_else(|e| panic!("delegate {}: {e}", own.display()))
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let mode = std::env::var("BONELI_SYS_TEST_CGROUP").unwrap_or_default();
+        assert_eq!(
+            mode, "self",
+            "this test needs BONELI_SYS_TEST_CGROUP=self in a delegated scope of its own \
+             (systemd-run --user --scope -p Delegate=yes, CLAUDE.md \"Host tests\")"
+        );
+        let text = fs::read_to_string("/proc/self/cgroup").expect("/proc/self/cgroup");
+        let own = text
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .expect("a cgroup v2 line");
+        let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+        let parent = Parent::vacate_and_delegate(&own)
+            .unwrap_or_else(|e| panic!("delegate {}: {e}", own.display()));
+        parent.path().to_path_buf()
+    });
+    Parent::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+}
+
+/// The registry dial of every store here.
+fn dial() -> Box<TlsDial> {
+    let tls = TlsConfig::new(Roots::mozilla()).expect("tls");
+    let options =
+        ConnectOptions::new(CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT).expect("options");
+    Box::new(TlsDial::new(tls, options))
 }
 
 fn platform() -> &'static str {
@@ -201,12 +231,6 @@ fn print_refusals(what: &str, refusals: &Refusals) {
 fn pod_of_node_and_postgres() {
     let parent = parent();
     let scratch = Scratch::new("pod");
-    let dial = || {
-        let tls = TlsConfig::new(Roots::mozilla()).expect("tls");
-        let options =
-            ConnectOptions::new(CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT).expect("options");
-        Box::new(TlsDial::new(tls, options))
-    };
     let mut config = StoreConfig::new(dial()).expect("config");
     config.signatures = SignaturePolicy::off()
         .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
@@ -408,4 +432,962 @@ fn pod_of_node_and_postgres() {
         );
     }
     adapter.destroy(&id).expect("destroy");
+}
+
+// ------------------------------------------------------------ DataSnapshot
+
+/// The data tests' pod (ADR-048, D8): 2 GiB of memory; each container's
+/// `/tmp` of 768 MiB holds PostgreSQL's data directory, every database the
+/// contract run leaves (about 28, each an empty PostgreSQL 17 database of
+/// about 7.5 MB, an estimate the tests print the measured sum next to),
+/// the WAL held near `max_wal_size` 128 MB and the seed file. 64 MiB +
+/// 2 × (768 + 64) MiB = 1,728 MiB fits the 2,048 MiB (`PodLimits::check`).
+fn data_limits() -> PodLimits {
+    PodLimits {
+        memory_bytes: 2048 << 20,
+        processes: 256,
+        cpu_millis: 2_000,
+        workspace_bytes: 64 << 20,
+        workspace_inodes: 10_000,
+        tmp_bytes: 768 << 20,
+        shm_bytes: 64 << 20,
+    }
+}
+
+/// The size of the contract's seed file: 3 chunks of the adapter's
+/// transport, 98,301 + 98,301 + 53,398 bytes.
+const SEED_BYTES: usize = 250_000;
+
+/// `seed.sql`: a table `seed (v text)` and rows `row-000001`, ..., padded
+/// with a comment to exactly [`SEED_BYTES`].
+fn seed_sql() -> Vec<u8> {
+    let mut out = String::from("CREATE TABLE seed (v text);\n");
+    let mut k = 0;
+    // Each INSERT is 40 bytes; the comment that pads takes at least 4.
+    while out.len() + 40 + 4 <= SEED_BYTES {
+        k += 1;
+        out.push_str(&format!("INSERT INTO seed VALUES ('row-{k:06}');\n"));
+    }
+    let pad = SEED_BYTES - out.len() - 4;
+    out.push_str(&format!("-- {}\n", "x".repeat(pad)));
+    assert_eq!(out.len(), SEED_BYTES);
+    out.into_bytes()
+}
+
+/// The tree path rule of the sandbox's workspace (ADR-018), for building
+/// a workspace that holds one file.
+struct TreeRule;
+
+impl PathRule for TreeRule {
+    type Path = TreePath;
+    type Problem = TreePathProblem;
+
+    fn check(path: &[u8]) -> Result<TreePath, TreePathProblem> {
+        TreePath::parse(path)
+    }
+
+    fn is_metadata(path: &[u8]) -> bool {
+        TreePath::parse(path).map_or(true, |p| p.is_repository_metadata())
+    }
+
+    fn bytes(path: &TreePath) -> &[u8] {
+        path.as_bytes()
+    }
+}
+
+/// A workspace that holds one file.
+fn workspace_with(path: &str, data: Vec<u8>) -> WorkspaceBytes {
+    workspace_of(vec![(path, data)])
+}
+
+/// A workspace that holds these files, in sorted order.
+fn workspace_of(files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
+    let entries = files.into_iter().map(|(path, data)| {
+        let path = TreePath::parse(path.as_bytes()).expect("a tree path");
+        (path, Kind::File, data)
+    });
+    let workspace =
+        Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES).expect("the files");
+    WorkspaceBytes::new(workspace.encode())
+}
+
+/// A seed that prints far more than the 1 MiB of `output_bytes` (#188
+/// review): 3,000,000 bytes of query results, 2,000 large objects made the
+/// way a plain `pg_dump` makes them, 1,000 "does not exist, skipping"
+/// NOTICEs, 20,000 NOTICEs and 20,000 WARNINGs of 100 bytes each (about
+/// 2.4 MB each with psql's prefix), then the row it loads. `fail` ends it
+/// with an error instead.
+fn noisy_sql(fail: bool) -> Vec<u8> {
+    let mut out = String::from(
+        "CREATE TABLE seed (v text);\n\
+         SELECT repeat('r', 999) FROM generate_series(1, 3000);\n\
+         SELECT pg_catalog.lo_create(0) FROM generate_series(1, 2000);\n\
+         DO $$BEGIN FOR i IN 1..20000 LOOP RAISE NOTICE '%', repeat('n', 100); END LOOP; END$$;\n\
+         DO $$BEGIN FOR i IN 1..20000 LOOP RAISE WARNING '%', repeat('w', 100); END LOOP; END$$;\n",
+    );
+    for k in 0..1000 {
+        out.push_str(&format!("DROP TABLE IF EXISTS absent_{k};\n"));
+    }
+    if fail {
+        out.push_str("SELECT * FROM the_last_error;\n");
+    }
+    out.push_str("INSERT INTO seed VALUES ('loaded');\n");
+    out.into_bytes()
+}
+
+/// `postgres:17`, pulled once into the data tests' own store for as long
+/// as one of them runs. The store goes before its directory.
+struct DataImage {
+    store: Arc<OciImageStore>,
+    rootfs: RootfsRef,
+    env: Vec<(String, String)>,
+    _scratch: Scratch,
+}
+
+fn data_image() -> Arc<DataImage> {
+    static SHARED: Mutex<Weak<DataImage>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(image) = shared.upgrade() {
+        return image;
+    }
+    let scratch = Scratch::new("data");
+    let mut config = StoreConfig::new(dial()).expect("config");
+    config.signatures = SignaturePolicy::off()
+        .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
+        .expect("policy");
+    let store = Arc::new(OciImageStore::open(&scratch.path("store"), config).expect("open"));
+    let started = Instant::now();
+    let pulled = store
+        .pull(&ImageRef {
+            name: "library/postgres".to_owned(),
+            digest: POSTGRES.to_owned(),
+            platform: platform().to_owned(),
+            origin: ImageOrigin::Agent,
+        })
+        .unwrap_or_else(|e| panic!("pull postgres: {e}"));
+    println!(
+        "data acceptance: pulled postgres:17 for {} in {:.1} s",
+        platform(),
+        started.elapsed().as_secs_f64()
+    );
+    let mut env = environment(&store, &pulled.rootfs);
+    env.retain(|(k, _)| k != "PGDATA");
+    env.push((String::from("PGDATA"), String::from("/tmp/pgdata")));
+    let image = Arc::new(DataImage {
+        store,
+        rootfs: pulled.rootfs,
+        env,
+        _scratch: scratch,
+    });
+    *shared = Arc::downgrade(&image);
+    image
+}
+
+/// A pod of two containers from `postgres:17`, `app` (first, with the
+/// workspace) and `db`, PostgreSQL running in `db` as a service and
+/// accepting connections.
+struct DbPod {
+    sandbox: Arc<LinuxSandbox>,
+    id: SandboxId,
+    env: Vec<(String, String)>,
+    _scratch: Scratch,
+}
+
+impl DbPod {
+    fn start(image: &DataImage, tag: &str, workspace: WorkspaceBytes) -> DbPod {
+        let scratch = Scratch::new(tag);
+        let sandbox = Arc::new(
+            LinuxSandbox::new(LinuxSandboxConfig {
+                parent: parent(),
+                root: scratch.path("sandbox"),
+                rootfs: Box::new(OciRootfs(Arc::clone(&image.store))),
+                host: HostOverrides {
+                    allow_runner_swap: false,
+                    allow_module_autoload: true,
+                    allow_supplementary_groups: true,
+                    allow_binfmt_interpreters: true,
+                },
+                shim: None,
+            })
+            .unwrap_or_else(|e| panic!("new: {e}")),
+        );
+        let container = |n: &str| ContainerSpec {
+            name: name(n),
+            rootfs: image.rootfs.clone(),
+        };
+        let id = sandbox
+            .create(&SandboxSpec {
+                phase: Phase::Agent,
+                containers: vec![container("app"), container("db")],
+                workspace,
+                dependencies: vec![],
+                brokers: vec![],
+                limits: data_limits(),
+                user: USER,
+            })
+            .unwrap_or_else(|e| panic!("create: {e}"));
+        let pod = DbPod {
+            sandbox,
+            id,
+            env: image.env.clone(),
+            _scratch: scratch,
+        };
+        pod.service(
+            "initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && \
+             exec postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB \
+             >/tmp/postgres.log 2>&1",
+        );
+        let ready = Instant::now();
+        loop {
+            let out = pod.sh("pg_isready -h 127.0.0.1 -p 5432", &[]);
+            if out.status == ExitStatus::Code(0) {
+                break;
+            }
+            if ready.elapsed() > READY {
+                let logs = pod.sh("cat /tmp/initdb.log /tmp/postgres.log", &[]);
+                panic!(
+                    "PostgreSQL did not accept connections within {READY:?}:\n{}\n{}",
+                    shown(&out),
+                    shown(&logs)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        println!(
+            "data acceptance: {tag}: PostgreSQL ready after {:.1} s",
+            ready.elapsed().as_secs_f64()
+        );
+        pod
+    }
+
+    /// libpq's variables for the pod's server, next to the image's `Env`.
+    fn libpq_env(&self) -> Vec<(String, String)> {
+        let mut env = self.env.clone();
+        for (k, v) in [
+            ("PGHOST", "127.0.0.1"),
+            ("PGPORT", "5432"),
+            ("PGUSER", "postgres"),
+        ] {
+            env.push((k.to_owned(), v.to_owned()));
+        }
+        env
+    }
+
+    /// A script in `db` with positional arguments, under `limits`.
+    fn sh_limited(&self, script: &str, args: &[&str], limits: Limits) -> ExecResult {
+        let mut argv = vec![String::from("-c"), script.to_owned(), String::from("sh")];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let command = Command {
+            container: name("db"),
+            program: String::from("/bin/sh"),
+            args: argv,
+            environment: self.libpq_env(),
+        };
+        self.sandbox
+            .exec(&self.id, &command, &limits)
+            .unwrap_or_else(|e| panic!("exec of {script}: {e}"))
+    }
+
+    fn sh(&self, script: &str, args: &[&str]) -> ExecResult {
+        self.sh_limited(script, args, limits())
+    }
+
+    fn service(&self, script: &str) {
+        self.sandbox
+            .start(&self.id, &command("db", &self.libpq_env(), script))
+            .unwrap_or_else(|e| panic!("start {script}: {e}"));
+    }
+
+    /// psql on `database`, its output with `-A -t`.
+    fn psql(&self, database: &str, statement: &str) -> ExecResult {
+        self.sh(
+            "exec psql -X -q -A -t -v ON_ERROR_STOP=1 \"$@\"",
+            &[&format!("--dbname={database}"), "-c", statement],
+        )
+    }
+
+    /// psql that must succeed; its output.
+    fn query(&self, database: &str, statement: &str) -> String {
+        let out = self.psql(database, statement);
+        assert_eq!(
+            out.status,
+            ExitStatus::Code(0),
+            "{statement}: {}",
+            shown(&out)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A session that holds `database` open: psql sleeping in it, then a
+    /// shell that stays, so the service never ends when a `FORCE` ends the
+    /// session (a service that ends fails the pod, ADR-042 D8). Returns
+    /// once the server lists the session.
+    fn hold_open(&self, database: &str) {
+        self.service(&format!(
+            "psql -X -q --dbname={database} -c 'SELECT pg_sleep(600)' >/dev/null 2>&1; \
+             exec sleep 86400"
+        ));
+        let started = Instant::now();
+        let count = format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{database}'");
+        while self.query("postgres", &count).trim() != "1" {
+            assert!(
+                started.elapsed() < READY,
+                "no session on {database} after {READY:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn config(&self, prefix: &str) -> PostgresConfig {
+        PostgresConfig {
+            container: name("db"),
+            shell: String::from("/bin/sh"),
+            environment: self.libpq_env(),
+            maintenance_database: String::from("postgres"),
+            prefix: prefix.to_owned(),
+            limits: limits(),
+        }
+    }
+
+    /// What the server holds: databases and their summed size in bytes.
+    fn footprint(&self) -> String {
+        self.query(
+            "postgres",
+            "SELECT count(*) || ' databases, ' || sum(pg_database_size(oid)) || ' bytes' \
+             FROM pg_database",
+        )
+        .trim()
+        .to_owned()
+    }
+}
+
+/// The adapter's sandbox, counting and timing its execs; the appends are
+/// the execs whose script decodes base64.
+struct Timed {
+    pod: Arc<LinuxSandbox>,
+    execs: AtomicU64,
+    appends: AtomicU64,
+    append_micros: AtomicU64,
+    /// The slowest exec so far.
+    slowest_micros: AtomicU64,
+}
+
+impl Sandbox for Timed {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let started = Instant::now();
+        let result = self.pod.exec(id, command, limits);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.execs.fetch_add(1, Ordering::SeqCst);
+        self.slowest_micros.fetch_max(micros, Ordering::SeqCst);
+        if command.args.get(1).is_some_and(|s| s.contains("base64 -d")) {
+            self.appends.fetch_add(1, Ordering::SeqCst);
+            self.append_micros.fetch_add(micros, Ordering::SeqCst);
+        }
+        result
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.pod.seal(id, paths)
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+/// What [`Late`] does to the next psql run whose last statement starts
+/// with the text.
+enum Kill {
+    Nothing,
+    /// The run ends in the server, then the exec reports a wall-time
+    /// kill: the server committed.
+    After(String),
+    /// The run goes to a service that sleeps 5 s in its session before
+    /// the statements, and the exec reports a wall-time kill once the
+    /// server lists that session: a backend that runs on after its psql
+    /// was killed, and commits unless the adapter ends it.
+    Before(String),
+}
+
+/// The adapter's sandbox with a late kill to order (#188 review).
+struct Late {
+    pod: Arc<LinuxSandbox>,
+    kill: Mutex<Kill>,
+}
+
+impl Late {
+    fn arm(&self, kill: Kill) {
+        *self.kill.lock().unwrap_or_else(PoisonError::into_inner) = kill;
+    }
+
+    /// The order for `command`, taken once it matches.
+    fn take(&self, command: &Command) -> Kill {
+        let mut kill = self.kill.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = command.args.last().map_or("", String::as_str);
+        let matches = match &*kill {
+            Kill::After(p) | Kill::Before(p) => last.starts_with(p.as_str()),
+            Kill::Nothing => false,
+        };
+        if matches {
+            std::mem::replace(&mut *kill, Kill::Nothing)
+        } else {
+            Kill::Nothing
+        }
+    }
+
+    fn killed(refusals: Refusals) -> Result<ExecResult, SandboxError> {
+        Ok(ExecResult {
+            status: ExitStatus::TimedOut,
+            stdout: vec![],
+            stderr: vec![],
+            refusals,
+        })
+    }
+}
+
+impl Sandbox for Late {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        match self.take(command) {
+            Kill::Nothing => self.pod.exec(id, command, limits),
+            Kill::After(_) => {
+                let result = self.pod.exec(id, command, limits)?;
+                assert_eq!(result.status, ExitStatus::Code(0), "{}", shown(&result));
+                Late::killed(result.refusals)
+            }
+            Kill::Before(_) => {
+                let application = command
+                    .environment
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "PGAPPNAME")
+                    .map(|(_, v)| v.clone())
+                    .expect("the adapter names its session");
+                let mut args = vec![
+                    String::from("-c"),
+                    String::from(
+                        "psql -X -q -c 'SELECT pg_sleep(5)' \"$@\" >/dev/null 2>&1; \
+                         exec sleep 86400",
+                    ),
+                    String::from("late"),
+                ];
+                args.extend(command.args.iter().skip(3).cloned());
+                self.pod.start(
+                    id,
+                    &Command {
+                        container: command.container.clone(),
+                        program: String::from("/bin/sh"),
+                        args,
+                        environment: command.environment.clone(),
+                    },
+                )?;
+                let environment: Vec<_> = command
+                    .environment
+                    .iter()
+                    .filter(|(k, _)| k != "PGAPPNAME")
+                    .cloned()
+                    .collect();
+                let listed = Command {
+                    container: command.container.clone(),
+                    program: String::from("/bin/sh"),
+                    args: vec![
+                        String::from("-c"),
+                        String::from("exec psql -X -q -A -t -c \"$1\""),
+                        String::from("sh"),
+                        format!(
+                            "SELECT count(*) FROM pg_stat_activity \
+                             WHERE application_name = '{application}'"
+                        ),
+                    ],
+                    environment,
+                };
+                let started = Instant::now();
+                loop {
+                    let out = self.pod.exec(id, &listed, limits)?;
+                    if String::from_utf8_lossy(&out.stdout).trim() == "1" {
+                        break;
+                    }
+                    assert!(started.elapsed() < READY, "no session {application}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Late::killed(Refusals::none())
+            }
+        }
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.pod.seal(id, paths)
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+/// Changes and reads a copy through psql in `db`.
+struct SqlProbe<'a>(&'a DbPod);
+
+impl<S: Sandbox + ?Sized> contract::data::Probe<PostgresData<S>> for SqlProbe<'_> {
+    fn change(&self, _: &PostgresData<S>, copy: &DatabaseCopy) -> Result<(), String> {
+        let out = self
+            .0
+            .psql(copy.as_str(), "INSERT INTO seed VALUES ('changed')");
+        if out.status == ExitStatus::Code(0) {
+            Ok(())
+        } else {
+            Err(shown(&out))
+        }
+    }
+
+    fn changed(&self, _: &PostgresData<S>, copy: &DatabaseCopy) -> Result<bool, String> {
+        let out = self.0.psql(
+            copy.as_str(),
+            "SELECT count(*) FROM seed WHERE v = 'changed'",
+        );
+        match (out.status, String::from_utf8_lossy(&out.stdout).trim()) {
+            (ExitStatus::Code(0), "0") => Ok(false),
+            (ExitStatus::Code(0), "1") => Ok(true),
+            _ => Err(shown(&out)),
+        }
+    }
+
+    fn exists(&self, _: &PostgresData<S>, copy: &DatabaseCopy) -> Result<bool, String> {
+        let out = self.0.psql(
+            "postgres",
+            &format!(
+                "SELECT count(*) FROM pg_database WHERE datname = '{}'",
+                copy.as_str()
+            ),
+        );
+        match (out.status, String::from_utf8_lossy(&out.stdout).trim()) {
+            (ExitStatus::Code(0), "0") => Ok(false),
+            (ExitStatus::Code(0), "1") => Ok(true),
+            _ => Err(shown(&out)),
+        }
+    }
+}
+
+fn secs(d: Duration) -> String {
+    format!("{:.3} s", d.as_secs_f64())
+}
+
+/// The `DataSnapshot` contract suite on real PostgreSQL (ADR-048, D8),
+/// with `sql:seed.sql` of 250,000 bytes, then the timings ADR-048 records:
+/// one load (bytes, execs, appends and their throughput) and five copies
+/// and removals.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_passes_contract() {
+    let image = data_image();
+    let seed = seed_sql();
+    let pod = DbPod::start(&image, "contract", workspace_with("seed.sql", seed.clone()));
+    let timed = Arc::new(Timed {
+        pod: Arc::clone(&pod.sandbox),
+        execs: AtomicU64::new(0),
+        appends: AtomicU64::new(0),
+        append_micros: AtomicU64::new(0),
+        slowest_micros: AtomicU64::new(0),
+    });
+    let n = AtomicU64::new(0);
+    let make = || {
+        let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+        contract::data::Database {
+            adapter: PostgresData::new(Arc::clone(&timed), pod.config(&format!("k{k}")))
+                .expect("a valid config"),
+            sandbox: pod.id.clone(),
+            source: SnapshotSource::new(String::from("sql:seed.sql")),
+        }
+    };
+    let started = Instant::now();
+    assert_eq!(contract::data::run(make, &SqlProbe(&pod)), Ok(()));
+    println!(
+        "data acceptance: contract ({} clauses) passed in {}; the server holds {}",
+        contract::data::CLAUSES.len(),
+        secs(started.elapsed()),
+        pod.footprint()
+    );
+
+    // The timings: one load, five copies and removals.
+    let data = PostgresData::new(Arc::clone(&timed), pod.config("t")).expect("a valid config");
+    let (execs, appends, append_micros) = (
+        timed.execs.load(Ordering::SeqCst),
+        timed.appends.load(Ordering::SeqCst),
+        timed.append_micros.load(Ordering::SeqCst),
+    );
+    let started = Instant::now();
+    let snapshot = data
+        .load(&pod.id, &SnapshotSource::new(String::from("sql:seed.sql")))
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    let load = started.elapsed();
+    let load_execs = timed.execs.load(Ordering::SeqCst) - execs;
+    let load_appends = timed.appends.load(Ordering::SeqCst) - appends;
+    let load_append_micros = timed.append_micros.load(Ordering::SeqCst) - append_micros;
+    assert_eq!(load_appends, 3, "250,000 bytes are 3 chunks");
+    println!(
+        "data acceptance: load of {} bytes: {} in {load_execs} execs; {load_appends} appends in \
+         {:.1} ms ({:.1} ms each, {:.2} MB/s of seed)",
+        seed.len(),
+        secs(load),
+        load_append_micros as f64 / 1e3,
+        load_append_micros as f64 / 1e3 / load_appends as f64,
+        seed.len() as f64 / load_append_micros as f64,
+    );
+    let mut copies = Vec::new();
+    for k in 0..5 {
+        let started = Instant::now();
+        let copy = data
+            .copy(&snapshot, &RunId::new(format!("timing-{k}")))
+            .unwrap_or_else(|e| panic!("copy: {e}"));
+        copies.push((copy, started.elapsed()));
+    }
+    let mut removes = Vec::new();
+    for (copy, _) in &copies {
+        let started = Instant::now();
+        data.remove_copy(copy)
+            .unwrap_or_else(|e| panic!("remove_copy: {e}"));
+        removes.push(started.elapsed());
+    }
+    let mut copy_times: Vec<Duration> = copies.iter().map(|(_, d)| *d).collect();
+    copy_times.sort();
+    removes.sort();
+    println!(
+        "data acceptance: copy min {} median {} max {}; remove min {} median {} max {}",
+        secs(copy_times[0]),
+        secs(copy_times[2]),
+        secs(copy_times[4]),
+        secs(removes[0]),
+        secs(removes[2]),
+        secs(removes[4]),
+    );
+    // The per-command hang bound against the slowest exec of the whole
+    // test, the contract's included (ADR-048, D8).
+    let slowest = timed.slowest_micros.load(Ordering::SeqCst);
+    println!(
+        "data acceptance: slowest exec {:.3} s of {} execs; the {} ms bound is {:.0}x it",
+        slowest as f64 / 1e6,
+        timed.execs.load(Ordering::SeqCst),
+        WALL_MS,
+        WALL_MS as f64 * 1e3 / slowest.max(1) as f64,
+    );
+    pod.sandbox.destroy(&pod.id).expect("destroy");
+}
+
+/// The source forms, sessions and refusals of ADR-048 on real PostgreSQL:
+/// independent copies for runs `bug-1` and `bug-2` (#31's acceptance), the
+/// template refusing connections and `DROP`, `FORCE` with an open session,
+/// `database:` with a session on the source, a prefix collision, and the
+/// `dump:` round trip through `pg_dump -Fc` into a second pod.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_forms_and_sessions() {
+    let image = data_image();
+    let pod = DbPod::start(&image, "forms", workspace_with("seed.sql", seed_sql()));
+    let data = PostgresData::new(Arc::clone(&pod.sandbox), pod.config("f")).expect("config");
+    let source = |text: &str| SnapshotSource::new(text.to_owned());
+    let snapshot = data
+        .load(&pod.id, &source("sql:seed.sql"))
+        .unwrap_or_else(|e| panic!("load: {e}"));
+
+    // #31's acceptance: two bugs on one snapshot, independent copies.
+    let one = data
+        .copy(&snapshot, &RunId::new(String::from("bug-1")))
+        .expect("copy for bug-1");
+    let two = data
+        .copy(&snapshot, &RunId::new(String::from("bug-2")))
+        .expect("copy for bug-2");
+    pod.query(one.as_str(), "INSERT INTO seed VALUES ('bug-1 only')");
+    let count = "SELECT count(*) FROM seed WHERE v = 'bug-1 only'";
+    assert_eq!(pod.query(one.as_str(), count).trim(), "1");
+    assert_eq!(pod.query(two.as_str(), count).trim(), "0");
+
+    // The template takes no connection and no DROP.
+    let connect = pod.psql(snapshot.as_str(), "SELECT 1");
+    assert_ne!(connect.status, ExitStatus::Code(0), "{}", shown(&connect));
+    assert!(
+        String::from_utf8_lossy(&connect.stderr).contains("not currently accepting connections"),
+        "{}",
+        shown(&connect)
+    );
+    let dropped = pod.psql(
+        "postgres",
+        &format!("DROP DATABASE \"{}\"", snapshot.as_str()),
+    );
+    assert_ne!(dropped.status, ExitStatus::Code(0), "{}", shown(&dropped));
+    assert!(
+        String::from_utf8_lossy(&dropped.stderr).contains("cannot drop a template database"),
+        "{}",
+        shown(&dropped)
+    );
+
+    // FORCE: a copy with a session open is removed.
+    pod.hold_open(two.as_str());
+    data.remove_copy(&two)
+        .unwrap_or_else(|e| panic!("remove_copy with a session open: {e}"));
+    let gone = format!(
+        "SELECT count(*) FROM pg_database WHERE datname = '{}'",
+        two.as_str()
+    );
+    assert_eq!(pod.query("postgres", &gone).trim(), "0");
+
+    // `database:`: a database a program seeded, copied as the template.
+    pod.query("postgres", "CREATE DATABASE seeded");
+    pod.query(
+        "seeded",
+        "CREATE TABLE t (v text); INSERT INTO t VALUES ('a'), ('b')",
+    );
+    let from_db = data
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load database:seeded: {e}"));
+    let three = data
+        .copy(&from_db, &RunId::new(String::from("bug-3")))
+        .expect("copy");
+    assert_eq!(
+        pod.query(three.as_str(), "SELECT v FROM t ORDER BY v"),
+        "a\nb\n"
+    );
+    pod.query(three.as_str(), "INSERT INTO t VALUES ('c')");
+    assert_eq!(pod.query("seeded", "SELECT count(*) FROM t").trim(), "2");
+
+    // A session on the source: the load fails and names it.
+    pod.hold_open("seeded");
+    match data.load(&pod.id, &source("database:seeded")) {
+        Err(DataError::Failed { detail }) => {
+            println!("data acceptance: a busy source: {detail}");
+            assert!(detail.contains("being accessed by other users"), "{detail}");
+        }
+        other => panic!("a busy source gave {other:?}"),
+    }
+
+    // A second adapter with the same prefix fails at its first load and
+    // leaves the first adapter's snapshot as it was.
+    let other = PostgresData::new(Arc::clone(&pod.sandbox), pod.config("f")).expect("config");
+    match other.load(&pod.id, &source("sql:seed.sql")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.contains("already exists"), "{detail}");
+        }
+        result => panic!("a colliding prefix gave {result:?}"),
+    }
+    let flags = format!(
+        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = '{}'",
+        snapshot.as_str()
+    );
+    assert_eq!(pod.query("postgres", &flags), "t|f\n");
+    assert!(
+        data.copy(&snapshot, &RunId::new(String::from("bug-4")))
+            .is_ok()
+    );
+    assert_eq!(
+        other.copy(&snapshot, &RunId::new(String::from("bug-5"))),
+        Err(DataError::UnknownSnapshot)
+    );
+
+    // `dump:`: `pg_dump -Fc` of a copy, read raw from stdout, loaded in a
+    // second pod, gives a copy with the same rows.
+    let rows = pod.query(one.as_str(), "SELECT v FROM seed ORDER BY v");
+    let dump = pod.sh_limited(
+        "exec pg_dump -Fc \"$1\"",
+        &[&format!("--dbname={}", one.as_str())],
+        Limits {
+            wall_ms: WALL_MS,
+            output_bytes: 8 << 20,
+        },
+    );
+    assert_eq!(dump.status, ExitStatus::Code(0), "{}", shown(&dump));
+    println!("data acceptance: pg_dump -Fc: {} bytes", dump.stdout.len());
+    let services = pod.sandbox.service_refusals(&pod.id).expect("records");
+    for service in &services {
+        print_refusals(
+            &format!("the service {}", service.program),
+            &service.refusals,
+        );
+    }
+    println!(
+        "data acceptance: forms: the server holds {}",
+        pod.footprint()
+    );
+    pod.sandbox.destroy(&pod.id).expect("destroy");
+
+    let second = DbPod::start(&image, "dump", workspace_with("seed.dump", dump.stdout));
+    let restored =
+        PostgresData::new(Arc::clone(&second.sandbox), second.config("g")).expect("config");
+    let snapshot = restored
+        .load(&second.id, &source("dump:seed.dump"))
+        .unwrap_or_else(|e| panic!("load dump:seed.dump: {e}"));
+    let copy = restored
+        .copy(&snapshot, &RunId::new(String::from("bug-1")))
+        .expect("copy");
+    assert_eq!(
+        second.query(copy.as_str(), "SELECT v FROM seed ORDER BY v"),
+        rows
+    );
+    assert_eq!(
+        restored.copy(
+            &SnapshotId::new(format!("{}x", snapshot.as_str())),
+            &RunId::new(String::from("bug-2"))
+        ),
+        Err(DataError::UnknownSnapshot)
+    );
+    second.sandbox.destroy(&second.id).expect("destroy");
+}
+
+/// The #188 review on real PostgreSQL. A seed that prints far more than
+/// `output_bytes` loads, and one that fails after as much noise reports
+/// its error. A late kill after the server committed a copy's `CREATE` or
+/// a snapshot's `ALTER` (a half-made template), and one while the server
+/// still runs a copy's session, leave no database behind.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_noise_and_late_kills() {
+    let image = data_image();
+    let pod = DbPod::start(
+        &image,
+        "late",
+        workspace_of(vec![
+            ("bad.sql", noisy_sql(true)),
+            ("noisy.sql", noisy_sql(false)),
+        ]),
+    );
+    let late = Arc::new(Late {
+        pod: Arc::clone(&pod.sandbox),
+        kill: Mutex::new(Kill::Nothing),
+    });
+    let data = PostgresData::new(Arc::clone(&late), pod.config("l")).expect("config");
+    let source = |text: &str| SnapshotSource::new(text.to_owned());
+    let run = |text: &str| RunId::new(text.to_owned());
+    let ours = || {
+        pod.query(
+            "postgres",
+            "SELECT datname FROM pg_database WHERE datname LIKE 'l\\_%' ORDER BY datname",
+        )
+    };
+    let sorted = |names: &[&str]| {
+        let mut names: Vec<String> = names.iter().map(|n| format!("{n}\n")).collect();
+        names.sort();
+        names.concat()
+    };
+
+    // Noise: neither results nor NOTICEs count, and the WARNINGs are cut
+    // to their tail.
+    let noisy = data
+        .load(&pod.id, &source("sql:noisy.sql"))
+        .unwrap_or_else(|e| panic!("load sql:noisy.sql: {e}"));
+    let copy = data.copy(&noisy, &run("bug-1")).expect("copy");
+    assert_eq!(pod.query(copy.as_str(), "SELECT v FROM seed"), "loaded\n");
+    match data.load(&pod.id, &source("sql:bad.sql")) {
+        Err(DataError::Failed { detail }) => {
+            println!(
+                "data acceptance: a noisy failing seed: {} bytes of detail",
+                detail.len()
+            );
+            assert!(detail.contains("the_last_error"), "{detail}");
+            assert!(detail.len() < 300_000, "{} bytes", detail.len());
+        }
+        other => panic!("sql:bad.sql gave {other:?}"),
+    }
+    assert_eq!(ours(), sorted(&[noisy.as_str(), copy.as_str()]));
+
+    // A copy's CREATE committed, then the kill.
+    pod.query("postgres", "CREATE DATABASE seeded");
+    pod.query(
+        "seeded",
+        "CREATE TABLE t (v text); INSERT INTO t VALUES ('a')",
+    );
+    let snapshot = data
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load database:seeded: {e}"));
+    let kept = sorted(&[noisy.as_str(), snapshot.as_str(), copy.as_str()]);
+    late.arm(Kill::After(String::from("CREATE DATABASE")));
+    match data.copy(&snapshot, &run("bug-2")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a late-killed copy gave {other:?}"),
+    }
+    assert_eq!(ours(), kept);
+
+    // A copy's session still running when the adapter cleans up: ended
+    // before its CREATE, which would otherwise commit 5 s later.
+    late.arm(Kill::Before(String::from("CREATE DATABASE")));
+    let started = Instant::now();
+    match data.copy(&snapshot, &run("bug-3")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a copy killed while running gave {other:?}"),
+    }
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
+    assert_eq!(ours(), kept);
+
+    // A snapshot's ALTER committed, then the kill: a closed template that
+    // the cleanup opens again to drop.
+    late.arm(Kill::After(String::from("ALTER DATABASE")));
+    match data.load(&pod.id, &source("database:seeded")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("make template: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a late-killed template gave {other:?}"),
+    }
+    assert_eq!(ours(), kept);
+    assert!(data.copy(&snapshot, &run("bug-4")).is_ok());
+    pod.sandbox.destroy(&pod.id).expect("destroy");
 }
