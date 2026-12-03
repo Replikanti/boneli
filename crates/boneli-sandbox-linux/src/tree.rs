@@ -36,16 +36,20 @@
 //! The pod is frozen (`Cgroup::freeze`) while any of this runs, so the tree
 //! does not change under the walk; the inode checks catch a tree that
 //! changed anyway, and every function fails closed on what it does not
-//! expect. Freezing and the per-pod lock are the pod's (part 6).
+//! expect. Freezing and the per-pod lock are the pod's (part 6). A seal's
+//! walk also stops, failing closed, once the pod is being destroyed
+//! (ADR-057, D4); the export's runs to its end.
 
+use std::cmp;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use boneli_app::{RelativePath, SandboxError, TreePath, TreePathProblem, overlapping_paths};
 use boneli_sys::fs::{Met, Open, open_beneath, read_dir, read_link};
@@ -105,6 +109,18 @@ pub const LONGEST_PATH: u64 = 242;
 /// 1,641,600,000 bytes of metadata.
 pub const METADATA_BUDGET: u64 = DEFAULT_MAX_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
 
+/// The node cap of a seal (ADR-057): 1,000,000 files, symlinks and the
+/// directories they imply, over all the sealed paths. A dependency tree is
+/// no workspace (its layer is mounted, never decoded), and the largest
+/// estimated install of the first stacks, ≈ 346,000 nodes, is past the
+/// format's 200,000; 1,000,000 is 2.9 times that estimate.
+pub const MAX_SEAL_NODES: usize = 1_000_000;
+
+/// The seal's byte budget beyond the file data (ADR-057): [`MAX_SEAL_NODES`]
+/// times [`ENTRY_BYTES`] plus [`LONGEST_PATH`], 259 bytes, which is
+/// 259,000,000, the export's [`METADATA_BUDGET`] at the seal's node cap.
+pub const SEAL_METADATA_BUDGET: u64 = MAX_SEAL_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
+
 /// The bounds of a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -132,6 +148,20 @@ impl Caps {
             nodes: DEFAULT_MAX_NODES,
             names: 2 * DEFAULT_MAX_NODES,
             bytes: workspace_bytes.checked_add(METADATA_BUDGET)?,
+        })
+    }
+
+    /// The caps of a seal of a pod whose workspace tmpfs holds
+    /// `workspace_bytes` (ADR-057, amending ADR-042 D5 for the seal only):
+    /// [`MAX_SEAL_NODES`] nodes, twice as many names, for the reason
+    /// [`Caps::for_workspace`] gives, and `workspace_bytes` +
+    /// [`SEAL_METADATA_BUDGET`] bytes. `None` when that sum passes 2^64.
+    /// The export and `copy_out` keep [`Caps::for_workspace`].
+    pub fn for_seal(workspace_bytes: u64) -> Option<Caps> {
+        Some(Caps {
+            nodes: MAX_SEAL_NODES,
+            names: 2 * MAX_SEAL_NODES,
+            bytes: workspace_bytes.checked_add(SEAL_METADATA_BUDGET)?,
         })
     }
 }
@@ -184,6 +214,9 @@ pub enum Problem {
     },
     /// The seal's target is not a new, empty directory of mode 0700.
     Target,
+    /// A seal's walk stopped here because the pod is being destroyed
+    /// (ADR-057).
+    Stopped,
     /// The entries do not form a workspace (a bug of the walk).
     Format(String),
     /// A call failed.
@@ -221,6 +254,7 @@ impl fmt::Display for Problem {
             Problem::Target => {
                 f.write_str("the target is not a new, empty directory of mode 0700")
             }
+            Problem::Stopped => f.write_str("was not copied: the sandbox is being destroyed"),
             Problem::Format(why) => write!(f, "does not form a workspace: {why}"),
             Problem::Io { call, detail } => write!(f, "{call} failed: {detail}"),
         }
@@ -461,11 +495,16 @@ pub(crate) fn export_measured(
 /// private 0700 target only a process of the runner's own uid could plant
 /// a symlink while the copy runs, and such a process holds everything the
 /// runner holds already.
+///
+/// Once `stop` is set (the pod is being destroyed) the copy fails with
+/// [`Problem::Stopped`] at its next look (ADR-057): before every name the
+/// walk opens or lists and before every [`COPY_CHUNK`] of a file.
 pub fn copy_tree(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
+    stop: &AtomicBool,
 ) -> Result<(), TreeError> {
     if paths.is_empty() {
         return Err(TreeError::at(b"", Problem::NoPaths));
@@ -479,7 +518,7 @@ pub fn copy_tree(
         ));
     }
     check_target(target)?;
-    let mut walk = Walk::new(caps, 0);
+    let mut walk = Walk::new(caps, 0).with_stop(stop);
     for path in paths {
         let bytes = path.as_str().as_bytes();
         let not_dir = |e: boneli_sys::Error| match Met::of(&e) {
@@ -499,6 +538,7 @@ pub fn copy_tree(
         let mut sink = CopyInto {
             target: target.to_path_buf(),
             previous: None,
+            stop,
         };
         if walk.walk(dir, bytes, &mut sink)? == 0 {
             return Err(TreeError::at(bytes, Problem::NoEntries));
@@ -636,14 +676,46 @@ impl Sink for Encode {
     }
 }
 
+/// Bytes of a file the seal copies between two looks at its stop flag
+/// (ADR-057): the export's [`READ_CHUNK`], so a `destroy` waits for at most
+/// one such copy inside a file, whatever its size. A file costs one copy
+/// call per chunk instead of one in all, 640 calls for a file of 40 MiB.
+pub(crate) const COPY_CHUNK: u64 = READ_CHUNK as u64;
+
+/// Copies `from` into `to` in chunks of [`COPY_CHUNK`] bytes, at most
+/// `limit + 1` bytes, so a count past `limit` shows a file over the budget;
+/// returns the count, or `None` when `stop` was set before a chunk.
+pub(crate) fn copy_chunks(
+    from: &mut impl Read,
+    to: &mut impl Write,
+    limit: u64,
+    stop: &AtomicBool,
+) -> io::Result<Option<u64>> {
+    let most = limit.saturating_add(1);
+    let mut n = 0u64;
+    while n < most {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let got = io::copy(&mut Read::take(&mut *from, (most - n).min(COPY_CHUNK)), to)?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    Ok(Some(n))
+}
+
 /// The seal's sink: every entry written into `target` as it comes.
-struct CopyInto {
+struct CopyInto<'s> {
     target: PathBuf,
     /// The previous entry's path, whose parents exist already.
     previous: Option<Vec<u8>>,
+    /// Set when the pod is being destroyed (ADR-057).
+    stop: &'s AtomicBool,
 }
 
-impl CopyInto {
+impl CopyInto<'_> {
     /// Creates the parents of `path` below `target` that the previous
     /// entry did not need: those whose `/` lies past the common prefix.
     /// One that exists must be a real directory.
@@ -675,8 +747,14 @@ impl CopyInto {
     }
 }
 
-impl Sink for CopyInto {
-    fn file(&mut self, path: &[u8], exec: bool, file: File, limit: u64) -> Result<u64, TreeError> {
+impl Sink for CopyInto<'_> {
+    fn file(
+        &mut self,
+        path: &[u8],
+        exec: bool,
+        mut file: File,
+        limit: u64,
+    ) -> Result<u64, TreeError> {
         let at = self.parents(path)?;
         let io = |e: io::Error| TreeError::at(path, io_problem("write", &e));
         let mut out = OpenOptions::new()
@@ -685,7 +763,9 @@ impl Sink for CopyInto {
             .mode(0o600)
             .open(&at)
             .map_err(io)?;
-        let n = io::copy(&mut file.take(limit.saturating_add(1)), &mut out).map_err(io)?;
+        let n = copy_chunks(&mut file, &mut out, limit, self.stop)
+            .map_err(io)?
+            .ok_or_else(|| TreeError::at(path, Problem::Stopped))?;
         let mode = if exec { 0o755 } else { 0o644 };
         out.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(io)?;
@@ -720,14 +800,34 @@ struct Child {
 }
 
 impl Child {
-    /// The key a git tree sorts by: a directory as `name/`.
-    fn key(&self) -> impl Iterator<Item = &u8> {
-        let slash: &[u8] = if self.node == Node::Directory {
+    /// What a git tree appends to the name when it sorts: `/` for a
+    /// directory, nothing for anything else.
+    fn suffix(&self) -> &'static [u8] {
+        if self.node == Node::Directory {
             b"/"
         } else {
             b""
-        };
-        self.name.iter().chain(slash)
+        }
+    }
+
+    /// The order of a git tree: by the bytes of `name/` for a directory and
+    /// of `name` for anything else. The two names' common length is
+    /// compared as one slice, which is a `memcmp`, not a step per byte, so
+    /// names that share a long prefix cost one pass over it (ADR-057, D4).
+    /// What is left after an equal common part is the rest of the longer
+    /// name and the suffix of the shorter one, at most one byte, and that
+    /// is compared byte by byte: at most three bytes in all.
+    fn tree_order(&self, other: &Child) -> cmp::Ordering {
+        let (a, b) = (self.name.as_slice(), other.name.as_slice());
+        let common = a.len().min(b.len());
+        sort_counted(1, 0);
+        a[..common].cmp(&b[..common]).then_with(|| {
+            let rest_a = a[common..].iter().chain(self.suffix());
+            let rest_b = b[common..].iter().chain(other.suffix());
+            rest_a
+                .inspect(|_| sort_counted(0, 1))
+                .cmp(rest_b.inspect(|_| sort_counted(0, 1)))
+        })
     }
 }
 
@@ -787,6 +887,9 @@ struct Walk<'c> {
     /// Directory descriptors held now, and the most held at once.
     held: usize,
     max_held: usize,
+    /// A seal's stop flag, set when the pod is being destroyed (ADR-057);
+    /// `None` for the export, which runs to its end.
+    stop: Option<&'c AtomicBool>,
 }
 
 impl<'c> Walk<'c> {
@@ -799,7 +902,22 @@ impl<'c> Walk<'c> {
             work: 0,
             held: 0,
             max_held: 0,
+            stop: None,
         }
+    }
+
+    /// The walk, stopping at the next name once `stop` is set.
+    fn with_stop(self, stop: &'c AtomicBool) -> Walk<'c> {
+        Walk {
+            stop: Some(stop),
+            ..self
+        }
+    }
+
+    /// Whether the stop flag is set: the walk fails with
+    /// [`Problem::Stopped`] at the name it was about to take.
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|stop| stop.load(Ordering::SeqCst))
     }
 
     fn hold(&mut self) {
@@ -843,6 +961,9 @@ impl<'c> Walk<'c> {
             let name = std::mem::take(&mut child.name);
             path.truncate(level.path_len);
             push_name(&mut path, &name);
+            if self.stopped() {
+                return Err(TreeError::at(&path, Problem::Stopped));
+            }
             self.work += name.len() as u64 + 1;
             if path.len() > PATH_MAX {
                 return Err(TreeError::at(&path, Problem::PathTooLong { max: PATH_MAX }));
@@ -1020,6 +1141,10 @@ impl<'c> Walk<'c> {
         let base = path.len();
         let mut children = Vec::with_capacity(names.len());
         for name in names {
+            if self.stopped() {
+                push_name(path, &name);
+                return Err(TreeError::at(path, Problem::Stopped));
+            }
             self.work += 2 + name.len() as u64;
             let opened = open_beneath(dir.as_fd(), &name, Open::Path);
             let (node, dev, ino) = match opened {
@@ -1056,10 +1181,43 @@ impl<'c> Walk<'c> {
                 ino,
             });
         }
-        children.sort_by(|a, b| a.key().cmp(b.key()));
+        sort_tree(&mut children);
         Ok(children)
     }
 }
+
+/// Sorts the names of one directory in git tree order
+/// ([`Child::tree_order`]). No look at a seal's stop flag splits the sort,
+/// so its time is part of what a destroy waits for (ADR-057, D4).
+fn sort_tree(children: &mut [Child]) {
+    children.sort_by(Child::tree_order);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sort's work on this thread, for `tree_order_cost_is_bounded`:
+    /// comparisons, and bytes compared one at a time after the slice
+    /// comparison.
+    static SORT_WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts `comparisons` and `bytes` of the sort's work (tests only).
+#[cfg(test)]
+fn sort_counted(comparisons: u64, bytes: u64) {
+    SORT_WORK.with(|work| {
+        let (c, b) = work.get();
+        work.set((c + comparisons, b + bytes));
+    });
+}
+
+/// Takes what [`sort_counted`] counted on this thread.
+#[cfg(test)]
+fn take_sort_work() -> (u64, u64) {
+    SORT_WORK.with(|work| work.replace((0, 0)))
+}
+
+#[cfg(not(test))]
+fn sort_counted(_: u64, _: u64) {}
 
 /// Appends `/name` to `path`, or `name` to an empty one.
 fn push_name(path: &mut Vec<u8>, name: &[u8]) {

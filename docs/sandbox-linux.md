@@ -203,8 +203,10 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   shm_bytes)` (D2). The copied-in workspace is the runner's, not the pod's,
   until the pod rewrites it, so the runner needs the sum of
   `workspace_bytes` over its live pods, plus `workspace_bytes + 51,800,000`
-  bytes for every export running at the same time (D4, D5). A runner short
-  of memory is OOM-killed with every pod it holds, since it may not swap.
+  bytes for every export running at the same time (D4, D5), and up to
+  736,000,000 bytes of name lists for every seal running at the same time
+  (ADR-057). A runner short of memory is OOM-killed with every pod it
+  holds, since it may not swap.
 - **Tasks.** A pod's `processes` count its anchors, one per container, and
   two for an exec while it starts; an exec through the shim holds one more
   for its life, the shim itself, whose relay is one task (ADR-050 D6).
@@ -237,12 +239,42 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   runner's CPU, not the pod's: a workload that spins on refused calls costs
   at most one runner core per exec or service (ADR-043).
 - **Disk.** Sealed dependency layers live under `<root>/layers/` on the
-  file system of the adapter's root, which must be on disk. A seal ends
-  with a `syncfs` of that file system (ADR-046 D6), which also waits for
-  everything else dirty on it; keep the root off a file system that other
-  heavy writers share.
+  file system of the adapter's root, which must be on disk, and keep
+  their disk until `release`. The seal's caps bound nodes (at most
+  1,000,000, and fewer than the pod's `workspace_inodes`), names and the
+  bytes the walk counts (file data, link targets and paths), not the
+  blocks a layer takes, and the runner enforces no disk budget on a layer
+  (ADR-057, known limit). Plan with the largest allocation measured per
+  node beyond what the walk counted, on 2,000-node samples with 4 KiB
+  blocks, names of 5 to 255 bytes and file sizes across each file
+  system's inline limit and block boundaries: 4,091 bytes on ext4, 8,725
+  on xfs with parent pointers (`-n parent=1`, the default of xfsprogs
+  7.1.1; 4,629 with `parent=0`), and on btrfs 5,530 logical and 8,186 raw
+  plus 0.2 % (0.4 % raw) of the data for checksums. By these figures a
+  hostile install of 1,000,000 one-byte files with 255-byte names takes
+  about 9.0 GB on xfs with parent pointers, 4.9 GB without and 4.4 GB on
+  ext4, its 0.29 GB of counted bytes included; on btrfs 1,000,000 files
+  of 4,097 bytes with such names take about 9.9 GB logical and 11.6 GB
+  raw, their 4.4 GB
+  of counted bytes included (scaled from the samples, not run at the
+  cap). These are measurements, not a bound: other block sizes, file
+  systems, mkfs options and security labels, and what the kernel
+  allocates when the runner writes the layer, were not measured and can
+  cost more.
+  On ext4, whose inodes are fixed at mkfs time, count a free inode per
+  node as well. A seal ends with a `syncfs` of that file system
+  (ADR-046 D6), which also waits for everything else dirty on it; keep the
+  root off a file system that other heavy writers share.
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
-  past one a pod fails and keeps no worker thread longer.
+  past one a pod fails and keeps no worker thread longer. A `destroy`
+  during a seal stops the seal's copy at its next name or 64 KiB chunk
+  and waits at most for the read or the sort of one directory's names:
+  measured on the development host in a release build, about 1.1 s for
+  917,569 names of 255 bytes that share a 248-byte prefix and about
+  2.6 s for the sort of 2,000,000 of them, the name cap, whose read is
+  shorter (ADR-057 D4); the seal then
+  fails and leaves no layer. A `destroy` during an export still waits for
+  the export's walk.
 - **The runner's process.** It is the parent of every anchor and every
   program, so nothing else in it may reap with `waitpid(-1)` or ignore
   `SIGCHLD`.

@@ -5,7 +5,7 @@
 use super::*;
 use boneli_workspace::{Metadata, materialize};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// A fresh directory of mode 0700 next to the test binary, on the target
@@ -442,6 +442,205 @@ fn export_orders_like_git() {
     );
 }
 
+/// The order the walk sorted by before ADR-057 D4's fix, kept as the
+/// reference [`Child::tree_order`] must equal: the bytes of `name/` for a
+/// directory and of `name` otherwise, compared one at a time.
+fn reference_order(a: &Child, b: &Child) -> std::cmp::Ordering {
+    fn key(c: &Child) -> impl Iterator<Item = &u8> {
+        let slash: &[u8] = if c.node == Node::Directory { b"/" } else { b"" };
+        c.name.iter().chain(slash)
+    }
+    key(a).cmp(key(b))
+}
+
+/// Every kind a name can be classified as; the key tells only a directory
+/// apart from the rest.
+const NODES: [Node; 5] = [
+    Node::Directory,
+    Node::File { exec: false },
+    Node::File { exec: true },
+    Node::Symlink,
+    Node::Skipped,
+];
+
+fn child(name: &[u8], node: Node) -> Child {
+    Child {
+        name: name.to_vec(),
+        node,
+        dev: 0,
+        ino: 0,
+    }
+}
+
+/// Names that meet at every byte value, in groups by a shared prefix of
+/// 0, 1, 8, 247 and 254 bytes (254 + 1 is the 255-byte limit of a name):
+/// the prefix alone, so one name is a prefix of the group's others, then
+/// each of the 256 byte values after it, and some of those with a tail
+/// byte, where `/` (0x2F) meets a directory's suffix and 0x00 and 0xFF
+/// sit at the ends.
+fn meeting_groups() -> Vec<Vec<Vec<u8>>> {
+    let mut groups = Vec::new();
+    for len in [0, 1, 8, 247, 254] {
+        let prefix = vec![b'q'; len];
+        let mut names = vec![prefix.clone()];
+        for byte in 0..=u8::MAX {
+            let mut name = prefix.clone();
+            name.push(byte);
+            names.push(name.clone());
+            if name.len() < 255 && [0x00, b'.', b'/', b'0', b'q', 0xFF].contains(&byte) {
+                name.push(b'z');
+                names.push(name);
+            }
+        }
+        groups.push(names);
+    }
+    groups.push(vec![
+        vec![0xFF; 255],
+        vec![0x00; 255],
+        [vec![b'q'; 254], b"/".to_vec()].concat(),
+        vec![b'q'; 255],
+    ]);
+    groups
+}
+
+#[test]
+fn tree_order_equals_the_reference_on_every_pair() {
+    let groups = meeting_groups();
+    let all: Vec<&Vec<u8>> = groups.iter().flatten().collect();
+    assert!(all.iter().all(|n| n.len() <= 255));
+    let mut pairs = 0u64;
+    let mut check = |a: &[u8], b: &[u8]| {
+        for (na, nb) in [
+            (Node::Directory, Node::Directory),
+            (Node::Directory, Node::File { exec: true }),
+            (Node::File { exec: false }, Node::Directory),
+            (Node::Symlink, Node::Skipped),
+        ] {
+            let (ca, cb) = (child(a, na), child(b, nb));
+            assert_eq!(
+                ca.tree_order(&cb),
+                reference_order(&ca, &cb),
+                "{a:?} as {na:?} against {b:?} as {nb:?}"
+            );
+            pairs += 1;
+        }
+    };
+    // Every pair inside a group, where the names meet after the prefix.
+    for group in &groups {
+        for a in group {
+            for b in group {
+                check(a, b);
+            }
+        }
+    }
+    // Every name against every group's first two names and the long
+    // names, both ways: the groups meet inside each other's prefixes.
+    for anchor in groups
+        .iter()
+        .flat_map(|g| g.iter().take(2))
+        .chain(&groups[5])
+    {
+        for name in &all {
+            check(anchor, name);
+            check(name, anchor);
+        }
+    }
+    // Every kind against every kind on names that are prefixes of each
+    // other and on equal names, where the suffix decides.
+    for (a, b) in [
+        (&b"q"[..], &b"q"[..]),
+        (b"q", b"q/"),
+        (b"q", b"q."),
+        (b"q", b"q0"),
+        (b"q", b"q\0"),
+        (b"q", b"q\xFF"),
+        (b"", b""),
+        (b"", b"/"),
+    ] {
+        for na in NODES {
+            for nb in NODES {
+                for (ca, cb) in [(child(a, na), child(b, nb)), (child(b, nb), child(a, na))] {
+                    assert_eq!(ca.tree_order(&cb), reference_order(&ca, &cb));
+                    pairs += 1;
+                }
+            }
+        }
+    }
+    assert!(pairs > 1_000_000, "{pairs} pairs");
+}
+
+/// A pseudo-random listing of `count` names: a 248-byte shared prefix,
+/// then 0 to 7 bytes from an alphabet of the bytes around `/` and the
+/// ends, so many names are prefixes of others; random kinds.
+fn hostile_listing(count: usize) -> Vec<Child> {
+    let alphabet = [0x00, b'.', b'/', b'0', b'q', b'z', 0xFF];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..count)
+        .map(|_| {
+            let mut name = vec![b'q'; 248];
+            let tail = next() % 8;
+            for _ in 0..tail {
+                name.push(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            child(&name, NODES[(next() % NODES.len() as u64) as usize])
+        })
+        .collect()
+}
+
+#[test]
+fn sort_tree_equals_the_reference_sort() {
+    let mut ours = hostile_listing(20_000);
+    let mut theirs = hostile_listing(20_000);
+    sort_tree(&mut ours);
+    theirs.sort_by(reference_order);
+    let view = |c: &[Child]| {
+        c.iter()
+            .map(|c| (c.name.clone(), c.node))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(view(&ours), view(&theirs));
+    assert!(ours.windows(2).any(|w| w[1].name.starts_with(&w[0].name)));
+}
+
+/// ADR-057 D4: a comparison is one slice comparison of the common length
+/// and at most three bytes one at a time, whatever the names share, so
+/// the sort of a listing of names with a 248-byte common prefix does not
+/// step through the prefix. Counted, not timed.
+#[test]
+fn tree_order_cost_is_bounded() {
+    let mut listing = hostile_listing(20_000);
+    let _ = take_sort_work();
+    sort_tree(&mut listing);
+    let (comparisons, bytes) = take_sort_work();
+    assert!(comparisons > 20_000, "{comparisons} comparisons");
+    assert!(bytes > 0, "no comparison reached a name's end");
+    assert!(
+        bytes <= 3 * comparisons,
+        "{bytes} bytes one at a time in {comparisons} comparisons"
+    );
+    for (a, b) in [
+        (vec![b'q'; 255], vec![b'q'; 255]),
+        (vec![b'q'; 254], vec![b'q'; 255]),
+        ([vec![b'q'; 254], vec![0]].concat(), vec![b'q'; 255]),
+    ] {
+        for (na, nb) in [
+            (Node::Directory, Node::Symlink),
+            (Node::Directory, Node::Directory),
+        ] {
+            let _ = child(&a, na).tree_order(&child(&b, nb));
+            let (c, n) = take_sort_work();
+            assert_eq!(c, 1);
+            assert!(n <= 3, "{n} bytes one at a time for {a:?} against {b:?}");
+        }
+    }
+}
+
 #[test]
 fn export_reads_hardlinks_as_content() {
     let s = Scratch::new("hardlink");
@@ -664,6 +863,38 @@ fn export_caps_of_a_pod() {
         Some(u64::MAX)
     );
     assert_eq!(Caps::for_workspace(u64::MAX - 51_799_999), None);
+}
+
+/// ADR-057: the seal's caps, 1,000,000 nodes, 2,000,000 names and
+/// `workspace_bytes` + 1,000,000 × 259 bytes; the sum at 2^64 - 1 fits and
+/// one byte more is refused. The export's stay the format's.
+#[test]
+fn seal_caps_of_a_pod() {
+    assert_eq!(MAX_SEAL_NODES, 1_000_000);
+    assert_eq!(ENTRY_BYTES + LONGEST_PATH, 259);
+    assert_eq!(SEAL_METADATA_BUDGET, 259_000_000);
+    assert_eq!(
+        Caps::for_seal(536_870_912),
+        Some(Caps {
+            nodes: 1_000_000,
+            names: 2_000_000,
+            bytes: 536_870_912 + 259_000_000,
+        })
+    );
+    assert_eq!(
+        Caps::for_seal(u64::MAX - 259_000_000).map(|c| c.bytes),
+        Some(u64::MAX)
+    );
+    assert_eq!(Caps::for_seal(u64::MAX - 258_999_999), None);
+    assert_eq!(
+        Caps::for_workspace(536_870_912).map(|c| (c.nodes, c.names, c.bytes)),
+        Some((
+            DEFAULT_MAX_NODES,
+            2 * DEFAULT_MAX_NODES,
+            536_870_912 + 51_800_000
+        )),
+        "the export's caps are unchanged"
+    );
 }
 
 #[test]
@@ -999,6 +1230,7 @@ fn failure_details_are_never_blank() {
         Problem::TooManyBytes { max: 1 },
         Problem::PathTooLong { max: 1 },
         Problem::Target,
+        Problem::Stopped,
         Problem::Format(String::from("why")),
         Problem::Io {
             call: "read",
@@ -1030,6 +1262,17 @@ fn failure_details_are_never_blank() {
 /// A new, empty layer directory of mode 0700 next to the test binary.
 fn layer(tag: &str) -> Scratch {
     Scratch::new(tag)
+}
+
+/// The seal's copier with a stop flag nothing sets.
+fn copy_tree(
+    root: BorrowedFd<'_>,
+    paths: &[RelativePath],
+    target: &Path,
+    caps: &Caps,
+) -> Result<(), TreeError> {
+    static GO: AtomicBool = AtomicBool::new(false);
+    super::copy_tree(root, paths, target, caps, &GO)
 }
 
 #[test]
@@ -1220,6 +1463,187 @@ fn seal_caps_hold_across_paths() {
         )),
         (b"b/f".to_vec(), Problem::TooManyBytes { max: 41 })
     );
+}
+
+#[test]
+fn seal_name_cap_inclusive() {
+    // Three names over both paths: `a/f`, the FIFO `a/p`, which is
+    // skipped and still seen, and `b/f`; one fewer fails at `b`.
+    let s = Scratch::new("seal-names");
+    s.write("a/f", b"1");
+    boneli_sys::make_fifo(&s.path("a/p"), 0o644).expect("mkfifo");
+    s.write("b/f", b"2");
+    let fits = layer("layer-names-fit");
+    assert!(
+        copy_tree(
+            s.fd().as_fd(),
+            &[rel("a"), rel("b")],
+            &fits.0,
+            &small(100, 3, 1 << 20)
+        )
+        .is_ok(),
+        "exactly 3"
+    );
+    let short = layer("layer-names-short");
+    assert_eq!(
+        refused(copy_tree(
+            s.fd().as_fd(),
+            &[rel("a"), rel("b")],
+            &short.0,
+            &small(100, 2, 1 << 20)
+        )),
+        (b"b".to_vec(), Problem::TooManyNames { max: 2 })
+    );
+}
+
+/// A sink that sets the stop flag in its `at`-th entry, as a `destroy` of
+/// the pod does from another thread, and counts the entries it was given.
+struct StopAt<'s> {
+    stop: &'s AtomicBool,
+    at: usize,
+    entries: usize,
+}
+
+impl StopAt<'_> {
+    fn count(&mut self) {
+        self.entries += 1;
+        if self.entries == self.at {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Sink for StopAt<'_> {
+    fn file(&mut self, _: &[u8], _: bool, _: File, _: u64) -> Result<u64, TreeError> {
+        self.count();
+        Ok(0)
+    }
+
+    fn link(&mut self, _: &[u8], _: Vec<u8>) -> Result<(), TreeError> {
+        self.count();
+        Ok(())
+    }
+}
+
+/// ADR-057: a seal's walk looks at the stop flag before every name, so once
+/// the flag is set it takes no other entry: it stops at the next name,
+/// here the 6th file of 20, and fails closed.
+#[test]
+fn walk_stops_at_the_next_name() {
+    let s = Scratch::new("stop-name");
+    for i in 0..20 {
+        s.write(&format!("d/f{i:02}"), b"x");
+    }
+    let stop = AtomicBool::new(false);
+    let caps = caps();
+    let mut walk = Walk::new(&caps, 0).with_stop(&stop);
+    let mut sink = StopAt {
+        stop: &stop,
+        at: 5,
+        entries: 0,
+    };
+    let dir = File::open(s.path("d")).expect("open d").into();
+    assert_eq!(
+        refused(walk.walk(dir, b"d", &mut sink)),
+        (b"d/f05".to_vec(), Problem::Stopped)
+    );
+    assert_eq!(sink.entries, 5, "no entry after the flag");
+}
+
+/// A listing looks at the flag before it opens each name: with the flag
+/// set, the walk of a directory of 100 names does the `getdents64` of its
+/// listing (one unit of work) and opens none of them.
+#[test]
+fn listing_stops_before_its_first_open() {
+    let s = Scratch::new("stop-list");
+    for i in 0..100 {
+        s.write(&format!("d/f{i:03}"), b"x");
+    }
+    let stop = AtomicBool::new(true);
+    let caps = caps();
+    let mut walk = Walk::new(&caps, 0).with_stop(&stop);
+    let mut sink = StopAt {
+        stop: &stop,
+        at: 0,
+        entries: 0,
+    };
+    let dir = File::open(s.path("d")).expect("open d").into();
+    let (path, problem) = refused(walk.walk(dir, b"d", &mut sink));
+    assert_eq!(problem, Problem::Stopped);
+    assert!(path.starts_with(b"d/f"), "{}", path.escape_ascii());
+    assert_eq!(walk.work, 1, "the listing only");
+    assert_eq!(sink.entries, 0);
+}
+
+/// A reader that sets the stop flag in its first read.
+struct SetsStop<'s> {
+    data: io::Cursor<Vec<u8>>,
+    stop: &'s AtomicBool,
+}
+
+impl Read for SetsStop<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.data.read(buf)
+    }
+}
+
+/// Inside one file the copy looks at the flag before every chunk: a flag
+/// set during the first chunk of a 1 MiB file ends the copy after that
+/// chunk, [`COPY_CHUNK`] bytes.
+#[test]
+fn file_copy_stops_after_one_chunk() {
+    let stop = AtomicBool::new(false);
+    let mut from = SetsStop {
+        data: io::Cursor::new(vec![7; 1 << 20]),
+        stop: &stop,
+    };
+    let mut out = Vec::new();
+    assert_eq!(
+        copy_chunks(&mut from, &mut out, 1 << 20, &stop).expect("copy"),
+        None
+    );
+    assert_eq!(out.len() as u64, COPY_CHUNK);
+}
+
+/// Without the flag the chunks add up to the whole file, and past `limit`
+/// to `limit + 1` bytes, which the walk refuses as over the byte cap.
+#[test]
+fn file_copy_in_chunks_is_whole() {
+    let stop = AtomicBool::new(false);
+    for (len, limit, copied) in [
+        (0, 10, 0),
+        (3 * COPY_CHUNK + 5, 3 * COPY_CHUNK + 5, 3 * COPY_CHUNK + 5),
+        (3 * COPY_CHUNK + 5, COPY_CHUNK, COPY_CHUNK + 1),
+    ] {
+        let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_chunks(&mut io::Cursor::new(&data), &mut out, limit, &stop).expect("copy"),
+            Some(copied),
+            "{len} bytes under {limit}"
+        );
+        assert_eq!(out, data[..copied as usize], "{len} bytes under {limit}");
+    }
+}
+
+/// A seal whose flag is set before it begins writes nothing and fails
+/// closed with `Stopped`.
+#[test]
+fn seal_stopped_writes_nothing() {
+    let s = Scratch::new("stop-seal");
+    s.write("deps/a/f", b"1");
+    let target = layer("layer-stopped");
+    let stop = AtomicBool::new(true);
+    let (_, problem) = refused(super::copy_tree(
+        s.fd().as_fd(),
+        &[rel("deps")],
+        &target.0,
+        &caps(),
+        &stop,
+    ));
+    assert_eq!(problem, Problem::Stopped);
+    assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
 }
 
 /// The variable that tells a re-run of this binary that it runs inside

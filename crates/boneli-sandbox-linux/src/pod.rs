@@ -575,11 +575,21 @@ struct State {
     failed: Option<String>,
 }
 
+/// The caps of a pod's tree reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadCaps {
+    /// The export's, the format's (`Caps::for_workspace`, ADR-042 D5).
+    pub(crate) export: Caps,
+    /// The seal's (`Caps::for_seal`, ADR-057); `None` unless the pod is a
+    /// `Prepare` pod, the only phase a seal reads.
+    pub(crate) seal: Option<Caps>,
+}
+
 /// A live pod.
 pub(crate) struct Pod {
     phase: Phase,
     workspace_bytes: u64,
-    caps: Caps,
+    caps: ReadCaps,
     /// Set by `destroy` before it kills.
     destroying: AtomicBool,
     /// `None` once the pod is destroyed.
@@ -591,7 +601,7 @@ pub(crate) struct Pod {
 
 impl Pod {
     /// The pod of these pieces, all in place.
-    pub(crate) fn new(spec: &SandboxSpec, caps: Caps, mut parts: Parts) -> Pod {
+    pub(crate) fn new(spec: &SandboxSpec, caps: ReadCaps, mut parts: Parts) -> Pod {
         Pod {
             phase: spec.phase,
             workspace_bytes: spec.limits.workspace_bytes,
@@ -614,12 +624,25 @@ impl Pod {
         self.workspace_bytes
     }
 
-    pub(crate) fn caps(&self) -> &Caps {
-        &self.caps
+    /// The caps of `export`.
+    pub(crate) fn export_caps(&self) -> &Caps {
+        &self.caps.export
+    }
+
+    /// The caps of `seal`; `None` for a pod that is no `Prepare` pod.
+    pub(crate) fn seal_caps(&self) -> Option<&Caps> {
+        self.caps.seal.as_ref()
     }
 
     fn destroying(&self) -> bool {
         self.destroying.load(Ordering::SeqCst)
+    }
+
+    /// The flag `destroy` sets before it kills: a seal's walk stops at it
+    /// (ADR-057), so the destroy, which waits for the pod's lock, does not
+    /// wait for the whole copy.
+    pub(crate) fn destroying_flag(&self) -> &AtomicBool {
+        &self.destroying
     }
 
     fn cgroup<T>(&self, f: impl FnOnce(&Cgroup) -> T) -> Option<T> {
