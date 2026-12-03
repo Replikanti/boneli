@@ -2341,16 +2341,16 @@
    "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
    "epic": null,
    "order": 91,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "bae09120",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T21:51:48+00:00",
+   "pr": 212,
+   "note": "PR #212 open",
+   "updated_at": "2026-12-03T23:00:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2436,14 +2436,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T03:13:55+00:00",
-   "issue": 13,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0cc9fde2",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-03T03:14:47+00:00",
    "issue": 12,
@@ -2835,6 +2827,14 @@
    "to": "pr-review",
    "by": "0cc9fde2",
    "note": null
+  },
+  {
+   "at": "2026-12-03T23:00:14+00:00",
+   "issue": 207,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #212 open"
   }
  ],
  "open": [
@@ -2866,7 +2866,7 @@
   210
  ],
  "xopen": [],
- "updated_at": "2026-12-03T22:14:30+00:00",
+ "updated_at": "2026-12-03T23:00:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
