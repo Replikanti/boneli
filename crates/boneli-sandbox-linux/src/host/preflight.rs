@@ -444,6 +444,7 @@ fn refused_root_is_removed() {
                     leases: SharedLeases::default(),
                 }),
                 host,
+                shim: None,
             },
             Ok(own_cgroup()),
             sources.clone(),
