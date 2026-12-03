@@ -253,18 +253,23 @@ pub struct Transcript {
     pub credential_seen: bool,
     /// The most values a stored line held.
     pub max_line_values: usize,
-    /// Lines stored as [`WITHHELD_LINE`] because they still held a
+    /// Lines stored as [`WITHHELD_PLAYBOOK_LINE`] because they still held a
     /// playbook text after redaction and serialization. They do not fail
     /// the job; the adapter records the count.
     pub playbook_lines_withheld: u64,
 }
 
-/// What is stored instead of a line that still holds the token, or a
-/// playbook text, after redaction and serialization.
+/// What is stored instead of a line that still holds the token after
+/// redaction and serialization.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const WITHHELD_LINE: &str = r#"{"type":"boneli_withheld","reason":"credential"}"#;
 
-/// The `type` of [`WITHHELD_LINE`]. A stdout line of this type is the
+/// What is stored instead of a line that still holds a playbook text, and
+/// not the token, after redaction and serialization.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+pub const WITHHELD_PLAYBOOK_LINE: &str = r#"{"type":"boneli_withheld","reason":"playbook"}"#;
+
+/// The `type` of [`WITHHELD_LINE`] and [`WITHHELD_PLAYBOOK_LINE`]. A stdout line of this type is the
 /// line fault [`LineFault::Placeholder`], so the reader's own
 /// placeholders are the only lines of this type in a stored transcript.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
@@ -372,7 +377,9 @@ fn read_line(
         transcript.lines.extend_from_slice(WITHHELD_LINE.as_bytes());
     } else if redactor.contains_playbook_text(&bytes) {
         transcript.playbook_lines_withheld += 1;
-        transcript.lines.extend_from_slice(WITHHELD_LINE.as_bytes());
+        transcript
+            .lines
+            .extend_from_slice(WITHHELD_PLAYBOOK_LINE.as_bytes());
     } else {
         transcript.lines.extend_from_slice(&bytes);
     }
@@ -624,17 +631,19 @@ mod tests {
 
     #[test]
     fn placeholder_line_from_stdout_is_a_line_fault() {
-        let placeholder: Value =
-            boneli_json::parse(WITHHELD_LINE.as_bytes(), &line_limits(1 << 20))
+        for own in [WITHHELD_LINE, WITHHELD_PLAYBOOK_LINE] {
+            let placeholder: Value = boneli_json::parse(own.as_bytes(), &line_limits(1 << 20))
                 .expect("placeholder parses");
-        assert_eq!(
-            placeholder.get("type").and_then(Value::as_str),
-            Some(WITHHELD_TYPE)
-        );
+            assert_eq!(
+                placeholder.get("type").and_then(Value::as_str),
+                Some(WITHHELD_TYPE)
+            );
+        }
+        assert_ne!(WITHHELD_LINE, WITHHELD_PLAYBOOK_LINE);
         let result = result_line("success", false, "0.75", "");
         for forged in [
             WITHHELD_LINE,
-            r#"{"type":"boneli_withheld","reason":"playbook"}"#,
+            WITHHELD_PLAYBOOK_LINE,
             r#"{"type":"boneli_withheld"}"#,
         ] {
             let transcript = read(&stream(&[INIT, forged, &result]));
@@ -709,7 +718,7 @@ mod tests {
             let stored = String::from_utf8(transcript.lines.clone()).expect("UTF-8");
             let lines: Vec<&str> = stored.lines().collect();
             assert_eq!(lines.len(), 3);
-            assert_eq!(lines[1], WITHHELD_LINE);
+            assert_eq!(lines[1], WITHHELD_PLAYBOOK_LINE);
             assert!(!stored.contains("against the notes") && !stored.contains("then read"));
             // The job does not fail for it.
             let judgement = judge(&transcript, CAP);

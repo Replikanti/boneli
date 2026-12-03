@@ -164,15 +164,17 @@ One process per job, one fresh pod per job, no `--resume` or
   `{"type":"boneli_withheld","reason":"credential"}`. The redacted
   transcript is still stored, so the failure can be diagnosed.
 - **Playbook texts, the same post-check.** A line that still holds a
-  playbook text of the configuration after redaction and serialization is
-  stored as the same fixed line. Searched in the form the serializer
-  gives a string's contents, which is per character, so a text inside
-  any string or key is found. This catches a text that redaction made
-  again from parts of another, such as a text ending in a prefix of a
-  marker (`... the notes in [`) or starting with a suffix of one
-  (`1] and then ...`), which the configuration rule of D2 does not
-  refuse. Such a line alone does not fail the job; the transcript counts
-  these lines, for part 2 to record.
+  playbook text of the configuration after redaction and serialization,
+  and not the token, is stored as the fixed line
+  `{"type":"boneli_withheld","reason":"playbook"}`: the same type as the
+  credential placeholder, the reason telling the two apart. Searched in
+  the form the serializer gives a string's contents, which is per
+  character, so a text inside any string or key is found. This catches a
+  text that redaction made again from parts of another, such as a text
+  ending in a prefix of a marker (`... the notes in [`) or starting with a
+  suffix of one (`1] and then ...`), which the configuration rule of D2
+  does not refuse. Such a line alone does not fail the job; the transcript
+  counts these lines, for part 2 to record.
 - **Defense in depth.** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips the
   token from Bash's subprocesses. On Linux the scrub also puts Bash in a
   new PID namespace, which the sandbox's seccomp policy refuses; whether
@@ -411,9 +413,9 @@ revisits it. The reader refuses an empty line, a line that is not JSON
 (non-UTF-8, a duplicate key, ...), a line without a string `type`, a
 result without a string `subtype` and a boolean `is_error`, a second
 result, any line after the result, an unterminated last line and a line
-of the placeholder type `boneli_withheld`, which only the reader writes
-(so the reader's own placeholders are the only lines of that type in a
-stored transcript); the
+of the placeholder type `boneli_withheld`, which only the reader writes,
+with the reason `credential` or `playbook` (D3), so the reader's own
+placeholders are the only lines of that type in a stored transcript; the
 first such line ends what is stored, and the detail names its number and
 kind. The lines after it are still parsed for the token scan of D3, and
 the job is then charged the cap (D8). Unknown `type` values are kept and
