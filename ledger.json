@@ -2167,16 +2167,16 @@
    "title": "boneli-sandbox-linux: apply the ext4 fast-commit root check through stacking file systems (overlayfs, ecryptfs)",
    "epic": null,
    "order": 84,
-   "state": "pr-review",
-   "owner": "b42a3107",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 194,
    "note": "PR #194 open",
-   "updated_at": "2026-12-03T03:02:58+00:00",
+   "updated_at": "2026-12-03T07:51:41+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2235,25 +2235,33 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 198,
+   "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
+   "epic": null,
+   "order": 87,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T07:51:46+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T19:56:44+00:00",
-   "issue": 179,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1177f9a5",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T20:23:13+00:00",
-   "issue": 9,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "d1d668e0",
-   "note": null
-  },
   {
    "at": "2026-12-02T20:42:58+00:00",
    "issue": 31,
@@ -2637,6 +2645,22 @@
    "to": "pr-review",
    "by": "1e688737",
    "note": null
+  },
+  {
+   "at": "2026-12-03T07:51:41+00:00",
+   "issue": 190,
+   "from": "pr-review",
+   "to": "done",
+   "by": "b42a3107",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T07:51:46+00:00",
+   "issue": 198,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2658,11 +2682,11 @@
   49,
   69,
   182,
-  190,
-  196
+  196,
+  198
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:47:47+00:00",
+ "updated_at": "2026-12-03T07:51:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2672,7 +2696,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796252747,
+  "at": 1796284306,
   "private": false
  },
  "schema": 2,
