@@ -35,10 +35,10 @@
 //! # The files a playbook is written against
 //!
 //! Everything a job reads lies on the pod's `/tmp` tmpfs, written before
-//! any service starts and before claude starts. The first writer makes
-//! `/tmp/boneli` and fails when it exists; every file is created by its
-//! writer and fails when something is already at its path; so each file
-//! is mode 0600 in directories of mode 0700, the pod user's:
+//! any service starts and before claude starts, while no other process of
+//! the pod's uid runs. The first writer makes `/tmp/boneli` and fails when
+//! it exists; every file is created by its writer under noclobber; so each
+//! file is mode 0600 in directories of mode 0700, the pod user's:
 //!
 //! - `/tmp/boneli/system.md`: the playbook's system text, appended to
 //!   Claude Code's system prompt with `--append-system-prompt-file`;

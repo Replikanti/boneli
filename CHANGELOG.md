@@ -1381,8 +1381,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the adapter. `ClaudeCodeAgent` implements the `Agent` port over the
   `Git`, `Sandbox` and `Evidence` ports, one fresh pod per job (the
   environment's containers and layers plus the binary's layer and the
-  broker `egress`), the writers, which create `/tmp/boneli` and every
-  file and fail on anything already there, then the services as given,
+  broker `egress`), the writers, which create `/tmp/boneli` (a plain
+  `mkdir`) and every file (noclobber) while no other process of the pod's
+  uid runs, then the services as given,
   the claude exec under the shim, the export, `destroy` on every path
   (its failure fails the job), the token and playbook-text scans of the
   export, the diff, the questions, the analysis and the citations, a
@@ -1402,8 +1403,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   commands, through `/tmp/boneli/workload.env` and `CLAUDE_ENV_FILE`,
   quoted for sh and bash; owned, `ANTHROPIC_`, `CLAUDE_` and proxy
   names, the token and entries over 131,071 bytes stay refused, and so
-  are workload names bash cannot carry (its readonly and dynamic
-  variables, `POSIXLY_CORRECT`) and workload variables over 1,048,576
+  are workload names bash 5.2 protects or resets (its readonly and
+  dynamic variables, `_` and `PIPESTATUS` included, and `POSIXLY_CORRECT`)
+  and workload variables over 1,048,576
   bytes of an exec's environment together. Tests:
   the `Agent` contract suite and orchestration tests over the in-memory
   adapters, and pod tests in `boneli-acceptance` (`agent::`, a fake

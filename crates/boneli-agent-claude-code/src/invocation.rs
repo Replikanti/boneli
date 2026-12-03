@@ -123,14 +123,19 @@ pub fn workload_entry_cost(name: &str, value: &str) -> usize {
 pub const WRITER_PATH: &str = "/usr/bin:/bin";
 
 /// The job's first writer: makes `/tmp/boneli` and its two directories
-/// with a plain `mkdir`, which fails when any of them exists, so the
-/// directory is the writer's own, mode 0700; then creates the file named
-/// by `$1` under `set -C` (noclobber), mode 0600, holding `$C`. Nothing in
-/// the script comes from the text or the path.
+/// with a plain `mkdir`, which fails when anything exists at
+/// `/tmp/boneli`, so a directory it made is the writer's own, mode 0700;
+/// then creates the file named by `$1` under `set -C` (noclobber), mode
+/// 0600, holding `$C`. Nothing in the script comes from the text or the
+/// path. The writers alone do not keep every planted path out (see
+/// [`WRITER_CREATE`]); the guarantee is the order: no process of the
+/// pod's uid runs before or between them (ADR-053, D2).
 const WRITER_FIRST: &str = r#"set -eC; umask 077; mkdir /tmp/boneli /tmp/boneli/home /tmp/boneli/config; printf %s "$C" > "$1""#;
 
-/// The first chunk of every other file: created under `set -C`, so a
-/// file, a symlink or a directory already at `$1` fails the writer.
+/// The first chunk of every other file, under `set -C`: an existing
+/// regular file at `$1` (also through a symlink), a dangling symlink
+/// (`O_EXCL`) or a directory fails the writer; a symlink to a FIFO or a
+/// device is opened, as POSIX noclobber allows.
 const WRITER_CREATE: &str = r#"set -eC; umask 077; printf %s "$C" > "$1""#;
 
 /// Every later chunk: appended to the file its first chunk created.
@@ -691,9 +696,10 @@ pub const BASH_READONLY: [&str; 6] = [
 ];
 
 /// The variables bash computes, resets or ignores assignments to (the
-/// same section), and arrays bash does not export: a value set for one
-/// never comes back as it was. `BASH_MONOSECONDS` is bash 5.3's.
-pub const BASH_DYNAMIC: [&str; 21] = [
+/// same section; `_` and `PIPESTATUS` bash sets after every command), and
+/// arrays bash does not export: a value set for one never comes back as
+/// it was. Taken from bash 5.2.15, plus 5.3's `BASH_MONOSECONDS`.
+pub const BASH_DYNAMIC: [&str; 23] = [
     "BASHPID",
     "BASH_ALIASES",
     "BASH_ARGC",
@@ -711,10 +717,12 @@ pub const BASH_DYNAMIC: [&str; 21] = [
     "GROUPS",
     "HISTCMD",
     "LINENO",
+    "PIPESTATUS",
     "RANDOM",
     "SECONDS",
     "SHLVL",
     "SRANDOM",
+    "_",
 ];
 
 /// Turns bash into POSIX mode, where a failing special builtin ends the
@@ -1761,6 +1769,16 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+        // The two bash sets after every command.
+        for name in ["_", "PIPESTATUS"] {
+            assert_eq!(
+                split(&[pair("PATH", "/bin"), pair(name, "x")]),
+                Err(EnvironmentProblem::ShellSpecial {
+                    name: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
         // Bash variables whose values come back stay workload variables.
         for name in ["BASH_ENV", "BASH_VERSION", "OPTARG", "HOSTNAME", "IFS"] {
             assert!(
@@ -2193,9 +2211,12 @@ pub(crate) mod tests {
         assert_ne!(run_writer(&root.0, &setup[0]), 0);
         assert!(!root.0.join("boneli/config/settings.json").exists());
 
-        // A file, a symlink to a file, a dangling symlink or a directory
-        // at the system text's path, planted after the first writer: its
-        // writer fails and nothing changes.
+        // A file, a symlink to a regular file, a dangling symlink or a
+        // directory at the system text's path, planted after the first
+        // writer: its writer fails and nothing changes. (A symlink to a
+        // FIFO or a device would be opened: noclobber refuses only regular
+        // files, and the order of the writers is what keeps such a plant
+        // out, ADR-053, D2.)
         let system = setup
             .iter()
             .position(|c| file_of(c) == SYSTEM_PATH)

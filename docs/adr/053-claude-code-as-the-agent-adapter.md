@@ -99,15 +99,23 @@ One process per job, one fresh pod per job, no `--resume` or
   schemas are the interface the private playbooks are written against;
   the crate documentation states them.
 - **The writers** run first in the pod, before any service starts
-  (D10), and each refuses a path that is already there. The job's first
-  writer is `/bin/sh -c 'set -eC; umask 077; mkdir /tmp/boneli
-  /tmp/boneli/home /tmp/boneli/config; printf %s "$C" > "$1"' sh <file>`:
-  a plain `mkdir`, which fails when `/tmp/boneli` exists, so the
-  directory is the writer's own, mode 0700. Every other file's first
-  chunk is `set -eC; umask 077; printf %s "$C" > "$1"`: under
-  noclobber (`set -C`) a file, a symlink or a directory already at the
-  path fails the writer; later chunks append with `>>`. A failed writer
-  fails the job before any service or claude starts, at cost 0. Nothing
+  (D10). The job's first writer is `/bin/sh -c 'set -eC; umask 077;
+  mkdir /tmp/boneli /tmp/boneli/home /tmp/boneli/config; printf %s "$C"
+  > "$1"' sh <file>`: a plain `mkdir` fails when anything exists at
+  `/tmp/boneli`, a symlink included, so a directory it made is the
+  writer's own, mode 0700. Every other file's first chunk is `set -eC;
+  umask 077; printf %s "$C" > "$1"`; later chunks append with `>>`.
+  Noclobber (`set -C`) refuses what POSIX says it refuses: an existing
+  regular file, also through a symlink, and a path where nothing exists
+  is created with `O_EXCL`, so a dangling symlink fails too; a directory
+  fails on `EISDIR`. It does not refuse a symlink to a non-regular file,
+  a FIFO or a device, which the redirection opens (bash and `dash`
+  alike). So the writers alone do not keep a planted path out; **the
+  guarantee rests on the order:** the pod's `/tmp` is a fresh tmpfs, and
+  no process of the pod's uid runs before or between the writer execs
+  (services start after them, claude after the services), so nothing
+  can plant a path there. A failed writer fails the job before any
+  service or claude starts, at cost 0. Nothing
   in a script comes from the text or the path. The text is in the one
   environment variable `C`, and the constant `PATH=/usr/bin:/bin` so
   that `mkdir` is found; never the image's `PATH`, which could name a
@@ -343,14 +351,17 @@ One process per job, one fresh pod per job, no `--resume` or
     `BASH_ARGV`, `BASH_CMDS`, `BASH_COMMAND`, `BASH_LINENO`,
     `BASH_MONOSECONDS` of 5.3, `BASH_SOURCE`, `BASH_SUBSHELL`,
     `DIRSTACK`, `EPOCHREALTIME`, `EPOCHSECONDS`, `FUNCNAME`, `GROUPS`,
-    `HISTCMD`, `LINENO`, `RANDOM`, `SECONDS`, `SHLVL`, `SRANDOM`), whose
-    value never comes back as given; and `POSIXLY_CORRECT`, which puts
-    the shell in POSIX mode, where one failing special builtin ends it
-    before the agent's command runs. The names are case-sensitive, as in
-    bash. Not refused: variables whose effect depends on the value, such
-    as `BASH_COMPAT`, `BASH_XTRACEFD` or `OPTIND`, which print an error
-    for a value bash rejects; the workload's own definition is
-    responsible for those.
+    `HISTCMD`, `LINENO`, `PIPESTATUS`, `RANDOM`, `SECONDS`, `SHLVL`,
+    `SRANDOM` and `_`, which bash sets after every command), whose value
+    never comes back as given; and `POSIXLY_CORRECT`, which puts the
+    shell in POSIX mode, where one failing special builtin ends it before
+    the agent's command runs. The names are case-sensitive, as in bash.
+    The list is taken from one bash version, 5.2.15 (with 5.3's
+    `BASH_MONOSECONDS`); a later bash that adds such a variable is not
+    covered until the list is. Passing by design: `BASH_COMPAT`,
+    `BASH_XTRACEFD` and `OPTIND`, whose effect depends on the value;
+    bash prints an error for a value it rejects, and the workload's own
+    definition is responsible for those.
   - **The total.** The workload variables together may cost at most
     1,048,576 bytes in an exec's environment, counted as the kernel
     counts them: `NAME=value`, its NUL and its 8-byte `envp` pointer per
@@ -369,17 +380,21 @@ One process per job, one fresh pod per job, no `--resume` or
   - **The file.** `/tmp/boneli/workload.env` on the pod's `/tmp` tmpfs,
     outside the workspace, so never exported or diffed; created by the
     writer execs of D2 after the other three files, before any service
-    starts, mode 0600 because the writer creates it under umask 077 and
-    refuses anything already at the path, owned by the pod user, the uid
+    starts, mode 0600 because the writer creates it under umask 077 in a
+    directory it made while nothing else of the pod's uid ran (D2), owned
+    by the pod user, the uid
     claude and its commands run as. The first line is `# boneli workload
     environment`, so the file exists and is not empty with no workload
     variable; then one line per entry in input order, `export
     NAME='...'`, each `'` written as `'\''`. Inside single quotes sh,
     bash and zsh take every byte literally, newlines included; values are
-    UTF-8 without NUL and the names bash cannot carry are refused, so
-    every value of an accepted entry comes back as given in sh and bash,
-    with no error (the pod test reads 14 hostile values and the image's
-    own variables back in `/bin/sh` and `/bin/bash` of `node:22`).
+    UTF-8 without NUL. The rule refuses the names bash 5.2 protects or
+    resets (above), so the value of an accepted entry comes back as given
+    in sh and bash, with no error, except under `BASH_COMPAT`,
+    `BASH_XTRACEFD` and `OPTIND` given a value bash rejects, and under a
+    bash whose special names the list lacks (the pod test reads 14
+    hostile values and the image's own variables back in `/bin/sh` and
+    `/bin/bash` of `node:22`).
   - **The two names that own the channel:**
     `CLAUDE_ENV_FILE=/tmp/boneli/workload.env` and
     `CLAUDE_CODE_SHELL=/bin/bash`, so zsh's start files never run. If
@@ -417,21 +432,39 @@ One process per job, one fresh pod per job, no `--resume` or
     and code of the same uid can read the token (D3's known limit). No
     environment rule protects against that; the gateway of #20 replaces
     the token in the pod by a dummy key, which removes this limit.
-  - **What remains of `/tmp/boneli`.** The writers create every path
-    before any service starts, so nothing in the pod chose the files'
-    first content. After them, a process of the same uid that shares
-    `/tmp` with claude, a service of the first container or a command
-    the agent runs, can still rewrite `/tmp/boneli`: a service can change
-    the system text before claude reads it, and anything of that uid can
-    change the user settings, `HOME` and the workload file during the
-    run. Whether the pinned Claude Code reads its settings again within a
-    session is unknown until the live run. **Decided for part 3:** the
-    inputs that bear instructions and are constant per configuration,
-    the system texts and the user settings, move onto the sealed
-    read-only layer next to the binary, and the live test proves on the
-    real binary that claude reads them from there; part 3's plan
-    amendment carries the details. The request and the workload file
-    differ per job and stay on `/tmp`.
+  - **What remains of `/tmp/boneli`: a known limit of this part, open.**
+    The writers create every path before any service starts, so nothing
+    in the pod chose the files' first content. After them, a process of
+    the same uid that shares `/tmp` with claude, a service of the first
+    container before or during the run or a command the agent runs, can
+    still write anywhere under `/tmp/boneli`: the system text before
+    claude reads it, the request, the workload file, and the two
+    directories claude reads its own configuration from,
+    `CLAUDE_CONFIG_DIR=/tmp/boneli/config` and `HOME=/tmp/boneli/home`.
+    `--setting-sources user` keeps the user-level sources of the first on
+    (part 2's review). What claude reads there, and whether a switch this
+    adapter sets already covers it:
+
+    | Under the writable directory | Covered by | Basis |
+    |---|---|---|
+    | `config/settings.json` (hooks, `env`, `apiKeyHelper`, permissions, every key) | nothing once rewritten; whether claude reads it again within a session is unknown | documented that user settings are read; re-reading is for the live run |
+    | `config/CLAUDE.md` | `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` | assumption; the live test plants one |
+    | `config/rules/**/*.md`, path-scoped ones included | not known to be covered | assumption; the live test plants one |
+    | `config/agents/` | no agent tool in `--tools` | assumption; the live test plants one |
+    | `config/output-styles/` and a selection of one | the selection would be a settings key, so as `settings.json` | assumption; the live test plants both |
+    | `config/skills/`, `config/commands/` | `--disable-slash-commands`; no `Skill` tool | documented for slash commands; skills an assumption |
+    | `config/.claude.json`: user MCP servers | `--strict-mcp-config` without `--mcp-config` | documented |
+    | `config/.claude.json`: its other keys | not known to be covered | assumption; the live test plants one |
+    | `home/.gitconfig` (`core.fsmonitor`, aliases, hooks path) for claude's own `git` runs | nothing | the same capability the allowlist keeps out as `GIT_CONFIG_PARAMETERS` |
+
+    **Requirement recorded for part 3:** part 3 closes this window for
+    everything the pinned Claude Code reads from those two directories,
+    or records with the live run's evidence what remains. The mechanism
+    (read-only delivery on the sealed layer, switches proven by planted
+    files, or both) is set in part 3's plan and proven by the live test,
+    which plants one file of each kind above from a command the agent
+    runs. The request and the workload file differ per job and stay on
+    `/tmp`.
   - **Decided at the ship review of part 1 (2026-12-03).** The denylist's
     known limit closes in part 2 by inverting the rule, as stated above.
     The channel measurements (the probes of the live run) are part 3's.
@@ -633,16 +666,19 @@ ignored.
   contents; the detail names the first path that holds the token, the
   path itself redacted), the questions, the analysis, the citations and
   the diff are scanned for the token; a hit fails the job.
-- **Playbook texts stay in the pod.** The export (paths and contents),
-  the diff, the questions, the analysis and the citations are scanned
-  for every playbook text of the configuration, as it is: a command of
-  the agent can copy `/tmp/boneli/system.md` into the workspace, and the
-  model can quote it, and a fix PR or a question on the ticket is more
-  public than the evidence store, from which D3 already withholds them.
-  A hit fails the job; the detail says which output held a playbook
-  text, never the text (part 2's review). The questions, the analysis
-  and the citations come from the redacted result line, so a text
-  reaches them only where redaction made it again from parts (D3).
+- **A whole playbook text in what leaves the pod fails the job.** The
+  export (paths and contents), the diff, the questions, the analysis and
+  the citations are scanned for every playbook text of the
+  configuration, whole and as it is: a command of the agent can copy
+  `/tmp/boneli/system.md` into the workspace, and the model can quote
+  it, and a fix PR or a question on the ticket is more public than the
+  evidence store, from which D3 already withholds them. A hit fails the
+  job; the detail says which output held a playbook text, never the
+  text (part 2's review). The questions, the analysis and the citations
+  come from the redacted result line, so a text reaches them only where
+  redaction made it again from parts (D3). A partial copy (one
+  paragraph, the text minus a byte) or a re-encoded one is not detected;
+  Consequences states this known limit next to the token's.
 
 ### Content
 
@@ -664,6 +700,13 @@ for them.
   reaches the transcript as it is, where neither the raw nor the decoded
   scan matches the whole token. #20's gateway mode removes both, since the
   pod then holds no real credential.
+- **Known limit, the same for playbook texts:** the scans of the export,
+  the diff, the questions, the analysis and the citations (D10) match a
+  whole playbook text as it is. A part of one (a paragraph, the text
+  minus its last byte) or an encoded copy passes and can leave the pod
+  in a fix PR or a question on the ticket. The playbooks are the
+  operator's; the scan catches a verbatim copy, not an agent that
+  quotes on purpose.
 - A new Claude Code version can change stream-json or flags; the pin and
   the strict reader turn that into a failing job, and a bump is a PR that
   reruns the live test.

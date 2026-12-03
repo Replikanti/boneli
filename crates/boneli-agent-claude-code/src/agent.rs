@@ -360,9 +360,9 @@ impl<'a> ClaudeCodeAgent<'a> {
     }
 
     /// The writers, the services, the claude exec and the export, in the
-    /// pod `id`. The writers run first, so no service is running while
-    /// they create the job's files, and each refuses a path that is
-    /// already there (ADR-053, D5).
+    /// pod `id`. The writers run first, so no process of the pod's uid
+    /// runs while they create the job's files: the order, not the writers'
+    /// own checks, keeps a planted path out (ADR-053, D2).
     fn in_pod(&self, id: &SandboxId, kind: JobKind, request: &str) -> InPod {
         let limits = self.config.job_limits.get(kind);
         for writer in self.invocation.setup_commands(kind, request) {
