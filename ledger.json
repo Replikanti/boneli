@@ -2352,8 +2352,10 @@
    "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium.",
    "updated_at": "2026-12-03T20:34:40+00:00",
    "priority": "P?",
-   "size": "small",
-   "deps": [],
+   "size": "medium",
+   "deps": [
+    182
+   ],
    "xdeps": [],
    "areas": [],
    "manual": false
@@ -2787,7 +2789,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:34:40+00:00",
+ "updated_at": "2026-12-03T20:34:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
