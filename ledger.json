@@ -2167,16 +2167,16 @@
    "title": "boneli-sandbox-linux: apply the ext4 fast-commit root check through stacking file systems (overlayfs, ecryptfs)",
    "epic": null,
    "order": 84,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "b42a3107",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T02:00:29+00:00",
+   "pr": 194,
+   "note": "PR #194 open",
+   "updated_at": "2026-12-03T03:02:58+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2191,16 +2191,16 @@
    "title": "Flaky failed_supervisor_seam in boneli-sys seccomp notify tests",
    "epic": null,
    "order": 85,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "38a5bd5c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T02:17:20+00:00",
+   "pr": 195,
+   "note": "PR #195 open",
+   "updated_at": "2026-12-03T03:02:58+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2212,22 +2212,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T10:05:00+00:00",
-   "issue": 179,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "1177f9a5",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T16:55:50+00:00",
-   "issue": 180,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "62d6804c",
-   "note": null
-  },
   {
    "at": "2026-12-02T16:55:55+00:00",
    "issue": 178,
@@ -2611,6 +2595,22 @@
    "to": "pr-review",
    "by": "a994ac16",
    "note": null
+  },
+  {
+   "at": "2026-12-03T03:02:58+00:00",
+   "issue": 192,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #195 open"
+  },
+  {
+   "at": "2026-12-03T03:02:58+00:00",
+   "issue": 190,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #194 open"
   }
  ],
  "open": [
@@ -2637,7 +2637,7 @@
   192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T02:47:51+00:00",
+ "updated_at": "2026-12-03T03:02:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
