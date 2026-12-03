@@ -2361,17 +2361,33 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 208,
+   "title": "boneli-sandbox-linux: enforce a disk budget on a sealed dependency layer",
+   "epic": null,
+   "order": 92,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T21:38:20+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:38:25+00:00",
-   "issue": 12,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-03T02:47:51+00:00",
    "issue": 191,
@@ -2763,6 +2779,14 @@
    "to": "implementing",
    "by": "0cc9fde2",
    "note": "PR 1 of 4 merged (#206, seal caps); PR 2 (format, port, contract) in progress"
+  },
+  {
+   "at": "2026-12-03T21:38:20+00:00",
+   "issue": 208,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2788,10 +2812,11 @@
   199,
   204,
   205,
-  207
+  207,
+  208
  ],
  "xopen": [],
- "updated_at": "2026-12-03T21:35:13+00:00",
+ "updated_at": "2026-12-03T21:38:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
