@@ -136,6 +136,7 @@ impl Fixture {
             probe: fixture_probe,
             stat: fixture_stat,
             mark: fixture_mark,
+            fs_id: fixture_fs_id,
         }
     }
 
@@ -1296,7 +1297,29 @@ thread_local! {
     /// What the stat seam answers per path; any other path is stat'ed.
     static STATS: RefCell<BTreeMap<PathBuf, Stat>> = const { RefCell::new(BTreeMap::new()) };
     static MARK: RefCell<Mark> = RefCell::new(Mark::default());
+    /// What the file system id seam answers per path; any other path is
+    /// an error, so a test that reads one it did not set fails.
+    static FS_IDS: RefCell<BTreeMap<PathBuf, Result<u64, ErrorKind>>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
+
+fn fixture_fs_id(path: &Path) -> io::Result<u64> {
+    match FS_IDS.with(|s| s.borrow().get(path).copied()) {
+        Some(Ok(id)) => Ok(id),
+        Some(Err(kind)) => Err(io::Error::from(kind)),
+        None => Err(io::Error::other(format!(
+            "no fixture file system id for {}",
+            path.display()
+        ))),
+    }
+}
+
+fn set_fs_id(path: &str, id: Result<u64, ErrorKind>) {
+    FS_IDS.with(|s| s.borrow_mut().insert(PathBuf::from(path), id));
+}
+
+/// The file system id of the fixtures' lower file system.
+const LOWER_ID: u64 = 0x5d1c_77a0_93e4_0b12;
 
 fn fixture_stat(path: &Path) -> io::Result<(u64, u64)> {
     match STATS.with(|s| s.borrow().get(path).copied()) {
@@ -1431,6 +1454,9 @@ impl Fixture {
         set_stat(ECR_ROOT, STACK_DEV, 21);
         set_stat(ECR_POINT, STACK_DEV, 4242);
         set_stat(LOWER, BACK_DEV, 4242);
+        // ecryptfs reports its lower file system's id.
+        set_fs_id(ECR_POINT, Ok(LOWER_ID));
+        set_fs_id(LOWER, Ok(LOWER_ID));
         reset_mark(None, None);
     }
 
@@ -1661,7 +1687,7 @@ fn stacked_overlay_without_fast_commit_passes() {
         Some("btrfs"),
         Some("xfs"),
         Some("tmpfs"),
-        Some("fuse.sshfs"),
+        Some("f2fs"),
         None,
     ] {
         let f = Fixture::new("st-ovl-other");
@@ -1705,6 +1731,7 @@ fn stacked_ecryptfs_fast_commit_refuses() {
     let f = Fixture::new("st-ecr-fc");
     f.on_ecryptfs("/bf-fixture/disk/a\\043b", Some("ext4"), Some((1, 0)));
     set_stat("/bf-fixture/disk/a#b", BACK_DEV, 4242);
+    set_fs_id("/bf-fixture/disk/a#b", Ok(LOWER_ID));
     let text = ext4_gap_text(f.stack_check(ECR_ROOT, HostOverrides::default(), 0));
     assert!(
         text.contains("lower directory /bf-fixture/disk/a#b is on ext4"),
@@ -2050,7 +2077,7 @@ fn stacked_cannot_tell_refuses() {
         (
             "an upper directory on overlay",
             "overlay",
-            "a second stacking level",
+            "a stacking file system, which can show the files of another directory",
             |f| {
                 f.on_overlay(OVL_OPTS, Some("overlay"), None);
                 OVL_ROOT
@@ -2059,7 +2086,7 @@ fn stacked_cannot_tell_refuses() {
         (
             "an upper directory on ecryptfs",
             "overlay",
-            "a second stacking level",
+            "a stacking file system, which can show the files of another directory",
             |f| {
                 f.on_overlay(OVL_OPTS, Some("ecryptfs"), None);
                 OVL_ROOT
@@ -2068,7 +2095,7 @@ fn stacked_cannot_tell_refuses() {
         (
             "an upper directory on aufs",
             "overlay",
-            "a second stacking level",
+            "a stacking file system, which can show the files of another directory",
             |f| {
                 f.on_overlay(OVL_OPTS, Some("aufs"), None);
                 OVL_ROOT
@@ -2186,9 +2213,160 @@ fn stacked_cannot_tell_refuses() {
         (
             "a lower directory on overlay",
             "ecryptfs",
-            "a second stacking level",
+            "a stacking file system, which can show the files of another directory",
             |f| {
                 f.on_ecryptfs(LOWER, Some("overlay"), None);
+                ECR_ROOT
+            },
+        ),
+        // A mirror over the upper directory's path, made after the
+        // overlay: the mark shows through it (review run 1 of #190).
+        (
+            "an upper directory under bindfs",
+            "fuse.bindfs",
+            "a FUSE file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse.bindfs"), Some((2, 0)));
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory under fuse-overlayfs",
+            "fuse.fuse-overlayfs",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse.fuse-overlayfs"), Some((2, 0)));
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on fuse",
+            "fuse",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuse"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on fuseblk",
+            "fuseblk",
+            "a FUSE file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("fuseblk"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on nfs4",
+            "nfs4",
+            "a network file system, which can show the files of another directory",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("nfs4"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on virtiofs",
+            "virtiofs",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("virtiofs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on 9p",
+            "9p",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("9p"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "an upper directory on cifs",
+            "cifs",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("cifs"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a lower directory under bindfs",
+            "fuse.bindfs",
+            "a FUSE file system",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("fuse.bindfs"), None);
+                ECR_ROOT
+            },
+        ),
+        (
+            "a lower directory on nfs",
+            "nfs",
+            "a network file system",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("nfs"), None);
+                ECR_ROOT
+            },
+        ),
+        // Another file system over the source path whose root has the
+        // same inode number (review run 1 of #190): ext4 roots are 2.
+        (
+            "a source with the inode on another file system",
+            "ecryptfs",
+            "reports the file system id 0x5d1c77a093e40b12 and the source 0x1111, so the source \
+             is not this mount's lower directory now",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("xfs"), None);
+                set_stat(ECR_POINT, STACK_DEV, 2);
+                set_stat(LOWER, BACK_DEV, 2);
+                set_fs_id(LOWER, Ok(0x1111));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a mount point without a file system id",
+            "ecryptfs",
+            "reports no file system id (0)",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Ok(0));
+                set_fs_id(LOWER, Ok(0));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a mount point whose file system id cannot be read",
+            "ecryptfs",
+            "the file system id of /bf-fixture/home cannot be read",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Err(ErrorKind::PermissionDenied));
+                ECR_ROOT
+            },
+        ),
+        (
+            "a source whose file system id cannot be read",
+            "ecryptfs",
+            "its file system id cannot be read",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("ext4"), Some((0, 0)));
+                set_fs_id(LOWER, Err(ErrorKind::NotFound));
+                ECR_ROOT
+            },
+        ),
+        // `mount -t ecryptfs /d /d`: the source path is the mount itself
+        // (review run 1 of #190).
+        (
+            "ecryptfs mounted over its own lower directory",
+            "ecryptfs",
+            "the path reaches this ecryptfs mount itself, so the lower directory is hidden \
+             under the mount",
+            |f| {
+                f.on_ecryptfs(ECR_POINT, Some("ext4"), Some((0, 0)));
+                set_fs_id(ECR_POINT, Ok(LOWER_ID));
                 ECR_ROOT
             },
         ),
@@ -2205,6 +2383,10 @@ fn stacked_cannot_tell_refuses() {
                 && text.contains(reason),
             "{what}: {text}"
         );
+        // The self-mount has no second level, and its refusal says none.
+        if reason.contains("hidden under the mount") {
+            assert!(!text.contains("stacking"), "{what}: {text}");
+        }
         assert_eq!(
             probe_calls(),
             0,

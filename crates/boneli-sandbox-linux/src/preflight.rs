@@ -85,6 +85,9 @@ pub(crate) struct Sources {
     /// The proof of a stacked root's backing directory: whether a file
     /// made in the root (first) appears in the directory (second).
     pub(crate) mark: fn(&Path, &Path) -> io::Result<bool>,
+    /// The file system id `statfs` reports for a path (0: none); through
+    /// ecryptfs, its lower file system's.
+    pub(crate) fs_id: fn(&Path) -> io::Result<u64>,
 }
 
 impl Sources {
@@ -99,6 +102,7 @@ impl Sources {
             probe,
             stat,
             mark,
+            fs_id,
         }
     }
 }
@@ -330,6 +334,29 @@ const STACKED: [&str; 2] = ["overlay", "ecryptfs"];
 /// told (ADR-049, D7).
 const UNRESOLVED: [&str; 2] = ["aufs", "shiftfs"];
 
+/// Network file systems: a directory on one can be another directory of
+/// this host, exported back (ADR-049, D7).
+const NETWORK: [&str; 10] = [
+    "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "ceph", "afs", "coda", "orangefs",
+];
+
+/// What kind of file system `kind` is when a directory on it can show the
+/// files of another one, which then gets the writes: a stacking, a FUSE
+/// or a network file system. Beneath a stacked root such a backing
+/// directory cannot be told: the mark and the inode see through it, and
+/// its own device is not the one a pod's `fsync` reaches (ADR-049, D7).
+fn mirror(kind: &str) -> Option<&'static str> {
+    if STACKED.contains(&kind) || UNRESOLVED.contains(&kind) {
+        Some("a stacking file system")
+    } else if kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.") {
+        Some("a FUSE file system")
+    } else if NETWORK.contains(&kind) {
+        Some("a network file system")
+    } else {
+        None
+    }
+}
+
 /// The name a mark file starts with, before the process id and a counter.
 const MARK_FILE: &str = "stack-mark-";
 
@@ -357,8 +384,8 @@ fn probe(root: &Path) -> io::Result<()> {
 /// refuses. On an overlay or ecryptfs root it judges the file system of the
 /// upper or lower directory instead, once it proved that directory
 /// ([`stacked_backing`]); the probes still go through the root. `aufs` and
-/// `shiftfs` roots, and a second stacking level, cannot be told (ADR-049,
-/// D7). `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
+/// `shiftfs` roots, and a backing directory on a stacking, FUSE or network
+/// file system ([`mirror`]), cannot be told (ADR-049, D7). `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
 /// since its own name files are a probe and fast commits cannot be turned
 /// on by a remount.
 pub(crate) fn root_file_system(
@@ -440,10 +467,12 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
     else {
         return Ok(());
     };
-    if STACKED.contains(&back_kind) || UNRESOLVED.contains(&back_kind) {
+    if let Some(class) = mirror(back_kind) {
         return Err(unknown(format!(
-            "{chain} is on {back_kind}, a second stacking level, which this check does not \
-             resolve (ADR-049, D7)"
+            "{chain} is on {back_kind}, {class}, which can show the files of another \
+             directory: a second stacking level, or a mount over that directory made after \
+             the {kind} mount, so its own device need not be the one a write there reaches \
+             (ADR-049, D7)"
         )));
     }
     if !EXT_TYPES.contains(&back_kind) {
@@ -658,9 +687,10 @@ fn overlay_backing(
     }
 }
 
-/// ecryptfs's lower directory: its source, proved by the inode of a mount
-/// of its root, which reports the lower directory's inode number
-/// (`ecryptfs_getattr`).
+/// ecryptfs's lower directory: its source, proved by a mount of its root,
+/// which reports the lower directory's inode number (`ecryptfs_getattr`)
+/// and the lower file system's id (`ecryptfs_statfs`): the source must have
+/// both, on a device other than this mount's.
 fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<Backing, String> {
     let named = PathBuf::from(OsString::from_vec(lines[0].source.clone()));
     if !named.is_absolute() {
@@ -679,8 +709,17 @@ fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<
         .ok_or_else(|| format!("{chain}: no mountinfo line of it has the mount root /"))?;
     let (point_dev, point_ino) = (sources.stat)(&top.point)
         .map_err(|e| format!("{chain}: {} cannot be looked at: {e}", top.point.display()))?;
-    let (_, lower_ino) =
+    let (lower_dev, lower_ino) =
         (sources.stat)(&named).map_err(|e| format!("{chain}: it cannot be looked at: {e}"))?;
+    // The source path reaches this mount itself (`mount -t ecryptfs /d /d`,
+    // or a bind of the mount over the source): the lower directory is
+    // hidden under the mount and cannot be reached by its path.
+    if lower_dev == dev {
+        return Err(format!(
+            "{chain}: the path reaches this ecryptfs mount itself, so the lower directory is \
+             hidden under the mount"
+        ));
+    }
     if point_dev != dev || point_ino != lower_ino {
         return Err(format!(
             "{chain}: its mount point {} has inode {point_ino} on device {}:{} and the source \
@@ -688,6 +727,32 @@ fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<
             top.point.display(),
             dev_numbers(point_dev).0,
             dev_numbers(point_dev).1
+        ));
+    }
+    // The inode number alone does not name a file system (every ext4 root
+    // is inode 2, a btrfs subvolume root 256). ecryptfs reports its lower
+    // file system's id (`ecryptfs_statfs`); the source's must be that one,
+    // and an id of 0 proves nothing.
+    let point_id = (sources.fs_id)(&top.point).map_err(|e| {
+        format!(
+            "{chain}: the file system id of {} cannot be read: {e}",
+            top.point.display()
+        )
+    })?;
+    let lower_id = (sources.fs_id)(&named)
+        .map_err(|e| format!("{chain}: its file system id cannot be read: {e}"))?;
+    if point_id == 0 {
+        return Err(format!(
+            "{chain}: its mount point {} reports no file system id (0), so the source cannot \
+             be proved to be this mount's lower directory",
+            top.point.display()
+        ));
+    }
+    if point_id != lower_id {
+        return Err(format!(
+            "{chain}: its mount point {} reports the file system id {point_id:#x} and the \
+             source {lower_id:#x}, so the source is not this mount's lower directory now",
+            top.point.display()
         ));
     }
     Ok(Backing {
@@ -736,6 +801,11 @@ pub(crate) fn mark(root: &Path, backing: &Path) -> io::Result<bool> {
 /// an ecryptfs source (`LOOKUP_FOLLOW`).
 fn stat(path: &Path) -> io::Result<(u64, u64)> {
     fs::metadata(path).map(|m| (m.dev(), m.ino()))
+}
+
+/// `statfs`'s file system id, from `boneli-sys`.
+fn fs_id(path: &Path) -> io::Result<u64> {
+    boneli_sys::fs::file_system_id(path).map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// A device number's major and minor, as glibc's `gnu_dev_major` and

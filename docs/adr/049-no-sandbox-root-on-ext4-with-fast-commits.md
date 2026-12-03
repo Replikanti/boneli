@@ -79,7 +79,16 @@ system beneath in the caller:
   `\` and `#` escaped (`fs/proc_namespace.c:87-89`, both trees).
 - FUSE is no such case: `fuse_fsync` sends `FUSE_FSYNC` to the daemon (7.2
   `fs/fuse/file.c:540-581`), and `passthrough.c` forwards read, write,
-  splice and mmap, not `fsync`.
+  splice and mmap, not `fsync`. Beneath a stacked root it is one all the
+  same: a passthrough FUSE mount (bindfs, fuse-overlayfs) or a network
+  mount of this host's directory over the upper directory's path shows
+  the files of the real upper directory, while overlay's `fsync` still
+  reaches that directory's own file system.
+- ecryptfs reports its lower file system's `statfs` with only the type
+  and the name length replaced (`ecryptfs_statfs`, 6.1
+  `fs/ecryptfs/super.c:90-107`), so `f_fsid` through the mount is the
+  lower file system's. A fuse-overlayfs mount reported 0 on 7.3, its
+  tmpfs upper a non-zero id (measured for #190).
 - Out of tree, aufs and Ubuntu's shiftfs also pass `fsync` down.
 
 ## Measurement
@@ -376,12 +385,14 @@ Stacked roots (#190): unit tests `mountinfo_lines_decode`,
 `stacked_ecryptfs_without_fast_commit_passes`,
 `stacked_overlay_maps_root_into_upper`,
 `stacked_read_only_overlay_without_upper_passes`,
-`stacked_cannot_tell_refuses` (38 rows, each also under the override),
+`stacked_cannot_tell_refuses` (53 rows, each also under the override),
 `stacked_create_marks_without_probe`,
 `mark_is_seen_only_in_its_own_directory` and
-`mark_names_are_unique_across_threads`. Stat and mark are seams of
-`Sources` next to the probe; the mark seam sees a mark only in the one
-directory the fixture calls the true upper directory. The host test
+`mark_names_are_unique_across_threads`, and in boneli-sys
+`file_system_ids_are_read`. Stat, mark and the file system id are seams
+of `Sources` next to the probe; the mark seam sees a mark only in the one
+directory the fixture calls the true upper directory, and the id seam
+answers only for the paths a fixture set. The host test
 `stacked_roots_on_real_overlays` runs in the floor guest, whose `stacked`
 step makes, as root inside the throwaway VM, two 128 MiB ext4 images with
 ADR-049's mkfs flags, one with `-O fast_commit` (the step refuses unless
@@ -414,7 +425,15 @@ the root, `create` skipping the mark, aufs and shiftfs passing, and lines
 that disagree on source or options taken as one file system. Each
 "cannot be told" row asserts its own reason, so a mutant that refuses for
 another reason fails it (the relative and `\` mutants survived until the
-reasons were added).
+reasons were added). Seven more after review run 1 of #190, each failing
+`stacked_cannot_tell_refuses`: FUSE, network and stacking backing types
+passing, the ecryptfs file system id unchecked, an id of 0 accepted, the
+mount point's id read for the source, and the self-mount check dropped.
+The mirror rows were also run once by hand on a real kernel (7.3, rootless
+user namespace, tmpfs upper): the plain overlay passes, fuse-overlayfs or
+a read-only kernel overlay mounted over its `upperdir=` path refuses as
+"cannot be told" (before the fix the first passed); not in CI, as the
+floor guest has no FUSE tools.
 
 ### D6. Known limits
 
@@ -434,8 +453,14 @@ reasons were added).
 - Stacked roots (D7, #190), what stays open:
   - Out-of-tree stacking file systems other than aufs and shiftfs pass on
     their own type; the check does not know them.
-  - A second stacking level is refused as "cannot be told", also where the
-    file system at the bottom has no fast commits (the override).
+  - A second stacking level, and an upper or lower directory on a FUSE or
+    network file system, are refused as "cannot be told", also where the
+    file system at the bottom has no fast commits (the override). Types
+    that can mirror a directory but are not listed in D7 step 5 pass on
+    their own type.
+  - Two file systems with one file system id (ext4 images cloned with one
+    UUID) and one source inode number cannot be told apart by the ecryptfs
+    proof.
   - ecryptfs is tested on fixtures built from the source lines of Context
     only: a real ecryptfs mount needs an auth token in the kernel keyring
     (`ecryptfs_sig=`), and the offline floor guest has nothing to make one
@@ -484,15 +509,28 @@ of #190).
    ..."); an error: cannot be told with the error. `lowerdir` is never
    read: `ovl_fsync` does not sync a lower file.
 4. **ecryptfs**: the decoded source must be absolute. A line of the device
-   with the mount root `/` must exist, and the mount point of that line
-   must be on the root's device with the inode number of the source;
-   otherwise cannot be told. The backing directory is the source. No mark:
-   the inode is the proof.
+   with the mount root `/` must exist. The source must be on a device
+   other than the root's (else the path reaches the mount itself, as after
+   `mount -t ecryptfs /d /d`: the lower directory is hidden under the
+   mount). The mount point of that line must be on the root's device with
+   the inode number of the source, and `statfs` of the mount point must
+   report the same non-zero file system id as `statfs` of the source: the
+   inode number alone names no file system (every ext4 root is inode 2, a
+   btrfs subvolume root 256), so another file system mounted over the
+   source path would pass on it. Otherwise cannot be told. The backing
+   directory is the source. No mark: inode and file system id are the
+   proof.
 5. **Below**: the backing directory's device by `stat` (symlinks followed,
    as the kernel's `LOOKUP_FOLLOW` was), its lines by mountinfo. No line
-   passes (a btrfs subvolume, D2.2). `overlay`, `ecryptfs`, `aufs` or
-   `shiftfs` there: a second level, cannot be told (D4). ext2, ext3, ext4:
-   D2 steps 3 to 5. Any other type passes.
+   passes (a btrfs subvolume, D2.2). A type that can show the files of
+   another directory cannot be told: a stacking one (`overlay`,
+   `ecryptfs`, `aufs`, `shiftfs`), a FUSE one (`fuse`, `fuseblk`,
+   `fuse.*`) or a network one (`nfs`, `nfs4`, `cifs`, `smb3`, `9p`,
+   `virtiofs`, `ceph`, `afs`, `coda`, `orangefs`). Mounted over the upper
+   directory's path after the overlay, such a mirror passes the mark
+   (the file shows through it) while `stat` reports its own device, not
+   the one `ovl_fsync` reaches; a second stacking level looks the same.
+   ext2, ext3, ext4: D2 steps 3 to 5. Any other type passes.
 6. **aufs and shiftfs roots** cannot be told: both pass `fsync` down and
    neither is resolved here. Other out-of-tree stacking types pass on
    their own type (D6).
@@ -515,7 +553,9 @@ system is the one to change.
   the upper layer then refuses a `create`, where the pod would fail
   anyway.
 - A root on overlayfs whose upper directory is root-only, or that stacks
-  twice, or on aufs or shiftfs, now refuses where it passed before; the
+  twice, or whose upper or lower directory is on FUSE or a network file
+  system, or on aufs or shiftfs, or on ecryptfs whose lower file system
+  reports no file system id, now refuses where it passed before; the
   error names the override.
 - ADR-046 D6's `fast_commit` bullet gets one sentence pointing here.
 
