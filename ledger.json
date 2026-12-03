@@ -693,11 +693,11 @@
    "title": "boneli-data-postgres: the DataSnapshot port for Postgres in the pod",
    "epic": 24,
    "order": 15,
-   "state": "pr-review",
-   "owner": "0ae8fed0",
+   "state": "done",
+   "owner": null,
    "pr": 188,
    "note": "STOP 2: two-fault cleanup cases follow-up",
-   "updated_at": "2026-12-02T22:42:13+00:00",
+   "updated_at": "2026-12-03T00:40:31+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -710,10 +710,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -2114,7 +2114,7 @@
    "title": "Deliver a customer's anonymized database snapshot into a pod (data ladder step 2)",
    "epic": null,
    "order": 82,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2123,7 +2123,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-02T17:31:50+00:00",
+   "updated_at": "2026-12-03T00:40:34+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2140,7 +2140,7 @@
    "title": "boneli-data-postgres: cleanup after a killed psql under misconfiguration, and per-row warning seeds",
    "epic": null,
    "order": 83,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2149,7 +2149,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T00:27:23+00:00",
+   "updated_at": "2026-12-03T00:40:34+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2188,30 +2188,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T08:29:55+00:00",
-   "issue": 178,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-02T08:30:37+00:00",
-   "issue": 165,
-   "from": "pr-review",
-   "to": "done",
-   "by": "2943ca4d",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T08:32:31+00:00",
-   "issue": 180,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-02T08:32:31+00:00",
    "issue": 179,
@@ -2587,6 +2563,30 @@
    "to": "done",
    "by": "62d6804c",
    "note": null
+  },
+  {
+   "at": "2026-12-03T00:40:31+00:00",
+   "issue": 31,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0ae8fed0",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T00:40:34+00:00",
+   "issue": 182,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T00:40:34+00:00",
+   "issue": 191,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2604,7 +2604,6 @@
   24,
   25,
   26,
-  31,
   32,
   33,
   49,
@@ -2616,7 +2615,7 @@
   191
  ],
  "xopen": [],
- "updated_at": "2026-12-03T00:28:54+00:00",
+ "updated_at": "2026-12-03T00:40:34+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
