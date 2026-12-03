@@ -2265,16 +2265,16 @@
    "title": "boneli-sys, boneli-shim: host tests connect_unix_busy_is_none and signals_reach_the_program_as_on_a_host flake",
    "epic": null,
    "order": 88,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "50b257fa",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T08:02:08+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T20:25:06+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -2360,14 +2360,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:01:42+00:00",
-   "issue": 13,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-03T02:01:42+00:00",
    "issue": 12,
@@ -2759,6 +2751,14 @@
    "to": "done",
    "by": "e9643621",
    "note": null
+  },
+  {
+   "at": "2026-12-03T20:25:06+00:00",
+   "issue": 199,
+   "from": "ready",
+   "to": "claimed",
+   "by": "50b257fa",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2787,7 +2787,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:24:57+00:00",
+ "updated_at": "2026-12-03T20:25:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
