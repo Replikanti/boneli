@@ -11,8 +11,9 @@ reasons for every rule are in `docs/adr/042-linux-sandbox-pods.md` and
 `docs/adr/007-sandbox-runtime-id-mapping-and-seccomp-policy.md`.
 
 Until `boneli-runner` exists (#32), the adapter is the library call
-`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host })`, and
-the host tests and the real-image pod (`boneli-acceptance`) are its callers.
+`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim })`,
+and the host tests and the real-image pod (`boneli-acceptance`) are its
+callers.
 
 ## The host
 
@@ -196,8 +197,18 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   bytes for every export running at the same time (D4, D5). A runner short
   of memory is OOM-killed with every pod it holds, since it may not swap.
 - **Tasks.** A pod's `processes` count its anchors, one per container, and
-  two for an exec while it starts; a broker relay of the shim (#9) runs
-  inside the pod, and its threads count too (ADR-007 D8).
+  two for an exec while it starts; an exec through the shim holds one more
+  for its life, the shim itself, whose relay is one task (ADR-050 D6).
+- **The shim.** `LinuxSandboxConfig::shim` names the static `boneli-shim`
+  binary, bound read-only at `/run/boneli/shim` in every container
+  (ADR-050 D4); `None` leaves it out. `new` refuses a path that is relative
+  or not its own resolved path, not a regular file, owned by anyone but
+  root or the runner's user, writable by group or others, or not
+  executable by the runner; in a directory that someone else could rename
+  entries of (any directory above it owned by another user, or writable
+  by group or others without the sticky bit, `OpenError::ShimAncestor`);
+  or on a `noexec` mount. Install it root-owned with mode 0755 in a
+  root-owned directory such as `/usr/local/libexec/boneli`.
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most

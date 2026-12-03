@@ -348,11 +348,27 @@ impl Host {
         Host::under(tag, parent(), change)
     }
 
+    /// An adapter with the shim that `shim` makes in the scratch directory
+    /// (ADR-050).
+    fn with_shim(tag: &str, shim: impl FnOnce(&Scratch) -> PathBuf) -> Host {
+        Host::build(tag, parent(), |_, images| images, shim)
+    }
+
     /// [`Host::with_images`], with the pods' cgroups under `parent`.
     fn under(
         tag: &str,
         parent: Parent,
         change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
+    ) -> Host {
+        Host::build(tag, parent, change, |_| PathBuf::new())
+    }
+
+    /// [`Host::under`] with a shim, unless `shim` returns an empty path.
+    fn build(
+        tag: &str,
+        parent: Parent,
+        change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
+        shim: impl FnOnce(&Scratch) -> PathBuf,
     ) -> Host {
         let scratch = Scratch::new(tag);
         let base = scratch.path("base");
@@ -369,6 +385,7 @@ impl Host {
             );
         }
         let images = change(&scratch, images);
+        let shim = Some(shim(&scratch)).filter(|p| !p.as_os_str().is_empty());
         let shared = SharedLeases::default();
         let adapter = LinuxSandbox::new(LinuxSandboxConfig {
             parent,
@@ -378,6 +395,7 @@ impl Host {
                 leases: Arc::clone(&shared),
             }),
             host: overrides(),
+            shim,
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
         Host {

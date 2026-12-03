@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use boneli_app::RootfsRef;
@@ -87,6 +88,13 @@ pub struct LinuxSandboxConfig {
     pub rootfs: Box<dyn Rootfs>,
     /// The host requirements the operator overrides.
     pub host: HostOverrides,
+    /// The shim (#9, ADR-050), bound read-only at
+    /// [`SHIM_PATH`](crate::SHIM_PATH) in every container, or `None` for
+    /// pods without it. An absolute path without any symlink to a regular
+    /// file owned by root or the runner's user, writable by its owner at
+    /// most and executable by the runner ([`LinuxSandbox::new`](crate::LinuxSandbox::new)
+    /// checks it).
+    pub shim: Option<PathBuf>,
 }
 
 impl fmt::Debug for LinuxSandboxConfig {
@@ -95,6 +103,7 @@ impl fmt::Debug for LinuxSandboxConfig {
             .field("parent", &self.parent)
             .field("root", &self.root)
             .field("host", &self.host)
+            .field("shim", &self.shim)
             .finish_non_exhaustive()
     }
 }
@@ -152,6 +161,22 @@ pub enum OpenError {
     /// The host preflight refused (ADR-042, D9): every check that does not
     /// hold and has no override set.
     Host(Vec<HostGap>),
+    /// The shim breaks a rule of [`LinuxSandboxConfig::shim`] (ADR-050).
+    Shim {
+        /// The path.
+        path: PathBuf,
+        /// The rule.
+        reason: &'static str,
+    },
+    /// A directory above the shim breaks the ancestor rule of a store root
+    /// (ADR-021 D2, ADR-050 D4): someone other than root or the runner
+    /// could rename another file into the shim's place after the check.
+    ShimAncestor {
+        /// The deepest directory that breaks it.
+        path: PathBuf,
+        /// The rule.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for OpenError {
@@ -169,6 +194,15 @@ impl fmt::Display for OpenError {
                  HostOverrides::allow_runner_swap"
             ),
             OpenError::Host(gaps) => f.write_str(&crate::preflight::render(gaps)),
+            OpenError::Shim { path, reason } => {
+                write!(f, "the shim {}: {reason}", path.display())
+            }
+            OpenError::ShimAncestor { path, reason } => write!(
+                f,
+                "the shim's directory {} fails the store roots' ancestor rule, so another \
+                 user could rename a file into the shim's place: {reason}",
+                path.display()
+            ),
         }
     }
 }
@@ -177,7 +211,11 @@ impl StdError for OpenError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             OpenError::Io { source, .. } => Some(source),
-            OpenError::Root { .. } | OpenError::RunnerSwap { .. } | OpenError::Host(_) => None,
+            OpenError::Root { .. }
+            | OpenError::RunnerSwap { .. }
+            | OpenError::Host(_)
+            | OpenError::Shim { .. }
+            | OpenError::ShimAncestor { .. } => None,
         }
     }
 }
@@ -218,6 +256,99 @@ pub(crate) fn create_root(root: &Path) -> Result<PathBuf, OpenError> {
         });
     }
     Ok(boneli_private_dir::create_new_root(root, &text_rule)?)
+}
+
+/// The owner and mode rule of the shim (ADR-050), for a file owned by
+/// `owner` with `mode` and a runner of uid `runner`: owned by root or the
+/// runner, so no other user can replace what every container executes;
+/// writable by its owner at most; and executable by the runner through
+/// the owner bit when the runner owns it, else the others bit (the
+/// preflight refuses a runner with supplementary groups unless overridden,
+/// ADR-042 D9, so the group bit is not counted on).
+pub(crate) fn shim_owner_and_mode(owner: u32, mode: u32, runner: u32) -> Result<(), &'static str> {
+    if owner != 0 && owner != runner {
+        return Err("must be owned by root or the runner's user");
+    }
+    if mode & 0o022 != 0 {
+        return Err("must not be writable by group or others");
+    }
+    let execute = if owner == runner { 0o100 } else { 0o001 };
+    if mode & execute == 0 {
+        return Err("must be executable by the runner");
+    }
+    Ok(())
+}
+
+/// Checks the shim of a configuration (ADR-050) for a runner of uid
+/// `runner`: an absolute path that is its own resolved path, so no symlink
+/// in it, of a regular file under [`shim_owner_and_mode`], in directories
+/// that pass the store roots' ancestor rule (no one else can rename a file
+/// into its place), on a mount that is not `noexec` (a bind keeps the
+/// flag, and every exec of the shim would fail in every pod).
+pub(crate) fn check_shim(path: &Path, runner: u32) -> Result<(), OpenError> {
+    check_shim_on(path, runner, boneli_sys::fs::mounted_noexec)
+}
+
+/// [`check_shim`] with `noexec` asking for the mount flag, so a test can
+/// stand in for a `noexec` mount that an unprivileged test cannot make.
+fn check_shim_on(
+    path: &Path,
+    runner: u32,
+    noexec: impl Fn(&Path) -> boneli_sys::Result<bool>,
+) -> Result<(), OpenError> {
+    let refuse = |reason: &'static str| OpenError::Shim {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if !path.is_absolute() {
+        return Err(refuse("must be an absolute path"));
+    }
+    match path.canonicalize() {
+        Ok(real) if real == path => {}
+        Ok(_) => return Err(refuse("must be its resolved path, without any symlink")),
+        Err(_) => return Err(refuse("does not exist or cannot be resolved")),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|source| OpenError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(refuse("must be a regular file"));
+    }
+    shim_owner_and_mode(meta.uid(), meta.mode(), runner).map_err(refuse)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| refuse("must be a regular file"))?;
+    boneli_private_dir::check_ancestor_dirs(parent).map_err(|e| match e {
+        boneli_private_dir::Error::Rule { path, reason } => {
+            OpenError::ShimAncestor { path, reason }
+        }
+        boneli_private_dir::Error::Io { path, source } => OpenError::Io { path, source },
+    })?;
+    match noexec(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(refuse("is on a mount with noexec, so it could not run")),
+        Err(boneli_sys::Error::Sys { errno, .. }) => Err(OpenError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::from_raw_os_error(errno),
+        }),
+        Err(e) => Err(OpenError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(e.to_string()),
+        }),
+    }
+}
+
+/// The runner's effective uid: the owner of `/proc/self`, as
+/// `boneli-private-dir` reads it (ADR-021, D1).
+pub(crate) fn runner_uid() -> Result<u32, OpenError> {
+    let me = Path::new("/proc/self");
+    fs::metadata(me)
+        .map(|m| m.uid())
+        .map_err(|source| OpenError::Io {
+            path: me.to_path_buf(),
+            source,
+        })
 }
 
 /// The directory of this process's own cgroup, from a `/proc/self/cgroup`
@@ -432,5 +563,184 @@ mod tests {
             require_no_swap(Ok(scratch.0.clone()), over).expect("at 0"),
             None
         );
+    }
+
+    /// The path rules of the shim (ADR-050): an absolute, resolved path of
+    /// a regular file; the owner and mode rules are
+    /// `shim_owner_and_mode`'s, since a test cannot `chown`.
+    #[test]
+    fn shim_path_rules() {
+        let scratch = Scratch::new("shim");
+        let dir = &scratch.0;
+        let me = runner_uid().expect("the runner's uid");
+        let shim = dir.join("shim");
+        fs::write(&shim, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::create_dir(dir.join("real")).expect("mkdir");
+        fs::copy(&shim, dir.join("real/shim")).expect("copy");
+        symlink(dir.join("real"), dir.join("link")).expect("symlink");
+        symlink(&shim, dir.join("last")).expect("symlink");
+        fs::create_dir(dir.join("dir")).expect("mkdir");
+        fs::set_permissions(dir.join("dir"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let refused = [
+            (PathBuf::from("shim"), "absolute"),
+            (PathBuf::from("~/shim"), "absolute"),
+            (dir.join("last"), "resolved"),
+            (dir.join("link/shim"), "resolved"),
+            (dir.join("real/../shim"), "resolved"),
+            (dir.join("dir"), "regular file"),
+            (dir.join("missing"), "does not exist"),
+        ];
+        for (path, rule) in refused {
+            match check_shim(&path, me) {
+                Err(e @ OpenError::Shim { .. }) => {
+                    let text = e.to_string();
+                    assert!(text.contains(rule), "{}: {text}", path.display());
+                }
+                other => panic!("{} was not refused: {other:?}", path.display()),
+            }
+        }
+        check_shim(&shim, me).expect("the runner's own 0755 file");
+        check_shim(&dir.join("real/shim"), me).expect("a resolved path");
+        // The mode as it is on disk decides.
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o775)).expect("chmod");
+        assert!(matches!(check_shim(&shim, me), Err(OpenError::Shim { .. })));
+        // Another runner, for whom the file is neither root's nor its own.
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(matches!(
+            check_shim(&shim, me.wrapping_add(1)),
+            Err(OpenError::Shim { .. })
+        ));
+    }
+
+    /// The rename-over attack of review run 1: a runner-owned 0755 shim in
+    /// a directory others may write, without the sticky bit, would pass
+    /// every file rule, and another user could then rename their own file
+    /// over it; every later pod would bind theirs. The directory is
+    /// refused, so the check never passes there. A sticky directory lets
+    /// only the shim's owner rename it, and passes.
+    #[test]
+    fn shim_in_a_shared_directory_is_refused() {
+        let scratch = Scratch::new("shim-ancestor");
+        let me = runner_uid().expect("the runner's uid");
+        for mode in [0o777, 0o775, 0o757, 0o770] {
+            let open = scratch.0.join(format!("open-{mode:o}"));
+            fs::create_dir(&open).expect("mkdir");
+            fs::set_permissions(&open, fs::Permissions::from_mode(mode)).expect("chmod");
+            let shim = open.join("shim");
+            fs::write(&shim, "#!/bin/sh\n").expect("write");
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+            match check_shim(&shim, me) {
+                Err(e @ OpenError::ShimAncestor { .. }) => {
+                    let OpenError::ShimAncestor { path, .. } = &e else {
+                        unreachable!()
+                    };
+                    assert_eq!(path, &open, "{mode:o}: the deepest offender");
+                    assert!(e.to_string().contains("rename"), "{e}");
+                }
+                other => panic!("{mode:o}: {other:?}"),
+            }
+            // The attack: a file of the attacker's choice renamed into the
+            // shim's place. Nothing re-checks after `new`, so the rule on
+            // the directory is what stops it.
+            let planted = open.join("planted");
+            fs::write(&planted, "#!/bin/sh\nexit 7\n").expect("write");
+            fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::rename(&planted, &shim).expect("rename over the shim");
+            assert!(
+                matches!(check_shim(&shim, me), Err(OpenError::ShimAncestor { .. })),
+                "{mode:o}"
+            );
+            // A deeper, private directory does not hide the shared one.
+            let deep = open.join("private");
+            fs::create_dir(&deep).expect("mkdir");
+            fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::copy(&shim, deep.join("shim")).expect("copy");
+            match check_shim(&deep.join("shim"), me) {
+                Err(OpenError::ShimAncestor { path, .. }) => assert_eq!(path, open),
+                other => panic!("{mode:o} deep: {other:?}"),
+            }
+        }
+        let sticky = scratch.0.join("sticky");
+        fs::create_dir(&sticky).expect("mkdir");
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).expect("chmod");
+        let shim = sticky.join("shim");
+        fs::write(&shim, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        check_shim(&shim, me).expect("a sticky directory");
+    }
+
+    /// A shim on a `noexec` mount is refused at `new`: the bind keeps the
+    /// flag and every exec would fail with EACCES in every pod. An
+    /// unprivileged test cannot mount one, so the mount question is stood
+    /// in for here; `boneli_sys::fs::mounted_noexec` itself is tested
+    /// against `/proc` in boneli-sys (`noexec_mounts_are_seen`).
+    #[test]
+    fn shim_on_a_noexec_mount_is_refused() {
+        let scratch = Scratch::new("shim-noexec");
+        let me = runner_uid().expect("the runner's uid");
+        let shim = scratch.0.join("shim");
+        fs::write(&shim, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let asked = std::cell::Cell::new(None);
+        match check_shim_on(&shim, me, |p| {
+            asked.set(Some(p.to_path_buf()));
+            Ok(true)
+        }) {
+            Err(e @ OpenError::Shim { .. }) => assert!(e.to_string().contains("noexec"), "{e}"),
+            other => panic!("noexec: {other:?}"),
+        }
+        assert_eq!(
+            asked.take(),
+            Some(shim.clone()),
+            "asked about the shim itself"
+        );
+        check_shim_on(&shim, me, |_| Ok(false)).expect("an exec mount");
+        match check_shim_on(&shim, me, |_| {
+            Err(boneli_sys::Error::Sys {
+                call: "statvfs",
+                errno: 13,
+            })
+        }) {
+            Err(OpenError::Io { source, .. }) => assert_eq!(source.raw_os_error(), Some(13)),
+            other => panic!("statvfs failed: {other:?}"),
+        }
+        // The real question on the scratch, which is not noexec.
+        check_shim(&shim, me).expect("the target directory");
+    }
+
+    #[test]
+    fn shim_owner_and_mode() {
+        const RUNNER: u32 = 1000;
+        let accepted = [
+            (0, 0o755),
+            (0, 0o555),
+            (0, 0o711),
+            (RUNNER, 0o755),
+            (RUNNER, 0o500),
+        ];
+        for (owner, mode) in accepted {
+            assert_eq!(
+                super::shim_owner_and_mode(owner, 0o100_000 | mode, RUNNER),
+                Ok(()),
+                "{owner} {mode:o}"
+            );
+        }
+        let refused = [
+            (1001, 0o755, "owned"),
+            (65534, 0o555, "owned"),
+            (0, 0o644, "executable"),
+            (0, 0o750, "executable"),
+            (RUNNER, 0o644, "executable"),
+            (RUNNER, 0o455, "executable"),
+            (0, 0o775, "writable"),
+            (0, 0o757, "writable"),
+            (RUNNER, 0o777, "writable"),
+        ];
+        for (owner, mode, rule) in refused {
+            let why = super::shim_owner_and_mode(owner, 0o100_000 | mode, RUNNER)
+                .expect_err(&format!("{owner} {mode:o}"));
+            assert!(why.contains(rule), "{owner} {mode:o}: {why}");
+        }
     }
 }

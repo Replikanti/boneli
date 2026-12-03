@@ -133,6 +133,10 @@ impl ContainerName {
     }
 }
 
+/// The directory inside the first container that holds the broker sockets
+/// (ADR-042, D2) and the shim (ADR-050).
+pub const BROKER_DIR: &str = "/run/boneli";
+
 /// The name of a broker socket, `[a-z][a-z0-9-]{0,30}`: the socket is
 /// bound at `/run/boneli/<name>.sock` (ADR-042, D2).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,6 +161,18 @@ impl BrokerName {
     /// The name as written.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Where the socket is inside the first container,
+    /// `/run/boneli/<name>.sock`: the one place both the adapter, which binds
+    /// it there, and the shim, which connects to it, take it from
+    /// (ADR-042 D2, ADR-050).
+    pub fn socket_inside(&self) -> String {
+        let mut path = String::from(BROKER_DIR);
+        path.push('/');
+        path.push_str(&self.0);
+        path.push_str(".sock");
+        path
     }
 }
 
@@ -980,6 +996,16 @@ mod tests {
         assert!(BrokerName::parse("s").is_ok());
         assert!(BrokerName::parse("sql-").is_ok());
         assert!(BrokerName::parse("localhost").is_ok());
+    }
+
+    #[test]
+    fn broker_sockets_are_inside_the_broker_dir() {
+        let socket = |name: &str| BrokerName::parse(name).expect("valid").socket_inside();
+        assert_eq!(socket("sql"), "/run/boneli/sql.sock");
+        // Next to the shim at `/run/boneli/shim`, never on it.
+        assert_eq!(socket("shim"), "/run/boneli/shim.sock");
+        let longest = "s".repeat(BrokerName::MAX_LENGTH);
+        assert_eq!(socket(&longest), format!("{BROKER_DIR}/{longest}.sock"));
     }
 
     #[test]

@@ -58,9 +58,10 @@ pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, P
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use sandbox::{
-    Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef,
-    LimitProblem, Limits, NameProblem, Phase, PodLimits, Refusal, Refusals, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, ServiceRefusals, SpecProblem, WorkspaceBytes, overlapping_paths,
+    BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,
+    LayerRef, LimitProblem, Limits, NameProblem, Phase, PodLimits, Refusal, Refusals, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SpecProblem, WorkspaceBytes,
+    overlapping_paths,
 };
 pub use store::{EventStore, RunLog, RunStart, StoreError, replay};
 pub use verifier::Verifier;

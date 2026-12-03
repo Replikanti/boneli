@@ -1296,9 +1296,41 @@ extern "C" fn main_anchor() {
     live.fill(0);
     std::hint::black_box(&mut live);
     let code = i32::from(cg.destroy().is_err());
+    // `_exit` runs no destructor: without this the fixture's tree stays in
+    // the target directory, where a later process with this pid would
+    // find it (QA of #187: `symlink: File exists` on CI).
+    drop(fixture);
     let _ = out.flush();
     // SAFETY: _exit ends the process before libtest's main runs.
     unsafe { libc::_exit(code) }
+}
+
+/// A tree left under a fixture's name by a process that `_exit`ed with
+/// the same pid, as a restored CI cache keeps one, is replaced by an empty
+/// one: before, `base_layer`'s `symlink` failed with `File exists`.
+#[test]
+fn stale_trees_are_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("stale-tree-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(path.join("layers/base/work/work")).expect("mkdir");
+    std::os::unix::fs::symlink("usr/bin", path.join("layers/base/bin")).expect("symlink");
+    std::fs::set_permissions(
+        path.join("layers/base/work/work"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("chmod");
+    let tree = rootfs::Tree::at(&path);
+    assert_eq!(
+        std::fs::read_dir(tree.path()).expect("list").count(),
+        0,
+        "the stale tree is gone"
+    );
+    let layer = tree.dir("layers/base");
+    rootfs::base_layer(&layer);
+    drop(tree);
+    assert!(!path.exists(), "dropped");
 }
 
 #[test]
@@ -1363,6 +1395,13 @@ fn main_thread_anchor_keeps_no_runner_stack() {
     drop(runner.stdin.take());
     let status = runner.wait().expect("reap the runner");
     assert!(status.success(), "the runner's teardown: {status:?}");
+    let left: Vec<String> = std::fs::read_dir(env!("CARGO_TARGET_TMPDIR"))
+        .expect("list the target tmpdir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("anchor-main-{runner_pid}-")))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "the runner left its fixture");
     assert_eq!(
         in_env,
         (false, false),

@@ -126,33 +126,95 @@ fn sealed_layers_are_durable() {
 /// question sees such files. A cgroup's dirty bytes could not tell: on the
 /// floor guest's ext4 the write-back itself leaves the journal's metadata
 /// dirty (118,784 bytes with it, 49,152 without, run 46815052098).
+///
+/// The control asks each name file at the moment its write-back is left
+/// out (`Faults::skip_write_back`), not after the create: anything else
+/// that writes the file system back during the create (a `sync -f` or
+/// `syncfs` of another process, the kernel's flusher under the load of a
+/// full run) emptied the control's answer after the create before (QA of
+/// #187), which said nothing about the adapter. One that still lands in
+/// the microseconds between a file's write and its question leaves fewer
+/// than 6 files held: that control is inconclusive and made again until
+/// [`CONTROL_BUDGET`] is spent, so a question that never sees an unwritten
+/// file still fails the test. The main assertion is unchanged: one create,
+/// nothing held once it returns.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn name_files_leave_nothing_dirty() {
     let _runs = shared();
     let host = Host::new("names-clean");
-    let held = |n: u64| -> Vec<String> {
-        let pod = host.scratch.path(&format!("root/pods/{n}"));
-        let mut held = Vec::new();
-        for c in ["c0", "c1"] {
-            for file in ["hosts", "hostname", "resolv.conf"] {
-                let path = pod.join(c).join(file);
-                let f = fs::File::open(&path).expect("open a name file");
-                if boneli_sys::fs::delayed_allocation(f.as_fd()).expect("fiemap") {
-                    held.push(format!("{c}/{file}"));
-                }
+    let mut pods = 0;
+    let mut inconclusive = Vec::new();
+    let start = std::time::Instant::now();
+    while let Some(held) = control(&host, &mut pods) {
+        inconclusive.push(held);
+        assert!(
+            start.elapsed() < CONTROL_BUDGET,
+            "the control: unwritten files are seen in none of {} creates in \
+             {CONTROL_BUDGET:?} (held each time: {inconclusive:?})",
+            inconclusive.len()
+        );
+    }
+    if !inconclusive.is_empty() {
+        report(&format!(
+            "name_files_leave_nothing_dirty: {} inconclusive controls before a conclusive \
+             one (held each time: {inconclusive:?})",
+            inconclusive.len()
+        ));
+    }
+    let id = host.pod(&two());
+    pods += 1;
+    assert_eq!(held(&host, pods), Vec::<String>::new());
+    host.adapter.destroy(&id).expect("destroy");
+}
+
+/// How long [`name_files_leave_nothing_dirty`] makes controls before it
+/// fails. A control takes about 0.1 s; without interference the first is
+/// conclusive.
+const CONTROL_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The name files of pod `n` held as delayed allocation.
+fn held(host: &Host, n: u64) -> Vec<String> {
+    let pod = host.scratch.path(&format!("root/pods/{n}"));
+    let mut held = Vec::new();
+    for c in ["c0", "c1"] {
+        for file in ["hosts", "hostname", "resolv.conf"] {
+            let f = fs::File::open(pod.join(c).join(file)).expect("open a name file");
+            if boneli_sys::fs::delayed_allocation(f.as_fd()).expect("fiemap") {
+                held.push(format!("{c}/{file}"));
             }
         }
-        held
-    };
+    }
+    held
+}
+
+/// One control of [`name_files_leave_nothing_dirty`]: a create with the
+/// write-back left out. `None` when all 6 name files, and nothing else,
+/// were left out and each was held as delayed allocation when it was;
+/// else how many were held.
+fn control(host: &Host, pods: &mut u64) -> Option<usize> {
     host.adapter.faults.inject(Fault::SkipWriteBack);
     let id = host.pod(&two());
     host.adapter.faults.clear();
-    assert_eq!(held(1).len(), 6, "the control: unwritten files are seen");
+    *pods += 1;
+    let unwritten = host.adapter.faults.take_unwritten();
     host.adapter.destroy(&id).expect("destroy");
-    let id = host.pod(&two());
-    assert_eq!(held(2), Vec::<String>::new());
-    host.adapter.destroy(&id).expect("destroy");
+    let pod = host.scratch.path(&format!("root/pods/{pods}"));
+    let mut names: Vec<PathBuf> = unwritten.iter().map(|(p, _)| p.clone()).collect();
+    names.sort();
+    let mut want: Vec<PathBuf> = ["c0", "c1"]
+        .iter()
+        .flat_map(|c| {
+            ["hostname", "hosts", "resolv.conf"]
+                .iter()
+                .map(|f| pod.join(c).join(f))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    want.sort();
+    assert_eq!(names, want, "the files left unwritten");
+    let held = unwritten.iter().filter(|(_, held)| *held).count();
+    (held != 6).then_some(held)
 }
 
 /// The name files are host inodes bound into the pod, so the runner writes

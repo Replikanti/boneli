@@ -327,6 +327,26 @@ fn records(chunk: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(out)
 }
 
+/// Whether the mount `path` is on was mounted `noexec`: the `ST_NOEXEC`
+/// bit `statvfs` reports from the mount's own flags (the kernel's
+/// `statfs` `f_flags`). A file there cannot be
+/// executed, and a bind of it keeps the flag, which a user namespace
+/// cannot clear (it is locked), so the adapter refuses such a shim before
+/// any pod (ADR-050, D4). `statvfs` follows symlinks; the caller passes a
+/// resolved path.
+pub fn mounted_noexec(path: &std::path::Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Nul("a path"))?;
+    // SAFETY: an all-zero statvfs is valid storage for statvfs to fill.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is NUL-terminated and st is valid storage, both alive for
+    // the call.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } < 0 {
+        return Err(Error::last("statvfs"));
+    }
+    Ok(st.f_flag & libc::ST_NOEXEC != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +660,27 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// `/proc` is mounted `noexec` on every Linux host; the target
+    /// directory, where the tests run from, is not.
+    #[test]
+    fn noexec_mounts_are_seen() {
+        assert!(mounted_noexec(std::path::Path::new("/proc/self/stat")).expect("statvfs /proc"));
+        let scratch = Scratch::new("noexec");
+        let file = scratch.0.join("file");
+        std::fs::write(&file, b"").expect("write");
+        assert!(!mounted_noexec(&file).expect("statvfs scratch"));
+        assert!(matches!(
+            mounted_noexec(&scratch.0.join("missing")),
+            Err(Error::Sys {
+                call: "statvfs",
+                errno: libc::ENOENT
+            })
+        ));
+        assert!(matches!(
+            mounted_noexec(std::path::Path::new("/a\0b")),
+            Err(Error::Nul(_))
+        ));
     }
 }
