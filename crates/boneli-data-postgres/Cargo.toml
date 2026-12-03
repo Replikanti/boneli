@@ -19,7 +19,8 @@ workspace = true
 boneli-domain.workspace = true
 # The `DataSnapshot` port this crate adapts, the `Sandbox` port it runs its
 # commands through, `RelativePath` (the shared path rule for `sql:` and
-# `dump:` sources) and `cap_detail` (ADR-048, D2 and D6).
+# `dump:` sources) and `cap_detail` (ADR-048, D2 and D6). Registered dumps
+# (ADR-054) are read with std only.
 boneli-app.workspace = true
 
 [dev-dependencies]
@@ -27,3 +28,8 @@ boneli-app.workspace = true
 # this crate's encoder in its round-trip tests and the fake pod's decoder
 # (ADR-048, D3). A support crate, dev-only.
 boneli-sigstore.workspace = true
+# SHA-256, the repository's one implementation, for the fake pod's and the
+# sh tests' digests of registered dumps (ADR-054, D4). A support crate,
+# dev-only and already in the dev graph through boneli-sigstore: the
+# adapter itself has no network code (ADR-054, D6).
+boneli-https.workspace = true

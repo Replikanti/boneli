@@ -4714,6 +4714,7 @@ pub mod data {
         "removed-copy-unknown",
         "removed-copy-dropped",
         "hostile-run-ids",
+        "load-leaves-workspace",
     ];
 
     /// An adapter and a source it can load into a sandbox, which only its
@@ -4741,6 +4742,11 @@ pub mod data {
         /// Whether the copy's data still exists, whatever the adapter's
         /// handles say: for Postgres, whether the database is still there.
         fn exists(&self, adapter: &D, copy: &DatabaseCopy) -> Result<bool, String>;
+
+        /// The sandbox's workspace as the adapter's own test reads it: for
+        /// Postgres, `Sandbox::export`; for an adapter without a sandbox,
+        /// what it would write there (ADR-054, D5).
+        fn workspace(&self, adapter: &D, sandbox: &SandboxId) -> Result<Vec<u8>, String>;
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -4753,7 +4759,8 @@ pub mod data {
         copies_independent(&make(), probe)?;
         removed_copy_unknown(&make())?;
         removed_copy_dropped(&make(), probe)?;
-        hostile_run_ids(&make(), probe)
+        hostile_run_ids(&make(), probe)?;
+        load_leaves_workspace(&make(), probe)
     }
 
     fn call<T>(
@@ -4970,6 +4977,49 @@ pub mod data {
         ensure(!seen, PORT, clause, || {
             format!("{b:?}, made after {a:?} was removed, shows its change")
         })
+    }
+
+    /// A load never writes the sandbox's workspace (ADR-054, D5): the
+    /// workspace is what `Sandbox::export` returns, `Git::diff` takes and
+    /// the patch policy judges, so a seed or a dump written there would end
+    /// up in the fix. The workspace read before the load must equal, byte
+    /// for byte, the one read after the load, after a copy and a change in
+    /// it, and after the copy's removal.
+    fn load_leaves_workspace<D: DataSnapshot>(
+        d: &Database<D>,
+        probe: &impl Probe<D>,
+    ) -> Result<(), Violation> {
+        let clause = "load-leaves-workspace";
+        let read = |step: &str| {
+            probe.workspace(&d.adapter, &d.sandbox).map_err(|error| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("reading the workspace {step} failed: {error}"),
+                )
+            })
+        };
+        let before = read("before the load")?;
+        let same = |step: &str| -> Result<(), Violation> {
+            let now = read(step)?;
+            ensure(now == before, PORT, clause, || {
+                format!(
+                    "the workspace {step} differs from the one before the load: {} bytes, \
+                     {} before",
+                    now.len(),
+                    before.len()
+                )
+            })
+        };
+        let snapshot = load(d, clause)?;
+        same("after the load")?;
+        let a = copy(d, clause, &snapshot, "contract-a")?;
+        probe
+            .change(&d.adapter, &a)
+            .map_err(|error| violation(PORT, clause, format!("changing {a:?} failed: {error}")))?;
+        same("after a copy and its change")?;
+        call(clause, "remove_copy", d.adapter.remove_copy(&a))?;
+        same("after remove_copy")
     }
 
     fn removed_copy_unknown<D: DataSnapshot>(d: &Database<D>) -> Result<(), Violation> {

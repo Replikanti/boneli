@@ -18,8 +18,9 @@ use crate::sandbox::SandboxId;
 /// Where the data comes from: seed data in the repository or an anonymized
 /// snapshot. Opaque here; the adapter decides which forms it accepts. The
 /// Postgres adapter, `boneli-data-postgres`, takes `sql:<path>` and
-/// `dump:<path>` for a file in the workspace and `database:<name>` for a
-/// database already in the pod (ADR-048, D2).
+/// `dump:<path>` for a file in the workspace, `database:<name>` for a
+/// database already in the pod (ADR-048, D2) and `registered:<name>` for a
+/// dump the operator registered on the runner's host (ADR-054).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SnapshotSource(String);
 

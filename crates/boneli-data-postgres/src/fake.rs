@@ -3,10 +3,13 @@
 //! switches for the faults the adapter must survive (ADR-048, D7).
 //!
 //! A seed file restored into a database becomes one row per non-empty
-//! line; nothing parses SQL beyond the adapter's own statements.
+//! line; nothing parses SQL beyond the adapter's own statements. A
+//! registered dump's restore checks its size and its SHA-256 first, as the
+//! scripts do, and does not parse the format (ADR-054, D4).
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
     Command, ExecResult, ExitStatus, LayerRef, Limits, Refusals, RelativePath, Sandbox,
@@ -14,9 +17,13 @@ use boneli_app::{
 };
 use boneli_sigstore::base64::decode;
 
+use crate::adapter::TestClock;
 use crate::source::{DbName, DbOid};
 use crate::sql;
-use crate::transport::{APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_SQL};
+use crate::transport::{
+    APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_REGISTERED,
+    RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL,
+};
 
 /// The one sandbox of a fake pod.
 pub(crate) const POD: &str = "pod-1";
@@ -34,6 +41,10 @@ pub(crate) struct Call {
     pub(crate) args: Vec<String>,
     /// The command's environment.
     pub(crate) environment: Vec<(String, String)>,
+    /// The limits the exec ran under.
+    pub(crate) limits: Limits,
+    /// The fake clock when the exec started, in milliseconds.
+    pub(crate) at_ms: u64,
 }
 
 impl Call {
@@ -123,10 +134,22 @@ struct Pod {
     running: Vec<Call>,
 }
 
+/// A hook run before an append (tests that change the host file while it
+/// is carried).
+type Hook = Box<dyn FnMut() + Send>;
+
 /// A fake pod with one sandbox, [`POD`], whose container `db` runs a
 /// PostgreSQL 17 with the database `postgres`.
 pub(crate) struct FakePod {
     pod: Mutex<Pod>,
+    /// The fake clock, in milliseconds: every exec takes `step_ms`.
+    now_ms: Arc<AtomicU64>,
+    step_ms: AtomicU64,
+    /// How many `copy_out` calls ran.
+    copy_outs: AtomicUsize,
+    /// How many appends ran, and the hook to run before append `k`.
+    appends: AtomicUsize,
+    hook: Mutex<Option<(usize, Hook)>>,
 }
 
 /// The wall-time kill a [`Outcome::Committed`] or [`Outcome::Running`]
@@ -186,7 +209,34 @@ impl FakePod {
                 faults: Vec::new(),
                 running: Vec::new(),
             }),
+            now_ms: Arc::new(AtomicU64::new(0)),
+            step_ms: AtomicU64::new(0),
+            copy_outs: AtomicUsize::new(0),
+            appends: AtomicUsize::new(0),
+            hook: Mutex::new(None),
         }
+    }
+
+    /// Every exec takes `ms` on the fake clock.
+    pub(crate) fn with_exec_ms(self, ms: u64) -> FakePod {
+        self.step_ms.store(ms, Ordering::SeqCst);
+        self
+    }
+
+    /// The fake clock, for the adapter's transport bound.
+    pub(crate) fn clock(&self) -> TestClock {
+        let now = Arc::clone(&self.now_ms);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+
+    /// Runs `hook` before the `k`-th append (from 1) reaches the pod.
+    pub(crate) fn before_append(&self, k: usize, hook: impl FnMut() + Send + 'static) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some((k, Box::new(hook)));
+    }
+
+    /// How many `copy_out` calls ran.
+    pub(crate) fn copy_outs(&self) -> usize {
+        self.copy_outs.load(Ordering::SeqCst)
     }
 
     fn pod(&self) -> MutexGuard<'_, Pod> {
@@ -256,6 +306,11 @@ impl FakePod {
             script: String::from(PSQL),
             args,
             environment: vec![(String::from("PGAPPNAME"), String::from(application))],
+            limits: Limits {
+                wall_ms: 0,
+                output_bytes: 0,
+            },
+            at_ms: 0,
         });
     }
 
@@ -604,7 +659,11 @@ impl Pod {
                     None => code(1, b"", "sh: no such file"),
                 }
             }
-            s if s == RESTORE_SQL || s == RESTORE_DUMP => {
+            s if s == RESTORE_SQL
+                || s == RESTORE_DUMP
+                || s == RESTORE_REGISTERED
+                || s == RESTORE_REGISTERED_DIRECTORY =>
+            {
                 let file = arg(0);
                 let size = self.tmp.get(&file).map(Vec::len);
                 if size.map(|n| n.to_string()) != Some(arg(1)) {
@@ -617,6 +676,22 @@ impl Pod {
                             arg(1)
                         ),
                     );
+                }
+                if s == RESTORE_REGISTERED || s == RESTORE_REGISTERED_DIRECTORY {
+                    let sum: String = boneli_https::Sha256::digest(
+                        self.tmp.get(&file).map_or(&[][..], Vec::as_slice),
+                    )
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                    if sum != arg(3) {
+                        self.tmp.remove(&file);
+                        return code(
+                            1,
+                            b"",
+                            &format!("boneli-data: {file} has SHA-256 {sum}, expected {}", arg(3)),
+                        );
+                    }
                 }
                 let content = self.tmp.remove(&file).unwrap_or_default();
                 match self.databases.get_mut(&arg(2)) {
@@ -652,8 +727,21 @@ impl Sandbox for FakePod {
         &self,
         id: &SandboxId,
         command: &Command,
-        _limits: &Limits,
+        limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
+        let script = command.args.get(1).cloned().unwrap_or_default();
+        if script == APPEND {
+            let k = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut hook = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, run)) = hook.as_mut()
+                && *at == k
+            {
+                run();
+            }
+        }
+        let at_ms = self
+            .now_ms
+            .fetch_add(self.step_ms.load(Ordering::SeqCst), Ordering::SeqCst);
         let mut pod = self.pod();
         if pod.gone || id.as_str() != POD {
             return Err(SandboxError::UnknownSandbox);
@@ -661,9 +749,11 @@ impl Sandbox for FakePod {
         let call = Call {
             container: String::from(command.container.as_str()),
             program: command.program.clone(),
-            script: command.args.get(1).cloned().unwrap_or_default(),
+            script,
             args: command.args.iter().skip(3).cloned().collect(),
             environment: command.environment.clone(),
+            limits: *limits,
+            at_ms,
         };
         pod.calls.push(call.clone());
         if call.container != "db" {
@@ -718,6 +808,7 @@ impl Sandbox for FakePod {
     }
 
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.copy_outs.fetch_add(1, Ordering::SeqCst);
         let pod = self.pod();
         if pod.gone || id.as_str() != POD {
             return Err(SandboxError::UnknownSandbox);
@@ -728,10 +819,26 @@ impl Sandbox for FakePod {
             .unwrap_or(Err(SandboxError::NotFound))
     }
 
-    fn export(&self, _id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
-        Err(SandboxError::Failed {
-            detail: String::from("not in the fake"),
-        })
+    /// The workspace files, each as its path, a NUL, its length and its
+    /// bytes, in path order: whatever `copy_out` can read (a failing path
+    /// as its error).
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        let pod = self.pod();
+        if pod.gone || id.as_str() != POD {
+            return Err(SandboxError::UnknownSandbox);
+        }
+        let mut out = Vec::new();
+        for (path, file) in &pod.files {
+            out.extend_from_slice(path.as_bytes());
+            out.push(0);
+            let bytes = match file {
+                Ok(bytes) => bytes.clone(),
+                Err(error) => error.to_string().into_bytes(),
+            };
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
     }
 
     fn seal(&self, _id: &SandboxId, _paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

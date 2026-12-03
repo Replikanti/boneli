@@ -1377,6 +1377,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rule for every agent adapter: the playbook is the only instruction
   source, and instruction files of any agent in the repository are data.
 
+- `boneli-data-postgres` (#182, ADR-054): registered dumps. The source
+  `registered:<name>` loads a dump the operator registered in
+  `PostgresConfig::dumps` (name, absolute host path, exact size up to
+  1 GiB, SHA-256, format `Custom` or `DirectoryTar`, `transfer_ms`). The
+  runner reads the host file one 98,301-byte chunk at a time under a
+  canonical-path, regular-file, same-inode and exact-size rule, carries
+  it into the database container's `/tmp` with ADR-048's exec-argument
+  transport, and the pod checks size and SHA-256 before `pg_restore`; a
+  directory dump packed as tar is extracted in the pod first. The dump
+  never enters the workspace. The transport's execs start within
+  `transfer_ms`, each cut to what is left. The `DataSnapshot` contract
+  gains `load-leaves-workspace` with its mutant; `boneli-acceptance`
+  loads a 1 GiB dump into a pod and prints the transport, restore and
+  copy times (`postgres_data_registered_dump_at_size`). Operator guide:
+  `docs/data-postgres.md`.
+
 ### Changed
 
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind

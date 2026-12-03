@@ -16,8 +16,10 @@
 //! (`postgres_data_forms_and_sessions`), noisy seeds and late kills
 //! (`postgres_data_noise_and_late_kills`), and late kills under a
 //! misconfigured prefix or session name (`postgres_data_misconfiguration`,
-//! #191, ADR-052). They share one pull of
-//! `postgres:17` into a store of their own while they run.
+//! #191, ADR-052), and a registered dump of 1 GiB carried from the host
+//! into a pod, measured (`postgres_data_registered_dump_at_size`, #182,
+//! ADR-054). They share one pull of `postgres:17` into a store of their
+//! own while they run.
 //!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
 //! arm64: weekly, and on every pull request that touches
@@ -25,6 +27,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fs;
+use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -39,9 +42,9 @@ use boneli_app::{
     PodLimits, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
     ServiceRefusals, SnapshotId, SnapshotSource, TreePath, TreePathProblem, WorkspaceBytes,
 };
-use boneli_data_postgres::{PostgresConfig, PostgresData};
+use boneli_data_postgres::{DumpFormat, PostgresConfig, PostgresData, RegisteredDump};
 use boneli_domain::RunId;
-use boneli_https::{ConnectOptions, Roots, TlsConfig};
+use boneli_https::{ConnectOptions, Roots, Sha256, TlsConfig};
 use boneli_oci::{
     AgentExemption, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore, SignaturePolicy,
     StoreConfig, TlsDial,
@@ -597,6 +600,19 @@ struct DbPod {
 
 impl DbPod {
     fn start(image: &DataImage, tag: &str, workspace: WorkspaceBytes) -> DbPod {
+        DbPod::start_with(image, tag, &["app", "db"], data_limits(), workspace)
+    }
+
+    /// A pod of these containers from `postgres:17` under these limits;
+    /// one of them must be `db`. With `["db"]` the database container is
+    /// the first and holds the workspace.
+    fn start_with(
+        image: &DataImage,
+        tag: &str,
+        containers: &[&str],
+        limits: PodLimits,
+        workspace: WorkspaceBytes,
+    ) -> DbPod {
         let scratch = Scratch::new(tag);
         let sandbox = Arc::new(
             LinuxSandbox::new(LinuxSandboxConfig {
@@ -621,11 +637,11 @@ impl DbPod {
         let id = sandbox
             .create(&SandboxSpec {
                 phase: Phase::Agent,
-                containers: vec![container("app"), container("db")],
+                containers: containers.iter().map(|c| container(c)).collect(),
                 workspace,
                 dependencies: vec![],
                 brokers: vec![],
-                limits: data_limits(),
+                limits,
                 user: USER,
             })
             .unwrap_or_else(|e| panic!("create: {e}"));
@@ -742,6 +758,11 @@ impl DbPod {
     }
 
     fn config(&self, prefix: &str) -> PostgresConfig {
+        self.registered(prefix, vec![])
+    }
+
+    /// [`Self::config`] with these registered dumps (ADR-054).
+    fn registered(&self, prefix: &str, dumps: Vec<RegisteredDump>) -> PostgresConfig {
         PostgresConfig {
             container: name("db"),
             shell: String::from("/bin/sh"),
@@ -749,7 +770,93 @@ impl DbPod {
             maintenance_database: String::from("postgres"),
             prefix: prefix.to_owned(),
             limits: limits(),
+            dumps,
         }
+    }
+
+    /// The names of the databases with this prefix.
+    fn databases(&self, prefix: &str) -> String {
+        self.query(
+            "postgres",
+            &format!(
+                "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database \
+                 WHERE datname LIKE '{prefix}\\_%'"
+            ),
+        )
+        .trim()
+        .to_owned()
+    }
+
+    /// What the adapter's seed directory holds in `db`.
+    fn seed_files(&self) -> String {
+        let out = self.sh("ls -A /tmp/boneli-data 2>/dev/null; true", &[]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Copies the file `inside` of `db` to `host` in slices of 64 MiB
+    /// through exec stdout, so the runner holds one slice at a time, and
+    /// registers it: its size and the SHA-256 computed here, which must
+    /// equal the pod's `sha256sum`.
+    fn take_out(
+        &self,
+        inside: &str,
+        host: &Path,
+        format: DumpFormat,
+        transfer_ms: u64,
+    ) -> RegisteredDump {
+        const SLICE_MIB: u64 = 64;
+        let size: u64 = self
+            .query_sh("wc -c < \"$1\"", &[inside])
+            .trim()
+            .parse()
+            .expect("a size");
+        let mut file = fs::File::create(host).expect("the host file");
+        let mut hash = Sha256::new();
+        let mut written = 0u64;
+        for k in 0..size.div_ceil(SLICE_MIB << 20) {
+            let skip = (k * SLICE_MIB).to_string();
+            let out = self.sh_limited(
+                "exec dd if=\"$1\" bs=1048576 skip=\"$2\" count=64 status=none",
+                &[inside, &skip],
+                Limits {
+                    wall_ms: WALL_MS,
+                    output_bytes: SLICE_MIB << 20,
+                },
+            );
+            assert_eq!(
+                out.status,
+                ExitStatus::Code(0),
+                "slice {k}: {}",
+                shown(&out)
+            );
+            hash.update(&out.stdout);
+            file.write_all(&out.stdout).expect("write the slice");
+            written += out.stdout.len() as u64;
+        }
+        file.sync_all().expect("sync");
+        assert_eq!(written, size, "{inside}");
+        let sha256 = hex(&hash.finish());
+        let in_pod = self.query_sh("sha256sum < \"$1\"", &[inside]);
+        assert_eq!(in_pod.split(' ').next(), Some(sha256.as_str()), "{inside}");
+        RegisteredDump {
+            name: host
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("a UTF-8 name")
+                .to_owned(),
+            path: host.to_path_buf(),
+            bytes: size,
+            sha256,
+            format,
+            transfer_ms,
+        }
+    }
+
+    /// A script in `db` that must succeed; its stdout.
+    fn query_sh(&self, script: &str, args: &[&str]) -> String {
+        let out = self.sh(script, args);
+        assert_eq!(out.status, ExitStatus::Code(0), "{script}: {}", shown(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// What the server holds: databases and their summed size in bytes.
@@ -764,6 +871,28 @@ impl DbPod {
     }
 }
 
+/// The lower-case hex of a digest, as `sha256sum` prints it.
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A registration of `bytes`, written to `path` on the host.
+fn register(path: &Path, bytes: &[u8], format: DumpFormat) -> RegisteredDump {
+    fs::write(path, bytes).expect("the host file");
+    RegisteredDump {
+        name: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a UTF-8 name")
+            .to_owned(),
+        path: path.to_path_buf(),
+        bytes: bytes.len() as u64,
+        sha256: hex(&Sha256::digest(bytes)),
+        format,
+        transfer_ms: WALL_MS,
+    }
+}
+
 /// The adapter's sandbox, counting and timing its execs; the appends are
 /// the execs whose script decodes base64.
 struct Timed {
@@ -773,6 +902,61 @@ struct Timed {
     append_micros: AtomicU64,
     /// The slowest exec so far.
     slowest_micros: AtomicU64,
+    /// Every exec: what it was and how long it took, in microseconds.
+    log: Mutex<Vec<(&'static str, u64)>>,
+}
+
+impl Timed {
+    fn new(pod: &Arc<LinuxSandbox>) -> Arc<Timed> {
+        Arc::new(Timed {
+            pod: Arc::clone(pod),
+            execs: AtomicU64::new(0),
+            appends: AtomicU64::new(0),
+            append_micros: AtomicU64::new(0),
+            slowest_micros: AtomicU64::new(0),
+            log: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// What an exec of the adapter is, by its script and its statements.
+    fn kind(command: &Command) -> &'static str {
+        let script = command.args.get(1).map_or("", String::as_str);
+        if script.contains("base64 -d") {
+            "append"
+        } else if script.contains("mkdir -p /tmp/boneli-data") {
+            "prepare"
+        } else if script.contains("pg_restore") || script.contains("--file=") {
+            "restore"
+        } else if command.args.iter().any(|a| a.starts_with("ALTER DATABASE")) {
+            "make template"
+        } else if command
+            .args
+            .iter()
+            .any(|a| a.starts_with("CREATE DATABASE"))
+        {
+            "create"
+        } else {
+            "other"
+        }
+    }
+
+    /// The durations of the execs of this kind since entry `from` of the
+    /// log, in microseconds.
+    fn times(&self, from: usize, kind: &str) -> Vec<u64> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log[from..]
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, t)| *t)
+            .collect()
+    }
+
+    fn logged(&self) -> usize {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
 impl Sandbox for Timed {
@@ -791,10 +975,15 @@ impl Sandbox for Timed {
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.execs.fetch_add(1, Ordering::SeqCst);
         self.slowest_micros.fetch_max(micros, Ordering::SeqCst);
-        if command.args.get(1).is_some_and(|s| s.contains("base64 -d")) {
+        let kind = Timed::kind(command);
+        if kind == "append" {
             self.appends.fetch_add(1, Ordering::SeqCst);
             self.append_micros.fetch_add(micros, Ordering::SeqCst);
         }
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((kind, micros));
         result
     }
 
@@ -1033,6 +1222,12 @@ impl<S: Sandbox + ?Sized> contract::data::Probe<PostgresData<S>> for SqlProbe<'_
             _ => Err(shown(&out)),
         }
     }
+
+    /// The workspace as `Sandbox::export` returns it: the input of the
+    /// diff and of the patch policy (ADR-054, D5).
+    fn workspace(&self, _: &PostgresData<S>, id: &SandboxId) -> Result<Vec<u8>, String> {
+        self.0.sandbox.export(id).map_err(|e| e.to_string())
+    }
 }
 
 fn secs(d: Duration) -> String {
@@ -1049,13 +1244,7 @@ fn postgres_data_passes_contract() {
     let image = data_image();
     let seed = seed_sql();
     let pod = DbPod::start(&image, "contract", workspace_with("seed.sql", seed.clone()));
-    let timed = Arc::new(Timed {
-        pod: Arc::clone(&pod.sandbox),
-        execs: AtomicU64::new(0),
-        appends: AtomicU64::new(0),
-        append_micros: AtomicU64::new(0),
-        slowest_micros: AtomicU64::new(0),
-    });
+    let timed = Timed::new(&pod.sandbox);
     let n = AtomicU64::new(0);
     let make = || {
         let k = n.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1136,6 +1325,58 @@ fn postgres_data_passes_contract() {
         timed.execs.load(Ordering::SeqCst),
         WALL_MS,
         WALL_MS as f64 * 1e3 / slowest.max(1) as f64,
+    );
+    pod.sandbox.destroy(&pod.id).expect("destroy");
+
+    // The suite once more with a registered dump (ADR-054), on a pod whose
+    // one container `db` holds the workspace: the dump lands in that
+    // container's `/tmp`, and `load-leaves-workspace` checks the export.
+    let host = Scratch::new("registered-small");
+    let pod = DbPod::start_with(
+        &image,
+        "contract-registered",
+        &["db"],
+        data_limits(),
+        workspace_with("README", b"the workspace of the registered run\n".to_vec()),
+    );
+    pod.query("postgres", "CREATE DATABASE src");
+    pod.query(
+        "src",
+        "CREATE TABLE seed (v text); \
+         INSERT INTO seed SELECT 'row-' || lpad(g::text, 6, '0') FROM generate_series(1, 6249) g",
+    );
+    let dump = pod.sh_limited(
+        "exec pg_dump -Fc --dbname=src",
+        &[],
+        Limits {
+            wall_ms: WALL_MS,
+            output_bytes: 8 << 20,
+        },
+    );
+    assert_eq!(dump.status, ExitStatus::Code(0), "{}", shown(&dump));
+    let small = register(&host.path("small"), &dump.stdout, DumpFormat::Custom);
+    let timed = Timed::new(&pod.sandbox);
+    let n = AtomicU64::new(0);
+    let make = || {
+        let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+        contract::data::Database {
+            adapter: PostgresData::new(
+                Arc::clone(&timed),
+                pod.registered(&format!("r{k}"), vec![small.clone()]),
+            )
+            .expect("a valid config"),
+            sandbox: pod.id.clone(),
+            source: SnapshotSource::new(String::from("registered:small")),
+        }
+    };
+    let started = Instant::now();
+    assert_eq!(contract::data::run(make, &SqlProbe(&pod)), Ok(()));
+    assert!(pod.seed_files().is_empty(), "{}", pod.seed_files());
+    println!(
+        "data acceptance: contract with registered:small ({} bytes) passed in {} in a \
+         one-container pod",
+        small.bytes,
+        secs(started.elapsed()),
     );
     pod.sandbox.destroy(&pod.id).expect("destroy");
 }
@@ -1262,6 +1503,51 @@ fn postgres_data_forms_and_sessions() {
     );
     assert_eq!(dump.status, ExitStatus::Code(0), "{}", shown(&dump));
     println!("data acceptance: pg_dump -Fc: {} bytes", dump.stdout.len());
+
+    // `registered:` (ADR-054): the same dump registered on the host, loaded
+    // here (the agent's pod) and below in the second pod (the verify pod).
+    // An unregistered name runs no exec; a registration with another
+    // file's digest fails in the pod, before any restore, and leaves no
+    // database and no file.
+    let host = Scratch::new("registered-forms");
+    let forms = register(&host.path("forms"), &dump.stdout, DumpFormat::Custom);
+    let mut wrong = register(&host.path("wrong"), &dump.stdout, DumpFormat::Custom);
+    wrong.sha256 = hex(&Sha256::digest(b"another file"));
+    let timed = Timed::new(&pod.sandbox);
+    let registered = PostgresData::new(
+        Arc::clone(&timed),
+        pod.registered("r", vec![forms.clone(), wrong]),
+    )
+    .expect("config");
+    let agent_copy = {
+        let snapshot = registered
+            .load(&pod.id, &source("registered:forms"))
+            .unwrap_or_else(|e| panic!("load registered:forms: {e}"));
+        registered
+            .copy(&snapshot, &RunId::new(String::from("bug-1")))
+            .expect("copy")
+    };
+    let agent_rows = pod.query(agent_copy.as_str(), "SELECT v FROM seed ORDER BY v");
+    assert_eq!(agent_rows, rows);
+    let before = timed.execs.load(Ordering::SeqCst);
+    match registered.load(&pod.id, &source("registered:absent")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.contains("is not registered"), "{detail}");
+        }
+        other => panic!("an unregistered name gave {other:?}"),
+    }
+    assert_eq!(timed.execs.load(Ordering::SeqCst), before, "an exec ran");
+    let databases = pod.databases("r");
+    match registered.load(&pod.id, &source("registered:wrong")) {
+        Err(DataError::Failed { detail }) => {
+            println!("data acceptance: a wrong digest: {detail}");
+            assert!(detail.contains("has SHA-256"), "{detail}");
+        }
+        other => panic!("a wrong digest gave {other:?}"),
+    }
+    assert_eq!(pod.databases("r"), databases, "a database was left");
+    assert!(pod.seed_files().is_empty(), "{}", pod.seed_files());
+
     let services = pod.sandbox.service_refusals(&pod.id).expect("records");
     for service in &services {
         print_refusals(
@@ -1287,6 +1573,19 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(
         second.query(copy.as_str(), "SELECT v FROM seed ORDER BY v"),
         rows
+    );
+    let verify = PostgresData::new(
+        Arc::clone(&second.sandbox),
+        second.registered("v", vec![forms]),
+    )
+    .expect("config");
+    let verify_copy = verify
+        .load(&second.id, &source("registered:forms"))
+        .and_then(|snapshot| verify.copy(&snapshot, &RunId::new(String::from("bug-1"))))
+        .unwrap_or_else(|e| panic!("registered:forms in the verify pod: {e}"));
+    assert_eq!(
+        second.query(verify_copy.as_str(), "SELECT v FROM seed ORDER BY v"),
+        agent_rows
     );
     assert_eq!(
         restored.copy(
@@ -1547,5 +1846,318 @@ fn postgres_data_misconfiguration() {
     }
     after_the_sleep(started);
     assert_eq!(names("p"), kept);
+    pod.sandbox.destroy(&pod.id).expect("destroy");
+}
+
+/// The size the at-size acceptance carries: the registration cap, 1 GiB
+/// (ADR-054, D3; #182 STOP 1).
+const AT_SIZE: u64 = boneli_data_postgres::MAX_DUMP_BYTES;
+
+/// Rows of 1,024 random bytes in the sample that sizes the generated
+/// table. `pg_dump -Fd` writes a `bytea` as hex text, which gzip packs to
+/// about 1,172 bytes per row (measured on the dev host at level 6: 990,000
+/// rows gave a tar of 1,160,560,640 bytes twice); the sample's own dump
+/// gives the bytes per row of this image's gzip, and the table gets as
+/// many rows as fill 98 % of [`AT_SIZE`], so the tar ends just under it,
+/// and zero blocks then fill it to exactly [`AT_SIZE`].
+const SAMPLE_ROWS: u64 = 20_000;
+
+/// `transfer_ms` of the 1 GiB registration (ADR-054, D3): provisional,
+/// replaced by 2 x the slowest measured transport rounded up to a minute.
+const BIG_TRANSFER_MS: u64 = 1_800_000;
+
+/// `limits.wall_ms` of the 1 GiB load, and of the generation's commands:
+/// provisional, as [`BIG_TRANSFER_MS`], over the slowest exec, the restore.
+const BIG_WALL_MS: u64 = 1_800_000;
+
+/// The pods of the at-size test (ADR-054, D3): each container's `/tmp` of
+/// 4 GiB holds the 1 GiB tar, the 1 GiB it extracts to, the restored
+/// snapshot, a copy and the WAL; 64 MiB + 2 x (4 GiB + 64 MiB) =
+/// 8,791,261,184 bytes fits 9 GiB (`PodLimits::check`).
+fn big_limits() -> PodLimits {
+    PodLimits {
+        memory_bytes: 9 << 30,
+        processes: 256,
+        cpu_millis: 2_000,
+        workspace_bytes: 64 << 20,
+        workspace_inodes: 10_000,
+        tmp_bytes: 4 << 30,
+        shm_bytes: 64 << 20,
+    }
+}
+
+/// The time of `f` and its result.
+fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    let started = Instant::now();
+    let out = f();
+    (out, started.elapsed())
+}
+
+/// Min, median and max of microsecond times, in milliseconds.
+fn spread(mut micros: Vec<u64>) -> String {
+    micros.sort_unstable();
+    let ms = |v: u64| v as f64 / 1e3;
+    match micros.as_slice() {
+        [] => String::from("none"),
+        all => format!(
+            "min {:.1} ms, median {:.1} ms, max {:.1} ms",
+            ms(all[0]),
+            ms(all[all.len() / 2]),
+            ms(all[all.len() - 1])
+        ),
+    }
+}
+
+/// #182's acceptance at size (ADR-054, D7): a directory-format dump of
+/// random data, packed as tar and filled to exactly 1 GiB, made in one pod
+/// and copied to the runner's disk, is registered and loaded into a fresh
+/// two-container pod. The workspace's export is the same before and after
+/// and holds none of the dump; the restored rows and their checksum equal
+/// the source's; the database container has loopback only and no route.
+/// Prints what ADR-054's measurement table records.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_registered_dump_at_size() {
+    let image = data_image();
+    let host = Scratch::new("registered-big");
+    let memtotal = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().next().map(str::to_owned))
+        .unwrap_or_default();
+    println!("data acceptance: at size: host {memtotal}");
+    let marker = {
+        use std::hash::BuildHasher;
+        let r = std::collections::hash_map::RandomState::new().hash_one(0u8);
+        format!("t_{r:016x}")
+    };
+    let long = Limits {
+        wall_ms: BIG_WALL_MS,
+        output_bytes: 1 << 20,
+    };
+    let workspace = || workspace_with("README", b"the workspace of the at-size run\n".to_vec());
+
+    // The dump, made in a pod of its own.
+    let make = DbPod::start_with(&image, "big-make", &["db"], big_limits(), workspace());
+    let ok = |pod: &DbPod, script: &str, args: &[&str]| {
+        let (out, took) = timed(|| pod.sh_limited(script, args, long));
+        assert_eq!(out.status, ExitStatus::Code(0), "{script}: {}", shown(&out));
+        (String::from_utf8_lossy(&out.stdout).into_owned(), took)
+    };
+    let psql = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 \"$@\"";
+    ok(
+        &make,
+        psql,
+        &["--dbname=postgres", "-c", "CREATE DATABASE big"],
+    );
+    // gzip level 1: level 6 took 111 s on the dev host for the same rows.
+    let dump = "exec pg_dump -Fd -Z 1 -f \"$1\" --dbname=big";
+    let rows = |from: u64, to: u64| {
+        format!(
+            "INSERT INTO {marker} SELECT g, gen_random_bytes(1024) \
+             FROM generate_series({from}, {to}) g"
+        )
+    };
+    let create = format!("CREATE EXTENSION pgcrypto; CREATE TABLE {marker} (id int, v bytea)");
+    ok(&make, psql, &["--dbname=big", "-c", &create]);
+    ok(&make, psql, &["--dbname=big", "-c", &rows(1, SAMPLE_ROWS)]);
+    ok(&make, dump, &["/tmp/sample"]);
+    let (sample, _) = ok(
+        &make,
+        "tar -cf - -C /tmp/sample . | wc -c && rm -rf /tmp/sample",
+        &[],
+    );
+    let per_row = sample.trim().parse::<u64>().expect("a size") as f64 / SAMPLE_ROWS as f64;
+    let total = (AT_SIZE as f64 * 0.98 / per_row) as u64;
+    let (_, took) = ok(
+        &make,
+        psql,
+        &["--dbname=big", "-c", &rows(SAMPLE_ROWS + 1, total)],
+    );
+    println!(
+        "data acceptance: at size: {per_row:.1} bytes per row in the sample's dump; {total} \
+         random rows of 1,024 bytes ({} more in {})",
+        total - SAMPLE_ROWS,
+        secs(took)
+    );
+    let sum = format!(
+        "SELECT count(*) || ' ' || sum(('x' || left(md5(v), 15))::bit(60)::bigint) FROM {marker}"
+    );
+    let (source_sum, _) = ok(&make, psql, &["--dbname=big", "-c", &sum]);
+    let (_, took) = ok(&make, dump, &["/tmp/dumpdir"]);
+    println!(
+        "data acceptance: at size: pg_dump -Fd -Z 1 in {}",
+        secs(took)
+    );
+    let (found, _) = ok(&make, "grep -c \"$1\" /tmp/dumpdir/toc.dat", &[&marker]);
+    assert_ne!(found.trim(), "0", "the table name is not in toc.dat");
+    ok(
+        &make,
+        psql,
+        &["--dbname=postgres", "-c", "DROP DATABASE big"],
+    );
+    let (packed, took) = ok(
+        &make,
+        "tar -cf /tmp/dump.tar -C /tmp/dumpdir . && rm -rf /tmp/dumpdir && wc -c < /tmp/dump.tar",
+        &[],
+    );
+    let packed: u64 = packed.trim().parse().expect("a size");
+    println!(
+        "data acceptance: at size: tar of {packed} bytes in {}, filled with zero blocks to \
+         {AT_SIZE}",
+        secs(took)
+    );
+    assert!(
+        (AT_SIZE / 10 * 9..=AT_SIZE).contains(&packed),
+        "the tar is {packed} bytes, not just under {AT_SIZE}: the sample's estimate failed"
+    );
+    ok(
+        &make,
+        "exec truncate -s \"$1\" /tmp/dump.tar",
+        &[&AT_SIZE.to_string()],
+    );
+    // The floor of any transport into the pod's tmpfs, and the parts of
+    // the restore script before pg_restore, on the same bytes.
+    let (_, cat) = ok(
+        &make,
+        "cat /tmp/dump.tar > /tmp/copy.tar && rm /tmp/copy.tar",
+        &[],
+    );
+    let (_, digest) = ok(&make, "sha256sum < /tmp/dump.tar", &[]);
+    let (_, extract) = ok(
+        &make,
+        "mkdir /tmp/x && tar -x -o -f /tmp/dump.tar -C /tmp/x && rm -rf /tmp/x",
+        &[],
+    );
+    let big = make.take_out(
+        "/tmp/dump.tar",
+        &host.path("big"),
+        DumpFormat::DirectoryTar,
+        BIG_TRANSFER_MS,
+    );
+    assert_eq!(big.bytes, AT_SIZE);
+    make.sandbox.destroy(&make.id).expect("destroy");
+
+    // The load, into a fresh pod of two containers.
+    let pod = DbPod::start_with(
+        &image,
+        "big-load",
+        &["app", "db"],
+        big_limits(),
+        workspace(),
+    );
+    let before = pod.sandbox.export(&pod.id).expect("export");
+    let timed_pod = Timed::new(&pod.sandbox);
+    let mut config = pod.registered("b", vec![big.clone()]);
+    config.limits = long;
+    let data = PostgresData::new(Arc::clone(&timed_pod), config).expect("config");
+    let from = timed_pod.logged();
+    let (snapshot, load) = timed(|| {
+        data.load(
+            &pod.id,
+            &SnapshotSource::new(String::from("registered:big")),
+        )
+        .unwrap_or_else(|e| panic!("load registered:big: {e}"))
+    });
+    let after = pod.sandbox.export(&pod.id).expect("export");
+    assert!(
+        after == before,
+        "the export changed: {} bytes, {} before",
+        after.len(),
+        before.len()
+    );
+    assert!(
+        !after.windows(marker.len()).any(|w| w == marker.as_bytes()),
+        "the dump's table name is in the export"
+    );
+    assert!(pod.seed_files().is_empty(), "{}", pod.seed_files());
+
+    let appends = timed_pod.times(from, "append");
+    let prepare = timed_pod.times(from, "prepare");
+    let restore = timed_pod.times(from, "restore");
+    let template = timed_pod.times(from, "make template");
+    let others: u64 = timed_pod.times(from, "other").iter().sum::<u64>()
+        + timed_pod.times(from, "create").iter().sum::<u64>();
+    assert_eq!(
+        appends.len() as u64,
+        AT_SIZE.div_ceil(98_301),
+        "one append per chunk"
+    );
+    assert_eq!(appends.len(), 10_924);
+    let append_sum: u64 = appends.iter().sum();
+    let transport_micros = load.as_micros() as u64
+        - restore.iter().sum::<u64>()
+        - template.iter().sum::<u64>()
+        - others;
+    println!(
+        "data acceptance: at size: {} bytes in {} chunks; load {}: transport {:.3} s (prepare \
+         {:.1} ms, appends {:.3} s: {}, {:.2} MB/s over the appends), restore {:.3} s (checks, \
+         extraction and pg_restore), make template {:.3} s, version and create {:.3} s",
+        big.bytes,
+        appends.len(),
+        secs(load),
+        transport_micros as f64 / 1e6,
+        prepare.iter().sum::<u64>() as f64 / 1e3,
+        append_sum as f64 / 1e6,
+        spread(appends.clone()),
+        big.bytes as f64 / append_sum.max(1) as f64,
+        restore.iter().sum::<u64>() as f64 / 1e6,
+        template.iter().sum::<u64>() as f64 / 1e6,
+        others as f64 / 1e6,
+    );
+    println!(
+        "data acceptance: at size: on the same {} bytes in the pod: cat from /tmp to /tmp {}, \
+         sha256sum {}, tar extraction and removal {}",
+        big.bytes,
+        secs(cat),
+        secs(digest),
+        secs(extract)
+    );
+    let (copy, copied) = timed(|| {
+        data.copy(&snapshot, &RunId::new(String::from("bug-1")))
+            .unwrap_or_else(|e| panic!("copy: {e}"))
+    });
+    let restored = pod.query(copy.as_str(), &sum);
+    assert_eq!(restored, source_sum, "rows or checksum differ");
+    let size = pod.query(
+        "postgres",
+        &format!("SELECT pg_database_size('{}')", snapshot.as_str()),
+    );
+    let df = pod.query_sh("df -k /tmp | tail -n 1", &[]);
+    println!(
+        "data acceptance: at size: copy {}; {} rows, checksum equal; pg_database_size {} bytes; \
+         /tmp of db (1 KiB blocks): {}",
+        secs(copied),
+        source_sum.split(' ').next().unwrap_or_default(),
+        size.trim(),
+        df.trim()
+    );
+
+    // No way out of the pod (ADR-054, D6).
+    let dev = pod.query_sh("cat /proc/net/dev", &[]);
+    let interfaces: Vec<&str> = dev
+        .lines()
+        .skip(2)
+        .filter_map(|l| l.split(':').next())
+        .map(str::trim)
+        .collect();
+    assert_eq!(interfaces, ["lo"], "{dev}");
+    let route = pod.query_sh("cat /proc/net/route", &[]);
+    assert_eq!(route.lines().count(), 1, "a route: {route}");
+    let (out, took) = timed(|| pod.sh("exec bash -c 'exec 3<>/dev/tcp/192.0.2.1/443'", &[]));
+    assert_ne!(out.status, ExitStatus::Code(0), "{}", shown(&out));
+    assert!(took < Duration::from_secs(2), "the connect took {took:?}");
+    println!(
+        "data acceptance: at size: interfaces {interfaces:?}, no route, a connect out failed in \
+         {} ({})",
+        secs(took),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let slowest = timed_pod.slowest_micros.load(Ordering::SeqCst);
+    println!(
+        "data acceptance: at size: slowest exec {:.3} s; transfer_ms {BIG_TRANSFER_MS}, wall_ms \
+         {BIG_WALL_MS}",
+        slowest as f64 / 1e6
+    );
+    data.remove_copy(&copy).expect("remove_copy");
     pod.sandbox.destroy(&pod.id).expect("destroy");
 }

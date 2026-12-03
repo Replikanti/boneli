@@ -63,6 +63,7 @@ version = "0.0.0"
 dependencies = [
  "boneli-app",
  "boneli-domain",
+ "boneli-https",
  "boneli-sigstore",
 ]
 

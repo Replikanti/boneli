@@ -1201,6 +1201,11 @@ impl contract::data::Probe<MemoryDataSnapshot> for RowProbe {
     fn exists(&self, adapter: &MemoryDataSnapshot, copy: &DatabaseCopy) -> Result<bool, String> {
         Ok(adapter.rows(copy).is_ok())
     }
+
+    /// The in-memory adapter has no sandbox and writes no workspace.
+    fn workspace(&self, _: &MemoryDataSnapshot, _: &SandboxId) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[test]
@@ -1226,6 +1231,13 @@ fn data_probe_must_see_a_live_copy() {
         }
         fn exists(&self, _: &MemoryDataSnapshot, _: &DatabaseCopy) -> Result<bool, String> {
             Ok(false)
+        }
+        fn workspace(
+            &self,
+            adapter: &MemoryDataSnapshot,
+            id: &SandboxId,
+        ) -> Result<Vec<u8>, String> {
+            RowProbe.workspace(adapter, id)
         }
     }
     assert_fixture(
