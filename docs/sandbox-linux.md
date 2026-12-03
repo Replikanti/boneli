@@ -215,7 +215,9 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   runs through it as `/run/boneli/shim [--forward <broker>=<port>]...
   -- <program> [<arg>...]`; it exits 125 for its own failure (not PID 1
   of the exec, a missing broker socket, a mount that is not the pod's, too
-  few descriptors), with a line on stderr that starts `boneli-shim: `
+  few descriptors, a forwarded port taken on `127.0.0.1` or `[::1]`, and on
+  kernels whose Landlock lacks ABI 3 (Linux 6.1, 6.2) a descriptor that is
+  a file or directory or a writable mount outside the pod's memory), with a line on stderr that starts `boneli-shim: `
   (ADR-050 D5 to D7).
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds

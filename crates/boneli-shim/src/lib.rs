@@ -12,14 +12,17 @@
 //! 2. reads its [`args`];
 //! 3. checks that each forwarded broker's socket is a socket ([`brokers`]);
 //! 4. checks the descriptor budget ([`limits`]);
-//! 5. checks the mounts its domain's write rules name ([`mounts`]);
-//! 6. binds a listener on `127.0.0.1:<port>` per forward ([`relay`]);
-//! 7. puts itself in its file-system Landlock domain ([`domain`]);
-//! 8. starts the program with a clean signal state;
-//! 9. runs one single-threaded `poll` loop that reaps every process of the
-//!    namespace, hands signals on to the program and relays the forwards,
-//!    and exits with the program's status ([`status`]) as soon as the
-//!    program ends; the kernel then ends the rest of the namespace.
+//! 5. below Landlock ABI 3, where its domain cannot refuse `truncate`,
+//!    checks that it holds no file a magic link could empty ([`fds`]);
+//! 6. checks the mounts its domain's write rules name ([`mounts`]);
+//! 7. binds listeners on `127.0.0.1:<port>` and `[::1]:<port>` per forward
+//!    ([`relay`]);
+//! 8. puts itself in its file-system Landlock domain ([`domain`]);
+//! 9. starts the program with a clean signal state;
+//! 10. runs one single-threaded `poll` loop that reaps every process of the
+//!     namespace, hands signals on to the program and relays the forwards,
+//!     and exits with the program's status ([`status`]) as soon as the
+//!     program ends; the kernel then ends the rest of the namespace.
 //!
 //! Diagnostics, prefixed `boneli-shim: `, go to stderr only before the
 //! program starts and on the shim's own fatal exit; while the program runs
@@ -29,6 +32,7 @@
 pub mod args;
 pub mod brokers;
 pub mod domain;
+pub mod fds;
 pub mod limits;
 pub mod mounts;
 pub mod relay;
@@ -37,10 +41,10 @@ pub mod status;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use boneli_app::BROKER_DIR;
 use boneli_sys::init::{FORWARDED, Init, NotInit, Program};
 use boneli_sys::{Abi, Error};
 
@@ -50,6 +54,9 @@ use crate::status::SHIM_FAILED;
 
 /// The prefix of every line the shim writes.
 pub const PREFIX: &str = "boneli-shim: ";
+
+/// The first Landlock ABI that handles `truncate`.
+pub const TRUNCATE_ABI: u32 = 3;
 
 /// The error a program gets when the pod's process limit stopped its fork.
 const EAGAIN: i32 = 11;
@@ -93,11 +100,40 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
     if let Err(e) = soft.and_then(|soft| limits::check(forwards.len(), soft)) {
         return failed(e);
     }
+    let abi = match Abi::current() {
+        Ok(abi) => abi,
+        Err(e) => return failed(format!("the Landlock domain cannot be built: {e}")),
+    };
+    let truncate_handled = abi.version() >= TRUNCATE_ABI;
+    if !truncate_handled {
+        let held = fds::held(init.as_fd().as_raw_fd())
+            .map_err(|e| format!("/proc/self/fd cannot be read: {e}"))
+            .and_then(|held| fds::check(&held).map_err(|e| e.to_string()));
+        if let Err(e) = held {
+            return failed(e);
+        }
+    }
     let layout = match std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| mounts::MountError(format!("/proc/self/mountinfo cannot be read: {e}")))
         .and_then(|text| mounts::parse(&text))
-        .and_then(|entries| mounts::check(&entries))
-    {
+        .and_then(|entries| {
+            let dev = |path: &str| {
+                std::fs::metadata(path)
+                    .ok()
+                    .map(|m| mounts::split_dev(m.dev()))
+            };
+            let proc_self = std::fs::read_link("/proc/self")
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            mounts::check(
+                &entries,
+                &mounts::Seen {
+                    dev: &dev,
+                    proc_self,
+                    truncate_handled,
+                },
+            )
+        }) {
         Ok(layout) => layout,
         Err(e) => return failed(format!("the mounts do not allow the shim's domain: {e}")),
     };
@@ -105,11 +141,7 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
         Ok(relay) => relay,
         Err(e) => return failed(e),
     };
-    let applied = Abi::current().and_then(|abi| {
-        let broker_dir = Path::new(BROKER_DIR).is_dir();
-        domain::apply(abi, &domain::rules(abi, layout, broker_dir))
-    });
-    if let Err(e) = applied {
+    if let Err(e) = domain::apply(abi, &domain::rules_in(abi, layout, Path::new("/"))) {
         return failed(format!("the Landlock domain cannot be applied: {e}"));
     }
     let program = match Program::new(&args.program, &args.args, &env) {

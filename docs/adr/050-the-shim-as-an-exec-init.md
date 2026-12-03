@@ -169,18 +169,45 @@ starts the program:
 | beneath `/run/boneli`, at ABI 9 and above and where it exists | `RESOLVE_UNIX` |
 
 Before it builds the domain the shim reads `/proc/self/mountinfo` and
-exits 125 unless `/tmp` and `/dev/shm` are read-write tmpfs mount points,
-`/dev` a tmpfs, `/proc` a procfs and `/workspace` absent or a read-write
-tmpfs, so a write rule only names the pod's memory (ADR-042 D4) or its own
-procfs.
+exits 125 unless the write rules would name the pod's own mounts as the
+adapter makes them (ADR-042 D4): `/tmp` and `/dev/shm` read-write tmpfs,
+`/dev` a tmpfs, `/workspace` absent or a read-write tmpfs, each a whole
+file system (mountinfo root `/`, not a bind of a directory) on a device of
+its own, and `/proc` the procfs of the shim's own PID namespace
+(`/proc/self` is `1`). Each point is judged by the mount `stat` sees there,
+the one the rule tags, so a mount placed beneath the top one
+(`MOVE_MOUNT_BENEATH`), listed last, is refused rather than judged in its
+place. A writable mount beneath a write rule's directory must be one of
+those or the pod's `devpts` at `/dev/pts`. Not told apart: a host tmpfs
+bound whole (root `/`) at one of the points; the adapter binds none, and
+no process of the exec can mount.
+
+**Below Landlock ABI 3** (Linux 6.1 and 6.2, the floor of ADR-044) the
+domain does not handle `TRUNCATE`, so `truncate(2)` of a file outside the
+rules, through a magic link or in a writable mount, would pass it. There
+the shim refuses to start (125) unless two more things hold, which the
+adapter's pods meet:
+
+- every descriptor it holds before it opens its own is a pipe, a socket
+  or a character device (the adapter hands an exec three pipes): the
+  program gets only those three, and the shim's own are reachable at
+  `/proc/1/fd`; `truncate` changes none of these kinds;
+- no writable mount exists outside the pod's memory, `/proc` and
+  `/dev/pts`.
+
+From ABI 3 both are the domain's: the same cases get `EACCES`
+(`a_read_only_descriptor_cannot_be_reopened`,
+`writes_outside_the_pods_tmpfs_are_refused`, whose expected result
+depends on the host's ABI; the floor leg records the ABI 2 side).
 
 - **What it adds** for the agent's whole tree: a file outside the
-  container's tree cannot be opened for read or write through a magic link
-  (`/proc/<pid>/fd/<n>`, `/proc/<pid>/exe`), because Landlock checks the
-  opened file's own path, which no rule covers; so a descriptor handed in
-  read-only cannot be reopened writable (the reopen class of
-  CVE-2019-5736, for content), and a writable mount outside the list
-  (which ADR-042 D4 forbids) is not writable.
+  container's tree cannot be opened for read or write, or truncated,
+  through a magic link (`/proc/<pid>/fd/<n>`, `/proc/<pid>/exe`), because
+  Landlock checks the opened file's own path, which no rule covers; so a
+  descriptor handed in read-only cannot be reopened writable or emptied
+  (the reopen class of CVE-2019-5736, for content), and a writable mount
+  outside the list (which ADR-042 D4 forbids) is not writable. Below ABI 3
+  the shim refuses those conditions up front instead, as above.
 - **What it refuses of a pod today**: nothing; every writable place of a
   pod is in the write list.
 - **No network right and no scope**: the agent's work is TCP and UDP to
@@ -196,10 +223,15 @@ procfs.
 
 ### D6. The relay (part 2)
 
-One single-threaded `poll` loop: per forward one non-blocking listener on
-`127.0.0.1:<port>` (IPv4 only; ports 1024 to 65535, a lower one needs
-`CAP_NET_BIND_SERVICE`, ADR-007 D9), each connection relayed to the
-broker's socket through `connect_unix`.
+One single-threaded `poll` loop: per forward non-blocking listeners on
+`127.0.0.1:<port>` and, where the pod's loopback has `::1` (a pod's does
+unless the kernel has IPv6 off), on `[::1]:<port>` (ports 1024 to 65535,
+a lower one needs `CAP_NET_BIND_SERVICE`, ADR-007 D9), each connection
+relayed to the broker's socket through `connect_unix`. Both addresses,
+because the pod resolves `localhost` to both (ADR-042) and a client tries
+`::1` first: with an IPv4 listener only, a service of the pod on
+`[::1]:<port>` would take those clients. A port taken on either address
+is the shim's failure (125).
 
 - **At most 64 connections per forward**: the egress proxy's
   `max_connections` (ADR-006 D9: npm's 15 sockets per origin × 2 origins
@@ -218,13 +250,20 @@ broker's socket through `connect_unix`.
   rounds per loop pass, so a busy one cannot hold up the others and the
   signals; the listener is not polled while its forward holds 64
   connections, and a refused or busy broker (full backlog) closes the
-  client at once.- **One task**: a thread per connection, as the egress relay has
+  client at once.
+- **An `accept` that fails** for another reason than an empty backlog
+  (`EMFILE`: a process of the exec may lower the shim's soft limit;
+  `ENFILE`, `ENOMEM`) leaves the client in the backlog and the listener
+  readable; the forward's listeners rest for 100 ms or until a connection
+  of the relay closes and frees descriptors, so the loop wakes at most
+  about twenty times a second for it instead of spinning.
+- **One task**: a thread per connection, as the egress relay has
   (ADR-006 D7), would be 1 + 2 × 64 × N tasks of the pod's `pids.max` at
   the cap (257 for N = 2); the loop is one task whatever the traffic.
-- **Descriptors**: `8 + 129 × N` must fit the soft "Max open files" (3
-  stdio, the `signalfd`, 4 transient, and per forward 1 listener and
-  2 × 64 connections); the usual soft limit of 1,024 admits N = 7 (911)
-  and refuses N = 8 (1,040).
+- **Descriptors**: `8 + 130 × N` must fit the soft "Max open files" (3
+  stdio, the `signalfd`, 4 transient, and per forward 2 listeners and
+  2 × 64 connections); the usual soft limit of 1,024 admits N = 7 (918)
+  and refuses N = 8 (1,048).
 - While the program runs the shim writes nothing to stdout or stderr,
   which are the program's.
 

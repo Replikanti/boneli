@@ -40,12 +40,12 @@ fn connect(addr: &str) -> String {
     }
 }
 
-/// Sends `request` to `port` on 127.0.0.1, half-closes and reads to the
-/// end; retries a refused connect until [`crate::support::HANG`].
-fn round_trip(port: &str, request: &[u8]) -> String {
+/// Sends `request` to `addr`, half-closes and reads to the end; retries a
+/// refused connect until [`crate::support::HANG`].
+fn round_trip(addr: &str, request: &[u8]) -> String {
     let deadline = Instant::now() + crate::support::HANG;
     let mut s = loop {
-        match TcpStream::connect(format!("127.0.0.1:{port}")) {
+        match TcpStream::connect(addr) {
             Ok(s) => break s,
             Err(e) if Instant::now() < deadline => {
                 let _ = e;
@@ -91,22 +91,36 @@ fn listening() -> String {
 pub fn main(action: &str) {
     match action {
         // A round trip through PORT.
-        "relay" => say("reply", round_trip(&var("PORT"), b"ping")),
+        "relay" => say(
+            "reply",
+            round_trip(&format!("127.0.0.1:{}", var("PORT")), b"ping"),
+        ),
         // What loopback reaches under the shim (ADR-050, D6).
         "loopback" => {
             let port = var("PORT");
             let dead = var("DEAD");
             let _ = writeln!(std::io::stderr(), "probe: own stderr");
-            say("reply", round_trip(&port, b"ping"));
-            say("v6", connect(&format!("[::1]:{port}")));
+            say("reply", round_trip(&format!("127.0.0.1:{port}"), b"ping"));
             say("unforwarded", connect("127.0.0.1:1999"));
             // The dead broker's client sees the end of the stream at once.
-            say("dead", round_trip(&dead, b""));
+            say("dead", round_trip(&format!("127.0.0.1:{dead}"), b""));
             // A reset: the broker greets, the client closes unread.
             let s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
             let mut one = [0u8; 1];
             let _ = s.peek(&mut one);
             drop(s);
+            // `localhost:<port>` tries ::1 first where loopback has it: the
+            // shim listens there too, so it reaches the broker as well.
+            let lo6 = std::fs::read_to_string("/proc/net/if_inet6")
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.starts_with("00000000000000000000000000000001 "));
+            say("lo6", if lo6 { "yes" } else { "no" });
+            if lo6 {
+                say("v6", round_trip(&format!("[::1]:{port}"), b"ping6"));
+            } else {
+                say("v6", connect(&format!("[::1]:{port}")));
+            }
             say("listening", listening());
             for target in var("UNREACHABLE").split(',').filter(|t| !t.is_empty()) {
                 say(&format!("to {target}"), connect(target));

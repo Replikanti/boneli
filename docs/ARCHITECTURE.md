@@ -74,7 +74,7 @@ Target state: during the agent phase the only way out is through the gateway to 
 
 **The host is checked before every pod.** The runner refuses a host that lacks what the runtime needs, whose cgroup2 mount has lost `nsdelegate`, where a sandbox could make the kernel load a tc classifier or binfmt handler module, whose runner user has supplementary groups, or that registers a binfmt_misc interpreter with `F` a sandbox could change; the last three have explicit overrides, which are reported (ADR-042 D9, operator guide `docs/sandbox-linux.md`).
 
-**Sockets instead of a network.** Only the brokers' Unix sockets are bind-mounted into the sandbox, and `boneli-shim` exposes them on loopback: PID 1 of the agent's exec, it reaps orphans, forwards signals, exits with the program's status and relays each `127.0.0.1:<port>` to its broker's socket in one single-threaded loop (64 connections per forward, 16 KiB per direction). It is a static musl binary, mounted read-only into every container of a pod (ADR-050). The run's identity is the socket path, not a token that could be stolen.
+**Sockets instead of a network.** Only the brokers' Unix sockets are bind-mounted into the sandbox, and `boneli-shim` exposes them on loopback: PID 1 of the agent's exec, it reaps orphans, forwards signals, exits with the program's status and relays each `127.0.0.1:<port>` and `[::1]:<port>` to its broker's socket in one single-threaded loop (64 connections per forward, 16 KiB per direction). It is a static musl binary, mounted read-only into every container of a pod (ADR-050). The run's identity is the socket path, not a token that could be stolen.
 
 **Three phases, three sandboxes:**
 

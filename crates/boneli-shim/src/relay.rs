@@ -1,5 +1,7 @@
-//! The relay (ADR-050, D6): per forward a listener on `127.0.0.1:<port>`,
-//! each accepted connection relayed to the broker's Unix socket, all in one
+//! The relay (ADR-050, D6): per forward a listener on `127.0.0.1:<port>`
+//! and, where the pod's loopback has IPv6, one on `[::1]:<port>`, so a
+//! client of `localhost:<port>` reaches the broker whichever address it
+//! tries first; each accepted connection relayed to the broker's Unix socket, all in one
 //! single-threaded `poll` loop, so the shim is one task of the pod's
 //! `pids.max` whatever the traffic.
 //!
@@ -15,6 +17,11 @@
 //!   `shutdown(Write)`. A connection closes when both directions have
 //!   ended, or at once on any read or write error or reset, and a client
 //!   whose broker refuses or has a full backlog is closed at once.
+//! - A forward whose `accept` fails for a reason other than an empty
+//!   backlog (`EMFILE`, `ENFILE`, `ENOMEM`, ...) stops polling its
+//!   listeners for [`PAUSE`], or until a connection of the relay closes and
+//!   frees descriptors, so a client that cannot be taken does not keep the
+//!   loop spinning.
 //! - No timeout of its own: the broker owns idle and request timeouts
 //!   (ADR-006 D7, D9), and the shim follows its close.
 //! - A socket is polled only for what the relay waits for on it. A socket
@@ -25,11 +32,11 @@
 //! The relay writes nothing to stdout or stderr: both are the program's.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boneli_sys::init::{Events, PollFd, connect_unix, poll};
 
@@ -42,6 +49,14 @@ pub const BUFFER: usize = 16 * 1024;
 /// How often one connection is pumped in one step before the loop polls
 /// again, so a busy pair cannot hold up the others and the signals.
 const PUMP_ROUNDS: usize = 8;
+
+/// How long a forward's listeners rest after a failed `accept`: at most
+/// ten tries a second while nothing frees a descriptor; a closing
+/// connection ends the rest at once.
+pub const PAUSE: Duration = Duration::from_millis(100);
+
+/// `EADDRNOTAVAIL` and `EAFNOSUPPORT`: the pod's loopback has no `::1`.
+const NO_IPV6: [i32; 2] = [99, 97];
 
 /// The bytes on their way in one direction.
 struct Buffer {
@@ -240,18 +255,27 @@ impl Pair {
     }
 }
 
-/// One forward: its listener, its broker's socket and its connections.
+/// One forward: its listeners, its broker's socket and its connections.
 struct Forward {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     broker: PathBuf,
     pairs: Vec<Pair>,
+    /// Until when its listeners rest after a failed `accept`.
+    paused_until: Option<Instant>,
+}
+
+impl Forward {
+    /// Whether its listeners are polled now.
+    fn listening(&self, now: Instant) -> bool {
+        self.pairs.len() < MAX_CONNECTIONS && self.paused_until.is_none_or(|until| now >= until)
+    }
 }
 
 /// What a poll entry belongs to.
 #[derive(Clone, Copy)]
 enum Slot {
     Extra,
-    Listener(usize),
+    Listener(usize, usize),
     Pair(usize, usize),
 }
 
@@ -273,30 +297,59 @@ pub struct Relay {
     wakeups: u64,
     /// The most bytes one direction of one connection held.
     peak: usize,
+    /// An `accept` error to report in place of accepting (tests only).
+    /// How long a forward rests after a failed `accept`: [`PAUSE`].
+    pause: Duration,
+    #[cfg(test)]
+    accept_fault: Option<i32>,
 }
 
 impl Relay {
-    /// Binds a listener on `127.0.0.1:<port>` for each `(port, broker
-    /// socket)`.
+    /// Binds a listener on `127.0.0.1:<port>` and, where loopback has
+    /// `::1`, on `[::1]:<port>` for each `(port, broker socket)`. A port
+    /// taken on either address is an error: a service of the pod on
+    /// `[::1]:<port>` would otherwise take the clients of
+    /// `localhost:<port>` that try IPv6 first. Port 0 (tests) binds one
+    /// free port on both.
     pub fn bind(forwards: &[(u16, PathBuf)]) -> io::Result<Relay> {
         let mut listeners = Vec::new();
+        let mut ipv6 = true;
         for (port, broker) in forwards {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, *port))
+            let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, *port))
                 .map_err(|e| io::Error::new(e.kind(), format!("binding 127.0.0.1:{port}: {e}")))?;
-            listeners.push((listener, broker.clone()));
+            let port = v4.local_addr()?.port();
+            let mut both = vec![v4];
+            if ipv6 {
+                match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                    Ok(v6) => both.push(v6),
+                    Err(e) if e.raw_os_error().is_some_and(|n| NO_IPV6.contains(&n)) => {
+                        ipv6 = false;
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("binding [::1]:{port}: {e}"),
+                        ));
+                    }
+                }
+            }
+            listeners.push((both, broker.clone()));
         }
         Relay::new(listeners)
     }
 
-    /// A relay over bound listeners.
-    pub fn new(listeners: Vec<(TcpListener, PathBuf)>) -> io::Result<Relay> {
+    /// A relay over bound listeners, one or more per forward.
+    pub fn new(listeners: Vec<(Vec<TcpListener>, PathBuf)>) -> io::Result<Relay> {
         let mut forwards = Vec::new();
-        for (listener, broker) in listeners {
-            listener.set_nonblocking(true)?;
+        for (listeners, broker) in listeners {
+            for listener in &listeners {
+                listener.set_nonblocking(true)?;
+            }
             forwards.push(Forward {
-                listener,
+                listeners,
                 broker,
                 pairs: Vec::new(),
+                paused_until: None,
             });
         }
         Ok(Relay {
@@ -304,7 +357,36 @@ impl Relay {
             accepted: 0,
             wakeups: 0,
             peak: 0,
+            pause: PAUSE,
+            #[cfg(test)]
+            accept_fault: None,
         })
+    }
+
+    /// The ports and addresses listened on, per forward.
+    #[cfg(test)]
+    pub(crate) fn listening_on(&self) -> Vec<Vec<std::net::SocketAddr>> {
+        self.forwards
+            .iter()
+            .map(|f| {
+                f.listeners
+                    .iter()
+                    .filter_map(|l| l.local_addr().ok())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Makes every later `accept` fail with `errno` (`None`: accept again).
+    #[cfg(test)]
+    pub(crate) fn set_accept_fault(&mut self, errno: Option<i32>) {
+        self.accept_fault = errno;
+    }
+
+    /// Sets how long a forward rests after a failed `accept`.
+    #[cfg(test)]
+    pub(crate) fn set_pause(&mut self, pause: Duration) {
+        self.pause = pause;
     }
 
     /// The connections being relayed now.
@@ -340,6 +422,12 @@ impl Relay {
         extra: Option<BorrowedFd<'_>>,
         timeout: Option<Duration>,
     ) -> Result<Stepped, boneli_sys::Error> {
+        let start = Instant::now();
+        for forward in &mut self.forwards {
+            if forward.paused_until.is_some_and(|until| start >= until) {
+                forward.paused_until = None;
+            }
+        }
         let mut slots = Vec::new();
         let found: Vec<(Slot, Events)> = {
             let mut fds = Vec::new();
@@ -347,10 +435,20 @@ impl Relay {
                 fds.push(PollFd::new(fd, Events::READ));
                 slots.push(Slot::Extra);
             }
+            let now = start;
+            // A resting forward wakes the loop when its rest ends.
+            let mut wait = timeout;
             for (f, forward) in self.forwards.iter().enumerate() {
-                if forward.pairs.len() < MAX_CONNECTIONS {
-                    fds.push(PollFd::new(forward.listener.as_fd(), Events::READ));
-                    slots.push(Slot::Listener(f));
+                if forward.listening(now) {
+                    for (l, listener) in forward.listeners.iter().enumerate() {
+                        fds.push(PollFd::new(listener.as_fd(), Events::READ));
+                        slots.push(Slot::Listener(f, l));
+                    }
+                } else if forward.pairs.len() < MAX_CONNECTIONS
+                    && let Some(until) = forward.paused_until
+                {
+                    let left = until.saturating_duration_since(now);
+                    wait = Some(wait.map_or(left, |w| w.min(left)));
                 }
                 for (p, pair) in forward.pairs.iter().enumerate() {
                     let (client, broker) = pair.events();
@@ -364,7 +462,7 @@ impl Relay {
                     }
                 }
             }
-            let ready = poll(&mut fds, timeout)?;
+            let ready = poll(&mut fds, wait)?;
             self.wakeups += 1;
             if ready == 0 {
                 return Ok(Stepped {
@@ -387,7 +485,7 @@ impl Relay {
         for (slot, events) in found {
             match slot {
                 Slot::Extra => extra_ready = true,
-                Slot::Listener(f) => listeners.push(f),
+                Slot::Listener(f, l) => listeners.push((f, l)),
                 Slot::Pair(f, p) => {
                     let hung = events.contains(Events::HANGUP) || events.contains(Events::ERROR);
                     match touched.iter_mut().find(|(tf, tp, _)| (*tf, *tp) == (f, p)) {
@@ -411,28 +509,51 @@ impl Relay {
         }
         // Highest index first, so the indices still to remove stay valid.
         closing.sort_unstable();
+        if !closing.is_empty() {
+            // Descriptors are free again: every resting forward may try.
+            for forward in &mut self.forwards {
+                forward.paused_until = None;
+            }
+        }
         for (f, p) in closing.into_iter().rev() {
             self.forwards[f].pairs.swap_remove(p);
         }
-        for f in listeners {
-            self.accept(f);
+        for (f, l) in listeners {
+            self.accept(f, l);
         }
         Ok(Stepped { extra_ready, ready })
     }
 
-    /// Accepts on forward `f` until its backlog is empty or it is at its
-    /// cap; each client is connected to the broker at once, or closed.
-    fn accept(&mut self, f: usize) {
+    /// Accepts on listener `l` of forward `f` until its backlog is empty or
+    /// the forward is at its cap; each client is connected to the broker
+    /// at once, or closed.
+    fn accept(&mut self, f: usize, l: usize) {
+        #[cfg(test)]
+        let fault = self.accept_fault;
+        let pause = self.pause;
         let forward = &mut self.forwards[f];
-        while forward.pairs.len() < MAX_CONNECTIONS {
-            let client = match forward.listener.accept() {
+        while forward.pairs.len() < MAX_CONNECTIONS && forward.paused_until.is_none() {
+            #[cfg(test)]
+            let taken = match fault {
+                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                None => forward.listeners[l].accept(),
+            };
+            #[cfg(not(test))]
+            let taken = forward.listeners[l].accept();
+            let client = match taken {
                 Ok((client, _)) => client,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-                // WouldBlock: the backlog is empty. Anything else (EMFILE
-                // cannot happen within the descriptor budget) is left for
-                // the next turn.
-                Err(_) => return,
+                // The backlog is empty.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                // EMFILE (a process of the exec may lower the shim's
+                // limit), ENFILE, ENOMEM, ENOBUFS: the client stays in the
+                // backlog and the listener stays readable, so polling it
+                // again at once would spin. The forward rests.
+                Err(_) => {
+                    forward.paused_until = Some(Instant::now() + pause);
+                    return;
+                }
             };
             self.accepted += 1;
             if client.set_nonblocking(true).is_err() {

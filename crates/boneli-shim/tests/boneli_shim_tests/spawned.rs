@@ -1,7 +1,10 @@
 //! What the shim's domain adds (ADR-050, D5), on `boneli_sys::spawn`,
 //! which can build what a pod never has: a host file as stdin and a
 //! writable bind. Each case runs the same program without the shim first,
-//! the positive control, which must succeed.
+//! the positive control, which must succeed. What the shim does depends on
+//! the host's Landlock ABI: from ABI 3 its domain refuses the calls
+//! (`truncate` included); below it, where `truncate` is not handled, the
+//! shim refuses to start (125) and the host file stays as it was.
 
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -27,10 +30,17 @@ fn inside(path: &str) -> InsidePath {
 struct Fixture {
     scratch: Scratch,
     data: PathBuf,
+    /// Whether `/data` is bound writable into the root.
+    with_data: bool,
+}
+
+/// Whether the host's Landlock handles `truncate` (ABI 3 and above).
+fn truncate_handled() -> bool {
+    boneli_sys::Abi::current().expect("Landlock").version() >= boneli_shim::TRUNCATE_ABI
 }
 
 impl Fixture {
-    fn new(tag: &str) -> Fixture {
+    fn new(tag: &str, with_data: bool) -> Fixture {
         let scratch = Scratch::new(tag);
         let layer = scratch.path("layer");
         for dir in ["usr", "proc", "dev", "tmp", "data", "etc"] {
@@ -52,7 +62,11 @@ impl Fixture {
         let data = scratch.path("data");
         fs::create_dir(&data).expect("data");
         scratch.shim("shim");
-        Fixture { scratch, data }
+        Fixture {
+            scratch,
+            data,
+            with_data,
+        }
     }
 
     fn root(&self) -> Root {
@@ -77,11 +91,6 @@ impl Fixture {
                 target: inside("/shim"),
                 writable: false,
             },
-            Mount::Bind {
-                source: self.data.clone(),
-                target: inside("/data"),
-                writable: true,
-            },
             Mount::Tmpfs {
                 target: inside("/tmp"),
                 size_bytes: 16 << 20,
@@ -96,6 +105,13 @@ impl Fixture {
                 shm_size_bytes: 4 << 20,
             },
         ]);
+        if self.with_data {
+            mounts.push(Mount::Bind {
+                source: self.data.clone(),
+                target: inside("/data"),
+                writable: true,
+            });
+        }
         Root {
             layers: vec![self.scratch.path("layer")],
             staging: self.scratch.path("staging"),
@@ -106,8 +122,8 @@ impl Fixture {
     }
 
     /// Runs `perl -e script` in the fixture, through the shim when `shim`,
-    /// with `stdin`; returns its status and stdout.
-    fn run(&self, shim: bool, script: &str, stdin: OwnedFd) -> (ExitStatus, String) {
+    /// with `stdin`; returns its status, stdout and stderr.
+    fn run(&self, shim: bool, script: &str, stdin: OwnedFd) -> (ExitStatus, String, String) {
         let cgroup = Cgroup::create(
             &parent(),
             &format!("bshim-spawned-{}-{}", std::process::id(), unique()),
@@ -170,12 +186,7 @@ impl Fixture {
         let End::Exited(status) = collected.end else {
             panic!("{:?}: {}", collected.end, text(&collected.stderr));
         };
-        assert!(
-            collected.stderr.is_empty(),
-            "stderr: {}",
-            text(&collected.stderr)
-        );
-        (status, text(&collected.stdout))
+        (status, text(&collected.stdout), text(&collected.stderr))
     }
 }
 
@@ -185,59 +196,89 @@ fn unique() -> u32 {
     N.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Opens `path` through stdin's magic link for reading, then for reading
-/// and writing (and writes `changed` there), and prints the errno of each.
+/// Opens stdin's magic link for reading, then for reading and writing
+/// (and writes `changed` there), then truncates the file to 3 bytes
+/// through it, and prints the errno of each.
 const REOPEN: &str = r#"
 if (open(my $r, "<", "/proc/self/fd/0")) { print "read=ok\n" } else { print "read=", $!+0, "\n" }
 if (open(my $w, "+<", "/proc/self/fd/0")) { print $w "changed"; close $w; print "write=ok\n" } else { print "write=", $!+0, "\n" }
+if (truncate("/proc/self/fd/0", 3)) { print "truncate=ok\n" } else { print "truncate=", $!+0, "\n" }
 "#;
 
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, Landlock"]
 fn a_read_only_descriptor_cannot_be_reopened() {
     let _runs = shared();
-    let fixture = Fixture::new("reopen");
+    let fixture = Fixture::new("reopen", false);
     let file = fixture.scratch.path("handed-in");
     let stdin = || -> OwnedFd {
         fs::write(&file, "original").expect("the host file");
         fs::File::open(&file).expect("open read-only").into()
     };
-    // Without the shim ADR-047's domain handles no read or write, so the
-    // read-only descriptor reopens writable and the host file changes.
-    let (status, out) = fixture.run(false, REOPEN, stdin());
-    assert_eq!(status, ExitStatus::Exited(0));
-    assert_eq!(out, "read=ok\nwrite=ok\n");
-    assert_eq!(
-        fs::read_to_string(&file).expect("read"),
-        "changedl",
-        "{out}"
-    );
-    // Under the shim no rule covers the host file's path: EACCES both ways.
-    let (status, out) = fixture.run(true, REOPEN, stdin());
-    assert_eq!(status, ExitStatus::Exited(0));
-    assert_eq!(out, "read=13\nwrite=13\n");
+    // Without the shim ADR-047's domain handles no read, write or
+    // truncate, so the read-only descriptor reopens writable and the host
+    // file changes.
+    let (status, out, err) = fixture.run(false, REOPEN, stdin());
+    assert_eq!(status, ExitStatus::Exited(0), "{err}");
+    assert_eq!(out, "read=ok\nwrite=ok\ntruncate=ok\n");
+    assert_eq!(fs::read_to_string(&file).expect("read"), "cha", "{out}");
+    let (status, out, err) = fixture.run(true, REOPEN, stdin());
+    if truncate_handled() {
+        // Under the shim no rule covers the host file's path: EACCES for
+        // all three.
+        assert_eq!(status, ExitStatus::Exited(0), "{err}");
+        assert_eq!(out, "read=13\nwrite=13\ntruncate=13\n");
+        assert!(err.is_empty(), "{err}");
+    } else {
+        // Below ABI 3 the domain would let truncate through: the shim
+        // refuses a regular file on a descriptor before the program runs.
+        assert_eq!(status, ExitStatus::Exited(125), "{out}{err}");
+        assert_eq!(out, "");
+        assert!(
+            err.starts_with("boneli-shim: descriptor 0 is a regular file; below Landlock ABI 3"),
+            "{err}"
+        );
+    }
     assert_eq!(fs::read_to_string(&file).expect("read"), "original");
 }
 
-/// Creates a file in each place and prints the errno or `ok`.
+/// Creates a file in each place, then truncates `/data/keep`, and prints
+/// the errno or `ok` of each.
 const WRITES: &str = r#"
 for my $p ("/data/f", "/tmp/f", "/dev/shm/f") {
   if (open(my $f, ">", $p)) { print "$p=ok\n" } else { print "$p=", $!+0, "\n" }
 }
+if (truncate("/data/keep", 0)) { print "truncate=ok\n" } else { print "truncate=", $!+0, "\n" }
 "#;
 
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, Landlock"]
 fn writes_outside_the_pods_tmpfs_are_refused() {
     let _runs = shared();
-    let fixture = Fixture::new("writes");
+    let fixture = Fixture::new("writes", true);
+    let keep = fixture.data.join("keep");
     let null = || -> OwnedFd { fs::File::open("/dev/null").expect("/dev/null").into() };
-    let (status, out) = fixture.run(false, WRITES, null());
-    assert_eq!(status, ExitStatus::Exited(0));
-    assert_eq!(out, "/data/f=ok\n/tmp/f=ok\n/dev/shm/f=ok\n");
+    fs::write(&keep, "keepme").expect("the kept file");
+    let (status, out, err) = fixture.run(false, WRITES, null());
+    assert_eq!(status, ExitStatus::Exited(0), "{err}");
+    assert_eq!(out, "/data/f=ok\n/tmp/f=ok\n/dev/shm/f=ok\ntruncate=ok\n");
+    assert_eq!(fs::read_to_string(&keep).expect("read"), "");
     fs::remove_file(fixture.data.join("f")).expect("the control's file");
-    let (status, out) = fixture.run(true, WRITES, null());
-    assert_eq!(status, ExitStatus::Exited(0));
-    assert_eq!(out, "/data/f=13\n/tmp/f=ok\n/dev/shm/f=ok\n");
+    fs::write(&keep, "keepme").expect("the kept file");
+    let (status, out, err) = fixture.run(true, WRITES, null());
+    if truncate_handled() {
+        assert_eq!(status, ExitStatus::Exited(0), "{err}");
+        assert_eq!(out, "/data/f=13\n/tmp/f=ok\n/dev/shm/f=ok\ntruncate=13\n");
+        assert!(err.is_empty(), "{err}");
+    } else {
+        assert_eq!(status, ExitStatus::Exited(125), "{out}{err}");
+        assert!(
+            err.starts_with(
+                "boneli-shim: the mounts do not allow the shim's domain: /data is a writable"
+            ),
+            "{err}"
+        );
+    }
     assert!(!fixture.data.join("f").exists());
+    assert_eq!(fs::read_to_string(&keep).expect("read"), "keepme");
 }

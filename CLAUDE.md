@@ -266,7 +266,9 @@ fails, naming the variable, when it is unset. CI builds the static musl
 binary on each `sandbox` leg and on the floor leg and runs the suite on
 it. The relay's tests (`relay::tests`) and the argument, exit-code,
 mountinfo, rule and descriptor tables are unit tests on real sockets and
-run in every `cargo test`.
+run in every `cargo test`. The two `spawned::` tests expect what the
+host's Landlock ABI gives: from ABI 3 the domain's `EACCES`, below it
+(the 6.1 floor) the shim's refusal to start.
 
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl

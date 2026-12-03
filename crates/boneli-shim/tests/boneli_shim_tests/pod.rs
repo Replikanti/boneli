@@ -146,19 +146,38 @@ fn brokers_through_loopback_and_nothing_else() {
     assert_eq!(out.status, ExitStatus::Code(0), "the program started");
 
     // The egress broker: the probe's round trip, then a client that
-    // closes on a greeting it never reads (a reset).
+    // closes on a greeting it never reads (a reset), then the round trip
+    // over ::1 where the pod's loopback has it, until the exec is over.
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended = std::sync::Arc::clone(&over);
     let served = std::thread::spawn(move || {
-        let (mut s, _) = egress.accept().expect("accept");
-        let mut buf = Vec::new();
-        s.read_to_end(&mut buf).expect("read");
-        s.write_all(b"pong:").expect("reply");
-        s.write_all(&buf).expect("reply");
-        drop(s);
+        let echo = |mut s: std::os::unix::net::UnixStream| {
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).expect("read");
+            s.write_all(b"pong:").expect("reply");
+            s.write_all(&buf).expect("reply");
+            buf
+        };
+        let (s, _) = egress.accept().expect("accept");
+        let mut requests = vec![echo(s)];
         let (mut s, _) = egress.accept().expect("accept the reset client");
         let _ = s.write_all(b"greeting");
         let mut rest = Vec::new();
         let _ = s.read_to_end(&mut rest);
-        buf
+        egress.set_nonblocking(true).expect("nonblocking");
+        while !ended.load(std::sync::atomic::Ordering::Relaxed) {
+            match egress.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).expect("blocking");
+                    requests.push(echo(s));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+        requests
     });
     let mut unreachable = vec![
         String::from("192.0.2.1:80"),
@@ -188,8 +207,7 @@ fn brokers_through_loopback_and_nothing_else() {
         Some("pong:ping"),
         "{got:?}"
     );
-    // [::1] has no listener; 1999 is not forwarded.
-    assert_ne!(got.get("v6").map(String::as_str), Some("ok"), "{got:?}");
+    // 1999 is not forwarded.
     assert_eq!(
         got.get("unforwarded").map(String::as_str),
         Some("111"),
@@ -197,9 +215,26 @@ fn brokers_through_loopback_and_nothing_else() {
     );
     // The dead broker refuses: its client sees the end at once.
     assert_eq!(got.get("dead").map(String::as_str), Some(""), "{got:?}");
+    // Where the pod's loopback has ::1 the shim listens there too, so
+    // `localhost:3128` reaches the broker by either address, and a service
+    // on [::1]:3128 could not take its clients.
+    let lo6 = got.get("lo6").map(String::as_str) == Some("yes");
+    if lo6 {
+        assert_eq!(
+            got.get("v6").map(String::as_str),
+            Some("pong:ping6"),
+            "{got:?}"
+        );
+    } else {
+        assert_ne!(got.get("v6").map(String::as_str), Some("ok"), "{got:?}");
+    }
     assert_eq!(
         got.get("listening").map(String::as_str),
-        Some("3128,3129"),
+        Some(if lo6 {
+            "3128,3128,3129,3129"
+        } else {
+            "3128,3129"
+        }),
         "{got:?}"
     );
     for target in &unreachable {
@@ -210,7 +245,13 @@ fn brokers_through_loopback_and_nothing_else() {
             "{target}: {errno:?}"
         );
     }
-    assert_eq!(served.join().expect("the broker"), b"ping");
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
+    let want: Vec<Vec<u8>> = if lo6 {
+        vec![b"ping".to_vec(), b"ping6".to_vec()]
+    } else {
+        vec![b"ping".to_vec()]
+    };
+    assert_eq!(served.join().expect("the broker"), want);
     // The other broker is in the container and saw nothing.
     assert!(
         !has_connection(&other),

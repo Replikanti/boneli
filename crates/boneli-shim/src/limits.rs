@@ -1,11 +1,11 @@
 //! The descriptor budget (ADR-050, D6): before it binds anything the shim
-//! checks that `8 + 129 × N` descriptors fit its soft "Max open files", so
+//! checks that `8 + 130 × N` descriptors fit its soft "Max open files", so
 //! the relay never meets `EMFILE` at its cap. The 8 are the three standard
 //! descriptors, the `signalfd` and four transient ones (the pipe that
 //! reports a failed `execve`, one file being read, one spare); each of the
-//! N forwards takes its listener and two sockets for each of its
+//! N forwards takes its two listeners (`127.0.0.1` and `[::1]`) and two sockets for each of its
 //! [`MAX_CONNECTIONS`]. The usual soft limit of 1,024 admits 7 forwards
-//! (911) and refuses 8 (1,040).
+//! (918) and refuses 8 (1,048).
 
 use std::fmt;
 
@@ -15,9 +15,9 @@ use crate::relay::MAX_CONNECTIONS;
 /// `signalfd` and 4 transient ones.
 pub const BASE: u64 = 8;
 
-/// What one forward holds at its cap: its listener and two sockets per
-/// connection.
-pub const PER_FORWARD: u64 = 1 + 2 * MAX_CONNECTIONS as u64;
+/// What one forward holds at its cap: its two listeners and two sockets
+/// per connection.
+pub const PER_FORWARD: u64 = 2 + 2 * MAX_CONNECTIONS as u64;
 
 /// The descriptors `forwards` forwards need at their cap.
 pub fn needed(forwards: usize) -> u64 {
@@ -112,10 +112,10 @@ Max locked memory         8388608              8388608              bytes     \n
 
     #[test]
     fn budget_arithmetic() {
-        assert_eq!(PER_FORWARD, 129);
+        assert_eq!(PER_FORWARD, 130);
         assert_eq!(needed(0), 8);
-        assert_eq!(needed(7), 911);
-        assert_eq!(needed(8), 1040);
+        assert_eq!(needed(7), 918);
+        assert_eq!(needed(8), 1048);
         let soft = soft_open_files(LIMITS).expect("readable");
         assert_eq!(soft, Soft::Limited(1024));
         assert_eq!(check(7, soft), Ok(()));
@@ -123,13 +123,13 @@ Max locked memory         8388608              8388608              bytes     \n
             check(8, soft),
             Err(BudgetError::TooMany {
                 forwards: 8,
-                needed: 1040,
+                needed: 1048,
                 soft: 1024
             })
         );
         // Both bounds inclusive.
-        assert_eq!(check(7, Soft::Limited(911)), Ok(()));
-        assert!(check(7, Soft::Limited(910)).is_err());
+        assert_eq!(check(7, Soft::Limited(918)), Ok(()));
+        assert!(check(7, Soft::Limited(917)).is_err());
         assert_eq!(check(0, Soft::Limited(8)), Ok(()));
         assert!(check(0, Soft::Limited(7)).is_err());
         let unlimited = LIMITS.replace(

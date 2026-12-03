@@ -48,12 +48,35 @@ pub fn report(line: &str) {
     let _ = writeln!(std::io::stderr(), "{REPORT}{line}");
 }
 
-/// The workspace root.
+/// Where [`BINARY_VAR`]'s value `p` points: an absolute path as it is,
+/// a relative one beneath the workspace root. Only a relative one needs
+/// the source tree, which the floor guest does not have.
+fn named_binary(p: &std::ffi::OsStr, root: impl FnOnce() -> PathBuf) -> PathBuf {
+    let p = Path::new(p);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    root().join(p)
+}
+
+/// The workspace root, from the source tree.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .expect("the workspace root")
+        .expect("the workspace root, for a relative BONELI_SHIM_BINARY")
+}
+
+#[test]
+fn an_absolute_binary_needs_no_source_tree() {
+    let absolute = named_binary("/w/target/release/boneli-shim".as_ref(), || {
+        panic!("the source tree was read for an absolute path")
+    });
+    assert_eq!(absolute, Path::new("/w/target/release/boneli-shim"));
+    let relative = named_binary("target/boneli-shim".as_ref(), || {
+        PathBuf::from("/root-of-tree")
+    });
+    assert_eq!(relative, Path::new("/root-of-tree/target/boneli-shim"));
 }
 
 /// The shim binary: [`BINARY_VAR`], else cargo's build of this crate's
@@ -63,7 +86,7 @@ pub fn shim_binary() -> PathBuf {
     BINARY
         .get_or_init(|| {
             let (path, from) = match std::env::var_os(BINARY_VAR) {
-                Some(p) if !p.is_empty() => (workspace_root().join(p), BINARY_VAR),
+                Some(p) if !p.is_empty() => (named_binary(&p, workspace_root), BINARY_VAR),
                 _ => (
                     PathBuf::from(env!("CARGO_BIN_EXE_boneli-shim")),
                     "CARGO_BIN_EXE_boneli-shim",

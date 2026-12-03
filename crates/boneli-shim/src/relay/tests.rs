@@ -40,7 +40,7 @@ fn setup(tag: &str, brokers: &[&str]) -> Setup {
     for name in brokers {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
         ports.push(listener.local_addr().expect("its address").port());
-        listeners.push((listener, dir.join(name)));
+        listeners.push((vec![listener], dir.join(name)));
     }
     let relay = Relay::new(listeners).expect("a relay");
     Setup { dir, relay, ports }
@@ -425,4 +425,127 @@ fn idle_is_quiet() {
         .expect("step");
     assert_eq!(stepped.ready, 0, "a half-closed connection is quiet");
     client.write_all(b"").expect("nothing");
+}
+
+/// `EMFILE`, the error a process of the exec can cause by lowering the
+/// shim's soft limit.
+const EMFILE: i32 = 24;
+
+#[test]
+fn a_failed_accept_rests_the_listener() {
+    let mut s = setup("rest", &["b.sock"]);
+    let listener = UnixListener::bind(s.socket("b.sock")).expect("bind");
+    let _client = s.connect(0);
+    s.relay.set_accept_fault(Some(EMFILE));
+    // The client stays in the backlog, so the listener stays readable.
+    // Resting, the loop wakes about twice per PAUSE (the failed accept,
+    // the end of the rest); polling the listener on would wake it on every
+    // step, thousands of times in the same stretch.
+    let before = s.relay.wakeups();
+    let rests = 5;
+    let start = Instant::now();
+    while start.elapsed() < PAUSE * rests {
+        s.relay
+            .step(None, Some(Duration::from_secs(10)))
+            .expect("step");
+    }
+    let steps = s.relay.wakeups() - before;
+    assert!(
+        steps <= 2 * u64::from(rests) + 2,
+        "{steps} steps in {:?}",
+        PAUSE * rests
+    );
+    assert_eq!(s.relay.accepted(), 0);
+    assert_eq!(s.relay.connections(), 0);
+    // Once accept works again, a rest's end takes the client.
+    s.relay.set_accept_fault(None);
+    s.until("the client is taken", |r| r.connections() == 1);
+    let (_broker, _) = listener.accept().expect("the broker sees it");
+}
+
+#[test]
+fn a_closing_connection_ends_the_rest() {
+    let mut s = setup("rearm", &["b.sock"]);
+    let listener = UnixListener::bind(s.socket("b.sock")).expect("bind");
+    // A rest longer than any test: only a close can end it.
+    s.relay.set_pause(HANG * 10);
+    let first = s.connect(0);
+    s.until("the first connection", |r| r.connections() == 1);
+    let (broker, _) = listener.accept().expect("accept the first");
+    s.relay.set_accept_fault(Some(EMFILE));
+    let _second = s.connect(0);
+    s.until("the forward rests", |r| {
+        r.forwards[0].paused_until.is_some()
+    });
+    s.relay.set_accept_fault(None);
+    for _ in 0..5 {
+        s.relay.step(None, Some(TICK)).expect("step");
+    }
+    assert_eq!(s.relay.accepted(), 1, "the rest holds while nothing closes");
+    // The first connection ends: its descriptors are free, the rest ends
+    // with it and the second client is taken on the next turns.
+    drop(first);
+    drop(broker);
+    s.until("the first closes", |r| {
+        r.accepted() == 2 || r.connections() == 0
+    });
+    assert_eq!(s.relay.forwards[0].paused_until, None);
+    s.until("the second is taken", |r| r.accepted() == 2);
+    let (_broker, _) = listener.accept().expect("the broker sees the second");
+}
+
+#[test]
+fn both_loopback_addresses_reach_the_broker() {
+    let dir = crate::test_dir("dual");
+    let socket = dir.join("b.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let mut relay = Relay::bind(&[(0, socket.clone())]).expect("a relay");
+    let addresses = relay.listening_on();
+    assert_eq!(addresses.len(), 1);
+    let ipv6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+    // One port on 127.0.0.1 and, where loopback has it, on ::1.
+    let port = addresses[0][0].port();
+    let want: Vec<std::net::SocketAddr> = if ipv6 {
+        vec![
+            (Ipv4Addr::LOCALHOST, port).into(),
+            (Ipv6Addr::LOCALHOST, port).into(),
+        ]
+    } else {
+        vec![(Ipv4Addr::LOCALHOST, port).into()]
+    };
+    assert_eq!(addresses[0], want);
+    let broker = echoing_broker(listener, want.len(), b"pong".to_vec());
+    for address in &want {
+        let mut client = TcpStream::connect(address).expect("connect");
+        client.write_all(b"ping").expect("send");
+        client.shutdown(Shutdown::Write).expect("half-close");
+        let deadline = Instant::now() + HANG;
+        client.set_nonblocking(true).expect("nonblocking");
+        let mut back = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline, "{address}: no reply");
+            relay.step(None, Some(TICK)).expect("step");
+            let mut buf = [0u8; 16];
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => back.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{address}: {e}"),
+            }
+        }
+        assert_eq!(back, b"pong", "{address}");
+    }
+    let got = broker.join().expect("the broker");
+    assert_eq!(got, vec![b"ping".to_vec(); want.len()]);
+    drop(relay);
+    // A port taken on ::1 is refused, not shared with the taker.
+    if ipv6 {
+        let taker = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind ::1");
+        let port = taker.local_addr().expect("address").port();
+        match Relay::bind(&[(port, socket.clone())]) {
+            Err(e) => assert!(e.to_string().contains("binding [::1]:"), "{e}"),
+            Ok(_) => panic!("a relay on a port taken on ::1"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

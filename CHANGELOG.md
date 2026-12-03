@@ -1294,17 +1294,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   PID 1 of an exec, `boneli-shim [--forward <broker>=<port>]... --
   <program> [<arg>...]`. It refuses to run unless it is PID 1 of its PID
   namespace with one thread, checks each broker's socket under
-  `/run/boneli`, the descriptor budget (`8 + 129 × N` within the soft
+  `/run/boneli`, the descriptor budget (`8 + 130 × N` within the soft
   open-file limit) and `/proc/self/mountinfo` (`/tmp` and `/dev/shm`
-  read-write tmpfs, `/dev` tmpfs, `/proc` procfs, `/workspace` absent or
-  a read-write tmpfs), binds `127.0.0.1:<port>` per forward, puts itself
+  read-write tmpfs, `/dev` tmpfs, `/workspace` absent or a read-write
+  tmpfs, each a whole file system of its own as `stat` sees it, `/proc` the
+  procfs of its own PID namespace, no other writable mount beneath them),
+  below Landlock ABI 3, where `truncate` is not handled, also that it
+  holds only pipes, sockets and character devices and that no writable
+  mount exists outside the pod's memory, binds `127.0.0.1:<port>` and
+  `[::1]:<port>` (where loopback has it) per forward, puts itself
   in a file-system-only Landlock domain (read and execute beneath `/`,
   every handled right beneath `/tmp`, `/dev`, `/proc` and `/workspace`,
   `RESOLVE_UNIX` beneath `/run/boneli` at ABI 9), starts the program with
   a clean signal state and only stdio, then reaps every child, forwards
   signals and relays connections to the brokers in one single-threaded
   `poll` loop (64 connections per forward, 16 KiB per direction,
-  half-close carried over, a refused or busy broker closes the client).
+  half-close carried over, a refused or busy broker closes the client, a
+  failed `accept` rests the forward's listeners for 100 ms or until a
+  connection closes).
   Exit codes: the program's, 128 + n for a signal, 125 for the shim's own
   failure, 126 and 127 for a program that cannot be executed or does not
   exist. CI builds it as a static musl binary on both `sandbox` legs and
