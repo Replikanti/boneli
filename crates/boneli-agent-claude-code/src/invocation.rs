@@ -462,9 +462,9 @@ pub enum EnvironmentProblem {
         /// The name.
         name: String,
     },
-    /// A name known to steer the claude process's runtime: `LD_*`,
-    /// `BUN_*`, `NODE_*`, `SSL_CERT_*`, `*_CA_*`, `GLIBC_TUNABLES`,
-    /// `BASH_ENV` or `ENV`, in any ASCII case.
+    /// A name of the runtime families: `LD_*`, `BUN_*`, `NODE_*`,
+    /// `SSL_CERT_*`, `*_CA_*`, `GLIBC_TUNABLES`, `BASH_ENV` or `ENV`, in
+    /// any ASCII case.
     Runtime {
         /// The name.
         name: String,
@@ -517,8 +517,7 @@ const PROXY_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_pr
 /// any ASCII case.
 const OWNED_PREFIXES: [&str; 2] = ["anthropic_", "claude_"];
 
-/// The prefixes of variables that steer the claude process's runtime,
-/// matched in any ASCII case: the dynamic loader (`LD_PRELOAD`), Bun
+/// The prefixes of the runtime families, matched in any ASCII case: the dynamic loader (`LD_PRELOAD`), Bun
 /// (`BUN_OPTIONS=--preload` runs a file inside claude before it reads its
 /// arguments), Node compatibility (`NODE_TLS_REJECT_UNAUTHORIZED`,
 /// `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`) and the TLS trust store
@@ -529,17 +528,17 @@ const RUNTIME_PREFIXES: [&str; 4] = ["ld_", "bun_", "node_", "ssl_cert_"];
 /// (`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), in any ASCII case.
 const RUNTIME_INFIX: &str = "_ca_";
 
-/// Single names that steer the runtime, in any ASCII case: glibc's
+/// The single names of the runtime families, in any ASCII case: glibc's
 /// tunables and the start files of a non-interactive bash and of `sh`.
 const RUNTIME_NAMES: [&str; 3] = ["glibc_tunables", "bash_env", "env"];
 
-/// The image environment the claude exec starts from (`PATH` and the
-/// like), checked: no name the adapter sets, no Anthropic or Claude
-/// variable, no proxy variable, no variable known to steer the runtime of
-/// the claude process ([`EnvironmentProblem::Runtime`]), each in any ASCII
-/// case; names of `[A-Za-z_][A-Za-z0-9_]*`, each once; no NUL in a value.
-/// A denylist: it keeps a careless image from undoing a switch by
-/// accident, and it is no proof against a hostile image (ADR-053, D5).
+/// The base environment the claude exec starts from (`PATH` and the
+/// like, as the composition root passes it), checked: no name the adapter
+/// sets, no Anthropic or Claude variable, no proxy variable, no name of
+/// the runtime families ([`EnvironmentProblem::Runtime`]), each in any
+/// ASCII case; names of `[A-Za-z_][A-Za-z0-9_]*`, each once; no NUL in a
+/// value. A denylist: every other name passes, including some that affect
+/// the claude process (ADR-053, D5, a known limit open until part 2).
 pub fn check_base_environment(entries: &[(String, String)]) -> Result<(), EnvironmentProblem> {
     let owned: BTreeSet<String> = owned_names();
     let mut seen = BTreeSet::new();

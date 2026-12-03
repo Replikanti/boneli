@@ -59,6 +59,9 @@ pub enum LineFault {
     AfterResult,
     /// The last line has no `\n`.
     Unterminated,
+    /// A line of the placeholders' type [`WITHHELD_TYPE`]: only the reader
+    /// writes such lines, so one from stdout is a forgery.
+    Placeholder,
 }
 
 /// The first line that broke a rule, 1-based.
@@ -84,6 +87,7 @@ impl fmt::Display for LineProblem {
             LineFault::SecondResult => f.write_str("a second result message"),
             LineFault::AfterResult => f.write_str("a line after the result message"),
             LineFault::Unterminated => f.write_str("the last line has no newline"),
+            LineFault::Placeholder => f.write_str("a line of the placeholder type"),
         }
     }
 }
@@ -249,12 +253,22 @@ pub struct Transcript {
     pub credential_seen: bool,
     /// The most values a stored line held.
     pub max_line_values: usize,
+    /// Lines stored as [`WITHHELD_LINE`] because they still held a
+    /// playbook text after redaction and serialization. They do not fail
+    /// the job; the adapter records the count.
+    pub playbook_lines_withheld: u64,
 }
 
-/// What is stored instead of a line that still holds the token after
-/// redaction and serialization.
+/// What is stored instead of a line that still holds the token, or a
+/// playbook text, after redaction and serialization.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const WITHHELD_LINE: &str = r#"{"type":"boneli_withheld","reason":"credential"}"#;
+
+/// The `type` of [`WITHHELD_LINE`]. A stdout line of this type is the
+/// line fault [`LineFault::Placeholder`], so the reader's own
+/// placeholders are the only lines of this type in a stored transcript.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+pub const WITHHELD_TYPE: &str = "boneli_withheld";
 
 /// Reads `stdout` line by line under `limits`, redacting each line with
 /// `redactor`. After the first broken line nothing more is stored, but
@@ -268,6 +282,7 @@ pub fn read_transcript(stdout: &[u8], limits: &Limits, redactor: &Redactor) -> T
         problem: None,
         credential_seen: redactor.contains_token(stdout),
         max_line_values: 0,
+        playbook_lines_withheld: 0,
     };
     let mut rest = stdout;
     let mut number: u64 = 0;
@@ -332,6 +347,9 @@ fn read_line(
         .get("type")
         .and_then(Value::as_str)
         .ok_or(LineFault::Type)?;
+    if kind == WITHHELD_TYPE {
+        return Err(LineFault::Placeholder);
+    }
     let is_result = kind == "result";
     if transcript.result.is_some() {
         return Err(if is_result {
@@ -347,8 +365,13 @@ fn read_line(
     let bytes = boneli_json::to_vec(&value).map_err(|e| LineFault::Json(e.kind()))?;
     // Fail closed: a token the walk cannot reach, such as one that is a
     // number lexeme, keeps the line out of the store.
+    // So does a playbook text that redaction made again from parts of
+    // another (ADR-053, D3).
     if redactor.contains_token(&bytes) {
         transcript.credential_seen = true;
+        transcript.lines.extend_from_slice(WITHHELD_LINE.as_bytes());
+    } else if redactor.contains_playbook_text(&bytes) {
+        transcript.playbook_lines_withheld += 1;
         transcript.lines.extend_from_slice(WITHHELD_LINE.as_bytes());
     } else {
         transcript.lines.extend_from_slice(&bytes);
@@ -597,6 +620,102 @@ mod tests {
             judgement.problem,
             Some(TranscriptProblem::Line(_))
         ));
+    }
+
+    #[test]
+    fn placeholder_line_from_stdout_is_a_line_fault() {
+        let placeholder: Value =
+            boneli_json::parse(WITHHELD_LINE.as_bytes(), &line_limits(1 << 20))
+                .expect("placeholder parses");
+        assert_eq!(
+            placeholder.get("type").and_then(Value::as_str),
+            Some(WITHHELD_TYPE)
+        );
+        let result = result_line("success", false, "0.75", "");
+        for forged in [
+            WITHHELD_LINE,
+            r#"{"type":"boneli_withheld","reason":"playbook"}"#,
+            r#"{"type":"boneli_withheld"}"#,
+        ] {
+            let transcript = read(&stream(&[INIT, forged, &result]));
+            assert_eq!(
+                transcript.problem,
+                Some(LineProblem {
+                    line: 2,
+                    fault: LineFault::Placeholder
+                }),
+                "{forged}"
+            );
+            let stored = String::from_utf8(transcript.lines.clone()).expect("UTF-8");
+            assert!(!stored.contains(WITHHELD_TYPE), "{stored}");
+            let judgement = judge(&transcript, CAP);
+            assert_eq!(judgement.charged_micro_usd, CAP);
+            assert!(!judgement.cost_known);
+            assert!(!transcript.credential_seen);
+        }
+    }
+
+    #[test]
+    fn playbook_text_rebuilt_by_redaction_is_withheld() {
+        use crate::invocation::tests::playbook;
+        // The triage task, which the fix system texts below are built
+        // around: the model writes it where they hold a marker fragment.
+        let triage_task = playbook("t").task;
+        let result = result_line("success", false, "0.25", "");
+        let cases = [
+            // Ends in a prefix of a marker: the triage task in place of
+            // the `[` comes back as `[playbook t 1]`, which completes it.
+            (
+                "Placeholder fix text for an adapter test, check each line against the notes in [",
+                format!(
+                    "Placeholder fix text for an adapter test, check each line against the notes in {triage_task}"
+                ),
+            ),
+            // Starts with a suffix of a marker.
+            (
+                "1] and then read the placeholder file for an adapter test, then append the word done.",
+                format!(
+                    "{triage_task} and then read the placeholder file for an adapter test, then append the word done."
+                ),
+            ),
+            // The same with a character the serializer escapes.
+            (
+                "Placeholder fix text for an adapter test,\ncheck each line against the notes in [",
+                format!(
+                    "Placeholder fix text for an adapter test,\\ncheck each line against the notes in {triage_task}"
+                ),
+            ),
+        ];
+        for (system, output) in cases {
+            let mut fix = playbook("f");
+            fix.system = system.to_owned();
+            assert!(fix.system.len() > triage_task.len());
+            let set =
+                crate::invocation::Playbooks::new(playbook("t"), playbook("r"), playbook("c"), fix)
+                    .expect("the configuration accepts the text");
+            let redactor =
+                Redactor::new(&Access::Subscription(random_token()), &set).expect("redactor");
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{output}"}}]}}}}"#
+            );
+            let transcript = read_transcript(
+                &stream(&[INIT, &line, &result]),
+                &line_limits(1 << 20),
+                &redactor,
+            );
+            assert_eq!(transcript.problem, None, "{system}");
+            assert_eq!(transcript.playbook_lines_withheld, 1, "{system}");
+            assert!(!transcript.credential_seen);
+            let stored = String::from_utf8(transcript.lines.clone()).expect("UTF-8");
+            let lines: Vec<&str> = stored.lines().collect();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[1], WITHHELD_LINE);
+            assert!(!stored.contains("against the notes") && !stored.contains("then read"));
+            // The job does not fail for it.
+            let judgement = judge(&transcript, CAP);
+            assert_eq!(judgement.problem, None);
+            assert_eq!(judgement.charged_micro_usd, 250_000);
+        }
     }
 
     #[test]

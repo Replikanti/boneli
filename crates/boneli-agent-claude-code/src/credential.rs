@@ -171,6 +171,10 @@ pub(crate) struct Redactor {
     /// Each playbook text with its marker, longest text first; ties by
     /// text, so the order does not depend on the configuration's order.
     playbooks: Vec<(String, String)>,
+    /// Each playbook text as the serializer writes it inside a JSON
+    /// string, quotes left off: the form in which a text occurs in a line
+    /// written again.
+    serialized: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for Redactor {
@@ -218,10 +222,26 @@ impl Redactor {
         }
         texts.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         texts.dedup_by(|a, b| a.0 == b.0);
+        let serialized = texts
+            .iter()
+            .map(|(text, _)| serialized_text(text))
+            .collect();
         Ok(Redactor {
             token,
             playbooks: texts,
+            serialized,
         })
+    }
+
+    /// Whether a serialized line holds any playbook text, in the form the
+    /// serializer gives a string's contents. Escaping goes character by
+    /// character, so a text inside any string or key of the line occurs
+    /// in this form.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+    pub(crate) fn contains_playbook_text(&self, serialized_line: &[u8]) -> bool {
+        self.serialized
+            .iter()
+            .any(|text| contains(serialized_line, text))
     }
 
     /// Whether `bytes` hold the token as it is. A scan of raw bytes, for
@@ -359,6 +379,16 @@ fn unique_keys(members: Vec<(String, Value)>) -> Object {
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `text` as the serializer writes it inside a JSON string, without the
+/// quotes.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+fn serialized_text(text: &str) -> Vec<u8> {
+    match boneli_json::to_vec(&Value::String(text.to_owned())) {
+        Ok(bytes) if bytes.len() >= 2 => bytes[1..bytes.len() - 1].to_vec(),
+        _ => text.as_bytes().to_vec(),
+    }
 }
 
 /// `bytes` with every non-overlapping `from`, left to right, replaced by

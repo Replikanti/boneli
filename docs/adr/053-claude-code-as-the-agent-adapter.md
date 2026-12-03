@@ -118,10 +118,12 @@ One process per job, one fresh pod per job, no `--resume` or
 - **Playbook texts and the markers.** A system text or task that holds
   `[playbook ` or `[credential]` is refused: redaction replaces the
   longest text first, so a text that holds another's marker would be
-  made again from model output after the shorter text was replaced, and
-  stored as it is. A text shorter than its own marker (12 bytes plus id
-  and version, so 14 to 140 bytes) is refused too, so that redaction never
-  makes a string longer (D9).
+  made again from model output after the shorter text was replaced. A
+  text that holds only a fragment of a marker is not refused here; the
+  post-check of D3 withholds a line where redaction made it again. A text
+  shorter than its own marker (12 bytes plus id and version, so 14 to 140
+  bytes) is refused too, so that a replacement never makes a string
+  longer (D9).
 
 ### D3. The credential
 
@@ -161,6 +163,16 @@ One process per job, one fresh pod per job, no `--resume` or
   numbers are not walked) is stored as the fixed line
   `{"type":"boneli_withheld","reason":"credential"}`. The redacted
   transcript is still stored, so the failure can be diagnosed.
+- **Playbook texts, the same post-check.** A line that still holds a
+  playbook text of the configuration after redaction and serialization is
+  stored as the same fixed line. Searched in the form the serializer
+  gives a string's contents, which is per character, so a text inside
+  any string or key is found. This catches a text that redaction made
+  again from parts of another, such as a text ending in a prefix of a
+  marker (`... the notes in [`) or starting with a suffix of one
+  (`1] and then ...`), which the configuration rule of D2 does not
+  refuse. Such a line alone does not fail the job; the transcript counts
+  these lines, for part 2 to record.
 - **Defense in depth.** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips the
   token from Bash's subprocesses. On Linux the scrub also puts Bash in a
   new PID namespace, which the sandbox's seccomp policy refuses; whether
@@ -215,42 +227,57 @@ One process per job, one fresh pod per job, no `--resume` or
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
   `--allowedTools` the same list. `bypassPermissions` is refused as root.
-- **Environment ownership.** The image's environment comes in as
+- **Environment ownership.** The base environment comes in as
   `base_environment` and is refused when it names a variable the adapter
   sets, starts `ANTHROPIC_` or `CLAUDE_`, or is a proxy variable
   (`http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`), each in any
-  ASCII case; when it steers the runtime of the claude process: names
-  starting `LD_`, `BUN_`, `NODE_` or `SSL_CERT_`, names containing
-  `_CA_`, and `GLIBC_TUNABLES`, `BASH_ENV` and `ENV`, in any ASCII case;
-  when a name is outside `[A-Za-z_][A-Za-z0-9_]*` or given twice; or when
-  a value holds a NUL. The error names the variable, never a value.
-  - **What the rule guarantees.** The repository and the model output
-    never supply an environment entry: the base environment is
-    configuration, from the operator's environment definition and the
-    image. The rule refuses every name known to steer the claude process,
-    so a careless image cannot undo a switch below, move the credential
-    or route around the proxy by accident. It is a denylist, so it is no
-    proof against a hostile image.
-  - **Why that limit adds nothing to the MVP exception.** A hostile image
-    already controls every program the agent runs inside the pod, and
-    code of the same uid can already read the token (D3's known limit);
-    the gates judge what leaves the pod, from the base commit and the
-    diff only (invariant 6).
-  - **Measured and reasoned.** `BUN_OPTIONS=--preload <file>` was
-    measured at the review of part 1 on the 2.1.335 binary with
-    `--version` only (no model call): the file ran inside the claude
-    process before the CLI parsed its arguments, so it could have edited
-    `process.env` and `process.argv`. The other families are reasoned:
-    the binary is dynamically linked (`LD_*`, `GLIBC_TUNABLES`), its
-    runtime reads Node compatibility variables
-    (`NODE_TLS_REJECT_UNAUTHORIZED` turns off certificate checks,
-    `NODE_EXTRA_CA_CERTS` adds a trusted authority), `SSL_CERT_*` and
+  ASCII case; when it is in one of the runtime families: names starting
+  `LD_`, `BUN_`, `NODE_` or `SSL_CERT_`, names containing `_CA_`, and
+  `GLIBC_TUNABLES`, `BASH_ENV` and `ENV`, in any ASCII case; when a name
+  is outside `[A-Za-z_][A-Za-z0-9_]*` or given twice; or when a value
+  holds a NUL. The error names the variable, never a value.
+  - **Who supplies the entries.** The adapter itself never derives an
+    environment entry from the repository or from model output. The base
+    environment is whatever the composition root passes: the image's
+    environment and the operator's environment definition. The image
+    reference can be one an agent chose or one copied from the
+    repository under work, which ADR-032 classes as `Agent`, so the base
+    environment can be influenced by the repository.
+  - **What the rule refuses.** Exactly the families and names listed
+    above; every other name passes, including names that do affect the
+    claude process. Measured, with no model call and a scratch `HOME`:
+    `BUN_OPTIONS=--preload <file>` runs the file inside the claude
+    process before the CLI parses its arguments, so it could edit
+    `process.env` and `process.argv` (review run 1 of part 1, the 2.1.335
+    binary with `--version`); `MIMALLOC_VERBOSE=1` visibly changes the
+    `--help` output of 2.1.335, so the bundled allocator reads
+    `MIMALLOC_*`, and no `MIMALLOC_` option was found that undoes a
+    switch (review run 2). Reasoned only, and passing the rule: `SHELL`
+    with `ZDOTDIR` (zsh start files when claude snapshots its shell),
+    `GIT_CONFIG_PARAMETERS` and `XDG_CONFIG_HOME` (git configuration of
+    claude's own git commands). The listed families are reasoned too:
+    `LD_*` and `GLIBC_TUNABLES` steer the dynamic loader and the C
+    library, `NODE_TLS_REJECT_UNAUTHORIZED` turns off certificate checks
+    and `NODE_EXTRA_CA_CERTS` adds a trusted authority, `SSL_CERT_*` and
     `*_CA_*` name trust stores, and `BASH_ENV` and `ENV` are read by the
     shells claude's Bash tool starts.
-  - **For the composition root (#32):** a variable of the image such as
-    `NODE_VERSION`, or one a workload needs such as `NODE_ENV`, cannot go
-    through the agent's base environment. Workload-only variables go into
-    the commands the agent runs or into the services' own environments.
+  - **Why that limit adds nothing to the MVP exception.** The sealed
+    layer carries only the claude binary, and it is dynamically linked
+    (interpreter `/lib64/ld-linux-x86-64.so.2` on x86_64). The image
+    supplies the dynamic loader and the C library that run inside the
+    claude process, so a hostile image runs code there without any
+    environment variable, and code of the same uid can read the token
+    (D3's known limit). No rule on environment names can be more than a
+    guard against accidents.
+  - **Known limit, open until part 2.** Part 2 either replaces the rule
+    by an allowlist for the claude process, with a separate channel for
+    workload variables, or records here why the denylist stays. The
+    decision is taken before part 2 starts; part 1 does not pre-empt it.
+  - **For the composition root (#32), under the rule as it stands:** a
+    variable of the image such as `NODE_VERSION`, or one a workload needs
+    such as `NODE_ENV`, cannot go through the agent's base environment.
+    Workload-only variables go into the commands the agent runs or into
+    the services' own environments.
 
 #### Instruction sources: the rule for every agent adapter
 
@@ -365,19 +392,28 @@ cannot exceed its stream, which is already in memory), `max_depth` = 512
 (`boneli_json::MAX_DEPTH`, stack-safe per ADR-008 D6) and `max_values` =
 1,048,576. A parsed value takes at most 56 bytes on 64-bit, an object
 member's `(String, Value)`, so a line costs at most 58,720,256 bytes
-beyond its own bytes (pinned by a `size_of` test). Redaction does not add
-to it: the token (at least 27 bytes) becomes `[credential]` (12), and a
-playbook text is never shorter than its own marker (D2), so no string
-grows. The serializer escapes no more than RFC 8259 makes the input escape
-(short forms where they exist), so a line written again is no longer
-than the line Claude Code printed, apart from the ` #<n>` suffixes of
-keys that redaction made equal: at most 2 + 7 bytes per member, since a
-line holds at most 1,048,576 values. The largest line of the
+beyond its own bytes (pinned by a `size_of` test). Replacement does not
+add to it: the token (at least 27 bytes) becomes `[credential]` (12), and
+a playbook text is never shorter than its own marker (D2), so no string
+grows by a replacement. The one string that can grow is a key that gets
+the ` #<n>` suffix of D3, also when the key itself was not replaced (a
+literal `[credential]` key after a token key): `n` is at most the number
+of members of its object plus 1, at most 1,048,577, so 7 digits, and the
+suffix adds at most 2 + 7 = 9 bytes to a key. A line holds at most
+1,048,576 values, so suffixes add at most 9 × 1,048,576 = 9,437,184
+bytes; a redacted line costs at most 58,720,256 + 9,437,184 = 68,157,440
+bytes beyond its own bytes, and the bound stays linear in the line. The
+serializer escapes no more than RFC 8259 makes the input escape (short
+forms where they exist), so a line written again is at most the line
+Claude Code printed plus those 9,437,184 bytes. The largest line of the
 live run must stay under 16,384 values, 1/64 of the cap, or part 3
 revisits it. The reader refuses an empty line, a line that is not JSON
 (non-UTF-8, a duplicate key, ...), a line without a string `type`, a
 result without a string `subtype` and a boolean `is_error`, a second
-result, any line after the result and an unterminated last line; the
+result, any line after the result, an unterminated last line and a line
+of the placeholder type `boneli_withheld`, which only the reader writes
+(so the reader's own placeholders are the only lines of that type in a
+stored transcript); the
 first such line ends what is stored, and the detail names its number and
 kind. The lines after it are still parsed for the token scan of D3, and
 the job is then charged the cap (D8). Unknown `type` values are kept and
