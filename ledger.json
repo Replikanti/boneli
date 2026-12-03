@@ -2185,25 +2185,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 192,
+   "title": "Flaky failed_supervisor_seam in boneli-sys seccomp notify tests",
+   "epic": null,
+   "order": 85,
+   "state": "claimed",
+   "owner": "38a5bd5c",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-03T01:56:27+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T08:37:18+00:00",
-   "issue": 31,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T08:37:18+00:00",
-   "issue": 156,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-02T08:37:18+00:00",
    "issue": 180,
@@ -2587,6 +2595,22 @@
    "to": "implementing",
    "by": "a994ac16",
    "note": null
+  },
+  {
+   "at": "2026-12-03T01:56:27+00:00",
+   "issue": 192,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T01:56:27+00:00",
+   "issue": 192,
+   "from": "ready",
+   "to": "claimed",
+   "by": "38a5bd5c",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2611,10 +2635,11 @@
   178,
   182,
   190,
-  191
+  191,
+  192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T01:51:35+00:00",
+ "updated_at": "2026-12-03T01:56:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
