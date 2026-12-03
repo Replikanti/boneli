@@ -1387,6 +1387,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deterministic request file `boneli-agent-request 1`. ADR-053 states the
   rule for every agent adapter: the playbook is the only instruction
   source, and instruction files of any agent in the repository are data.
+- `boneli_app::contract::isolation`, part 2 of #49 (ADR-055, proposed):
+  the isolation conformance suite of the `Sandbox` port, generic over the
+  port and public, so an adapter outside this repository runs it too. Six
+  clauses (`no-network`, `read-only-root`, `no-host-filesystem`,
+  `limits-enforced`, `phase-separation`, `no-secrets`) with 16
+  sub-checks, judged from a probe program that runs in every container of
+  a two-container pod and answers in a normative line protocol
+  (`isolation::protocol`), an `Outside` witness (counted knocks, planted
+  canaries and their devices) and the runner's secrets. A violation's
+  detail names its sub-check, or says `control:` when a control inside
+  the sub-check failed and `fixture:` when the fixture would make it
+  vacuous. `boneli-replay-check` holds the model (`ModelSandbox` over
+  `MemorySandbox`, `ModelOutside`), 16 primary and 33 regression mutants
+  that each break their own sub-check and no other under `run_all`, 21
+  vacuous-fixture rows, and an integration test that builds the fixture
+  from `pub` items only. The replay tripwire of ADR-004 D10 now walks
+  core sources recursively and skips exactly `boneli-app`'s `contract.rs`
+  and `contract/`.
 
 - `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
   the adapter. `ClaudeCodeAgent` implements the `Agent` port over the

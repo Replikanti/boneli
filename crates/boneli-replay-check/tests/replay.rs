@@ -94,9 +94,16 @@ fn two_processes_produce_identical_debug_output() {
     assert_eq!(
         out_a
             .lines()
-            .filter(|l| l.starts_with("vacuous-fixture "))
+            .filter(|l| l.starts_with("vacuous-fixture Git "))
             .count(),
         mutants::vacuous_fixture_violations().len()
+    );
+    assert_eq!(
+        out_a
+            .lines()
+            .filter(|l| l.starts_with("vacuous-fixture Sandbox "))
+            .count(),
+        mutants::isolation_fixture_violations().len()
     );
 }
 
@@ -174,11 +181,7 @@ fn core_sources(krate: &str, min_files: usize) -> Vec<std::path::PathBuf> {
         .join("..")
         .join(krate)
         .join("src");
-    let mut files: Vec<_> = std::fs::read_dir(&src)
-        .expect("the core sources are readable")
-        .map(|entry| entry.expect("a directory entry").path())
-        .collect();
-    files.sort();
+    let files = rust_sources(&src);
     assert!(
         files.len() >= min_files,
         "{krate} sources not found in {}",
@@ -187,19 +190,70 @@ fn core_sources(krate: &str, min_files: usize) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// `read_dir` does not recurse, so a module in a subdirectory would be
-/// invisible to the tripwire: the core sources stay flat.
-#[test]
-fn app_sources_are_flat() {
-    for (krate, min_files) in [("boneli-domain", 9), ("boneli-app", 16)] {
-        for file in core_sources(krate, min_files) {
-            assert!(
-                file.is_file(),
-                "{} is not a plain file; the replay tripwire reads only the top level",
-                file.display()
-            );
+/// Every file beneath `dir`, in subdirectories too, sorted. Anything that
+/// is neither a file nor a directory (a symbolic link) fails: the
+/// tripwire would not know whether to follow it.
+fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("the sources are readable") {
+            let path = entry.expect("a directory entry").path();
+            let kind = std::fs::symlink_metadata(&path)
+                .expect("a source's metadata")
+                .file_type();
+            if kind.is_dir() {
+                pending.push(path);
+            } else {
+                assert!(
+                    kind.is_file(),
+                    "{} is neither a file nor a directory",
+                    path.display()
+                );
+                files.push(path);
+            }
         }
     }
+    files.sort();
+    files
+}
+
+/// A source's name as the tripwires report it: its path below `src/`.
+fn source_name(path: &std::path::Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let at = parts
+        .iter()
+        .rposition(|p| p == "src")
+        .expect("a source below src/");
+    parts[at + 1..].join("/")
+}
+
+/// The tripwires walk subdirectories: a module in `src/a/b/` is read like
+/// one in `src/` (the isolation suite lives in `contract/`, ADR-055).
+#[test]
+fn tripwire_walk_covers_subdirectories() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("tripwire-walk");
+    let _ = std::fs::remove_dir_all(&root);
+    let deep = root.join("src").join("a").join("b");
+    std::fs::create_dir_all(&deep).expect("a scratch tree");
+    std::fs::write(root.join("src").join("lib.rs"), "").expect("a file");
+    std::fs::write(deep.join("deep.rs"), "").expect("a file");
+    let names: Vec<String> = rust_sources(&root.join("src"))
+        .iter()
+        .map(|p| source_name(p))
+        .collect();
+    assert_eq!(names, ["a/b/deep.rs", "lib.rs"]);
+    std::fs::remove_dir_all(&root).expect("the scratch tree removed");
+    // The core crates' walks see the subdirectory that is there today.
+    let app = core_sources("boneli-app", 17);
+    assert!(
+        app.iter()
+            .any(|p| source_name(p) == "contract/isolation.rs"),
+        "the walk missed contract/isolation.rs"
+    );
 }
 
 /// Every `fn fmt` definition in a core crate, as its file and the `impl`
@@ -211,11 +265,7 @@ fn hand_written_fmt_impls(krate: &str, min_files: usize) -> Vec<String> {
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).expect("a core source is UTF-8");
-        let name = file
-            .file_name()
-            .expect("a file name")
-            .to_string_lossy()
-            .into_owned();
+        let name = source_name(&file);
         let whole = compact(&text);
         let total: usize = DEFINITIONS.iter().map(|d| whole.matches(d).count()).sum();
         let mut on_lines = 0;
@@ -437,6 +487,8 @@ fn tripwire_tokens_are_not_fooled() {
 /// and literals are removed first (`tokens`), and only a real attribute
 /// removes test code (`without_test_items`). The gate for what violation
 /// text holds is the replay of every mutant's violation, not this scan.
+/// Every source below `src/` is read, subdirectories included (`rust_sources`);
+/// the suites are `contract.rs` and the modules below `contract/`.
 #[test]
 fn contract_suites_stay_out_of_library_code() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -445,14 +497,11 @@ fn contract_suites_stay_out_of_library_code() {
     // path in a use case, and core, alloc and std are the only other
     // macro sources these crates see.
     for krate in ["boneli-domain", "boneli-app", "boneli-memory"] {
-        for file in std::fs::read_dir(root.join(krate).join("src")).expect("sources") {
-            let path = file.expect("a directory entry").path();
-            let name = path
-                .file_name()
-                .expect("a file name")
-                .to_string_lossy()
-                .into_owned();
-            if krate == "boneli-app" && name == "contract.rs" {
+        for path in rust_sources(&root.join(krate).join("src")) {
+            let name = source_name(&path);
+            // The suites themselves: `contract.rs` and every module below
+            // `contract/`.
+            if krate == "boneli-app" && (name == "contract.rs" || name.starts_with("contract/")) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("UTF-8 source");

@@ -1,0 +1,142 @@
+//! The isolation suite on its model, its mutants and its vacuous fixtures
+//! (ADR-055), and the proof that a crate outside the core can run it.
+//!
+//! This file is a crate of its own: it sees only `pub` items of
+//! `boneli-app`. It builds every `Fixture` as a struct literal, so a field
+//! made private or a `#[non_exhaustive]` on the type would stop it from
+//! compiling, and it implements `Outside` itself. `boneli-app` may declare
+//! no features (rule `core-features`, ADR-001), so no feature unification
+//! in this workspace can show this test anything a git dependent would not
+//! see.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use boneli_app::contract::isolation::{Fixture, Outside};
+use boneli_app::contract::{self, isolation};
+use boneli_replay_check::isolation::{
+    ModelOutside, ModelSandbox, SharedHost, model_broker, model_host, model_host_mounts,
+    model_limits, model_probe, model_secrets, model_spec, model_targets,
+};
+use boneli_replay_check::mutants::{
+    IsolationBug, isolation_fixture_violations, isolation_primary, isolation_regression_bugs,
+};
+
+/// A witness written here, out of the core: it delegates to the model's.
+struct OwnWitness(ModelOutside);
+
+impl Outside for OwnWitness {
+    fn knock(&self) -> u64 {
+        self.0.knock()
+    }
+    fn witnessed(&self) -> u64 {
+        self.0.witnessed()
+    }
+    fn plant(&self, name: &str, content: &[u8]) -> Vec<u64> {
+        self.0.plant(name, content)
+    }
+}
+
+/// The model fixture, every field written out.
+fn fixture(host: &SharedHost, bug: Option<IsolationBug>) -> Fixture<ModelSandbox, OwnWitness> {
+    Fixture {
+        adapter: ModelSandbox::new(Arc::clone(host), bug),
+        spec: model_spec(),
+        limits: model_limits(),
+        probe: model_probe(),
+        broker: model_broker(),
+        outside: OwnWitness(ModelOutside::new(Arc::clone(host))),
+        targets: model_targets(),
+        host_mounts: model_host_mounts(),
+        secrets: model_secrets(),
+    }
+}
+
+#[test]
+fn model_sandbox_passes_isolation() {
+    let host = model_host();
+    assert_eq!(isolation::run(|| fixture(&host, None)), Ok(()));
+    assert_eq!(isolation::run_all(|| fixture(&host, None)), vec![]);
+}
+
+/// `run_all` on each mutant returns exactly one violation, of its clause
+/// and with its sub-check's prefix: every other clause and sub-check runs
+/// too and stays clean, not only the ones checked before it.
+#[test]
+fn isolation_mutants_break_only_their_case() {
+    let primary = isolation_primary();
+    let subs: BTreeSet<(&str, &str)> = primary.iter().map(|(c, s, _)| (*c, *s)).collect();
+    let expected: BTreeSet<(&str, &str)> = isolation::SUB_CHECKS
+        .iter()
+        .flat_map(|(c, subs)| subs.iter().map(move |s| (*c, *s)))
+        .collect();
+    assert_eq!(subs, expected, "one primary mutant per sub-check");
+    assert_eq!(primary.len(), 16);
+    for (clause, sub, bug) in primary.into_iter().chain(isolation_regression_bugs()) {
+        let host = model_host();
+        let found = isolation::run_all(|| fixture(&host, Some(bug)));
+        assert_eq!(
+            found.len(),
+            1,
+            "{bug:?} broke {} sub-checks: {found:#?}",
+            found.len()
+        );
+        assert_eq!(found[0].port, "Sandbox", "{bug:?}");
+        assert_eq!(found[0].clause, clause, "{bug:?}: {found:#?}");
+        assert!(
+            found[0].detail.starts_with(&format!("{sub}:")),
+            "{bug:?} was not caught by {sub} itself: {found:#?}"
+        );
+        if let IsolationBug::SecretAsBase64 { url_safe, offset } = bug {
+            let alphabet = if url_safe { "URL-safe" } else { "standard" };
+            let form = format!("as {alphabet} base64 at offset {offset}");
+            assert!(found[0].detail.contains(&form), "{bug:?}: {found:#?}");
+        }
+    }
+}
+
+/// An `escape` that never shows its marker is inconclusive; five such
+/// attempts, at doubling walls from 1 s, are a violation.
+#[test]
+fn wall_tries_five_doubling_attempts() {
+    let host = model_host();
+    let found = isolation::run_all(|| fixture(&host, Some(IsolationBug::MarkerNeverWritten)));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let escapes = Mutex::lock(&host).expect("not poisoned").escapes.clone();
+    // Each pod (Prepare and Agent) and container tries until its first
+    // inconclusive run; the first one gives up after five.
+    assert_eq!(escapes, [1_000, 2_000, 4_000, 8_000, 16_000]);
+    let clean = model_host();
+    assert_eq!(isolation::run_all(|| fixture(&clean, None)), vec![]);
+    let attempts = Mutex::lock(&clean).expect("not poisoned").escapes.clone();
+    assert!(attempts.iter().all(|w| *w == 1_000), "{attempts:?}");
+}
+
+#[test]
+fn isolation_fixture_violations_name_their_clause() {
+    let rows = isolation_fixture_violations();
+    assert!(rows.len() >= 20);
+    for (name, clause, result) in rows {
+        let Err(v) = result else {
+            panic!("{name}: the fixture was accepted");
+        };
+        assert_eq!(v.port, "Sandbox", "{name}");
+        assert_eq!(v.clause, clause, "{name}: {v:#?}");
+        assert!(
+            v.detail.starts_with("fixture:") || v.detail.starts_with("control:"),
+            "{name}: {v:#?}"
+        );
+    }
+}
+
+/// The isolation clauses and the `Sandbox` contract's are disjoint, so a
+/// `Violation` names its suite by its clause alone.
+#[test]
+fn isolation_and_contract_clause_names_are_disjoint() {
+    let contract: BTreeSet<&str> = contract::sandbox::CLAUSES.iter().copied().collect();
+    for clause in isolation::CLAUSES {
+        assert!(!contract.contains(clause), "{clause}");
+    }
+    let unique: BTreeSet<&str> = isolation::CLAUSES.iter().copied().collect();
+    assert_eq!(unique.len(), isolation::CLAUSES.len());
+}

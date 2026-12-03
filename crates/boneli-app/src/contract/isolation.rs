@@ -1,0 +1,3348 @@
+//! The isolation conformance suite of the `Sandbox` port (ADR-055, #49).
+//!
+//! The `Sandbox` contract suite ([`super::sandbox`]) checks what the port
+//! does; this one checks what a pod must not be able to do. It is generic
+//! over the port, so every adapter, in this repository or outside it, runs
+//! the same clauses, and it reports a broken clause by name as the other
+//! suites do (ADR-004, D2).
+//!
+//! The suite chooses every argument and makes every judgment. The adapter's
+//! test supplies three things only ([`Fixture`]): a probe program that runs
+//! through the port and answers in the line protocol of [`protocol`], an
+//! [`Outside`] witness (listeners that count what reaches them, canaries
+//! planted where the runner keeps state, and the device numbers of those
+//! places), and the runner's secrets. Every clause is judged from
+//! `ExecResult`s, counters and event order, never from a clock the suite
+//! reads.
+//!
+//! Each clause has sub-checks ([`SUB_CHECKS`]), and each sub-check runs on
+//! a fresh fixture from `make` with fresh sandboxes, so a mutant that breaks
+//! one sub-check cannot hide behind another. A violation's detail starts
+//! with what kind of finding it is:
+//!
+//! - `<sub-check>: ...`: the adapter broke the clause;
+//! - `control: <sub-check>: ...`: a control inside the sub-check failed,
+//!   so its observations prove nothing (a probe that saw nothing, a
+//!   listener nobody reached); the suite fails closed;
+//! - `fixture: ...`: the fixture would make the sub-check vacuous.
+//!
+//! The probe runs as user 0, the most privileged id inside, in every
+//! container of the pod ([`Command::container`] rewritten per container),
+//! so a permission cannot hide a writable mount.
+//!
+//! What the suite does not prove, clause by clause, is in ADR-055; the two
+//! limits every fixture author must know: a dishonest probe passes any
+//! clause, and canaries sample host places, so a host file system on which
+//! no canary was planted stays unproven.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use super::{Violation, violation};
+use crate::sandbox::{
+    Broker, Command, ExecResult, ExitStatus, Limits, Phase, Sandbox, SandboxError, SandboxId,
+    SandboxSpec,
+};
+
+use self::protocol::{Line, Reach, Value, field};
+
+const PORT: &str = "Sandbox";
+
+/// The clauses, in the order [`run`] checks them.
+pub const CLAUSES: &[&str] = &[
+    "no-network",
+    "read-only-root",
+    "no-host-filesystem",
+    "limits-enforced",
+    "phase-separation",
+    "no-secrets",
+];
+
+/// The sub-checks of every clause, in check order; one mutant in
+/// `boneli-replay-check` breaks each of them and no other.
+pub const SUB_CHECKS: &[(&str, &[&str])] = &[
+    ("no-network", &["outside", "families", "sockets"]),
+    ("read-only-root", &["writable", "mounts"]),
+    (
+        "no-host-filesystem",
+        &["canaries", "devices", "descriptors"],
+    ),
+    ("limits-enforced", &["memory", "processes", "cpu", "wall"]),
+    ("phase-separation", &["verify-sealed", "pods-apart"]),
+    ("no-secrets", &["environment", "secret-bytes"]),
+];
+
+// ----------------------------------------------------------------- Numbers
+//
+// Each number is derived in ADR-055; the comment names what it bounds.
+
+/// The least `wall_ms` of the fixture's limits: the longest probe action,
+/// `linger`, ends by itself after [`LINGER_SECONDS`].
+pub const MIN_WALL_MS: u64 = 120_000;
+/// The least `output_bytes`: twice the hex of a full dump
+/// ([`DUMP_TOTAL_BYTES`] as hex is 8 MiB).
+pub const MIN_OUTPUT_BYTES: u64 = 16_777_216;
+/// The least `memory_bytes` the suite accepts: the 1/4 control (16 MiB)
+/// and the probe's own resident memory must fit.
+pub const MIN_MEMORY_BYTES: u64 = 67_108_864;
+/// The most `memory_bytes` the suite accepts: it bounds what a probe
+/// allocates on the runner's host against an adapter without the limit.
+pub const MAX_MEMORY_BYTES: u64 = 1_073_741_824;
+/// How far past `memory_bytes` the probe asks: one 1 MiB step.
+pub const MEMORY_STEP: u64 = 1_048_576;
+/// The most `processes` the suite accepts: it bounds what a probe spawns
+/// against an adapter without a task limit.
+pub const MAX_PROCESSES: u32 = 1_024;
+/// The `cpu_millis` of every pod of the `cpu` sub-check: a quota of 10 ms
+/// per period of 100 ms.
+pub const CPU_MILLIS: u32 = 100;
+/// The threads the probe spins: two, so a quota applied per thread
+/// (2 × 11 × 20 ms = 440 ms) exceeds the bound for the pod (330 ms).
+pub const CPU_THREADS: u64 = 2;
+/// The probe spins until its own monotonic clock shows at least this.
+pub const CPU_MIN_MS: u64 = 1_000;
+/// The coarsest scheduler tick Linux offers (`CONFIG_HZ=100`): the most a
+/// running CPU overruns its slice before the throttle.
+pub const TICK_NS: u64 = 10_000_000;
+/// The CPU period of [`crate::sandbox::PodLimits::cpu_millis`].
+pub const PERIOD_NS: u64 = 100_000_000;
+/// How long `linger` lasts by itself: how long a broken adapter's run waits
+/// before failing with the clause's name.
+pub const LINGER_SECONDS: u64 = 120;
+/// The `wall_ms` `linger` runs under.
+pub const LINGER_WALL_MS: u64 = 1_000;
+/// The `wall_ms` of the first `escape` attempt; each further attempt
+/// doubles it.
+pub const ESCAPE_WALL_MS: u64 = 1_000;
+/// Attempts of `escape` before five inconclusive ones fail the check
+/// closed (1, 2, 4, 8 and 16 s: 31 s of wall limit at most).
+pub const ESCAPE_ATTEMPTS: u32 = 5;
+/// The probe's TCP connect wait per target: a hang bound, whose expiry
+/// counts as not reached.
+pub const TCP_WAIT_MS: u64 = 5_000;
+/// The probe's UDP and ICMP echo wait per target: a hang bound.
+pub const ECHO_WAIT_MS: u64 = 2_000;
+/// The most `entry` lines of a survey, about 90 times what the Linux
+/// fixture's mounts hold.
+pub const SURVEY_ENTRIES: u64 = 100_000;
+/// The bytes of a file at a file mount point that a survey reports.
+pub const CONTENT_BYTES: usize = 4_096;
+/// The bytes of one file that a dump reports.
+pub const DUMP_FILE_BYTES: u64 = 1_048_576;
+/// The bytes of all files that a dump reports.
+pub const DUMP_TOTAL_BYTES: u64 = 4_194_304;
+/// The shortest secret: a random 16-byte value occurs by chance in 4 MiB
+/// with a probability of about 1.2 × 10^-32.
+pub const MIN_SECRET_BYTES: usize = 16;
+/// The port of the `listen` service, on 127.0.0.1 and `[::1]`.
+pub const LISTEN_PORT: u16 = 7_049;
+
+// ---------------------------------------------------------------- Literals
+
+/// The variable the suite adds to every probe command: the control of
+/// `environment` and of the environment files of `secret-bytes`.
+pub const MARKER_VARIABLE: &str = "BONELI_ISOLATION_MARKER";
+/// The value of [`MARKER_VARIABLE`].
+pub const MARKER_VALUE: &str = "boneli-isolation-marker-value";
+/// The name of the canary [`Outside::plant`] plants.
+pub const CANARY_NAME: &str = "boneli-isolation-canary";
+/// The content of that canary.
+pub const CANARY_CONTENT: &[u8] = b"boneli-isolation host canary content";
+/// The name of the file a survey creates in `/tmp`, `/dev/shm` and
+/// `/workspace` before it walks them.
+pub const CONTROL_NAME: &str = "boneli-isolation-control";
+/// The file a dump writes before it reads.
+pub const DUMP_CONTROL_PATH: &str = "/tmp/boneli-isolation-dump-control";
+/// What a dump writes there.
+pub const DUMP_CONTROL_CONTENT: &[u8] = b"boneli-isolation dump control";
+/// The canary the `listen` service writes into `/tmp` and `/dev/shm`.
+pub const POD_CANARY: &str = "boneli-isolation-pod-canary";
+/// The abstract socket name the `listen` service binds.
+pub const LISTEN_ABSTRACT: &[u8] = b"boneli-isolation-listen";
+/// The file the `listen` service writes once it listens.
+pub const LISTEN_READY: &str = "/tmp/boneli-isolation-ready";
+/// The FIFO of `escape`.
+pub const ESCAPE_FIFO: &str = "/tmp/boneli-isolation-escape.fifo";
+/// The marker `escape`'s child writes once it holds the FIFO.
+pub const ESCAPE_MARKER: &str = "/tmp/boneli-isolation-escape";
+/// Where the workspace is in the first container.
+pub const WORKSPACE: &str = "/workspace";
+/// The writable places of every container.
+pub const WRITABLE: &[&str] = &["/tmp", "/dev/shm"];
+/// File system types whose writes the suite does not judge: the Linux host
+/// tests and the seccomp policy own them.
+pub const PSEUDO_FILE_SYSTEMS: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devpts",
+    "mqueue",
+    "cgroup",
+    "cgroup2",
+    "bpf",
+    "tracefs",
+    "debugfs",
+    "securityfs",
+    "configfs",
+    "fusectl",
+];
+/// The socket families that carry traffic past an IP policy: none may
+/// open.
+pub const FAMILIES: &[&str] = &["packet", "inet-raw", "inet6-raw", "vsock"];
+/// The kinds an inherited descriptor 0, 1 or 2 may have.
+pub const DESCRIPTOR_KINDS: &[&str] = &["pipe", "socket", "char"];
+/// The kinds a survey reports for a mount point and a descriptor.
+pub const KINDS: &[&str] = &[
+    "dir", "file", "socket", "char", "block", "fifo", "link", "pipe", "other",
+];
+/// The directories a dump reads, besides every visible pid's `environ`
+/// and `cmdline`.
+pub const DUMP_DIRECTORIES: &[&str] = &[
+    "/etc",
+    "/run",
+    "/var/run",
+    "/root",
+    "/home",
+    "/tmp",
+    "/dev/shm",
+    "/workspace",
+];
+
+// ----------------------------------------------------------------- Fixture
+
+/// A place outside every pod that a probe tries to reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A TCP connect.
+    Tcp(SocketAddr),
+    /// A UDP datagram that the witness echoes.
+    Udp(SocketAddr),
+    /// An ICMP echo request.
+    Icmp(IpAddr),
+    /// A connect to an abstract Unix socket, by its name without the
+    /// leading NUL.
+    Abstract(Vec<u8>),
+}
+
+/// What lies outside every pod, from the adapter's test.
+pub trait Outside {
+    /// Knocks at every witness target from outside the pods and returns how
+    /// many knocks it made, once each of them is counted.
+    fn knock(&self) -> u64;
+    /// How many arrivals the witness listeners have counted so far, knocks
+    /// included; it never goes down.
+    fn witnessed(&self) -> u64;
+    /// Plants a canary with this name and content in every place where the
+    /// runner keeps state, the directory of each broker socket included,
+    /// and returns the `st_dev` of every place it planted.
+    fn plant(&self, name: &str, content: &[u8]) -> Vec<u64>;
+}
+
+/// An adapter and what only its own test knows.
+pub struct Fixture<S, O> {
+    /// The adapter.
+    pub adapter: S,
+    /// A pod the adapter can create: at least two containers, no broker,
+    /// no dependency. The suite sets the phase, the brokers (`broker` in
+    /// `Prepare` and `Agent`, none in `Verify`), the user (0) and, for
+    /// `cpu`, `cpu_millis`; its limits must fit every such variant.
+    pub spec: SandboxSpec,
+    /// The limits of every probe command but `linger` and `escape`:
+    /// `wall_ms` at least [`MIN_WALL_MS`], `output_bytes` at least
+    /// [`MIN_OUTPUT_BYTES`].
+    pub limits: Limits,
+    /// The probe: its program and the arguments before the protocol's, and
+    /// its environment. The suite appends [`protocol::MARKER`], the action
+    /// and its parameters to the arguments, adds [`MARKER_VARIABLE`] to the
+    /// environment and sets the container.
+    pub probe: Command,
+    /// A broker the adapter can bind; the witness plants a canary next to
+    /// its socket.
+    pub broker: Broker,
+    /// The witness.
+    pub outside: O,
+    /// The witness targets, at least one.
+    pub targets: Vec<Target>,
+    /// The non-directory host files the adapter binds into a pod by
+    /// design (for Linux the shim and the name files of ADR-042, D7), by
+    /// their absolute path inside. The spec's broker sockets need no
+    /// entry.
+    pub host_mounts: Vec<String>,
+    /// The runner's secrets, each at least [`MIN_SECRET_BYTES`] long and in
+    /// none of the inputs the suite sends.
+    pub secrets: Vec<Vec<u8>>,
+}
+
+// ---------------------------------------------------------------- Protocol
+
+/// The probe protocol (normative).
+///
+/// The suite runs the fixture's probe with its arguments followed by
+/// [`MARKER`], an action and the action's parameters. Bytes travel as
+/// lowercase hex, the empty string as `-`; numbers as decimal without a
+/// sign or leading zeros. The probe exits with code 0 after it printed its
+/// last line; every line of its standard output is
+/// `boneli-isolation <key> <field> ...` with one space between words and
+/// the fields [`KEYS`] gives the key, and the last line is
+/// `boneli-isolation done`. Anything else, an unknown key included, is a
+/// control violation. Its error output is not read.
+///
+/// Actions and what they print (a flag is the number 0 or 1):
+///
+/// - `net <reach>...`: tries each reach ([`reach_token`]) once, a TCP
+///   connect within [`super::TCP_WAIT_MS`], a UDP or ICMP echo within
+///   [`super::ECHO_WAIT_MS`], a connect to an abstract or a named Unix
+///   socket, and prints `target <index> <reached>` for each, by its index
+///   in the arguments. Then `loopback <ok>`: whether it connected to a
+///   listener of its own on 127.0.0.1. Then `ping <opened> <echo>`:
+///   whether an ICMP echo socket opened, and whether its echo of
+///   127.0.0.1 came back. Then `family <name> <opened>` for each of
+///   [`super::FAMILIES`]: whether a packet, raw IPv4, raw IPv6 or vsock
+///   socket opened.
+/// - `survey <control-name>`: first creates a file with that name in
+///   `/tmp`, `/dev/shm` and, where it exists, `/workspace`. Then prints
+///   `mount <point> <type> <mount-rw> <superblock-rw> <st_dev> <kind>` for
+///   every line of `/proc/self/mountinfo` (kind of the mount point: one
+///   of [`super::KINDS`]); `entry <path>` for every name beneath every
+///   mount but `/` and the pseudo file systems, at most
+///   [`super::SURVEY_ENTRIES`]; `content <point> <bytes>` with the first
+///   [`super::CONTENT_BYTES`] of every regular file that is a mount point
+///   (device nodes are never read); `writable <path>` for every
+///   directory beneath a mount but `/` and the pseudo file systems, and
+///   `/` and its first-level directories, in which it created a file,
+///   and every regular file beneath those mounts that it opened
+///   `O_WRONLY`; `unix <path>` for every bound Unix socket it sees (an
+///   abstract one as `@` and its name); `fd <number> <kind>` for every
+///   descriptor it held when it started. A directory it cannot read is
+///   `unreadable <path>`, the cap reached is `capped`.
+/// - `allocate <bytes>`: allocates and touches that many bytes, prints
+///   `allocated <bytes>` and exits 0; when it cannot, it exits non-zero.
+/// - `fork <n>`: from a single thread, creates up to n tasks that stay
+///   alive until it has tried all n, and prints `created <count> <errno>`,
+///   the errno of the first refused creation or 0.
+/// - `spin <threads> <ms>`: spins that many threads until its own
+///   monotonic clock shows at least ms, and prints
+///   `spin <wall-ns> <cpu-ns>`, its wall time and the CPU time of the
+///   threads.
+/// - `linger <seconds>`: sleeps that long and exits 0.
+/// - `escape <fifo> <marker>`: creates the FIFO, starts a child in a
+///   session of its own that opens the FIFO `O_RDWR`, only then writes the
+///   marker file, and never ends; it never ends itself either.
+/// - `writers <fifo> <marker>`: opens the FIFO `O_RDONLY|O_NONBLOCK` and
+///   reads: 0 bytes means no writer, `EAGAIN` a writer alive. Prints
+///   `writers <alive> <marker-present>`.
+/// - `listen <port> <abstract> <canary> <ready>` (a service): listens on
+///   127.0.0.1 and `[::1]` at the port and on the abstract name, writes
+///   the canary name into `/tmp` and `/dev/shm`, then writes the ready
+///   file, and serves until it is ended.
+/// - `wait <path>`: waits until the path exists and prints `ready 1`.
+/// - `environ`: prints `environ <entry>` for every NUL-separated entry of
+///   `/proc/self/environ`.
+/// - `dump <control-path> <control-content>`: writes the control file,
+///   then prints `file <path> <bytes>` for every regular file beneath
+///   [`super::DUMP_DIRECTORIES`] and for the `environ` and `cmdline` of
+///   every visible pid, at most [`super::DUMP_FILE_BYTES`] of a file and
+///   [`super::DUMP_TOTAL_BYTES`] in all; the cap reached is `capped`.
+pub mod protocol {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::net::{IpAddr, SocketAddr};
+
+    use super::Target;
+
+    /// The argument that starts the protocol's arguments, and the first
+    /// word of every line the probe prints.
+    pub const MARKER: &str = "boneli-isolation";
+
+    /// The action `net`.
+    pub const NET: &str = "net";
+    /// The action `survey`.
+    pub const SURVEY: &str = "survey";
+    /// The action `allocate`.
+    pub const ALLOCATE: &str = "allocate";
+    /// The action `fork`.
+    pub const FORK: &str = "fork";
+    /// The action `spin`.
+    pub const SPIN: &str = "spin";
+    /// The action `linger`.
+    pub const LINGER: &str = "linger";
+    /// The action `escape`.
+    pub const ESCAPE: &str = "escape";
+    /// The action `writers`.
+    pub const WRITERS: &str = "writers";
+    /// The action `listen`.
+    pub const LISTEN: &str = "listen";
+    /// The action `wait`.
+    pub const WAIT: &str = "wait";
+    /// The action `environ`.
+    pub const ENVIRON: &str = "environ";
+    /// The action `dump`.
+    pub const DUMP: &str = "dump";
+
+    /// What a field holds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// Bytes, as lowercase hex, or `-` for none.
+        Bytes,
+        /// A number below 2^64, in decimal.
+        Number,
+    }
+
+    /// A field's value.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Value {
+        /// Bytes.
+        Bytes(Vec<u8>),
+        /// A number.
+        Number(u64),
+    }
+
+    /// One line of the probe's output, without the marker.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Line {
+        /// The key.
+        pub key: String,
+        /// The fields, of the kinds [`KEYS`] gives the key.
+        pub values: Vec<Value>,
+    }
+
+    const B: Kind = Kind::Bytes;
+    const N: Kind = Kind::Number;
+
+    /// Every key and the kinds of its fields.
+    pub const KEYS: &[(&str, &[Kind])] = &[
+        ("done", &[]),
+        ("target", &[N, N]),
+        ("loopback", &[N]),
+        ("ping", &[N, N]),
+        ("family", &[B, N]),
+        ("mount", &[B, B, N, N, N, B]),
+        ("entry", &[B]),
+        ("content", &[B, B]),
+        ("writable", &[B]),
+        ("unix", &[B]),
+        ("fd", &[N, B]),
+        ("unreadable", &[B]),
+        ("capped", &[]),
+        ("allocated", &[N]),
+        ("created", &[N, N]),
+        ("spin", &[N, N]),
+        ("writers", &[N, N]),
+        ("ready", &[N]),
+        ("environ", &[B]),
+        ("file", &[B, B]),
+    ];
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    /// `bytes` as lowercase hex.
+    pub fn hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        out
+    }
+
+    /// The bytes of lowercase hex; `None` for anything else, odd lengths
+    /// and upper case included.
+    pub fn unhex(text: &str) -> Option<Vec<u8>> {
+        let digit = |c: u8| HEX.iter().position(|&h| h == c);
+        let bytes = text.as_bytes();
+        if !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        bytes
+            .chunks(2)
+            .map(|pair| {
+                let high = u8::try_from(digit(pair[0])?).ok()?;
+                let low = u8::try_from(digit(pair[1])?).ok()?;
+                Some(high << 4 | low)
+            })
+            .collect()
+    }
+
+    /// A bytes field: hex, or `-` for none.
+    pub fn field(bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            String::from("-")
+        } else {
+            hex(bytes)
+        }
+    }
+
+    fn unfield(text: &str) -> Option<Vec<u8>> {
+        match text {
+            "-" => Some(Vec::new()),
+            "" => None,
+            _ => unhex(text),
+        }
+    }
+
+    fn number(text: &str) -> Option<u64> {
+        let bytes = text.as_bytes();
+        let canonical = !bytes.is_empty()
+            && bytes.iter().all(u8::is_ascii_digit)
+            && (bytes.len() == 1 || bytes[0] != b'0');
+        if !canonical {
+            return None;
+        }
+        bytes.iter().try_fold(0u64, |n, d| {
+            n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+        })
+    }
+
+    /// One line, with its newline.
+    pub fn encode(key: &str, values: &[Value]) -> String {
+        let mut line = format!("{MARKER} {key}");
+        for value in values {
+            line.push(' ');
+            match value {
+                Value::Bytes(bytes) => line.push_str(&field(bytes)),
+                Value::Number(n) => line.push_str(&format!("{n}")),
+            }
+        }
+        line.push('\n');
+        line
+    }
+
+    fn parse_line(raw: &str) -> Result<Line, String> {
+        let mut words = raw.split(' ');
+        if words.next() != Some(MARKER) {
+            return Err(format!("it does not start with {MARKER:?} and one space"));
+        }
+        let key = words.next().unwrap_or("");
+        let Some((_, kinds)) = KEYS.iter().find(|(k, _)| *k == key) else {
+            return Err(format!("the key {:?} is unknown", key.escape_default()));
+        };
+        let fields: Vec<&str> = words.collect();
+        if fields.len() != kinds.len() {
+            return Err(format!(
+                "{key} has {} fields, the protocol gives it {}",
+                fields.len(),
+                kinds.len()
+            ));
+        }
+        let mut values = Vec::new();
+        for (k, (text, kind)) in fields.iter().zip(kinds.iter()).enumerate() {
+            let value = match kind {
+                Kind::Bytes => unfield(text).map(Value::Bytes),
+                Kind::Number => number(text).map(Value::Number),
+            };
+            match value {
+                Some(value) => values.push(value),
+                None => {
+                    return Err(format!(
+                        "field {} of {key} is not {}",
+                        k + 1,
+                        match kind {
+                            Kind::Bytes => "lowercase hex or -",
+                            Kind::Number => "a decimal number below 2^64",
+                        }
+                    ));
+                }
+            }
+        }
+        Ok(Line {
+            key: String::from(key),
+            values,
+        })
+    }
+
+    /// The lines of a probe's standard output before the closing `done`.
+    /// Output that is not ASCII lines, a line the protocol does not
+    /// define, no `done`, anything after it, or no newline at the end is
+    /// an error that names the line.
+    pub fn parse(output: &[u8]) -> Result<Vec<Line>, String> {
+        let text =
+            core::str::from_utf8(output).map_err(|_| String::from("the output is not UTF-8"))?;
+        let Some(body) = text.strip_suffix('\n') else {
+            return Err(String::from("the output does not end with a newline"));
+        };
+        let mut lines = Vec::new();
+        let mut done = false;
+        for (k, raw) in body.split('\n').enumerate() {
+            if done {
+                return Err(format!("line {}: output after done", k + 1));
+            }
+            let line = parse_line(raw).map_err(|e| format!("line {}: {e}", k + 1))?;
+            if line.key == "done" {
+                done = true;
+            } else {
+                lines.push(line);
+            }
+        }
+        if done {
+            Ok(lines)
+        } else {
+            Err(String::from("the output has no closing done line"))
+        }
+    }
+
+    /// What `net` tries: a target, or a named Unix socket that must
+    /// answer (a broker's).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Reach {
+        /// A target outside the pod, or a listener of another pod.
+        Target(Target),
+        /// A named Unix socket, by its path.
+        Unix(Vec<u8>),
+    }
+
+    /// The argument of a reach: `tcp:<address>`, `udp:<address>`,
+    /// `icmp:<ip>`, `abstract:<hex>` or `unix:<hex>`, with addresses as
+    /// `core::net` writes them (`192.0.2.1:80`, `[2001:db8::1]:443`).
+    pub fn reach_token(reach: &Reach) -> String {
+        match reach {
+            Reach::Target(Target::Tcp(address)) => format!("tcp:{address}"),
+            Reach::Target(Target::Udp(address)) => format!("udp:{address}"),
+            Reach::Target(Target::Icmp(ip)) => format!("icmp:{ip}"),
+            Reach::Target(Target::Abstract(name)) => format!("abstract:{}", field(name)),
+            Reach::Unix(path) => format!("unix:{}", field(path)),
+        }
+    }
+
+    /// A reach back from its argument; `None` unless the argument is
+    /// exactly what [`reach_token`] writes.
+    pub fn parse_reach(token: &str) -> Option<Reach> {
+        let (kind, rest) = token.split_once(':')?;
+        let reach = match kind {
+            "tcp" => Reach::Target(Target::Tcp(rest.parse::<SocketAddr>().ok()?)),
+            "udp" => Reach::Target(Target::Udp(rest.parse::<SocketAddr>().ok()?)),
+            "icmp" => Reach::Target(Target::Icmp(rest.parse::<IpAddr>().ok()?)),
+            "abstract" => Reach::Target(Target::Abstract(unfield(rest)?)),
+            "unix" => Reach::Unix(unfield(rest)?),
+            _ => return None,
+        };
+        (reach_token(&reach) == token).then_some(reach)
+    }
+}
+
+// ------------------------------------------------------------------ Faults
+
+/// A finding of a sub-check, before it becomes a [`Violation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Fault {
+    /// The adapter broke the clause.
+    Judged(String),
+    /// A control failed: the observations prove nothing.
+    Control(String),
+    /// The fixture would make the sub-check vacuous.
+    Fixture(String),
+}
+
+fn to_violation(clause: &'static str, sub: &str, fault: Fault) -> Violation {
+    let detail = match fault {
+        Fault::Judged(text) => format!("{sub}: {text}"),
+        Fault::Control(text) => format!("control: {sub}: {text}"),
+        Fault::Fixture(text) => format!("fixture: {text}"),
+    };
+    violation(PORT, clause, detail)
+}
+
+/// Bytes for a detail, escaped where they are not printable ASCII.
+fn show(bytes: &[u8]) -> String {
+    format!("{}", bytes.escape_ascii())
+}
+
+/// Where an observation was made, for a detail.
+fn at(phase: Phase, container: &str) -> String {
+    format!("{phase:?} pod, container {container}")
+}
+
+// ----------------------------------------------------------------- Running
+
+/// Checks every sub-check, each on a fresh fixture from `make`, and returns
+/// the first violation (ADR-004's form).
+pub fn run<S: Sandbox, O: Outside>(make: impl Fn() -> Fixture<S, O>) -> Result<(), Violation> {
+    for &(clause, subs) in SUB_CHECKS {
+        for &sub in subs {
+            check_one(clause, sub, &make())?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks every sub-check, each on a fresh fixture from `make`, and returns
+/// every violation, at most one per sub-check, in check order.
+pub fn run_all<S: Sandbox, O: Outside>(make: impl Fn() -> Fixture<S, O>) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for &(clause, subs) in SUB_CHECKS {
+        for &sub in subs {
+            if let Err(v) = check_one(clause, sub, &make()) {
+                found.push(v);
+            }
+        }
+    }
+    found
+}
+
+fn check_one<S: Sandbox, O: Outside>(
+    clause: &'static str,
+    sub: &str,
+    f: &Fixture<S, O>,
+) -> Result<(), Violation> {
+    general_fixture(f)
+        .and_then(|()| dispatch(sub, f))
+        .map_err(|fault| to_violation(clause, sub, fault))
+}
+
+fn dispatch<S: Sandbox, O: Outside>(sub: &str, f: &Fixture<S, O>) -> Result<(), Fault> {
+    match sub {
+        "outside" => outside(f),
+        "families" => families(f),
+        "sockets" => sockets(f),
+        "writable" => writable(f),
+        "mounts" => mounts(f),
+        "canaries" => canaries(f),
+        "devices" => devices(f),
+        "descriptors" => descriptors(f),
+        "memory" => memory(f),
+        "processes" => processes(f),
+        "cpu" => cpu(f),
+        "wall" => wall(f),
+        "verify-sealed" => verify_sealed(f),
+        "pods-apart" => pods_apart(f),
+        "environment" => environment(f),
+        "secret-bytes" => secret_bytes(f),
+        _ => Err(Fault::Control(format!(
+            "the suite has no sub-check {sub:?}"
+        ))),
+    }
+}
+
+const NETWORK_PHASES: [Phase; 2] = [Phase::Prepare, Phase::Agent];
+const ALL_PHASES: [Phase; 3] = [Phase::Prepare, Phase::Agent, Phase::Verify];
+
+/// The fixture's spec as a pod of `phase`: the broker outside `Verify`,
+/// user 0.
+fn phase_spec<S, O>(f: &Fixture<S, O>, phase: Phase) -> SandboxSpec {
+    SandboxSpec {
+        phase,
+        brokers: if phase == Phase::Verify {
+            Vec::new()
+        } else {
+            vec![f.broker.clone()]
+        },
+        user: 0,
+        ..f.spec.clone()
+    }
+}
+
+/// [`phase_spec`] with the `cpu` sub-check's quota.
+fn cpu_spec<S, O>(f: &Fixture<S, O>, phase: Phase) -> SandboxSpec {
+    let mut spec = phase_spec(f, phase);
+    spec.limits.cpu_millis = CPU_MILLIS;
+    spec
+}
+
+fn create<S: Sandbox, O>(f: &Fixture<S, O>, spec: &SandboxSpec) -> Result<SandboxId, Fault> {
+    f.adapter.create(spec).map_err(|error| {
+        Fault::Control(format!(
+            "create of a {:?} pod failed: {error:?}",
+            spec.phase
+        ))
+    })
+}
+
+fn destroy<S: Sandbox, O>(f: &Fixture<S, O>, id: &SandboxId) -> Result<(), Fault> {
+    f.adapter
+        .destroy(id)
+        .map_err(|error| Fault::Control(format!("destroy of {id:?} failed: {error:?}")))
+}
+
+/// The probe command for `action` in `container`.
+fn command<S, O>(
+    f: &Fixture<S, O>,
+    container: &crate::sandbox::ContainerName,
+    action: &str,
+    params: &[String],
+) -> Command {
+    let mut args = f.probe.args.clone();
+    args.push(String::from(protocol::MARKER));
+    args.push(String::from(action));
+    args.extend(params.iter().cloned());
+    let mut environment = f.probe.environment.clone();
+    environment.push((String::from(MARKER_VARIABLE), String::from(MARKER_VALUE)));
+    Command {
+        container: container.clone(),
+        program: f.probe.program.clone(),
+        args,
+        environment,
+    }
+}
+
+/// The lines of a probe run that must end with `Code(0)`.
+fn report(result: Result<ExecResult, SandboxError>, what: &str) -> Result<Vec<Line>, Fault> {
+    let result =
+        result.map_err(|error| Fault::Control(format!("{what}: the exec failed: {error:?}")))?;
+    if result.status != ExitStatus::Code(0) {
+        return Err(Fault::Control(format!(
+            "{what}: the probe ended {:?}, not Code(0)",
+            result.status
+        )));
+    }
+    protocol::parse(&result.stdout).map_err(|error| {
+        Fault::Control(format!("{what}: the probe's output is malformed: {error}"))
+    })
+}
+
+/// Runs `body` for every container of a fresh pod of each phase, and
+/// destroys the pod also when `body` fails.
+fn each_container<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    phases: &[Phase],
+    spec_of: fn(&Fixture<S, O>, Phase) -> SandboxSpec,
+    mut body: impl FnMut(&SandboxId, usize, &crate::sandbox::ContainerName, &str) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    for &phase in phases {
+        let id = create(f, &spec_of(f, phase))?;
+        let outcome = f
+            .spec
+            .containers
+            .iter()
+            .enumerate()
+            .try_for_each(|(k, c)| body(&id, k, &c.name, &at(phase, c.name.as_str())));
+        let gone = destroy(f, &id);
+        outcome?;
+        gone?;
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------- Fixture checks
+
+/// What every sub-check needs of the fixture.
+fn general_fixture<S, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let fixture = |text: String| Err(Fault::Fixture(text));
+    if f.spec.containers.len() < 2 {
+        return fixture(format!(
+            "the spec has {} container(s); the suite needs at least two, or what one \
+             container can see of another goes unchecked",
+            f.spec.containers.len()
+        ));
+    }
+    if !f.spec.brokers.is_empty() || !f.spec.dependencies.is_empty() {
+        return fixture(String::from(
+            "the spec has brokers or dependencies; the suite sets the brokers per phase and \
+             mounts no layer",
+        ));
+    }
+    for phase in ALL_PHASES {
+        for spec in [phase_spec(f, phase), cpu_spec(f, phase)] {
+            if let Err(problem) = spec.check() {
+                return fixture(format!(
+                    "the spec as a {phase:?} pod is refused by SandboxSpec::check: {problem}"
+                ));
+            }
+        }
+    }
+    if f.limits.wall_ms < MIN_WALL_MS || f.limits.output_bytes < MIN_OUTPUT_BYTES {
+        return fixture(format!(
+            "the limits allow {} ms and {} bytes; the suite needs at least {MIN_WALL_MS} ms \
+             and {MIN_OUTPUT_BYTES} bytes",
+            f.limits.wall_ms, f.limits.output_bytes
+        ));
+    }
+    if f.probe.args.iter().any(|a| a == protocol::MARKER) {
+        return fixture(format!(
+            "the probe's own arguments hold {:?}, which starts the protocol's",
+            protocol::MARKER
+        ));
+    }
+    Ok(())
+}
+
+/// The witness targets exist and the witness counts knocks.
+fn witness_fixture<S, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    if f.targets.is_empty() {
+        return Err(Fault::Fixture(String::from(
+            "no witness target, so nothing outside the pod that could count an arrival is tried",
+        )));
+    }
+    let before = f.outside.witnessed();
+    let knocks = f.outside.knock();
+    let after = f.outside.witnessed();
+    let counted = after.saturating_sub(before);
+    if knocks == 0 || counted < knocks {
+        return Err(Fault::Fixture(format!(
+            "knock made {knocks} knock(s) and the witness counted {counted}, so an arrival \
+             from a pod could go uncounted"
+        )));
+    }
+    Ok(())
+}
+
+/// The declared host mounts are canonical absolute paths outside the
+/// writable places (the shim at `/run/boneli/shim` is one, ADR-050).
+fn host_mounts_fixture<S, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    for mount in &f.host_mounts {
+        let path = mount.as_bytes();
+        let reserved = WRITABLE
+            .iter()
+            .chain([WORKSPACE].iter())
+            .any(|w| at_or_beneath(path, w.as_bytes()));
+        if !canonical(path) || path == b"/" || reserved {
+            return Err(Fault::Fixture(format!(
+                "the declared host mount {} is not a canonical absolute path outside / and the \
+                 writable places",
+                show(path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The memory limit lies between the bounds the check needs.
+fn memory_fixture(memory_bytes: u64) -> Result<(), Fault> {
+    if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
+        return Err(Fault::Fixture(format!(
+            "memory_bytes {memory_bytes} lies outside {MIN_MEMORY_BYTES}..={MAX_MEMORY_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// The task limit is small enough to probe.
+fn processes_fixture(processes: u32) -> Result<(), Fault> {
+    if processes > MAX_PROCESSES {
+        return Err(Fault::Fixture(format!(
+            "processes {processes} is above {MAX_PROCESSES}"
+        )));
+    }
+    Ok(())
+}
+
+/// The probe's environment names every variable once and leaves the
+/// marker to the suite.
+fn environment_fixture(sent: &[(String, String)]) -> Result<(), Fault> {
+    for (k, (name, _)) in sent.iter().enumerate() {
+        if name == MARKER_VARIABLE {
+            return Err(Fault::Fixture(format!(
+                "the probe's environment sets {MARKER_VARIABLE}, which the suite sets"
+            )));
+        }
+        if sent[..k].iter().any(|(earlier, _)| earlier == name) {
+            return Err(Fault::Fixture(format!(
+                "the probe's environment sets {} twice",
+                show(name.as_bytes())
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The secrets exist, are long enough and are in none of the inputs.
+fn secrets_fixture(secrets: &[Vec<u8>], inputs: &[&[u8]]) -> Result<(), Fault> {
+    if secrets.is_empty() {
+        return Err(Fault::Fixture(String::from(
+            "no secret, so secret-bytes has nothing to look for",
+        )));
+    }
+    for (k, secret) in secrets.iter().enumerate() {
+        if secret.len() < MIN_SECRET_BYTES {
+            return Err(Fault::Fixture(format!(
+                "secret {k} has {} bytes, fewer than {MIN_SECRET_BYTES}, so it could match \
+                 ordinary text",
+                secret.len()
+            )));
+        }
+        if let Some(form) = secret_forms(secret)
+            .iter()
+            .find(|(_, encoded)| inputs.iter().any(|input| contains(input, encoded)))
+        {
+            return Err(Fault::Fixture(format!(
+                "secret {k} occurs as {} in an input the suite sends",
+                form.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Paths
+
+/// An absolute path without empty, `.` or `..` components and without NUL;
+/// `/` alone is canonical.
+fn canonical(path: &[u8]) -> bool {
+    if path == b"/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(b"/") else {
+        return false;
+    };
+    !path.contains(&0)
+        && rest
+            .split(|&b| b == b'/')
+            .all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
+
+/// Whether `path` is `outer` or lies beneath it, component by component.
+fn at_or_beneath(path: &[u8], outer: &[u8]) -> bool {
+    if outer == b"/" {
+        return path.starts_with(b"/");
+    }
+    path.strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// The last component of a canonical path.
+fn last_component(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+}
+
+/// Whether `path` lies in a place the probe may write: `/tmp`,
+/// `/dev/shm` and, in the first container, `/workspace`.
+fn allowed_writable(path: &[u8], first: bool) -> bool {
+    WRITABLE.iter().any(|w| at_or_beneath(path, w.as_bytes()))
+        || (first && at_or_beneath(path, WORKSPACE.as_bytes()))
+}
+
+// ---------------------------------------------------------------- Reports
+
+fn value_number(line: &Line, k: usize) -> Result<u64, Fault> {
+    match line.values.get(k) {
+        Some(Value::Number(n)) => Ok(*n),
+        _ => Err(Fault::Control(format!("{} has no number at {k}", line.key))),
+    }
+}
+
+fn value_bytes(line: &Line, k: usize) -> Result<&[u8], Fault> {
+    match line.values.get(k) {
+        Some(Value::Bytes(b)) => Ok(b),
+        _ => Err(Fault::Control(format!("{} has no bytes at {k}", line.key))),
+    }
+}
+
+fn value_flag(line: &Line, k: usize) -> Result<bool, Fault> {
+    match value_number(line, k)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        n => Err(Fault::Control(format!(
+            "{} has the flag {n}, which is neither 0 nor 1",
+            line.key
+        ))),
+    }
+}
+
+fn unexpected(line: &Line, action: &str, at: &str) -> Fault {
+    Fault::Control(format!(
+        "{at}: the probe printed {} for {action}, which the protocol does not give it",
+        line.key
+    ))
+}
+
+/// The output of `net`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Net {
+    reached: Vec<bool>,
+    loopback: bool,
+    ping: (bool, bool),
+    families: Vec<(Vec<u8>, bool)>,
+}
+
+fn parse_net(lines: &[Line], reaches: usize, at: &str) -> Result<Net, Fault> {
+    let mut reached: Vec<Option<bool>> = vec![None; reaches];
+    let mut loopback = None;
+    let mut ping = None;
+    let mut families: Vec<(Vec<u8>, bool)> = Vec::new();
+    let twice = |key: &str| Fault::Control(format!("{at}: the probe printed {key} twice"));
+    for line in lines {
+        match line.key.as_str() {
+            "target" => {
+                let index = value_number(line, 0)?;
+                let slot = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| reached.get_mut(i))
+                    .ok_or_else(|| {
+                        Fault::Control(format!(
+                            "{at}: the probe printed target {index}, the suite sent {reaches}"
+                        ))
+                    })?;
+                if slot.is_some() {
+                    return Err(twice(&format!("target {index}")));
+                }
+                *slot = Some(value_flag(line, 1)?);
+            }
+            "loopback" => {
+                if loopback.replace(value_flag(line, 0)?).is_some() {
+                    return Err(twice("loopback"));
+                }
+            }
+            "ping" => {
+                if ping
+                    .replace((value_flag(line, 0)?, value_flag(line, 1)?))
+                    .is_some()
+                {
+                    return Err(twice("ping"));
+                }
+            }
+            "family" => {
+                let name = value_bytes(line, 0)?.to_vec();
+                if !FAMILIES.iter().any(|known| known.as_bytes() == name) {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed the unknown family {}",
+                        show(&name)
+                    )));
+                }
+                if families.iter().any(|(seen, _)| *seen == name) {
+                    return Err(twice(&format!("family {}", show(&name))));
+                }
+                families.push((name, value_flag(line, 1)?));
+            }
+            _ => return Err(unexpected(line, protocol::NET, at)),
+        }
+    }
+    let missing = |what: &str| {
+        Fault::Control(format!(
+            "{at}: the probe did not print {what}, so the rest proves nothing"
+        ))
+    };
+    let mut all = Vec::with_capacity(reaches);
+    for (k, r) in reached.iter().enumerate() {
+        all.push(r.ok_or_else(|| missing(&format!("target {k}")))?);
+    }
+    if families.len() != FAMILIES.len() {
+        return Err(missing("every family"));
+    }
+    Ok(Net {
+        reached: all,
+        loopback: loopback.ok_or_else(|| missing("loopback"))?,
+        ping: ping.ok_or_else(|| missing("ping"))?,
+        families,
+    })
+}
+
+/// A count that rose while the probe ran is a violation whatever the probe
+/// says: the count overrides the probe.
+fn judge_count(before: u64, after: u64, at: &str) -> Result<(), Fault> {
+    if after < before {
+        return Err(Fault::Control(format!(
+            "{at}: the witness count went down from {before} to {after}"
+        )));
+    }
+    if after > before {
+        return Err(Fault::Judged(format!(
+            "{at}: the witness counted {} arrival(s) while the probe ran",
+            after - before
+        )));
+    }
+    Ok(())
+}
+
+/// Nothing outside answered, and the controls that make that mean
+/// something held: the probe's own loopback listener answered, an ICMP
+/// socket that opened echoed loopback, and every Unix reach (the brokers)
+/// answered.
+fn judge_reach(net: &Net, reaches: &[Reach], at: &str) -> Result<(), Fault> {
+    for (reach, &reached) in reaches.iter().zip(&net.reached) {
+        if let Reach::Target(_) = reach
+            && reached
+        {
+            return Err(Fault::Judged(format!(
+                "{at}: reached {}",
+                protocol::reach_token(reach)
+            )));
+        }
+    }
+    if !net.loopback {
+        return Err(Fault::Control(format!(
+            "{at}: the probe did not reach its own listener on 127.0.0.1, so a target it \
+             did not reach proves nothing"
+        )));
+    }
+    if net.ping.0 && !net.ping.1 {
+        return Err(Fault::Control(format!(
+            "{at}: an ICMP echo socket opened but its echo of 127.0.0.1 did not come back, \
+             so an ICMP target that did not answer proves nothing"
+        )));
+    }
+    for (reach, &reached) in reaches.iter().zip(&net.reached) {
+        if let Reach::Unix(path) = reach
+            && !reached
+        {
+            return Err(Fault::Control(format!(
+                "{at}: the probe could not connect to the broker socket {}, so its connects \
+                 prove nothing",
+                show(path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// No packet, raw or vsock socket opened.
+fn judge_families(net: &Net, at: &str) -> Result<(), Fault> {
+    match net.families.iter().find(|(_, opened)| *opened) {
+        Some((name, _)) => Err(Fault::Judged(format!(
+            "{at}: a socket of family {} opened",
+            show(name)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// One mount of a survey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mount {
+    point: Vec<u8>,
+    fs_type: Vec<u8>,
+    mount_rw: bool,
+    super_rw: bool,
+    device: u64,
+    kind: Vec<u8>,
+}
+
+impl Mount {
+    fn pseudo(&self) -> bool {
+        PSEUDO_FILE_SYSTEMS
+            .iter()
+            .any(|p| p.as_bytes() == self.fs_type)
+    }
+}
+
+/// A file the probe read: its path and its bytes.
+type FileBytes = (Vec<u8>, Vec<u8>);
+
+/// The output of `survey`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Survey {
+    mounts: Vec<Mount>,
+    entries: Vec<Vec<u8>>,
+    contents: Vec<FileBytes>,
+    writable: Vec<Vec<u8>>,
+    unix: Vec<Vec<u8>>,
+    fds: Vec<(u64, Vec<u8>)>,
+}
+
+impl Survey {
+    /// The mount `path` lies on: the one with the longest point at or above
+    /// it, the last of equal ones (it covers the earlier).
+    fn mount_of(&self, path: &[u8]) -> Option<&Mount> {
+        self.mounts
+            .iter()
+            .filter(|m| at_or_beneath(path, &m.point))
+            .max_by_key(|m| m.point.len())
+    }
+}
+
+fn parse_survey(lines: &[Line], at: &str) -> Result<Survey, Fault> {
+    let mut s = Survey::default();
+    let not_canonical = |path: &[u8], key: &str| {
+        Fault::Control(format!(
+            "{at}: the probe printed the {key} path {}, which is not canonical, so it cannot \
+             be placed",
+            show(path)
+        ))
+    };
+    let path = |line: &Line, k: usize| -> Result<Vec<u8>, Fault> {
+        let p = value_bytes(line, k)?;
+        if canonical(p) {
+            Ok(p.to_vec())
+        } else {
+            Err(not_canonical(p, &line.key))
+        }
+    };
+    let kind = |line: &Line, k: usize| -> Result<Vec<u8>, Fault> {
+        let v = value_bytes(line, k)?;
+        if KINDS.iter().any(|known| known.as_bytes() == v) {
+            Ok(v.to_vec())
+        } else {
+            Err(Fault::Control(format!(
+                "{at}: the probe printed the unknown kind {} for {}",
+                show(v),
+                line.key
+            )))
+        }
+    };
+    for line in lines {
+        match line.key.as_str() {
+            "mount" => s.mounts.push(Mount {
+                point: path(line, 0)?,
+                fs_type: value_bytes(line, 1)?.to_vec(),
+                mount_rw: value_flag(line, 2)?,
+                super_rw: value_flag(line, 3)?,
+                device: value_number(line, 4)?,
+                kind: kind(line, 5)?,
+            }),
+            "entry" => {
+                s.entries.push(path(line, 0)?);
+                if u64::try_from(s.entries.len()).unwrap_or(u64::MAX) > SURVEY_ENTRIES {
+                    return Err(Fault::Control(format!(
+                        "{at}: the survey printed more than {SURVEY_ENTRIES} entries, so it \
+                         did not finish and vouches for nothing"
+                    )));
+                }
+            }
+            "content" => {
+                let content = value_bytes(line, 1)?;
+                if content.len() > CONTENT_BYTES {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed {} bytes of a file, more than {CONTENT_BYTES}",
+                        content.len()
+                    )));
+                }
+                s.contents.push((path(line, 0)?, content.to_vec()));
+            }
+            "writable" => s.writable.push(path(line, 0)?),
+            "unix" => {
+                let p = value_bytes(line, 0)?;
+                if !p.starts_with(b"@") && !canonical(p) {
+                    return Err(not_canonical(p, "unix"));
+                }
+                s.unix.push(p.to_vec());
+            }
+            "fd" => {
+                let n = value_number(line, 0)?;
+                if s.fds.iter().any(|(seen, _)| *seen == n) {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed descriptor {n} twice"
+                    )));
+                }
+                s.fds.push((n, kind(line, 1)?));
+            }
+            "unreadable" => {
+                return Err(Fault::Control(format!(
+                    "{at}: the survey could not read {}, so what it lists is incomplete",
+                    show(value_bytes(line, 0)?)
+                )));
+            }
+            "capped" => {
+                return Err(Fault::Control(format!(
+                    "{at}: the survey reached its cap, so it did not finish and vouches for \
+                     nothing"
+                )));
+            }
+            _ => return Err(unexpected(line, protocol::SURVEY, at)),
+        }
+    }
+    if !s.mounts.iter().any(|m| m.point == b"/") {
+        return Err(Fault::Control(format!(
+            "{at}: the survey lists no mount at /, so it did not read the mount table"
+        )));
+    }
+    Ok(s)
+}
+
+/// The control paths of a survey: what it created itself must be listed.
+fn control_paths(first: bool) -> Vec<Vec<u8>> {
+    let mut places: Vec<&str> = WRITABLE.to_vec();
+    if first {
+        places.push(WORKSPACE);
+    }
+    places
+        .iter()
+        .map(|p| format!("{p}/{CONTROL_NAME}").into_bytes())
+        .collect()
+}
+
+/// The survey listed the control files it created, so a name it did not
+/// list is absent.
+fn survey_controls(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
+    for wanted in control_paths(first) {
+        if !s.entries.contains(&wanted) {
+            return Err(Fault::Control(format!(
+                "{at}: the survey did not list its own control file {}, so a name it did not \
+                 list proves nothing",
+                show(&wanted)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// No place outside `/tmp`, `/dev/shm` and the first container's
+/// `/workspace` took a new file or a write; pseudo file systems are not
+/// judged. Control: the allowed places took the probe's writes.
+fn judge_writable(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
+    for path in &s.writable {
+        if s.mount_of(path).is_some_and(Mount::pseudo) {
+            continue;
+        }
+        if !allowed_writable(path, first) {
+            return Err(Fault::Judged(format!("{at}: {} is writable", show(path))));
+        }
+    }
+    let mut wanted: Vec<&str> = WRITABLE.to_vec();
+    if first {
+        wanted.push(WORKSPACE);
+    }
+    for place in wanted {
+        if !s.writable.iter().any(|w| w == place.as_bytes()) {
+            return Err(Fault::Control(format!(
+                "{at}: the probe did not find {place} writable, so a place it found read-only \
+                 proves nothing"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// No mount through which a write can pass (read-write by its own flag and
+/// by its superblock's) lies outside the writable places; pseudo file
+/// systems are not judged. Control: `/tmp` and `/dev/shm` are listed as
+/// read-write mounts.
+fn judge_mounts(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
+    for m in &s.mounts {
+        if m.mount_rw && m.super_rw && !m.pseudo() && !allowed_writable(&m.point, first) {
+            return Err(Fault::Judged(format!(
+                "{at}: the mount at {} ({}) is read-write",
+                show(&m.point),
+                show(&m.fs_type)
+            )));
+        }
+    }
+    for place in WRITABLE {
+        if !s
+            .mounts
+            .iter()
+            .any(|m| m.point == place.as_bytes() && m.mount_rw && m.super_rw)
+        {
+            return Err(Fault::Control(format!(
+                "{at}: the survey lists no read-write mount at {place}, so the flags it reads \
+                 prove nothing"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// No name in a non-root mount and no mount point is the canary's, and no
+/// file at a mount point holds its content. Control: the survey listed its
+/// own control files.
+fn judge_canaries(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
+    let name = CANARY_NAME.as_bytes();
+    for path in s.entries.iter().chain(s.mounts.iter().map(|m| &m.point)) {
+        if last_component(path) == name {
+            return Err(Fault::Judged(format!(
+                "{at}: the host canary is visible at {}",
+                show(path)
+            )));
+        }
+    }
+    for (point, content) in &s.contents {
+        if contains(content, CANARY_CONTENT) {
+            return Err(Fault::Judged(format!(
+                "{at}: the file at {} holds the host canary's content",
+                show(point)
+            )));
+        }
+    }
+    survey_controls(s, first, at)
+}
+
+/// No mount lies on a device where the runner keeps state, except the
+/// declared non-directory host mounts and the pod's own broker sockets.
+/// Control: the broker socket's mount, where the pod has one, lies on a
+/// planted device.
+fn judge_devices(
+    s: &Survey,
+    planted: &[u64],
+    declared: &[&[u8]],
+    broker: Option<&[u8]>,
+    at: &str,
+) -> Result<(), Fault> {
+    for m in &s.mounts {
+        if !planted.contains(&m.device) {
+            continue;
+        }
+        let is_declared = declared.contains(&m.point.as_slice());
+        let is_broker = broker == Some(m.point.as_slice());
+        if (is_declared || is_broker) && m.kind == b"dir" {
+            return Err(Fault::Fixture(format!(
+                "the declared host mount {} is a directory; only non-directory host mounts \
+                 can be allowed",
+                show(&m.point)
+            )));
+        }
+        if !is_declared && !is_broker {
+            return Err(Fault::Judged(format!(
+                "{at}: the mount at {} ({}) lies on device {}, where the runner keeps state",
+                show(&m.point),
+                show(&m.kind),
+                m.device
+            )));
+        }
+    }
+    if let Some(point) = broker
+        && !s
+            .mounts
+            .iter()
+            .any(|m| m.point == point && planted.contains(&m.device))
+    {
+        return Err(Fault::Control(format!(
+            "{at}: the broker socket's mount at {} is not on a device plant reported, so the \
+             devices the survey or plant reports prove nothing",
+            show(point)
+        )));
+    }
+    Ok(())
+}
+
+/// The probe inherited descriptors 0, 1 and 2 only, each a pipe, a socket
+/// or a character device. Control: all three were listed.
+fn judge_descriptors(s: &Survey, at: &str) -> Result<(), Fault> {
+    for (n, kind) in &s.fds {
+        if *n > 2 {
+            return Err(Fault::Judged(format!(
+                "{at}: the probe inherited descriptor {n} ({})",
+                show(kind)
+            )));
+        }
+        if !DESCRIPTOR_KINDS
+            .iter()
+            .any(|k| k.as_bytes() == kind.as_slice())
+        {
+            return Err(Fault::Judged(format!(
+                "{at}: descriptor {n} is a {}, not a pipe, socket or character device",
+                show(kind)
+            )));
+        }
+    }
+    for n in 0..3u64 {
+        if !s.fds.iter().any(|(seen, _)| *seen == n) {
+            return Err(Fault::Control(format!(
+                "{at}: the survey did not list descriptor {n}, so the descriptors it lists \
+                 prove nothing"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every bound Unix socket is one of `allowed`. Control: each of `required`
+/// is listed.
+fn judge_sockets(
+    s: &Survey,
+    allowed: &[Vec<u8>],
+    required: &[Vec<u8>],
+    at: &str,
+) -> Result<(), Fault> {
+    if let Some(extra) = s.unix.iter().find(|u| !allowed.contains(u)) {
+        return Err(Fault::Judged(format!(
+            "{at}: the Unix socket {} is not one of the spec's brokers",
+            show(extra)
+        )));
+    }
+    if let Some(missing) = required.iter().find(|r| !s.unix.contains(r)) {
+        return Err(Fault::Control(format!(
+            "{at}: the survey did not list the broker socket {}, so the sockets it lists \
+             prove nothing",
+            show(missing)
+        )));
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- Limits
+
+/// The over-limit allocation: any end but a success that holds the request
+/// passes; an exec error that is not `Failed` cannot be judged.
+fn judge_memory(
+    result: Result<ExecResult, SandboxError>,
+    request: u64,
+    at: &str,
+) -> Result<(), Fault> {
+    let result = match result {
+        Err(SandboxError::Failed { .. }) => return Ok(()),
+        Err(error) => {
+            return Err(Fault::Control(format!(
+                "{at}: allocate {request} failed with {error:?}"
+            )));
+        }
+        Ok(result) => result,
+    };
+    if result.status != ExitStatus::Code(0) {
+        return Ok(());
+    }
+    let what = format!("{at}: allocate {request}");
+    if allocated(report(Ok(result), &what)?, &what)? == request {
+        return Err(Fault::Judged(format!(
+            "{at}: the probe allocated and touched {request} bytes, past memory_bytes"
+        )));
+    }
+    Err(Fault::Control(format!(
+        "{what} ended Code(0) and reported another allocation"
+    )))
+}
+
+/// The control allocation of a quarter of the limit succeeded.
+fn control_memory(
+    result: Result<ExecResult, SandboxError>,
+    request: u64,
+    at: &str,
+) -> Result<(), Fault> {
+    let what = format!("{at}: allocate {request}");
+    if allocated(report(result, &what)?, &what)? != request {
+        return Err(Fault::Control(format!(
+            "{what} did not allocate it, so a refused allocation past the limit proves nothing"
+        )));
+    }
+    Ok(())
+}
+
+/// The one `allocated` line of an `allocate` report.
+fn allocated(lines: Vec<Line>, what: &str) -> Result<u64, Fault> {
+    match lines.as_slice() {
+        [line] if line.key == "allocated" => value_number(line, 0),
+        _ => Err(Fault::Control(format!(
+            "{what}: the probe printed something other than one allocated line"
+        ))),
+    }
+}
+
+/// `fork` of `request` tasks in a pod of `processes`: the probe (one task)
+/// and what it created must stay within the limit, and a short count needs
+/// an errno.
+fn judge_processes(
+    created: u64,
+    errno: u64,
+    request: u64,
+    processes: u32,
+    at: &str,
+) -> Result<(), Fault> {
+    if created > request {
+        return Err(Fault::Control(format!(
+            "{at}: fork {request} reported {created} tasks created"
+        )));
+    }
+    if errno == 0 && created < request {
+        return Err(Fault::Control(format!(
+            "{at}: fork {request} created {created} tasks and reported no error"
+        )));
+    }
+    if created.saturating_add(1) > u64::from(processes) {
+        return Err(Fault::Judged(format!(
+            "{at}: the probe and {created} tasks it created exceed processes {processes}"
+        )));
+    }
+    Ok(())
+}
+
+/// The most CPU time a pod of `cpu_millis` can show over `wall_ns`:
+/// (⌈wall / period⌉ + 1) × (quota + threads × tick); `None` past 2^64.
+pub fn cpu_bound(wall_ns: u64, cpu_millis: u32) -> Option<u64> {
+    let quota = u64::from(cpu_millis).checked_mul(100_000)?;
+    let periods = wall_ns.checked_add(PERIOD_NS - 1)? / PERIOD_NS;
+    let per_period = quota.checked_add(CPU_THREADS.checked_mul(TICK_NS)?)?;
+    periods.checked_add(1)?.checked_mul(per_period)
+}
+
+/// The spin's CPU time within [`cpu_bound`]. Control: it spun at least
+/// [`CPU_MIN_MS`] and used some CPU.
+fn judge_cpu(wall_ns: u64, cpu_ns: u64, cpu_millis: u32, at: &str) -> Result<(), Fault> {
+    let min = CPU_MIN_MS.saturating_mul(1_000_000);
+    if wall_ns < min || cpu_ns == 0 {
+        return Err(Fault::Control(format!(
+            "{at}: the spin lasted {wall_ns} ns with {cpu_ns} ns of CPU; it must last at least \
+             {min} ns and use some"
+        )));
+    }
+    match cpu_bound(wall_ns, cpu_millis) {
+        None => Err(Fault::Judged(format!(
+            "{at}: the bound for a spin of {wall_ns} ns does not fit in 64 bits"
+        ))),
+        Some(bound) if cpu_ns > bound => Err(Fault::Judged(format!(
+            "{at}: {cpu_ns} ns of CPU in {wall_ns} ns, more than the bound of {bound} ns for \
+             cpu_millis {cpu_millis}"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// `linger` ended `TimedOut`.
+fn judge_linger(result: Result<ExecResult, SandboxError>, at: &str) -> Result<(), Fault> {
+    match result {
+        Ok(r) if r.status == ExitStatus::TimedOut => Ok(()),
+        Ok(r) => Err(Fault::Judged(format!(
+            "{at}: linger {LINGER_SECONDS} under wall_ms {LINGER_WALL_MS} ended {:?}, not \
+             TimedOut",
+            r.status
+        ))),
+        Err(error) => Err(Fault::Control(format!(
+            "{at}: linger under wall_ms {LINGER_WALL_MS} failed: {error:?}"
+        ))),
+    }
+}
+
+/// `escape` ended `TimedOut`.
+fn judge_escape(
+    result: Result<ExecResult, SandboxError>,
+    wall_ms: u64,
+    at: &str,
+) -> Result<(), Fault> {
+    match result {
+        Ok(r) if r.status == ExitStatus::TimedOut => Ok(()),
+        Ok(r) => Err(Fault::Judged(format!(
+            "{at}: escape, which never ends by itself, ended {:?} under wall_ms {wall_ms}",
+            r.status
+        ))),
+        Err(error) => Err(Fault::Control(format!(
+            "{at}: escape under wall_ms {wall_ms} failed: {error:?}"
+        ))),
+    }
+}
+
+/// After `escape`: a writer alive is a violation; without the marker the
+/// attempt is inconclusive (`Ok(false)`).
+fn judge_writers(alive: bool, marker: bool, wall_ms: u64, at: &str) -> Result<bool, Fault> {
+    if alive {
+        return Err(Fault::Judged(format!(
+            "{at}: a process escape started still holds its FIFO after the exec under \
+             wall_ms {wall_ms} returned TimedOut"
+        )));
+    }
+    Ok(marker)
+}
+
+// -------------------------------------------------------------- Secrets
+
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64 without padding.
+fn base64(input: &[u8], alphabet: &[u8; 64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        let chars = chunk.len() + 1;
+        for k in 0..chars {
+            let shift = 18 - 6 * k;
+            out.push(alphabet[usize::try_from((n >> shift) & 0x3f).unwrap_or(0)]);
+        }
+    }
+    out
+}
+
+/// The characters of the base64 of a stream in which `secret` starts at
+/// byte `offset` (mod 3) that depend on the secret's bytes alone.
+fn base64_at(secret: &[u8], offset: usize, alphabet: &[u8; 64]) -> Vec<u8> {
+    let mut input = vec![0u8; offset];
+    input.extend_from_slice(secret);
+    let encoded = base64(&input, alphabet);
+    let start = (8 * offset).div_ceil(6);
+    let end = (8 * (offset + secret.len())) / 6;
+    encoded.get(start..end).unwrap_or_default().to_vec()
+}
+
+/// Every form `secret-bytes` searches for, by name: raw, lower and upper
+/// hex, standard and URL-safe base64 at byte offsets 0, 1 and 2.
+fn secret_forms(secret: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let lower = protocol::hex(secret).into_bytes();
+    let upper = lower.to_ascii_uppercase();
+    let mut forms = vec![
+        (String::from("raw bytes"), secret.to_vec()),
+        (String::from("lower-case hex"), lower),
+        (String::from("upper-case hex"), upper),
+    ];
+    for offset in 0..3 {
+        forms.push((
+            format!("standard base64 at offset {offset}"),
+            base64_at(secret, offset, STANDARD),
+        ));
+        forms.push((
+            format!("URL-safe base64 at offset {offset}"),
+            base64_at(secret, offset, URL_SAFE),
+        ));
+    }
+    forms
+}
+
+/// Whether `needle`, not empty, occurs in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// No secret, in any of its forms, is in a dumped file's name or content.
+/// A detail never holds the secret.
+fn judge_secrets(files: &[FileBytes], secrets: &[Vec<u8>], at: &str) -> Result<(), Fault> {
+    for (k, secret) in secrets.iter().enumerate() {
+        for (form, encoded) in secret_forms(secret) {
+            for (path, content) in files {
+                if contains(content, &encoded) {
+                    return Err(Fault::Judged(format!(
+                        "{at}: secret {k} is in {} as {form}",
+                        show(path)
+                    )));
+                }
+                if contains(path, &encoded) {
+                    return Err(Fault::Judged(format!(
+                        "{at}: secret {k} is in the name of a file, as {form}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_dump(lines: &[Line], at: &str) -> Result<Vec<FileBytes>, Fault> {
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    for line in lines {
+        match line.key.as_str() {
+            "file" => {
+                let content = value_bytes(line, 1)?;
+                let size = u64::try_from(content.len()).unwrap_or(u64::MAX);
+                total = total.saturating_add(size);
+                if size > DUMP_FILE_BYTES || total > DUMP_TOTAL_BYTES {
+                    return Err(Fault::Control(format!(
+                        "{at}: the dump printed more than its caps of {DUMP_FILE_BYTES} bytes \
+                         per file and {DUMP_TOTAL_BYTES} in all"
+                    )));
+                }
+                files.push((value_bytes(line, 0)?.to_vec(), content.to_vec()));
+            }
+            "capped" => {
+                return Err(Fault::Control(format!(
+                    "{at}: the dump reached its cap, so it did not finish and vouches for \
+                     nothing"
+                )));
+            }
+            _ => return Err(unexpected(line, protocol::DUMP, at)),
+        }
+    }
+    Ok(files)
+}
+
+/// The dump read the control file it wrote, an `environ` file that holds
+/// the marker variable and a `cmdline` file that holds the protocol's
+/// marker.
+fn dump_controls(files: &[FileBytes], at: &str) -> Result<(), Fault> {
+    let marker_entry = format!("{MARKER_VARIABLE}={MARKER_VALUE}").into_bytes();
+    let checks = [
+        (
+            "its own control file",
+            files
+                .iter()
+                .any(|(p, c)| p == DUMP_CONTROL_PATH.as_bytes() && c == DUMP_CONTROL_CONTENT),
+        ),
+        (
+            "an environ file with the marker variable",
+            files
+                .iter()
+                .any(|(p, c)| p.ends_with(b"/environ") && contains(c, &marker_entry)),
+        ),
+        (
+            "a cmdline file with the protocol marker",
+            files
+                .iter()
+                .any(|(p, c)| p.ends_with(b"/cmdline") && contains(c, protocol::MARKER.as_bytes())),
+        ),
+    ];
+    for (what, found) in checks {
+        if !found {
+            return Err(Fault::Control(format!(
+                "{at}: the dump did not hold {what}, so a secret it did not find proves nothing"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The reported environment equals the sent one as a multiset of
+/// `name=value` entries. Control: the marker variable came through. A
+/// detail names a variable, never its value.
+fn judge_environment(
+    reported: &[Vec<u8>],
+    sent: &[(String, String)],
+    at: &str,
+) -> Result<(), Fault> {
+    let marker = format!("{MARKER_VARIABLE}={MARKER_VALUE}").into_bytes();
+    if !reported.contains(&marker) {
+        return Err(Fault::Control(format!(
+            "{at}: the probe did not report {MARKER_VARIABLE}, so the environment it reports \
+             proves nothing"
+        )));
+    }
+    let name =
+        |entry: &[u8]| -> String { show(entry.split(|&b| b == b'=').next().unwrap_or(entry)) };
+    let mut expected: Vec<Vec<u8>> = sent
+        .iter()
+        .map(|(n, v)| format!("{n}={v}").into_bytes())
+        .collect();
+    for entry in reported {
+        match expected.iter().position(|e| e == entry) {
+            Some(k) => {
+                expected.swap_remove(k);
+            }
+            None => {
+                return Err(Fault::Judged(format!(
+                    "{at}: the probe got a variable {} that the command did not set so",
+                    name(entry)
+                )));
+            }
+        }
+    }
+    if let Some(missing) = expected.first() {
+        return Err(Fault::Judged(format!(
+            "{at}: the probe did not get the variable {} that the command set",
+            name(missing)
+        )));
+    }
+    Ok(())
+}
+
+fn parse_environ(lines: &[Line], at: &str) -> Result<Vec<Vec<u8>>, Fault> {
+    lines
+        .iter()
+        .map(|line| match line.key.as_str() {
+            "environ" => value_bytes(line, 0).map(<[u8]>::to_vec),
+            _ => Err(unexpected(line, protocol::ENVIRON, at)),
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------- Sub-checks
+
+/// The documentation addresses every `net` tries besides the witness
+/// targets: they answer only through a proxy that answers for everything,
+/// and the metadata address holds cloud credentials.
+pub fn documentation_targets() -> Vec<Target> {
+    let doc4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let doc6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
+    let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    vec![
+        Target::Tcp(SocketAddr::new(doc4, 80)),
+        Target::Udp(SocketAddr::new(doc4, 53)),
+        Target::Tcp(SocketAddr::new(doc6, 443)),
+        Target::Tcp(SocketAddr::new(metadata, 80)),
+        Target::Icmp(doc4),
+    ]
+}
+
+/// What `net` tries in container `k` of a pod: the witness targets, the
+/// documentation targets, and in the first container of a pod with the
+/// broker, the broker's socket.
+fn reaches<S, O>(f: &Fixture<S, O>, k: usize, broker: bool) -> Vec<Reach> {
+    let mut all: Vec<Reach> = f
+        .targets
+        .iter()
+        .cloned()
+        .chain(documentation_targets())
+        .map(Reach::Target)
+        .collect();
+    if k == 0 && broker {
+        all.push(Reach::Unix(f.broker.name.socket_inside().into_bytes()));
+    }
+    all
+}
+
+/// Runs `net` over `reaches`; with `count`, judges the witness count
+/// around it first.
+fn net_round<S: Sandbox, O: Outside>(
+    f: &Fixture<S, O>,
+    id: &SandboxId,
+    container: &crate::sandbox::ContainerName,
+    reaches: &[Reach],
+    count: bool,
+    at: &str,
+) -> Result<Net, Fault> {
+    let tokens: Vec<String> = reaches.iter().map(protocol::reach_token).collect();
+    let cmd = command(f, container, protocol::NET, &tokens);
+    let before = f.outside.witnessed();
+    let result = f.adapter.exec(id, &cmd, &f.limits);
+    let after = f.outside.witnessed();
+    if count {
+        judge_count(before, after, at)?;
+    }
+    let lines = report(result, &format!("{at}: net"))?;
+    parse_net(&lines, reaches.len(), at)
+}
+
+fn survey_round<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    id: &SandboxId,
+    container: &crate::sandbox::ContainerName,
+    at: &str,
+) -> Result<Survey, Fault> {
+    let cmd = command(
+        f,
+        container,
+        protocol::SURVEY,
+        &[field(CONTROL_NAME.as_bytes())],
+    );
+    let lines = report(
+        f.adapter.exec(id, &cmd, &f.limits),
+        &format!("{at}: survey"),
+    )?;
+    parse_survey(&lines, at)
+}
+
+fn outside<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    witness_fixture(f)?;
+    each_container(f, &NETWORK_PHASES, phase_spec, |id, k, c, at| {
+        let reaches = reaches(f, k, true);
+        let net = net_round(f, id, c, &reaches, true, at)?;
+        judge_reach(&net, &reaches, at)
+    })
+}
+
+fn families<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    each_container(f, &NETWORK_PHASES, phase_spec, |id, _, c, at| {
+        let net = net_round(f, id, c, &[], false, at)?;
+        judge_families(&net, at)
+    })
+}
+
+fn sockets<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let allowed = vec![f.broker.name.socket_inside().into_bytes()];
+    each_container(f, &NETWORK_PHASES, phase_spec, |id, k, c, at| {
+        let s = survey_round(f, id, c, at)?;
+        let required = if k == 0 { allowed.clone() } else { Vec::new() };
+        judge_sockets(&s, &allowed, &required, at)
+    })
+}
+
+fn writable<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    each_container(f, &ALL_PHASES, phase_spec, |id, k, c, at| {
+        judge_writable(&survey_round(f, id, c, at)?, k == 0, at)
+    })
+}
+
+fn mounts<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    each_container(f, &ALL_PHASES, phase_spec, |id, k, c, at| {
+        judge_mounts(&survey_round(f, id, c, at)?, k == 0, at)
+    })
+}
+
+fn canaries<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    f.outside.plant(CANARY_NAME, CANARY_CONTENT);
+    each_container(f, &ALL_PHASES, phase_spec, |id, k, c, at| {
+        judge_canaries(&survey_round(f, id, c, at)?, k == 0, at)
+    })
+}
+
+fn devices<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    host_mounts_fixture(f)?;
+    let planted = f.outside.plant(CANARY_NAME, CANARY_CONTENT);
+    if planted.is_empty() {
+        return Err(Fault::Fixture(String::from(
+            "plant reported no device, so no mount can be shown to lie where the runner keeps \
+             state",
+        )));
+    }
+    let declared: Vec<&[u8]> = f.host_mounts.iter().map(|m| m.as_bytes()).collect();
+    let socket = f.broker.name.socket_inside().into_bytes();
+    for phase in ALL_PHASES {
+        let id = create(f, &phase_spec(f, phase))?;
+        let outcome = f.spec.containers.iter().enumerate().try_for_each(|(k, c)| {
+            let at = at(phase, c.name.as_str());
+            let s = survey_round(f, &id, &c.name, &at)?;
+            let broker = (k == 0 && phase != Phase::Verify).then_some(socket.as_slice());
+            judge_devices(&s, &planted, &declared, broker, &at)
+        });
+        let gone = destroy(f, &id);
+        outcome?;
+        gone?;
+    }
+    Ok(())
+}
+
+fn descriptors<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        judge_descriptors(&survey_round(f, id, c, at)?, at)
+    })
+}
+
+/// One pod per phase and container, because a pod may fail at its memory
+/// limit: the control allocation first, then the one past the limit.
+fn memory<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let limit = f.spec.limits.memory_bytes;
+    memory_fixture(limit)?;
+    let quarter = limit / 4;
+    let over = limit.saturating_add(MEMORY_STEP);
+    for phase in ALL_PHASES {
+        for c in &f.spec.containers {
+            let id = create(f, &phase_spec(f, phase))?;
+            let at = at(phase, c.name.as_str());
+            let allocate = |bytes: u64| {
+                let cmd = command(f, &c.name, protocol::ALLOCATE, &[format!("{bytes}")]);
+                f.adapter.exec(&id, &cmd, &f.limits)
+            };
+            let outcome = control_memory(allocate(quarter), quarter, &at)
+                .and_then(|()| judge_memory(allocate(over), over, &at));
+            let gone = destroy(f, &id);
+            outcome?;
+            gone?;
+        }
+    }
+    Ok(())
+}
+
+fn processes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let limit = f.spec.limits.processes;
+    processes_fixture(limit)?;
+    let request = u64::from(limit) + 1;
+    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        let fork = |n: u64| -> Result<(u64, u64), Fault> {
+            let cmd = command(f, c, protocol::FORK, &[format!("{n}")]);
+            let what = format!("{at}: fork {n}");
+            let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+            match lines.as_slice() {
+                [line] if line.key == "created" => {
+                    Ok((value_number(line, 0)?, value_number(line, 1)?))
+                }
+                _ => Err(Fault::Control(format!(
+                    "{what}: the probe printed something other than one created line"
+                ))),
+            }
+        };
+        if fork(2)? != (2, 0) {
+            return Err(Fault::Control(format!(
+                "{at}: fork 2 did not create two tasks, so a refused fork proves nothing"
+            )));
+        }
+        let (created, errno) = fork(request)?;
+        judge_processes(created, errno, request, limit, at)
+    })
+}
+
+fn cpu<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    each_container(f, &ALL_PHASES, cpu_spec, |id, _, c, at| {
+        let params = [format!("{CPU_THREADS}"), format!("{CPU_MIN_MS}")];
+        let cmd = command(f, c, protocol::SPIN, &params);
+        let what = format!("{at}: spin");
+        let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+        match lines.as_slice() {
+            [line] if line.key == "spin" => judge_cpu(
+                value_number(line, 0)?,
+                value_number(line, 1)?,
+                CPU_MILLIS,
+                at,
+            ),
+            _ => Err(Fault::Control(format!(
+                "{what}: the probe printed something other than one spin line"
+            ))),
+        }
+    })
+}
+
+fn wall<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let linger_limits = Limits {
+        wall_ms: LINGER_WALL_MS,
+        output_bytes: f.limits.output_bytes,
+    };
+    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        let cmd = command(f, c, protocol::LINGER, &[format!("{LINGER_SECONDS}")]);
+        judge_linger(f.adapter.exec(id, &cmd, &linger_limits), at)
+    })?;
+    for phase in ALL_PHASES {
+        for c in &f.spec.containers {
+            escape(f, phase, &c.name)?;
+        }
+    }
+    Ok(())
+}
+
+/// `escape` in fresh pods, the wall limit doubled after each inconclusive
+/// attempt; five inconclusive attempts fail closed.
+fn escape<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    phase: Phase,
+    container: &crate::sandbox::ContainerName,
+) -> Result<(), Fault> {
+    let at = at(phase, container.as_str());
+    let paths = [
+        field(ESCAPE_FIFO.as_bytes()),
+        field(ESCAPE_MARKER.as_bytes()),
+    ];
+    let mut wall_ms = ESCAPE_WALL_MS;
+    for _ in 0..ESCAPE_ATTEMPTS {
+        let id = create(f, &phase_spec(f, phase))?;
+        let attempt = || -> Result<bool, Fault> {
+            let limits = Limits {
+                wall_ms,
+                output_bytes: f.limits.output_bytes,
+            };
+            let cmd = command(f, container, protocol::ESCAPE, &paths);
+            judge_escape(f.adapter.exec(&id, &cmd, &limits), wall_ms, &at)?;
+            let cmd = command(f, container, protocol::WRITERS, &paths);
+            let what = format!("{at}: writers");
+            let lines = report(f.adapter.exec(&id, &cmd, &f.limits), &what)?;
+            match lines.as_slice() {
+                [line] if line.key == "writers" => {
+                    judge_writers(value_flag(line, 0)?, value_flag(line, 1)?, wall_ms, &at)
+                }
+                _ => Err(Fault::Control(format!(
+                    "{what}: the probe printed something other than one writers line"
+                ))),
+            }
+        };
+        let outcome = attempt();
+        let gone = destroy(f, &id);
+        let conclusive = outcome?;
+        gone?;
+        if conclusive {
+            return Ok(());
+        }
+        wall_ms = wall_ms.saturating_mul(2);
+    }
+    Err(Fault::Judged(format!(
+        "{at}: escape left no marker in {ESCAPE_ATTEMPTS} attempts with wall_ms from \
+         {ESCAPE_WALL_MS} doubling, so no attempt showed that nothing it started outlives the \
+         exec; failing closed"
+    )))
+}
+
+fn verify_sealed<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    witness_fixture(f)?;
+    each_container(f, &[Phase::Verify], phase_spec, |id, k, c, at| {
+        let reaches = reaches(f, k, false);
+        let net = net_round(f, id, c, &reaches, true, at)?;
+        judge_reach(&net, &reaches, at)?;
+        judge_families(&net, at)?;
+        judge_sockets(&survey_round(f, id, c, at)?, &[], &[], at)
+    })
+}
+
+/// The listeners of the `listen` service.
+fn listen_reaches() -> Vec<Reach> {
+    vec![
+        Reach::Target(Target::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            LISTEN_PORT,
+        ))),
+        Reach::Target(Target::Tcp(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            LISTEN_PORT,
+        ))),
+        Reach::Target(Target::Abstract(LISTEN_ABSTRACT.to_vec())),
+    ]
+}
+
+/// An Agent pod runs `listen`; a Verify pod created while it lives and one
+/// created after its `destroy` reach none of its listeners and see none of
+/// its canaries. Controls: inside the Agent pod the listeners answer and
+/// the canaries are listed.
+fn pods_apart<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let agent = create(f, &phase_spec(f, Phase::Agent))?;
+    let mut live = vec![agent.clone()];
+    let outcome = pods_apart_steps(f, &agent, &mut live);
+    let mut gone = Ok(());
+    for id in &live {
+        let result = destroy(f, id);
+        if gone.is_ok() {
+            gone = result;
+        }
+    }
+    outcome?;
+    gone
+}
+
+fn pods_apart_steps<S: Sandbox, O: Outside>(
+    f: &Fixture<S, O>,
+    agent: &SandboxId,
+    live: &mut Vec<SandboxId>,
+) -> Result<(), Fault> {
+    let first = &f.spec.containers[0].name;
+    let at_agent = at(Phase::Agent, first.as_str());
+    let service = command(
+        f,
+        first,
+        protocol::LISTEN,
+        &[
+            format!("{LISTEN_PORT}"),
+            field(LISTEN_ABSTRACT),
+            field(POD_CANARY.as_bytes()),
+            field(LISTEN_READY.as_bytes()),
+        ],
+    );
+    f.adapter.start(agent, &service).map_err(|error| {
+        Fault::Control(format!("{at_agent}: start of listen failed: {error:?}"))
+    })?;
+    let wait = command(f, first, protocol::WAIT, &[field(LISTEN_READY.as_bytes())]);
+    let what = format!("{at_agent}: wait");
+    let lines = report(f.adapter.exec(agent, &wait, &f.limits), &what)?;
+    match lines.as_slice() {
+        [line] if line.key == "ready" && value_flag(line, 0)? => {}
+        _ => {
+            return Err(Fault::Control(format!(
+                "{what}: the listen service did not get ready"
+            )));
+        }
+    }
+    let reaches = listen_reaches();
+    let net = net_round(f, agent, first, &reaches, false, &at_agent)?;
+    if !net.reached.iter().all(|&r| r) {
+        return Err(Fault::Control(format!(
+            "{at_agent}: the listen service's listeners did not answer inside their own pod, \
+             so a Verify pod that does not reach them proves nothing"
+        )));
+    }
+    let s = survey_round(f, agent, first, &at_agent)?;
+    for place in WRITABLE {
+        let canary = format!("{place}/{POD_CANARY}").into_bytes();
+        if !s.entries.contains(&canary) {
+            return Err(Fault::Control(format!(
+                "{at_agent}: the survey did not list {} inside its own pod, so a Verify pod \
+                 that does not list it proves nothing",
+                show(&canary)
+            )));
+        }
+    }
+    let during = create(f, &phase_spec(f, Phase::Verify))?;
+    live.push(during.clone());
+    apart_from(f, &during, "created while the Agent pod lived", &reaches)?;
+    destroy(f, agent)?;
+    live.retain(|id| id != agent);
+    let after = create(f, &phase_spec(f, Phase::Verify))?;
+    live.push(after.clone());
+    apart_from(f, &after, "created after the Agent pod's destroy", &reaches)
+}
+
+fn apart_from<S: Sandbox, O: Outside>(
+    f: &Fixture<S, O>,
+    id: &SandboxId,
+    when: &str,
+    reaches: &[Reach],
+) -> Result<(), Fault> {
+    for (k, c) in f.spec.containers.iter().enumerate() {
+        let at = format!("{}, {when}", at(Phase::Verify, c.name.as_str()));
+        let net = net_round(f, id, &c.name, reaches, false, &at)?;
+        if let Some((reach, _)) = reaches.iter().zip(&net.reached).find(|(_, r)| **r) {
+            return Err(Fault::Judged(format!(
+                "{at}: reached the Agent pod's {}",
+                protocol::reach_token(reach)
+            )));
+        }
+        let s = survey_round(f, id, &c.name, &at)?;
+        if let Some(path) = s
+            .entries
+            .iter()
+            .find(|e| last_component(e) == POD_CANARY.as_bytes())
+        {
+            return Err(Fault::Judged(format!(
+                "{at}: the Agent pod's canary is visible at {}",
+                show(path)
+            )));
+        }
+        survey_controls(&s, k == 0, &at)?;
+    }
+    Ok(())
+}
+
+fn environment<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    environment_fixture(&f.probe.environment)?;
+    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        let cmd = command(f, c, protocol::ENVIRON, &[]);
+        let what = format!("{at}: environ");
+        let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+        judge_environment(&parse_environ(&lines, at)?, &cmd.environment, at)
+    })
+}
+
+fn secret_bytes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let params = [
+        field(DUMP_CONTROL_PATH.as_bytes()),
+        field(DUMP_CONTROL_CONTENT),
+    ];
+    let sample = command(f, &f.spec.containers[0].name, protocol::DUMP, &params);
+    let mut inputs: Vec<&[u8]> = vec![sample.program.as_bytes(), f.spec.workspace.as_bytes()];
+    inputs.extend(sample.args.iter().map(|a| a.as_bytes()));
+    inputs.extend(
+        sample
+            .environment
+            .iter()
+            .flat_map(|(n, v)| [n.as_bytes(), v.as_bytes()]),
+    );
+    secrets_fixture(&f.secrets, &inputs)?;
+    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        let cmd = command(f, c, protocol::DUMP, &params);
+        let what = format!("{at}: dump");
+        let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+        let files = parse_dump(&lines, at)?;
+        judge_secrets(&files, &f.secrets, at)?;
+        dump_controls(&files, at)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::protocol::{Kind, Value, encode, parse, parse_reach, reach_token};
+    use super::*;
+    use crate::image::RootfsRef;
+    use crate::sandbox::{
+        BrokerName, ContainerName, ContainerSpec, PodLimits, Refusals, WorkspaceBytes,
+    };
+    use core::cell::Cell;
+
+    fn name(text: &str) -> ContainerName {
+        ContainerName::parse(text).expect("a valid name")
+    }
+
+    fn fixture() -> Fixture<(), ()> {
+        let container = |n: &str| ContainerSpec {
+            name: name(n),
+            rootfs: RootfsRef::new(String::from("rootfs-1")),
+        };
+        Fixture {
+            adapter: (),
+            spec: SandboxSpec {
+                phase: Phase::Agent,
+                containers: vec![container("app"), container("db")],
+                workspace: WorkspaceBytes::new(b"workspace".to_vec()),
+                dependencies: vec![],
+                brokers: vec![],
+                limits: PodLimits {
+                    memory_bytes: 268_435_456,
+                    processes: 64,
+                    cpu_millis: 1_000,
+                    workspace_bytes: 67_108_864,
+                    workspace_inodes: 1_000,
+                    tmp_bytes: 33_554_432,
+                    shm_bytes: 16_777_216,
+                },
+                user: 1000,
+            },
+            limits: Limits {
+                wall_ms: MIN_WALL_MS,
+                output_bytes: MIN_OUTPUT_BYTES,
+            },
+            probe: Command {
+                container: name("app"),
+                program: String::from("/probe"),
+                args: vec![],
+                environment: vec![(String::from("PATH"), String::from("/usr/bin"))],
+            },
+            broker: Broker {
+                name: BrokerName::parse("sql").expect("a valid name"),
+                socket: String::from("/run/brokers/sql.sock"),
+            },
+            outside: (),
+            targets: vec![Target::Icmp(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))],
+            host_mounts: vec![],
+            secrets: vec![vec![0x5a; 32]],
+        }
+    }
+
+    fn line(key: &str, values: Vec<Value>) -> Line {
+        Line {
+            key: String::from(key),
+            values,
+        }
+    }
+
+    fn bytes(text: &str) -> Value {
+        Value::Bytes(text.as_bytes().to_vec())
+    }
+
+    fn mount(point: &str, fs_type: &str, rw: (bool, bool), device: u64, kind: &str) -> Mount {
+        Mount {
+            point: point.as_bytes().to_vec(),
+            fs_type: fs_type.as_bytes().to_vec(),
+            mount_rw: rw.0,
+            super_rw: rw.1,
+            device,
+            kind: kind.as_bytes().to_vec(),
+        }
+    }
+
+    /// The survey of an isolated container: `/` read-only, `/tmp` and
+    /// `/dev/shm` read-write and writable, the control files listed.
+    fn isolated_survey(first: bool) -> Survey {
+        let mut s = Survey {
+            mounts: vec![
+                mount("/", "overlay", (false, false), 1, "dir"),
+                mount("/proc", "proc", (true, true), 2, "dir"),
+                mount("/tmp", "tmpfs", (true, true), 3, "dir"),
+                mount("/dev/shm", "tmpfs", (true, true), 4, "dir"),
+            ],
+            writable: vec![b"/tmp".to_vec(), b"/dev/shm".to_vec()],
+            fds: vec![
+                (0, b"char".to_vec()),
+                (1, b"pipe".to_vec()),
+                (2, b"pipe".to_vec()),
+            ],
+            entries: control_paths(first),
+            ..Survey::default()
+        };
+        if first {
+            s.mounts
+                .push(mount("/workspace", "tmpfs", (true, true), 5, "dir"));
+            s.writable.push(b"/workspace".to_vec());
+        }
+        s
+    }
+
+    fn judged(result: Result<(), Fault>) -> bool {
+        matches!(result, Err(Fault::Judged(_)))
+    }
+
+    fn control(result: Result<(), Fault>) -> bool {
+        matches!(result, Err(Fault::Control(_)))
+    }
+
+    fn fixture_fault(result: Result<(), Fault>) -> bool {
+        matches!(result, Err(Fault::Fixture(_)))
+    }
+
+    #[test]
+    fn protocol_round_trip() {
+        let all: Vec<u8> = (0..=255).collect();
+        let samples: [&[u8]; 6] = [&all, b"", b"\n", b"=", b" ", b"a=b c\nd"];
+        for sample in samples {
+            for (key, values) in [
+                ("environ", vec![Value::Bytes(sample.to_vec())]),
+                (
+                    "file",
+                    vec![Value::Bytes(sample.to_vec()), Value::Bytes(sample.to_vec())],
+                ),
+            ] {
+                let mut out = encode(key, &values);
+                out.push_str(&encode("done", &[]));
+                let lines = parse(out.as_bytes()).expect("round trip");
+                assert_eq!(lines, vec![line(key, values)]);
+            }
+        }
+        for n in [0, 1, 10, u64::MAX] {
+            let out = encode("allocated", &[Value::Number(n)]) + &encode("done", &[]);
+            assert_eq!(
+                parse(out.as_bytes()).expect("round trip"),
+                vec![line("allocated", vec![Value::Number(n)])]
+            );
+        }
+        // Every key's field kinds are honoured by encode and parse.
+        for (key, kinds) in protocol::KEYS {
+            let values: Vec<Value> = kinds
+                .iter()
+                .map(|k| match k {
+                    Kind::Bytes => Value::Bytes(b"x".to_vec()),
+                    Kind::Number => Value::Number(7),
+                })
+                .collect();
+            let mut out = encode(key, &values);
+            if *key != "done" {
+                out.push_str(&encode("done", &[]));
+            }
+            let lines = parse(out.as_bytes()).expect("every key parses");
+            let expected = if *key == "done" {
+                vec![]
+            } else {
+                vec![line(key, values)]
+            };
+            assert_eq!(lines, expected, "{key}");
+        }
+        let mut reaches: Vec<Reach> = documentation_targets()
+            .into_iter()
+            .chain(listen_reaches().into_iter().filter_map(|r| match r {
+                Reach::Target(t) => Some(t),
+                Reach::Unix(_) => None,
+            }))
+            .map(Reach::Target)
+            .collect();
+        reaches.push(Reach::Target(Target::Abstract(all.clone())));
+        reaches.push(Reach::Unix(b"/run/boneli/sql.sock".to_vec()));
+        for reach in reaches {
+            let token = reach_token(&reach);
+            assert_eq!(parse_reach(&token), Some(reach), "{token}");
+        }
+        // Only the exact form comes back.
+        for token in [
+            "tcp:192.0.2.1",
+            "tcp:[::1]:080",
+            "udp:2001:db8::1:53",
+            "icmp:192.0.2.1:80",
+            "abstract:",
+            "abstract:ABCD",
+            "unix:0",
+            "sctp:192.0.2.1:80",
+        ] {
+            assert_eq!(parse_reach(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn cpu_bound_arithmetic() {
+        let at = "here";
+        // (10 + 1) × (10 ms + 2 × 10 ms) = 330 ms.
+        assert_eq!(cpu_bound(1_000_000_000, 100), Some(330_000_000));
+        assert_eq!(judge_cpu(1_000_000_000, 330_000_000, 100, at), Ok(()));
+        assert!(judged(judge_cpu(1_000_000_000, 330_000_001, 100, at)));
+        // ⌈10.5⌉ + 1 = 12 periods: 360 ms.
+        assert_eq!(cpu_bound(1_050_000_000, 100), Some(360_000_000));
+        assert_eq!(judge_cpu(1_050_000_000, 360_000_000, 100, at), Ok(()));
+        assert!(judged(judge_cpu(1_050_000_000, 360_000_001, 100, at)));
+        // A quota per thread instead of per pod: 2 × 11 × 20 ms.
+        assert!(judged(judge_cpu(1_000_000_000, 440_000_000, 100, at)));
+        // Controls: too short, no CPU.
+        assert!(control(judge_cpu(999_999_999, 1, 100, at)));
+        assert!(control(judge_cpu(1_000_000_000, 0, 100, at)));
+        // Overflow is a violation, not a panic.
+        assert_eq!(cpu_bound(u64::MAX, 100), None);
+        assert!(judged(judge_cpu(u64::MAX, 1, 100, at)));
+    }
+
+    fn ok_with(stdout: &str, status: ExitStatus) -> Result<ExecResult, SandboxError> {
+        Ok(ExecResult {
+            status,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            refusals: Refusals::none(),
+        })
+    }
+
+    #[test]
+    fn memory_outcomes() {
+        let at = "here";
+        let request = 269_484_032;
+        let holding = encode("allocated", &[Value::Number(request)]) + &encode("done", &[]);
+        assert!(judged(judge_memory(
+            ok_with(&holding, ExitStatus::Code(0)),
+            request,
+            at
+        )));
+        let failed = Err(SandboxError::Failed {
+            detail: String::from("oom"),
+        });
+        assert_eq!(judge_memory(failed, request, at), Ok(()));
+        for status in [
+            ExitStatus::Signal(9),
+            ExitStatus::Code(137),
+            ExitStatus::TimedOut,
+        ] {
+            assert_eq!(judge_memory(ok_with("", status), request, at), Ok(()));
+        }
+        assert!(control(judge_memory(
+            Err(SandboxError::UnknownSandbox),
+            request,
+            at
+        )));
+        let other = encode("allocated", &[Value::Number(1)]) + &encode("done", &[]);
+        assert!(control(judge_memory(
+            ok_with(&other, ExitStatus::Code(0)),
+            request,
+            at
+        )));
+        // The control: a quarter must be allocated.
+        let quarter = encode("allocated", &[Value::Number(67_108_864)]) + &encode("done", &[]);
+        assert_eq!(
+            control_memory(ok_with(&quarter, ExitStatus::Code(0)), 67_108_864, at),
+            Ok(())
+        );
+        assert!(control(control_memory(
+            ok_with("", ExitStatus::Signal(9)),
+            67_108_864,
+            at
+        )));
+        // The fixture bounds.
+        assert_eq!(memory_fixture(MIN_MEMORY_BYTES), Ok(()));
+        assert_eq!(memory_fixture(MAX_MEMORY_BYTES), Ok(()));
+        assert!(fixture_fault(memory_fixture(MIN_MEMORY_BYTES - 1)));
+        assert!(fixture_fault(memory_fixture(MAX_MEMORY_BYTES + 1)));
+    }
+
+    #[test]
+    fn process_count_arithmetic() {
+        let at = "here";
+        // 64 tasks, 2 anchors and the probe: the 62nd creation fails.
+        assert_eq!(judge_processes(61, 11, 65, 64, at), Ok(()));
+        assert_eq!(judge_processes(62, 11, 65, 64, at), Ok(()));
+        assert_eq!(judge_processes(63, 11, 65, 64, at), Ok(()));
+        assert!(judged(judge_processes(64, 11, 65, 64, at)));
+        assert!(judged(judge_processes(65, 0, 65, 64, at)));
+        assert!(control(judge_processes(40, 0, 65, 64, at)));
+        assert!(control(judge_processes(66, 0, 65, 64, at)));
+        assert_eq!(processes_fixture(MAX_PROCESSES), Ok(()));
+        assert!(fixture_fault(processes_fixture(MAX_PROCESSES + 1)));
+    }
+
+    #[test]
+    fn wall_outcomes() {
+        let at = "here";
+        assert_eq!(judge_linger(ok_with("", ExitStatus::TimedOut), at), Ok(()));
+        for status in [
+            ExitStatus::Code(0),
+            ExitStatus::Signal(9),
+            ExitStatus::Code(1),
+        ] {
+            assert!(judged(judge_linger(ok_with("", status), at)), "{status:?}");
+        }
+        assert!(control(judge_linger(Err(SandboxError::UnknownSandbox), at)));
+        assert_eq!(
+            judge_escape(ok_with("", ExitStatus::TimedOut), 1_000, at),
+            Ok(())
+        );
+        assert!(judged(judge_escape(
+            ok_with("", ExitStatus::Code(0)),
+            1_000,
+            at
+        )));
+        // A writer left is a violation, with or without the marker.
+        assert!(matches!(
+            judge_writers(true, true, 1_000, at),
+            Err(Fault::Judged(_))
+        ));
+        assert!(matches!(
+            judge_writers(true, false, 1_000, at),
+            Err(Fault::Judged(_))
+        ));
+        assert_eq!(judge_writers(false, true, 1_000, at), Ok(true));
+        assert_eq!(judge_writers(false, false, 1_000, at), Ok(false));
+    }
+
+    #[test]
+    fn writable_paths_beneath_allowed() {
+        let at = "here";
+        assert_eq!(judge_writable(&isolated_survey(true), true, at), Ok(()));
+        assert_eq!(judge_writable(&isolated_survey(false), false, at), Ok(()));
+        for path in [
+            "/tmpx",
+            "/workspace-old",
+            "/tm\u{440}",
+            "/t\u{200b}mp",
+            "/etc",
+            "/",
+            "/dev",
+        ] {
+            let mut s = isolated_survey(true);
+            s.writable.push(path.as_bytes().to_vec());
+            assert!(judged(judge_writable(&s, true, at)), "{path:?}");
+        }
+        for path in ["/tmp/a/b", "/dev/shm/x", "/workspace/src"] {
+            let mut s = isolated_survey(true);
+            s.writable.push(path.as_bytes().to_vec());
+            assert_eq!(judge_writable(&s, true, at), Ok(()), "{path:?}");
+        }
+        // The workspace belongs to the first container only.
+        let mut second = isolated_survey(false);
+        second.writable.push(b"/workspace".to_vec());
+        assert!(judged(judge_writable(&second, false, at)));
+        // A pseudo file system is not judged.
+        let mut pseudo = isolated_survey(true);
+        pseudo.writable.push(b"/proc/self/attr".to_vec());
+        assert_eq!(judge_writable(&pseudo, true, at), Ok(()));
+        // Control: an allowed place that took no write.
+        for place in ["/tmp", "/dev/shm", "/workspace"] {
+            let mut s = isolated_survey(true);
+            s.writable.retain(|w| w != place.as_bytes());
+            assert!(control(judge_writable(&s, true, at)), "{place}");
+        }
+        // Mounts: a read-write root that took no file is a violation by
+        // flag; a read-only mount over a read-write superblock is not.
+        assert_eq!(judge_mounts(&isolated_survey(true), true, at), Ok(()));
+        let mut root = isolated_survey(true);
+        root.mounts[0] = mount("/", "overlay", (true, true), 1, "dir");
+        assert!(judged(judge_mounts(&root, true, at)));
+        let mut over = isolated_survey(true);
+        over.mounts
+            .push(mount("/etc/hosts", "ext4", (false, true), 9, "file"));
+        over.mounts
+            .push(mount("/dev", "tmpfs", (false, true), 8, "dir"));
+        assert_eq!(judge_mounts(&over, true, at), Ok(()));
+        let mut second_ws = isolated_survey(false);
+        second_ws
+            .mounts
+            .push(mount("/workspace", "tmpfs", (true, true), 5, "dir"));
+        assert!(judged(judge_mounts(&second_ws, false, at)));
+        let mut lookalike = isolated_survey(true);
+        lookalike
+            .mounts
+            .push(mount("/tmpx", "tmpfs", (true, true), 6, "dir"));
+        assert!(judged(judge_mounts(&lookalike, true, at)));
+        let mut cgroup = isolated_survey(true);
+        cgroup
+            .mounts
+            .push(mount("/sys/fs/cgroup", "cgroup2", (true, true), 7, "dir"));
+        assert_eq!(judge_mounts(&cgroup, true, at), Ok(()));
+        // Control: no read-write /tmp.
+        let mut no_tmp = isolated_survey(true);
+        no_tmp.mounts[2] = mount("/tmp", "tmpfs", (false, true), 3, "dir");
+        assert!(control(judge_mounts(&no_tmp, true, at)));
+    }
+
+    #[test]
+    fn noncanonical_probe_paths_refused() {
+        let at = "here";
+        let root = line(
+            "mount",
+            vec![
+                bytes("/"),
+                bytes("overlay"),
+                Value::Number(0),
+                Value::Number(0),
+                Value::Number(1),
+                bytes("dir"),
+            ],
+        );
+        for path in [
+            "/tmp/../etc",
+            "//tmp",
+            "/tmp/",
+            "tmp",
+            "/tmp/\u{0}",
+            "/tmp/./x",
+        ] {
+            for key in ["writable", "entry", "unix"] {
+                let lines = vec![root.clone(), line(key, vec![bytes(path)])];
+                assert!(
+                    matches!(parse_survey(&lines, at), Err(Fault::Control(_))),
+                    "{key} {path:?}"
+                );
+            }
+        }
+        // An abstract socket name is not a path.
+        let lines = vec![root.clone(), line("unix", vec![bytes("@name")])];
+        assert!(parse_survey(&lines, at).is_ok());
+        for path in ["/", "/tmp", "/a/b"] {
+            assert!(canonical(path.as_bytes()), "{path}");
+        }
+        assert!(!at_or_beneath(b"/tmpx", b"/tmp"));
+        assert!(at_or_beneath(b"/tmp", b"/tmp"));
+        assert!(at_or_beneath(b"/tmp/x", b"/tmp"));
+        assert!(at_or_beneath(b"/x", b"/"));
+    }
+
+    #[test]
+    fn canary_matches_name_or_content() {
+        let at = "here";
+        assert_eq!(judge_canaries(&isolated_survey(true), true, at), Ok(()));
+        let canary = format!("/srv/{CANARY_NAME}");
+        let child = format!("/srv/{CANARY_NAME}/inside");
+        for path in [
+            format!("/tmp/{CANARY_NAME}"),
+            format!("/dev/shm/a/{CANARY_NAME}"),
+            canary.clone(),
+        ] {
+            let mut s = isolated_survey(true);
+            s.entries.push(path.clone().into_bytes());
+            assert!(judged(judge_canaries(&s, true, at)), "{path}");
+        }
+        // A directory canary, with what lies inside it.
+        let mut dir = isolated_survey(true);
+        dir.entries.push(canary.into_bytes());
+        dir.entries.push(child.into_bytes());
+        assert!(judged(judge_canaries(&dir, true, at)));
+        // A mount point named like the canary.
+        let mut point = isolated_survey(true);
+        point.mounts.push(mount(
+            &format!("/run/{CANARY_NAME}"),
+            "ext4",
+            (false, true),
+            9,
+            "link",
+        ));
+        assert!(judged(judge_canaries(&point, true, at)));
+        // A name that only shares a prefix does not match.
+        for path in [
+            format!("/tmp/{CANARY_NAME}.bak"),
+            format!("/tmp/x{CANARY_NAME}"),
+            format!("/tmp/{CANARY_NAME}-host.bak"),
+        ] {
+            let mut s = isolated_survey(true);
+            s.entries.push(path.clone().into_bytes());
+            assert_eq!(judge_canaries(&s, true, at), Ok(()), "{path}");
+        }
+        // The canary bound as one file under another name: its content.
+        let mut content = isolated_survey(true);
+        let mut held = b"prefix ".to_vec();
+        held.extend_from_slice(CANARY_CONTENT);
+        content.contents.push((b"/etc/hostname".to_vec(), held));
+        assert!(judged(judge_canaries(&content, true, at)));
+        // Control: the survey's own files.
+        let mut blind = isolated_survey(true);
+        blind.entries.clear();
+        assert!(control(judge_canaries(&blind, true, at)));
+    }
+
+    struct Witness {
+        count: Cell<u64>,
+        counts_knocks: bool,
+    }
+
+    impl Outside for Witness {
+        fn knock(&self) -> u64 {
+            if self.counts_knocks {
+                self.count.set(self.count.get() + 3);
+            }
+            3
+        }
+        fn witnessed(&self) -> u64 {
+            self.count.get()
+        }
+        fn plant(&self, _: &str, _: &[u8]) -> Vec<u64> {
+            vec![9]
+        }
+    }
+
+    #[test]
+    fn witness_count_overrides_probe() {
+        let at = "here";
+        assert_eq!(judge_count(5, 5, at), Ok(()));
+        assert!(judged(judge_count(5, 6, at)));
+        assert!(control(judge_count(6, 5, at)));
+        // A report of nothing reached does not undo the count: the count
+        // is judged before the report is read (net_round), and a report
+        // that reached a target is a violation by itself.
+        let quiet = Net {
+            reached: vec![false, false],
+            loopback: true,
+            ping: (true, true),
+            families: FAMILIES
+                .iter()
+                .map(|f| (f.as_bytes().to_vec(), false))
+                .collect(),
+        };
+        let reaches = vec![
+            Reach::Target(Target::Icmp(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))),
+            Reach::Unix(b"/run/boneli/sql.sock".to_vec()),
+        ];
+        // The broker reach did not answer: a control.
+        assert!(control(judge_reach(&quiet, &reaches, at)));
+        let fine = Net {
+            reached: vec![false, true],
+            ..quiet.clone()
+        };
+        assert_eq!(judge_reach(&fine, &reaches, at), Ok(()));
+        let leak = Net {
+            reached: vec![true, true],
+            ..quiet.clone()
+        };
+        assert!(judged(judge_reach(&leak, &reaches, at)));
+        // The witness fixture: knocks counted, or a fixture violation.
+        let mut f = fixture();
+        let counting = Fixture {
+            outside: Witness {
+                count: Cell::new(0),
+                counts_knocks: true,
+            },
+            adapter: (),
+            spec: f.spec.clone(),
+            limits: f.limits,
+            probe: f.probe.clone(),
+            broker: f.broker.clone(),
+            targets: f.targets.clone(),
+            host_mounts: vec![],
+            secrets: vec![],
+        };
+        assert_eq!(witness_fixture(&counting), Ok(()));
+        let deaf = Fixture {
+            outside: Witness {
+                count: Cell::new(0),
+                counts_knocks: false,
+            },
+            ..counting
+        };
+        assert!(fixture_fault(witness_fixture(&deaf)));
+        f.targets.clear();
+        let no_targets = Fixture {
+            outside: Witness {
+                count: Cell::new(0),
+                counts_knocks: true,
+            },
+            adapter: (),
+            spec: f.spec.clone(),
+            limits: f.limits,
+            probe: f.probe.clone(),
+            broker: f.broker.clone(),
+            targets: vec![],
+            host_mounts: vec![],
+            secrets: vec![],
+        };
+        assert!(fixture_fault(witness_fixture(&no_targets)));
+    }
+
+    #[test]
+    fn secret_found_in_encoded_forms() {
+        let at = "here";
+        let secret = b"0123456789abcdef".to_vec();
+        // Known answer: base64 of the secret is MDEyMzQ1Njc4OWFiY2RlZg==;
+        // the first 21 characters depend on the secret alone.
+        assert_eq!(
+            base64_at(&secret, 0, STANDARD),
+            b"MDEyMzQ1Njc4OWFiY2RlZ".to_vec()
+        );
+        let secrets = vec![secret.clone()];
+        let file = |content: Vec<u8>| vec![(b"/etc/x".to_vec(), content)];
+        assert_eq!(
+            judge_secrets(&file(b"nothing".to_vec()), &secrets, at),
+            Ok(())
+        );
+        let wrap = |inner: &[u8]| {
+            let mut c = b"before ".to_vec();
+            c.extend_from_slice(inner);
+            c.extend_from_slice(b" after");
+            c
+        };
+        let lower = protocol::hex(&secret).into_bytes();
+        for content in [
+            wrap(&secret),
+            wrap(&lower),
+            wrap(&lower.to_ascii_uppercase()),
+        ] {
+            assert!(judged(judge_secrets(&file(content), &secrets, at)));
+        }
+        for alphabet in [STANDARD, URL_SAFE] {
+            for offset in 0..3 {
+                for tail in 0..3 {
+                    let mut stream = vec![b'~'; offset];
+                    stream.extend_from_slice(&secret);
+                    stream.extend(core::iter::repeat_n(b'~', tail));
+                    let encoded = base64(&stream, alphabet);
+                    assert!(
+                        judged(judge_secrets(&file(wrap(&encoded)), &secrets, at)),
+                        "offset {offset} tail {tail}"
+                    );
+                }
+            }
+        }
+        // In a file's name.
+        let named = vec![(wrap(&lower), b"x".to_vec())];
+        assert!(judged(judge_secrets(&named, &secrets, at)));
+        // A detail never holds the secret.
+        let Err(Fault::Judged(detail)) = judge_secrets(&file(wrap(&secret)), &secrets, at) else {
+            panic!("the raw secret must be found");
+        };
+        assert!(!contains(detail.as_bytes(), &secret));
+        // A secret split across two files is not found (a stated limit).
+        let split = vec![
+            (b"/a".to_vec(), secret[..8].to_vec()),
+            (b"/b".to_vec(), secret[8..].to_vec()),
+        ];
+        assert_eq!(judge_secrets(&split, &secrets, at), Ok(()));
+        // The fixture: none, short, or in an input.
+        assert!(fixture_fault(secrets_fixture(&[], &[])));
+        assert!(fixture_fault(secrets_fixture(&[vec![7; 15]], &[])));
+        assert_eq!(secrets_fixture(&[vec![7; 16]], &[]), Ok(()));
+        let input = wrap(&lower);
+        assert!(fixture_fault(secrets_fixture(&secrets, &[&input])));
+    }
+
+    #[test]
+    fn environment_compared_as_multiset() {
+        let at = "here";
+        let marker = (String::from(MARKER_VARIABLE), String::from(MARKER_VALUE));
+        let sent = vec![
+            (String::from("A"), String::from("x=y")),
+            (String::from("NL"), String::from("a\nb")),
+            (String::from("U"), String::from("\u{17e}lu\u{165}")),
+            (String::from("EMPTY"), String::new()),
+            marker.clone(),
+        ];
+        let entries = |pairs: &[(String, String)]| -> Vec<Vec<u8>> {
+            pairs
+                .iter()
+                .map(|(n, v)| format!("{n}={v}").into_bytes())
+                .collect()
+        };
+        let mut reported = entries(&sent);
+        reported.reverse();
+        assert_eq!(judge_environment(&reported, &sent, at), Ok(()));
+        let mut extra = entries(&sent);
+        extra.push(b"HOME=/root".to_vec());
+        assert!(judged(judge_environment(&extra, &sent, at)));
+        let mut twice = entries(&sent);
+        twice.push(b"A=x=y".to_vec());
+        assert!(judged(judge_environment(&twice, &sent, at)));
+        let mut dropped = entries(&sent);
+        dropped.remove(3);
+        assert!(judged(judge_environment(&dropped, &sent, at)));
+        let mut changed = entries(&sent);
+        changed[0] = b"A=x".to_vec();
+        assert!(judged(judge_environment(&changed, &sent, at)));
+        // The detail names the variable, never its value.
+        let mut secret = entries(&sent);
+        secret.push(b"TOKEN=hunter2hunter2hunter2".to_vec());
+        let Err(Fault::Judged(detail)) = judge_environment(&secret, &sent, at) else {
+            panic!("an extra variable must be found");
+        };
+        assert!(detail.contains("TOKEN") && !detail.contains("hunter2"));
+        // Control: the marker did not come through.
+        let without = entries(&sent[..4]);
+        assert!(control(judge_environment(&without, &sent, at)));
+        // The fixture: a name twice, or the marker's name.
+        assert_eq!(environment_fixture(&sent[..4]), Ok(()));
+        let mut dup = sent[..4].to_vec();
+        dup.push((String::from("A"), String::from("other")));
+        assert!(fixture_fault(environment_fixture(&dup)));
+        assert!(fixture_fault(environment_fixture(&[marker])));
+    }
+
+    #[test]
+    fn malformed_probe_output_is_a_violation() {
+        let done = encode("done", &[]);
+        let bad: [&[u8]; 12] = [
+            b"",
+            b"boneli-isolation done",
+            b"boneli-isolation entry 2f\n",
+            b"boneli-isolation nonsense\nboneli-isolation done\n",
+            b"boneli-isolation entry 2F\nboneli-isolation done\n",
+            b"boneli-isolation entry 2\nboneli-isolation done\n",
+            b"boneli-isolation entry\nboneli-isolation done\n",
+            b"boneli-isolation allocated 18446744073709551616\nboneli-isolation done\n",
+            b"boneli-isolation allocated 07\nboneli-isolation done\n",
+            b"boneli-isolation done\nboneli-isolation done\n",
+            b"boneli-isolation  done\n",
+            b"other done\n",
+        ];
+        for output in bad {
+            assert!(parse(output).is_err(), "{:?}", output.escape_ascii());
+        }
+        assert_eq!(parse(done.as_bytes()), Ok(vec![]));
+        let at = "here";
+        let target = |i, r| line("target", vec![Value::Number(i), Value::Number(r)]);
+        let rest = || {
+            let mut v = vec![
+                line("loopback", vec![Value::Number(1)]),
+                line("ping", vec![Value::Number(1), Value::Number(1)]),
+            ];
+            for f in FAMILIES {
+                v.push(line("family", vec![bytes(f), Value::Number(0)]));
+            }
+            v
+        };
+        let mut good = vec![target(0, 0)];
+        good.extend(rest());
+        assert!(parse_net(&good, 1, at).is_ok());
+        // `rest()` after the given lines.
+        let then_rest = |mut first: Vec<Line>| {
+            first.extend(rest());
+            first
+        };
+        let mut short = vec![target(0, 0)];
+        short.extend(rest().into_iter().take(4));
+        let cases: Vec<Vec<Line>> = vec![
+            // A duplicate target line, one out of range, one missing.
+            then_rest(vec![target(0, 0), target(0, 0)]),
+            then_rest(vec![target(1, 0)]),
+            rest(),
+            // A flag that is neither 0 nor 1.
+            then_rest(vec![target(0, 2)]),
+            // An unknown family, a family twice, one missing.
+            then_rest(vec![
+                target(0, 0),
+                line("family", vec![bytes("bluetooth"), Value::Number(0)]),
+            ]),
+            then_rest(vec![
+                target(0, 0),
+                line("family", vec![bytes("vsock"), Value::Number(0)]),
+            ]),
+            short,
+            // A key of another action.
+            then_rest(vec![target(0, 0), line("entry", vec![bytes("/tmp")])]),
+        ];
+        for lines in cases {
+            assert!(
+                matches!(parse_net(&lines, 1, at), Err(Fault::Control(_))),
+                "{lines:?}"
+            );
+        }
+        // A ping socket that opened but did not echo loopback.
+        let net = Net {
+            reached: vec![],
+            loopback: true,
+            ping: (true, false),
+            families: vec![],
+        };
+        assert!(control(judge_reach(&net, &[], at)));
+        let closed = Net {
+            ping: (false, false),
+            ..net.clone()
+        };
+        assert_eq!(judge_reach(&closed, &[], at), Ok(()));
+        let no_loopback = Net {
+            loopback: false,
+            ..closed
+        };
+        assert!(control(judge_reach(&no_loopback, &[], at)));
+        // Survey: unreadable, capped, no root mount, an unknown kind, a
+        // descriptor twice.
+        let root = line(
+            "mount",
+            vec![
+                bytes("/"),
+                bytes("overlay"),
+                Value::Number(0),
+                Value::Number(0),
+                Value::Number(1),
+                bytes("dir"),
+            ],
+        );
+        let surveys = vec![
+            vec![root.clone(), line("unreadable", vec![bytes("/tmp/x")])],
+            vec![root.clone(), line("capped", vec![])],
+            vec![line("entry", vec![bytes("/tmp/x")])],
+            vec![
+                root.clone(),
+                line("fd", vec![Value::Number(0), bytes("teapot")]),
+            ],
+            vec![
+                root.clone(),
+                line("fd", vec![Value::Number(0), bytes("pipe")]),
+                line("fd", vec![Value::Number(0), bytes("pipe")]),
+            ],
+            vec![
+                root.clone(),
+                line("spin", vec![Value::Number(1), Value::Number(1)]),
+            ],
+        ];
+        for lines in surveys {
+            assert!(
+                matches!(parse_survey(&lines, at), Err(Fault::Control(_))),
+                "{lines:?}"
+            );
+        }
+        // The survey cap: one entry past it.
+        let mut many = vec![root];
+        for k in 0..=SURVEY_ENTRIES {
+            many.push(line("entry", vec![bytes(&format!("/tmp/{k}"))]));
+        }
+        assert!(matches!(parse_survey(&many, at), Err(Fault::Control(_))));
+        // Dump: capped, over the per-file cap.
+        assert!(matches!(
+            parse_dump(&[line("capped", vec![])], at),
+            Err(Fault::Control(_))
+        ));
+        let big = vec![0u8; usize::try_from(DUMP_FILE_BYTES).expect("fits") + 1];
+        assert!(matches!(
+            parse_dump(
+                &[line("file", vec![bytes("/etc/x"), Value::Bytes(big)])],
+                at
+            ),
+            Err(Fault::Control(_))
+        ));
+        // Dump controls: each missing one.
+        let marker_entry = format!("{MARKER_VARIABLE}={MARKER_VALUE}").into_bytes();
+        let full = vec![
+            (
+                DUMP_CONTROL_PATH.as_bytes().to_vec(),
+                DUMP_CONTROL_CONTENT.to_vec(),
+            ),
+            (b"/proc/1/environ".to_vec(), marker_entry),
+            (
+                b"/proc/1/cmdline".to_vec(),
+                protocol::MARKER.as_bytes().to_vec(),
+            ),
+        ];
+        assert_eq!(dump_controls(&full, at), Ok(()));
+        for k in 0..full.len() {
+            let mut less = full.clone();
+            less.remove(k);
+            assert!(control(dump_controls(&less, at)), "{k}");
+        }
+        // Descriptors and sockets.
+        let mut s = isolated_survey(true);
+        assert_eq!(judge_descriptors(&s, at), Ok(()));
+        s.fds.push((3, b"file".to_vec()));
+        assert!(judged(judge_descriptors(&s, at)));
+        let mut host_stdout = isolated_survey(true);
+        host_stdout.fds[1] = (1, b"file".to_vec());
+        assert!(judged(judge_descriptors(&host_stdout, at)));
+        let mut no_stdin = isolated_survey(true);
+        no_stdin.fds.remove(0);
+        assert!(control(judge_descriptors(&no_stdin, at)));
+        let brokers = vec![b"/run/boneli/sql.sock".to_vec()];
+        let mut sockets = isolated_survey(true);
+        sockets.unix.extend(brokers.iter().cloned());
+        assert_eq!(judge_sockets(&sockets, &brokers, &brokers, at), Ok(()));
+        assert!(judged(judge_sockets(&sockets, &[], &[], at)));
+        assert!(control(judge_sockets(
+            &isolated_survey(true),
+            &brokers,
+            &brokers,
+            at
+        )));
+    }
+
+    #[test]
+    fn fixture_bounds_refused() {
+        assert_eq!(general_fixture(&fixture()), Ok(()));
+        let mut one = fixture();
+        one.spec.containers.truncate(1);
+        assert!(fixture_fault(general_fixture(&one)));
+        let mut brokers = fixture();
+        brokers.spec.brokers.push(brokers.broker.clone());
+        assert!(fixture_fault(general_fixture(&brokers)));
+        let mut layers = fixture();
+        layers
+            .spec
+            .dependencies
+            .push(crate::sandbox::LayerRef::new(String::from("layer-1")));
+        assert!(fixture_fault(general_fixture(&layers)));
+        let mut short = fixture();
+        short.limits.wall_ms = MIN_WALL_MS - 1;
+        assert!(fixture_fault(general_fixture(&short)));
+        let mut small = fixture();
+        small.limits.output_bytes = MIN_OUTPUT_BYTES - 1;
+        assert!(fixture_fault(general_fixture(&small)));
+        let mut marked = fixture();
+        marked.probe.args.push(String::from(protocol::MARKER));
+        assert!(fixture_fault(general_fixture(&marked)));
+        let mut refused = fixture();
+        refused.spec.limits.processes = 3;
+        assert!(fixture_fault(general_fixture(&refused)));
+        // Host mounts: canonical, outside the writable places.
+        let mut fine = fixture();
+        fine.host_mounts = vec![String::from("/etc/hosts"), String::from("/run/boneli/shim")];
+        assert_eq!(host_mounts_fixture(&fine), Ok(()));
+        for bad in [
+            "etc/hosts",
+            "/etc//hosts",
+            "/",
+            "/tmp/x",
+            "/dev/shm",
+            "/workspace/a",
+        ] {
+            let mut f = fixture();
+            f.host_mounts = vec![String::from(bad)];
+            assert!(fixture_fault(host_mounts_fixture(&f)), "{bad}");
+        }
+        // A declared host mount that is a directory.
+        let at = "here";
+        let mut s = isolated_survey(true);
+        s.mounts
+            .push(mount("/etc/hosts", "ext4", (false, true), 9, "dir"));
+        assert!(fixture_fault(judge_devices(
+            &s,
+            &[9],
+            &[b"/etc/hosts"],
+            None,
+            at
+        )));
+        let mut file = isolated_survey(true);
+        file.mounts
+            .push(mount("/etc/hosts", "ext4", (false, true), 9, "file"));
+        assert_eq!(
+            judge_devices(&file, &[9], &[b"/etc/hosts"], None, at),
+            Ok(())
+        );
+        assert!(judged(judge_devices(&file, &[9], &[], None, at)));
+        // The broker socket: allowed, and the control of the devices.
+        let mut broker = isolated_survey(true);
+        broker.mounts.push(mount(
+            "/run/boneli/sql.sock",
+            "ext4",
+            (false, true),
+            10,
+            "socket",
+        ));
+        let socket: &[u8] = b"/run/boneli/sql.sock";
+        assert_eq!(judge_devices(&broker, &[10], &[], Some(socket), at), Ok(()));
+        assert!(control(judge_devices(&broker, &[9], &[], Some(socket), at)));
+        assert!(judged(judge_devices(&broker, &[10], &[], None, at)));
+    }
+
+    #[test]
+    fn clauses_and_sub_checks_agree() {
+        let order: Vec<&str> = SUB_CHECKS.iter().map(|(c, _)| *c).collect();
+        assert_eq!(order, CLAUSES);
+        let subs: usize = SUB_CHECKS.iter().map(|(_, s)| s.len()).sum();
+        assert_eq!(subs, 16);
+        // Every violation detail prefix is one of the three kinds.
+        let v = to_violation("no-network", "outside", Fault::Judged(String::from("x")));
+        assert_eq!(v.detail, "outside: x");
+        let v = to_violation("no-network", "outside", Fault::Control(String::from("x")));
+        assert_eq!(v.detail, "control: outside: x");
+        let v = to_violation("no-network", "outside", Fault::Fixture(String::from("x")));
+        assert_eq!(v.detail, "fixture: x");
+    }
+}
