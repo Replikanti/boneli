@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "1e688737",
    "pr": 203,
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-03T20:06:26+00:00",
+   "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 plan approved 12-03 (amendment on the issue, follow-up #209); part 3a (read-only config, pin, no-model checks) in implementation; part 3b = live run, needs the operator's token",
+   "updated_at": "2026-12-03T21:46:19+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2390,14 +2390,6 @@
  "log": [
   {
    "at": "2026-12-03T03:02:58+00:00",
-   "issue": 192,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #195 open"
-  },
-  {
-   "at": "2026-12-03T03:02:58+00:00",
    "issue": 190,
    "from": "implementing",
    "to": "pr-review",
@@ -2787,6 +2779,14 @@
    "to": "ready",
    "by": "3a18bdcd",
    "note": "plan approved at STOP 1 on 2026-12-03 (plan comment 7371745292, decisions A and B applied); released again to give its medium place to parked P1 work (operator, 2026-12-03); next step is implementation, full implementer lane"
+  },
+  {
+   "at": "2026-12-03T21:46:19+00:00",
+   "issue": 12,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "1e688737",
+   "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 plan approved 12-03 (amendment on the issue, follow-up #209); part 3a (read-only config, pin, no-model checks) in implementation; part 3b = live run, needs the operator's token"
   }
  ],
  "open": [
@@ -2816,7 +2816,7 @@
   208
  ],
  "xopen": [],
- "updated_at": "2026-12-03T21:41:15+00:00",
+ "updated_at": "2026-12-03T21:46:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
