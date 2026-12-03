@@ -2114,16 +2114,16 @@
    "title": "Deliver a customer's anonymized database snapshot into a pod (data ladder step 2)",
    "epic": null,
    "order": 82,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "e9643621",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T00:40:34+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T00:40:49+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2140,16 +2140,16 @@
    "title": "boneli-data-postgres: cleanup after a killed psql under misconfiguration, and per-row warning seeds",
    "epic": null,
    "order": 83,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "a994ac16",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T00:40:34+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T00:40:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2188,22 +2188,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T08:32:31+00:00",
-   "issue": 179,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-02T08:32:31+00:00",
-   "issue": 180,
-   "from": "ready",
-   "to": "claimed",
-   "by": "fb9793c2",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-02T08:32:31+00:00",
    "issue": 179,
@@ -2587,6 +2571,22 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-03T00:40:49+00:00",
+   "issue": 182,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e9643621",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-03T00:40:49+00:00",
+   "issue": 191,
+   "from": "ready",
+   "to": "claimed",
+   "by": "a994ac16",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2615,7 +2615,7 @@
   191
  ],
  "xopen": [],
- "updated_at": "2026-12-03T00:40:34+00:00",
+ "updated_at": "2026-12-03T00:40:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
