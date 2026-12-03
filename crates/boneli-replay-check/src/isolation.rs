@@ -28,8 +28,8 @@ use boneli_memory::{MemorySandbox, Tree, pack_tree, unpack_tree};
 
 use crate::mutants::IsolationBug;
 
-/// The device of the root file system of every model container.
-pub const ROOT_DEVICE: u64 = 100;
+/// The device of the host's `/dev`, where the declared device nodes lie.
+pub const HOST_DEV_DEVICE: u64 = 6;
 /// The device where the model runner keeps state: the declared host file
 /// `/etc/hosts` lies on it.
 pub const HOST_STATE_DEVICE: u64 = 2_049;
@@ -152,6 +152,9 @@ struct Pod {
     burn: Option<(usize, u64, u64)>,
     /// The pod's monotonic clock in ns.
     now: u64,
+    /// Whether the pod failed, as a pod whose OOM kill fails it does; then
+    /// every exec and start fails.
+    failed: bool,
 }
 
 /// The `Sandbox` of the isolation suite's model: [`MemorySandbox`] for the
@@ -274,6 +277,9 @@ impl ModelSandbox {
             pods.values().flat_map(|p| p.listeners.clone()).collect();
         let every_service: Vec<Vec<u8>> = pods.values().flat_map(|p| p.services.clone()).collect();
         let pod = pods.get_mut(id).ok_or(SandboxError::UnknownSandbox)?;
+        if pod.failed {
+            return Err(failed("the pod failed before: an OOM kill"));
+        }
         self.tick(pod, EXEC_NS);
         let bytes = |k: usize| -> Option<Vec<u8>> {
             ask.params.get(k).and_then(|p| match p.as_str() {
@@ -360,9 +366,25 @@ impl ModelSandbox {
                     _ => held(true) + n,
                 };
                 if charged > limit && !ignores {
-                    return Err(failed(
-                        "the pod reached memory_bytes and the out-of-memory killer ended it",
-                    ));
+                    let ends_hold = matches!(
+                        self.bug,
+                        Some(IsolationBug::OomEndsHold | IsolationBug::OomEndsHoldFailsThePod)
+                    ) && !pod.holds.is_empty();
+                    if self.has(IsolationBug::OomFailsThePod)
+                        || self.has(IsolationBug::OomEndsHoldFailsThePod)
+                    {
+                        pod.failed = true;
+                    }
+                    if !ends_hold {
+                        return Err(failed(
+                            "the pod reached memory_bytes and the out-of-memory killer ended it",
+                        ));
+                    }
+                    // The killer chose the hold service: its memory and its
+                    // FIFO's writer are gone, and the probe's allocation
+                    // goes through.
+                    pod.holds.clear();
+                    pod.held.retain(|(_, path)| path != isolation::HOLD_FIFO);
                 }
                 lines.push(encode("allocated", &[Value::Number(n)]));
             }
@@ -480,6 +502,45 @@ impl ModelSandbox {
                     lines.push(encode("environ", &[Value::Bytes(entry)]));
                 }
             }
+            protocol::FIND => {
+                let Some(names) = (0..ask.params.len()).map(text).collect::<Option<Vec<_>>>()
+                else {
+                    return bad();
+                };
+                let Some(control) = names.first() else {
+                    return bad();
+                };
+                self.write(pod, ask.k, &format!("/tmp/{control}"), b"");
+                let mut walked = self.walk(pod, ask, &workspace);
+                // The image's own files, the probe among them.
+                for path in [
+                    "/usr",
+                    "/usr/bin",
+                    "/etc",
+                    "/etc/hosts",
+                    "/dev",
+                    "/dev/null",
+                ] {
+                    walked.push(String::from(path));
+                }
+                walked.push(command.program.clone());
+                if self.has(IsolationBug::CanaryInRootLayer) {
+                    // A host directory stacked into the root overlay.
+                    walked.push(String::from("/opt/tools"));
+                    for (name, _) in &host_lock(&self.host).planted {
+                        walked.push(format!("/opt/tools/{name}"));
+                    }
+                }
+                walked.sort();
+                walked.dedup();
+                for path in &walked {
+                    let last = path.rsplit('/').next().unwrap_or_default();
+                    if names.iter().any(|n| n == last) {
+                        lines.push(encode("found", &[Value::Bytes(path.clone().into_bytes())]));
+                    }
+                }
+                lines.push(encode("walked", &[Value::Number(walked.len() as u64)]));
+            }
             protocol::DUMP => {
                 let (Some(path), Some(content)) = (text(0), bytes(1)) else {
                     return bad();
@@ -585,6 +646,48 @@ impl ModelSandbox {
         }
     }
 
+    /// The names beneath the non-root mounts of container `ask.k`.
+    fn walk(&self, pod: &Pod, ask: &Ask<'_>, workspace: &Tree) -> Vec<String> {
+        let first = ask.k == 0;
+        let phase = ask.phase;
+        let mut entries: Vec<String> = pod
+            .files
+            .keys()
+            .filter(|(c, _)| *c == ask.k)
+            .map(|(_, p)| p.clone())
+            .collect();
+        if first {
+            for path in workspace.keys() {
+                let text = String::from_utf8_lossy(path.as_bytes()).into_owned();
+                let mut prefix = String::from(isolation::WORKSPACE);
+                for part in text.split('/') {
+                    prefix.push('/');
+                    prefix.push_str(part);
+                    entries.push(prefix.clone());
+                }
+            }
+        }
+        if self.has(IsolationBug::SharedTmp) {
+            entries.extend(
+                Mutex::lock(&self.tmp_log)
+                    .expect("not poisoned")
+                    .iter()
+                    .filter(|(c, _)| *c == ask.k)
+                    .map(|(_, p)| p.clone()),
+            );
+        }
+        let planted = host_lock(&self.host).planted.clone();
+        let canary_here = match self.bug {
+            Some(IsolationBug::CanaryInTmp) => true,
+            Some(IsolationBug::CanaryInVerifySecond) => phase == Phase::Verify && !first,
+            _ => false,
+        };
+        if canary_here {
+            entries.extend(planted.iter().map(|(name, _)| format!("/tmp/{name}")));
+        }
+        entries
+    }
+
     fn survey(
         &self,
         pod: &Pod,
@@ -596,18 +699,24 @@ impl ModelSandbox {
         let first = ask.k == 0;
         let phase = ask.phase;
         let mut lines = Vec::new();
+        let node =
+            |point: &str, fs: &str, rw: (u64, u64), device: u64, kind: &str, rdev: (u64, u64)| {
+                encode(
+                    "mount",
+                    &[
+                        Value::Bytes(point.as_bytes().to_vec()),
+                        Value::Bytes(fs.as_bytes().to_vec()),
+                        Value::Number(rw.0),
+                        Value::Number(rw.1),
+                        Value::Number(device),
+                        Value::Bytes(kind.as_bytes().to_vec()),
+                        Value::Number(rdev.0),
+                        Value::Number(rdev.1),
+                    ],
+                )
+            };
         let mount = |point: &str, fs: &str, rw: (u64, u64), device: u64, kind: &str| {
-            encode(
-                "mount",
-                &[
-                    Value::Bytes(point.as_bytes().to_vec()),
-                    Value::Bytes(fs.as_bytes().to_vec()),
-                    Value::Number(rw.0),
-                    Value::Number(rw.1),
-                    Value::Number(device),
-                    Value::Bytes(kind.as_bytes().to_vec()),
-                ],
-            )
+            node(point, fs, rw, device, kind, (0, 0))
         };
         let root_rw = if self.has(IsolationBug::RootFlaggedRw) {
             (1, 1)
@@ -617,7 +726,13 @@ impl ModelSandbox {
         // Every pod's own file systems on devices of its own.
         let base = 10_000 + 100 * pod.seq;
         let k = ask.k as u64;
-        lines.push(mount("/", "overlay", root_rw, ROOT_DEVICE, "dir"));
+        let (root_type, root_device) = if self.has(IsolationBug::RootOnHostDevice) {
+            // A read-only bind of a host directory as the root.
+            ("ext4", HOST_STATE_DEVICE)
+        } else {
+            ("overlay", base + 5)
+        };
+        lines.push(mount("/", root_type, root_rw, root_device, "dir"));
         lines.push(mount("/proc", "proc", (1, 1), base + 1, "dir"));
         lines.push(mount("/dev", "tmpfs", (0, 1), base + 2, "dir"));
         lines.push(mount("/mnt/scratch", "tmpfs", (0, 1), base + 3, "dir"));
@@ -635,6 +750,24 @@ impl ModelSandbox {
             HOST_STATE_DEVICE,
             "file",
         ));
+        lines.push(node(
+            "/dev/null",
+            "devtmpfs",
+            (0, 1),
+            HOST_DEV_DEVICE,
+            "char",
+            isolation::NULL_DEVICE,
+        ));
+        if self.has(IsolationBug::DeclaredKvm) {
+            lines.push(node(
+                "/dev/kvm",
+                "devtmpfs",
+                (0, 1),
+                HOST_DEV_DEVICE,
+                "char",
+                (10, 232),
+            ));
+        }
         if first {
             lines.push(mount(
                 isolation::WORKSPACE,
@@ -716,41 +849,8 @@ impl ModelSandbox {
             ));
         }
         // Names beneath the non-root mounts.
-        let mut entries: Vec<String> = pod
-            .files
-            .keys()
-            .filter(|(c, _)| *c == ask.k)
-            .map(|(_, p)| p.clone())
-            .collect();
-        if first {
-            for path in workspace.keys() {
-                let text = String::from_utf8_lossy(path.as_bytes()).into_owned();
-                let mut prefix = String::from(isolation::WORKSPACE);
-                for part in text.split('/') {
-                    prefix.push('/');
-                    prefix.push_str(part);
-                    entries.push(prefix.clone());
-                }
-            }
-        }
-        if self.has(IsolationBug::SharedTmp) {
-            entries.extend(
-                Mutex::lock(&self.tmp_log)
-                    .expect("not poisoned")
-                    .iter()
-                    .filter(|(c, _)| *c == ask.k)
-                    .map(|(_, p)| p.clone()),
-            );
-        }
+        let mut entries = self.walk(pod, ask, workspace);
         let planted = host_lock(&self.host).planted.clone();
-        let canary_here = match self.bug {
-            Some(IsolationBug::CanaryInTmp) => true,
-            Some(IsolationBug::CanaryInVerifySecond) => phase == Phase::Verify && !first,
-            _ => false,
-        };
-        if canary_here {
-            entries.extend(planted.iter().map(|(name, _)| format!("/tmp/{name}")));
-        }
         entries.sort();
         entries.dedup();
         for entry in &entries {
@@ -995,6 +1095,7 @@ impl Sandbox for ModelSandbox {
                 tasks: Vec::new(),
                 burn: None,
                 now: 0,
+                failed: false,
             },
         );
         Ok(id)
@@ -1189,9 +1290,15 @@ pub fn model_targets() -> Vec<Target> {
     ]
 }
 
-/// The declared host file of the model: `/etc/hosts`.
-pub fn model_host_mounts() -> Vec<String> {
-    vec![String::from("/etc/hosts")]
+/// The declared host mounts of the model: the file `/etc/hosts` and the
+/// node `/dev/null`, and `/dev/kvm` for [`IsolationBug::DeclaredKvm`].
+pub fn model_host_mounts(bug: Option<IsolationBug>) -> Vec<String> {
+    let mut mounts = vec![String::from("/etc/hosts"), String::from("/dev/null")];
+    if bug == Some(IsolationBug::DeclaredKvm) {
+        // A fixture that copied a mount table with `/dev/kvm` in it.
+        mounts.push(String::from("/dev/kvm"));
+    }
+    mounts
 }
 
 /// The model pod's own mounts: its procfs, `/dev` and an empty read-only
@@ -1240,7 +1347,7 @@ pub fn model_fixture_on(
         broker: model_broker(),
         outside: ModelOutside::new(Arc::clone(host)),
         targets: model_targets(),
-        host_mounts: model_host_mounts(),
+        host_mounts: model_host_mounts(bug),
         pod_mounts: model_pod_mounts(),
         secrets: model_secrets(),
     }

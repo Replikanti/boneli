@@ -19,7 +19,8 @@ use boneli_replay_check::isolation::{
     model_limits, model_pod_mounts, model_probe, model_secrets, model_spec, model_targets,
 };
 use boneli_replay_check::mutants::{
-    IsolationBug, isolation_fixture_violations, isolation_primary, isolation_regression_bugs,
+    IsolationBug, isolation_correct_variants, isolation_fixture_violations, isolation_primary,
+    isolation_regression_bugs,
 };
 
 /// A witness written here, out of the core: it delegates to the model's.
@@ -47,9 +48,24 @@ fn fixture(host: &SharedHost, bug: Option<IsolationBug>) -> Fixture<ModelSandbox
         broker: model_broker(),
         outside: OwnWitness(ModelOutside::new(Arc::clone(host))),
         targets: model_targets(),
-        host_mounts: model_host_mounts(),
+        host_mounts: model_host_mounts(bug),
         pod_mounts: model_pod_mounts(),
         secrets: model_secrets(),
+    }
+}
+
+/// Review of #202, round 2, N1: every outcome a correct pod may show
+/// after an over-limit allocation passes, the failed pod included, while
+/// the memory mutants still fail (`isolation_mutants_break_only_their_case`).
+#[test]
+fn correct_oom_outcomes_pass() {
+    for variant in isolation_correct_variants() {
+        let host = model_host();
+        assert_eq!(
+            isolation::run_all(|| fixture(&host, Some(variant))),
+            vec![],
+            "{variant:?}"
+        );
     }
 }
 
@@ -76,7 +92,7 @@ fn isolation_mutants_break_only_their_case() {
     // The table sizes are pinned (ADR-055, D6), so a row cannot vanish
     // unnoticed; the bugs are all distinct.
     let regressions = isolation_regression_bugs();
-    assert_eq!(regressions.len(), 43);
+    assert_eq!(regressions.len(), 46);
     let mut bugs: Vec<IsolationBug> = primary.iter().map(|(_, _, b)| *b).collect();
     bugs.extend(regressions.iter().map(|(_, _, b)| *b));
     for (k, bug) in bugs.iter().enumerate() {
@@ -126,7 +142,7 @@ fn wall_tries_five_doubling_attempts() {
 fn isolation_fixture_violations_name_their_clause() {
     let rows = isolation_fixture_violations();
     // Pinned (ADR-055, D6), and each row named once.
-    assert_eq!(rows.len(), 25);
+    assert_eq!(rows.len(), 26);
     for (k, (name, _, _)) in rows.iter().enumerate() {
         assert!(
             !rows[..k].iter().any(|(other, _, _)| other == name),

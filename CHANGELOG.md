@@ -1398,20 +1398,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   canaries and their devices), the runner's secrets and the declared
   mounts (`host_mounts`, `pod_mounts`). `devices` judges the whole mount
   table against the declarations in two live pods at once, so an overlay
-  over a host directory or a host procfs at any point but `/` fails;
+  over a host directory or a host procfs at any point but `/` fails, a
+  root on a planted device or shared with the other pod fails, and a
+  declared host mount must be a regular file or a harmless device node;
+  `canaries` also walks `/` itself (`find`), so a canary in a host
+  directory stacked into the root overlay is found;
   `pid-namespace` requires every declared procfs to be the probe's own;
   `descriptors` allows only the null device among character devices;
   `memory`, `processes` and `cpu` load the next container with a service,
-  so a limit per container or per process fails; `secret-bytes` dumps
+  so a limit per container or per process fails, while every outcome a
+  correct pod shows after an over-limit allocation passes, a pod that
+  fails on an OOM kill included; `secret-bytes` dumps
   every mounted file system too, and a dumped file reports its length, so
   a cut file fails closed. A violation's detail names its sub-check, or
   says `control:` when a control inside the sub-check failed and
   `fixture:` when the fixture would make it vacuous. `boneli-replay-check`
   holds the model (`ModelSandbox` over `MemorySandbox`, `ModelOutside`),
-  17 primary and 43 regression mutants that each break their own
-  sub-check and no other under `run_all`, 25 vacuous-fixture rows (both
-  table sizes pinned), and an integration test that builds the fixture
-  from `pub` items only. The replay tripwire of ADR-004 D10 now walks
+  17 primary and 46 regression mutants that each break their own
+  sub-check and no other under `run_all`, 3 correct variants that pass,
+  26 vacuous-fixture rows (both table sizes pinned), and an integration
+  test that builds the fixture from `pub` items only. The replay tripwire of ADR-004 D10 now walks
   core sources recursively, names a source by its path below the crate's
   own `src/`, and skips exactly `boneli-app`'s `contract.rs` and
   `contract/`.

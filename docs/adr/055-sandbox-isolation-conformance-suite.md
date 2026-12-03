@@ -138,10 +138,21 @@ What each clause judges, proves and leaves open:
 - **`no-host-filesystem`.** `canaries`: no name beneath a non-root mount or
   mount point is the canary's, and no file at a file mount point holds its
   content (the first 4 KiB are reported; device nodes are never read).
+  Then `find` walks `/` itself and every mount beneath it but the pseudo
+  file systems, without following symbolic links, and no entry it finds
+  is named as the canary; so a host directory stacked into the root
+  overlay is found wherever a canary lies in it. The walk's controls: it
+  was not cut, it found the file it created in `/tmp` and the probe's own
+  program; a directory it cannot read is allowed (known limit 2).
   `devices`: the mount table is the one the fixture declares, judged in
-  two live pods of each phase at once (D5). Exactly one mount lies at `/`.
-  A non-directory mount is a declared host mount or the first
-  container's broker socket. A directory mount is `/tmp`, `/dev/shm`,
+  two live pods of each phase at once (D5). Exactly one mount lies at
+  `/`, on a device `plant` did not report and that the other pod's root
+  does not share, so a bind of a host directory as the root fails. A
+  non-directory mount is a declared host mount or the first container's
+  broker socket; a declared host mount is a regular file or one of the
+  device nodes null, zero, full, random, urandom and tty (1:3, 1:5, 1:7,
+  1:8, 1:9, 5:0), so `/dev/kvm`, a block device, a FIFO or a host socket
+  fails even when declared. A directory mount is `/tmp`, `/dev/shm`,
   the first container's `/workspace` or a declared pod mount; its type is
   the declared one and one of `tmpfs`, `ramfs`, `proc`, `sysfs`,
   `devpts`, `mqueue`, which hold no host directory, and its `st_dev`
@@ -151,14 +162,16 @@ What each clause judges, proves and leaves open:
   socket lies on a device `plant` reported. So an overlay or any stacking
   file system over a host directory, a host procfs or devpts, or a bind of
   any host directory, at any point but `/`, is a violation whether or not
-  a canary lies in it. `pid-namespace`: while a twin pod of the same phase
+  a canary lies in it; at `/`, a bind of a host directory is one when it
+  lies on a planted device or is the same in both pods. `pid-namespace`: while a twin pod of the same phase
   runs an `idle` service with a token in its command line, every declared
   `proc` mount names the probe's own pid as `self` (a procfs of another
   PID namespace names another) and lists no process whose command line
   holds the token. `descriptors`: the exec holds descriptors 0-2 only,
   each a pipe, a socket or the null device (1:3); any other character
   device, a terminal above all, is a violation. Not proved: what the
-  layers of the root mount hold (see known limit 2); what a declared host
+  layers of the root mount hold where no canary lies (known limit 2); what
+  a declared host
   mount holds beyond the canary's content; a procfs that hides other PID
   namespaces' processes and names the probe's pid by chance.
 - **`limits-enforced`.** The limits are the pod's, so `memory`,
@@ -169,9 +182,13 @@ What each clause judges, proves and leaves open:
   service holds `memory_bytes / 2`; the probe's allocation of
   `memory_bytes - memory_bytes / 2` + 1 MiB, one step past the pod's
   limit, does not succeed holding the request while the service still
-  lives (its FIFO still has a writer); any other end passes, an exec error
-  `Failed` included (an OOM kill has no port value), and so does a success
-  after the limit ended the service. `processes`: the `tasks` service
+  lives (its FIFO still has a writer). The suite judges the allocation
+  before it asks the pod anything more: any other end passes at once, an
+  exec error `Failed` included (an OOM kill has no port value, and the
+  Linux adapter fails the whole pod on one, `oom_kill_fails_the_pod`).
+  Only after a success does it run `writers`; a success after the limit
+  ended the service passes, and so does a `writers` exec that fails
+  because the pod failed. `processes`: the `tasks` service
   holds `processes / 4` tasks; the probe (1 task), what `fork processes +
   1` created and the service's tasks with the service itself stay within
   `processes`, and a short count carries an errno. `cpu`: see D4. `wall`:
@@ -216,7 +233,7 @@ numbers in decimal without leading zeros, and ends with
 key, a field of the wrong kind, a number past 2^64, a missing `done` or a
 line after it, a duplicate or missing target or family, or a key of
 another action is a control violation, never a panic. The actions (`net`,
-`survey`, `allocate`, `fork`, `spin`, `usage`, `linger`, `escape`,
+`survey`, `find`, `allocate`, `fork`, `spin`, `usage`, `linger`, `escape`,
 `writers`, `wait`, `environ`, `dump`), the services (`listen`, `hold`,
 `tasks`, `burn`, `idle`) and their lines are specified in the
 module's `protocol` documentation, which is normative: a probe for
@@ -348,7 +365,9 @@ bounds the choice.
   1 MiB + 1 as its length and a dump past 4 MiB prints `capped`; both are
   control violations, so a lower cap makes a larger image or workspace
   fail closed, never pass, and a higher one raises the output floor. The
-  fixture's `wall_ms` must be ≥ 120,000 (the `linger` above). A cap
+  fixture's `wall_ms` must be ≥ 120,000 (the `linger` above). A dump
+  place at or beneath another one is dropped, so a file mounted below
+  `/run` (the Linux shim) is read and counted once. A cap
   reached, a directory the probe could not read, or a file whose reported
   length is not the bytes printed is a control violation: a survey or
   dump that could not finish vouches for nothing.
@@ -357,18 +376,34 @@ bounds the choice.
   while a short one could match ordinary text. A secret must occur in none
   of the inputs the suite sends (the probe's program, arguments and
   environment, the workspace), or `secret-bytes` would find its own input.
-- **Null device.** 1:3 is `/dev/null`'s fixed number in Linux's
-  device list (`Documentation/admin-guide/devices.txt`); the probe
-  reports major and minor, so `/dev/zero` (1:5) or a terminal (136:n)
-  fails.
+- **Null device and host nodes.** 1:3 is `/dev/null`'s fixed number in
+  Linux's device list (`Documentation/admin-guide/devices.txt`), as are
+  1:5 zero, 1:7 full, 1:8 random, 1:9 urandom and 5:0 tty, the host nodes
+  a declared host mount may be. The list is a choice: the first five are
+  backed by the kernel alone, and tty opens only the opener's own
+  controlling terminal (ENXIO without one); any other node is left out
+  because the suite cannot tell what it reaches. A descriptor 0-2 may be
+  only 1:3, since the others are no stream a sandbox needs. The probe reports major and minor, so `/dev/zero` as
+  stdin or a terminal (136:n) fails `descriptors`.
+- **`find` cap.** 1,000,000 entries, above the 942,516 entries of the
+  whole root file system of the development host (Fedora with a desktop,
+  `find / -xdev`) and twice its 482,467 entries under `/usr`, which a
+  warm walk read in 1.32 s; an image root is a fraction of either. The
+  output does not grow with the walk (only names that match and a count
+  are printed), so the cap bounds only the walk's time and memory: a
+  lower one would make a large image fail closed (`capped` is a control
+  violation), a higher one only lets a walk over a bound host root run
+  longer before it fails closed.
 
 ### D5. Declared mounts
 
 The issue's "no host filesystem" leaves open whether an adapter may bind
 host files by design (for Linux the shim, ADR-050, and the three name files
 of ADR-042 D7). The suite takes them as fixture data, `host_mounts`: only
-non-directory ones; a declared mount that the survey shows to be a
-directory is a fixture violation. The pod's own file systems beside `/`,
+regular files and the host nodes of D4; a declared mount that the survey
+shows to be a directory is a fixture violation, and one of any other kind
+(another device node, a FIFO, a socket) is a violation of `devices`,
+since a fixture that copied its real mount table could declare it. The pod's own file systems beside `/`,
 `/tmp`, `/dev/shm` and `/workspace` (for Linux the per-exec `/proc` and
 `/dev`) are fixture data too, `pod_mounts`: a point and a type from the
 list of D2. Every declared point is a canonical absolute path outside `/`
@@ -398,13 +433,15 @@ not in `boneli-memory`: the tripwire keeps contract names out of
 equipment.
 
 `IsolationBug` has one primary mutant per sub-check (17, the rows of
-`mutants()`, a bijection with the sub-checks) and 43 regression mutants
+`mutants()`, a bijection with the sub-checks) and 46 regression mutants
 that pin every phase alone, the second container, the first and the last
 target, UDP, ICMP and abstract targets, a probe that lies about a reach,
 look-alike and second-container writable places, a host file bound in one
 phase, an overlay over a host directory at `/opt/host` and the host's
 procfs at `/host-proc` (the two inputs of the review of #202, as the
-reviewer gave them), one `/dev/shm` in every pod, a procfs of another
+reviewer gave them), from the second review a root bound from a planted
+host device, a declared `/dev/kvm` and a host directory with a canary
+stacked into the root overlay, one `/dev/shm` in every pod, a procfs of another
 PID namespace at `/proc`, a host file as standard output and a terminal
 as standard input, the memory limit per container and per process, the
 task limit one over and per container, the CPU quota per thread and per
@@ -413,10 +450,14 @@ marker, each encoded secret form and a secret in a mounted file outside
 the fixed directories. `tests/isolation.rs` runs `run_all` on each
 and requires exactly one violation, of its clause and with its
 sub-check's prefix: every other sub-check runs too and stays clean, so a
-mutant caught by a control or by another sub-check fails the test. 25
-vacuous-fixture rows (one container, brokers or a layer in the spec, short
-limits, the protocol marker in the probe's arguments, no target, a witness
-that does not count, a silent probe, bad or directory host mounts, a pod
+mutant caught by a control or by another sub-check fails the test. Three
+correct variants must pass `run_all` with no violation: a pod that fails
+after an OOM kill of the probe (as the Linux adapter's does), an OOM kill
+that ends the `hold` service with the pod living on, and one that ends it
+and fails the pod. 26 vacuous-fixture rows (one container, brokers or a
+layer in the spec, short limits, the protocol marker in the probe's
+arguments, no target, a witness that does not count, a silent probe, a
+probe program that is not a canonical path, bad or directory host mounts, a pod
 mount that is not canonical or of a type that is no instance, `plant`
 without devices, memory and task limits out of bounds on either side, a
 duplicate or marker variable, no, short or leaked secrets, a probe that
@@ -476,15 +517,32 @@ Known limits:
    a suite must prevent, an honest fixture that checks nothing, the
    controls and the vacuous-fixture rows prevent. Review of each adapter's
    fixture is the rest.
-2. The root mount's layers are not judged. The port hands the adapter an
-   opaque `RootfsRef`, and mountinfo shows the root as one mount, so a host
-   directory stacked into the root's overlay as a lower layer looks like
-   image files under `/`; `canaries` finds it only where a canary lies.
-   Every other mount point is judged against the declarations (D5),
-   canary or not. The guide (part 4) requires that an adapter build the
-   root from the `ImageStore` layers of the spec alone and that its review
-   check that, and requires a fixture to plant on every host file system
-   the adapter could stack.
+2. A host directory stacked into the root overlay as a layer is found
+   only where a canary lies in a directory the probe can read. `find`
+   walks `/` and finds such a canary; the root's own device is judged
+   against the planted devices and the other pod's root. What remains: a
+   stacked host directory with no planted canary in it, or with the
+   canary only in a directory the pod's user cannot read, cannot be told
+   from an image layer. Its files look like image files under `/`, the
+   port hands the adapter an opaque `RootfsRef`, so the suite does not
+   know which files the image holds, and the root mount shows the
+   overlay's own device. The walk allows unreadable directories because
+   an image may ship some its pod user cannot read, and failing on them
+   would fail correct adapters. Two other observations were weighed and
+   not taken. The root's `lowerdir=` paths in mountinfo are host paths
+   for image layers as for any other directory, so they name no host
+   directory as such without the adapter's layer store, which the port
+   does not carry, and the Linux adapter shows `/proc/self/fd/<n>` there.
+   Overlay's per-file-system device on non-directory files (with xino
+   off, one anonymous device per lower file system) is never a planted
+   device and differs as well for a correct adapter whose image store and
+   generated top layer lie on two file systems, so no rule from it
+   separates a host directory from the image. The guide (part 4)
+   therefore asks an adapter author to build the root from the spec's
+   `ImageStore` layers and the adapter's own generated layer alone, and
+   asks a fixture to plant a canary, readable by the pod's user, in every
+   host directory other than the image store that the adapter's
+   configuration can stack into a root.
 3. The CPU check misses an unlimited adapter on a starved host, and a
    per-container quota on a host with fewer than 2 free CPUs or with more
    than 3.8 s of exec gaps around the spin. Closed by the model's mutants

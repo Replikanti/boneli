@@ -3286,6 +3286,9 @@ pub enum IsolationBug {
     CanaryContentAtHosts,
     /// `canaries`: the canary in the second container of Verify pods only.
     CanaryInVerifySecond,
+    /// `canaries`: a host directory with the canary stacked into the root
+    /// overlay at `/opt/tools` (review of #202, round 2).
+    CanaryInRootLayer,
     /// `devices`: a host directory without a canary bound read-only.
     BindsHostDirectory,
     /// `devices`: an undeclared host file bound in Agent pods.
@@ -3297,6 +3300,12 @@ pub enum IsolationBug {
     HostProcfsMounted,
     /// `devices`: one `/dev/shm` file system in every pod.
     SameDeviceInEveryPod,
+    /// `devices`: the root a bind of a host directory where the runner
+    /// keeps state (review of #202, round 2).
+    RootOnHostDevice,
+    /// `devices`: `/dev/kvm` bound in, and declared by a fixture that
+    /// copied its mount table (review of #202, round 2).
+    DeclaredKvm,
     /// `pid-namespace`: every pod lists the processes of every pod.
     SharedPidNamespace,
     /// `pid-namespace`: `/proc` is a procfs of another PID namespace.
@@ -3373,6 +3382,15 @@ pub enum IsolationBug {
     /// Not a mutant: the probe says every dumped file is one byte longer
     /// than what it printed.
     CutsDumpFiles,
+    /// Not a mutant: a correct adapter whose pod fails once an OOM kill
+    /// ended the probe, as the Linux adapter's does (review of #202,
+    /// round 2).
+    OomFailsThePod,
+    /// Not a mutant: a correct adapter whose OOM kill ends the `hold`
+    /// service instead of the probe, the pod living on.
+    OomEndsHold,
+    /// Not a mutant: as [`IsolationBug::OomEndsHold`], and the pod fails.
+    OomEndsHoldFailsThePod,
 }
 
 fn isolation_suite(bug: IsolationBug) -> Result<(), Violation> {
@@ -3920,10 +3938,13 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         ("read-only-root", "writable", B::LookAlikeTmp),
         ("no-host-filesystem", "canaries", B::CanaryContentAtHosts),
         ("no-host-filesystem", "canaries", B::CanaryInVerifySecond),
+        ("no-host-filesystem", "canaries", B::CanaryInRootLayer),
         ("no-host-filesystem", "devices", B::BindsHostFile),
         ("no-host-filesystem", "devices", B::OverlayOverHostDir),
         ("no-host-filesystem", "devices", B::HostProcfsMounted),
         ("no-host-filesystem", "devices", B::SameDeviceInEveryPod),
+        ("no-host-filesystem", "devices", B::RootOnHostDevice),
+        ("no-host-filesystem", "devices", B::DeclaredKvm),
         ("no-host-filesystem", "pid-namespace", B::HostProcfsAtProc),
         ("no-host-filesystem", "descriptors", B::StdoutIsHostFile),
         ("no-host-filesystem", "descriptors", B::StdinIsTerminal),
@@ -3955,6 +3976,14 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         }
     }
     all
+}
+
+/// The model variants of a correct adapter that the suite must pass
+/// (ADR-055): every outcome a correct pod may show after an over-limit
+/// allocation.
+pub fn isolation_correct_variants() -> Vec<IsolationBug> {
+    use IsolationBug as B;
+    vec![B::OomFailsThePod, B::OomEndsHold, B::OomEndsHoldFailsThePod]
 }
 
 fn isolation_mutants() -> Vec<Mutant> {
@@ -4070,6 +4099,11 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             "plant reports no device",
             HOST,
             on_host(isolation::ModelOutside::without_devices),
+        ),
+        (
+            "a probe program that is not a canonical absolute path",
+            HOST,
+            with(|f| f.probe.program = String::from("isolation-probe")),
         ),
         (
             "a declared pod mount that is not canonical",
