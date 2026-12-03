@@ -1,6 +1,6 @@
-//! The commands a job runs in its pod: the writers that put the three
-//! input files under `/tmp/boneli`, and the claude exec under the shim
-//! (ADR-053, D2 to D5).
+//! The commands a job runs in its pod: the writers that put the four
+//! input files under `/tmp/boneli`, before any service starts, and the
+//! claude exec under the shim (ADR-053, D2 to D5).
 //!
 //! Argv carries the playbook's task, constant flags and the constant JSON
 //! schemas, nothing else: the ticket, which the reporter controls, and the
@@ -8,6 +8,13 @@
 //! environment only. A file is written by `/bin/sh` from one environment
 //! variable `C` per chunk, because argv is world-readable in
 //! `/proc/<pid>/cmdline` and the environment only to the same uid.
+//!
+//! The base environment is split ([`split_base_environment`]): the claude
+//! process gets the adapter's own names and `PATH` under the `PATH` rule;
+//! every other entry is a workload variable, written to
+//! [`WORKLOAD_ENV_PATH`], which Claude Code runs before each Bash command
+//! in that command's shell (`CLAUDE_ENV_FILE`), so it never enters the
+//! claude process (ADR-053, D5).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -15,22 +22,41 @@ use std::fmt;
 use boneli_app::{Command, ContainerName};
 use boneli_domain::values::is_blank;
 
-use crate::credential::{Access, CREDENTIAL_MARKER, TOKEN_VARIABLE, access_environment};
+use crate::credential::{Access, CREDENTIAL_MARKER, Redactor, TOKEN_VARIABLE, access_environment};
 use crate::output::{ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
 
 /// The playbook's system text, passed with `--append-system-prompt-file`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const SYSTEM_PATH: &str = "/tmp/boneli/system.md";
 /// The job's request, `request_json` (`crate::request`).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const REQUEST_PATH: &str = "/tmp/boneli/request.json";
 /// Claude Code's `HOME`.
 pub const HOME_DIR: &str = "/tmp/boneli/home";
 /// Claude Code's `CLAUDE_CONFIG_DIR`, which holds the user settings file.
 pub const CONFIG_DIR: &str = "/tmp/boneli/config";
 /// The user settings file, [`USER_SETTINGS_JSON`].
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const SETTINGS_PATH: &str = "/tmp/boneli/config/settings.json";
+/// The workload variables, [`workload_env_file`]: `CLAUDE_ENV_FILE` of the
+/// claude exec. On the pod's `/tmp` tmpfs, outside the workspace, so it is
+/// never exported or diffed.
+pub const WORKLOAD_ENV_PATH: &str = "/tmp/boneli/workload.env";
+/// The shell Claude Code's Bash tool runs commands in, `CLAUDE_CODE_SHELL`:
+/// bash, so zsh's start files never run. Where the image has no working
+/// `/bin/bash`, Claude Code falls back to its own detection.
+pub const WORKLOAD_SHELL: &str = "/bin/bash";
+/// The first line of [`WORKLOAD_ENV_PATH`], so the file exists and is not
+/// empty also without a workload variable.
+pub const WORKLOAD_HEADER: &str = "# boneli workload environment\n";
+
+/// The pod locations the workload can write (ADR-050, D5; ADR-042, D4):
+/// no `PATH` entry of the claude process may lie at or beneath one, or a
+/// file the agent's commands wrote could be started by claude itself.
+pub const WRITABLE_MOUNTS: [&str; 4] = ["/workspace", "/tmp", "/dev/shm", "/dev"];
+
+/// The kernel's file systems in the pod: no `PATH` entry may lie at or
+/// beneath one either. They hold no programs of their own, and `/proc`'s
+/// links lead back to the writable locations: `/proc/self/cwd` is
+/// `/workspace`, `/proc/<pid>/root/tmp` is `/tmp`.
+pub const KERNEL_MOUNTS: [&str; 2] = ["/proc", "/sys"];
 
 /// The user settings file, constant: it sets the built-in `AGENTS.md`
 /// reader to read `CLAUDE.md` files only, which
@@ -41,7 +67,6 @@ pub const USER_SETTINGS_JSON: &str = r#"{"pluginConfigs":{"cc-plugin-agents-md@b
 
 /// The broker the shim forwards the proxy port to: the egress proxy,
 /// `boneli-egress --allow api.anthropic.com:443` (ADR-006; ADR-050, D6).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const EGRESS_BROKER: &str = "egress";
 
 /// The default loopback port of the shim's forwarder in the pod
@@ -63,22 +88,58 @@ pub const MAX_CHUNK_BYTES: usize = 131_069;
 /// must fit `MAX_ARG_STRLEN`, 131,072.
 pub const MAX_TASK_BYTES: usize = 131_071;
 
+/// The longest base environment entry, `NAME=value`, in bytes: with its
+/// NUL it must fit `MAX_ARG_STRLEN`, 131,072, or every exec that carries
+/// it fails with `E2BIG`: claude's for `PATH`, every command of the
+/// agent's Bash shell for a workload variable, which the file exports.
+pub const MAX_ENTRY_BYTES: usize = 131_071;
+
 /// The longest playbook id or version, in bytes.
 pub const MAX_PLAYBOOK_NAME_BYTES: usize = 64;
 
 /// The longest model name, in bytes.
 pub const MAX_MODEL_BYTES: usize = 128;
 
+/// The longest sum of the workload variables' cost in an exec, in bytes:
+/// for each entry `NAME=value`, its NUL and its 8-byte `envp` pointer, as
+/// the kernel counts them against the argv and environment limit of
+/// `execve`. That limit is a quarter of the stack rlimit, 2 MiB
+/// (2,097,152 bytes) at the default 8 MiB. Half of it goes to the
+/// workload; the other half is left for what every command of the
+/// agent's shell also carries: the claude process's own environment
+/// (`PATH` up to 131,072 bytes, the token up to 8,192, the fixed names
+/// under 2,048) and the command's argv, so a sourced file never pushes a
+/// later exec over the limit (ADR-053, D5).
+pub const MAX_WORKLOAD_BYTES: usize = 1 << 20;
+
+/// What one workload entry costs in an exec's environment, in bytes:
+/// `NAME=value`, its NUL and its pointer.
+pub fn workload_entry_cost(name: &str, value: &str) -> usize {
+    name.len() + 1 + value.len() + 1 + 8
+}
+
 /// The writers' `PATH`, constant: `mkdir` from the image's system
 /// directories only.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const WRITER_PATH: &str = "/usr/bin:/bin";
 
-/// The writer: creates the job's directories private to the pod's user
-/// and appends `$C` to the file named by `$1`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
-const WRITER_SCRIPT: &str =
-    r#"umask 077; mkdir -p /tmp/boneli/home /tmp/boneli/config; printf %s "$C" >> "$1""#;
+/// The job's first writer: makes `/tmp/boneli` and its two directories
+/// with a plain `mkdir`, which fails when anything exists at
+/// `/tmp/boneli`, so a directory it made is the writer's own, mode 0700;
+/// then creates the file named by `$1` under `set -C` (noclobber), mode
+/// 0600, holding `$C`. Nothing in the script comes from the text or the
+/// path. The writers alone do not keep every planted path out (see
+/// [`WRITER_CREATE`]); the guarantee is the order: no process of the
+/// pod's uid runs before or between them (ADR-053, D2).
+const WRITER_FIRST: &str = r#"set -eC; umask 077; mkdir /tmp/boneli /tmp/boneli/home /tmp/boneli/config; printf %s "$C" > "$1""#;
+
+/// The first chunk of every other file, under `set -C`: an existing
+/// regular file at `$1` (also through a symlink), a dangling symlink
+/// (`O_EXCL`) or a directory fails the writer; a symlink to a FIFO or a
+/// device is opened, as POSIX noclobber allows.
+const WRITER_CREATE: &str = r#"set -eC; umask 077; printf %s "$C" > "$1""#;
+
+/// Every later chunk: appended to the file its first chunk created.
+const WRITER_APPEND: &str = r#"set -e; umask 077; printf %s "$C" >> "$1""#;
 
 /// The four jobs of the `Agent` port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -453,19 +514,15 @@ impl fmt::Display for InvocationProblem {
     }
 }
 
-/// Why a base environment entry was refused.
+/// Why a base environment entry was refused. Names the variable, never a
+/// value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvironmentProblem {
     /// A name the adapter sets itself, one starting `ANTHROPIC_` or
-    /// `CLAUDE_`, or a proxy variable, each in any ASCII case.
+    /// `CLAUDE_`, or a proxy variable, each in any ASCII case: refused also
+    /// as a workload variable, because it would change the credential, the
+    /// egress route or the instruction sources for the agent's commands.
     Owned {
-        /// The name.
-        name: String,
-    },
-    /// A name of the runtime families: `LD_*`, `BUN_*`, `NODE_*`,
-    /// `SSL_CERT_*`, `*_CA_*`, `GLIBC_TUNABLES`, `BASH_ENV` or `ENV`, in
-    /// any ASCII case.
-    Runtime {
         /// The name.
         name: String,
     },
@@ -484,6 +541,93 @@ pub enum EnvironmentProblem {
         /// The name.
         name: String,
     },
+    /// `NAME=value` is longer than [`MAX_ENTRY_BYTES`]: no exec could
+    /// carry it.
+    TooLong {
+        /// The name.
+        name: String,
+        /// `NAME=value`'s length in bytes.
+        bytes: usize,
+    },
+    /// A workload name bash cannot carry: readonly in bash, a variable
+    /// bash computes or ignores assignments to ([`BASH_READONLY`],
+    /// [`BASH_DYNAMIC`]), or `POSIXLY_CORRECT`, which turns the agent's
+    /// shell into POSIX mode.
+    ShellSpecial {
+        /// The name.
+        name: String,
+    },
+    /// The workload variables cost more than [`MAX_WORKLOAD_BYTES`] in an
+    /// exec's environment.
+    WorkloadTooLarge {
+        /// Their cost in bytes, [`workload_entry_cost`] summed.
+        bytes: usize,
+    },
+    /// A value, or its line in the workload file, that holds the token.
+    HoldsToken {
+        /// The name.
+        name: String,
+    },
+    /// A name that holds the token; it is not printed.
+    NameHoldsToken {
+        /// The entry's index in the base environment, from 0.
+        index: usize,
+    },
+    /// No `PATH`: claude starts `git` and its Bash shell by `PATH` lookup.
+    MissingPath,
+    /// An entry of `PATH` breaks the `PATH` rule.
+    PathEntry {
+        /// The entry's index in `PATH`, from 0.
+        index: usize,
+        /// Why.
+        reason: PathProblem,
+    },
+}
+
+/// Why an entry of `PATH` was refused ([`split_base_environment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathProblem {
+    /// An empty entry, which resolves against the working directory.
+    Empty,
+    /// An entry that does not start with `/`, which resolves against the
+    /// working directory, `/workspace`, repository content.
+    Relative,
+    /// An empty, `.` or `..` component: `//`, a trailing `/`, `/./` or
+    /// `/../`.
+    Component,
+    /// An entry at or beneath a pod location the workload can write.
+    Writable {
+        /// The location, one of [`WRITABLE_MOUNTS`].
+        mount: &'static str,
+    },
+    /// An entry at or beneath one of the kernel's file systems.
+    Kernel {
+        /// The file system, one of [`KERNEL_MOUNTS`].
+        mount: &'static str,
+    },
+}
+
+impl fmt::Display for PathProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PathProblem::Empty => f.write_str("is empty"),
+            PathProblem::Relative => f.write_str("is not absolute"),
+            PathProblem::Component => f.write_str("has an empty, . or .. component"),
+            PathProblem::Writable { mount } => {
+                write!(
+                    f,
+                    "lies at or beneath {mount}, which the workload can write"
+                )
+            }
+            PathProblem::Kernel { mount } => {
+                write!(
+                    f,
+                    "lies at or beneath {mount}, a kernel file system whose links reach \
+                     the workload's files"
+                )
+            }
+        }
+    }
 }
 
 impl fmt::Display for EnvironmentProblem {
@@ -492,10 +636,6 @@ impl fmt::Display for EnvironmentProblem {
             EnvironmentProblem::Owned { name } => {
                 write!(f, "base environment name {name:?} is the adapter's own")
             }
-            EnvironmentProblem::Runtime { name } => write!(
-                f,
-                "base environment name {name:?} steers the claude process's runtime"
-            ),
             EnvironmentProblem::Malformed { name } => write!(
                 f,
                 "base environment name {name:?} is outside [A-Za-z_][A-Za-z0-9_]*"
@@ -505,6 +645,32 @@ impl fmt::Display for EnvironmentProblem {
             }
             EnvironmentProblem::Nul { name } => {
                 write!(f, "base environment value of {name:?} holds a NUL")
+            }
+            EnvironmentProblem::TooLong { name, bytes } => write!(
+                f,
+                "base environment entry {name:?} is {bytes} bytes, more than the \
+                 {MAX_ENTRY_BYTES} an exec can carry"
+            ),
+            EnvironmentProblem::ShellSpecial { name } => write!(
+                f,
+                "base environment name {name:?} is one bash cannot carry as a workload variable"
+            ),
+            EnvironmentProblem::WorkloadTooLarge { bytes } => write!(
+                f,
+                "the workload variables take {bytes} bytes of an exec's environment, more \
+                 than the {MAX_WORKLOAD_BYTES} left to them"
+            ),
+            EnvironmentProblem::HoldsToken { name } => {
+                write!(f, "base environment value of {name:?} holds the credential")
+            }
+            EnvironmentProblem::NameHoldsToken { index } => {
+                write!(f, "base environment name {index} holds the credential")
+            }
+            EnvironmentProblem::MissingPath => {
+                f.write_str("the base environment has no PATH, which claude needs")
+            }
+            EnvironmentProblem::PathEntry { index, reason } => {
+                write!(f, "PATH entry {index} {reason}")
             }
         }
     }
@@ -517,32 +683,96 @@ const PROXY_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_pr
 /// any ASCII case.
 const OWNED_PREFIXES: [&str; 2] = ["anthropic_", "claude_"];
 
-/// The prefixes of the runtime families, matched in any ASCII case: the dynamic loader (`LD_PRELOAD`), Bun
-/// (`BUN_OPTIONS=--preload` runs a file inside claude before it reads its
-/// arguments), Node compatibility (`NODE_TLS_REJECT_UNAUTHORIZED`,
-/// `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`) and the TLS trust store
-/// (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
-const RUNTIME_PREFIXES: [&str; 4] = ["ld_", "bun_", "node_", "ssl_cert_"];
+/// The variables bash 5.2 makes readonly ("Bash Variables" of the bash
+/// manual; `node:22` has 5.2.15): exporting one fails and prints an error
+/// before every command of the agent's shell.
+pub const BASH_READONLY: [&str; 6] = [
+    "BASHOPTS",
+    "BASH_VERSINFO",
+    "EUID",
+    "PPID",
+    "SHELLOPTS",
+    "UID",
+];
 
-/// A part that names a certificate authority bundle in a variable
-/// (`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), in any ASCII case.
-const RUNTIME_INFIX: &str = "_ca_";
+/// The variables bash computes, resets or ignores assignments to (the
+/// same section; `_` and `PIPESTATUS` bash sets after every command), and
+/// arrays bash does not export: a value set for one never comes back as
+/// it was. Taken from bash 5.2.15, plus 5.3's `BASH_MONOSECONDS`.
+pub const BASH_DYNAMIC: [&str; 23] = [
+    "BASHPID",
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_LINENO",
+    "BASH_MONOSECONDS",
+    "BASH_SOURCE",
+    "BASH_SUBSHELL",
+    "DIRSTACK",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "FUNCNAME",
+    "GROUPS",
+    "HISTCMD",
+    "LINENO",
+    "PIPESTATUS",
+    "RANDOM",
+    "SECONDS",
+    "SHLVL",
+    "SRANDOM",
+    "_",
+];
 
-/// The single names of the runtime families, in any ASCII case: glibc's
-/// tunables and the start files of a non-interactive bash and of `sh`.
-const RUNTIME_NAMES: [&str; 3] = ["glibc_tunables", "bash_env", "env"];
+/// Turns bash into POSIX mode, where a failing special builtin ends the
+/// shell before the agent's command runs.
+pub const POSIX_MODE_NAME: &str = "POSIXLY_CORRECT";
 
-/// The base environment the claude exec starts from (`PATH` and the
-/// like, as the composition root passes it), checked: no name the adapter
-/// sets, no Anthropic or Claude variable, no proxy variable, no name of
-/// the runtime families ([`EnvironmentProblem::Runtime`]), each in any
-/// ASCII case; names of `[A-Za-z_][A-Za-z0-9_]*`, each once; no NUL in a
-/// value. A denylist: every other name passes, including some that affect
-/// the claude process (ADR-053, D5, a known limit open until part 2).
-pub fn check_base_environment(entries: &[(String, String)]) -> Result<(), EnvironmentProblem> {
+/// The one base environment name the claude process gets: claude starts
+/// `git` and its Bash shell by `PATH` lookup, and the commands of that
+/// shell inherit it.
+pub const ALLOWED_NAME: &str = "PATH";
+
+/// The base environment split by [`split_base_environment`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitEnvironment {
+    /// `PATH`, which passed the `PATH` rule: the one base value the claude
+    /// process gets.
+    pub path: String,
+    /// Every other entry, in input order: the workload variables, which
+    /// reach only the agent's Bash commands, through [`WORKLOAD_ENV_PATH`].
+    pub workload: Vec<(String, String)>,
+}
+
+/// Splits the base environment (the image's and the operator's, as the
+/// composition root passes it) into the claude process's `PATH` and the
+/// workload variables (ADR-053, D5).
+///
+/// Refused, each naming the variable and never a value: a name outside
+/// `[A-Za-z_][A-Za-z0-9_]*` or given twice; in any ASCII case a name the
+/// adapter sets (the token's included), one starting `ANTHROPIC_` or
+/// `CLAUDE_`, or a proxy variable, also as a workload variable; a NUL in a
+/// value; a value, or its line of the workload file, that holds the token;
+/// a missing `PATH`; a `PATH` that breaks the `PATH` rule
+/// ([`check_path`]); as a workload variable, a name of [`BASH_READONLY`]
+/// or [`BASH_DYNAMIC`] or `POSIXLY_CORRECT`; and workload variables that
+/// cost more than [`MAX_WORKLOAD_BYTES`] together. Every other name, the runtime families of part 1
+/// (`LD_*`, `BUN_*`, `NODE_*`, ...) and lowercase `path` included, is a
+/// workload variable.
+pub(crate) fn split_base_environment(
+    entries: &[(String, String)],
+    redactor: &Redactor,
+) -> Result<SplitEnvironment, EnvironmentProblem> {
     let owned: BTreeSet<String> = owned_names();
     let mut seen = BTreeSet::new();
-    for (name, value) in entries {
+    let mut path = None;
+    let mut workload = Vec::new();
+    let mut workload_bytes = 0;
+    for (index, (name, value)) in entries.iter().enumerate() {
+        if redactor.contains_token(name.as_bytes()) {
+            return Err(EnvironmentProblem::NameHoldsToken { index });
+        }
         let mut bytes = name.bytes();
         let well_formed = bytes
             .next()
@@ -558,20 +788,109 @@ pub fn check_base_environment(entries: &[(String, String)]) -> Result<(), Enviro
         {
             return Err(EnvironmentProblem::Owned { name: name.clone() });
         }
-        if RUNTIME_PREFIXES.iter().any(|p| folded.starts_with(p))
-            || folded.contains(RUNTIME_INFIX)
-            || RUNTIME_NAMES.contains(&folded.as_str())
-        {
-            return Err(EnvironmentProblem::Runtime { name: name.clone() });
-        }
         if !seen.insert(name.as_str()) {
             return Err(EnvironmentProblem::Duplicate { name: name.clone() });
         }
         if value.contains('\0') {
             return Err(EnvironmentProblem::Nul { name: name.clone() });
         }
+        let bytes = name.len() + 1 + value.len();
+        if bytes > MAX_ENTRY_BYTES {
+            return Err(EnvironmentProblem::TooLong {
+                name: name.clone(),
+                bytes,
+            });
+        }
+        if name == ALLOWED_NAME {
+            if redactor.contains_token(value.as_bytes()) {
+                return Err(EnvironmentProblem::HoldsToken { name: name.clone() });
+            }
+            check_path(value)
+                .map_err(|(index, reason)| EnvironmentProblem::PathEntry { index, reason })?;
+            path = Some(value.clone());
+        } else {
+            if BASH_READONLY.contains(&name.as_str())
+                || BASH_DYNAMIC.contains(&name.as_str())
+                || name == POSIX_MODE_NAME
+            {
+                return Err(EnvironmentProblem::ShellSpecial { name: name.clone() });
+            }
+            // The line as the file holds it: no rendering may make the
+            // token from a value and its quoting.
+            if redactor.contains_token(workload_line(name, value).as_bytes()) {
+                return Err(EnvironmentProblem::HoldsToken { name: name.clone() });
+            }
+            workload_bytes += workload_entry_cost(name, value);
+            workload.push((name.clone(), value.clone()));
+        }
+    }
+    if workload_bytes > MAX_WORKLOAD_BYTES {
+        return Err(EnvironmentProblem::WorkloadTooLarge {
+            bytes: workload_bytes,
+        });
+    }
+    let path = path.ok_or(EnvironmentProblem::MissingPath)?;
+    Ok(SplitEnvironment { path, workload })
+}
+
+/// The `PATH` rule (ADR-053, D5): split at `:`, every entry non-empty and
+/// absolute, with no empty, `.` or `..` component (so no `//` and no
+/// trailing `/`), and at or beneath none of [`WRITABLE_MOUNTS`] and
+/// [`KERNEL_MOUNTS`], compared by whole components (`/workspacefoo`
+/// passes). An empty or relative entry resolves against claude's working
+/// directory, `/workspace`, which is repository content; an entry under a
+/// writable mount would let a file the agent's commands wrote be started
+/// by claude itself, for example as its `git`, and so would one under
+/// `/proc`, whose links lead there (`/proc/self/cwd`). The rule reads the
+/// text only: an entry that is a symlink in the image into a writable
+/// location passes it (ADR-053, D5). The error is the first entry's index
+/// and why.
+pub fn check_path(value: &str) -> Result<(), (usize, PathProblem)> {
+    for (index, entry) in value.split(':').enumerate() {
+        if entry.is_empty() {
+            return Err((index, PathProblem::Empty));
+        }
+        let Some(rest) = entry.strip_prefix('/') else {
+            return Err((index, PathProblem::Relative));
+        };
+        let components: Vec<&str> = rest.split('/').collect();
+        if components
+            .iter()
+            .any(|c| c.is_empty() || *c == "." || *c == "..")
+        {
+            return Err((index, PathProblem::Component));
+        }
+        let beneath = |mount: &str| {
+            let parts: Vec<&str> = mount.trim_start_matches('/').split('/').collect();
+            components.len() >= parts.len() && components[..parts.len()] == parts[..]
+        };
+        if let Some(mount) = WRITABLE_MOUNTS.into_iter().find(|m| beneath(m)) {
+            return Err((index, PathProblem::Writable { mount }));
+        }
+        if let Some(mount) = KERNEL_MOUNTS.into_iter().find(|m| beneath(m)) {
+            return Err((index, PathProblem::Kernel { mount }));
+        }
     }
     Ok(())
+}
+
+/// The workload file: [`WORKLOAD_HEADER`], then one line per entry in
+/// input order, `export NAME='<value>'`, each `'` of the value written as
+/// `'\''`. Inside single quotes sh, bash and zsh take every byte
+/// literally, newlines included; values are UTF-8 without NUL and names
+/// match `[A-Za-z_][A-Za-z0-9_]*` ([`split_base_environment`]), so every
+/// value comes back as it was.
+pub fn workload_env_file(entries: &[(String, String)]) -> String {
+    let mut out = String::from(WORKLOAD_HEADER);
+    for (name, value) in entries {
+        out.push_str(&workload_line(name, value));
+    }
+    out
+}
+
+/// One line of the workload file.
+fn workload_line(name: &str, value: &str) -> String {
+    format!("export {name}='{}'\n", value.replace('\'', r"'\''"))
 }
 
 /// Every name the adapter sets in the claude exec, ASCII lowercase.
@@ -611,6 +930,11 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
         // D3: the token stays out of Bash's subprocesses.
         ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"),
+        // D5: the workload variables reach the Bash commands through this
+        // file, run in each command's own shell, never claude's; bash, so
+        // zsh's start files never run.
+        ("CLAUDE_ENV_FILE", WORKLOAD_ENV_PATH),
+        ("CLAUDE_CODE_SHELL", WORKLOAD_SHELL),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -620,7 +944,6 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
 /// `micro_usd` as the exact decimal `--max-budget-usd` takes: 1 is
 /// `0.000001`, 2,500,000 is `2.5`, 1,000,000 is `1`. `None` for 0, which
 /// would allow nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn budget_flag(micro_usd: u64) -> Option<String> {
     if micro_usd == 0 {
         return None;
@@ -637,7 +960,6 @@ pub fn budget_flag(micro_usd: u64) -> Option<String> {
 /// `text` cut into chunks of at most [`MAX_CHUNK_BYTES`], each ending on a
 /// character boundary; their concatenation is `text`. An empty text is one
 /// empty chunk, so its file is still created.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn chunks(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -657,8 +979,7 @@ pub fn chunks(text: &str) -> Vec<&str> {
 /// What the commands of one job are built from: the configuration, checked
 /// once by [`Invocation::new`].
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
-pub(crate) struct Invocation<'a> {
+pub(crate) struct Invocation {
     container: ContainerName,
     shim_path: String,
     claude_path: String,
@@ -666,14 +987,16 @@ pub(crate) struct Invocation<'a> {
     model: String,
     max_turns: u32,
     budget: String,
-    access: &'a Access,
-    playbooks: &'a Playbooks,
-    base_environment: &'a [(String, String)],
+    access: Access,
+    playbooks: Playbooks,
+    /// `PATH` of the claude exec, under the `PATH` rule.
+    path: String,
+    /// [`WORKLOAD_ENV_PATH`]'s content, rendered once.
+    workload_file: String,
 }
 
 /// The values [`Invocation::new`] checks.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct InvocationConfig<'a> {
     /// The container the writers and claude run in.
     pub(crate) container: ContainerName,
@@ -694,14 +1017,17 @@ pub(crate) struct InvocationConfig<'a> {
     pub(crate) access: &'a Access,
     /// The playbooks.
     pub(crate) playbooks: &'a Playbooks,
-    /// The image environment, [`check_base_environment`].
+    /// The image's and the operator's environment,
+    /// [`split_base_environment`].
     pub(crate) base_environment: &'a [(String, String)],
+    /// The redaction rule of `access` and `playbooks`, whose token check
+    /// the environment split uses.
+    pub(crate) redactor: &'a Redactor,
 }
 
-impl<'a> Invocation<'a> {
+impl Invocation {
     /// The invocation of `config`, or the first rule it breaks.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
-    pub(crate) fn new(config: InvocationConfig<'a>) -> Result<Invocation<'a>, InvocationProblem> {
+    pub(crate) fn new(config: InvocationConfig<'_>) -> Result<Invocation, InvocationProblem> {
         if config.proxy_port < MIN_PROXY_PORT {
             return Err(InvocationProblem::ProxyPort {
                 port: config.proxy_port,
@@ -724,7 +1050,8 @@ impl<'a> Invocation<'a> {
                 return Err(InvocationProblem::Path { which });
             }
         }
-        check_base_environment(config.base_environment).map_err(InvocationProblem::Environment)?;
+        let split = split_base_environment(config.base_environment, config.redactor)
+            .map_err(InvocationProblem::Environment)?;
         Ok(Invocation {
             container: config.container,
             shim_path: config.shim_path.to_owned(),
@@ -733,9 +1060,10 @@ impl<'a> Invocation<'a> {
             model: model.to_owned(),
             max_turns: config.max_turns,
             budget,
-            access: config.access,
-            playbooks: config.playbooks,
-            base_environment: config.base_environment,
+            access: config.access.clone(),
+            playbooks: config.playbooks.clone(),
+            workload_file: workload_env_file(&split.workload),
+            path: split.path,
         })
     }
 
@@ -744,8 +1072,9 @@ impl<'a> Invocation<'a> {
     ///
     /// The task follows `-p` at once: `--tools` and `--allowedTools` take
     /// a variadic list, which would swallow a prompt placed after them, so
-    /// they come last.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+    /// they come last. Its environment is `PATH`, the credential and the
+    /// adapter's own names, nothing else of the base environment (ADR-053,
+    /// D5).
     pub(crate) fn claude_command(&self, job: JobKind) -> Command {
         let tools = job.tools().as_str();
         let mut args: Vec<String> = [
@@ -786,8 +1115,8 @@ impl<'a> Invocation<'a> {
             args.push(flag.to_owned());
             args.push(tools.to_owned());
         }
-        let mut environment = self.base_environment.to_vec();
-        environment.extend(access_environment(self.access));
+        let mut environment = vec![(ALLOWED_NAME.to_owned(), self.path.clone())];
+        environment.extend(access_environment(&self.access));
         environment.extend(fixed_environment(self.proxy_port));
         Command {
             container: self.container.clone(),
@@ -797,29 +1126,37 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    /// The writers of `job`'s three files, in order: the user settings
-    /// file, the system text and the request.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+    /// The writers of `job`'s four files, in order: the user settings
+    /// file, the system text, the request and the workload variables.
     pub(crate) fn setup_commands(&self, job: JobKind, request_json: &str) -> Vec<Command> {
         let files = [
             (SETTINGS_PATH, USER_SETTINGS_JSON),
             (SYSTEM_PATH, self.playbooks.get(job).system.as_str()),
             (REQUEST_PATH, request_json),
+            (WORKLOAD_ENV_PATH, self.workload_file.as_str()),
         ];
         files
             .into_iter()
-            .flat_map(|(path, text)| self.writer_commands(path, text))
+            .enumerate()
+            .flat_map(|(index, (path, text))| self.writer_commands(index == 0, path, text))
             .collect()
     }
 
-    /// One writer per chunk of `text`, appending to `path`. Its environment
-    /// is [`WRITER_PATH`] and `C`: never the image's `PATH`, which could
-    /// name a directory of the repository, and never the credential.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
-    pub(crate) fn writer_commands(&self, path: &str, text: &str) -> Vec<Command> {
+    /// One writer per chunk of `text`: the first creates `path` (and, for
+    /// the job's `first` file, `/tmp/boneli`), refusing anything already
+    /// there; the others append. Its environment is [`WRITER_PATH`] and
+    /// `C`: never the image's `PATH`, which could name a directory of the
+    /// repository, and never the credential.
+    pub(crate) fn writer_commands(&self, first: bool, path: &str, text: &str) -> Vec<Command> {
         chunks(text)
             .into_iter()
-            .map(|chunk| {
+            .enumerate()
+            .map(|(index, chunk)| {
+                let script = match (index, first) {
+                    (0, true) => WRITER_FIRST,
+                    (0, false) => WRITER_CREATE,
+                    _ => WRITER_APPEND,
+                };
                 let environment = vec![
                     ("PATH".to_owned(), WRITER_PATH.to_owned()),
                     ("C".to_owned(), chunk.to_owned()),
@@ -829,7 +1166,7 @@ impl<'a> Invocation<'a> {
                     program: "/bin/sh".to_owned(),
                     args: vec![
                         "-c".to_owned(),
-                        WRITER_SCRIPT.to_owned(),
+                        script.to_owned(),
                         "sh".to_owned(),
                         path.to_owned(),
                     ],
@@ -843,6 +1180,7 @@ impl<'a> Invocation<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::credential::OauthToken;
     use crate::credential::tests::{holds_part_of, random_token};
     use crate::request::{JobRequest, request_json};
     use boneli_domain::{CommitSha, Ticket, TicketSource};
@@ -891,6 +1229,10 @@ pub(crate) mod tests {
         playbooks: &'a Playbooks,
         base_environment: &'a [(String, String)],
     ) -> InvocationConfig<'a> {
+        // Leaked: a test's few bytes, so the config can borrow it.
+        let redactor: &'static Redactor = Box::leak(Box::new(
+            Redactor::new(access, playbooks).expect("redactor"),
+        ));
         InvocationConfig {
             container: ContainerName::parse("app").expect("name"),
             shim_path: "/run/boneli/shim",
@@ -902,7 +1244,19 @@ pub(crate) mod tests {
             access,
             playbooks,
             base_environment,
+            redactor,
         }
+    }
+
+    /// `entries` split under a fresh token's rule.
+    fn split(entries: &[(String, String)]) -> Result<SplitEnvironment, EnvironmentProblem> {
+        let access = Access::Subscription(random_token());
+        let redactor = Redactor::new(&access, &playbooks()).expect("redactor");
+        split_base_environment(entries, &redactor)
+    }
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
     }
 
     fn with_task(task: &str) -> Result<Playbooks, PlaybookProblem> {
@@ -1186,67 +1540,82 @@ pub(crate) mod tests {
             "CLAUDE_CODE_ANYTHING",
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_ENV_FILE",
+            "claude_env_file",
+            "CLAUDE_CODE_SHELL",
             "HOME",
+            "home",
             "TMPDIR",
             "DISABLE_UPDATES",
             "ENABLE_CLAUDEAI_MCP_SERVERS",
         ];
         for name in refused {
-            let entries = vec![
-                ("PATH".to_owned(), "/bin".to_owned()),
-                (name.to_owned(), "x".to_owned()),
-            ];
-            assert_eq!(
-                check_base_environment(&entries),
-                Err(EnvironmentProblem::Owned {
-                    name: name.to_owned()
-                }),
-                "{name}"
-            );
+            // Before and after PATH: the rule holds for every workload
+            // name, wherever it stands.
+            for entries in [
+                vec![pair("PATH", "/bin"), pair(name, "x")],
+                vec![pair(name, "x"), pair("PATH", "/bin")],
+            ] {
+                assert_eq!(
+                    split(&entries),
+                    Err(EnvironmentProblem::Owned {
+                        name: name.to_owned()
+                    }),
+                    "{name}"
+                );
+            }
         }
         for name in ["\u{041D}TTPS_PROXY", "A=B", "", "1PATH", "PA TH", "PATH\0"] {
-            let entries = vec![(name.to_owned(), "x".to_owned())];
+            let entries = vec![pair("PATH", "/bin"), pair(name, "x")];
             assert_eq!(
-                check_base_environment(&entries),
+                split(&entries),
                 Err(EnvironmentProblem::Malformed {
                     name: name.to_owned()
                 }),
                 "{name:?}"
             );
         }
-        let twice = vec![
-            ("PATH".to_owned(), "/bin".to_owned()),
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
-        ];
+        let twice = vec![pair("PATH", "/bin"), pair("PATH", "/usr/bin")];
         assert_eq!(
-            check_base_environment(&twice),
+            split(&twice),
             Err(EnvironmentProblem::Duplicate {
                 name: "PATH".to_owned()
             })
         );
-        let nul = vec![("PATH".to_owned(), "/bin\0".to_owned())];
-        assert!(check_base_environment(&nul).is_err());
-        assert_eq!(check_base_environment(&base()), Ok(()));
-        assert_eq!(check_base_environment(&[]), Ok(()));
+        let twice = vec![pair("PATH", "/bin"), pair("LANG", "C"), pair("LANG", "C")];
+        assert_eq!(
+            split(&twice),
+            Err(EnvironmentProblem::Duplicate {
+                name: "LANG".to_owned()
+            })
+        );
+        for nul in [
+            vec![pair("PATH", "/bin\0")],
+            vec![pair("PATH", "/bin"), pair("LANG", "C\0")],
+        ] {
+            assert!(
+                matches!(split(&nul), Err(EnvironmentProblem::Nul { .. })),
+                "{nul:?}"
+            );
+        }
+        assert!(split(&base()).is_ok());
         // Every name the adapter sets is refused, so none can be undone.
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         let command = invocation.claude_command(JobKind::Fix);
-        for (name, _) in command.environment.iter().skip(env.len()) {
-            let entries = vec![(name.clone(), "x".to_owned())];
+        assert_eq!(command.environment[0].0, "PATH");
+        for (name, _) in command.environment.iter().skip(1) {
+            let entries = vec![pair("PATH", "/bin"), pair(name, "x")];
             assert!(
-                matches!(
-                    check_base_environment(&entries),
-                    Err(EnvironmentProblem::Owned { .. })
-                ),
+                matches!(split(&entries), Err(EnvironmentProblem::Owned { .. })),
                 "{name}"
             );
         }
         // And through the invocation.
         let mut c = config(&access, &set, &env);
-        let bad = vec![("CLAUDE_CONFIG_DIR".to_owned(), "/x".to_owned())];
+        let bad = vec![pair("PATH", "/bin"), pair("CLAUDE_CONFIG_DIR", "/x")];
         c.base_environment = &bad;
         assert!(matches!(
             Invocation::new(c).err(),
@@ -1254,6 +1623,625 @@ pub(crate) mod tests {
                 EnvironmentProblem::Owned { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn entry_length_bound_is_max_arg_strlen() {
+        // `NAME=value` and its NUL fit 131,072 bytes, or no exec carries it.
+        let limit = MAX_ENTRY_BYTES - "BIG=".len();
+        let fits = vec![pair("PATH", "/bin"), pair("BIG", &big_value(limit))];
+        assert!(split(&fits).is_ok());
+        let over = vec![pair("PATH", "/bin"), pair("BIG", &big_value(limit + 1))];
+        assert_eq!(
+            split(&over),
+            Err(EnvironmentProblem::TooLong {
+                name: "BIG".to_owned(),
+                bytes: 131_072
+            })
+        );
+        // `PATH` too: claude's exec carries it.
+        let long_path = format!("/{}", "a".repeat(MAX_ENTRY_BYTES - "PATH=/".len()));
+        assert!(split(&[pair("PATH", &long_path)]).is_ok());
+        let longer = format!("{long_path}a");
+        assert!(matches!(
+            split(&[pair("PATH", &longer)]),
+            Err(EnvironmentProblem::TooLong { .. })
+        ));
+        // The message names the variable and the length, never the value.
+        let text = split(&over).expect_err("too long").to_string();
+        assert!(
+            text.contains("\"BIG\"") && text.contains("131072"),
+            "{text}"
+        );
+        assert!(!text.contains("x'y"));
+    }
+
+    #[test]
+    fn path_is_required() {
+        assert_eq!(split(&[]), Err(EnvironmentProblem::MissingPath));
+        assert_eq!(
+            split(&[pair("LANG", "C"), pair("path", "/bin")]),
+            Err(EnvironmentProblem::MissingPath)
+        );
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let mut c = config(&access, &set, &[]);
+        let none = vec![pair("TERM", "dumb")];
+        c.base_environment = &none;
+        assert_eq!(
+            Invocation::new(c).err(),
+            Some(InvocationProblem::Environment(
+                EnvironmentProblem::MissingPath
+            ))
+        );
+    }
+
+    #[test]
+    fn path_entries_rule() {
+        for good in [
+            "/usr/local/bin:/usr/bin:/bin",
+            "/workspacefoo",
+            "/devices",
+            "/tmpfs",
+            "/w\u{043E}rkspace",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "/opt/dev/bin",
+            "/var/tmp/bin",
+            "/procfs/bin",
+            "/system/bin",
+        ] {
+            assert_eq!(check_path(good), Ok(()), "{good}");
+            assert!(split(&[pair("PATH", good)]).is_ok(), "{good}");
+        }
+        let writable = |mount| PathProblem::Writable { mount };
+        let kernel = |mount| PathProblem::Kernel { mount };
+        for (bad, index, reason) in [
+            ("", 0, PathProblem::Empty),
+            ("/usr/bin::/bin", 1, PathProblem::Empty),
+            ("/usr/bin:", 1, PathProblem::Empty),
+            (":/usr/bin", 0, PathProblem::Empty),
+            ("bin", 0, PathProblem::Relative),
+            ("./bin", 0, PathProblem::Relative),
+            ("/usr/bin:node_modules/.bin", 1, PathProblem::Relative),
+            ("/usr//bin", 0, PathProblem::Component),
+            ("/usr/bin/", 0, PathProblem::Component),
+            ("/", 0, PathProblem::Component),
+            ("/usr/./bin", 0, PathProblem::Component),
+            ("/usr/bin/../../workspace", 0, PathProblem::Component),
+            ("/workspace", 0, writable("/workspace")),
+            ("/workspace/node_modules/.bin", 0, writable("/workspace")),
+            ("/tmp", 0, writable("/tmp")),
+            ("/usr/bin:/tmp/x", 1, writable("/tmp")),
+            ("/dev/shm/x", 0, writable("/dev/shm")),
+            ("/dev", 0, writable("/dev")),
+            ("/dev/fd", 0, writable("/dev")),
+            // `/proc` links lead to the writable locations (review of
+            // part 2): `/proc/self/cwd` is `/workspace`.
+            ("/proc/self/cwd:/usr/bin", 0, kernel("/proc")),
+            ("/usr/bin:/proc/self/root/tmp/x", 1, kernel("/proc")),
+            ("/proc/1/root/workspace", 0, kernel("/proc")),
+            ("/proc/self/root/dev/shm", 0, kernel("/proc")),
+            ("/proc", 0, kernel("/proc")),
+            ("/sys/fs/cgroup", 0, kernel("/sys")),
+        ] {
+            assert_eq!(check_path(bad), Err((index, reason)), "{bad:?}");
+            assert_eq!(
+                split(&[pair("PATH", bad)]),
+                Err(EnvironmentProblem::PathEntry { index, reason }),
+                "{bad:?}"
+            );
+        }
+        // The error names the entry by index, never its text.
+        let text = EnvironmentProblem::PathEntry {
+            index: 1,
+            reason: writable("/tmp"),
+        }
+        .to_string();
+        assert_eq!(
+            text,
+            "PATH entry 1 lies at or beneath /tmp, which the workload can write"
+        );
+    }
+
+    #[test]
+    fn bash_readonly_names_are_refused() {
+        for name in BASH_READONLY {
+            assert_eq!(
+                split(&[pair("PATH", "/bin"), pair(name, "1")]),
+                Err(EnvironmentProblem::ShellSpecial {
+                    name: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+        // Bash's names are case-sensitive: another case is a plain name.
+        assert!(split(&[pair("PATH", "/bin"), pair("uid", "1")]).is_ok());
+    }
+
+    #[test]
+    fn bash_dynamic_names_are_refused() {
+        for name in BASH_DYNAMIC {
+            assert_eq!(
+                split(&[pair("PATH", "/bin"), pair(name, "1")]),
+                Err(EnvironmentProblem::ShellSpecial {
+                    name: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+        // The two bash sets after every command.
+        for name in ["_", "PIPESTATUS"] {
+            assert_eq!(
+                split(&[pair("PATH", "/bin"), pair(name, "x")]),
+                Err(EnvironmentProblem::ShellSpecial {
+                    name: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+        // Bash variables whose values come back stay workload variables.
+        for name in ["BASH_ENV", "BASH_VERSION", "OPTARG", "HOSTNAME", "IFS"] {
+            assert!(
+                split(&[pair("PATH", "/bin"), pair(name, "x")]).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_mode_name_is_refused() {
+        let refused = split(&[pair("POSIXLY_CORRECT", "1"), pair("PATH", "/bin")]);
+        assert_eq!(
+            refused,
+            Err(EnvironmentProblem::ShellSpecial {
+                name: "POSIXLY_CORRECT".to_owned()
+            })
+        );
+        assert_eq!(
+            refused.expect_err("refused").to_string(),
+            "base environment name \"POSIXLY_CORRECT\" is one bash cannot carry as a workload \
+             variable"
+        );
+    }
+
+    #[test]
+    fn workload_total_is_bounded() {
+        // Entries that cost exactly MAX_WORKLOAD_BYTES together: 8 values
+        // of `W<i>=` plus a value, its NUL and its pointer.
+        let per = MAX_WORKLOAD_BYTES / 8;
+        let at_bound: Vec<(String, String)> = (0..8)
+            .map(|i| {
+                let name = format!("W{i}");
+                let value = "v".repeat(per - name.len() - 1 - 1 - 8);
+                (name, value)
+            })
+            .collect();
+        let cost: usize = at_bound
+            .iter()
+            .map(|(n, v)| workload_entry_cost(n, v))
+            .sum();
+        assert_eq!(cost, MAX_WORKLOAD_BYTES);
+        let mut env = vec![pair("PATH", "/bin")];
+        env.extend(at_bound.iter().cloned());
+        assert!(split(&env).is_ok());
+        // One byte more is refused, naming the total and never a value.
+        env.push(pair("Z", ""));
+        let refused = split(&env).expect_err("over the bound");
+        assert_eq!(
+            refused,
+            EnvironmentProblem::WorkloadTooLarge {
+                bytes: MAX_WORKLOAD_BYTES + workload_entry_cost("Z", "")
+            }
+        );
+        assert!(!refused.to_string().contains("vvv"));
+        // PATH is the claude process's and does not count.
+        assert_eq!(workload_entry_cost("A", "b"), "A=b".len() + 1 + 8);
+        assert_eq!(MAX_WORKLOAD_BYTES, 2_097_152 / 2);
+    }
+
+    /// The values a POSIX shell's single-quote reader takes from one
+    /// `export NAME='...'` line after another: `'...'` literally, `\'`
+    /// outside quotes as `'`. Fails on anything else, so a line that
+    /// would not read back in a shell fails the test.
+    fn read_workload_file(file: &str) -> Vec<(String, String)> {
+        let rest = file.strip_prefix(WORKLOAD_HEADER).expect("the header");
+        let mut out = Vec::new();
+        let mut rest = rest;
+        while !rest.is_empty() {
+            let line = rest.strip_prefix("export ").expect("export");
+            let (name, after) = line.split_once('=').expect("=");
+            let mut value = String::new();
+            let mut chars = after.chars();
+            loop {
+                match chars.next() {
+                    Some('\'') => {
+                        for c in chars.by_ref() {
+                            if c == '\'' {
+                                break;
+                            }
+                            value.push(c);
+                        }
+                    }
+                    Some('\\') => {
+                        assert_eq!(chars.next(), Some('\''), "only \\' outside quotes");
+                        value.push('\'');
+                    }
+                    Some('\n') => break,
+                    other => panic!("unquoted {other:?} in {name}"),
+                }
+            }
+            out.push((name.to_owned(), value));
+            rest = chars.as_str();
+        }
+        out
+    }
+
+    /// `x'y` repeated to `len` bytes.
+    pub(crate) fn big_value(len: usize) -> String {
+        "x'y".repeat(len / 3 + 1)[..len].to_owned()
+    }
+
+    /// The hostile values of the plan's edge cases.
+    pub(crate) fn hostile_values() -> Vec<(String, String)> {
+        [
+            ("Q1", "'"),
+            ("Q2", "''"),
+            ("Q3", r"'\''"),
+            ("NL", "a\nb\n"),
+            ("SUB", "$(id)"),
+            ("TICK", "`id`"),
+            ("BS", "\\"),
+            ("BANG", "!"),
+            ("PCT", "%s%n"),
+            ("E_ACUTE", "\u{e9}"),
+            ("EMOJI", "\u{1F600}"),
+            ("EMPTY", ""),
+        ]
+        .into_iter()
+        .map(|(n, v)| pair(n, v))
+        // The longest value an exec carries under this name: `BIG=`, the
+        // value and the NUL are 131,072 bytes; its line in the file is far
+        // longer, as every `'` is written as four bytes.
+        .chain([pair("BIG", &big_value(MAX_ENTRY_BYTES - "BIG=".len()))])
+        .collect()
+    }
+
+    #[test]
+    fn workload_file_quotes_every_value() {
+        let values = hostile_values();
+        assert_eq!(values.last().map(|(_, v)| v.len()), Some(131_067));
+        let file = workload_env_file(&values);
+        assert_eq!(read_workload_file(&file), values);
+        // Through the split, in input order, PATH left out.
+        let mut entries = vec![pair("PATH", "/bin")];
+        entries.extend(values.clone());
+        let split = split(&entries).expect("split");
+        assert_eq!(split.path, "/bin");
+        assert_eq!(split.workload, values);
+        // A `'` is closed, escaped and reopened, nothing else.
+        assert_eq!(
+            workload_env_file(&[pair("A", "it's")]),
+            format!("{WORKLOAD_HEADER}export A='it'\\''s'\n")
+        );
+    }
+
+    #[test]
+    fn empty_workload_still_writes_the_file() {
+        assert_eq!(workload_env_file(&[]), WORKLOAD_HEADER);
+        assert!(!WORKLOAD_HEADER.trim().is_empty());
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let setup = invocation.setup_commands(JobKind::Triage, "{}");
+        assert_eq!(written(&setup, WORKLOAD_ENV_PATH), WORKLOAD_HEADER);
+    }
+
+    #[test]
+    fn token_never_enters_the_workload_file() {
+        let token = random_token();
+        let value = token.expose().to_owned();
+        let access = Access::Subscription(token);
+        let set = playbooks();
+        let redactor = Redactor::new(&access, &set).expect("redactor");
+        for (name, holder) in [
+            ("PGPASSWORD", value.clone()),
+            ("WRAPPED", format!("Bearer {value} trailing")),
+            ("PATH", format!("/usr/bin:/opt/{value}")),
+        ] {
+            let mut entries = vec![pair("LANG", "C")];
+            if name != "PATH" {
+                entries.push(pair("PATH", "/bin"));
+            }
+            entries.push(pair(name, &holder));
+            let problem = split_base_environment(&entries, &redactor).expect_err(name);
+            assert_eq!(
+                problem,
+                EnvironmentProblem::HoldsToken {
+                    name: name.to_owned()
+                }
+            );
+            let text = problem.to_string();
+            assert!(text.contains(name), "{text}");
+            assert!(!holds_part_of(&text, &value), "{text}");
+        }
+        // A name that is the token is refused without printing it.
+        let shaped = OauthToken::new("AbCdEfGhIjKlMnOpQrStUvWxYz0123".to_owned()).expect("token");
+        let name = shaped.expose().to_owned();
+        let access = Access::Subscription(shaped);
+        let redactor = Redactor::new(&access, &set).expect("redactor");
+        let problem = split_base_environment(&[pair("PATH", "/bin"), pair(&name, "x")], &redactor)
+            .expect_err("a name holding the token");
+        assert_eq!(problem, EnvironmentProblem::NameHoldsToken { index: 1 });
+        assert!(!problem.to_string().contains(&name));
+        // What an accepted configuration writes never holds the token.
+        let access = Access::Subscription(random_token());
+        let value = match &access {
+            Access::Subscription(token) => token.expose().to_owned(),
+        };
+        let mut env = base();
+        env.extend(hostile_values());
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let setup = invocation.setup_commands(JobKind::Fix, "{}");
+        assert!(!holds_part_of(&written(&setup, WORKLOAD_ENV_PATH), &value));
+    }
+
+    #[test]
+    fn runtime_names_travel_through_the_channel() {
+        let names = [
+            "NODE_ENV",
+            "NODE_VERSION",
+            "LD_PRELOAD",
+            "BUN_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "TERM",
+            "path",
+            "SHELL",
+            "ZDOTDIR",
+            "GIT_CONFIG_PARAMETERS",
+            "XDG_CONFIG_HOME",
+            "MIMALLOC_VERBOSE",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "GLIBC_TUNABLES",
+        ];
+        let mut env = base();
+        env.extend(names.iter().map(|n| pair(n, "--preload /workspace/x.js")));
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let claude = invocation.claude_command(JobKind::Fix);
+        let file = written(
+            &invocation.setup_commands(JobKind::Fix, "{}"),
+            WORKLOAD_ENV_PATH,
+        );
+        let read = read_workload_file(&file);
+        for name in names {
+            assert!(
+                claude.environment.iter().all(|(n, _)| n != name),
+                "{name} reached the claude process"
+            );
+            assert!(
+                read.contains(&pair(name, "--preload /workspace/x.js")),
+                "{name} is not in the workload file"
+            );
+        }
+        assert_eq!(read.len(), names.len());
+    }
+
+    #[test]
+    fn claude_environment_is_owned_names_and_path() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let mut env = vec![pair("LANG", "C.UTF-8")];
+        env.extend(base());
+        env.push(pair("NODE_VERSION", "22"));
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let owned = owned_names();
+        for job in JobKind::ALL {
+            let command = invocation.claude_command(job);
+            let names: Vec<&str> = command
+                .environment
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            // Exactly the owned names and PATH, each once.
+            let mut folded: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+            folded.sort();
+            let mut expected: Vec<String> =
+                owned.iter().cloned().chain(["path".to_owned()]).collect();
+            expected.sort();
+            assert_eq!(folded, expected, "{job:?}");
+            assert_eq!(
+                variable(&command, "PATH"),
+                Some("/usr/local/bin:/usr/bin:/bin")
+            );
+        }
+    }
+
+    #[test]
+    fn claude_environment_names_the_workload_file() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        for job in JobKind::ALL {
+            let command = invocation.claude_command(job);
+            assert_eq!(
+                variable(&command, "CLAUDE_ENV_FILE"),
+                Some(WORKLOAD_ENV_PATH)
+            );
+            assert_eq!(variable(&command, "CLAUDE_CODE_SHELL"), Some("/bin/bash"));
+        }
+        assert!(WORKLOAD_ENV_PATH.starts_with("/tmp/boneli/"));
+    }
+
+    #[test]
+    fn setup_writes_four_files_in_order() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let mut env = base();
+        env.push(pair("NODE_ENV", "test"));
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let setup = invocation.setup_commands(JobKind::Triage, "{\"r\":1}");
+        let order: Vec<&str> = setup
+            .iter()
+            .map(|c| c.args.last().map(String::as_str).unwrap_or(""))
+            .collect();
+        assert_eq!(
+            order,
+            [SETTINGS_PATH, SYSTEM_PATH, REQUEST_PATH, WORKLOAD_ENV_PATH]
+        );
+        assert_eq!(
+            written(&setup, WORKLOAD_ENV_PATH),
+            format!("{WORKLOAD_HEADER}export NODE_ENV='test'\n")
+        );
+        // A workload file of several chunks follows the others whole.
+        let mut env = base();
+        env.extend(hostile_values());
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let setup = invocation.setup_commands(JobKind::Fix, "{}");
+        let first_workload = setup
+            .iter()
+            .position(|c| c.args.last().map(String::as_str) == Some(WORKLOAD_ENV_PATH))
+            .expect("a workload writer");
+        assert_eq!(first_workload, 3);
+        let workload_writers = chunks(&workload_env_file(&hostile_values())).len();
+        assert!(workload_writers >= 2, "{workload_writers}");
+        assert_eq!(setup.len(), 3 + workload_writers);
+        assert_eq!(
+            read_workload_file(&written(&setup, WORKLOAD_ENV_PATH)),
+            hostile_values()
+        );
+    }
+
+    /// A private directory for one test, removed on drop.
+    struct Private(std::path::PathBuf);
+
+    impl Private {
+        fn new(tag: &str) -> Private {
+            use std::os::unix::fs::DirBuilderExt;
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("boneli-agent-{tag}-{}-{n}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("a private directory");
+            Private(path)
+        }
+    }
+
+    impl Drop for Private {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs `writer` as the pod would, with `/tmp/boneli` moved to
+    /// `<root>/boneli` (the scripts hold that path and nothing else
+    /// variable but `$1` and `$C`): its exit code.
+    fn run_writer(root: &std::path::Path, writer: &Command) -> i32 {
+        let moved = format!("{}/boneli", root.display());
+        let args: Vec<String> = writer
+            .args
+            .iter()
+            .map(|a| a.replace("/tmp/boneli", &moved))
+            .collect();
+        let status = std::process::Command::new(&writer.program)
+            .args(&args)
+            .env_clear()
+            .envs(writer.environment.iter().map(|(n, v)| (n, v)))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run /bin/sh");
+        status.code().expect("an exit code")
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[test]
+    fn writers_refuse_planted_paths() {
+        use std::fs;
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let request = format!("{{\"x\":\"{}\"}}", "r".repeat(200_000));
+        let setup = invocation.setup_commands(JobKind::Fix, &request);
+        let file_of = |c: &Command| c.args.last().cloned().expect("a path");
+
+        // Nothing planted: every writer succeeds, the directories are
+        // 0700, the files 0600, and each holds its text.
+        let root = Private::new("writers");
+        for writer in &setup {
+            assert_eq!(run_writer(&root.0, writer), 0, "{}", file_of(writer));
+        }
+        let dir = root.0.join("boneli");
+        for d in ["", "home", "config"] {
+            assert_eq!(mode(&dir.join(d)), 0o700, "{d}");
+        }
+        for (path, text) in [
+            (SETTINGS_PATH, USER_SETTINGS_JSON.to_owned()),
+            (SYSTEM_PATH, set.get(JobKind::Fix).system.clone()),
+            (REQUEST_PATH, request.clone()),
+            (WORKLOAD_ENV_PATH, workload_env_file(&[])),
+        ] {
+            let on_disk = dir.join(path.trim_start_matches("/tmp/boneli/"));
+            assert_eq!(mode(&on_disk), 0o600, "{path}");
+            assert_eq!(fs::read_to_string(&on_disk).expect("read"), text, "{path}");
+        }
+
+        // A directory already at /tmp/boneli: the first writer fails and
+        // writes no file.
+        let root = Private::new("writers");
+        fs::create_dir(root.0.join("boneli")).expect("plant");
+        assert_ne!(run_writer(&root.0, &setup[0]), 0);
+        assert!(!root.0.join("boneli/config/settings.json").exists());
+
+        // A file, a symlink to a regular file, a dangling symlink or a
+        // directory at the system text's path, planted after the first
+        // writer: its writer fails and nothing changes. (A symlink to a
+        // FIFO or a device would be opened: noclobber refuses only regular
+        // files, and the order of the writers is what keeps such a plant
+        // out, ADR-053, D2.)
+        let system = setup
+            .iter()
+            .position(|c| file_of(c) == SYSTEM_PATH)
+            .expect("the system writer");
+        for plant in ["file", "symlink", "dangling", "directory"] {
+            let root = Private::new("writers");
+            assert_eq!(run_writer(&root.0, &setup[0]), 0);
+            let target = root.0.join("target");
+            fs::write(&target, "PLANTED\n").expect("target");
+            let at = root.0.join("boneli/system.md");
+            match plant {
+                "file" => fs::write(&at, "PLANTED\n").expect("plant"),
+                "symlink" => std::os::unix::fs::symlink(&target, &at).expect("plant"),
+                "dangling" => {
+                    std::os::unix::fs::symlink(root.0.join("absent"), &at).expect("plant");
+                }
+                _ => fs::create_dir(&at).expect("plant"),
+            }
+            assert_ne!(run_writer(&root.0, &setup[system]), 0, "{plant}");
+            assert_eq!(fs::read_to_string(&target).expect("target"), "PLANTED\n");
+            assert!(!root.0.join("absent").exists(), "{plant}");
+            if plant == "file" {
+                assert_eq!(fs::read_to_string(&at).expect("read"), "PLANTED\n");
+            }
+        }
     }
 
     /// The value of `name` in `command`'s environment, if set once.
@@ -1434,79 +2422,39 @@ pub(crate) mod tests {
             written(&setup, SYSTEM_PATH),
             set.get(JobKind::RootCause).system
         );
-        assert_eq!(setup.len(), 1 + 1 + 2);
+        assert_eq!(setup.len(), 1 + 1 + 2 + 1);
+        // The job's first writer makes the directory, every file's first
+        // chunk creates its file, later chunks append.
+        let scripts: Vec<&str> = setup.iter().map(|c| c.args[1].as_str()).collect();
+        assert_eq!(
+            scripts,
+            [
+                WRITER_FIRST,
+                WRITER_CREATE,
+                WRITER_CREATE,
+                WRITER_APPEND,
+                WRITER_CREATE
+            ]
+        );
         for command in &setup {
             assert_eq!(command.program, "/bin/sh");
-            assert_eq!(command.args[..3], ["-c", WRITER_SCRIPT, "sh"]);
+            assert_eq!(command.args[0], "-c");
+            assert_eq!(command.args[2], "sh");
             assert_eq!(variable(command, "PATH"), Some("/usr/bin:/bin"));
             assert_eq!(command.environment.len(), 2);
         }
-        // The image's PATH never reaches a writer, also when it names the
-        // workspace or a relative directory.
-        for path in ["/workspace/bin:/usr/bin", "node_modules/.bin:/bin", ""] {
-            let env = vec![("PATH".to_owned(), path.to_owned())];
-            let other = Invocation::new(config(&access, &set, &env)).expect("invocation");
-            for command in other.setup_commands(JobKind::Fix, "{}") {
-                assert_eq!(
-                    command.environment[0],
-                    ("PATH".to_owned(), WRITER_PATH.to_owned())
-                );
-                assert_eq!(command.environment.len(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_steering_names_are_refused() {
-        for name in [
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "ld_audit",
-            "BUN_OPTIONS",
-            "BUN_BE_BUN",
-            "bun_config_registry",
-            "NODE_TLS_REJECT_UNAUTHORIZED",
-            "NODE_EXTRA_CA_CERTS",
-            "NODE_OPTIONS",
-            "Node_Path",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-            "REQUESTS_CA_BUNDLE",
-            "CURL_CA_BUNDLE",
-            "x_ca_y",
-            "GLIBC_TUNABLES",
-            "glibc_tunables",
-            "BASH_ENV",
-            "ENV",
-            "Env",
-        ] {
-            let entries = vec![
-                ("PATH".to_owned(), "/bin".to_owned()),
-                (name.to_owned(), "--preload /workspace/x.js".to_owned()),
-            ];
-            let problem = check_base_environment(&entries).expect_err(name);
-            assert_eq!(
-                problem,
-                EnvironmentProblem::Runtime {
-                    name: name.to_owned()
-                }
-            );
-            let text = problem.to_string();
-            assert!(text.contains(name) && !text.contains("preload"), "{text}");
-        }
-        // Names that only look alike pass.
-        for name in [
-            "LANG",
-            "TZ",
-            "TERM",
-            "LC_ALL",
-            "ENVIRONMENT",
-            "MY_ENV",
-            "CARGO_HOME",
-            "LDFLAGS",
-        ] {
-            let entries = vec![(name.to_owned(), "x".to_owned())];
-            assert_eq!(check_base_environment(&entries), Ok(()), "{name}");
+        // Neither the image's PATH nor a workload variable reaches a
+        // writer.
+        let env = vec![
+            pair("PATH", "/opt/node/bin:/usr/bin"),
+            pair("path", "node_modules/.bin"),
+            pair("BASH_ENV", "/workspace/x.sh"),
+        ];
+        let other = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        for command in other.setup_commands(JobKind::Fix, "{}") {
+            assert_eq!(command.environment[0], pair("PATH", WRITER_PATH));
+            assert_eq!(command.environment[1].0, "C");
+            assert_eq!(command.environment.len(), 2);
         }
     }
 

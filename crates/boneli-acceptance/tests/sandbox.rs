@@ -7,6 +7,7 @@
 //!
 //! ```sh
 //! systemd-run --user --scope -q -p Delegate=yes env BONELI_SYS_TEST_CGROUP=self \
+//!   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
 //!   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 //! ```
 //!
@@ -19,10 +20,16 @@
 //! #191, ADR-052). They share one pull of
 //! `postgres:17` into a store of their own while they run.
 //!
+//! The agent tests (`agent`, #12, ADR-053) run `boneli-agent-claude-code`
+//! in `node:22` pods on the static shim named by `BONELI_SHIM_BINARY`,
+//! with a fake `claude` sealed as the binary layer.
+//!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
 //! arm64: weekly, and on every pull request that touches
-//! `crates/boneli-data-postgres/**`.
+//! `crates/boneli-data-postgres/**` or `crates/boneli-agent-claude-code/**`.
 #![doc(test(attr(forbid(unsafe_code))))]
+
+mod agent;
 
 use std::fs;
 use std::os::fd::OwnedFd;

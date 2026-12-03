@@ -110,7 +110,6 @@ impl OauthToken {
 
     /// The value, for the claude exec's environment and the redaction rule
     /// only.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -141,7 +140,6 @@ pub enum Access {
 
 /// The environment entries that sign the claude exec in: the only place
 /// the credential goes.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) fn access_environment(access: &Access) -> Vec<(String, String)> {
     match access {
         Access::Subscription(token) => {
@@ -165,7 +163,6 @@ impl fmt::Display for PlaybookHoldsToken {
 }
 
 /// The redaction rule of one adapter: its token, then its playbook texts.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct Redactor {
     token: String,
     /// Each playbook text with its marker, longest text first; ties by
@@ -187,7 +184,6 @@ impl fmt::Debug for Redactor {
 
 /// How many replacements one redaction made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct Redactions {
     /// Occurrences of the token.
     pub(crate) credential: usize,
@@ -200,7 +196,6 @@ impl Redactor {
     /// The rule for `access` and `playbooks`. A playbook text that holds
     /// the token is refused: it would carry the token into the pod's files,
     /// and its own marker would hide it in the transcript.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn new(
         access: &Access,
         playbooks: &Playbooks,
@@ -237,16 +232,24 @@ impl Redactor {
     /// serializer gives a string's contents. Escaping goes character by
     /// character, so a text inside any string or key of the line occurs
     /// in this form.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn contains_playbook_text(&self, serialized_line: &[u8]) -> bool {
         self.serialized
             .iter()
             .any(|text| contains(serialized_line, text))
     }
 
+    /// Whether `bytes` hold any playbook text as it is: a scan of raw
+    /// bytes for what leaves the pod other than the transcript (the
+    /// export, the diff, the questions, the analysis and the citations;
+    /// ADR-053, D10).
+    pub(crate) fn contains_playbook_bytes(&self, bytes: &[u8]) -> bool {
+        self.playbooks
+            .iter()
+            .any(|(text, _)| contains(bytes, text.as_bytes()))
+    }
+
     /// Whether `bytes` hold the token as it is. A scan of raw bytes, for
     /// error output, workspace files and names, and returned values.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn contains_token(&self, bytes: &[u8]) -> bool {
         contains(bytes, self.token.as_bytes())
     }
@@ -258,7 +261,6 @@ impl Redactor {
     }
 
     /// `text` redacted, and how often the token occurred in it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     fn redact_counting(&self, text: &str) -> (String, usize) {
         let credential = text.matches(self.token.as_str()).count();
         let mut out = if credential > 0 {
@@ -276,7 +278,6 @@ impl Redactor {
 
     /// `bytes` with the token and then every playbook text replaced, byte
     /// for byte: error output need not be UTF-8.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         let mut out = replace_bytes(bytes, self.token.as_bytes(), CREDENTIAL_MARKER.as_bytes());
         for (playbook, marker) in &self.playbooks {
@@ -288,7 +289,6 @@ impl Redactor {
     /// Error output as a failure detail: redacted first, then decoded
     /// lossily and cut by [`cap_detail`], so a cut can never leave a prefix
     /// of the token behind.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn stderr_detail(&self, stderr: &[u8]) -> String {
         cap_detail(String::from_utf8_lossy(&self.redact_bytes(stderr)).into_owned())
     }
@@ -297,7 +297,6 @@ impl Redactor {
     /// redaction makes equal to an earlier key of its object gets ` #<n>`
     /// appended, the smallest `n` that makes it unique, so no member is
     /// lost and the object stays valid JSON.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn redact_value(&self, value: &mut Value) -> Redactions {
         let mut counts = Redactions::default();
         self.walk(value, &mut counts);
@@ -306,7 +305,6 @@ impl Redactor {
 
     /// Recurses at most as deep as the parser allowed, `MAX_DEPTH` (512),
     /// which keeps it inside the stack (ADR-008, D6).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     fn walk(&self, value: &mut Value, counts: &mut Redactions) {
         counts.values += 1;
         match value {
@@ -348,7 +346,6 @@ impl Redactor {
 /// key, so a probe that fails hits a key an original member holds, and
 /// each original key fails one probe at most (a ` #<digits>` suffix parses
 /// off the end in one way only). At most 2m probes.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn unique_keys(members: Vec<(String, Value)>) -> Object {
     let mut taken: BTreeSet<String> = members.iter().map(|(k, _)| k.clone()).collect();
     let mut emitted: BTreeSet<String> = BTreeSet::new();
@@ -376,14 +373,12 @@ fn unique_keys(members: Vec<(String, Value)>) -> Object {
 }
 
 /// Whether `needle` occurs in `haystack`; an empty needle never does.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// `text` as the serializer writes it inside a JSON string, without the
 /// quotes.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn serialized_text(text: &str) -> Vec<u8> {
     match boneli_json::to_vec(&Value::String(text.to_owned())) {
         Ok(bytes) if bytes.len() >= 2 => bytes[1..bytes.len() - 1].to_vec(),
@@ -393,7 +388,6 @@ fn serialized_text(text: &str) -> Vec<u8> {
 
 /// `bytes` with every non-overlapping `from`, left to right, replaced by
 /// `to`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     if from.is_empty() || !contains(bytes, from) {
         return bytes.to_vec();

@@ -41,6 +41,9 @@ boneli-sandbox-linux.workspace = true
 # source forms and its sessions (ADR-048, D8). An adapter, no new external
 # edge.
 boneli-data-postgres.workspace = true
+# The Claude Code agent adapter in such pods, with a fake `claude` sealed
+# as its binary layer (ADR-053, D6). An adapter, no new external edge.
+boneli-agent-claude-code.workspace = true
 # The delegated cgroup parent of the pod (ADR-007, D8) and the empty
 # workspace's magic line (ADR-010, D2). Support crates.
 boneli-sys.workspace = true
