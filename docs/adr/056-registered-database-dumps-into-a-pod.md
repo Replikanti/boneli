@@ -143,7 +143,7 @@ lookup never waits on a hung mount before that. Outside the list a file
 system passes, so an out-of-tree network file system without a uapi
 magic (Lustre) is not refused; the operator guide asks for a local disk.
 
-**Known limits** (review run 2, findings 3 and 4; follow-up issue):
+**Known limits** (review run 2, findings 3 and 4; follow-up #207):
 
 - the refusal is a denylist: Lustre (0x0BD00BD0), GPFS / Spectrum Scale
   (0x47504653), BeeGFS (0x19830326) and OrangeFS (0x20030528) pass both
@@ -417,7 +417,9 @@ D9). Every member of G reads every process's arguments, the dump's
 chunks included (the list below), so no other user may hold G, as primary
 or supplementary group; the gate cannot see who does and does not check
 it. From 6.17 the preflight compares fixed inodes and needs no `/proc/1`,
-and plain `hidepid=invisible` works as well. Checked in a user namespace
+and plain `hidepid=invisible` works as well. `ptraceable` exempts no one through
+`gid=` (review run 3), so below 6.17 it breaks every pod as plain
+`hidepid=invisible` does; `noaccess,gid=G` works like `invisible,gid=G`. Checked in a user namespace
 with a fresh procfs (review run 2): under `hidepid=invisible` the
 runner's uid got ENOENT on `/proc/1/mountinfo`; under
 `hidepid=invisible,gid=<its primary gid>` it read the file, and another

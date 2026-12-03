@@ -84,7 +84,10 @@ sudo mount -o remount,hidepid=invisible,gid=boneli /proc
 
 and, to keep it, `hidepid=invisible,gid=boneli` in the options of
 `/proc` in `/etc/fstab` (systemd hosts: a `proc` line there is applied
-at boot). `noaccess` and `ptraceable` count as well. Check with
+at boot). `noaccess` counts as well. `ptraceable` passes the dump
+check but exempts no one through `gid=`, so below Linux 6.17 it breaks
+every pod as plain `hidepid` does (next paragraph); use it only from
+6.17. Check with
 `grep ' - proc ' /proc/self/mountinfo`: every line needs one of them.
 
 The `gid=` matters below Linux 6.17 (Debian 12 and 13, RHEL 10, Ubuntu
