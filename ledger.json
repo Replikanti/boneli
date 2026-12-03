@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "0cc9fde2",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T07:52:05+00:00",
+   "updated_at": "2026-12-03T08:38:59+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2287,14 +2287,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T00:27:23+00:00",
-   "issue": 191,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-03T00:28:50+00:00",
    "issue": 180,
    "from": "pr-review",
@@ -2685,6 +2677,14 @@
    "to": "plan-review",
    "by": "8e9f7e55",
    "note": null
+  },
+  {
+   "at": "2026-12-03T08:38:59+00:00",
+   "issue": 13,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "0cc9fde2",
+   "note": null
   }
  ],
  "open": [
@@ -2711,7 +2711,7 @@
   199
  ],
  "xopen": [],
- "updated_at": "2026-12-03T08:02:49+00:00",
+ "updated_at": "2026-12-03T08:38:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
