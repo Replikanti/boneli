@@ -1426,6 +1426,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `boneli-sandbox-linux` (part 1 of #13, ADR-057 proposed): `seal` walks
+  with caps of its own, `Caps::for_seal`: 1,000,000 nodes, 2,000,000 names
+  and `workspace_bytes + 259,000,000` bytes, so a dependency tree past the
+  workspace format's 200,000 nodes (a `node_modules` of an estimated
+  ≈ 277,000 to ≈ 346,000 nodes) can be sealed. The export and `copy_out`
+  keep `Caps::for_workspace`, the format's caps, and a `Prepare` pod alone
+  gets seal caps. The host test `seal_beyond_the_export_cap` seals 200,001
+  files that the export refuses, and mounts the layer in a Verify pod.
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind
   `cfg(test)` and the `test-seam` feature, with the FIEMAP items it uses
   (#180). Its unit test `delayed_allocation_follows_the_write_back` asks

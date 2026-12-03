@@ -203,8 +203,10 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   shm_bytes)` (D2). The copied-in workspace is the runner's, not the pod's,
   until the pod rewrites it, so the runner needs the sum of
   `workspace_bytes` over its live pods, plus `workspace_bytes + 51,800,000`
-  bytes for every export running at the same time (D4, D5). A runner short
-  of memory is OOM-killed with every pod it holds, since it may not swap.
+  bytes for every export running at the same time (D4, D5), and up to
+  736,000,000 bytes of name lists for every seal running at the same time
+  (ADR-057). A runner short of memory is OOM-killed with every pod it
+  holds, since it may not swap.
 - **Tasks.** A pod's `processes` count its anchors, one per container, and
   two for an exec while it starts; an exec through the shim holds one more
   for its life, the shim itself, whose relay is one task (ADR-050 D6).
@@ -237,10 +239,13 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   runner's CPU, not the pod's: a workload that spins on refused calls costs
   at most one runner core per exec or service (ADR-043).
 - **Disk.** Sealed dependency layers live under `<root>/layers/` on the
-  file system of the adapter's root, which must be on disk. A seal ends
-  with a `syncfs` of that file system (ADR-046 D6), which also waits for
-  everything else dirty on it; keep the root off a file system that other
-  heavy writers share.
+  file system of the adapter's root, which must be on disk. A seal writes
+  at most `workspace_bytes + 259,000,000` bytes of file data and link
+  targets and up to 1,000,000 nodes (ADR-057), and its layer stays until
+  `release`; on ext4, whose inodes are fixed at mkfs time, count a free
+  inode per node. A seal ends with a `syncfs` of that file system
+  (ADR-046 D6), which also waits for everything else dirty on it; keep the
+  root off a file system that other heavy writers share.
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
   past one a pod fails and keeps no worker thread longer.
 - **The runner's process.** It is the parent of every anchor and every

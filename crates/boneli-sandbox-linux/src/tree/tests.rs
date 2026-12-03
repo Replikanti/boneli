@@ -666,6 +666,38 @@ fn export_caps_of_a_pod() {
     assert_eq!(Caps::for_workspace(u64::MAX - 51_799_999), None);
 }
 
+/// ADR-057: the seal's caps, 1,000,000 nodes, 2,000,000 names and
+/// `workspace_bytes` + 1,000,000 × 259 bytes; the sum at 2^64 - 1 fits and
+/// one byte more is refused. The export's stay the format's.
+#[test]
+fn seal_caps_of_a_pod() {
+    assert_eq!(MAX_SEAL_NODES, 1_000_000);
+    assert_eq!(ENTRY_BYTES + LONGEST_PATH, 259);
+    assert_eq!(SEAL_METADATA_BUDGET, 259_000_000);
+    assert_eq!(
+        Caps::for_seal(536_870_912),
+        Some(Caps {
+            nodes: 1_000_000,
+            names: 2_000_000,
+            bytes: 536_870_912 + 259_000_000,
+        })
+    );
+    assert_eq!(
+        Caps::for_seal(u64::MAX - 259_000_000).map(|c| c.bytes),
+        Some(u64::MAX)
+    );
+    assert_eq!(Caps::for_seal(u64::MAX - 258_999_999), None);
+    assert_eq!(
+        Caps::for_workspace(536_870_912).map(|c| (c.nodes, c.names, c.bytes)),
+        Some((
+            DEFAULT_MAX_NODES,
+            2 * DEFAULT_MAX_NODES,
+            536_870_912 + 51_800_000
+        )),
+        "the export's caps are unchanged"
+    );
+}
+
 #[test]
 fn export_name_cap_inclusive() {
     // Five names: `d`, `d/f`, an empty directory, a FIFO and `g`.
@@ -1219,6 +1251,37 @@ fn seal_caps_hold_across_paths() {
             &small(100, 100, 41)
         )),
         (b"b/f".to_vec(), Problem::TooManyBytes { max: 41 })
+    );
+}
+
+#[test]
+fn seal_name_cap_inclusive() {
+    // Three names over both paths: `a/f`, the FIFO `a/p`, which is
+    // skipped and still seen, and `b/f`; one fewer fails at `b`.
+    let s = Scratch::new("seal-names");
+    s.write("a/f", b"1");
+    boneli_sys::make_fifo(&s.path("a/p"), 0o644).expect("mkfifo");
+    s.write("b/f", b"2");
+    let fits = layer("layer-names-fit");
+    assert!(
+        copy_tree(
+            s.fd().as_fd(),
+            &[rel("a"), rel("b")],
+            &fits.0,
+            &small(100, 3, 1 << 20)
+        )
+        .is_ok(),
+        "exactly 3"
+    );
+    let short = layer("layer-names-short");
+    assert_eq!(
+        refused(copy_tree(
+            s.fd().as_fd(),
+            &[rel("a"), rel("b")],
+            &short.0,
+            &small(100, 2, 1 << 20)
+        )),
+        (b"b".to_vec(), Problem::TooManyNames { max: 2 })
     );
 }
 

@@ -23,7 +23,7 @@ use crate::config::{
 use crate::faults::Faults;
 use crate::layers::{Layers, conflict, inodes, remove};
 use crate::outcome::KILL_BOUND;
-use crate::pod::{Builder, Leftover, Parts, Pod, Torn, failed, lock};
+use crate::pod::{Builder, Leftover, Parts, Pod, ReadCaps, Torn, failed, lock};
 use crate::preflight::{self, FAST_COMMIT_PROBES, Sources};
 use crate::tree::{self, Caps, Workspace};
 
@@ -227,18 +227,29 @@ impl LinuxSandbox {
     /// Everything `create` refuses before it leases a root filesystem or
     /// starts a process: a malformed workspace, unknown layers, paths that
     /// collide, too few inodes, a broker that is no socket. Returns the
-    /// workspace, its caps and the mounted layers, which `parts` counts.
+    /// workspace, the caps of its reads and the mounted layers, which
+    /// `parts` counts.
     fn admit(
         &self,
         spec: &SandboxSpec,
         parts: &mut Parts,
-    ) -> Result<(Workspace, Caps, Vec<crate::layers::Dependency>), String> {
+    ) -> Result<(Workspace, ReadCaps, Vec<crate::layers::Dependency>), String> {
         spec.check().map_err(|e| e.to_string())?;
         let limits = &spec.limits;
         let workspace = Workspace::decode(spec.workspace.as_bytes(), DEFAULT_MAX_NODES)
             .map_err(|e| format!("the workspace: {e}"))?;
-        let caps = Caps::for_workspace(limits.workspace_bytes)
-            .ok_or("workspace_bytes leaves no room for an export's names")?;
+        let caps = ReadCaps {
+            export: Caps::for_workspace(limits.workspace_bytes)
+                .ok_or("workspace_bytes leaves no room for an export's names")?,
+            // ADR-057: only a Prepare pod is sealed.
+            seal: match spec.phase {
+                Phase::Prepare => Some(
+                    Caps::for_seal(limits.workspace_bytes)
+                        .ok_or("workspace_bytes leaves no room for a seal's names")?,
+                ),
+                Phase::Agent | Phase::Verify => None,
+            },
+        };
         let dependencies = self.layers.mount(&spec.dependencies)?;
         parts.layers = spec.dependencies.clone();
         if let Some(why) = conflict(&dependencies, &workspace) {
@@ -257,7 +268,7 @@ impl LinuxSandbox {
         Ok((workspace, caps, dependencies))
     }
 
-    fn build(&self, spec: &SandboxSpec, n: u64, parts: &mut Parts) -> Result<Caps, String> {
+    fn build(&self, spec: &SandboxSpec, n: u64, parts: &mut Parts) -> Result<ReadCaps, String> {
         let (workspace, caps, dependencies) = self.admit(spec, parts)?;
         let builder = Builder {
             parent: &self.parent,
@@ -353,7 +364,9 @@ impl Sandbox for LinuxSandbox {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         let pod = self.pod(id)?;
-        pod.read(&self.faults, |root| Ok(tree::export(root, pod.caps())?))
+        pod.read(&self.faults, |root| {
+            Ok(tree::export(root, pod.export_caps())?)
+        })
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -365,13 +378,17 @@ impl Sandbox for LinuxSandbox {
                 pod.phase()
             )));
         }
+        // A dependency tree is no workspace: the seal's own caps (ADR-057).
+        let caps = *pod
+            .seal_caps()
+            .ok_or_else(|| failed(String::from("the Prepare pod has no seal caps")))?;
         let (layer, dir) = self.layers.reserve();
         let sealed = pod.read(&self.faults, |root| {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&dir)
                 .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
-            Ok(tree::copy_tree(root, paths, &dir, pod.caps())?)
+            Ok(tree::copy_tree(root, paths, &dir, &caps)?)
         });
         // After the thaw: the pod waits for no disk.
         let sealed = sealed.and_then(|()| durable(&dir));

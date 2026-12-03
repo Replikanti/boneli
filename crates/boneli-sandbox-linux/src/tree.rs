@@ -105,6 +105,18 @@ pub const LONGEST_PATH: u64 = 242;
 /// 1,641,600,000 bytes of metadata.
 pub const METADATA_BUDGET: u64 = DEFAULT_MAX_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
 
+/// The node cap of a seal (ADR-057): 1,000,000 files, symlinks and the
+/// directories they imply, over all the sealed paths. A dependency tree is
+/// no workspace (its layer is mounted, never decoded), and the largest
+/// estimated install of the first stacks, ≈ 346,000 nodes, is past the
+/// format's 200,000; 1,000,000 is 2.9 times that estimate.
+pub const MAX_SEAL_NODES: usize = 1_000_000;
+
+/// The seal's byte budget beyond the file data (ADR-057): [`MAX_SEAL_NODES`]
+/// times [`ENTRY_BYTES`] plus [`LONGEST_PATH`], 259 bytes, which is
+/// 259,000,000, the export's [`METADATA_BUDGET`] at the seal's node cap.
+pub const SEAL_METADATA_BUDGET: u64 = MAX_SEAL_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
+
 /// The bounds of a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -132,6 +144,20 @@ impl Caps {
             nodes: DEFAULT_MAX_NODES,
             names: 2 * DEFAULT_MAX_NODES,
             bytes: workspace_bytes.checked_add(METADATA_BUDGET)?,
+        })
+    }
+
+    /// The caps of a seal of a pod whose workspace tmpfs holds
+    /// `workspace_bytes` (ADR-057, amending ADR-042 D5 for the seal only):
+    /// [`MAX_SEAL_NODES`] nodes, twice as many names, for the reason
+    /// [`Caps::for_workspace`] gives, and `workspace_bytes` +
+    /// [`SEAL_METADATA_BUDGET`] bytes. `None` when that sum passes 2^64.
+    /// The export and `copy_out` keep [`Caps::for_workspace`].
+    pub fn for_seal(workspace_bytes: u64) -> Option<Caps> {
+        Some(Caps {
+            nodes: MAX_SEAL_NODES,
+            names: 2 * MAX_SEAL_NODES,
+            bytes: workspace_bytes.checked_add(SEAL_METADATA_BUDGET)?,
         })
     }
 }
