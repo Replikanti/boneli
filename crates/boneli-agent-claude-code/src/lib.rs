@@ -26,12 +26,19 @@
 //! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
 //!
-//! A code-writing job whose export equals its starting tree fails.
+//! A code-writing job whose export equals its starting tree fails, and so
+//! does a fix that changes any path of the reproduction test.
+//!
+//! In each pod: the writers, then the environment's services, then the
+//! claude exec, then the export of a code-writing job, then `destroy`.
 //!
 //! # The files a playbook is written against
 //!
 //! Everything a job reads lies on the pod's `/tmp` tmpfs, written before
-//! claude starts, each file mode 0600 in directories of mode 0700:
+//! any service starts and before claude starts. The first writer makes
+//! `/tmp/boneli` and fails when it exists; every file is created by its
+//! writer and fails when something is already at its path; so each file
+//! is mode 0600 in directories of mode 0700, the pod user's:
 //!
 //! - `/tmp/boneli/system.md`: the playbook's system text, appended to
 //!   Claude Code's system prompt with `--append-system-prompt-file`;
@@ -103,10 +110,11 @@ pub use credential::{
     TOKEN_VARIABLE, TokenProblem,
 };
 pub use invocation::{
-    DEFAULT_PROXY_PORT, EnvironmentProblem, InvocationProblem, JobKind, MAX_CHUNK_BYTES,
-    MAX_TASK_BYTES, MIN_PROXY_PORT, PathProblem, Playbook, PlaybookField, PlaybookProblem,
-    Playbooks, Tools, USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, check_path, check_playbook,
-    workload_env_file,
+    BASH_DYNAMIC, BASH_READONLY, DEFAULT_PROXY_PORT, EnvironmentProblem, InvocationProblem,
+    JobKind, KERNEL_MOUNTS, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES, MAX_TASK_BYTES, MAX_WORKLOAD_BYTES,
+    MIN_PROXY_PORT, PathProblem, Playbook, PlaybookField, PlaybookProblem, Playbooks, Tools,
+    USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, WRITABLE_MOUNTS, check_path, check_playbook,
+    workload_entry_cost, workload_env_file,
 };
 pub use layer::{
     BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, PrepareError, prepare_binary,

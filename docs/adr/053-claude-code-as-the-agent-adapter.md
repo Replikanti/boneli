@@ -61,6 +61,14 @@ One process per job, one fresh pod per job, no `--resume` or
   Linux default tool set; search goes through Bash's `find` and `grep`.
 - A code-writing job whose export equals its starting tree fails with
   "the job changed nothing".
+- A fix that changes any path of the reproduction test fails, whatever
+  the change: its content, its mode, its kind (a symlink in its place)
+  or its removal. The adapter applies the diff from the job's start to
+  that start through the `Git` port and reads the change with
+  `Git::patch_between`; the detail names the path, never content. So the
+  diff `write_fix` returns is the test unchanged plus the fix, as the
+  table says, before `Verifier::verify_fix` checks it again (part 2,
+  review of part 2).
 - The transcript is the whole stdout. The result line gives `subtype`,
   `is_error`, `num_turns`, `total_cost_usd`, `usage`, `modelUsage` (per
   model: tokens, `webSearchRequests`, `costUSD`, `costBasis`),
@@ -90,9 +98,18 @@ One process per job, one fresh pod per job, no `--resume` or
   `analysis` (UTF-8, else the job fails). This layout and the two output
   schemas are the interface the private playbooks are written against;
   the crate documentation states them.
-- **The writer.** `/bin/sh -c 'umask 077; mkdir -p /tmp/boneli/home
-  /tmp/boneli/config; printf %s "$C" >> "$1"' sh <file>`, the text in the
-  one environment variable `C`, and the constant `PATH=/usr/bin:/bin` so
+- **The writers** run first in the pod, before any service starts
+  (D10), and each refuses a path that is already there. The job's first
+  writer is `/bin/sh -c 'set -eC; umask 077; mkdir /tmp/boneli
+  /tmp/boneli/home /tmp/boneli/config; printf %s "$C" > "$1"' sh <file>`:
+  a plain `mkdir`, which fails when `/tmp/boneli` exists, so the
+  directory is the writer's own, mode 0700. Every other file's first
+  chunk is `set -eC; umask 077; printf %s "$C" > "$1"`: under
+  noclobber (`set -C`) a file, a symlink or a directory already at the
+  path fails the writer; later chunks append with `>>`. A failed writer
+  fails the job before any service or claude starts, at cost 0. Nothing
+  in a script comes from the text or the path. The text is in the one
+  environment variable `C`, and the constant `PATH=/usr/bin:/bin` so
   that `mkdir` is found; never the image's `PATH`, which could name a
   directory of the repository (`/workspace/...` or a relative
   `node_modules/.bin`) and run a repository file with the system text in
@@ -280,13 +297,18 @@ One process per job, one fresh pod per job, no `--resume` or
     non-empty and absolute, with no empty, `.` or `..` component (so no
     `//` and no trailing `/`), and at or beneath none of `/workspace`,
     `/tmp`, `/dev/shm` and `/dev`, the locations the workload can write
-    (ADR-050, D5), compared by whole components (`/workspacefoo`
-    passes). A missing `PATH` is refused. An empty or relative entry
-    resolves against claude's working directory, `/workspace`, which is
-    repository content; an entry under a writable location would let a
-    file the agent's commands wrote be started by claude itself, for
-    example as its `git`. The error names the entry by index, never its
-    text.
+    (ADR-050, D5), nor of `/proc` and `/sys`, the kernel's file systems
+    (part 2's review: `/proc/self/cwd` is `/workspace`, and
+    `/proc/<pid>/root/tmp` is `/tmp`), compared by whole components
+    (`/workspacefoo` passes). A missing `PATH` is refused. An empty or
+    relative entry resolves against claude's working directory,
+    `/workspace`, which is repository content; an entry under a writable
+    location, or a `/proc` link to one, would let a file the agent's
+    commands wrote be started by claude itself, for example as its
+    `git`. The rule reads the text of `PATH` only: a directory of the
+    image that is a symlink into a writable location passes it, and the
+    image is the operator's or the agent's choice (ADR-032). The error
+    names the entry by index, never its text.
   - **Every other entry is a workload variable.** It never enters the
     claude process. It reaches the commands the Bash tool runs through
     `CLAUDE_ENV_FILE`, which the documentation describes as the "path to
@@ -304,25 +326,60 @@ One process per job, one fresh pod per job, no `--resume` or
     `all_proxy`, `no_proxy`); a name outside `[A-Za-z_][A-Za-z0-9_]*`, a
     name given twice, a NUL in a value; any value, or its line in the
     file, that holds the token; and an entry whose `NAME=value` is over
-    131,071 bytes. The last is part 2's: with its NUL an entry must fit
+    131,071 bytes. The entry bound is part 2's: with its NUL an entry must fit
     `MAX_ARG_STRLEN`, 131,072, or every exec that carries it fails with
     `E2BIG`, claude's for `PATH` and every command of the Bash shell for
     a workload variable, which the file exports (found by the pod test:
     a value of 131,070 bytes under `W_BIG` made `sha256sum` fail there;
     131,065 bytes, the longest that fits, round-trips). The error names
     the variable, never a value.
+  - **Refused as workload variables only,** because bash cannot carry
+    them (part 2's review; the names from "Bash Variables" of the bash
+    manual, for bash 5.2.15, `node:22`'s, which the pod test prints):
+    the readonly `BASHOPTS`, `BASH_VERSINFO`, `EUID`, `PPID`, `SHELLOPTS`
+    and `UID`, whose export fails and prints an error before every
+    command; the variables bash computes, resets or ignores assignments
+    to, or does not export (`BASHPID`, `BASH_ALIASES`, `BASH_ARGC`,
+    `BASH_ARGV`, `BASH_CMDS`, `BASH_COMMAND`, `BASH_LINENO`,
+    `BASH_MONOSECONDS` of 5.3, `BASH_SOURCE`, `BASH_SUBSHELL`,
+    `DIRSTACK`, `EPOCHREALTIME`, `EPOCHSECONDS`, `FUNCNAME`, `GROUPS`,
+    `HISTCMD`, `LINENO`, `RANDOM`, `SECONDS`, `SHLVL`, `SRANDOM`), whose
+    value never comes back as given; and `POSIXLY_CORRECT`, which puts
+    the shell in POSIX mode, where one failing special builtin ends it
+    before the agent's command runs. The names are case-sensitive, as in
+    bash. Not refused: variables whose effect depends on the value, such
+    as `BASH_COMPAT`, `BASH_XTRACEFD` or `OPTIND`, which print an error
+    for a value bash rejects; the workload's own definition is
+    responsible for those.
+  - **The total.** The workload variables together may cost at most
+    1,048,576 bytes in an exec's environment, counted as the kernel
+    counts them: `NAME=value`, its NUL and its 8-byte `envp` pointer per
+    entry. `execve` refuses argv and environment together over a quarter
+    of the stack rlimit, 2,097,152 bytes at the default 8 MiB (the pod
+    test prints 8,192 KiB in the pod). Every command of the agent's shell
+    carries the workload variables and also the claude process's own
+    environment (`PATH` up to 131,072 bytes, the token up to 8,192, the
+    other owned names under 2,048) and its own argv; half of the limit
+    for the workload leaves 1,048,576 − 141,312 = 907,264 bytes for a
+    command's argv. Above the bound the configuration is refused, naming
+    the total. Pod test: workload variables at exactly the bound, the
+    image's included, and a command run after the file is sourced still
+    starts and sees every one of them. Under a stack rlimit below 8 MiB
+    the bound can be too high; the pod inherits the runner's rlimit.
   - **The file.** `/tmp/boneli/workload.env` on the pod's `/tmp` tmpfs,
-    outside the workspace, so never exported or diffed; written by the
-    writer execs of D2 after the other three files, mode 0600 under
-    umask 077 and owned by the pod user, the uid claude and its commands
-    run as. The first line is `# boneli workload environment`, so the
-    file exists and is not empty with no workload variable; then one
-    line per entry in input order, `export NAME='...'`, each `'` written
-    as `'\''`. Inside single quotes sh, bash and zsh take every byte
-    literally, newlines included; values are UTF-8 without NUL, so every
-    value round-trips (the pod test reads 14 hostile values back in
-    `/bin/sh` and `/bin/bash` of `node:22`, and the image's own
-    variables).
+    outside the workspace, so never exported or diffed; created by the
+    writer execs of D2 after the other three files, before any service
+    starts, mode 0600 because the writer creates it under umask 077 and
+    refuses anything already at the path, owned by the pod user, the uid
+    claude and its commands run as. The first line is `# boneli workload
+    environment`, so the file exists and is not empty with no workload
+    variable; then one line per entry in input order, `export
+    NAME='...'`, each `'` written as `'\''`. Inside single quotes sh,
+    bash and zsh take every byte literally, newlines included; values are
+    UTF-8 without NUL and the names bash cannot carry are refused, so
+    every value of an accepted entry comes back as given in sh and bash,
+    with no error (the pod test reads 14 hostile values and the image's
+    own variables back in `/bin/sh` and `/bin/bash` of `node:22`).
   - **The two names that own the channel:**
     `CLAUDE_ENV_FILE=/tmp/boneli/workload.env` and
     `CLAUDE_CODE_SHELL=/bin/bash`, so zsh's start files never run. If
@@ -358,7 +415,23 @@ One process per job, one fresh pod per job, no `--resume` or
     dynamic loader and the C library that run inside the claude process,
     so a hostile image runs code there without any environment variable,
     and code of the same uid can read the token (D3's known limit). No
-    environment rule protects against that; #20 closes it.
+    environment rule protects against that; the gateway of #20 replaces
+    the token in the pod by a dummy key, which removes this limit.
+  - **What remains of `/tmp/boneli`.** The writers create every path
+    before any service starts, so nothing in the pod chose the files'
+    first content. After them, a process of the same uid that shares
+    `/tmp` with claude, a service of the first container or a command
+    the agent runs, can still rewrite `/tmp/boneli`: a service can change
+    the system text before claude reads it, and anything of that uid can
+    change the user settings, `HOME` and the workload file during the
+    run. Whether the pinned Claude Code reads its settings again within a
+    session is unknown until the live run. **Decided for part 3:** the
+    inputs that bear instructions and are constant per configuration,
+    the system texts and the user settings, move onto the sealed
+    read-only layer next to the binary, and the live test proves on the
+    real binary that claude reads them from there; part 3's plan
+    amendment carries the details. The request and the workload file
+    differ per job and stay on `/tmp`.
   - **Decided at the ship review of part 1 (2026-12-03).** The denylist's
     known limit closes in part 2 by inverting the rule, as stated above.
     The channel measurements (the probes of the live run) are part 3's.
@@ -528,15 +601,18 @@ ignored.
   with the test applied; a test that does not apply fails before any pod,
   cost 0), the request file, `create` (the environment's containers,
   limits and layers plus the binary's, the broker `egress` on the egress
-  socket), the services as given, the writers, the claude exec under the
-  shim, the export (code-writing jobs), `destroy`, the scans, the
-  transcript into the `Evidence` port, the result.
+  socket), the writers (D2), the services as given, the claude exec
+  under the shim, the export (code-writing jobs), `destroy`, the scans,
+  the transcript into the `Evidence` port, the result. The writers come
+  before the services so that no process of the pod's uid runs while
+  they create `/tmp/boneli` (part 2's review: a service started first
+  could plant a file the append of part 1 kept).
 - **`destroy` always runs, and its failure fails the job,** also after an
   otherwise good one: a pod that may still run is not a clean end, and
   the run must not go on as if it were. The detail carries the error; a
   job whose claude ran is still charged what it cost.
 - **Before claude runs nothing is charged:** a failed fetch, test,
-  snapshot, `create`, service start or writer fails the job at cost 0 and
+  snapshot, `create`, writer or service start fails the job at cost 0 and
   leaves no record. Every job that reached the claude exec leaves a
   `JobRecord`: playbook id and version, the transcript's reference, the
   status, the charge and whether the cost was known, subtype, turns,
@@ -557,6 +633,16 @@ ignored.
   contents; the detail names the first path that holds the token, the
   path itself redacted), the questions, the analysis, the citations and
   the diff are scanned for the token; a hit fails the job.
+- **Playbook texts stay in the pod.** The export (paths and contents),
+  the diff, the questions, the analysis and the citations are scanned
+  for every playbook text of the configuration, as it is: a command of
+  the agent can copy `/tmp/boneli/system.md` into the workspace, and the
+  model can quote it, and a fix PR or a question on the ticket is more
+  public than the evidence store, from which D3 already withholds them.
+  A hit fails the job; the detail says which output held a playbook
+  text, never the text (part 2's review). The questions, the analysis
+  and the citations come from the redacted result line, so a text
+  reaches them only where redaction made it again from parts (D3).
 
 ### Content
 
@@ -576,7 +662,7 @@ for them.
   prefix of the token: Claude Code shortens long tool output in the
   middle, and if that cut lands inside the token, the part before it
   reaches the transcript as it is, where neither the raw nor the decoded
-  scan matches the whole token. #20's gateway mode closes both, since the
+  scan matches the whole token. #20's gateway mode removes both, since the
   pod then holds no real credential.
 - A new Claude Code version can change stream-json or flags; the pin and
   the strict reader turn that into a failing job, and a bump is a PR that

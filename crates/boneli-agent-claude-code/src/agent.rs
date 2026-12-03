@@ -229,6 +229,9 @@ struct Done {
     start: CheckoutId,
     /// The exported workspace of a code-writing job.
     export: Option<Vec<u8>>,
+    /// The paths the reproduction test changes, which a fix must leave as
+    /// they are.
+    test_paths: Vec<String>,
     charged: u64,
     /// The status text with the transcript's reference.
     status: String,
@@ -236,7 +239,7 @@ struct Done {
 
 /// What happened in the pod.
 enum InPod {
-    /// The services or the writers failed; claude did not run.
+    /// The writers or the services failed; claude did not run.
     Setup(String),
     /// The claude exec, and the export of a code-writing job.
     Ran {
@@ -356,15 +359,12 @@ impl<'a> ClaudeCodeAgent<'a> {
         })
     }
 
-    /// The services, the writers, the claude exec and the export, in the
-    /// pod `id`.
+    /// The writers, the services, the claude exec and the export, in the
+    /// pod `id`. The writers run first, so no service is running while
+    /// they create the job's files, and each refuses a path that is
+    /// already there (ADR-053, D5).
     fn in_pod(&self, id: &SandboxId, kind: JobKind, request: &str) -> InPod {
         let limits = self.config.job_limits.get(kind);
-        for (index, service) in self.config.environment.services.iter().enumerate() {
-            if let Err(e) = self.sandbox.start(id, service) {
-                return InPod::Setup(format!("starting service {index} failed: {e}"));
-            }
-        }
         for writer in self.invocation.setup_commands(kind, request) {
             let file = writer.args.last().cloned().unwrap_or_default();
             match self.sandbox.exec(id, &writer, &limits) {
@@ -377,6 +377,11 @@ impl<'a> ClaudeCodeAgent<'a> {
                     ));
                 }
                 Err(e) => return InPod::Setup(format!("writing {file} failed: {e}")),
+            }
+        }
+        for (index, service) in self.config.environment.services.iter().enumerate() {
+            if let Err(e) = self.sandbox.start(id, service) {
+                return InPod::Setup(format!("starting service {index} failed: {e}"));
             }
         }
         let exec = self
@@ -450,9 +455,9 @@ impl<'a> ClaudeCodeAgent<'a> {
                 }
                 Err(self.before(&detail))
             }
-            InPod::Ran { exec, export } => {
-                self.judged(kind, base, start, exec, export, destroy_problem)
-            }
+            InPod::Ran { exec, export } => self
+                .judged(kind, base, start, exec, export, destroy_problem)
+                .map(|done| Done { test_paths, ..done }),
         }
     }
 
@@ -530,6 +535,9 @@ impl<'a> ClaudeCodeAgent<'a> {
                         self.token_path(&bytes)
                     ));
                 }
+                if self.redactor.contains_playbook_bytes(&bytes) {
+                    problems.push("the exported workspace holds a playbook text".to_owned());
+                }
                 Some(bytes)
             }
         };
@@ -572,6 +580,7 @@ impl<'a> ClaudeCodeAgent<'a> {
                 base,
                 start,
                 export,
+                test_paths: Vec::new(),
                 charged,
                 status,
             }),
@@ -622,7 +631,8 @@ impl<'a> ClaudeCodeAgent<'a> {
     }
 
     /// The diff of a code-writing job: against its start, which must not
-    /// be empty, and against the base, which is returned.
+    /// be empty and must leave every path of the reproduction test as it
+    /// was, and against the base, which is returned.
     fn written(&self, done: &Done) -> Result<Written, JobFailure> {
         let Some(export) = &done.export else {
             return Err(self.after(done, "the job exported no workspace"));
@@ -634,6 +644,9 @@ impl<'a> ClaudeCodeAgent<'a> {
         if from_start.is_empty() {
             return Err(self.after(done, "the job changed nothing"));
         }
+        if !done.test_paths.is_empty() {
+            self.test_unchanged(done, &from_start)?;
+        }
         let content = if done.start == done.base {
             from_start
         } else {
@@ -644,10 +657,53 @@ impl<'a> ClaudeCodeAgent<'a> {
         if self.redactor.contains_token(&content) {
             return Err(self.after(done, "the diff holds the credential"));
         }
+        if self.redactor.contains_playbook_bytes(&content) {
+            return Err(self.after(done, "the diff holds a playbook text"));
+        }
         Ok(Written {
             content,
             cost_micro_usd: done.charged,
         })
+    }
+}
+
+impl ClaudeCodeAgent<'_> {
+    /// Fails the job when `from_start`, the diff from the job's start,
+    /// changes a path of the reproduction test: its content, its mode or
+    /// its kind, or removes it (ADR-053, D1). The detail names the path,
+    /// never content.
+    fn test_unchanged(&self, done: &Done, from_start: &[u8]) -> Result<(), JobFailure> {
+        let after = self.git.apply(&done.start, from_start).map_err(|e| {
+            self.after(done, &format!("checking the reproduction test failed: {e}"))
+        })?;
+        let patch = match self.git.patch_between(&done.start, &after) {
+            Ok(Ok(patch)) => patch,
+            Ok(Err(unreadable)) => {
+                return Err(self.after(
+                    done,
+                    &format!(
+                        "the job changed a path that is not UTF-8 ({unreadable:?}), so the \
+                         reproduction test cannot be checked"
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(
+                    self.after(done, &format!("checking the reproduction test failed: {e}"))
+                );
+            }
+        };
+        match patch
+            .changes
+            .iter()
+            .find(|c| done.test_paths.contains(&c.path))
+        {
+            Some(change) => Err(self.after(
+                done,
+                &format!("the job changed the reproduction test at {}", change.path),
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -673,6 +729,13 @@ impl Agent for ClaudeCodeAgent<'_> {
                 .any(|q| self.redactor.contains_token(q.as_bytes()))
         {
             return Err(self.after(&done, "a question holds the credential"));
+        }
+        if let boneli_domain::TriageVerdict::NeedsInformation { questions } = &verdict
+            && questions
+                .iter()
+                .any(|q| self.redactor.contains_playbook_bytes(q.as_bytes()))
+        {
+            return Err(self.after(&done, "a question holds a playbook text"));
         }
         Ok(TriageReport {
             verdict,
@@ -714,6 +777,15 @@ impl Agent for ClaudeCodeAgent<'_> {
             });
         if leaked {
             return Err(self.after(&done, "the analysis or a citation holds the credential"));
+        }
+        if self.redactor.contains_playbook_bytes(&analysis) {
+            return Err(self.after(&done, "the analysis holds a playbook text"));
+        }
+        if citations.iter().any(|c| {
+            self.redactor.contains_playbook_bytes(c.path.as_bytes())
+                || self.redactor.contains_playbook_bytes(c.quote.as_bytes())
+        }) {
+            return Err(self.after(&done, "a citation holds a playbook text"));
         }
         Ok(RootCauseReport {
             analysis,
@@ -813,11 +885,14 @@ mod tests {
         }
     }
 
-    /// `MemorySandbox`, recording every pod's spec, create and destroy, and
-    /// failing `destroy` (after the pod is gone) when told to.
+    /// `MemorySandbox`, recording every pod's spec, create and destroy,
+    /// failing `destroy` (after the pod is gone) when told to, and leaving
+    /// the paths of `drop_on_export` out of an export, as a deletion in the
+    /// pod would (`MemorySandbox` scripts no deletion).
     struct Pods {
         inner: MemorySandbox,
         fail_destroy: bool,
+        drop_on_export: Vec<TreePath>,
         specs: Mutex<Vec<SandboxSpec>>,
         created: Mutex<Vec<SandboxId>>,
         destroyed: Mutex<Vec<SandboxId>>,
@@ -848,7 +923,15 @@ mod tests {
             self.inner.copy_out(id, path)
         }
         fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
-            self.inner.export(id)
+            let export = self.inner.export(id)?;
+            if self.drop_on_export.is_empty() {
+                return Ok(export);
+            }
+            let mut tree = boneli_memory::unpack_tree(&export).expect("a packed tree");
+            for path in &self.drop_on_export {
+                tree.remove(path);
+            }
+            Ok(pack_tree(&tree))
         }
         fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
             self.inner.seal(id, paths)
@@ -1167,6 +1250,7 @@ mod tests {
             sandbox: Pods {
                 inner,
                 fail_destroy: false,
+                drop_on_export: Vec::new(),
                 specs: Mutex::new(Vec::new()),
                 created: Mutex::new(Vec::new()),
                 destroyed: Mutex::new(Vec::new()),
@@ -1670,14 +1754,13 @@ mod tests {
             }
         }
         assert_eq!(claude, 4);
-        // The service started as given, before the writers, in each pod.
+        // The service started as given in each pod.
         let services: Vec<&Command> = commands
             .iter()
             .filter(|c| c.program == "/usr/bin/postgres")
             .collect();
         assert_eq!(services.len(), 4);
         assert!(services.iter().all(|c| **c == service));
-        assert_eq!(commands[0], service);
         // No pod's workspace holds it.
         for spec in lock(&world.sandbox.specs).iter() {
             assert!(!holds_part_of(
@@ -1902,5 +1985,284 @@ mod tests {
             .get(record.transcript.as_ref().expect("stored"))
             .expect("get");
         assert!(!String::from_utf8_lossy(&stored).contains(fix_system));
+    }
+    #[test]
+    fn writers_run_before_services() {
+        let service = Command {
+            container: container(),
+            program: "/usr/bin/svc".to_owned(),
+            args: Vec::new(),
+            environment: Vec::new(),
+        };
+        let started = service.clone();
+        let world = world_with(
+            succeeding,
+            move |c| c.environment.services = vec![started],
+            ExitStatus::Code(0),
+            files(),
+        );
+        triage(&world.agent()).expect("triage");
+        let commands = world.commands();
+        let first_service = commands
+            .iter()
+            .position(|c| *c == service)
+            .expect("the service started");
+        let last_writer = commands
+            .iter()
+            .rposition(|c| c.program == "/bin/sh")
+            .expect("the writers ran");
+        let claude = commands
+            .iter()
+            .position(|c| c.program == "/run/boneli/shim")
+            .expect("claude ran");
+        assert!(last_writer < first_service, "{commands:?}");
+        assert!(first_service < claude, "{commands:?}");
+        // A writer that fails ends the job before any service or claude
+        // starts, at cost 0 (a file was already there, ADR-053, D5).
+        let started = service.clone();
+        let world = world_with(
+            succeeding,
+            move |c| c.environment.services = vec![started],
+            ExitStatus::Code(1),
+            files(),
+        );
+        let agent = world.agent();
+        let failure = triage(&agent).expect_err("the writer failed");
+        assert!(
+            failure
+                .detail()
+                .contains("writing /tmp/boneli/config/settings.json failed")
+        );
+        assert_eq!(failure.cost_micro_usd(), 0);
+        assert!(world.commands().iter().all(|c| *c != service));
+        assert!(world.claude_execs().is_empty());
+        assert!(agent.records().is_empty());
+        assert!(world.all_destroyed());
+    }
+
+    /// A world whose fix job also does `writes`, after the notes edit.
+    fn fix_world(writes: Vec<(RelativePath, Write)>) -> World {
+        world_with(
+            move |kind| {
+                let mut claude = succeeding(kind);
+                if kind == JobKind::Fix {
+                    claude.writes.extend(writes.clone());
+                }
+                claude
+            },
+            |_| {},
+            ExitStatus::Code(0),
+            files(),
+        )
+    }
+
+    /// The fix of `world` fails for a changed reproduction test, naming
+    /// its path and none of its content, charged what it cost.
+    fn assert_test_changed(world: &World) {
+        let failure = fix(&world.agent()).expect_err("the test changed");
+        assert!(
+            failure
+                .detail()
+                .contains("the job changed the reproduction test at tests/repro.test"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains("assert"), "{failure:?}");
+        assert_eq!(failure.cost_micro_usd(), COST);
+        assert!(world.all_destroyed());
+    }
+
+    #[test]
+    fn fix_that_edits_the_test_fails() {
+        assert_test_changed(&fix_world(vec![(
+            relative(TEST_PATH),
+            Write::File(b"assert true\n".to_vec()),
+        )]));
+    }
+
+    /// A test replaced by a symlink or made executable is the pod test
+    /// `fix_must_leave_the_test_unchanged_in_the_pod`: the in-memory
+    /// snapshot format carries neither symlinks nor modes.
+    #[test]
+    fn fix_that_deletes_the_test_fails() {
+        let world = fix_world(Vec::new());
+        let world = World {
+            sandbox: Pods {
+                drop_on_export: vec![tree_path(TEST_PATH)],
+                ..world.sandbox
+            },
+            ..world
+        };
+        assert_test_changed(&world);
+    }
+
+    /// The fix playbook's system text: written by a command in the pod,
+    /// it is raw in the export.
+    fn fix_system() -> String {
+        playbooks().get(JobKind::Fix).system.clone()
+    }
+
+    #[test]
+    fn playbook_text_in_the_export_fails_the_job() {
+        let world = fix_world(vec![(
+            relative("copied.md"),
+            Write::File(format!("{}\n", fix_system()).into_bytes()),
+        )]);
+        let failure = fix(&world.agent()).expect_err("a playbook text");
+        assert!(
+            failure
+                .detail()
+                .contains("the exported workspace holds a playbook text"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&fix_system()));
+        assert_eq!(failure.cost_micro_usd(), COST);
+    }
+
+    /// `TestGit` whose diffs carry `extra` too: a rendering that joins what
+    /// no single exported file holds.
+    struct JoiningGit<'g> {
+        inner: &'g TestGit,
+        extra: Vec<u8>,
+    }
+
+    impl Git for JoiningGit<'_> {
+        fn fetch_base(&self, repo: &RepoUrl, base: &CommitSha) -> Result<CheckoutId, GitError> {
+            self.inner.fetch_base(repo, base)
+        }
+        fn read(
+            &self,
+            checkout: &CheckoutId,
+            path: &RelativePath,
+        ) -> Result<Option<Vec<u8>>, GitError> {
+            self.inner.read(checkout, path)
+        }
+        fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
+            self.inner.snapshot(checkout)
+        }
+        fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
+            let mut diff = self.inner.diff(checkout, workspace)?;
+            diff.extend_from_slice(&self.extra);
+            Ok(diff)
+        }
+        fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
+            self.inner.apply(checkout, diff)
+        }
+        fn patch_between(
+            &self,
+            base: &CheckoutId,
+            after: &CheckoutId,
+        ) -> Result<Result<Patch, UnreadablePath>, GitError> {
+            self.inner.patch_between(base, after)
+        }
+        fn push(
+            &self,
+            checkout: &CheckoutId,
+            branch: &BranchName,
+            commit: &CommitInfo,
+        ) -> Result<CommitSha, GitError> {
+            self.inner.push(checkout, branch, commit)
+        }
+    }
+
+    #[test]
+    fn playbook_text_in_the_diff_fails_the_job() {
+        let world = scripted(succeeding);
+        let system = playbooks().get(JobKind::Reproduction).system.clone();
+        let git = JoiningGit {
+            inner: &world.git,
+            extra: system.clone().into_bytes(),
+        };
+        let agent =
+            ClaudeCodeAgent::new(world.config.clone(), &git, &world.sandbox, &world.evidence)
+                .expect("agent");
+        let failure = reproduction(&agent).expect_err("a playbook text");
+        assert!(
+            failure.detail().contains("the diff holds a playbook text"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&system));
+        assert_eq!(failure.cost_micro_usd(), COST);
+    }
+
+    /// A world whose fix system text ends in a prefix of a marker, so that
+    /// redaction of the transcript rebuilds it from `echoed` (the prefix
+    /// and the triage task), as in `records_keep_the_withheld_playbook_lines`:
+    /// the one way a playbook text reaches a returned value, which the
+    /// transcript reader has redacted.
+    fn rebuilt_world(structured: impl Fn(&str) -> String + 'static) -> (World, String) {
+        use crate::invocation::tests::playbook;
+        let prefix =
+            "Placeholder fix text for an adapter test, check each line against the notes in ";
+        let fix_system = format!("{prefix}[");
+        let echoed = format!("{prefix}{}", playbook("t").task);
+        let output = structured(&echoed);
+        let system = fix_system.clone();
+        let world = world_with(
+            move |kind| Claude {
+                stdout: transcript(Some(&output)),
+                ..succeeding(kind)
+            },
+            move |c| {
+                let mut fix = playbook("f");
+                fix.system = system;
+                c.playbooks =
+                    Playbooks::new(playbook("t"), playbook("r"), playbook("c"), fix).expect("set");
+            },
+            ExitStatus::Code(0),
+            files(),
+        );
+        (world, fix_system)
+    }
+
+    #[test]
+    fn playbook_text_in_a_question_fails_the_job() {
+        let (world, text) = rebuilt_world(|echoed| {
+            format!(r#"{{"verdict":"needs_information","questions":["Which one?","{echoed}"]}}"#)
+        });
+        let failure = triage(&world.agent()).expect_err("a playbook text");
+        assert!(
+            failure
+                .detail()
+                .contains("a question holds a playbook text"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&text));
+        assert_eq!(failure.cost_micro_usd(), COST);
+    }
+
+    #[test]
+    fn playbook_text_in_the_analysis_fails_the_job() {
+        let (world, text) = rebuilt_world(|echoed| {
+            format!(
+                r#"{{"analysis":"{echoed}","citations":[{{"path":"src/a.rs","line":1,"quote":"let x = 1;"}}]}}"#
+            )
+        });
+        let failure = cause(&world.agent()).expect_err("a playbook text");
+        assert!(
+            failure
+                .detail()
+                .contains("the analysis holds a playbook text"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&text));
+        assert_eq!(failure.cost_micro_usd(), COST);
+    }
+
+    #[test]
+    fn playbook_text_in_a_citation_fails_the_job() {
+        let (world, text) = rebuilt_world(|echoed| {
+            format!(
+                r#"{{"analysis":"x is one","citations":[{{"path":"src/a.rs","line":1,"quote":"{echoed}"}}]}}"#
+            )
+        });
+        let failure = cause(&world.agent()).expect_err("a playbook text");
+        assert!(
+            failure
+                .detail()
+                .contains("a citation holds a playbook text"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&text));
+        assert_eq!(failure.cost_micro_usd(), COST);
     }
 }

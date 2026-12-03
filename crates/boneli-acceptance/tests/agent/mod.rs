@@ -23,8 +23,9 @@ use std::thread::JoinHandle;
 
 use boneli_agent_claude_code::{
     Access, BINARY_PROGRAM, BinaryLayer, BinarySpec, ClaudeCodeAgent, ClaudeCodeConfig,
-    DEFAULT_PROXY_PORT, Environment, JobKind, JobLimits, JobRecord, OauthToken, Pin, Playbook,
-    Playbooks, TOKEN_VARIABLE, WORKLOAD_ENV_PATH, prepare_binary, request_json,
+    DEFAULT_PROXY_PORT, Environment, JobKind, JobLimits, JobRecord, MAX_ENTRY_BYTES,
+    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, TOKEN_VARIABLE, USER_SETTINGS_JSON,
+    WORKLOAD_ENV_PATH, prepare_binary, request_json, workload_entry_cost,
 };
 use boneli_app::{
     Agent, BranchName, CheckoutId, CommitInfo, Evidence, EvidenceError, FixRequest, Git, GitError,
@@ -64,6 +65,23 @@ say "{\"type\":\"boneli_test_self\",\"program\":\"$0\"}"
 case $mode in
 mode-ready) result "$ready" ;;
 mode-edit) printf 'checked\n' >>/workspace/notes.txt; result '' ;;
+mode-testedit) printf 'checked\n' >>/workspace/notes.txt; printf 'assert true\n' >/workspace/tests/repro.test; result '' ;;
+mode-testdelete) printf 'checked\n' >>/workspace/notes.txt; rm /workspace/tests/repro.test; result '' ;;
+mode-testlink)
+  printf 'checked\n' >>/workspace/notes.txt
+  rm /workspace/tests/repro.test; ln -s ../notes.txt /workspace/tests/repro.test; result '' ;;
+mode-testexec) printf 'checked\n' >>/workspace/notes.txt; chmod +x /workspace/tests/repro.test; result '' ;;
+mode-service)
+  i=0; while [ ! -e /tmp/svc/seen ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  seen=$(base64 -w0 </tmp/svc/seen)
+  mine=$(for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum "$f"; done | base64 -w0)
+  say "{\"type\":\"boneli_test_service\",\"seen\":\"$seen\",\"mine\":\"$mine\"}"
+  result "$ready" ;;
+mode-bound)
+  out=$(/bin/bash -c '. "$1" && /usr/bin/env' sh "$CLAUDE_ENV_FILE" 2>/dev/null); rc=$?
+  n=$(printf '%s\n' "$out" | grep -c '^B_[0-9]*=')
+  say "{\"type\":\"boneli_test_bound\",\"rc\":\"$rc\",\"seen\":\"$n\",\"stack\":\"$(ulimit -s)\"}"
+  result "$ready" ;;
 mode-token) printf '%s\n' "$CLAUDE_CODE_OAUTH_TOKEN" >/workspace/leak.txt; result '' ;;
 mode-tokenname) : >"/workspace/leak-$CLAUDE_CODE_OAUTH_TOKEN.txt"; result '' ;;
 mode-request)
@@ -87,6 +105,8 @@ mode-workload)
     e=$("$shell" -c '. "$1"' sh "$file" 2>&1 | head -c 2000 | base64 -w0)
     say "{\"type\":\"boneli_test_workload_errors\",\"shell\":\"$shell\",\"base64\":\"$e\"}"
   done
+  v=$(/bin/bash -c 'printf %s "$BASH_VERSION"')
+  say "{\"type\":\"boneli_test_bash\",\"version\":\"$v\"}"
   st=$(stat -c '%a %u' "$file")
   c=$(grep -cF "$CLAUDE_CODE_OAUTH_TOKEN" "$file" || true)
   say "{\"type\":\"boneli_test_workload_file\",\"stat\":\"$st\",\"token_lines\":\"$c\"}"
@@ -958,6 +978,141 @@ fn workload_file_round_trips_in_sh_and_bash() {
     assert_eq!(field(&file[0], "stat"), format!("600 {AGENT_USER}"));
     assert_eq!(field(&file[0], "token_lines"), "0");
     assert!(WORKLOAD_ENV_PATH.starts_with("/tmp/"));
+    // The bash whose variables the workload rule is taken from (ADR-053,
+    // D5): node:22's.
+    let bash = lines_of(&transcript, "boneli_test_bash");
+    let version = field(&bash[0], "version");
+    println!("agent acceptance: node:22's bash is {version}");
+    assert!(version.starts_with("5.2."), "{version}");
+}
+
+/// Workload variables at the bound: the claude process's exec carries
+/// none of them, and a command run after the file is sourced still
+/// starts, with every one of them in its environment (ADR-053, D5).
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn workload_at_the_bound_still_runs_a_command() {
+    let rig = Rig::new("bound");
+    // The image's own variables count; `B_<i>` fill the rest exactly.
+    let image: usize = rig
+        .image
+        .env
+        .iter()
+        .filter(|(n, _)| n != "PATH")
+        .map(|(n, v)| workload_entry_cost(n, v))
+        .sum();
+    let mut left = MAX_WORKLOAD_BYTES - image;
+    let mut extra = Vec::new();
+    while left > 0 {
+        let name = format!("B_{}", extra.len());
+        let overhead = workload_entry_cost(&name, "");
+        let value_len = (left - overhead).min(MAX_ENTRY_BYTES - name.len() - 1);
+        extra.push((name, "x".repeat(value_len)));
+        left -= overhead + value_len;
+        assert!(left == 0 || left > workload_entry_cost("B_99", ""));
+    }
+    let total: usize = image
+        + extra
+            .iter()
+            .map(|(n, v)| workload_entry_cost(n, v))
+            .sum::<usize>();
+    assert_eq!(total, MAX_WORKLOAD_BYTES);
+    let agent = rig.agent(&extra);
+    agent
+        .triage(&triage_request(&rig, "bound"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let bound = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_bound");
+    println!(
+        "agent acceptance: {} workload variables, {total} bytes; the pod's stack limit is {} KiB",
+        extra.len(),
+        field(&bound[0], "stack")
+    );
+    assert_eq!(field(&bound[0], "rc"), "0");
+    assert_eq!(field(&bound[0], "seen"), extra.len().to_string());
+}
+
+/// A service started by the job finds the four files complete: the
+/// writers run before any service (ADR-053, D5).
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn service_finds_the_files_complete() {
+    let rig = Rig::new("service");
+    let mut config = rig.config(&[("NODE_ENV".to_owned(), "test".to_owned())]);
+    config.environment.services = vec![Command {
+        container: name("app"),
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "mkdir -p /tmp/svc; for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md \
+             /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum \"$f\" 2>&1; done \
+             >/tmp/svc/seen.part; mv /tmp/svc/seen.part /tmp/svc/seen; exec sleep 600"
+                .to_owned(),
+        ],
+        environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+    }];
+    let agent = ClaudeCodeAgent::new(config, &rig.git, &rig.sandbox, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    agent
+        .triage(&triage_request(&rig, "service"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let line = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_service");
+    assert_eq!(line.len(), 1);
+    let decode = |key: &str| {
+        let text = field(&line[0], key);
+        String::from_utf8(base64_decode(text)).expect("UTF-8")
+    };
+    let (seen, mine) = (decode("seen"), decode("mine"));
+    assert_eq!(seen.lines().count(), 4, "{seen}");
+    assert_eq!(seen, mine);
+    let system = &rig.playbooks.get(JobKind::Triage).system;
+    assert!(seen.contains(&hex(&sha256(system.as_bytes()))), "{seen}");
+    assert!(seen.contains(&hex(&sha256(USER_SETTINGS_JSON.as_bytes()))));
+}
+
+/// The standard base64 alphabet, padded: the fake's `base64 -w0`.
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut bits = 0u32;
+    let mut count = 0;
+    for byte in text.bytes().filter(|b| *b != b'=') {
+        let value = ALPHABET.iter().position(|a| *a == byte).expect("base64") as u32;
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    out
+}
+
+/// A fix that changes the reproduction test fails, whatever the change:
+/// its content, its removal, a symlink in its place or its mode (ADR-053,
+/// D1). The detail names the path.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn fix_must_leave_the_test_unchanged_in_the_pod() {
+    let rig = Rig::new("testpath");
+    let agent = rig.agent(&[]);
+    for mode in ["testedit", "testdelete", "testlink", "testexec"] {
+        let failure = agent
+            .write_fix(&FixRequest {
+                ticket: ticket(mode),
+                base: rig.git.base.clone(),
+                test: b"test".to_vec(),
+                analysis: b"The notes lack a line.".to_vec(),
+            })
+            .expect_err("the test changed");
+        assert!(
+            failure
+                .detail()
+                .contains("the job changed the reproduction test at tests/repro.test"),
+            "{mode}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.cost_micro_usd(), 10_000, "{mode}");
+    }
 }
 
 /// The child process marker of `binary_layer_prepare_cost`, holding the

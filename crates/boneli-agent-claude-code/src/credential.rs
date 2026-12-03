@@ -238,6 +238,16 @@ impl Redactor {
             .any(|text| contains(serialized_line, text))
     }
 
+    /// Whether `bytes` hold any playbook text as it is: a scan of raw
+    /// bytes for what leaves the pod other than the transcript (the
+    /// export, the diff, the questions, the analysis and the citations;
+    /// ADR-053, D10).
+    pub(crate) fn contains_playbook_bytes(&self, bytes: &[u8]) -> bool {
+        self.playbooks
+            .iter()
+            .any(|(text, _)| contains(bytes, text.as_bytes()))
+    }
+
     /// Whether `bytes` hold the token as it is. A scan of raw bytes, for
     /// error output, workspace files and names, and returned values.
     pub(crate) fn contains_token(&self, bytes: &[u8]) -> bool {
