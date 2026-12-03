@@ -2259,17 +2259,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 199,
+   "title": "boneli-sys, boneli-shim: host tests connect_unix_busy_is_none and signals_reach_the_program_as_on_a_host flake",
+   "epic": null,
+   "order": 88,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T08:02:08+00:00",
+   "priority": "P1",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T23:43:13+00:00",
-   "issue": 9,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "d1d668e0",
-   "note": null
-  },
   {
    "at": "2026-12-03T00:27:23+00:00",
    "issue": 191,
@@ -2661,6 +2677,14 @@
    "to": "implementing",
    "by": "e9643621",
    "note": null
+  },
+  {
+   "at": "2026-12-03T08:02:08+00:00",
+   "issue": 199,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2683,10 +2707,11 @@
   69,
   182,
   196,
-  198
+  198,
+  199
  ],
  "xopen": [],
- "updated_at": "2026-12-03T07:59:24+00:00",
+ "updated_at": "2026-12-03T08:02:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
