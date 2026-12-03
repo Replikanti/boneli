@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "0cc9fde2",
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T03:13:55+00:00",
+   "note": "scout RESCOPE: real size is large (replica format, three application environments, seeds and template databases); waits for the operator's decision on the split",
+   "updated_at": "2026-12-03T03:17:41+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2239,14 +2239,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T19:42:10+00:00",
-   "issue": 180,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "62d6804c",
-   "note": null
-  },
-  {
    "at": "2026-12-02T19:46:37+00:00",
    "issue": 156,
    "from": "implementing",
@@ -2637,6 +2629,14 @@
    "to": "implementing",
    "by": "1e688737",
    "note": null
+  },
+  {
+   "at": "2026-12-03T03:17:41+00:00",
+   "issue": 13,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "0cc9fde2",
+   "note": "scout RESCOPE: real size is large (replica format, three application environments, seeds and template databases); waits for the operator's decision on the split"
   }
  ],
  "open": [
@@ -2662,7 +2662,7 @@
   196
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:14:47+00:00",
+ "updated_at": "2026-12-03T03:17:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
