@@ -2245,7 +2245,7 @@
    "owner": "8e9f7e55",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -2341,16 +2341,16 @@
    "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
    "epic": null,
    "order": 91,
-   "state": "claimed",
-   "owner": "0257e2ff",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
    "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T20:35:30+00:00",
+   "note": "Ready since #182 merged (PR #201). Scout: medium, full planner and implementer lanes; dependency was the only NO-GO reason.",
+   "updated_at": "2026-12-03T20:35:46+00:00",
    "priority": "P?",
    "size": "medium",
    "deps": [
@@ -2362,14 +2362,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:04:38+00:00",
-   "issue": 192,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "38a5bd5c",
-   "note": null
-  },
   {
    "at": "2026-12-03T02:17:20+00:00",
    "issue": 192,
@@ -2761,6 +2753,14 @@
    "to": "claimed",
    "by": "dispatch",
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-03T20:35:46+00:00",
+   "issue": 207,
+   "from": "claimed",
+   "to": "ready",
+   "by": "0257e2ff",
+   "note": "Ready since #182 merged (PR #201). Scout: medium, full planner and implementer lanes; dependency was the only NO-GO reason."
   }
  ],
  "open": [
@@ -2789,7 +2789,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:35:38+00:00",
+ "updated_at": "2026-12-03T20:35:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
