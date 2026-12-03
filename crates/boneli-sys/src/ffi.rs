@@ -183,22 +183,30 @@ const _: () = assert!(CMSG_LEN_0 == 16 && CMSG_LEN_1 == 20 && CMSG_SPACE_1 == 24
 // SAFETY: as above.
 const _: () = assert!(core::mem::size_of::<FdMessage>() == unsafe { libc::CMSG_SPACE(8) } as usize);
 
+// The FIEMAP items serve only `fs::delayed_allocation`, built for this
+// crate's tests and the `test-seam` feature.
+
 /// `FS_IOC_FIEMAP`, `include/uapi/linux/fs.h`: `_IOWR('f', 11, struct
 /// fiemap)`, the header of 32 bytes.
+#[cfg(any(test, feature = "test-seam"))]
 pub(crate) const FS_IOC_FIEMAP: u32 = 0xC020_660B;
 
 /// `FIEMAP_EXTENT_LAST`, `include/uapi/linux/fiemap.h`: the file's last
 /// extent.
+#[cfg(any(test, feature = "test-seam"))]
 pub(crate) const FIEMAP_EXTENT_LAST: u32 = 0x1;
 
 /// `FIEMAP_EXTENT_DELALLOC`, `include/uapi/linux/fiemap.h`: data that is
 /// not yet placed on the device (delayed allocation).
+#[cfg(any(test, feature = "test-seam"))]
 pub(crate) const FIEMAP_EXTENT_DELALLOC: u32 = 0x4;
 
 /// The extents one `FS_IOC_FIEMAP` call of this crate asks for.
+#[cfg(any(test, feature = "test-seam"))]
 pub(crate) const FIEMAP_EXTENTS: usize = 32;
 
 /// `struct fiemap_extent`, `include/uapi/linux/fiemap.h`.
+#[cfg(any(test, feature = "test-seam"))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FiemapExtent {
@@ -212,6 +220,7 @@ pub(crate) struct FiemapExtent {
 
 /// `struct fiemap` with room for [`FIEMAP_EXTENTS`] extents after its
 /// header, `include/uapi/linux/fiemap.h`.
+#[cfg(any(test, feature = "test-seam"))]
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct Fiemap {
@@ -224,7 +233,9 @@ pub(crate) struct Fiemap {
     pub extents: [FiemapExtent; FIEMAP_EXTENTS],
 }
 
+#[cfg(any(test, feature = "test-seam"))]
 const _: () = assert!(core::mem::size_of::<FiemapExtent>() == 56);
+#[cfg(any(test, feature = "test-seam"))]
 const _: () = assert!(core::mem::offset_of!(Fiemap, extents) == 32);
 
 /// `sizeof(struct signalfd_siginfo)`, `include/uapi/linux/signalfd.h`: a
