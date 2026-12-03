@@ -18,7 +18,7 @@
 //! misconfigured prefix or session name (`postgres_data_misconfiguration`,
 //! #191, ADR-052), and a registered dump of 1 GiB carried from the host
 //! into a pod, measured (`postgres_data_registered_dump_at_size`, #182,
-//! ADR-054). They share one pull of `postgres:17` into a store of their
+//! ADR-056). They share one pull of `postgres:17` into a store of their
 //! own while they run.
 //!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
@@ -761,7 +761,7 @@ impl DbPod {
         self.registered(prefix, vec![])
     }
 
-    /// [`Self::config`] with these registered dumps (ADR-054).
+    /// [`Self::config`] with these registered dumps (ADR-056).
     fn registered(&self, prefix: &str, dumps: Vec<RegisteredDump>) -> PostgresConfig {
         PostgresConfig {
             container: name("db"),
@@ -771,6 +771,9 @@ impl DbPod {
             prefix: prefix.to_owned(),
             limits: limits(),
             dumps,
+            // The CI runners mount /proc without hidepid, and the test
+            // dumps are no secret (ADR-056, D8).
+            allow_dump_in_argv: true,
         }
     }
 
@@ -1224,7 +1227,7 @@ impl<S: Sandbox + ?Sized> contract::data::Probe<PostgresData<S>> for SqlProbe<'_
     }
 
     /// The workspace as `Sandbox::export` returns it: the input of the
-    /// diff and of the patch policy (ADR-054, D5).
+    /// diff and of the patch policy (ADR-056, D5).
     fn workspace(&self, _: &PostgresData<S>, id: &SandboxId) -> Result<Vec<u8>, String> {
         self.0.sandbox.export(id).map_err(|e| e.to_string())
     }
@@ -1328,7 +1331,7 @@ fn postgres_data_passes_contract() {
     );
     pod.sandbox.destroy(&pod.id).expect("destroy");
 
-    // The suite once more with a registered dump (ADR-054), on a pod whose
+    // The suite once more with a registered dump (ADR-056), on a pod whose
     // one container `db` holds the workspace: the dump lands in that
     // container's `/tmp`, and `load-leaves-workspace` checks the export.
     let host = Scratch::new("registered-small");
@@ -1504,7 +1507,7 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(dump.status, ExitStatus::Code(0), "{}", shown(&dump));
     println!("data acceptance: pg_dump -Fc: {} bytes", dump.stdout.len());
 
-    // `registered:` (ADR-054): the same dump registered on the host, loaded
+    // `registered:` (ADR-056): the same dump registered on the host, loaded
     // here (the agent's pod) and below in the second pod (the verify pod).
     // An unregistered name runs no exec; a registration with another
     // file's digest fails in the pod, before any restore, and leaves no
@@ -1850,7 +1853,7 @@ fn postgres_data_misconfiguration() {
 }
 
 /// The size the at-size acceptance carries: the registration cap, 1 GiB
-/// (ADR-054, D3; #182 STOP 1).
+/// (ADR-056, D3; #182 STOP 1).
 const AT_SIZE: u64 = boneli_data_postgres::MAX_DUMP_BYTES;
 
 /// Rows of 1,024 random bytes in the sample that sizes the generated
@@ -1862,22 +1865,22 @@ const AT_SIZE: u64 = boneli_data_postgres::MAX_DUMP_BYTES;
 /// and zero blocks then fill it to exactly [`AT_SIZE`].
 const SAMPLE_ROWS: u64 = 20_000;
 
-/// `transfer_ms` of the 1 GiB registration (ADR-054, D3): 2 x the slowest
+/// `transfer_ms` of the 1 GiB registration (ADR-056, D3): 2 x the slowest
 /// transport measured, the dev host's 162.2 s, rounded up to a whole
 /// minute (CI: 74.3 s on x86_64, 127.9 s on arm64).
 const BIG_TRANSFER_MS: u64 = 360_000;
 
-/// `limits.wall_ms` of the 1 GiB load (ADR-054, D3): 2 x its slowest
+/// `limits.wall_ms` of the 1 GiB load (ADR-056, D3): 2 x its slowest
 /// exec, the restore, 20.0 s on the dev host, rounded up to a whole
 /// minute (CI: 10.8 s on x86_64, 9.2 s on arm64).
 const BIG_WALL_MS: u64 = 60_000;
 
 /// The wall time of each command that makes the dump: a hang bound of the
-/// test's own setup, not a value ADR-054 decides (`pg_dump` took up to
+/// test's own setup, not a value ADR-056 decides (`pg_dump` took up to
 /// 47 s on the dev host).
 const MAKE_WALL_MS: u64 = 1_800_000;
 
-/// The pods of the at-size test (ADR-054, D3): each container's `/tmp` of
+/// The pods of the at-size test (ADR-056, D3): each container's `/tmp` of
 /// 4 GiB holds the 1 GiB tar, the 1 GiB it extracts to, the restored
 /// snapshot, a copy and the WAL; 64 MiB + 2 x (4 GiB + 64 MiB) =
 /// 8,791,261,184 bytes fits 9 GiB (`PodLimits::check`).
@@ -1915,13 +1918,13 @@ fn spread(mut micros: Vec<u64>) -> String {
     }
 }
 
-/// #182's acceptance at size (ADR-054, D7): a directory-format dump of
+/// #182's acceptance at size (ADR-056, D7): a directory-format dump of
 /// random data, packed as tar and filled to exactly 1 GiB, made in one pod
 /// and copied to the runner's disk, is registered and loaded into a fresh
 /// two-container pod. The workspace's export is the same before and after
 /// and holds none of the dump; the restored rows and their checksum equal
 /// the source's; the database container has loopback only and no route.
-/// Prints what ADR-054's measurement table records.
+/// Prints what ADR-056's measurement table records.
 #[test]
 #[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
 fn postgres_data_registered_dump_at_size() {
@@ -2068,6 +2071,11 @@ fn postgres_data_registered_dump_at_size() {
         )
         .unwrap_or_else(|e| panic!("load registered:big: {e}"))
     });
+    // What the override let through on this host, as the operator's log
+    // shows it (ADR-056, D8): nothing where /proc hides processes.
+    for overridden in data.overridden() {
+        println!("overridden: {overridden}");
+    }
     let after = pod.sandbox.export(&pod.id).expect("export");
     assert!(
         after == before,
@@ -2142,7 +2150,7 @@ fn postgres_data_registered_dump_at_size() {
         df.trim()
     );
 
-    // No way out of the pod (ADR-054, D6).
+    // No way out of the pod (ADR-056, D6).
     let dev = pod.query_sh("cat /proc/net/dev", &[]);
     let interfaces: Vec<&str> = dev
         .lines()

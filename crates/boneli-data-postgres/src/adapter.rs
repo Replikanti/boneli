@@ -1,5 +1,5 @@
 //! [`PostgresData`]: the `DataSnapshot` port on PostgreSQL in a pod
-//! (ADR-048, D5; ADR-052; ADR-054).
+//! (ADR-048, D5; ADR-052; ADR-056).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -12,8 +12,9 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 
-use crate::config::{ConfigProblem, DumpFormat, PostgresConfig, RegisteredDump};
+use crate::config::{ConfigProblem, DumpFormat, Overridden, PostgresConfig, RegisteredDump};
 use crate::detail::{self, failed, from_exec, from_sandbox};
+use crate::host::{self, Mount};
 use crate::host_file::{self, Chunks};
 use crate::source::{self, DbName, DbOid, DumpName, Source};
 use crate::sql;
@@ -22,8 +23,13 @@ use crate::transport::{
     RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL, SCRIPTS, chunks, encode, file_for,
 };
 
-/// A registered dump opened on the host for one load (ADR-054, D2).
+/// A registered dump opened on the host for one load (ADR-056, D2).
 type Opened = (RegisteredDump, Chunks<File>);
+
+/// The mountinfo of a host whose one procfs mount hides other users'
+/// processes, where test builds start (ADR-056, D8).
+#[cfg(test)]
+pub(crate) const HIDDEN_PROC: &str = "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw,hidepid=invisible\n";
 
 /// A clock in milliseconds from an arbitrary start (tests).
 #[cfg(test)]
@@ -46,6 +52,12 @@ struct State {
     /// (tests of `transfer_ms`).
     #[cfg(test)]
     clock: Option<TestClock>,
+    /// The mountinfo the host checks read in place of the runner's
+    /// (tests); `None` reads the real one. Test builds start with
+    /// [`HIDDEN_PROC`](crate::adapter::HIDDEN_PROC), a host whose procfs
+    /// hides other users' processes (ADR-056, D8).
+    #[cfg(test)]
+    mountinfo: Option<String>,
 }
 
 impl State {
@@ -68,8 +80,11 @@ pub struct PostgresData<S: Sandbox + ?Sized> {
     config: PostgresConfig,
     maintenance: DbName,
     state: Mutex<State>,
-    /// Where the transport's clock starts (ADR-054, D3).
+    /// Where the transport's clock starts (ADR-056, D3).
     epoch: Instant,
+    /// What the last registered load let through under an override
+    /// (ADR-056, D8).
+    overridden: Mutex<Vec<Overridden>>,
 }
 
 /// Which handle a name is for.
@@ -97,8 +112,11 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 draws: std::collections::VecDeque::new(),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                mountinfo: Some(String::from(HIDDEN_PROC)),
             }),
             epoch: Instant::now(),
+            overridden: Mutex::new(Vec::new()),
         })
     }
 
@@ -109,6 +127,18 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .copies
             .get(copy.as_str())
             .map(|(pod, _)| pod.clone())
+    }
+
+    /// The host requirements that do not hold and that the last
+    /// registered load let through under an override of the
+    /// configuration, for the operator's log next to
+    /// `LinuxSandbox::overridden` (ADR-056, D8); empty before the first
+    /// registered load and after one that needed no override.
+    pub fn overridden(&self) -> Vec<Overridden> {
+        self.overridden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -127,6 +157,14 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     #[cfg(test)]
     pub(crate) fn drawing(self, draws: &[u64]) -> PostgresData<S> {
         self.state().draws.extend(draws);
+        self
+    }
+
+    /// The host checks read this mountinfo, or the runner's real one for
+    /// `None` (tests of ADR-056 D8).
+    #[cfg(test)]
+    pub(crate) fn with_mountinfo(self, text: Option<&str>) -> PostgresData<S> {
+        self.state().mountinfo = text.map(String::from);
         self
     }
 
@@ -188,7 +226,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     }
 
     /// [`Self::run_as`] under these limits: a step of a registered dump's
-    /// transport, cut to what is left of its bound (ADR-054, D3).
+    /// transport, cut to what is left of its bound (ADR-056, D3).
     fn run_limited(
         &self,
         id: &SandboxId,
@@ -333,8 +371,9 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     }
 
     /// The registration of `name` and its file, opened under the host-file
-    /// rules (ADR-054, D1 and D2). Nothing else is tried: an unknown name
-    /// never falls back to a workspace file.
+    /// rules (ADR-056, D1 and D2) once the host hides the dump from other
+    /// users (D8). Nothing else is tried: an unknown name never falls back
+    /// to a workspace file.
     fn open_registered(&self, name: &DumpName) -> Result<Opened, DataError> {
         let dump = self
             .config
@@ -343,14 +382,58 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .find(|d| d.name == name.as_str())
             .cloned()
             .ok_or_else(|| failed(detail::not_registered(name.as_str())))?;
-        let chunks = host_file::open(&dump)
+        let mounts = self.hidden_host(&dump.name)?;
+        let chunks = host_file::open(&dump, &mounts)
             .map_err(|problem| failed(format!("{}: {problem}", detail::open_step(&dump.name))))?;
         Ok((dump, chunks))
     }
 
+    /// The runner's mountinfo, once it shows that another local user cannot
+    /// read a registered dump's chunks in `/proc/<pid>/cmdline` while they
+    /// are carried, or under [`PostgresConfig::allow_dump_in_argv`], which
+    /// [`Self::overridden`] then reports (ADR-056, D8). A mountinfo that
+    /// cannot be read or parsed shows nothing and is refused the same way.
+    fn hidden_host(&self, name: &str) -> Result<Vec<Mount>, DataError> {
+        let (mounts, exposure) = match self.mountinfo().and_then(|t| host::parse_mountinfo(&t)) {
+            Ok(mounts) => {
+                let exposure = host::argv_exposure(&mounts);
+                (mounts, exposure)
+            }
+            Err(problem) => (
+                Vec::new(),
+                Some(format!(
+                    "the runner's mountinfo cannot be judged: {problem}"
+                )),
+            ),
+        };
+        let mut overridden = self
+            .overridden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        overridden.clear();
+        match exposure {
+            None => Ok(mounts),
+            Some(why) if self.config.allow_dump_in_argv => {
+                overridden.push(Overridden::DumpInArgv { why });
+                Ok(mounts)
+            }
+            Some(why) => Err(failed(detail::argv_visible(name, &why))),
+        }
+    }
+
+    /// The runner's `/proc/self/mountinfo`, or the test's.
+    fn mountinfo(&self) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(text) = self.state().mountinfo.clone() {
+            return Ok(text);
+        }
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("/proc/self/mountinfo: {e}"))
+    }
+
     /// Carries a registered dump into the container's `file`: the prepare
     /// and one append per chunk, read from the host file one at a time
-    /// (ADR-054, D2). Each exec starts only while less than `transfer_ms`
+    /// (ADR-056, D2). Each exec starts only while less than `transfer_ms`
     /// has passed since the prepare, and runs with the configured wall
     /// time cut to what is left (D3). After the last chunk the file must
     /// end.
@@ -612,7 +695,7 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
     fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
         let source = source::parse(source).map_err(failed)?;
         // A registered dump is opened before any exec: an unknown name or
-        // a refused file fails with nothing run in the pod (ADR-054, D2).
+        // a refused file fails with nothing run in the pod (ADR-056, D2).
         let mut opened = match &source {
             Source::Registered(dump) => Some(self.open_registered(dump)?),
             _ => None,

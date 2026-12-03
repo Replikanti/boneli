@@ -13,7 +13,7 @@ use boneli_domain::RunId;
 
 use crate::adapter::PostgresData;
 use crate::config::tests::config;
-use crate::config::{DumpFormat, RegisteredDump};
+use crate::config::{DumpFormat, Overridden, RegisteredDump};
 use crate::fake::{Call, FakePod, Outcome};
 use crate::transport::{
     APPEND, CHUNK_BYTES, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_REGISTERED,
@@ -1078,6 +1078,8 @@ impl HostDir {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         HostDir(dir)
     }
 
@@ -1548,9 +1550,10 @@ fn fake_pod_passes_contract_with_a_registered_dump() {
     assert_eq!(pod.copy_outs(), 0);
 }
 
-/// The adapter has no network path (ADR-054, D6): its normal dependencies
-/// are exactly the domain and the application, and no source file it
-/// ships names a socket type or the HTTP crates. `fake.rs` and `tests.rs`
+/// The adapter has no network path (ADR-056, D6): its normal dependencies
+/// are exactly the domain, the application and the two support crates the
+/// host file needs, of which it uses only the file calls (D2), and no
+/// source file it ships names a socket type or the HTTP crates. `fake.rs` and `tests.rs`
 /// are test-only; in the others only the text before the first
 /// `#[cfg(test)]` ships.
 #[test]
@@ -1571,7 +1574,9 @@ fn no_network_path() {
         deps,
         [
             "boneli-domain.workspace = true",
-            "boneli-app.workspace = true"
+            "boneli-app.workspace = true",
+            "boneli-sys.workspace = true",
+            "boneli-private-dir.workspace = true"
         ]
     );
     let mut files = 0;
@@ -1596,6 +1601,29 @@ fn no_network_path() {
             "boneli_http",
         ] {
             assert!(!shipped.contains(token), "{name} names {token}");
+        }
+        for (krate, allowed) in [
+            (
+                "boneli_sys::",
+                &[
+                    "fs::open_beneath(",
+                    "fs::file_system_type(",
+                    "fs::{Met, Open}",
+                ][..],
+            ),
+            (
+                "boneli_private_dir::",
+                &["check_ancestor_dirs(", "Error::Rule {", "Error::Io {"][..],
+            ),
+        ] {
+            for (at, _) in shipped.match_indices(krate) {
+                let rest = &shipped[at + krate.len()..];
+                assert!(
+                    allowed.iter().any(|a| rest.starts_with(a)),
+                    "{name} uses {krate}{}",
+                    rest.chars().take(40).collect::<String>()
+                );
+            }
         }
         files += 1;
     }
@@ -1628,5 +1656,110 @@ fn registered_scripts_are_fixed() {
                 .any(|a| a.contains(dir.0.to_str().expect("UTF-8"))),
             "a host path reached the pod: {call:?}"
         );
+    }
+}
+
+/// The mountinfo of a host whose procfs shows every process to every
+/// user, as the dev host's and the CI runners' do.
+const OPEN_PROC: &str =
+    "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n";
+
+/// A registered load crosses the host as exec arguments, so it is refused
+/// unless every procfs mount hides other users' processes (ADR-056, D8;
+/// #182 STOP 2): no hidepid, `hidepid=off`, no procfs mount and a
+/// mountinfo that does not parse all fail before any exec and before a
+/// name is issued, naming the override. `allow_dump_in_argv` lets each
+/// through and `overridden` reports it; a hidden host needs no override
+/// and reports nothing, also after an overridden load. Workspace and
+/// database sources are not gated.
+#[test]
+fn registered_load_needs_hidden_processes() {
+    let dir = HostDir::new("hidepid");
+    let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    let off = OPEN_PROC.replace(" rw\n", " rw,hidepid=off\n");
+    let cases = [
+        ("no hidepid", OPEN_PROC, "/proc has no hidepid"),
+        ("hidepid=off", off.as_str(), "/proc has hidepid=off"),
+        (
+            "no procfs",
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "lists no procfs mount",
+        ),
+        ("malformed", "not a mountinfo line\n", "cannot be judged"),
+    ];
+    for (what, mountinfo, why) in cases {
+        let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+        let data = with_dumps(&pod, vec![dump.clone()]).with_mountinfo(Some(mountinfo));
+        let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+        assert!(
+            d.starts_with("check the host for the registered dump \"x\": "),
+            "{what}: {d}"
+        );
+        assert!(d.contains(why), "{what}: {d}");
+        assert!(d.contains("allow_dump_in_argv"), "{what}: {d}");
+        assert!(pod.calls().is_empty(), "{what}: {:?}", pod.calls());
+        assert!(data.overridden().is_empty(), "{what}");
+        let snapshot = data
+            .load(&FakePod::id(), &src("database:seeded"))
+            .expect("a later load");
+        assert_eq!(snapshot.as_str(), "k_s1", "{what}: a name was issued");
+
+        let pod = Arc::new(FakePod::new());
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.dumps = vec![dump.clone()];
+        c.allow_dump_in_argv = true;
+        let data = PostgresData::new(Arc::clone(&pod), c)
+            .expect("a valid config")
+            .with_mountinfo(Some(mountinfo));
+        data.load(&FakePod::id(), &src("registered:x"))
+            .expect("loads under the override");
+        let reported = data.overridden();
+        assert_eq!(reported.len(), 1, "{what}: {reported:?}");
+        let Overridden::DumpInArgv { why: said } = &reported[0];
+        assert!(said.contains(why), "{what}: {said}");
+        assert!(
+            reported[0].to_string().starts_with("allow_dump_in_argv: "),
+            "{what}"
+        );
+        // The report is the last registered load's.
+        let data = data.with_mountinfo(Some(crate::adapter::HIDDEN_PROC));
+        data.load(&FakePod::id(), &src("registered:x"))
+            .expect("loads on a hidden host");
+        assert!(data.overridden().is_empty(), "{what}");
+    }
+    // Workspace and database sources carry no registered dump.
+    let pod = Arc::new(
+        FakePod::new()
+            .with_file("x", &seed(&["a"]))
+            .with_database("seeded", &["s"]),
+    );
+    let data = adapter(&pod, "k").with_mountinfo(Some(OPEN_PROC));
+    for source in ["sql:x", "dump:x", "database:seeded"] {
+        data.load(&FakePod::id(), &src(source)).expect(source);
+    }
+    assert!(data.overridden().is_empty());
+}
+
+/// On this host, the gate reads the runner's real mountinfo and decides
+/// as the parser does on it.
+#[test]
+fn registered_gate_reads_the_real_host() {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let mounts = crate::host::parse_mountinfo(&text).expect("this host's mountinfo parses");
+    let exposed = crate::host::argv_exposure(&mounts);
+    let dir = HostDir::new("realhost");
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(&pod, vec![dir.dump("x", &seed(&["a"]), DumpFormat::Custom)])
+        .with_mountinfo(None);
+    let result = data.load(&FakePod::id(), &src("registered:x"));
+    match exposed {
+        None => {
+            result.expect("a hidden host loads");
+        }
+        Some(why) => {
+            let d = detail(result);
+            assert!(d.contains(&why), "{d}");
+        }
     }
 }

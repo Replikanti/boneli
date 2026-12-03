@@ -1,4 +1,4 @@
-//! The source forms (ADR-048, D2; ADR-054, D1) and the database-name and
+//! The source forms (ADR-048, D2; ADR-056, D1) and the database-name and
 //! dump-name grammars.
 
 use boneli_app::{RelativePath, SnapshotSource};
@@ -50,7 +50,7 @@ impl DbName {
 }
 
 /// The name of a registered dump: `[a-z0-9][a-z0-9._-]{0,62}`, ASCII,
-/// checked byte by byte (ADR-054, D1). No `/`, so no name is a path; no
+/// checked byte by byte (ADR-056, D1). No `/`, so no name is a path; no
 /// upper case, blank or non-ASCII letter, so two names that look alike
 /// are equal bytes. At most 63 bytes, the database-name bound.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,7 +120,7 @@ pub(crate) enum Source {
     /// template.
     Database(DbName),
     /// `registered:<name>`: a dump on the runner's host that the operator
-    /// registered under this name (ADR-054, D1).
+    /// registered under this name (ADR-056, D1).
     Registered(DumpName),
 }
 

@@ -64,7 +64,9 @@ dependencies = [
  "boneli-app",
  "boneli-domain",
  "boneli-https",
+ "boneli-private-dir",
  "boneli-sigstore",
+ "boneli-sys",
 ]
 
 [[package]]

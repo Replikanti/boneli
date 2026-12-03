@@ -1,28 +1,34 @@
 //! A registered dump on the runner's host, opened and read in transport
-//! chunks (ADR-054, D2). std only: no new crate and no `libc`.
+//! chunks (ADR-056, D2).
 //!
 //! The file is the operator's, at a path the operator wrote; the rules
-//! keep that path from meaning anything else by the time it is read. The
-//! path must be its own canonical path, so no symlink at it or above it,
-//! no `.` or `..` and no trailing `/` (the shim's rule, ADR-050 D4); the
-//! file must be a regular file before the open and the same inode after
-//! it, with exactly the registered size. The open never blocks: a FIFO
-//! swapped in between the check and the open returns at once, and the
-//! inode compare refuses it. At most one chunk is held in memory.
+//! keep that path from meaning anything else by the time it is read. No
+//! mount on the way may be a network, FUSE or stacking file system, so the
+//! walk never waits on a server. The path must be its own canonical path,
+//! so no symlink at it or above it, no `.` or `..` and no trailing `/`;
+//! its directories must pass the store roots' ancestor rule (owned by
+//! root or the runner, not writable by group or others unless sticky), so
+//! no one else can rename a directory or a file into its place after the
+//! check; the file must be a regular file owned by root or the runner and
+//! not writable by group or others (the shim's rules, ADR-050 D4). It is
+//! opened in its directory with `O_NOFOLLOW | O_NONBLOCK`, so a symlink
+//! swapped in after the check fails the open and a FIFO returns at once;
+//! the open file must be the inode checked, of exactly the registered
+//! size, on a file system that is not refused by its `f_type`. At most
+//! one chunk is held in memory.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use boneli_sys::fs::{Met, Open};
 
 use crate::config::RegisteredDump;
+use crate::host::{Mount, refused_magic, refused_on_the_way};
 use crate::transport::CHUNK_BYTES;
-
-/// `O_NONBLOCK`: 0o4000 on x86_64 and on aarch64, the generic value both
-/// use (asm-generic/fcntl.h; x86 does not override it), as
-/// `boneli-private-dir` hardcodes `O_PATH`. A regular file reads the same
-/// with it; a FIFO opened with it returns at once instead of waiting for a
-/// writer.
-const O_NONBLOCK: i32 = 0o4000;
 
 /// How many chunks `bytes` bytes take: `⌈bytes / CHUNK_BYTES⌉`.
 pub(crate) fn chunk_count(bytes: u64) -> u64 {
@@ -30,10 +36,43 @@ pub(crate) fn chunk_count(bytes: u64) -> u64 {
 }
 
 /// Opens the registered file under the rules above; the problem in words
-/// otherwise.
-pub(crate) fn open(dump: &RegisteredDump) -> Result<Chunks<File>, String> {
+/// otherwise. `mounts` is the runner's mountinfo.
+pub(crate) fn open(dump: &RegisteredDump, mounts: &[Mount]) -> Result<Chunks<File>, String> {
+    open_with(dump, mounts, file_system_type, || {})
+}
+
+/// The `f_type` of the file system `file` is on.
+fn file_system_type(file: &File) -> Result<u64, String> {
+    boneli_sys::fs::file_system_type(file.as_fd()).map_err(|e| e.to_string())
+}
+
+/// Whether a file owned by `owner` with `mode` is refused for the runner
+/// `runner`: the shim's rule (ADR-050, D4), so no other user can change
+/// the file the operator registered.
+fn owner_problem(owner: u32, mode: u32, runner: u32) -> Option<&'static str> {
+    if owner != 0 && owner != runner {
+        return Some("must be owned by root or the runner's user");
+    }
+    if mode & 0o022 != 0 {
+        return Some("must not be writable by group or others");
+    }
+    None
+}
+
+/// [`open`] with the file-system type read by `fs_type` and `before_open`
+/// run between the checks and the open, so a test can stand in for a
+/// network file system and swap the path in that window.
+pub(crate) fn open_with(
+    dump: &RegisteredDump,
+    mounts: &[Mount],
+    fs_type: impl Fn(&File) -> Result<u64, String>,
+    before_open: impl FnOnce(),
+) -> Result<Chunks<File>, String> {
     let path = dump.path.as_path();
     let shown = || path.display().to_string();
+    if let Some(problem) = refused_on_the_way(mounts, path) {
+        return Err(format!("{}: {problem}", shown()));
+    }
     let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", shown()))?;
     // Bytes, not `Path`'s equality, which skips `.` components and a
     // trailing `/`.
@@ -45,15 +84,40 @@ pub(crate) fn open(dump: &RegisteredDump) -> Result<Chunks<File>, String> {
             canonical.display()
         ));
     }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} is not a regular file", shown()));
+    };
+    boneli_private_dir::check_ancestor_dirs(parent).map_err(|e| match e {
+        boneli_private_dir::Error::Rule { path: at, reason } => format!(
+            "{}: the directory {} breaks the ancestor rule: {reason}",
+            shown(),
+            at.display()
+        ),
+        boneli_private_dir::Error::Io { path: at, source } => {
+            format!("{}: {}: {source}", shown(), at.display())
+        }
+    })?;
     let before = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", shown()))?;
     if !before.file_type().is_file() {
         return Err(format!("{} is not a regular file", shown()));
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", shown()))?;
+    let runner = fs::metadata(Path::new("/proc/self"))
+        .map_err(|e| format!("/proc/self: {e}"))?
+        .uid();
+    if let Some(reason) = owner_problem(before.uid(), before.mode(), runner) {
+        return Err(format!("{} {reason}", shown()));
+    }
+    before_open();
+    let dir = File::open(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let file = boneli_sys::fs::open_beneath(dir.as_fd(), name.as_bytes(), Open::Read)
+        .map(File::from)
+        .map_err(|e| match Met::of(&e) {
+            Met::Symlink => format!(
+                "{} became a symlink after its check, and is not followed",
+                shown()
+            ),
+            _ => format!("{}: {e}", shown()),
+        })?;
     let after = file.metadata().map_err(|e| format!("{}: {e}", shown()))?;
     if !after.file_type().is_file() || (after.dev(), after.ino()) != (before.dev(), before.ino()) {
         return Err(format!(
@@ -67,6 +131,13 @@ pub(crate) fn open(dump: &RegisteredDump) -> Result<Chunks<File>, String> {
             shown(),
             after.len(),
             dump.bytes
+        ));
+    }
+    let magic = fs_type(&file).map_err(|e| format!("{}: {e}", shown()))?;
+    if let Some(what) = refused_magic(magic) {
+        return Err(format!(
+            "{} is on {what} (f_type {magic:#x}), and a dump must be on a local file system",
+            shown()
         ));
     }
     Ok(Chunks::new(file, dump.bytes))
@@ -243,6 +314,8 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
         assert!(is_canonical(&dir));
         dir
     }
@@ -258,13 +331,164 @@ mod tests {
         }
     }
 
+    /// The real `f_type` of the file system a test file is on.
+    fn real_type(file: &File) -> Result<u64, String> {
+        file_system_type(file)
+    }
+
     #[test]
     fn open_reads_a_regular_file() {
         let dir = scratch("open");
         let file = dir.join("dump");
         fs::write(&file, pattern(5)).expect("write");
-        let got = streamed(open(&dump(file, 5)).expect("opens"));
+        let got = streamed(open(&dump(file, 5), &[]).expect("opens"));
         assert_eq!(got, [pattern(5)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink put in the file's place after the checks, to the very
+    /// same inode, is not followed (review run 1, finding 2): without
+    /// `O_NOFOLLOW` the inode and size compare would pass it.
+    #[test]
+    fn final_component_symlink_is_not_followed() {
+        let dir = scratch("nofollow");
+        let file = dir.join("dump");
+        fs::write(&file, pattern(5)).expect("write");
+        let swap = || {
+            fs::rename(dir.join("dump"), dir.join("real")).expect("rename");
+            std::os::unix::fs::symlink("real", dir.join("dump")).expect("symlink");
+        };
+        let e = open_with(&dump(file.clone(), 5), &[], real_type, swap)
+            .err()
+            .expect("refused");
+        assert!(e.contains("became a symlink after its check"), "{e}");
+        // The same swap before the checks fails the canonical path.
+        let e = open(&dump(file, 5), &[]).err().expect("refused");
+        assert!(e.contains("is not its own canonical path"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A parent directory swapped for a symlink to another directory
+    /// holding a file of the same size, after the checks: the open sees
+    /// another inode and refuses it (review run 1, finding 2). Only root
+    /// or the runner can make that swap, since every directory above the
+    /// file must pass the ancestor rule.
+    #[test]
+    fn parent_swap_is_refused() {
+        let dir = scratch("parent");
+        fs::create_dir(dir.join("dumps")).expect("dumps");
+        fs::create_dir(dir.join("other")).expect("other");
+        let file = dir.join("dumps").join("dump");
+        fs::write(&file, pattern(5)).expect("write");
+        fs::write(dir.join("other").join("dump"), b"other").expect("write");
+        let swap = || {
+            fs::rename(dir.join("dumps"), dir.join("old")).expect("rename");
+            std::os::unix::fs::symlink("other", dir.join("dumps")).expect("symlink");
+        };
+        let e = open_with(&dump(file, 5), &[], real_type, swap)
+            .err()
+            .expect("refused");
+        assert!(e.contains("changed between its check and its open"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The directories above the file pass the ancestor rule of ADR-050
+    /// D4: group- or other-writable ones are refused, naming the deepest,
+    /// unless sticky. The file itself must not be writable by group or
+    /// others.
+    #[test]
+    fn ancestors_and_mode_follow_the_shim_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("ancestors");
+        fs::create_dir(dir.join("dumps")).expect("dumps");
+        let file = dir.join("dumps").join("dump");
+        fs::write(&file, pattern(5)).expect("write");
+        let chmod = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+        chmod(&file, 0o600);
+        for mode in [0o770, 0o707, 0o775] {
+            chmod(&dir, mode);
+            let e = open(&dump(file.clone(), 5), &[]).err().expect("refused");
+            assert!(
+                e.contains(&format!(
+                    "the directory {} breaks the ancestor rule",
+                    dir.display()
+                )),
+                "{mode:o}: {e}"
+            );
+        }
+        chmod(&dir, 0o1777);
+        open(&dump(file.clone(), 5), &[]).expect("a sticky directory passes");
+        chmod(&dir, 0o700);
+        for mode in [0o620, 0o602, 0o666] {
+            chmod(&file, mode);
+            let e = open(&dump(file.clone(), 5), &[]).err().expect("refused");
+            assert!(
+                e.contains("must not be writable by group or others"),
+                "{mode:o}: {e}"
+            );
+        }
+        chmod(&file, 0o644);
+        open(&dump(file, 5), &[]).expect("0644 passes");
+        assert_eq!(owner_problem(0, 0o100644, 1000), None);
+        assert_eq!(owner_problem(1000, 0o100600, 1000), None);
+        assert_eq!(
+            owner_problem(1001, 0o100600, 1000),
+            Some("must be owned by root or the runner's user")
+        );
+        assert_eq!(
+            owner_problem(0, 0o100664, 1000),
+            Some("must not be writable by group or others")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dump on a network, FUSE or stacking file system is refused (review
+    /// run 1, finding 3): by the opened file's `f_type`, and before any
+    /// lookup when the runner's mountinfo already names such a mount on
+    /// the way. A type that cannot be read is refused too.
+    #[test]
+    fn network_file_systems_are_refused() {
+        let dir = scratch("network");
+        let file = dir.join("dump");
+        fs::write(&file, pattern(5)).expect("write");
+        for (magic, what) in [
+            (0x6969, "NFS"),
+            (0xfe53_4d42, "SMB2/3"),
+            (0x6573_5546, "FUSE"),
+            (0x0102_1997, "9p"),
+            (0x00c3_6400, "Ceph"),
+        ] {
+            let e = open_with(&dump(file.clone(), 5), &[], |_| Ok(magic), || {})
+                .err()
+                .expect("refused");
+            assert!(
+                e.contains(&format!("is on {what} (f_type {magic:#x})")),
+                "{e}"
+            );
+        }
+        let e = open_with(
+            &dump(file.clone(), 5),
+            &[],
+            |_| Err(String::from("fstatfs failed")),
+            || {},
+        )
+        .err()
+        .expect("refused");
+        assert!(e.contains("fstatfs failed"), "{e}");
+        open_with(&dump(file.clone(), 5), &[], |_| Ok(0xef53), || {}).expect("ext4 passes");
+        // Named by mountinfo: refused before the path is looked at, so a
+        // missing file still reads as the mount.
+        let mounts = [Mount {
+            point: dir.as_os_str().as_bytes().to_vec(),
+            fs_type: String::from("nfs4"),
+            super_options: String::from("rw"),
+        }];
+        let e = open(&dump(dir.join("absent"), 5), &mounts)
+            .err()
+            .expect("refused");
+        assert!(e.contains("is NFS (nfs4)"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

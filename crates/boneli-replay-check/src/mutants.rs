@@ -3091,7 +3091,7 @@ enum DataBug {
     RemoveForgetsOnly,
     /// `load` writes its source into the sandbox's workspace, where
     /// `Sandbox::export`, the diff and the patch policy would see it
-    /// (#182, ADR-054).
+    /// (#182, ADR-056).
     LoadWritesWorkspace,
 }
 

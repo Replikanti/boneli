@@ -16,13 +16,13 @@ use crate::source::{DbName, DumpName};
 pub const MAX_PREFIX: usize = 16;
 
 /// The largest dump an operator can register: 1 GiB, 1,073,741,824 bytes,
-/// the size the acceptance loads into a pod and measures (ADR-054, D3;
+/// the size the acceptance loads into a pod and measures (ADR-056, D3;
 /// decided at #182 STOP 1). A larger dump was never carried, extracted and
 /// restored in a pod on the test hosts, so it is refused until the
 /// acceptance runs at the new size.
 pub const MAX_DUMP_BYTES: u64 = 1 << 30;
 
-/// How a registered dump is packed (ADR-054, D1).
+/// How a registered dump is packed (ADR-056, D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DumpFormat {
     /// A `pg_dump` custom-format archive (`pg_dump -Fc`).
@@ -33,7 +33,7 @@ pub enum DumpFormat {
 }
 
 /// A dump on the runner's host that the operator registered under a name
-/// (ADR-054, D1): the source `registered:<name>` loads it, and nothing
+/// (ADR-056, D1): the source `registered:<name>` loads it, and nothing
 /// else can name a host file. Every field is the operator's statement
 /// about the file, checked before and during the transport and in the pod
 /// before the restore; none of them is a secret.
@@ -52,7 +52,7 @@ pub struct RegisteredDump {
     pub format: DumpFormat,
     /// The bound on its transport into the pod, in milliseconds: the
     /// prepare and every append start within it, each cut to what is left
-    /// (ADR-054, D3). The restore runs under [`PostgresConfig::limits`].
+    /// (ADR-056, D3). The restore runs under [`PostgresConfig::limits`].
     pub transfer_ms: u64,
 }
 
@@ -79,9 +79,16 @@ pub struct PostgresConfig {
     pub prefix: String,
     /// The limits of each command.
     pub limits: Limits,
-    /// The dumps `registered:<name>` can load (ADR-054, D1); empty when
+    /// The dumps `registered:<name>` can load (ADR-056, D1); empty when
     /// the operator registered none.
     pub dumps: Vec<RegisteredDump>,
+    /// Loads a registered dump also where another local user could read
+    /// it while it is carried (ADR-056, D8): a dump crosses the host as
+    /// exec arguments, and a load is refused unless every procfs mount the
+    /// runner sees hides other users' processes (`hidepid`). Off by
+    /// default; what it lets through is reported by
+    /// [`PostgresData::overridden`](crate::PostgresData::overridden).
+    pub allow_dump_in_argv: bool,
 }
 
 impl fmt::Debug for PostgresConfig {
@@ -95,6 +102,7 @@ impl fmt::Debug for PostgresConfig {
             .field("prefix", &self.prefix)
             .field("limits", &self.limits)
             .field("dumps", &self.dumps)
+            .field("allow_dump_in_argv", &self.allow_dump_in_argv)
             .finish()
     }
 }
@@ -201,6 +209,26 @@ impl fmt::Display for ConfigProblem {
 
 impl std::error::Error for ConfigProblem {}
 
+/// A host requirement that does not hold and that a load let through
+/// under an override of the configuration, for the operator's log, beside
+/// `LinuxSandbox::overridden` (ADR-056, D8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Overridden {
+    /// [`PostgresConfig::allow_dump_in_argv`].
+    DumpInArgv {
+        /// Why another local user could read the dump while it is carried.
+        why: String,
+    },
+}
+
+impl fmt::Display for Overridden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Overridden::DumpInArgv { why } => write!(f, "allow_dump_in_argv: {why}"),
+        }
+    }
+}
+
 /// Whether `prefix` matches `[a-z][a-z0-9_]{0,15}`.
 fn prefix_ok(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
@@ -286,6 +314,7 @@ pub(crate) mod tests {
                 output_bytes: 1 << 20,
             },
             dumps: Vec::new(),
+            allow_dump_in_argv: false,
         }
     }
 

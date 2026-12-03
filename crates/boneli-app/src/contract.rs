@@ -4745,7 +4745,7 @@ pub mod data {
 
         /// The sandbox's workspace as the adapter's own test reads it: for
         /// Postgres, `Sandbox::export`; for an adapter without a sandbox,
-        /// what it would write there (ADR-054, D5).
+        /// what it would write there (ADR-056, D5).
         fn workspace(&self, adapter: &D, sandbox: &SandboxId) -> Result<Vec<u8>, String>;
     }
 
@@ -4979,7 +4979,7 @@ pub mod data {
         })
     }
 
-    /// A load never writes the sandbox's workspace (ADR-054, D5): the
+    /// A load never writes the sandbox's workspace (ADR-056, D5): the
     /// workspace is what `Sandbox::export` returns, `Git::diff` takes and
     /// the patch policy judges, so a seed or a dump written there would end
     /// up in the fix. The workspace read before the load must equal, byte

@@ -4,7 +4,7 @@
 //! adapter reads the file on the host with `copy_out` and writes it into
 //! the container's `/tmp` as base64 chunks, one exec argument each.
 //!
-//! A registered dump (ADR-054, D2) takes the same way: the adapter reads it
+//! A registered dump (ADR-056, D2) takes the same way: the adapter reads it
 //! from the runner's host file one chunk at a time instead of from
 //! `copy_out`, and the pod checks its exact size and its SHA-256 before the
 //! restore (D4).
@@ -52,7 +52,7 @@ macro_rules! size_check {
 }
 
 /// The digest check of a registered dump's restores, after the size check
-/// (ADR-054, D4): the file's SHA-256 from the image's `sha256sum` must
+/// (ADR-056, D4): the file's SHA-256 from the image's `sha256sum` must
 /// equal `$4`, the registered digest, or the file is removed and the
 /// restore never runs. `sha256sum < file` prints the digest, two blanks
 /// and `-` in GNU coreutils and in busybox; the digest is the text up to
@@ -137,7 +137,7 @@ pub(crate) const RESTORE_DUMP: &str = concat!(
     restore_end!()
 );
 
-/// A registered custom-format dump (ADR-054, D4): the size check, the
+/// A registered custom-format dump (ADR-056, D4): the size check, the
 /// digest check, then pg_restore as for `dump:`. `$1`: the file; `$2`:
 /// its registered size; `$3`: the database; `$4`: its registered SHA-256.
 pub(crate) const RESTORE_REGISTERED: &str = concat!(
@@ -149,7 +149,7 @@ pub(crate) const RESTORE_REGISTERED: &str = concat!(
     restore_end!()
 );
 
-/// A registered directory-format dump packed as a tar file (ADR-054, D1
+/// A registered directory-format dump packed as a tar file (ADR-056, D1
 /// and D4): the two checks, then the tar is extracted into `$1.d`
 /// (`-o`: the files get the extracting user as owner, in GNU tar and in
 /// busybox) and removed, then pg_restore reads the directory. `$1` and
@@ -521,6 +521,34 @@ exit \"$STUB_EXIT\"
                 }
             }
         }
+    }
+
+    /// `REMOVE`, the cleanup after a failed load, clears a directory
+    /// dump's extraction `$1.d` too, in a real shell: with the tar still
+    /// there and with only the extraction left (a kill during pg_restore,
+    /// after the script removed the tar), nested files included.
+    #[test]
+    fn remove_clears_the_extraction() {
+        let s = scratch("remove");
+        let file = s.0.join("seeds").join("k_s1");
+        let file_text = file.to_str().expect("UTF-8");
+        let extracted = s.0.join("seeds").join("k_s1.d");
+        for with_tar in [true, false] {
+            std::fs::create_dir_all(extracted.join("sub")).expect("extraction");
+            std::fs::write(extracted.join("toc.dat"), b"PGDMP toc").expect("toc");
+            std::fs::write(extracted.join("sub").join("3001.dat.gz"), b"rows").expect("data");
+            if with_tar {
+                std::fs::write(&file, b"tar bytes").expect("tar");
+            }
+            let out = script(&s.0, REMOVE, &[file_text], None, "0");
+            assert_eq!(out.status.code(), Some(0), "{with_tar}: {out:?}");
+            assert!(!file.exists(), "{with_tar}: the tar stayed");
+            assert!(!extracted.exists(), "{with_tar}: the extraction stayed");
+        }
+        let left: Vec<_> = std::fs::read_dir(s.0.join("seeds"))
+            .expect("seed dir")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

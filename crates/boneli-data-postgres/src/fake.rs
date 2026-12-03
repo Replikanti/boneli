@@ -5,7 +5,7 @@
 //! A seed file restored into a database becomes one row per non-empty
 //! line; nothing parses SQL beyond the adapter's own statements. A
 //! registered dump's restore checks its size and its SHA-256 first, as the
-//! scripts do, and does not parse the format (ADR-054, D4).
+//! scripts do, and does not parse the format (ADR-056, D4).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

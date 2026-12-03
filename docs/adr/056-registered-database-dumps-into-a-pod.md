@@ -1,7 +1,9 @@
-# ADR-054: Registered database dumps into a pod
+# ADR-056: Registered database dumps into a pod
 
 - Status: proposed
 - Date: 2026-12-03
+- Numbered 056 at QA: 054 and 055 are held by the open PRs #200 and #202,
+  which came first.
 
 Implements #182: an anonymized PostgreSQL dump the customer prepared
 (`docs/ARCHITECTURE.md`, data ladder step 2) reaches the pod's database
@@ -76,21 +78,72 @@ chunk size is ADR-048's for the same reason: Linux caps one argument at
 131,072 bytes with its NUL, and 98,301 bytes encode to 131,068
 characters. At most one chunk is in the runner's memory.
 
-The host file must pass, before any exec and before a name is issued:
+The host file must pass, before any exec and before a name is issued
+(`host_file::open`):
 
+- no mount at the path or above it, in the runner's
+  `/proc/self/mountinfo`, is of a refused type (below), so the lookup
+  never walks a network mount;
 - the path equals `fs::canonicalize` of it, compared as bytes (no symlink
   at it or above it, no `.` or `..`, no trailing `/`; the shim path's rule
   of ADR-050 D4);
-- `lstat` shows a regular file;
-- the open is `O_RDONLY | O_NONBLOCK` (0o4000 on x86_64 and aarch64), so a
-  FIFO swapped in after the `lstat` returns at once instead of blocking;
+- every directory above the file passes the store roots' ancestor rule
+  (`boneli_private_dir::check_ancestor_dirs`, ADR-021 D2, sshd's
+  `StrictModes`): owned by root or the runner, not writable by group or
+  others unless sticky. Whoever may rename an entry of an ancestor can
+  put a directory or a symlink of their own in its place after the
+  check, and then the open, the `lstat` and the `fstat` all see their
+  file (review run 1, finding 2: a group-writable `/srv/boneli/` let a
+  group member stream a runner-only file of the registered size into
+  the pod). The rule is ADR-050 D4's for the shim, for the same reason;
+- `lstat` shows a regular file owned by root or the runner and not
+  writable by group or others (the shim's owner and mode rule): another
+  user could rewrite it between two loads, which the digest would catch
+  only after the whole transport;
+- the open is `openat2` in the file's directory with `RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV` and
+  `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC`
+  (`boneli_sys::fs::open_beneath`, `Open::Read`, ADR-042 D5): a symlink
+  swapped in after the `lstat` fails the open (ELOOP) instead of being
+  followed, even to the very same inode, and a FIFO or a device returns
+  at once without reaching a driver's open; a file that is itself a mount
+  point is refused (EXDEV);
 - `fstat` of the open file shows the same device and inode, a regular
-  file, and exactly the registered size.
+  file, and exactly the registered size;
+- `fstatfs` of the open file (`boneli_sys::fs::file_system_type`) is not
+  of a refused type.
+
+**Refused file systems** (review run 1, finding 3). `transfer_ms` bounds
+only the start of each exec (D3); a host read that never returns blocks
+the load with no bound. A read waits without end on a file system served
+by something other than a local disk: a server (NFS 0x6969, SMB 0x517B,
+CIFS 0xFF534D42, SMB2/3 0xFE534D42, NCP 0x564C, 9p 0x01021997, Ceph
+0x00C36400, AFS 0x5346414F and kAFS 0x6B414653, Coda 0x73757245), a
+userspace daemon (FUSE 0x65735546, which fuseblk, virtiofs, sshfs,
+GlusterFS and every `fuse.<subtype>` report), or a lock manager over the
+network (the cluster file systems OCFS2 0x7461636F and GFS2 0x01161970).
+A stacking file system (overlayfs 0x794C7630, eCryptfs 0xF15F) reports
+its own type and hides its lower one, which may be any of those (ADR-049
+D7 needed a probe for exactly that), so it is refused too: a dump has no
+reason to sit on one. The values are uapi `linux/magic.h` and
+`linux/gfs2_ondisk.h`, checked against the dev host's headers; the
+mountinfo names are the kernel's file system type names. The `f_type`
+of the opened file decides; the mountinfo check comes first only so a
+lookup never waits on a hung mount before that. Outside the list a file
+system passes, so an out-of-tree network file system without a uapi
+magic (Lustre) is not refused; the operator guide asks for a local disk.
+Rejected: an allowlist of local types (ext4, xfs, btrfs, ...), which
+would refuse every local file system not listed (bcachefs, f2fs, ZFS,
+...) and needs a change for each; a timer around the reads, which needs
+a second thread per load and still leaves a thread stuck in an
+uninterruptible wait.
 
 While streaming, a read that ends early fails the load ("ended after N
 bytes"), and after the last chunk one more read must find the end ("grew
 past N bytes"). A file of the same size whose bytes changed is caught in
-the pod (D4). No new crate: std only, no `libc`.
+the pod (D4). No new crate, and no edge into `libc`: the adapter takes
+two support crates, `boneli-sys` for the two calls above and
+`boneli-private-dir` for the ancestor rule (D6).
 
 Decided at #182 STOP 1 against an exec-input extension of the `Sandbox`
 port and a read-only bind of the dump (Alternatives).
@@ -191,10 +244,13 @@ fails the clause (ADR-004, D2).
 
 ### D6. No egress
 
-The adapter's normal dependencies stay exactly `boneli-domain` and
-`boneli-app`, and none of its shipped source names a socket type or the
-HTTP crates (`no_network_path`); `boneli-https` is a dev-dependency for
-the tests' SHA-256 only. The transport has no upload step: the bytes go
+The adapter's normal dependencies are exactly `boneli-domain`,
+`boneli-app`, `boneli-sys` and `boneli-private-dir` (the last two for the
+host file, D2); none of its shipped source names a socket type or the
+HTTP crates, and it calls nothing of the two support crates but
+`fs::open_beneath`, `fs::file_system_type` and `check_ancestor_dirs`
+(`no_network_path` checks all three); `boneli-https` is a dev-dependency
+for the tests' SHA-256 only. The transport has no upload step: the bytes go
 from a host file into the pod through exec arguments. The pod has loopback
 only (ADR-042 D7): the acceptance reads `/proc/net/dev` in the database
 container (only `lo`), `/proc/net/route` (no route), and a connect to
@@ -274,6 +330,91 @@ host, rounded up to 1 minute), 5.6 times CI's slowest restore. The
 commands that make the dump keep a hang bound of their own; they are the
 test's setup, not the load.
 
+### D8. No registered load where other users can read the arguments
+
+Decided at #182 STOP 2, from review run 1's finding 1.
+
+**The risk.** The transport (D2) puts the dump on the runner's host as
+exec arguments: each of the 10,924 appends of a 1 GiB dump is a process
+`sh -c '<APPEND>' boneli-data <file> <131,068 base64 characters>` for
+3 to 90 ms (D7). A process's arguments are in `/proc/<pid>/cmdline`, mode
+0444, and the pod's processes are host processes in the runner's PID
+namespace: on a host whose procfs shows every process to every user (the
+default, and the dev host and both CI legs), any local user who polls
+`/proc/[0-9]*/cmdline`, or just `ps -eo args`, reads the anonymized
+customer data chunk by chunk, also when the operator keeps the dump file
+at mode 0600 (review run 1 found an argument of a process in a user and
+PID namespace from a host-side `grep` on the dev host). ADR-048 D3 never
+weighed it: its seeds are repository content, not secret.
+
+**The gate.** A `registered:` load is refused before any exec and before
+a name is issued (`check the host for the registered dump ...`) unless
+every procfs mount in the runner's `/proc/self/mountinfo` carries a
+`hidepid` that hides another user's process: `noaccess` (1),
+`invisible` (2) or `ptraceable` (4), by name (Linux 5.8 and newer) or by
+number (before). For all three, `has_pid_permissions` (fs/proc/base.c,
+read from the source, not run) lets a reader into `/proc/<pid>/` only if
+`ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` holds or, for 1 and 2, the
+reader is in the mount's `gid=` group; another uid may not trace the
+pod's processes (they belong to the runner's uid in a user namespace the
+runner owns), so `cmdline` stays closed to it. `noaccess` counts although
+it leaves the PID directories visible: their contents, `cmdline`
+included, are what it closes. `off` (0), no `hidepid` at all, an unknown
+value, no procfs mount, and a mountinfo that cannot be read or parsed
+refuse (fail closed). Every procfs mount counts, not only `/proc`: from
+5.8 each mount has its own options, and a second mount without `hidepid`
+shows the same processes. Which `/proc` is judged: the runner's view. The
+runner shares the host's PID and mount namespaces (ADR-042 D9, the
+preflight that `LinuxSandbox` runs before every pod); a runner outside
+them runs only under a preflight override that `LinuxSandbox::overridden`
+reports, and then the host's procfs is not the one this gate reads.
+
+**What `hidepid` leaves open,** stated, not checked:
+
+- root, and every process with `CAP_SYS_PTRACE`;
+- every process of the runner's own uid (same-uid tracing passes the
+  read check; Yama restricts attaching, not reading);
+- under `noaccess` and `invisible`, the members of the mount's `gid=`
+  group (gid 0, root's group, when the option is absent; read from the
+  source): an operator who sets `gid=` trusts that group like root;
+- **audit logging of `execve`** (a common CIS/STIG rule, `-S execve`):
+  the kernel logs every argument of every exec into the audit trail
+  whatever `hidepid` says, so one 1 GiB load writes about 1.43 GB of
+  base64 into it (derived, not measured: 10,923 x 131,068 + 4 =
+  1,431,655,768 characters, before record headers), and a run, which
+  loads at least two pods (agent and verify), about 2.9 GB, into the
+  audit log and whatever it ships to. The gate cannot see audit rules
+  (reading them needs `CAP_AUDIT_CONTROL`); the operator guide says so.
+
+**The override.** `PostgresConfig::allow_dump_in_argv`, off by default,
+lets a refused load through, named like the sandbox's host overrides
+(`allow_ext4_fast_commit`, ADR-049). What it let through is reported by
+`PostgresData::overridden()` (`Overridden::DumpInArgv`, shown as
+`allow_dump_in_argv: <why>`), the last registered load's verdict, for the
+composition root (#13) to log next to `LinuxSandbox::overridden()`. The
+acceptance sets it: the CI runners mount `/proc` without `hidepid`, and
+their test data is not secret.
+
+**The durable fix** is an exec input in the `Sandbox` port (Alternatives;
+the trigger in Consequences has fired), so the dump reaches the pod
+through a pipe and never through arguments; #13, which wires the adapter
+into runs, weighs it. With it, this gate and its override go.
+
+Rejected: loading without a gate and stating the risk only, which puts
+customer data in reach of every local user on a default host; refusing
+`registered:` until the exec input exists, which blocks #182's use on
+hosts that do hide processes; detecting audit rules, which an
+unprivileged runner cannot read.
+
+**Tests.** `hidepid_values_decide_the_gate` (every value, a second procfs
+mount, no procfs), `registered_load_needs_hidden_processes` (four
+refusals with nothing run and no name issued, each let through by the
+override and reported, the report cleared by a load on a hidden host,
+workspace and database sources not gated), and
+`registered_gate_reads_the_real_host`; hand-applied mutants that drop the
+gate, ignore or do not report the override, accept `off`, stop after the
+first procfs mount or pass a host without procfs each fail one of them.
+
 ## Consequences
 
 - A customer's dump reaches the pod without touching the workspace, the
@@ -292,6 +433,11 @@ test's setup, not the load.
   against 20 s on the dev host), so the trigger has fired: #13, which
   wires the adapter into runs, weighs the lever against its cost (about
   three PRs on the always-review list) with D7's table as the input.
+- **Host requirements** (D2, D8): a registered dump loads only from a
+  local file system, under directories no other user can rename, on a
+  host whose procfs hides other users' processes, unless the operator
+  sets `allow_dump_in_argv`; on a host that audits `execve`, every load
+  writes the dump's base64 into the audit log whatever the gate says.
 - **Pod memory.** A `DirectoryTar` dump needs twice its size in `tmp`
   during the extraction, on top of the snapshot, copies and WAL (D3).
 - **Per-exec leaks.** 10,924 execs per GiB amplify any leak in the sandbox
@@ -311,7 +457,8 @@ test's setup, not the load.
   the in-pod copy, 0.5 to 0.7 s per GiB (D7). It needs a writer
   arm in `boneli-sys`' output loop with a SIGPIPE/EPIPE path, changes the
   port, its contract and both adapters, all on the always-review list,
-  about three PRs. The trigger above says when it pays.
+  about three PRs. The trigger above says when it pays; it also ends
+  D8's exposure of the dump in host process arguments.
 - **A read-only bind of the dump into the database container.** No
   transport and no tmpfs copy of the tar, and directory dumps natively;
   but a new kind of host bind into a pod, on the security boundary, and a

@@ -461,7 +461,7 @@ refusals (`postgres_data_forms_and_sessions`), noisy seeds and late
 kills (`postgres_data_noise_and_late_kills`), late kills under a
 misconfigured prefix or session name (`postgres_data_misconfiguration`,
 ADR-052), and a registered dump of 1 GiB carried from the runner's disk
-into a pod (`postgres_data_registered_dump_at_size`, ADR-054), which
+into a pod (`postgres_data_registered_dump_at_size`, ADR-056), which
 prints the transport, restore and copy times and takes about 4.5 minutes
 on the dev host; the contract and forms tests load registered dumps too.
 It needs the network and a
