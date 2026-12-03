@@ -23,9 +23,18 @@ pub struct ReplicaScript {
     /// The egress allowlist; with none, `prepare` takes no broker.
     pub egress: Vec<String>,
     /// The baseline's suite runs, as their reports would hold them. A
-    /// single test is served from these cases.
+    /// single test is served from these cases. Their `quarantined` counts
+    /// are ignored: `test` computes them from [`ReplicaScript::quarantine`].
     pub suites: Vec<SuiteRun>,
+    /// The quarantined cases, by file and full name.
+    pub quarantine: Vec<(String, String)>,
+    /// The suites whose command writes no report: a baseline over one of
+    /// them, and a single test one of them runs, is `NoReport`.
+    pub no_report: Vec<String>,
 }
+
+/// The exit code `MemoryReplica`'s suites use for failed tests.
+pub const MEMORY_FAILURE_EXIT: i32 = 1;
 
 #[derive(Debug)]
 struct Pod {
@@ -59,10 +68,14 @@ impl State {
 /// [`ReplicaScript`]; any other configuration is refused with `Config`.
 /// Nothing runs: `prepare` and `open` count the pods they would create,
 /// a run's data is a URL naming its own copy (`memory://pod-<n>/copy-<m>`),
-/// and `test` serves the script's suites. The baseline is green when every
-/// suite exited 0, no case failed or errored and at least `min_passed`
-/// cases passed; a single test is green when it has cases and every one
-/// passed.
+/// and `test` serves the script's suites. The baseline is `NoReport` when a
+/// suite writes no report; otherwise it is green when every suite has a
+/// case and either exited 0 with no failed or errored case or exited with
+/// [`MEMORY_FAILURE_EXIT`] with every such case quarantined, and at least
+/// `min_passed` cases passed. Every run reports how many of its failed or
+/// errored cases are quarantined. A single test is `NoReport` when its
+/// suite writes no report, and green when it has cases and every one
+/// passed; quarantine does not apply to it.
 #[derive(Debug, Default)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
@@ -139,6 +152,12 @@ impl MemoryReplica {
 
 fn is_failure(case: &TestCase) -> bool {
     matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+}
+
+fn no_report(suite: &str) -> ReplicaError {
+    ReplicaError::NoReport {
+        detail: format!("suite {suite:?} exited 0 and wrote no report"),
+    }
 }
 
 impl Replica for MemoryReplica {
@@ -226,12 +245,42 @@ impl Replica for MemoryReplica {
         match selection {
             Selection::Baseline => {
                 self.data_for(&mut state, pod, run)?;
-                let runs = script.suites.clone();
+                if let Some(silent) = script
+                    .suites
+                    .iter()
+                    .find(|s| script.no_report.contains(&s.suite))
+                {
+                    return Err(no_report(&silent.suite));
+                }
+                let quarantined = |case: &TestCase| {
+                    script
+                        .quarantine
+                        .iter()
+                        .any(|(file, name)| *file == case.file && *name == case.name)
+                };
+                let mut runs = script.suites.clone();
+                for run in &mut runs {
+                    let n = run
+                        .cases
+                        .iter()
+                        .filter(|c| is_failure(c) && quarantined(c))
+                        .count();
+                    run.quarantined = u64::try_from(n).unwrap_or(u64::MAX);
+                }
                 let report = TestReport { runs, green: false };
-                let clean = report.runs.iter().all(|run| {
-                    run.status == ExitStatus::Code(0) && !run.cases.iter().any(is_failure)
+                let ok = report.runs.iter().all(|run| {
+                    let failures: Vec<&TestCase> =
+                        run.cases.iter().filter(|c| is_failure(c)).collect();
+                    !run.cases.is_empty()
+                        && match run.status {
+                            ExitStatus::Code(0) => failures.is_empty(),
+                            ExitStatus::Code(MEMORY_FAILURE_EXIT) => {
+                                !failures.is_empty() && failures.iter().all(|c| quarantined(c))
+                            }
+                            _ => false,
+                        }
                 });
-                let green = clean && report.count(CaseOutcome::Passed) >= script.min_passed;
+                let green = ok && report.count(CaseOutcome::Passed) >= script.min_passed;
                 Ok(TestReport { green, ..report })
             }
             Selection::Single { file, name } => {
@@ -250,6 +299,9 @@ impl Replica for MemoryReplica {
                     });
                 };
                 self.data_for(&mut state, pod, run)?;
+                if script.no_report.contains(&suite) {
+                    return Err(no_report(&suite));
+                }
                 let green = cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
                 let status = ExitStatus::Code(if green { 0 } else { 1 });
                 Ok(TestReport {
@@ -257,6 +309,7 @@ impl Replica for MemoryReplica {
                         suite,
                         status,
                         cases,
+                        quarantined: 0,
                         refusals: Refusals::none(),
                     }],
                     green,

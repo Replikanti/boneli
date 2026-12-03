@@ -116,8 +116,8 @@ environment = { TZ = "UTC", DATABASE_URL = "{database_url}" }"#;
 const TIMEZONE_SUITE: &str = r#"[[tests.suite]]
 name = "timezone"
 suffixes = [".timezone.test.ts"]
-baseline = ["/workspace/node_modules/.bin/vitest", "run", "--outputFile.junit={junit}"]
-single = ["/workspace/node_modules/.bin/vitest", "run", "{test_file}", "-t", "{test_name_pattern}"]
+baseline = ["/workspace/node_modules/.bin/vitest", "run", "--reporter=junit", "--outputFile.junit={junit}"]
+single = ["/workspace/node_modules/.bin/vitest", "run", "{test_file}", "-t", "{test_name_pattern}", "--reporter=junit", "--outputFile.junit={junit}"]
 wall_ms = 600000
 output_bytes = 8388608
 environment = { TZ = "America/Los_Angeles" }
@@ -855,15 +855,91 @@ fn single_test_picks_first_matching_suite() {
     assert_eq!(pick("src/a.timezone.test.ts").as_deref(), Ok("timezone"));
     assert_eq!(pick("src/a.test.ts").as_deref(), Ok("unit"));
     assert_eq!(pick("src/a.test.tsx").as_deref(), Ok("unit"));
-    // In the other order, the unit suite takes it first.
-    let reversed = accepted(&format!("{VALID}\n\n{}", TIMEZONE_SUITE.trim_end())).tests;
-    let file = RelativePath::parse("src/a.timezone.test.ts").expect("valid");
-    assert_eq!(
-        single_test(&reversed, &file, "x")
-            .map(|(s, _)| s.name.clone())
-            .as_deref(),
-        Ok("unit")
+}
+
+/// An earlier suite whose suffix a later suite's suffix ends with would
+/// take every file of the later one, so its tests would run under the
+/// wrong command and variables: refused, naming both suites. The other
+/// order loads (review of #13 part 2, finding 5).
+#[test]
+fn earlier_suffix_must_not_shadow_a_later_suite() {
+    // `.test.ts` (unit) before `.timezone.test.ts` (timezone): refused.
+    let shadowed = format!("{VALID}\n\n{}", TIMEZONE_SUITE.trim_end());
+    let detail = refused_at(&shadowed, "tests.suite[1].suffixes[0]");
+    assert!(
+        detail.contains("\"timezone\"") && detail.contains("\"unit\""),
+        "{detail}"
     );
+    assert!(detail.contains("\".test.ts\""), "{detail}");
+    // The longer suffix first: both suites are reachable.
+    let tests = two_suites().tests;
+    assert_eq!(tests.suites[0].name, "timezone");
+    // The same suffix in two suites, and a later suffix equal to the end
+    // of one of several earlier ones.
+    let same = format!(
+        "{VALID}\n\n{}",
+        TIMEZONE_SUITE
+            .trim_end()
+            .replace("[\".timezone.test.ts\"]", "[\".spec.ts\", \".test.tsx\"]")
+    );
+    let detail = refused_at(&same, "tests.suite[1].suffixes[1]");
+    assert!(detail.contains("\".test.tsx\""), "{detail}");
+    // A later suffix that only shares a tail with an earlier one, without
+    // ending with it, loads.
+    let apart = format!(
+        "{VALID}\n\n{}",
+        TIMEZONE_SUITE
+            .trim_end()
+            .replace("[\".timezone.test.ts\"]", "[\".test.mts\"]")
+    );
+    assert_eq!(accepted(&apart).tests.suites.len(), 2);
+}
+
+/// Every suite reads the one report at `tests.junit`, so each command must
+/// be told to write it; a suite that is not would be judged on a report an
+/// earlier suite or run left (review of #13 part 2, finding 1).
+#[test]
+fn suite_commands_must_carry_junit() {
+    let baseline_args = "\"run\", \"--reporter=junit\", \"--outputFile.junit={junit}\"]";
+    let single_args =
+        "\"-t\", \"{test_name_pattern}\", \"--reporter=junit\", \"--outputFile.junit={junit}\"]";
+    let detail = refused_at(
+        &valid_with(baseline_args, "\"run\", \"--reporter=junit\"]"),
+        "tests.suite[0].baseline",
+    );
+    assert!(detail.contains("{junit}"), "{detail}");
+    refused_at(
+        &valid_with(single_args, "\"-t\", \"{test_name_pattern}\"]"),
+        "tests.suite[0].single",
+    );
+    // `{{junit}}` is a literal, not the placeholder.
+    refused_at(
+        &valid_with(baseline_args, "\"run\", \"--outputFile.junit={{junit}}\"]"),
+        "tests.suite[0].baseline",
+    );
+    // In a later suite too.
+    refused_at(
+        &valid_with(
+            "[[tests.suite]]",
+            &format!(
+                "{}[[tests.suite]]",
+                TIMEZONE_SUITE.replace(
+                    ", \"--reporter=junit\", \"--outputFile.junit={junit}\"]",
+                    "]"
+                )
+            ),
+        ),
+        "tests.suite[0].baseline",
+    );
+    // A variable of the suite tells both commands.
+    let by_env = valid_with(baseline_args, "\"run\"]");
+    let by_env = edit(&by_env, single_args, "\"-t\", \"{test_name_pattern}\"]");
+    let by_env = edit(
+        &by_env,
+        "TZ = \"UTC\",",
+        "TZ = \"UTC\", VITEST_JUNIT_OUTPUT = \"{junit}\",",
+    );
+    accepted(&by_env);
 }
 
 #[test]
@@ -1095,6 +1171,8 @@ fn quarantined_failure_with_exit_1_is_green() {
     .expect("judged");
     assert!(got.green);
     assert_eq!(got.count(CaseOutcome::Failed), 1);
+    // The run says it is green through quarantine.
+    assert_eq!(got.runs[0].quarantined, 1);
     // An errored quarantined case counts the same.
     cases.pop();
     cases.push(flaky(CaseOutcome::Errored));
@@ -1107,17 +1185,97 @@ fn quarantined_failure_with_exit_1_is_green() {
         .expect("judged")
         .green
     );
-    // One failure outside the quarantine is not green.
+    // One failure outside the quarantine is not green, and only the
+    // quarantined one is counted.
     cases.push(tc("src/a.test.ts", "case 0", CaseOutcome::Failed));
-    assert!(
-        !baseline(
+    let got = baseline(
+        &tests,
+        Arch::Arm64,
+        vec![output("unit", ExitStatus::Code(1), Some(&cases))],
+    )
+    .expect("judged");
+    assert!(!got.green);
+    assert_eq!(got.runs[0].quarantined, 1);
+    // A clean run counts none, and neither does a quarantined case that
+    // passed.
+    let mut clean = passing(100);
+    clean.push(flaky(CaseOutcome::Passed));
+    let got = baseline(
+        &tests,
+        Arch::Arm64,
+        vec![output("unit", ExitStatus::Code(0), Some(&clean))],
+    )
+    .expect("judged");
+    assert!(got.green);
+    assert_eq!(got.runs[0].quarantined, 0);
+    // On another architecture the entry does not apply, so nothing counts.
+    let mut other = passing(100);
+    other.push(flaky(CaseOutcome::Failed));
+    let got = baseline(
+        &tests,
+        Arch::Amd64,
+        vec![output("unit", ExitStatus::Code(1), Some(&other))],
+    )
+    .expect("judged");
+    assert!(!got.green);
+    assert_eq!(got.runs[0].quarantined, 0);
+}
+
+/// Quarantine cannot hide a failure the report itself counts outside its
+/// cases: a suite whose `failures` and `errors` exceed its failed and
+/// errored cases is `NoReport`, not green (review of #13 part 2, finding
+/// 2). Whether vitest and Node count such failures is measured in parts 3
+/// and 4 (ADR-058, D7).
+#[test]
+fn quarantine_does_not_hide_a_counted_failure_outside_the_cases() {
+    let tests = tests_with_min(100);
+    let mut cases = passing(100);
+    cases.push(flaky(CaseOutcome::Failed));
+    let honest = write_vitest_shape(&cases);
+    let got = baseline(
+        &tests,
+        Arch::Arm64,
+        vec![SuiteOutput {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(1),
+            report: Some(honest.clone().into_bytes()),
+            refusals: Refusals::none(),
+        }],
+    )
+    .expect("judged");
+    assert!(got.green && got.runs[0].quarantined == 1);
+    // The root counts one error more than its cases hold.
+    let more = honest.replacen("errors=\"0\"", "errors=\"1\"", 1);
+    assert_ne!(more, honest);
+    for status in [ExitStatus::Code(1), ExitStatus::Code(0)] {
+        let got = baseline(
             &tests,
             Arch::Arm64,
-            vec![output("unit", ExitStatus::Code(1), Some(&cases))]
-        )
-        .expect("judged")
-        .green
-    );
+            vec![SuiteOutput {
+                suite: String::from("unit"),
+                status,
+                report: Some(more.clone().into_bytes()),
+                refusals: Refusals::none(),
+            }],
+        );
+        assert!(
+            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("outside every case")),
+            "{status:?}: {got:?}"
+        );
+    }
+    // A signal leaves it unread and not green.
+    let got = baseline(
+        &tests,
+        Arch::Arm64,
+        vec![SuiteOutput {
+            suite: String::from("unit"),
+            status: ExitStatus::Signal(9),
+            report: Some(more.into_bytes()),
+            refusals: Refusals::none(),
+        }],
+    )
+    .expect("judged");
+    assert!(!got.green && got.runs[0].cases.is_empty());
 }
 
 #[test]
@@ -1285,17 +1443,52 @@ fn baseline_needs_every_suite_in_order() {
         ],
     );
     assert!(matches!(got, Err(ReplicaError::Failed { .. })), "{got:?}");
+    let zone = [tc("src/a.timezone.test.ts", "dst", CaseOutcome::Passed)];
     let got = baseline(
         &config.tests,
         Arch::Amd64,
         vec![
-            output("timezone", ExitStatus::Code(0), Some(&[])),
+            output("timezone", ExitStatus::Code(0), Some(&zone)),
             output("unit", ExitStatus::Code(0), Some(&cases)),
         ],
     )
     .expect("judged");
     assert!(got.green);
     assert_eq!(got.runs.len(), 2);
+}
+
+/// A baseline suite that exits 0 with no case ran nothing: not green,
+/// though the other suites reach `min_passed` on their own (review of #13
+/// part 2, finding 4).
+#[test]
+fn empty_suite_is_never_green() {
+    let config = two_suites();
+    let cases = passing(100);
+    let zone = [tc("src/a.timezone.test.ts", "dst", CaseOutcome::Passed)];
+    for (name, timezone) in [("empty", &[][..]), ("one case", &zone[..])] {
+        let got = baseline(
+            &config.tests,
+            Arch::Amd64,
+            vec![
+                output("timezone", ExitStatus::Code(0), Some(timezone)),
+                output("unit", ExitStatus::Code(0), Some(&cases)),
+            ],
+        )
+        .expect("judged");
+        assert_eq!(got.green, name == "one case", "{name}: {got:?}");
+        assert_eq!(
+            got.count(CaseOutcome::Passed),
+            100 + u64::from(name == "one case")
+        );
+    }
+    // A single suite with no case is not green either.
+    let got = baseline(
+        &tests_with_min(50),
+        Arch::Amd64,
+        vec![output("unit", ExitStatus::Code(0), Some(&[]))],
+    )
+    .expect("judged");
+    assert!(!got.green);
 }
 
 fn limits_run(field: &str, value: &str) -> String {

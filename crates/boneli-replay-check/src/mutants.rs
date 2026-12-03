@@ -3243,6 +3243,10 @@ enum ReplicaBug {
     PrepareUnchecked,
     /// `prepare` creates its pod before it checks, then refuses.
     PodBeforeCheck,
+    /// `egress` of a refused configuration is an empty list.
+    EgressEmptyForRefused,
+    /// `egress` drops the last declared host.
+    EgressDropsHost,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -3251,6 +3255,12 @@ enum ReplicaBug {
     EmptyIsGreen,
     /// The baseline's verdict ignores its minimum of passing cases.
     IgnoresMinPassed,
+    /// A suite that wrote no report is judged on a report left before it.
+    JudgesStaleReport,
+    /// Every run reports 0 quarantined cases.
+    HidesQuarantine,
+    /// `open` turns a `Prepare` pod into an `Agent` pod.
+    PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
     VerifyKeepsBroker,
     /// `close` does nothing.
@@ -3274,7 +3284,14 @@ impl Replica for ReplicaMutant {
     }
 
     fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
-        self.inner.egress(config)
+        match (self.bug, self.inner.egress(config)) {
+            (ReplicaBug::EgressEmptyForRefused, Err(ReplicaError::Config { .. })) => Ok(Vec::new()),
+            (ReplicaBug::EgressDropsHost, Ok(mut hosts)) => {
+                hosts.pop();
+                Ok(hosts)
+            }
+            (_, got) => got,
+        }
     }
 
     fn prepare(
@@ -3305,7 +3322,8 @@ impl Replica for ReplicaMutant {
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
         match (self.bug, phase) {
-            (ReplicaBug::VerifyKeepsBroker, Phase::Verify) => {
+            (ReplicaBug::VerifyKeepsBroker, Phase::Verify)
+            | (ReplicaBug::PrepareAsAgent, Phase::Prepare) => {
                 self.inner.open(prepared, Phase::Agent, workspace, brokers)
             }
             _ => self.inner.open(prepared, phase, workspace, brokers),
@@ -3346,6 +3364,16 @@ impl Replica for ReplicaMutant {
                         })
                 });
                 Ok(TestReport { green, ..report })
+            }
+            (ReplicaBug::JudgesStaleReport, Err(ReplicaError::NoReport { .. })) => Ok(TestReport {
+                runs: Vec::new(),
+                green: true,
+            }),
+            (ReplicaBug::HidesQuarantine, Ok(mut report)) => {
+                for run in &mut report.runs {
+                    run.quarantined = 0;
+                }
+                Ok(report)
             }
             (_, got) => got,
         }
@@ -3388,25 +3416,65 @@ fn replica_case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
     }
 }
 
+fn replica_suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteRun {
+    SuiteRun {
+        suite: String::from(name),
+        status,
+        cases,
+        quarantined: 0,
+        refusals: Refusals::none(),
+    }
+}
+
 /// A baseline of three passing cases and one skipped one, two live copies
-/// and one egress host.
+/// and two egress hosts.
 fn replica_script(min_passed: u64) -> ReplicaScript {
     ReplicaScript {
         min_passed,
         max_live_copies: 2,
-        egress: vec![String::from("registry.npmjs.org:443")],
-        suites: vec![SuiteRun {
-            suite: String::from("unit"),
-            status: ExitStatus::Code(0),
-            cases: vec![
+        egress: vec![
+            String::from("registry.npmjs.org:443"),
+            String::from("binaries.prisma.sh:443"),
+        ],
+        suites: vec![replica_suite(
+            "unit",
+            ExitStatus::Code(0),
+            vec![
                 replica_case("src/a.test.ts", "adds", CaseOutcome::Passed),
                 replica_case("src/a.test.ts", "subtracts", CaseOutcome::Passed),
                 replica_case("src/b.test.ts", "b > nested", CaseOutcome::Passed),
                 replica_case("src/b.test.ts", "todo", CaseOutcome::Skipped),
             ],
-            refusals: Refusals::none(),
-        }],
+        )],
+        quarantine: Vec::new(),
+        no_report: Vec::new(),
     }
+}
+
+/// The unit suite, then a suite that exits 0 and writes no report.
+fn replica_silent_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites.push(replica_suite(
+        "silent",
+        ExitStatus::Code(0),
+        vec![replica_case("src/s.test.ts", "quiet", CaseOutcome::Passed)],
+    ));
+    s.no_report = vec![String::from("silent")];
+    s
+}
+
+/// The unit suite with one quarantined failure, exiting with the failure
+/// code.
+fn replica_quarantined_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites[0].status = ExitStatus::Code(1);
+    s.suites[0].cases.push(replica_case(
+        "src/flaky.test.ts",
+        "flaky",
+        CaseOutcome::Failed,
+    ));
+    s.quarantine = vec![(String::from("src/flaky.test.ts"), String::from("flaky"))];
+    s
 }
 
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
@@ -3430,6 +3498,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             inner: MemoryReplica::new(vec![
                 (b"replica".to_vec(), replica_script(3)),
                 (b"replica-above".to_vec(), replica_script(4)),
+                (b"replica-silent".to_vec(), replica_silent_script()),
+                (
+                    b"replica-quarantined".to_vec(),
+                    replica_quarantined_script(),
+                ),
             ]),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
@@ -3437,6 +3510,16 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         config: replica_config(b"replica"),
         refused: replica_config(b"format = 2"),
         above: replica_config(b"replica-above"),
+        egress_hosts: vec![
+            String::from("registry.npmjs.org:443"),
+            String::from("binaries.prisma.sh:443"),
+        ],
+        silent: replica_config(b"replica-silent"),
+        silent_single: Selection::Single {
+            file: path("src/s.test.ts"),
+            name: String::from("quiet"),
+        },
+        quarantined: replica_config(b"replica-quarantined"),
         min_passed: 3,
         max_live_copies: 2,
         workspace: WorkspaceBytes::new(b"workspace".to_vec()),
@@ -3695,6 +3778,11 @@ pub fn mutants() -> Vec<Mutant> {
         data("removed-copy-dropped", DataBug::RemoveForgetsOnly),
         data("load-leaves-workspace", DataBug::LoadWritesWorkspace),
         replica("check-agrees-with-prepare", ReplicaBug::PrepareUnchecked),
+        replica(
+            "egress-of-refused-is-config",
+            ReplicaBug::EgressEmptyForRefused,
+        ),
+        replica("egress-is-declared-hosts", ReplicaBug::EgressDropsHost),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
         replica("empty-selection-is-never-green", ReplicaBug::EmptyIsGreen),
@@ -3702,6 +3790,9 @@ pub fn mutants() -> Vec<Mutant> {
             "baseline-green-needs-min-passed",
             ReplicaBug::IgnoresMinPassed,
         ),
+        replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
+        replica("quarantine-is-reported", ReplicaBug::HidesQuarantine),
+        replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
         replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),
         replica("release-while-open-fails", ReplicaBug::ReleasesOpen),

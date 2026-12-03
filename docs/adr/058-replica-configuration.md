@@ -78,30 +78,44 @@ in the format: the format refuses GitHub in prepare on purpose (D3).
   with the egress broker, seal, destroy the pod.
 - `open(&PreparedId, Phase, &WorkspaceBytes, Vec<Broker>) -> ReplicaPodId`:
   a pod with the sealed layers, the services healthy, the setup run and
-  the data template built. `Phase::Prepare` is refused (it belongs to
-  `prepare`), and so is a `Verify` pod with any broker.
+  the data template built. `Phase::Prepare` is refused with `Config` and
+  no pod is created (that phase belongs to `prepare`, the one with the
+  egress broker), and so is a `Verify` pod with any broker.
 - `run_data(&pod, &RunId) -> RunData`: the run's own copy of the data,
   created on its first use and the same on every later one, refused past
   `max_live_copies` live copies.
 - `test(&pod, &RunId, &Selection) -> TestReport`: the baseline (every
-  suite) or one test by file and full name.
+  suite) or one test by file and full name. A suite command that writes
+  no report is `NoReport` under the judged exits (D7), never judged on a
+  report an earlier suite or run left at the same path.
 - `sandbox(&pod) -> SandboxId`, `close(&pod)`, `release(&PreparedId)`;
   releasing a layer while a pod uses it fails.
 - `TestReport { runs: Vec<SuiteRun>, green }`, a `SuiteRun` per suite with
   its exit status, its cases (`file`, `name`, `CaseOutcome::{Passed,
-  Failed, Errored, Skipped}`) and its sandbox refusals. Mapping
-  `CaseOutcome` to the domain's `TestStatus` is #17's job.
+  Failed, Errored, Skipped}`), `quarantined` (how many of its failed or
+  errored cases are quarantined on the runner's architecture; 0 for a
+  single test) and its sandbox refusals. A green baseline with a run
+  whose `quarantined` is above 0 is green only through quarantine, and a
+  caller can tell it from a clean one (D5). Mapping `CaseOutcome` to the
+  domain's `TestStatus` is #17's job.
 - `ReplicaError::{Config, Prepare, Unhealthy, Setup, Data, NoReport,
   Selection, UnknownPrepared, UnknownPod, Failed}`, every detail not
   blank.
 
-`contract::replica` holds 8 clauses, each failed by a mutant in
+`contract::replica` holds 13 clauses, each failed by a mutant in
 `boneli-replay-check` (ADR-004): `check-agrees-with-prepare`,
+`egress-of-refused-is-config` (an error, never an empty list),
+`egress-is-declared-hosts` (exactly the declared hosts),
 `run-data-is-per-run`, `live-copies-are-bounded`,
 `empty-selection-is-never-green`, `baseline-green-needs-min-passed`,
+`missing-report-is-no-report` (a suite that writes no report, after an
+earlier suite and an earlier run wrote one at the same path),
+`quarantine-is-reported` (a baseline green through quarantine counts
+every such case in `quarantined`), `open-refuses-prepare-phase`,
 `verify-pod-takes-no-broker`, `closed-pod-is-unknown`,
-`release-while-open-fails`. `MemoryReplica` in `boneli-memory` passes them
-with scripted reports.
+`release-while-open-fails`. Over all ports the counts go from 94 clauses
+and 111 mutant cases to 99 and 116 (`mutant_table_covers_every_clause`).
+`MemoryReplica` in `boneli-memory` passes them with scripted reports.
 
 ### D2. The adapter crate and the format
 
@@ -189,7 +203,12 @@ grammar before any list is consulted.
   `{database_url}` in a suite's commands and variables; `{test_file}` and
   `{test_name_pattern}` in `single` only, each exactly once and as a whole
   argument, so no value an agent chooses is spliced into another option.
-  `{database_url}` without `[data]` is refused.
+  `{database_url}` without `[data]` is refused. A suite's `baseline` and
+  its `single` must each carry `{junit}`, in an argument or in a value of
+  the suite's `environment`: every suite reads the one report at
+  `tests.junit`, and a command that is not told to write there would be
+  judged on what an earlier suite or run left (see D7 for the adapter's
+  half of that rule).
 - **The test name pattern** is `^` + the name + `$` with every one of
   `\^$.|?*+()[]{}` escaped; an empty name or one with NUL, line feed or
   carriage return is refused (`Selection`). A test file that starts with
@@ -210,7 +229,9 @@ current architecture that matches no case of a run whose reports were all
 read is stale and refused (`Config`), so the list shrinks when a case is
 fixed or renamed. A case enters the list only on evidence (it failed in at
 least 1 of 3 runs at the pinned commit, #13's plan); quarantine never
-applies to a single test selected by name.
+applies to a single test selected by name. Every suite run of a baseline
+reports how many of its failed or errored cases the quarantine excused
+(`SuiteRun::quarantined`, D1); the limit this leaves is in D7.
 
 ### D6. The JUnit reader
 
@@ -231,7 +252,18 @@ it cannot read whole is an error, never a partial list.
   `<testcase>` stands in a suite or directly in `<testsuites>`;
   `<properties>`/`<property>`, `<system-out>`/`<system-err>`; a
   `<testcase>` holds `<failure>`, `<error>`, `<skipped>`, output and
-  properties. Unknown attributes are ignored.
+  properties. Unknown attributes are ignored, except a suite's counts:
+- `failures` and `errors` on `<testsuites>` or `<testsuite>`, where the
+  element carries either: decimal digits only (at most 20, the digits of
+  the largest `u64`), and their sum must not exceed the failed and errored
+  cases read beneath that element. A larger sum says the reporter saw a
+  failure or an error outside every case the report holds, so the report
+  is not whole and is refused; with exit 0 or `failure_exit` that is
+  `NoReport` (D7). The two are compared as one sum because a reporter may
+  file an errored case under `failures`. A smaller sum hides nothing and
+  passes. `tests` is not read: a difference there shows a case missing,
+  not a failure, and how the reporters count nested suites in it is not
+  measured yet.
 - A case's outcome: `<failure>` → Failed, else `<error>` → Errored, else
   `<skipped>` → Skipped, else Passed. Duplicate cases (`test.each`) are
   all kept and all counted.
@@ -260,25 +292,63 @@ and name) turns a wrong assumption into `Selection`, not a false green.
 ### D7. The green rule
 
 - **Baseline**: green only when every suite ran in the configured order,
-  every report was read whole, every suite exited 0 with no failed or
-  errored case or exited with `failure_exit` with every failed or errored
-  case quarantined on this architecture, and at least `min_passed` cases
-  passed over all suites. Skipped cases count as nothing.
+  every report was read whole, every suite exited 0 with at least one
+  case and no failed or errored case or exited with `failure_exit` with
+  every failed or errored case quarantined on this architecture, and at
+  least `min_passed` cases passed over all suites. Skipped cases count as nothing.
   - An exit 0 or `failure_exit` without a readable report is `NoReport`.
   - `failure_exit` with no failed or errored case contradicts the report:
     `NoReport` ("disagree"), never a pass.
   - Any other exit (another code, a signal, the wall limit) is never
     green; its report is read if it can be, for the record.
+- **An empty suite**: a suite that exits 0 with no case in its report is
+  not green, though the other suites reach `min_passed` on their own.
+  `min_passed` is one total over all suites, so without this rule a whole
+  suite could stop running without the baseline noticing. (A suite whose
+  cases are all skipped is not covered by this rule.)
+- **The report path, a rule for the pod adapter of part 3**: before every
+  suite command, baseline and single alike, the adapter removes the file
+  at `tests.junit` (a file that is not there is no error), and a report
+  that is missing after the command is `NoReport` under exit 0 or
+  `failure_exit`. A suite is never judged on a report an earlier suite or
+  run left. The loader's half is D4's `{junit}` rule; the contract clause
+  `missing-report-is-no-report` checks the adapter's half.
 - **Single test**: the first suite in file order with a suffix the file
-  ends with runs it; no such suite is `Selection`. The report must hold at
-  least one case and only cases of exactly that file and name (vitest's
-  file filter is a substring match): otherwise `Selection`, never green.
+  ends with runs it; no such suite is `Selection`. The loader refuses a
+  configuration in which a suffix of a later suite ends with a suffix of
+  an earlier one (`.timezone.test.ts` after `.test.ts`), naming both
+  suites: the earlier suite would take every file of it, and its tests
+  would run under another command and other variables. The longer
+  suffix goes first. The report must hold at least one case and only
+  cases of exactly that file and name (vitest's file filter is a
+  substring match): otherwise `Selection`, never green.
   Green only on exit 0 with every case passed.
 
 The report is only as trustworthy as the code that writes it. For a
 baseline that is the unmodified repository at its pinned commit; under
 #17 an agent's diff could change the reporter or the test runner's
 configuration, and #17's diff rules carry that.
+
+**The limit quarantine leaves.** Under `failure_exit` a run is green when
+every failed or errored case in its report is quarantined. A test runner
+exits with the same code for an error outside every test case (an
+unhandled rejection, an error in a teardown, an uncaught exception). If
+the report neither holds that error as a case nor counts it in a suite's
+`failures` or `errors` (D6), it is hidden in any run where a quarantined
+case also fails; without a quarantined failure the same run is `NoReport`
+("disagree"). Whether vitest's and Node's `junit` reporters show such
+errors is not known: no real output of either has been read. A caller
+can tell such a run by `SuiteRun::quarantined` above 0. Parts 3 and 4
+of #13 settle the limit: part 3 measures it with Node's test runner in
+the fixture project (an uncaught exception outside any test together with a
+quarantined failing test), and part 4 with vitest on Cal.diy (an
+unhandled rejection together with a quarantined failing test). Where the
+report shows the error, the rules above keep the run from green and the
+measurement becomes a test. Where it does not, the rule for that runner
+becomes one of two, decided there with the measurement: a second run of
+the suite without the quarantined tests, which must exit 0; or
+quarantine by exclusion, the quarantined tests left out of the run so
+that its exit status is judged without them.
 
 ### D8. The numbers
 
@@ -309,6 +379,7 @@ replica and adjusts what its measurements contradict.
 | Element depth | 64 | chosen | JUnit nests suites a few levels; the reader is iterative, so the bound only caps its stack of open elements. |
 | Attributes per element | 64 | chosen | a testcase carries about 4-6 (estimated: `name`, `classname`, `time`, `file`). |
 | Reference length | 10 B | derived | the longest XML character reference body is `#x10FFFF` or `#1114111` (8 B); 10 admits two leading zeros. |
+| Suite count digits | ≤ 20 | derived | the digits of the largest `u64` (18,446,744,073,709,551,615); a longer count cannot be compared and is refused. |
 | Quarantine | entries × 50 ≤ `min_passed` | chosen | 2 %, #13's plan: with `min_passed` 5,000, 100 entries pass and 101 are refused. |
 | Quarantine reason | ≤ 1,024 B, not blank | chosen | a sentence and a link. |
 | Repository URL | ≤ 2,048 B | chosen | ample for a repository URL; the bound only keeps the value small. |
@@ -324,9 +395,11 @@ replica and adjusts what its measurements contradict.
   operator's list, an IP address or a port other than 443 during install,
   cannot override the proxy variables, cannot put a placeholder in the
   program position, and cannot ask for a pod the sandbox would refuse.
-- A report that is truncated, too large, too deep, malformed, uses a DTD
-  or disagrees with the exit status never makes a run green; neither does
-  a selection that ran nothing or something else.
+- A report that is truncated, too large, too deep, malformed, uses a DTD,
+  counts more failures and errors than its cases hold or disagrees with
+  the exit status never makes a run green; neither does a selection or a
+  baseline suite that ran nothing, a selection that ran something else,
+  or a suite command that wrote no report.
 - **Negative:** the reader refuses XML a looser reader would take (a DTD,
   processing instructions, unknown elements). A test runner whose reporter
   emits those cannot be used until the reader learns them, by a change to
@@ -338,6 +411,12 @@ replica and adjusts what its measurements contradict.
 - **Negative:** quarantine needs a human (or #14) to keep the list honest;
   the stale rule removes dead entries, but a new flake fails the baseline
   until someone adds it.
+- **Negative:** until parts 3 and 4 measure it, an error outside every
+  test case can hide behind a quarantined failure in the same run when
+  the report does not count it (D7, "The limit quarantine leaves").
+- **Negative:** a configuration that lists suites with a shorter suffix
+  first must be reordered; one whose suites share a suffix must be split
+  differently.
 
 ## Alternatives considered
 
@@ -372,7 +451,10 @@ both legs, and:
 
 1. part 3's fixture (Node's `junit` reporter) and part 4's Cal.diy run
    (vitest's `junit` reporter) confirm or correct `junit::case_file` (D6);
-2. the numbers of D8 that the runs measure (egress hosts, configuration
+2. the same runs measure whether an error outside every test case shows
+   in the report next to a quarantined failure, and the quarantine rule
+   is settled as D7 ("The limit quarantine leaves") says;
+3. the numbers of D8 that the runs measure (egress hosts, configuration
    size, cases, report size, command times and outputs) are entered with
    their measured values, and a bound the measurement contradicts is
    changed here first.

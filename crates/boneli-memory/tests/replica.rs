@@ -17,19 +17,28 @@ fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
     }
 }
 
+fn suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteRun {
+    SuiteRun {
+        suite: String::from(name),
+        status,
+        cases,
+        quarantined: 0,
+        refusals: Refusals::none(),
+    }
+}
+
 /// Three passing cases and one skipped one in one suite.
 fn suites() -> Vec<SuiteRun> {
-    vec![SuiteRun {
-        suite: String::from("unit"),
-        status: ExitStatus::Code(0),
-        cases: vec![
+    vec![suite(
+        "unit",
+        ExitStatus::Code(0),
+        vec![
             case("src/a.test.ts", "adds", CaseOutcome::Passed),
             case("src/a.test.ts", "subtracts", CaseOutcome::Passed),
             case("src/b.test.ts", "b > nested", CaseOutcome::Passed),
             case("src/b.test.ts", "todo", CaseOutcome::Skipped),
         ],
-        refusals: Refusals::none(),
-    }]
+    )]
 }
 
 fn script(min_passed: u64) -> ReplicaScript {
@@ -38,7 +47,33 @@ fn script(min_passed: u64) -> ReplicaScript {
         max_live_copies: 2,
         egress: vec![String::from("registry.npmjs.org:443")],
         suites: suites(),
+        quarantine: Vec::new(),
+        no_report: Vec::new(),
     }
+}
+
+/// The unit suite, then a suite that exits 0 and writes no report.
+fn silent_script() -> ReplicaScript {
+    let mut s = script(3);
+    s.suites.push(suite(
+        "silent",
+        ExitStatus::Code(0),
+        vec![case("src/s.test.ts", "quiet", CaseOutcome::Passed)],
+    ));
+    s.no_report = vec![String::from("silent")];
+    s
+}
+
+/// The unit suite with one quarantined failure, exiting with the failure
+/// code.
+fn quarantined_script() -> ReplicaScript {
+    let mut s = script(3);
+    s.suites[0].status = ExitStatus::Code(1);
+    s.suites[0]
+        .cases
+        .push(case("src/flaky.test.ts", "flaky", CaseOutcome::Failed));
+    s.quarantine = vec![(String::from("src/flaky.test.ts"), String::from("flaky"))];
+    s
 }
 
 fn config(bytes: &[u8]) -> ReplicaConfig {
@@ -60,10 +95,19 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         adapter: MemoryReplica::new(vec![
             (b"replica".to_vec(), script(3)),
             (b"replica-above".to_vec(), script(4)),
+            (b"replica-silent".to_vec(), silent_script()),
+            (b"replica-quarantined".to_vec(), quarantined_script()),
         ]),
         config: config(b"replica"),
         refused: config(b"format = 2"),
         above: config(b"replica-above"),
+        egress_hosts: vec![String::from("registry.npmjs.org:443")],
+        silent: config(b"replica-silent"),
+        silent_single: Selection::Single {
+            file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
+            name: String::from("quiet"),
+        },
+        quarantined: config(b"replica-quarantined"),
         min_passed: 3,
         max_live_copies: 2,
         workspace: WorkspaceBytes::new(b"workspace".to_vec()),
@@ -157,9 +201,62 @@ fn empty_fixture_must_be_a_single_test() {
     );
 }
 
-/// The in-memory rules the suite does not reach: a `Prepare` pod from
-/// `open`, egress without a broker, a failing single test, and a pod's own
-/// copies past the bound through `test`.
+/// Fixtures that would make the egress, missing-report and quarantine
+/// clauses vacuous.
+#[test]
+fn new_clause_fixtures_are_not_vacuous() {
+    let no_hosts = || contract::replica::Replicas {
+        egress_hosts: Vec::new(),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(no_hosts, &Pods),
+        "egress-is-declared-hosts",
+    );
+    let silent_baseline = || contract::replica::Replicas {
+        silent_single: Selection::Baseline,
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(silent_baseline, &Pods),
+        "missing-report-is-no-report",
+    );
+    let clean = || contract::replica::Replicas {
+        quarantined: config(b"replica"),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(clean, &Pods),
+        "quarantine-is-reported",
+    );
+}
+
+/// A baseline suite whose report holds no case is not green, though it
+/// exited 0 and the other suites reach `min_passed` (ADR-058, D7).
+#[test]
+fn empty_suite_is_never_green() {
+    let mut s = script(3);
+    s.suites
+        .push(suite("integration", ExitStatus::Code(0), Vec::new()));
+    let a = MemoryReplica::new(vec![(b"empty".to_vec(), s)]);
+    let ws = WorkspaceBytes::new(b"workspace".to_vec());
+    let prepared = a
+        .prepare(&config(b"empty"), &ws, Some(broker("egress")))
+        .expect("prepared");
+    let pod = a
+        .open(&prepared, Phase::Verify, &ws, vec![])
+        .expect("opened");
+    let report = a
+        .test(&pod, &RunId::new(String::from("r")), &Selection::Baseline)
+        .expect("tested");
+    assert_eq!(report.count(CaseOutcome::Passed), 3);
+    assert!(!report.green);
+}
+
+/// The in-memory rules the suite does not reach: `prepare` without the
+/// broker its egress needs, an `Agent` pod with brokers, a failing single
+/// test, and a pod's own copies past the bound through `test`; plus the
+/// `Prepare` refusal and both `egress` answers the suite also checks.
 #[test]
 fn memory_replica_rules() {
     let r = replicas();

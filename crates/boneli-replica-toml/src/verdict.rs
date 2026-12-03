@@ -113,13 +113,17 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
 }
 
 /// The baseline's report. Green only when every suite's report was read
-/// whole, every suite exited 0 with no failed or errored case or exited
-/// with `failure_exit` with every failed or errored case quarantined on
-/// `arch`, and at least `min_passed` cases passed over all suites. A
-/// suite that exited otherwise (another code, a signal, the wall limit) is
-/// never green; its report is read if it can be. A quarantine entry for
-/// `arch` that matches no case of a whole run is stale: `Config`.
-/// `outputs` must hold one output per suite of `tests`, in its order.
+/// whole, every suite exited 0 with at least one case and no failed or
+/// errored case or exited with `failure_exit` with every failed or errored
+/// case quarantined on `arch`, and at least `min_passed` cases passed over
+/// all suites. A suite whose report holds no case is not green: one total
+/// `min_passed` over all suites would not notice a suite that ran nothing.
+/// A suite that exited otherwise (another code, a signal, the wall limit)
+/// is never green; its report is read if it can be. Every run carries the
+/// number of its failed or errored cases that are quarantined on `arch`.
+/// A quarantine entry for `arch` that matches no case of a whole run is
+/// stale: `Config`. `outputs` must hold one output per suite of `tests`,
+/// in its order.
 pub fn baseline(
     tests: &Tests,
     arch: Arch,
@@ -156,17 +160,22 @@ pub fn baseline(
             }
         };
         let ok = match out.status {
-            ExitStatus::Code(0) => !cases.iter().any(is_failure),
+            ExitStatus::Code(0) => !cases.is_empty() && !cases.iter().any(is_failure),
             ExitStatus::Code(c) if c == tests.failure_exit => {
                 cases.iter().filter(|c| is_failure(c)).all(quarantined)
             }
             _ => false,
         };
         green &= ok;
+        let excused = cases
+            .iter()
+            .filter(|c| is_failure(c) && quarantined(c))
+            .count();
         runs.push(SuiteRun {
             suite: out.suite,
             status: out.status,
             cases,
+            quarantined: u64::try_from(excused).unwrap_or(u64::MAX),
             refusals: out.refusals,
         });
     }
@@ -217,6 +226,7 @@ pub fn single(
                 suite: output.suite,
                 status: output.status,
                 cases: Vec::new(),
+                quarantined: 0,
                 refusals: output.refusals,
             }],
             green: false,
@@ -247,6 +257,7 @@ pub fn single(
             suite: output.suite,
             status: output.status,
             cases,
+            quarantined: 0,
             refusals: output.refusals,
         }],
         green,

@@ -25,6 +25,14 @@
 //!   `<skipped>`, `<system-out>`, `<system-err>` and `<properties>`.
 //!   Unknown attributes are ignored; unknown elements are refused, so an
 //!   element that could change a case's outcome is never skipped.
+//! - a suite's `failures` and `errors` counts, where it carries either:
+//!   their sum must not exceed the failed and errored cases read beneath
+//!   it. A larger sum says a failure or an error happened outside every
+//!   case the report holds (a hook, a teardown, an uncaught error), so the
+//!   report is not whole and is refused; a smaller one hides nothing and
+//!   passes. Its `tests` count is not read: a difference there shows a
+//!   case missing, not a failure, and the reporters' rules for it (nested
+//!   suites) are not measured yet.
 //!
 //! **What it refuses**: a document type declaration (so no entity can be
 //! defined or expanded), any other declaration, processing instructions
@@ -185,6 +193,10 @@ impl Case {
 struct Frame<'a> {
     kind: Kind,
     name: &'a str,
+    /// A suite's `failures` plus `errors`, when it carries either.
+    claimed: Option<u64>,
+    /// The failed and errored cases read before this element opened.
+    bad_before: u64,
 }
 
 struct Reader<'a> {
@@ -532,8 +544,11 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
     let mut stack: Vec<Frame<'_>> = Vec::new();
     let mut cases: Vec<TestCase> = Vec::new();
     let mut case: Option<Case> = None;
+    // The failed and errored cases read so far.
+    let mut bad: u64 = 0;
     loop {
         if r.at("</") {
+            let end = r.pos;
             r.pos += 2;
             let name = r.name()?;
             r.skip_space();
@@ -545,7 +560,14 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
                 return r.fail("an end tag that does not match its start tag");
             }
             if frame.kind == Kind::Testcase {
-                finish(&r, &mut case, &mut cases)?;
+                finish(&r, &mut case, &mut cases, &mut bad)?;
+            }
+            if frame
+                .claimed
+                .is_some_and(|n| n > bad.saturating_sub(frame.bad_before))
+            {
+                r.pos = end;
+                return r.fail(OUTSIDE_CASES);
             }
             if stack.is_empty() {
                 break;
@@ -576,16 +598,25 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
                 return r.fail("an element the reader does not know in this place");
             };
             let (attributes, closed) = r.attributes()?;
-            open(&r, kind, attributes, &mut case)?;
+            let claimed = open(&r, kind, attributes, &mut case)?;
             if closed {
                 if kind == Kind::Testcase {
-                    finish(&r, &mut case, &mut cases)?;
+                    finish(&r, &mut case, &mut cases, &mut bad)?;
+                }
+                if claimed.is_some_and(|n| n > 0) {
+                    r.pos = start;
+                    return r.fail(OUTSIDE_CASES);
                 }
                 if stack.is_empty() {
                     break;
                 }
             } else {
-                stack.push(Frame { kind, name });
+                stack.push(Frame {
+                    kind,
+                    name,
+                    claimed,
+                    bad_before: bad,
+                });
             }
         } else if r.peek().is_none() {
             return r.fail("the report ends inside an element");
@@ -604,14 +635,40 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
     Ok(cases)
 }
 
-/// What an element's start does to the case being read.
+/// Why a report whose suite counts more failures and errors than it holds
+/// is refused.
+const OUTSIDE_CASES: &str = "a suite counts more failures and errors than its failed and \
+                             errored cases: a failure or an error outside every case";
+
+/// A suite count: ASCII decimal digits, at most 20, that fit a `u64`.
+fn suite_count(r: &Reader<'_>, value: &str) -> Res<u64> {
+    let digits =
+        !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit());
+    match digits.then(|| value.parse::<u64>().ok()).flatten() {
+        Some(n) => Ok(n),
+        None => r.fail("a suite's failures or errors count that is not a decimal integer"),
+    }
+}
+
+/// What an element's start does to the case being read; for a suite, its
+/// `failures` plus `errors` when it carries either.
 fn open(
     r: &Reader<'_>,
     kind: Kind,
     attributes: Vec<(&str, String)>,
     case: &mut Option<Case>,
-) -> Res<()> {
+) -> Res<Option<u64>> {
     match kind {
+        Kind::Testsuites | Kind::Testsuite => {
+            let mut claimed: Option<u64> = None;
+            for (key, value) in attributes {
+                if key == "failures" || key == "errors" {
+                    let n = suite_count(r, &value)?;
+                    claimed = Some(claimed.unwrap_or(0).saturating_add(n));
+                }
+            }
+            return Ok(claimed);
+        }
         Kind::Testcase => {
             let mut name = None;
             let mut file = None;
@@ -648,11 +705,17 @@ fn open(
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Ends the case being read and counts it.
-fn finish(r: &Reader<'_>, case: &mut Option<Case>, cases: &mut Vec<TestCase>) -> Res<()> {
+/// Ends the case being read and counts it, in `bad` too when it failed or
+/// errored.
+fn finish(
+    r: &Reader<'_>,
+    case: &mut Option<Case>,
+    cases: &mut Vec<TestCase>,
+    bad: &mut u64,
+) -> Res<()> {
     let Some(c) = case.take() else {
         return r.fail("a testcase end without its start");
     };
@@ -660,6 +723,9 @@ fn finish(r: &Reader<'_>, case: &mut Option<Case>, cases: &mut Vec<TestCase>) ->
         return r.fail("more cases than the bound");
     }
     let outcome = c.outcome();
+    if matches!(outcome, CaseOutcome::Failed | CaseOutcome::Errored) {
+        *bad = bad.saturating_add(1);
+    }
     cases.push(TestCase {
         file: c.file,
         name: c.name,
@@ -678,16 +744,27 @@ pub(crate) fn write_vitest_shape(cases: &[TestCase]) -> String {
             files.push(&c.file);
         }
     }
+    let count =
+        |of: &[&TestCase], outcome: CaseOutcome| of.iter().filter(|c| c.outcome == outcome).count();
+    let all: Vec<&TestCase> = cases.iter().collect();
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
     out.push_str(&format!(
-        "<testsuites name=\"vitest tests\" tests=\"{}\" failures=\"0\" errors=\"0\" time=\"1.0\">\n",
-        cases.len()
+        "<testsuites name=\"vitest tests\" tests=\"{}\" failures=\"{}\" errors=\"{}\" \
+         time=\"1.0\">\n",
+        cases.len(),
+        count(&all, CaseOutcome::Failed),
+        count(&all, CaseOutcome::Errored)
     ));
     for file in files {
+        let of: Vec<&TestCase> = cases.iter().filter(|c| c.file == file).collect();
         out.push_str(&format!(
             "    <testsuite name=\"{}\" timestamp=\"2026-12-03T00:00:00.000Z\" hostname=\"h\" \
-             tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\" time=\"0.1\">\n",
-            escape(file)
+             tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\" time=\"0.1\">\n",
+            escape(file),
+            of.len(),
+            count(&of, CaseOutcome::Failed),
+            count(&of, CaseOutcome::Errored),
+            count(&of, CaseOutcome::Skipped)
         ));
         for c in cases.iter().filter(|c| c.file == file) {
             out.push_str(&format!(
@@ -1210,5 +1287,75 @@ Error: boom\n\
                 tc("test/top.test.js", "top level", CaseOutcome::Passed),
             ])
         );
+    }
+
+    /// A suite that counts more failures and errors than its failed and
+    /// errored cases saw one outside them: refused, never read as the
+    /// cases alone (review of #13 part 2, finding 2).
+    #[test]
+    fn junit_suite_counts() {
+        let fail = "<testcase classname=\"a.ts\" name=\"f\"><failure/></testcase>";
+        let err = "<testcase classname=\"a.ts\" name=\"e\"><error/></testcase>";
+        let pass = "<testcase classname=\"a.ts\" name=\"p\"/>";
+        let suite = |attrs: &str, body: &str| format!("<testsuite {attrs}>{body}</testsuite>");
+        let outside = |text: &str| {
+            let got = read_str(text);
+            assert!(
+                matches!(got, Err(JunitError { reason, .. }) if reason == OUTSIDE_CASES),
+                "{text}: {got:?}"
+            );
+        };
+        // More than the cases show, on a suite or on the root.
+        outside(&suite("failures=\"2\"", &format!("{fail}{pass}")));
+        outside(&suite("errors=\"1\"", pass));
+        outside(&suite("failures=\"1\" errors=\"1\"", fail));
+        outside(&format!(
+            "<testsuites failures=\"2\">{}{}</testsuites>",
+            suite("failures=\"1\"", fail),
+            suite("failures=\"0\"", pass)
+        ));
+        outside("<testsuites><testsuite errors=\"1\"/></testsuites>");
+        outside("<testsuite failures=\"1\"/>");
+        // A nested suite's failure counts for its parents too.
+        let nested = format!(
+            "<testsuites failures=\"1\">{}</testsuites>",
+            suite(
+                "failures=\"1\"",
+                &suite("failures=\"1\"", &format!("{fail}{pass}"))
+            )
+        );
+        assert_eq!(read_str(&nested).map(|c| c.len()), Ok(2));
+        // Failures and errors are compared as one sum: a reporter may count
+        // an errored case as a failure.
+        assert!(
+            read_str(&suite(
+                "failures=\"2\" errors=\"0\"",
+                &format!("{fail}{err}")
+            ))
+            .is_ok()
+        );
+        assert!(read_str(&suite("failures=\"1\"", err)).is_ok());
+        // Fewer hides nothing, and `tests` is not read.
+        assert!(read_str(&suite("failures=\"0\" errors=\"0\"", fail)).is_ok());
+        assert!(read_str(&suite("tests=\"99\" failures=\"1\"", fail)).is_ok());
+        assert!(read_str("<testsuite failures=\"0\" errors=\"0\"/>").is_ok());
+        // A count that is not a decimal integer is refused.
+        for bad in [
+            "",
+            "x",
+            "-1",
+            "+1",
+            "1.0",
+            " 1",
+            "0x1",
+            "18446744073709551616",
+        ] {
+            let got = read_str(&suite(&format!("failures=\"{bad}\""), pass));
+            assert!(
+                matches!(got, Err(JunitError { reason, .. }) if reason.contains("decimal integer")),
+                "{bad:?}: {got:?}"
+            );
+        }
+        assert!(read_str(&suite("failures=\"00\"", pass)).is_ok());
     }
 }

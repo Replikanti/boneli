@@ -279,12 +279,15 @@ pub struct Suite {
     /// Its name.
     pub name: String,
     /// File-name suffixes; a single test goes to the first suite in file
-    /// order with a suffix its file ends with.
+    /// order with a suffix its file ends with. No suffix ends with a
+    /// suffix of an earlier suite, so every suffix can take a file.
     pub suffixes: Vec<String>,
-    /// The command of the baseline.
+    /// The command of the baseline; it or the suite's environment carries
+    /// `{junit}`.
     pub baseline: Argv,
     /// The command of one test, with `{test_file}` and
-    /// `{test_name_pattern}` as whole arguments, each once.
+    /// `{test_name_pattern}` as whole arguments, each once; it or the
+    /// suite's environment carries `{junit}`.
     pub single: Argv,
     /// Its variables.
     pub environment: Environment,
@@ -1099,16 +1102,37 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
             ));
         }
     }
+    let environment = environment(
+        &k.path("environment"),
+        k.required("environment")?,
+        Place::Baseline,
+    )?;
+    // Every suite reads the one report at `tests.junit`, so a command that
+    // is not told where to write it would be judged on whatever an earlier
+    // suite or run left there.
+    let in_environment = environment
+        .0
+        .iter()
+        .any(|(_, value)| value.slots().any(|s| s == Placeholder::Junit));
+    for (key, command) in [("baseline", &baseline), ("single", &single)] {
+        let in_args = command
+            .args
+            .iter()
+            .any(|a| a.slots().any(|s| s == Placeholder::Junit));
+        if !in_args && !in_environment {
+            return Err(refuse(
+                &k.path(key),
+                "must carry {junit} in an argument or in the suite's environment: the suite is \
+                 judged on the report at tests.junit, which it must be told to write",
+            ));
+        }
+    }
     Ok(Suite {
         name,
         suffixes,
         baseline,
         single,
-        environment: environment(
-            &k.path("environment"),
-            k.required("environment")?,
-            Place::Baseline,
-        )?,
+        environment,
         limits: limits(&k)?,
     })
 }
@@ -1187,6 +1211,30 @@ fn tests(value: &Value) -> Res<Tests> {
             "tests.suite",
             format!("two suites are named {name:?}"),
         ));
+    }
+    // A single test goes to the first suite with a suffix its file ends
+    // with, so a later suffix that ends with an earlier suite's suffix
+    // could never take a file: its tests would run under the earlier
+    // suite's command and variables.
+    for (j, later) in suites.iter().enumerate() {
+        for (n, suffix) in later.suffixes.iter().enumerate() {
+            let earlier = suites[..j].iter().find_map(|e| {
+                e.suffixes
+                    .iter()
+                    .find(|x| suffix.ends_with(x.as_str()))
+                    .map(|x| (e, x))
+            });
+            if let Some((e, x)) = earlier {
+                return Err(refuse(
+                    &format!("tests.suite[{j}].suffixes[{n}]"),
+                    format!(
+                        "{suffix:?} of suite {:?} ends with {x:?} of the earlier suite {:?}, \
+                         which would take every file of it",
+                        later.name, e.name
+                    ),
+                ));
+            }
+        }
     }
     Ok(Tests {
         junit: String::from(junit),

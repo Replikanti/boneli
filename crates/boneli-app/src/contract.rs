@@ -5039,6 +5039,7 @@ pub mod replica {
     use super::*;
     use crate::replica::{
         CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
+        TestReport,
     };
     use crate::sandbox::{Broker, Phase, WorkspaceBytes};
 
@@ -5047,10 +5048,15 @@ pub mod replica {
     /// The clauses, in the order [`run`] checks them.
     pub const CLAUSES: &[&str] = &[
         "check-agrees-with-prepare",
+        "egress-of-refused-is-config",
+        "egress-is-declared-hosts",
         "run-data-is-per-run",
         "live-copies-are-bounded",
         "empty-selection-is-never-green",
         "baseline-green-needs-min-passed",
+        "missing-report-is-no-report",
+        "quarantine-is-reported",
+        "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
         "closed-pod-is-unknown",
         "release-while-open-fails",
@@ -5076,6 +5082,22 @@ pub mod replica {
         /// [`Replicas::config`] with a minimum of passing cases one higher,
         /// so its baseline, the same cases, is not green.
         pub above: ReplicaConfig,
+        /// The prepare allowlist of [`Replicas::config`], exactly as
+        /// `egress` returns it; not empty.
+        pub egress_hosts: Vec<String>,
+        /// A configuration `check` accepts, with the same egress as
+        /// [`Replicas::config`], of at least two suites: an earlier one
+        /// whose command writes its report, and a later one whose command
+        /// exits 0 and writes none.
+        pub silent: ReplicaConfig,
+        /// A single test of [`Replicas::silent`] that its silent suite
+        /// runs.
+        pub silent_single: Selection,
+        /// A configuration `check` accepts, with the same egress as
+        /// [`Replicas::config`], whose baseline is green only because every
+        /// failed or errored case of it is quarantined on the runner's
+        /// architecture; it has at least one such case.
+        pub quarantined: ReplicaConfig,
         /// The minimum of passing cases of [`Replicas::config`].
         pub min_passed: u64,
         /// The bound of live copies of [`Replicas::config`], 1 to
@@ -5105,10 +5127,15 @@ pub mod replica {
         probe: &impl Probe<R>,
     ) -> Result<(), Violation> {
         check_agrees_with_prepare(&make(), probe)?;
+        egress_of_refused_is_config(&make())?;
+        egress_is_declared_hosts(&make())?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
         empty_selection_is_never_green(&make())?;
         baseline_green_needs_min_passed(&make())?;
+        missing_report_is_no_report(&make())?;
+        quarantine_is_reported(&make())?;
+        open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
         release_while_open_fails(&make())
@@ -5211,6 +5238,47 @@ pub mod replica {
             format!(
                 "prepare of a configuration check refuses created {} pods before it refused",
                 after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// `egress` of a configuration `check` refuses is `Config`, never a
+    /// list: an empty list means "no broker", so a refused configuration
+    /// that came back as one would look like an offline install (ADR-058,
+    /// D1).
+    fn egress_of_refused_is_config<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "egress-of-refused-is-config";
+        let got = r.adapter.egress(&r.refused);
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "egress of a configuration check refuses gave {got:?}, expected Config with a \
+                 detail"
+            )
+        })
+    }
+
+    /// `egress` of an accepted configuration is exactly its declared hosts:
+    /// the proxy allows what the configuration names, no host more and none
+    /// dropped.
+    fn egress_is_declared_hosts<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "egress-is-declared-hosts";
+        ensure(
+            !r.egress_hosts.is_empty() && r.egress.is_some(),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the configuration declares the hosts {:?} with the broker {:?}; \
+                     the clause needs both",
+                    r.egress_hosts, r.egress
+                )
+            },
+        )?;
+        let got = r.adapter.egress(&r.config);
+        ensure(got.as_ref() == Ok(&r.egress_hosts), PORT, clause, || {
+            format!(
+                "egress of the configuration gave {got:?}, expected its declared hosts {:?}",
+                r.egress_hosts
             )
         })
     }
@@ -5326,6 +5394,132 @@ pub mod replica {
                 "the baseline passed {} cases under a minimum of {} and is green",
                 report.count(CaseOutcome::Passed),
                 min.saturating_add(1)
+            )
+        })
+    }
+
+    /// A suite whose command writes no report is `NoReport`, and so is a
+    /// single test it runs, though an earlier suite of the same baseline
+    /// and an earlier run on the same pod wrote a report at the same path
+    /// (ADR-058, D7): a suite is never judged on a report it did not
+    /// write.
+    fn missing_report_is_no_report<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "missing-report-is-no-report";
+        ensure(
+            matches!(r.silent_single, Selection::Single { .. }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the silent suite's selection {:?} is not a single test",
+                    r.silent_single
+                )
+            },
+        )?;
+        let (_, pod) = opened(r, clause, &r.silent)?;
+        let no_report = |what: &str, got: Result<TestReport, ReplicaError>| {
+            ensure(
+                matches!(&got, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{what} with a suite that writes no report gave {got:?}, expected NoReport"
+                    )
+                },
+            )
+        };
+        let run = run_id("silent");
+        no_report(
+            "the baseline",
+            r.adapter.test(&pod, &run, &Selection::Baseline),
+        )?;
+        no_report(
+            "a single test",
+            r.adapter.test(&pod, &run, &r.silent_single),
+        )
+    }
+
+    /// A baseline green only through quarantine says so: every run reports
+    /// how many of its failed or errored cases the quarantine excused, so a
+    /// caller can tell it from a clean baseline (ADR-058, D5). In a green
+    /// baseline every such case is quarantined, so the count is all of
+    /// them; a run never counts more than it has.
+    fn quarantine_is_reported<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "quarantine-is-reported";
+        let bad = |run: &crate::replica::SuiteRun| {
+            let n = run
+                .cases
+                .iter()
+                .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
+                .count();
+            u64::try_from(n).unwrap_or(u64::MAX)
+        };
+        let (_, pod) = opened(r, clause, &r.quarantined)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("quarantined"), &Selection::Baseline),
+        )?;
+        let failed = report.runs.iter().map(bad).fold(0u64, u64::saturating_add);
+        ensure(failed > 0, PORT, clause, || {
+            format!("fixture: the quarantined baseline has no failed or errored case: {report:?}")
+        })?;
+        ensure(report.green, PORT, clause, || {
+            format!("fixture: the quarantined baseline is not green: {report:?}")
+        })?;
+        for run in &report.runs {
+            ensure(run.quarantined == bad(run), PORT, clause, || {
+                format!(
+                    "suite {:?} of a baseline green through quarantine has {} failed or errored \
+                     cases and reports {} quarantined",
+                    run.suite,
+                    bad(run),
+                    run.quarantined
+                )
+            })?;
+        }
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter.test(&pod, &run_id("clean"), &Selection::Baseline),
+        )?;
+        for run in &report.runs {
+            ensure(run.quarantined <= bad(run), PORT, clause, || {
+                format!(
+                    "suite {:?} reports {} quarantined of {} failed or errored cases",
+                    run.suite,
+                    run.quarantined,
+                    bad(run)
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `open` makes `Agent` and `Verify` pods only: a `Prepare` pod, the
+    /// one phase with the egress broker, comes from `prepare` and nowhere
+    /// else (ADR-058, D1). It is `Config`, and no pod is created for it.
+    fn open_refuses_prepare_phase<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "open-refuses-prepare-phase";
+        let prepared = prepare(r, clause, &r.config)?;
+        let before = pods(r, probe, clause)?;
+        let got = r
+            .adapter
+            .open(&prepared, Phase::Prepare, &r.workspace, Vec::new());
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!("open of a Prepare pod gave {got:?}, expected Config")
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "open of a Prepare pod created {} pods before it refused",
+                after.saturating_sub(before)
             )
         })
     }

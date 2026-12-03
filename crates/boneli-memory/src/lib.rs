@@ -44,7 +44,7 @@ pub use evidence::MemoryEvidence;
 pub use forge::{ForgeRequest, ForgeScript, MemoryForge};
 pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpack_tree};
 pub use image::MemoryImageStore;
-pub use replica::{MemoryReplica, ReplicaScript};
+pub use replica::{MEMORY_FAILURE_EXIT, MemoryReplica, ReplicaScript};
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::MemoryEventStore;
 pub use verifier::{MemoryVerifier, VerifierRequest, VerifierScript};

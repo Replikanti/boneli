@@ -82,7 +82,7 @@ pub struct RunData {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     /// Every suite of the configuration, judged against its minimum of
-    /// passing cases.
+    /// passing cases. A suite whose report holds no case is never green.
     Baseline,
     /// One test: the case `name` in the file `file`. The report must hold
     /// at least one case and only cases of exactly this file and name.
@@ -127,6 +127,12 @@ pub struct SuiteRun {
     pub status: ExitStatus,
     /// The report's cases, in report order; duplicates are kept.
     pub cases: Vec<TestCase>,
+    /// How many of [`SuiteRun::cases`] failed or errored and are
+    /// quarantined on the runner's architecture; always 0 for a single
+    /// test, where quarantine does not apply. A green baseline with a run
+    /// above 0 is green only through quarantine (ADR-058, D5), which a
+    /// caller can tell apart from a clean one.
+    pub quarantined: u64,
     /// The calls the sandbox refused the suite's command (ADR-042, D10).
     pub refusals: Refusals,
 }
@@ -285,7 +291,9 @@ pub trait Replica {
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError>;
 
     /// Runs the selection against the run's data and reads every suite's
-    /// report.
+    /// report. A suite's command that writes no report is `NoReport`
+    /// under the exit statuses the verdict judges, and never judged on a
+    /// report an earlier suite or run left at the same path (ADR-058, D7).
     fn test(
         &self,
         pod: &ReplicaPodId,
@@ -326,6 +334,7 @@ mod tests {
             suite: String::from("unit"),
             status: ExitStatus::Code(0),
             cases,
+            quarantined: 0,
             refusals: Refusals::none(),
         };
         let report = TestReport {
