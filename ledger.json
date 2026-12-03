@@ -2415,7 +2415,7 @@
    "title": "boneli-sandbox-linux: host preflight requires Yama ptrace_scope of at least 1",
    "epic": null,
    "order": 94,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "2876aa8a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2424,7 +2424,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T22:11:45+00:00",
+   "updated_at": "2026-12-03T23:00:43+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2436,14 +2436,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T03:14:47+00:00",
-   "issue": 12,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-03T03:17:41+00:00",
    "issue": 13,
@@ -2835,6 +2827,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #212 open"
+  },
+  {
+   "at": "2026-12-03T23:00:43+00:00",
+   "issue": 209,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "2876aa8a",
+   "note": null
   }
  ],
  "open": [
@@ -2866,7 +2866,7 @@
   210
  ],
  "xopen": [],
- "updated_at": "2026-12-03T23:00:14+00:00",
+ "updated_at": "2026-12-03T23:00:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
