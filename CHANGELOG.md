@@ -1345,6 +1345,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `oci-acceptance` now also runs on pull requests that touch
   `crates/boneli-data-postgres/**`.
 
+- `boneli-agent-claude-code`, part 1 of #12 (ADR-053, proposed): the
+  pure core of the `Agent` adapter on Claude Code, no sandbox yet.
+  `Access::Subscription(OauthToken)`: an RFC 6750 `b64token` of 27 to
+  8,192 bytes whose `Debug` is `OauthToken(redacted)`, placed only in
+  `CLAUDE_CODE_OAUTH_TOKEN` of the claude exec. The redaction rule
+  replaces the token, then every playbook text longest first, in each
+  decoded string and key of a stream-json line, and in error output
+  before it is cut. The claude command under the shim (`--forward
+  egress=<port>`, proxy port 61,000 to 65,535) with the task as the one
+  prompt in argv, the instruction-source switches (`--setting-sources
+  user`, `--strict-mcp-config`, `--disable-slash-commands`,
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, a constant user settings file),
+  and the writers that put the system text, the request and the settings
+  under `/tmp/boneli` in chunks of at most 131,069 bytes through the
+  environment. The image environment may not name a variable the adapter
+  sets, an `ANTHROPIC_` or `CLAUDE_` variable or a proxy variable in any
+  case. A strict stream-json reader (per-line limits, one result as the
+  last line, named line faults), cost in micro-USD exact on the decimal
+  lexeme (half up, unknown cost charged the cap), web search fails the
+  job, the triage and root-cause schemas with their validators, and the
+  deterministic request file `boneli-agent-request 1`. ADR-053 states the
+  rule for every agent adapter: the playbook is the only instruction
+  source, and instruction files of any agent in the repository are data.
+
 ### Changed
 
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind

@@ -1,0 +1,42 @@
+[package]
+name = "boneli-agent-claude-code"
+description = "Boneli adapter: the Agent port on Claude Code, one stream-json process per job in a fresh pod of the Sandbox port (ADR-053)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Adapter crate: the domain, the application and three support crates, all
+# members (ADR-053, D7). No external edge: tools/architecture.toml and
+# deny.toml stay as they are.
+[dependencies]
+# `Ticket`, `CommitSha`, `Citation`, `TriageVerdict` and `is_blank`: the
+# values the jobs take and return, and the domain's blank rule for model
+# output (ADR-053, D1 and D8).
+boneli-domain.workspace = true
+# The `Agent` port this crate adapts, the `Sandbox` port's `Command` the
+# invocation is built as, and `cap_detail` for error output (ADR-053, D1).
+boneli-app.workspace = true
+# The strict JSON parser and deterministic serializer: every stream-json
+# line Claude Code prints is untrusted model output, parsed under limits
+# and written again after redaction; the request file is serialized with
+# it (ADR-008; ADR-053, D2 and D3).
+boneli-json.workspace = true
+# `Sha256`, with which the adapter of part 2 checks the Claude Code binary
+# against its pin before it seals it as a layer (ADR-053, D5). Part 1 uses
+# its `fill_random` in tests only, for fresh synthetic tokens.
+boneli-https.workspace = true
+# The workspace format, in which the adapter of part 2 builds the layer
+# that holds the pinned binary (ADR-042, D1; ADR-053, D5).
+boneli-workspace.workspace = true
+
+[dev-dependencies]
+# The in-memory `Sandbox`, `Git` and `Evidence` adapters, over which the
+# `Agent` contract suite and the orchestration tests of part 2 run the
+# adapter (ADR-004; ADR-053, D6). Dev-only.
+boneli-memory.workspace = true

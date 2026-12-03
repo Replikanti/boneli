@@ -47,3 +47,4 @@ boneli-workspace = { path = "crates/boneli-workspace" }
 boneli-oci = { path = "crates/boneli-oci" }
 boneli-sandbox-linux = { path = "crates/boneli-sandbox-linux" }
 boneli-data-postgres = { path = "crates/boneli-data-postgres" }
+boneli-agent-claude-code = { path = "crates/boneli-agent-claude-code" }

@@ -33,6 +33,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boneli-agent-claude-code"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-domain",
+ "boneli-https",
+ "boneli-json",
+ "boneli-memory",
+ "boneli-workspace",
+]
+
+[[package]]
 name = "boneli-app"
 version = "0.0.0"
 dependencies = [
