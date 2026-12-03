@@ -2,8 +2,8 @@
 
 - Status: proposed
 - Date: 2026-12-03
-- Numbered 056 at QA: 054 and 055 are held by the open PRs #200 and #202,
-  which came first.
+- Numbered 056 at QA: 054 and 055 are held by #200 (merged) and the open
+  PR #202, which came first.
 
 Implements #182: an anonymized PostgreSQL dump the customer prepared
 (`docs/ARCHITECTURE.md`, data ladder step 2) reaches the pod's database
@@ -81,9 +81,10 @@ characters. At most one chunk is in the runner's memory.
 The host file must pass, before any exec and before a name is issued
 (`host_file::open`):
 
-- no mount at the path or above it, in the runner's
-  `/proc/self/mountinfo`, is of a refused type (below), so the lookup
-  never walks a network mount;
+- in the runner's `/proc/self/mountinfo`, no mount at the path or above
+  it is a network, FUSE or cluster file system, so the lookup never walks
+  a mount that can hang, and the deepest mount covering the path, the one
+  the dump sits on, is not a stacking file system either (below);
 - the path equals `fs::canonicalize` of it, compared as bytes (no symlink
   at it or above it, no `.` or `..`, no trailing `/`; the shim path's rule
   of ADR-050 D4);
@@ -125,13 +126,40 @@ network (the cluster file systems OCFS2 0x7461636F and GFS2 0x01161970).
 A stacking file system (overlayfs 0x794C7630, eCryptfs 0xF15F) reports
 its own type and hides its lower one, which may be any of those (ADR-049
 D7 needed a probe for exactly that), so it is refused too: a dump has no
-reason to sit on one. The values are uapi `linux/magic.h` and
+reason to sit on one. A stacking file system above the dump's own is
+walked through, not refused (review run 2, finding 2): ostree and
+composefs hosts (Fedora CoreOS, Silverblue, bootc) mount `/` as an
+overlay, and refusing it would refuse every dump on such a host, also
+one on the local xfs at `/var`, with no override. A composefs lower is a
+local erofs image and an object directory, so a lookup through it waits
+on no server. The mountinfo check therefore judges stacking types only
+at the deepest point covering the path, every mount listed there (an
+overmount refuses if any of them stacks), and network, FUSE and cluster
+types at every point on the way. The values are uapi `linux/magic.h` and
 `linux/gfs2_ondisk.h`, checked against the dev host's headers; the
 mountinfo names are the kernel's file system type names. The `f_type`
 of the opened file decides; the mountinfo check comes first only so a
 lookup never waits on a hung mount before that. Outside the list a file
 system passes, so an out-of-tree network file system without a uapi
 magic (Lustre) is not refused; the operator guide asks for a local disk.
+
+**Known limits** (review run 2, findings 3 and 4; follow-up issue):
+
+- the refusal is a denylist: Lustre (0x0BD00BD0), GPFS / Spectrum Scale
+  (0x47504653), BeeGFS (0x19830326) and OrangeFS (0x20030528) pass both
+  checks, and so does a local file system on a loop device whose backing
+  file is on NFS; a read there can wait without end when the server is
+  lost (an allowlist of local types would fail closed instead, see
+  Rejected below);
+- a stacking file system above the dump's own is walked through
+  unjudged: its layers are not tied to it in mountinfo, and a layer on a
+  network mount could make a lookup wait;
+- the mountinfo is read as UTF-8 (`read_to_string`): a mount point with a
+  non-UTF-8 name, which any local user can create through setuid
+  `fusermount3`, makes every registered load fail with "the runner's
+  mountinfo cannot be judged"; and under `allow_dump_in_argv` the
+  unreadable mountinfo yields no mounts, so the mountinfo pre-check is
+  skipped and only the `fstatfs` check is left.
 Rejected: an allowlist of local types (ext4, xfs, btrfs, ...), which
 would refuse every local file system not listed (bcachefs, f2fs, ZFS,
 ...) and needs a change for each; a timer around the reads, which needs
@@ -369,6 +397,32 @@ preflight that `LinuxSandbox` runs before every pod); a runner outside
 them runs only under a preflight override that `LinuxSandbox::overridden`
 reports, and then the host's procfs is not the one this gate reads.
 
+**The mount to use: `hidepid=invisible,gid=<G>`**, where G is a group
+only the runner's user holds, as its primary group (review run 2,
+finding 1). Plain `hidepid=invisible` passes this gate but breaks every
+pod below Linux 6.17: there the mount namespace has no fixed initial
+inode, so the sandbox preflight (ADR-042 D9) tells the runner's mount
+namespace from the host's by reading `/proc/1/mountinfo`; under
+`hidepid` a runner that is not root cannot see `/proc/1`, the read fails,
+and the preflight reports `module-autoload` and `binfmt-interpreter`
+gaps, so `LinuxSandbox` refuses every pod, with a registered dump or
+without. Getting pods back then takes `allow_module_autoload` and
+`allow_binfmt_interpreters`, which weaken the sandbox, or
+`allow_dump_in_argv`, which undoes this decision. That covers Debian 12
+(6.1, the floor), Debian 13 and RHEL 10 (6.12) and Ubuntu 24.04 (6.8,
+6.14). With `gid=G` the runner, a member of G, keeps reading `/proc/1`,
+and the gate passes because it accepts `gid=`. G must be the runner's
+primary group: the same preflight refuses supplementary groups (ADR-042
+D9). Every member of G reads every process's arguments, the dump's
+chunks included (the list below), so no other user may hold G, as primary
+or supplementary group; the gate cannot see who does and does not check
+it. From 6.17 the preflight compares fixed inodes and needs no `/proc/1`,
+and plain `hidepid=invisible` works as well. Checked in a user namespace
+with a fresh procfs (review run 2): under `hidepid=invisible` the
+runner's uid got ENOENT on `/proc/1/mountinfo`; under
+`hidepid=invisible,gid=<its primary gid>` it read the file, and another
+uid still got ENOENT on `/proc/1/cmdline`.
+
 **What `hidepid` leaves open,** stated, not checked:
 
 - root, and every process with `CAP_SYS_PTRACE`;
@@ -376,7 +430,9 @@ reports, and then the host's procfs is not the one this gate reads.
   read check; Yama restricts attaching, not reading);
 - under `noaccess` and `invisible`, the members of the mount's `gid=`
   group (gid 0, root's group, when the option is absent; read from the
-  source): an operator who sets `gid=` trusts that group like root;
+  source): they see every process, the dump's chunks included, so the
+  group the guide's mount names holds the runner's user alone, and an
+  operator who names another group trusts it like root;
 - **audit logging of `execve`** (a common CIS/STIG rule, `-S execve`):
   the kernel logs every argument of every exec into the audit trail
   whatever `hidepid` says, so one 1 GiB load writes about 1.43 GB of
@@ -435,7 +491,8 @@ first procfs mount or pass a host without procfs each fail one of them.
   three PRs on the always-review list) with D7's table as the input.
 - **Host requirements** (D2, D8): a registered dump loads only from a
   local file system, under directories no other user can rename, on a
-  host whose procfs hides other users' processes, unless the operator
+  host whose procfs hides other users' processes (with `gid=` the
+  runner's primary group below Linux 6.17, D8), unless the operator
   sets `allow_dump_in_argv`; on a host that audits `execve`, every load
   writes the dump's base64 into the audit log whatever the gate says.
 - **Pod memory.** A `DirectoryTar` dump needs twice its size in `tmp`

@@ -48,9 +48,15 @@ whose bytes differ fails the load with both digests in the detail.
 A load opens the file only if (ADR-056 D2):
 
 - it lies on a local file system: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda,
-  FUSE (sshfs, virtiofs, GlusterFS, ...), OCFS2, GFS2, overlayfs and
-  eCryptfs are refused, because a read there can wait on a server or a
-  daemon without end, and nothing bounds a read on the host;
+  FUSE (sshfs, virtiofs, GlusterFS, ...), OCFS2 and GFS2 are refused at
+  the dump and on every mount above it, because a lookup or read there
+  can wait on a server or a daemon without end, and nothing bounds a
+  read on the host; overlayfs and eCryptfs are refused where the dump
+  sits, but not above it (an overlay at `/` on ostree or composefs hosts
+  is fine for a dump on the local file system at `/var`). Other cluster
+  and network file systems (Lustre, GPFS, BeeGFS, OrangeFS) and a local
+  file system on a loop device backed by a network file are not
+  detected: do not put a dump there;
 - every directory above it is owned by root or the runner's user and not
   writable by its group or others, unless sticky (`/tmp`), as for the
   shim: whoever could rename one could put another file in the dump's
@@ -68,20 +74,33 @@ characters per process, and a process's arguments are readable in
 `/proc/<pid>/cmdline`. On a host whose `/proc` shows every process to
 every user, any local user could read the dump while it loads. A load is
 therefore refused unless every procfs mount the runner sees hides other
-users' processes (ADR-056 D8):
+users' processes (ADR-056 D8). Give the runner's user a group of its
+own as its primary group (here `boneli`, which no other user may hold,
+as primary or supplementary group), and mount `/proc` with it:
 
 ```sh
-sudo mount -o remount,hidepid=invisible /proc
+sudo mount -o remount,hidepid=invisible,gid=boneli /proc
 ```
 
-and, to keep it, `hidepid=invisible` in the options of `/proc` in
-`/etc/fstab` (systemd hosts: a `proc` line there is applied at boot).
-`noaccess` and `ptraceable` count as well. Check with
+and, to keep it, `hidepid=invisible,gid=boneli` in the options of
+`/proc` in `/etc/fstab` (systemd hosts: a `proc` line there is applied
+at boot). `noaccess` and `ptraceable` count as well. Check with
 `grep ' - proc ' /proc/self/mountinfo`: every line needs one of them.
 
+The `gid=` matters below Linux 6.17 (Debian 12 and 13, RHEL 10, Ubuntu
+24.04): there the sandbox's host preflight reads `/proc/1/mountinfo` to
+tell the runner's mount namespace from the host's, and with plain
+`hidepid=invisible` the runner cannot see `/proc/1`. Every pod is then
+refused with `module-autoload` and `binfmt-interpreter` gaps, also
+without a registered dump (`docs/sandbox-linux.md`). With `gid=` the
+runner's primary group the runner still reads it. It must be the primary
+group: the preflight refuses supplementary groups. From 6.17 the
+preflight needs no `/proc/1`, and plain `hidepid=invisible` works too.
+
 Even then the arguments stay readable to root, to processes of the
-runner's own user, and to the group named by `gid=` on the procfs mount
-(root's group when it is absent). And if the host audits `execve`
+runner's own user, and to every member of the group named by `gid=` on
+the procfs mount (root's group when it is absent): they see all
+processes, so that group must hold the runner's user alone. And if the host audits `execve`
 (auditd, a common hardening rule), the kernel writes every argument into
 the audit log whatever `hidepid` says: about 1.4 GB of base64 per GiB
 loaded, per pod, and a run loads at least two pods. Exclude the runner's

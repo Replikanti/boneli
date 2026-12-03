@@ -2,8 +2,9 @@
 //! (ADR-056, D2 and D8), read from the runner's `/proc/self/mountinfo`:
 //! every procfs mount hides other users' processes (`hidepid`), because
 //! the dump crosses the host as exec arguments; and no mount on the way to
-//! the dump is a network, FUSE or stacking file system, because a read
-//! there can wait on a server or a daemon without end. std only.
+//! the dump is a network or FUSE file system, because a lookup or read
+//! there can wait on a server or a daemon without end, nor is the one the
+//! dump sits on a stacking file system, which may hide one. std only.
 
 use std::path::Path;
 
@@ -113,50 +114,61 @@ pub(crate) fn argv_exposure(mounts: &[Mount]) -> Option<String> {
 
 /// The file systems a registered dump may not be on (ADR-056, D2), by
 /// `statfs` `f_type` (uapi `linux/magic.h`, `linux/gfs2_ondisk.h`) and by
-/// the type names mountinfo shows for them. Network file systems wait on
-/// a server, FUSE (with fuseblk, virtiofs, sshfs, glusterfs and every
-/// other `fuse.<subtype>`) on a userspace daemon, cluster file systems
-/// on a lock manager over the network; a stacking file system reports its
-/// own type and hides its lower one, which may be any of those.
-const REFUSED: [(u64, &[&str], &str); 15] = [
-    (0x6969, &["nfs", "nfs4"], "NFS"),
-    (0x517b, &["smbfs"], "SMB"),
-    (0xff53_4d42, &["cifs"], "CIFS"),
-    (0xfe53_4d42, &["smb3"], "SMB2/3"),
-    (0x564c, &["ncpfs"], "NCP"),
-    (0x6573_5546, &["fuse", "fuseblk", "virtiofs"], "FUSE"),
-    (0x0102_1997, &["9p"], "9p"),
-    (0x00c3_6400, &["ceph"], "Ceph"),
-    (0x5346_414f, &["afs"], "AFS"),
-    (0x6b41_4653, &[], "kAFS"),
-    (0x7375_7245, &["coda"], "Coda"),
-    (0x7461_636f, &["ocfs2"], "OCFS2"),
-    (0x0116_1970, &["gfs2", "gfs2meta"], "GFS2"),
+/// the type names mountinfo shows for them, and whether the type stacks.
+/// Network file systems wait on a server, FUSE (with fuseblk, virtiofs,
+/// sshfs, glusterfs and every other `fuse.<subtype>`) on a userspace
+/// daemon, cluster file systems on a lock manager over the network: a
+/// lookup through one can wait as well as a read. A stacking file system
+/// reports its own type and hides its lower one, which may be any of
+/// those, so the dump may not sit on one; a walk through one above the
+/// dump's own file system is not refused (an overlay at `/` on ostree and
+/// composefs hosts).
+const REFUSED: [(u64, &[&str], &str, bool); 15] = [
+    (0x6969, &["nfs", "nfs4"], "NFS", false),
+    (0x517b, &["smbfs"], "SMB", false),
+    (0xff53_4d42, &["cifs"], "CIFS", false),
+    (0xfe53_4d42, &["smb3"], "SMB2/3", false),
+    (0x564c, &["ncpfs"], "NCP", false),
+    (0x6573_5546, &["fuse", "fuseblk", "virtiofs"], "FUSE", false),
+    (0x0102_1997, &["9p"], "9p", false),
+    (0x00c3_6400, &["ceph"], "Ceph", false),
+    (0x5346_414f, &["afs"], "AFS", false),
+    (0x6b41_4653, &[], "kAFS", false),
+    (0x7375_7245, &["coda"], "Coda", false),
+    (0x7461_636f, &["ocfs2"], "OCFS2", false),
+    (0x0116_1970, &["gfs2", "gfs2meta"], "GFS2", false),
     (
         0x794c_7630,
         &["overlay"],
         "overlayfs, a stacking file system",
+        true,
     ),
-    (0xf15f, &["ecryptfs"], "eCryptfs, a stacking file system"),
+    (
+        0xf15f,
+        &["ecryptfs"],
+        "eCryptfs, a stacking file system",
+        true,
+    ),
 ];
 
 /// Which refused file system the `f_type` `magic` is, if any.
 pub(crate) fn refused_magic(magic: u64) -> Option<&'static str> {
     REFUSED
         .iter()
-        .find(|(m, _, _)| *m == magic)
-        .map(|(_, _, what)| *what)
+        .find(|(m, _, _, _)| *m == magic)
+        .map(|(_, _, what, _)| *what)
 }
 
-/// Which refused file system the mountinfo type `name` is, if any.
-fn refused_name(name: &str) -> Option<&'static str> {
+/// Which refused file system the mountinfo type `name` is, if any, and
+/// whether it stacks.
+fn refused_name(name: &str) -> Option<(&'static str, bool)> {
     if name.starts_with("fuse.") {
-        return Some("FUSE");
+        return Some(("FUSE", false));
     }
     REFUSED
         .iter()
-        .find(|(_, names, _)| names.contains(&name))
-        .map(|(_, _, what)| *what)
+        .find(|(_, names, _, _)| names.contains(&name))
+        .map(|(_, _, what, stacks)| (*what, *stacks))
 }
 
 /// Whether `point` is `path` or a directory above it, on whole
@@ -169,25 +181,29 @@ fn covers(point: &[u8], path: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
 }
 
-/// A mount at `path` or above it whose type is refused, before anything
-/// on the way is touched: a lookup through a hung network mount waits
-/// too. The type read from the opened file decides in the end
-/// ([`refused_magic`]); this only keeps the walk off such a mount.
+/// A refused mount on the way to `path`, before anything on the way is
+/// touched: a network, FUSE or cluster mount at `path` or anywhere above
+/// it, because a lookup through a hung one waits too; a stacking mount
+/// only where the dump itself is, the deepest point covering `path`
+/// (every mount listed at that point, so an overmount refuses if any of
+/// them stacks). The type read from the opened file decides in the end
+/// ([`refused_magic`]); this keeps the walk off a mount that can hang and
+/// names a stacking one before the open.
 pub(crate) fn refused_on_the_way(mounts: &[Mount], path: &Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let path = path.as_os_str().as_bytes();
-    mounts
-        .iter()
-        .filter(|m| covers(&m.point, path))
-        .find_map(|m| {
-            refused_name(&m.fs_type).map(|what| {
-                format!(
-                    "the mount at {} is {what} ({}), and a dump must be on a local file system",
-                    String::from_utf8_lossy(&m.point),
-                    m.fs_type
-                )
-            })
+    let covering: Vec<&Mount> = mounts.iter().filter(|m| covers(&m.point, path)).collect();
+    let deepest = covering.iter().map(|m| m.point.len()).max();
+    covering.iter().find_map(|m| {
+        let (what, stacks) = refused_name(&m.fs_type)?;
+        (!stacks || Some(m.point.len()) == deepest).then(|| {
+            format!(
+                "the mount at {} is {what} ({}), and a dump must be on a local file system",
+                String::from_utf8_lossy(&m.point),
+                m.fs_type
+            )
         })
+    })
 }
 
 #[cfg(test)]
@@ -268,15 +284,16 @@ mod tests {
     /// `fuse.<subtype>` included; local file systems are not.
     #[test]
     fn refused_file_systems() {
-        for (magic, names, what) in REFUSED {
+        for (magic, names, what, stacks) in REFUSED {
             assert_eq!(refused_magic(magic), Some(what));
+            assert_eq!(stacks, what.contains("stacking"), "{what}");
             for name in names {
-                assert_eq!(refused_name(name), Some(what), "{name}");
+                assert_eq!(refused_name(name), Some((what, stacks)), "{name}");
             }
         }
         let distinct: std::collections::BTreeSet<u64> = REFUSED.iter().map(|r| r.0).collect();
         assert_eq!(distinct.len(), REFUSED.len());
-        assert_eq!(refused_name("fuse.sshfs"), Some("FUSE"));
+        assert_eq!(refused_name("fuse.sshfs"), Some(("FUSE", false)));
         // ext4, xfs, btrfs, tmpfs, f2fs, procfs.
         for magic in [
             0xef53,
@@ -323,5 +340,65 @@ mod tests {
         }
         let root = mounts(&[("/", "nfs", "rw")]);
         assert!(refused_on_the_way(&root, Path::new("/srv/x")).is_some());
+    }
+
+    /// A stacking file system (overlayfs, eCryptfs) is judged only where
+    /// the dump itself is, the deepest mount covering its path (review run
+    /// 2, finding 2): an overlay at `/` (ostree, composefs) above a local
+    /// `/var` passes, an overlay or eCryptfs the dump sits on is refused,
+    /// and so is every mount at that deepest point when two share it. A
+    /// network or FUSE mount anywhere on the way still refuses, also above
+    /// a local one.
+    #[test]
+    fn stacking_mounts_count_only_where_the_dump_is() {
+        let composefs = mounts(&[("/", "overlay", "ro"), ("/var", "xfs", "rw")]);
+        for path in ["/var/lib/boneli/dumps/shop.tar", "/var"] {
+            assert_eq!(
+                refused_on_the_way(&composefs, Path::new(path)),
+                None,
+                "{path}"
+            );
+        }
+        let got = refused_on_the_way(&composefs, Path::new("/srv/shop.tar")).expect("on /");
+        assert!(got.contains("the mount at / is overlayfs"), "{got}");
+        let m = mounts(&[
+            ("/", "ext4", "rw"),
+            ("/home/runner", "ecryptfs", "rw"),
+            ("/srv", "overlay", "rw"),
+            ("/srv/local", "ext4", "rw"),
+            ("/srv/local/top", "overlay", "rw"),
+            ("/data", "overlay", "rw"),
+            ("/data", "xfs", "rw"),
+        ]);
+        for (path, refused) in [
+            ("/home/runner/shop.tar", Some("eCryptfs")),
+            ("/home/other/shop.tar", None),
+            ("/srv/shop.tar", Some("overlayfs")),
+            ("/srv/local/shop.tar", None),
+            ("/srv/local/top/shop.tar", Some("overlayfs")),
+            ("/srv/localx/shop.tar", Some("overlayfs")),
+            ("/data/shop.tar", Some("overlayfs")),
+        ] {
+            let got = refused_on_the_way(&m, Path::new(path));
+            match refused {
+                None => assert_eq!(got, None, "{path}"),
+                Some(what) => {
+                    let got = got.expect(path);
+                    assert!(got.contains(what), "{path}: {got}");
+                }
+            }
+        }
+        for walk in ["nfs4", "fuse.sshfs", "virtiofs", "ceph"] {
+            let m = mounts(&[
+                ("/", "overlay", "ro"),
+                ("/var", walk, "rw"),
+                ("/var/lib", "xfs", "rw"),
+            ]);
+            let got = refused_on_the_way(&m, Path::new("/var/lib/shop.tar")).expect(walk);
+            assert!(
+                got.starts_with("the mount at /var is ") && got.contains(&format!("({walk})")),
+                "{walk}: {got}"
+            );
+        }
     }
 }

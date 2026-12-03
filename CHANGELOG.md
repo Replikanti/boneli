@@ -1384,14 +1384,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runner reads the host file one 98,301-byte chunk at a time under a
   canonical-path, ancestor-directory (ADR-050 D4's), owner-and-mode,
   `O_NOFOLLOW`, same-inode and exact-size rule, refuses it on a network,
-  FUSE or stacking file system (by mountinfo before the lookup and by
-  `fstatfs` after the open), carries
+  FUSE or stacking file system (by `fstatfs` after the open, and by
+  mountinfo before the lookup: a network, FUSE or cluster mount anywhere
+  on the way, a stacking one only where the dump sits), carries
   it into the database container's `/tmp` with ADR-048's exec-argument
   transport, and the pod checks size and SHA-256 before `pg_restore`; a
   directory dump packed as tar is extracted in the pod first. The dump
   never enters the workspace. Because the dump crosses the host as exec
   arguments, a registered load is refused unless every procfs mount the
-  runner sees has `hidepid` `noaccess`, `invisible` or `ptraceable`;
+  runner sees has `hidepid` `noaccess`, `invisible` or `ptraceable`
+  (the guide's mount adds `gid=` the runner's primary group, so the
+  sandbox preflight can still read `/proc/1` below Linux 6.17);
   `PostgresConfig::allow_dump_in_argv` overrides it and
   `PostgresData::overridden()` reports it (ADR-056 D8). The transport's execs start within
   `transfer_ms`, each cut to what is left. The `DataSnapshot` contract

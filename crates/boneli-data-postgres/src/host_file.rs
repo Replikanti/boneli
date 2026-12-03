@@ -3,8 +3,9 @@
 //!
 //! The file is the operator's, at a path the operator wrote; the rules
 //! keep that path from meaning anything else by the time it is read. No
-//! mount on the way may be a network, FUSE or stacking file system, so the
-//! walk never waits on a server. The path must be its own canonical path,
+//! mount on the way may be a network or FUSE file system, so the walk
+//! never waits on a server, and the one the dump sits on may not stack
+//! either. The path must be its own canonical path,
 //! so no symlink at it or above it, no `.` or `..` and no trailing `/`;
 //! its directories must pass the store roots' ancestor rule (owned by
 //! root or the runner, not writable by group or others unless sticky), so
@@ -489,6 +490,30 @@ mod tests {
             .err()
             .expect("refused");
         assert!(e.contains("is NFS (nfs4)"), "{e}");
+        // An overlay at / (ostree, composefs) above the dump's own local
+        // file system does not refuse it (review run 2, finding 2); one the
+        // dump sits on does.
+        let on = |fs_type: &str| Mount {
+            point: dir.as_os_str().as_bytes().to_vec(),
+            fs_type: String::from(fs_type),
+            super_options: String::from("rw"),
+        };
+        let root = Mount {
+            point: b"/".to_vec(),
+            fs_type: String::from("overlay"),
+            super_options: String::from("ro"),
+        };
+        open_with(
+            &dump(file.clone(), 5),
+            &[root.clone(), on("xfs")],
+            |_| Ok(0x5846_5342),
+            || {},
+        )
+        .expect("a local file system below an overlay at / passes");
+        let e = open(&dump(dir.join("absent"), 5), &[root, on("overlay")])
+            .err()
+            .expect("refused");
+        assert!(e.contains("is overlayfs, a stacking file system"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
