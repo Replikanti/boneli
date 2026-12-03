@@ -2241,16 +2241,16 @@
    "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
    "epic": null,
    "order": 87,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "8e9f7e55",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T07:51:46+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T07:51:56+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2262,14 +2262,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T20:42:58+00:00",
-   "issue": 31,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #188 open"
-  },
   {
    "at": "2026-12-02T21:52:44+00:00",
    "issue": 156,
@@ -2661,6 +2653,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-03T07:51:56+00:00",
+   "issue": 198,
+   "from": "ready",
+   "to": "claimed",
+   "by": "8e9f7e55",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2686,7 +2686,7 @@
   198
  ],
  "xopen": [],
- "updated_at": "2026-12-03T07:51:46+00:00",
+ "updated_at": "2026-12-03T07:51:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
