@@ -24,7 +24,7 @@ use crate::faults::Faults;
 use crate::layers::{Layers, conflict, inodes, remove};
 use crate::outcome::KILL_BOUND;
 use crate::pod::{Builder, Leftover, Parts, Pod, Torn, failed, lock};
-use crate::preflight::{self, Sources};
+use crate::preflight::{self, FAST_COMMIT_PROBES, Sources};
 use crate::tree::{self, Caps, Workspace};
 
 /// The `Sandbox` port on the Linux runtime: pods of containers in one
@@ -138,6 +138,15 @@ impl LinuxSandbox {
                 return Err(OpenError::Io { path: dir, source });
             }
         }
+        // The root's file system, with probes: nothing has written there
+        // yet (ADR-049).
+        match preflight::root_file_system(&sources, &root, config.host, FAST_COMMIT_PROBES) {
+            Ok(found) => overridden.extend(found),
+            Err(gap) => {
+                let _ = remove(&root);
+                return Err(OpenError::Host(vec![gap]));
+            }
+        }
         Ok(LinuxSandbox {
             parent: config.parent,
             layers: Layers::new(layers_dir(&root)),
@@ -164,13 +173,24 @@ impl LinuxSandbox {
     }
 
     /// The host preflight of a `create` (ADR-042, D9): `Failed` with every
-    /// refused check, else what its overrides let through is reported.
+    /// refused check, else what its overrides let through is reported. The
+    /// root's file system is read without a probe: every `create` writes
+    /// and syncs the pod's name files there, which is one (ADR-049, D3).
     fn preflight(&self) -> Result<(), SandboxError> {
-        let host = preflight::check(&self.sources, self.host)
-            .map_err(|gaps| failed(preflight::render(&gaps)))?;
+        let host = preflight::check(&self.sources, self.host);
+        let root = preflight::root_file_system(&self.sources, &self.root, self.host, 0);
+        let (host, root) = match (host, root) {
+            (Ok(host), Ok(root)) => (host, root),
+            (host, root) => {
+                let mut gaps = host.err().unwrap_or_default();
+                gaps.extend(root.err());
+                return Err(failed(preflight::render(&gaps)));
+            }
+        };
         let mut overridden = lock(&self.overridden);
         overridden.retain(|o| matches!(o, Overridden::RunnerSwap { .. }));
         overridden.extend(host);
+        overridden.extend(root);
         Ok(())
     }
 

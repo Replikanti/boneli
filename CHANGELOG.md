@@ -1691,6 +1691,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   these held a host `fdatasync` for up to 30.8 s (btrfs) and 5.8 s (ext4).
   `fsync`, `fdatasync`, `msync` and `sync_file_range` stay allowed, and
   `sync` the program still exits 0. 112 instructions, 729 record keys.
+- `boneli-sandbox-linux` (#179, ADR-049): the host preflight refuses an
+  adapter root on ext4 with fast commits, or one where that cannot be
+  told, in `LinuxSandbox::new` and every `create`, with the reported
+  override `allow_ext4_fast_commit` (check id `ext4-fast-commit`). Measured
+  in a VM on Linux 6.1, a pod looping `fsync` on host files it read under
+  a CPU quota held every write to that file system for up to 11.6 s; 7.2,
+  and ext4 without fast commits on either kernel, held nothing. The check
+  reads the counters of `/proc/fs/ext4/<device>/fc_info`, which move only
+  where fast commits are on, after up to three probe `fdatasync`s in a
+  fresh root at `new`.
 - `boneli-sys` (ADR-046 D7): `Parent::vacate_and_delegate` retries EBUSY
   every millisecond for up to 1 s, not 3 times at once. An exiting thread of
   a moved process keeps the cgroup busy for up to 3 ms, so 1.5 % of the

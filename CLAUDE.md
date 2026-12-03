@@ -226,11 +226,15 @@ systemd-run --user --scope -q -p Delegate=yes \
 
 - `BONELI_SANDBOX_LINUX_EXPECT_REFUSED`: the host preflight's checks
   (ADR-042 D9: `features`, `nsdelegate`, `module-autoload`,
-  `supplementary-groups`, `binfmt-interpreter`) this host refuses without
-  overrides, exactly; unset or empty, none. `preflight_matches_this_host`
-  checks it; the command above has the dev host's value, and CI sets it
+  `supplementary-groups`, `binfmt-interpreter`; ADR-049:
+  `ext4-fast-commit`, the file system of a fresh root beside the tests')
+  this host refuses without overrides, exactly; unset or empty, none.
+  `preflight_matches_this_host` and `root_file_system_matches_this_host`
+  check it; the command above has the dev host's value, and CI sets it
   per leg in `ci.yml` and `floor.yml`. Every other host test overrides
-  the last three (`HostOverrides`), so it runs on hosts that fail them.
+  `module-autoload`, `supplementary-groups` and `binfmt-interpreter`
+  (`HostOverrides`), so it runs on hosts that fail them; it does not
+  override `ext4-fast-commit`.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
   real adapter; its `wall-limit` runs a command of 20 s to its end.
 - `adapter_timing_report` prints the times ADR-042 D8's hang bounds come

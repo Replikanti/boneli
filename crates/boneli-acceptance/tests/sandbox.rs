@@ -280,6 +280,7 @@ fn pod_of_node_and_postgres() {
             allow_module_autoload: true,
             allow_supplementary_groups: true,
             allow_binfmt_interpreters: true,
+            allow_ext4_fast_commit: false,
         },
         shim: None,
     })
@@ -605,6 +606,7 @@ impl DbPod {
                     allow_module_autoload: true,
                     allow_supplementary_groups: true,
                     allow_binfmt_interpreters: true,
+                    allow_ext4_fast_commit: false,
                 },
                 shim: None,
             })

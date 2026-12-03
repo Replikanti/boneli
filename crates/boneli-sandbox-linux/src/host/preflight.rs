@@ -3,19 +3,40 @@
 use super::*;
 use crate::preflight::{self, Sources};
 use crate::{HostGap, OpenError, Overridden};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 
 /// The checks this host is expected to refuse without overrides, by id,
 /// comma-separated; unset or empty: none.
 const EXPECT_VAR: &str = "BONELI_SANDBOX_LINUX_EXPECT_REFUSED";
 
-const IDS: [&str; 5] = [
+const IDS: [&str; 6] = [
     "features",
     "nsdelegate",
     "module-autoload",
     "supplementary-groups",
     "binfmt-interpreter",
+    "ext4-fast-commit",
 ];
+
+/// The id of the root's check, which `root_file_system_matches_this_host`
+/// tests apart: it looks at an adapter root, not at the host alone.
+const ROOT_ID: &str = "ext4-fast-commit";
+
+/// The ids `BONELI_SANDBOX_LINUX_EXPECT_REFUSED` names.
+fn expected_ids() -> BTreeSet<String> {
+    std::env::var(EXPECT_VAR)
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            assert!(IDS.contains(&s), "{EXPECT_VAR}: unknown id {s:?}");
+            s.to_string()
+        })
+        .collect()
+}
 
 fn ids<'a>(gaps: impl IntoIterator<Item = &'a HostGap>) -> BTreeSet<String> {
     gaps.into_iter().map(|g| g.id().to_string()).collect()
@@ -31,15 +52,8 @@ fn preflight_matches_this_host() {
     // The probe checks the delegation of this process's own cgroup, which
     // the harness sets up.
     drop(parent());
-    let expected: BTreeSet<String> = std::env::var(EXPECT_VAR)
-        .unwrap_or_default()
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            assert!(IDS.contains(&s), "{EXPECT_VAR}: unknown id {s:?}");
-            s.to_string()
-        })
-        .collect();
+    let mut expected = expected_ids();
+    expected.remove(ROOT_ID);
     let refused = match preflight::check(&Sources::host(), HostOverrides::default()) {
         Ok(overridden) => {
             assert_eq!(overridden, vec![], "nothing to override without overrides");
@@ -82,9 +96,13 @@ fn preflight_matches_this_host() {
     }
 }
 
-/// A procfs for the preflight: this host's status and mountinfo, modules
-/// disabled, no binfmt_misc. The host's own checks then decide nothing but
-/// `boneli-sys`'s probe, and a test changes one file.
+/// A procfs and sysfs for the preflight: this host's status and mountinfo,
+/// modules disabled, no binfmt_misc, and the file system of the tests'
+/// scratch directories as ext4 without fast commits on a device of its own,
+/// with the probe seam (ADR-049). The host's own checks then decide nothing
+/// but `boneli-sys`'s probe, the root check decides the same on every host
+/// (`fake_proc_root_check_is_host_independent`), and a test changes one
+/// file.
 struct FakeProc(Scratch);
 
 impl FakeProc {
@@ -102,6 +120,9 @@ impl FakeProc {
         }
         let fake = FakeProc(scratch);
         fake.write("proc/sys/kernel/modules_disabled", "1\n");
+        // Every scratch directory sits beside the test binary, on one file
+        // system: the adapters' roots too.
+        fake.ext4_at(&fake.0.path("."), (0, 0));
         fake
     }
 
@@ -111,9 +132,12 @@ impl FakeProc {
         fs::write(&path, content).expect("write");
     }
 
+    /// The fake procfs and sysfs, and the probe seam.
     fn sources(&self) -> Sources {
         Sources {
             proc: self.0.path("proc"),
+            sys: self.0.path("sys"),
+            probe: fixture_probe,
             ..Sources::host()
         }
     }
@@ -253,4 +277,279 @@ fn new_runs_the_preflight() {
         said[0].starts_with("allow_supplementary_groups: "),
         "{said:?}"
     );
+}
+
+/// The fast commit check of ADR-049 on this host: a fresh root beside the
+/// other tests' roots, with the real probe, refuses exactly when
+/// `BONELI_SANDBOX_LINUX_EXPECT_REFUSED` names `ext4-fast-commit`. Prints
+/// what it read.
+#[test]
+#[ignore = "host: the file system of the test's target directory"]
+fn root_file_system_matches_this_host() {
+    let scratch = Scratch::new("fast-commit-host");
+    let root = scratch.path("root");
+    fs::create_dir(&root).expect("mkdir root");
+    let sources = Sources::host();
+    let (major, minor) = preflight::dev_numbers(fs::metadata(&root).expect("stat").dev());
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let kind = preflight::mount_type(&mountinfo, major, minor);
+    let device = fs::read_link(format!("/sys/dev/block/{major}:{minor}"))
+        .ok()
+        .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let start = std::time::Instant::now();
+    let found = preflight::root_file_system(
+        &sources,
+        &root,
+        HostOverrides::default(),
+        preflight::FAST_COMMIT_PROBES,
+    );
+    let took = start.elapsed();
+    let counters = device.as_ref().map(|d| {
+        fs::read_to_string(format!("/proc/fs/ext4/{d}/fc_info"))
+            .map_err(|e| e.to_string())
+            .and_then(|t| preflight::fc_counters(&t))
+    });
+    report(&format!(
+        "root_file_system_matches_this_host: device {major}:{minor} ({device:?}), type \
+         {kind:?}, fc_info (commits, ineligible) {counters:?}, {:.1} ms: {found:?}",
+        took.as_secs_f64() * 1000.0
+    ));
+    assert!(
+        !root.join("fast-commit-probe").exists(),
+        "the probe removes its file"
+    );
+    let refused = match found {
+        Ok(None) => false,
+        Err(gap) => {
+            assert_eq!(gap.id(), ROOT_ID);
+            true
+        }
+        Ok(Some(o)) => panic!("overridden without an override: {o}"),
+    };
+    assert_eq!(
+        refused,
+        expected_ids().contains(ROOT_ID),
+        "{EXPECT_VAR}: {ROOT_ID}"
+    );
+}
+
+/// The probe seam of the tests below, per test thread: `new` and `create`
+/// run the check on the caller's thread.
+#[derive(Default)]
+struct Probe {
+    calls: u32,
+    /// The call that writes one commit into `fc_info`.
+    moves_on: Option<u32>,
+    fc_info: Option<PathBuf>,
+}
+
+thread_local! {
+    static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
+}
+
+fn fixture_probe(_root: &Path) -> io::Result<()> {
+    PROBE.with(|p| {
+        let mut p = p.borrow_mut();
+        p.calls += 1;
+        if p.moves_on == Some(p.calls) {
+            let file = p.fc_info.clone().expect("an fc_info to move");
+            fs::write(file, fc_info(1, 0)).expect("write fc_info");
+        }
+        Ok(())
+    })
+}
+
+fn reset_probe(moves_on: Option<u32>, fc_info: Option<PathBuf>) {
+    PROBE.with(|p| {
+        *p.borrow_mut() = Probe {
+            calls: 0,
+            moves_on,
+            fc_info,
+        };
+    });
+}
+
+fn probe_calls() -> u32 {
+    PROBE.with(|p| p.borrow().calls)
+}
+
+fn fc_info(commits: u64, ineligible: u64) -> String {
+    format!("fc stats:\n{commits} commits\n{ineligible} ineligible\n0 numblks\n")
+}
+
+impl FakeProc {
+    /// The file system of `dir` as ext4 on device `vdz`: the type of its
+    /// mountinfo lines set to ext4 (the lines stay, the mount at `/` among
+    /// them), or one such line added where none names its device (a btrfs
+    /// subvolume); a sysfs link, and an `fc_info` of `counters`. Returns
+    /// the `fc_info` path.
+    fn ext4_at(&self, dir: &Path, counters: (u64, u64)) -> PathBuf {
+        let (major, minor) = preflight::dev_numbers(fs::metadata(dir).expect("stat").dev());
+        let dev = format!("{major}:{minor}");
+        let mountinfo = fs::read_to_string(self.0.path("proc/self/mountinfo")).expect("read");
+        let mut named = false;
+        let mut text: String = mountinfo
+            .lines()
+            .map(|l| {
+                let fields: Vec<&str> = l.split(' ').collect();
+                let Some(sep) = fields.iter().position(|f| *f == "-") else {
+                    return format!("{l}\n");
+                };
+                if fields.get(2) != Some(&dev.as_str()) || sep + 1 >= fields.len() {
+                    return format!("{l}\n");
+                }
+                named = true;
+                let mut fields = fields;
+                fields[sep + 1] = "ext4";
+                format!("{}\n", fields.join(" "))
+            })
+            .collect();
+        if !named {
+            text.push_str(&format!("999 1 {dev} / /fake-ext4 rw - ext4 /dev/vdz rw\n"));
+        }
+        self.write("proc/self/mountinfo", &text);
+        let link = self.0.path(&format!("sys/dev/block/{dev}"));
+        fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink("../../devices/virtual/block/vdz", &link).expect("symlink");
+        self.counters(counters)
+    }
+
+    fn counters(&self, (commits, ineligible): (u64, u64)) -> PathBuf {
+        self.write("proc/fs/ext4/vdz/fc_info", &fc_info(commits, ineligible));
+        self.0.path("proc/fs/ext4/vdz/fc_info")
+    }
+}
+
+/// A root on ext4 with fast commits: `new` refuses and removes the root it
+/// made, after as many probes as it took; under the override it keeps the
+/// root and reports the gap. Every `create` reads the counters again
+/// without a probe and refuses once they move, with no pod left.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn refused_root_is_removed() {
+    let _runs = shared();
+    let fake = FakeProc::new("fast-commit-new");
+    fake.groups(false);
+    let scratch = Scratch::new("fast-commit-new-root");
+    let info = fake.ext4_at(&scratch.path("."), (0, 1));
+    let sources = fake.sources();
+    let with = |host: HostOverrides| {
+        LinuxSandbox::new_in(
+            LinuxSandboxConfig {
+                parent: parent(),
+                root: scratch.path("root"),
+                rootfs: Box::new(TestRootfs {
+                    images: BTreeMap::new(),
+                    leases: SharedLeases::default(),
+                }),
+                host,
+                shim: None,
+            },
+            Ok(own_cgroup()),
+            sources.clone(),
+        )
+    };
+    // Counters that moved already: no probe.
+    reset_probe(None, None);
+    let refused = with(HostOverrides::default()).expect_err("refused");
+    assert!(
+        matches!(&refused, OpenError::Host(gaps) if gaps.len() == 1 && gaps[0].id() == ROOT_ID),
+        "{refused}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains("fast commits") && text.contains("allow_ext4_fast_commit"),
+        "{text}"
+    );
+    assert_eq!(probe_calls(), 0);
+    assert!(!scratch.path("root").exists(), "the root was removed");
+    // Counters that move on the second probe.
+    fake.counters((0, 0));
+    reset_probe(Some(2), Some(info));
+    with(HostOverrides::default()).expect_err("refused");
+    assert_eq!(probe_calls(), 2);
+    assert!(!scratch.path("root").exists(), "the root was removed");
+    // Under the override: the root stays, and the gap is reported.
+    let over = HostOverrides {
+        allow_ext4_fast_commit: true,
+        ..HostOverrides::default()
+    };
+    let adapter = with(over).expect("the override");
+    assert!(scratch.path("root").is_dir());
+    let said: Vec<String> = adapter.overridden().iter().map(|o| o.to_string()).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("allow_ext4_fast_commit: "), "{said:?}");
+    // A `create` reports it again (this adapter has no image, so the pod
+    // fails after the preflight).
+    let why = detail(adapter.create(&spec()));
+    assert!(!why.contains("fast commits"), "{why}");
+    let again: Vec<String> = adapter.overridden().iter().map(|o| o.to_string()).collect();
+    assert_eq!(again, said);
+    assert_eq!(probe_calls(), 2, "create does not probe");
+    drop(adapter);
+    assert!(!scratch.path("root").exists(), "a drop removes the root");
+
+    // `create`: counters that stay 0 let pods start, without a probe; once
+    // they move, the next `create` refuses and starts nothing.
+    let mut host = Host::new("fast-commit-create");
+    let info = fake.ext4_at(&host.scratch.path("."), (0, 0));
+    host.adapter.sources = fake.sources();
+    reset_probe(None, None);
+    let id = host.pod(&spec());
+    host.adapter.destroy(&id).expect("destroy");
+    assert_eq!(probe_calls(), 0, "create does not probe");
+    fs::write(&info, fc_info(1, 0)).expect("move the counters");
+    let why = detail(host.adapter.create(&spec()));
+    assert!(
+        why.contains("fast commits") && why.contains("allow_ext4_fast_commit"),
+        "{why}"
+    );
+    assert_eq!(probe_calls(), 0, "create does not probe");
+    assert_eq!(host.pod_dirs(), 0, "nothing was started");
+}
+
+/// The fixture of the preflight's host tests decides the root check the
+/// same way on every host, whatever file system the test binary sits on
+/// (btrfs, ext4 with or without fast commits, tmpfs): through its own
+/// device, its own `fc_info` and the probe seam, never the host's. A fake
+/// procfs without `fc_info` refused every root on an ext4 runner (review
+/// of PR #186).
+#[test]
+fn fake_proc_root_check_is_host_independent() {
+    let fake = FakeProc::new("fake-proc-root");
+    let root = fake.0.path("root");
+    fs::create_dir(&root).expect("mkdir root");
+    let check = || {
+        preflight::root_file_system(
+            &fake.sources(),
+            &root,
+            HostOverrides::default(),
+            preflight::FAST_COMMIT_PROBES,
+        )
+    };
+    // The fake's counters read 0: the seam probes as often as asked, and
+    // the check passes.
+    reset_probe(None, None);
+    assert_eq!(check(), Ok(None));
+    assert_eq!(
+        probe_calls(),
+        preflight::FAST_COMMIT_PROBES,
+        "the fake device's counters were read"
+    );
+    // The fake's counters decide: once they moved, the root is refused
+    // without a probe.
+    let info = fake.counters((1, 0));
+    reset_probe(None, None);
+    match check() {
+        Err(gap) => assert_eq!(gap.id(), ROOT_ID),
+        other => panic!("not refused: {other:?}"),
+    }
+    assert_eq!(probe_calls(), 0);
+    // Without its `fc_info` the fixture could not tell, on every host.
+    fs::remove_file(&info).expect("rm fc_info");
+    match check() {
+        Err(gap) => assert!(gap.to_string().contains("cannot be told"), "{gap}"),
+        other => panic!("not refused: {other:?}"),
+    }
 }
