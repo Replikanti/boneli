@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-03T02:01:42+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-03T02:01:42+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -374,11 +374,11 @@
    "title": "boneli-shim: PID 1, reaper, Landlock and Unix socket forwarders",
    "epic": 23,
    "order": 8,
-   "state": "pr-review",
-   "owner": "d1d668e0",
+   "state": "done",
+   "owner": null,
    "pr": 189,
    "note": "PR 1 #187 merged; PR 2 (crate, musl CI, floor) in progress",
-   "updated_at": "2026-12-02T23:43:13+00:00",
+   "updated_at": "2026-12-03T02:01:40+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -390,10 +390,10 @@
     "sandbox"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: runner selection, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-14T12:18:28+00:00",
+   "updated_at": "2026-12-03T02:01:42+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2213,38 +2213,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T08:37:34+00:00",
-   "issue": 9,
-   "from": "ready",
-   "to": "claimed",
-   "by": "d1d668e0",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-02T08:37:34+00:00",
-   "issue": 156,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4a278e47",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-02T08:37:34+00:00",
-   "issue": 178,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3e89490c",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-02T08:37:34+00:00",
-   "issue": 180,
-   "from": "ready",
-   "to": "claimed",
-   "by": "62d6804c",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-02T08:41:19+00:00",
    "issue": 180,
    "from": "claimed",
@@ -2611,10 +2579,41 @@
    "to": "implementing",
    "by": "b42a3107",
    "note": null
+  },
+  {
+   "at": "2026-12-03T02:01:40+00:00",
+   "issue": 9,
+   "from": "pr-review",
+   "to": "done",
+   "by": "d1d668e0",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T02:01:42+00:00",
+   "issue": 13,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T02:01:42+00:00",
+   "issue": 12,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T02:01:42+00:00",
+   "issue": 49,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
-  9,
   11,
   12,
   13,
@@ -2639,7 +2638,7 @@
   192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T02:00:29+00:00",
+ "updated_at": "2026-12-03T02:01:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
