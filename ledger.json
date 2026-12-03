@@ -2252,7 +2252,7 @@
    "note": "",
    "updated_at": "2026-12-03T08:02:49+00:00",
    "priority": "P3",
-   "size": "small",
+   "size": "medium",
    "deps": [],
    "xdeps": [],
    "areas": [
@@ -2335,17 +2335,31 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 207,
+   "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
+   "epic": null,
+   "order": 91,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T20:06:11+00:00",
+   "priority": "P?",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T01:51:35+00:00",
-   "issue": 191,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "a994ac16",
-   "note": null
-  },
   {
    "at": "2026-12-03T01:56:27+00:00",
    "issue": 192,
@@ -2737,6 +2751,14 @@
    "to": "plan-review",
    "by": "1e688737",
    "note": null
+  },
+  {
+   "at": "2026-12-03T20:06:11+00:00",
+   "issue": 207,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2762,10 +2784,11 @@
   198,
   199,
   204,
-  205
+  205,
+  207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T19:15:48+00:00",
+ "updated_at": "2026-12-03T20:06:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
