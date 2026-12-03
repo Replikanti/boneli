@@ -179,7 +179,9 @@ the one the rule tags, so a mount placed beneath the top one
 (`MOVE_MOUNT_BENEATH`), listed last, is refused rather than judged in its
 place. A writable mount beneath a write rule's directory must be one of
 those or the pod's `devpts` at `/dev/pts`. Not told apart: a host tmpfs
-bound whole (root `/`) at one of the points; the adapter binds none, and
+bound whole (root `/`) at one of the points, and a host `devpts` bound at
+`/dev/pts` (judged by mount point and type only, it would let the agent
+open the host's terminals for writing); the adapter binds neither, and
 no process of the exec can mount.
 
 **Below Landlock ABI 3** (Linux 6.1 and 6.2, the floor of ADR-044) the
@@ -194,6 +196,11 @@ adapter's pods meet:
   `/proc/1/fd`; `truncate` changes none of these kinds;
 - no writable mount exists outside the pod's memory, `/proc` and
   `/dev/pts`.
+
+Below ABI 9 the program can also connect to the broker sockets itself,
+so a descriptor a broker sent over `SCM_RIGHTS` would reach it outside
+these checks. Hence a requirement on every broker: it never passes a
+descriptor to a sandbox.
 
 From ABI 3 both are the domain's: the same cases get `EACCES`
 (`a_read_only_descriptor_cannot_be_reopened`,
