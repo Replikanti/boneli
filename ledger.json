@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: selection ADR, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "8e6785b9",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T03:04:10+00:00",
+   "updated_at": "2026-12-03T07:58:50+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2263,14 +2263,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T22:42:13+00:00",
-   "issue": 31,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "0ae8fed0",
-   "note": "STOP 2: two-fault cleanup cases follow-up"
-  },
-  {
    "at": "2026-12-02T23:05:47+00:00",
    "issue": 9,
    "from": "pr-review",
@@ -2661,6 +2653,14 @@
    "to": "claimed",
    "by": "0cc9fde2",
    "note": ""
+  },
+  {
+   "at": "2026-12-03T07:58:50+00:00",
+   "issue": 49,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "8e6785b9",
+   "note": null
   }
  ],
  "open": [
@@ -2686,7 +2686,7 @@
   198
  ],
  "xopen": [],
- "updated_at": "2026-12-03T07:52:27+00:00",
+ "updated_at": "2026-12-03T07:58:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
