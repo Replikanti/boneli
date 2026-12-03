@@ -58,7 +58,9 @@ macro_rules! size_check {
 /// The restore's own status leaves the pipe on descriptor 3, which only
 /// the left side holds (POSIX sh has no `pipefail`): `restore_start!`,
 /// the restore command, then `restore_end!`, which removes the file, also
-/// when the restore failed, and exits with that status.
+/// when the restore failed, and exits with that status. The left side's
+/// own error output goes into the pipe too: dash reports a killed restore
+/// (`Killed`) there, and the report stays inside the 64 KiB.
 macro_rules! restore_start {
     () => {
         "s=$( { { "
@@ -69,7 +71,7 @@ macro_rules! restore_start {
 macro_rules! restore_end {
     () => {
         concat!(
-            " 2>&1 >/dev/null 3>&-; echo \"$?\" >&3; } | tail -c 65536 >&2 3>&-; } 3>&1 ); ",
+            " 2>&1 >/dev/null 3>&-; echo \"$?\" >&3; } 2>&1 | tail -c 65536 >&2 3>&-; } 3>&1 ); ",
             "rm -f \"$1\"; exit \"$s\""
         )
     };
@@ -263,9 +265,17 @@ exit \"$STUB_EXIT\"
                 assert_eq!(out.status.code(), Some(code), "{exit}: {out:?}");
                 assert!(out.stdout.is_empty(), "results reached stdout");
                 assert!(out.stderr.len() <= 65_536, "{} bytes", out.stderr.len());
+                // dash reports a killed child on the shell's error output
+                // (`Killed`); bash does not. The report goes through the
+                // tail as well, so the bound above still holds.
+                let err = out
+                    .stderr
+                    .strip_suffix(b"Killed\n")
+                    .filter(|_| exit == "kill")
+                    .unwrap_or(&out.stderr);
                 assert!(
-                    out.stderr.ends_with(b"ERROR:  the last error\n"),
-                    "the tail lost the error"
+                    err.ends_with(b"ERROR:  the last error\n"),
+                    "{exit}: the tail lost the error: {out:?}"
                 );
                 let held = std::fs::read_to_string(s.0.join("size")).expect("size");
                 assert_eq!(held.trim(), "10", "{exit}: the seed directory grew");
