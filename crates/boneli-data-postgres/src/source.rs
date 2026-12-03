@@ -1,4 +1,5 @@
-//! The source forms (ADR-048, D2) and the database-name grammar.
+//! The source forms (ADR-048, D2; ADR-056, D1) and the database-name and
+//! dump-name grammars.
 
 use boneli_app::{RelativePath, SnapshotSource};
 
@@ -48,6 +49,39 @@ impl DbName {
     }
 }
 
+/// The name of a registered dump: `[a-z0-9][a-z0-9._-]{0,62}`, ASCII,
+/// checked byte by byte (ADR-056, D1). No `/`, so no name is a path; no
+/// upper case, blank or non-ASCII letter, so two names that look alike
+/// are equal bytes. At most 63 bytes, the database-name bound.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DumpName(String);
+
+impl DumpName {
+    /// Accepts exactly the grammar above.
+    pub(crate) fn parse(name: &str) -> Result<DumpName, String> {
+        let bytes = name.as_bytes();
+        let ok = !bytes.is_empty()
+            && bytes.len() <= MAX_NAME
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && bytes.iter().all(|&b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            });
+        if ok {
+            Ok(DumpName(String::from(name)))
+        } else {
+            Err(format!(
+                "{:?} is not a dump name: [a-z0-9][a-z0-9._-]{{0,62}}",
+                name.escape_debug().to_string()
+            ))
+        }
+    }
+
+    /// The name as written.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The OID a call chooses for the database it creates, the identity its
 /// cleanup checks (ADR-052): in [16,384, 2,147,483,647]. Below 16,384
 /// only pg_upgrade may choose one (`FirstNormalObjectId`); at most
@@ -85,20 +119,24 @@ pub(crate) enum Source {
     /// `database:<name>`: a database already in the pod, copied as the
     /// template.
     Database(DbName),
+    /// `registered:<name>`: a dump on the runner's host that the operator
+    /// registered under this name (ADR-056, D1).
+    Registered(DumpName),
 }
 
+/// The four forms, for the messages.
+const FORMS: &str = "sql:<path>, dump:<path>, database:<name> or registered:<name>";
+
 /// The source's form: the scheme ends at the first `:` and is exactly
-/// `sql`, `dump` or `database`, lower-case ASCII; the path follows the shared
-/// path rule (`RelativePath::parse`), the name the grammar above. Anything
-/// else is refused with a detail, before any command runs.
+/// `sql`, `dump`, `database` or `registered`, lower-case ASCII; the path
+/// follows the shared path rule (`RelativePath::parse`), the names the
+/// grammars above. Anything else is refused with a detail, before any
+/// command runs.
 pub(crate) fn parse(source: &SnapshotSource) -> Result<Source, String> {
     let text = source.as_str();
     let shown = || text.escape_debug().to_string();
     let Some((scheme, rest)) = text.split_once(':') else {
-        return Err(format!(
-            "source {:?} has no scheme: sql:<path>, dump:<path> or database:<name>",
-            shown()
-        ));
+        return Err(format!("source {:?} has no scheme: {FORMS}", shown()));
     };
     let path = |rest: &str| {
         RelativePath::parse(rest)
@@ -110,8 +148,11 @@ pub(crate) fn parse(source: &SnapshotSource) -> Result<Source, String> {
         "database" => DbName::parse(rest)
             .map(Source::Database)
             .map_err(|problem| format!("source {:?}: {problem}", shown())),
+        "registered" => DumpName::parse(rest)
+            .map(Source::Registered)
+            .map_err(|problem| format!("source {:?}: {problem}", shown())),
         _ => Err(format!(
-            "source {:?} has an unknown scheme: sql:<path>, dump:<path> or database:<name>",
+            "source {:?} has an unknown scheme: {FORMS}",
             shown()
         )),
     }
@@ -156,6 +197,52 @@ mod tests {
             parse(&src("database:cal-dev")),
             Ok(Source::Database(DbName::parse("cal-dev").expect("valid")))
         );
+    }
+
+    /// The grammar edge cases of #182's plan: everything that is not a
+    /// lower-case ASCII scheme `registered` and a name of the grammar is
+    /// refused; 63 bytes load, 64 do not.
+    #[test]
+    fn registered_source_grammar() {
+        for text in [
+            "registered:",
+            "registered:Seed",
+            "REGISTERED:x",
+            "Registered:x",
+            "registered:x ",
+            "registered: x",
+            "registered:x\n",
+            "registered:\u{200b}x",
+            "registered:\u{a0}x",
+            "regi\u{455}tered:x",
+            "registered\u{FF1A}x",
+            "registered:../x",
+            "registered:/etc/passwd",
+            "registered:a/b",
+            "registered:.x",
+            "registered:-x",
+            "registered:x\u{0}",
+            "registered:s\u{0435}ed",
+        ] {
+            assert!(parse(&src(text)).is_err(), "{text:?}");
+        }
+        let longest = format!("registered:{}", "a".repeat(63));
+        assert_eq!(
+            parse(&src(&longest)),
+            Ok(Source::Registered(
+                DumpName::parse(&"a".repeat(63)).expect("63 bytes")
+            ))
+        );
+        assert!(parse(&src(&format!("registered:{}", "a".repeat(64)))).is_err());
+        for name in ["seed", "0", "cal-2026.12_01", "x-"] {
+            assert_eq!(
+                parse(&src(&format!("registered:{name}"))),
+                Ok(Source::Registered(DumpName::parse(name).expect("valid"))),
+                "{name}"
+            );
+        }
+        let message = parse(&src("csv:x")).expect_err("unknown scheme");
+        assert!(message.contains("registered:<name>"), "{message}");
     }
 
     #[test]

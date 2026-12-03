@@ -6,15 +6,18 @@ use std::sync::{Arc, Barrier};
 
 use boneli_app::contract;
 use boneli_app::{
-    DataError, DataSnapshot, DatabaseCopy, ExitStatus, SandboxError, SnapshotId, SnapshotSource,
+    DataError, DataSnapshot, DatabaseCopy, ExitStatus, SandboxError, SandboxId, SnapshotId,
+    SnapshotSource,
 };
 use boneli_domain::RunId;
 
 use crate::adapter::PostgresData;
 use crate::config::tests::config;
+use crate::config::{DumpFormat, Overridden, RegisteredDump};
 use crate::fake::{Call, FakePod, Outcome};
 use crate::transport::{
-    APPEND, CHUNK_BYTES, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_SQL, SCRIPTS,
+    APPEND, CHUNK_BYTES, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_REGISTERED,
+    RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL, SCRIPTS,
 };
 
 /// A seed file of `rows` lines.
@@ -70,6 +73,10 @@ impl contract::data::Probe<PostgresData<FakePod>> for RowProbe {
 
     fn exists(&self, _: &PostgresData<FakePod>, copy: &DatabaseCopy) -> Result<bool, String> {
         Ok(self.0.rows(copy.as_str()).is_some())
+    }
+
+    fn workspace(&self, _: &PostgresData<FakePod>, id: &SandboxId) -> Result<Vec<u8>, String> {
+        boneli_app::Sandbox::export(&*self.0, id).map_err(|e| e.to_string())
     }
 }
 
@@ -1054,5 +1061,705 @@ fn cleanup_answer_is_strict() {
         (ExitStatus::Signal(9), b"absent\n"),
     ] {
         assert_eq!(answer(status, stdout), None, "{status:?} {stdout:?}");
+    }
+}
+
+// ------------------------------------------------------- registered dumps
+
+/// A scratch directory at its canonical path, removed on drop.
+struct HostDir(std::path::PathBuf);
+
+impl HostDir {
+    fn new(tag: &str) -> HostDir {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        let dir = base.join(format!(
+            "boneli-data-postgres-dumps-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        HostDir(dir)
+    }
+
+    /// Writes `bytes` as `name` and registers it with its size and digest.
+    fn dump(&self, name: &str, bytes: &[u8], format: DumpFormat) -> RegisteredDump {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).expect("dump");
+        RegisteredDump {
+            name: String::from(name),
+            path,
+            bytes: bytes.len() as u64,
+            sha256: hex(bytes),
+            format,
+            transfer_ms: 60_000,
+        }
+    }
+}
+
+impl Drop for HostDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    boneli_https::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A dump of `chunks` transport chunks, the last one short: lines of
+/// `row-<k>` padded with `x`, so the fake restores one row per line.
+fn rows_of(chunks: usize) -> Vec<u8> {
+    let len = CHUNK_BYTES * (chunks - 1) + 1_000;
+    let mut out = Vec::with_capacity(len);
+    let mut k = 0;
+    while out.len() < len {
+        k += 1;
+        let line = format!("row-{k:06} {}\n", "x".repeat(88));
+        out.extend_from_slice(line.as_bytes());
+    }
+    out.truncate(len - 1);
+    out.push(b'\n');
+    out
+}
+
+fn with_dumps(pod: &Arc<FakePod>, dumps: Vec<RegisteredDump>) -> PostgresData<FakePod> {
+    let mut c = config();
+    c.prefix = String::from("k");
+    c.dumps = dumps;
+    PostgresData::new(Arc::clone(pod), c).expect("a valid config")
+}
+
+fn scripts_of(calls: &[Call]) -> Vec<&str> {
+    calls
+        .iter()
+        .map(|c| match c.script.as_str() {
+            s if s == PSQL => "psql",
+            s if s == PREPARE => "prepare",
+            s if s == APPEND => "append",
+            s if s == RESTORE_REGISTERED => "restore-registered",
+            s if s == RESTORE_REGISTERED_DIRECTORY => "restore-directory",
+            s if s == REMOVE => "remove",
+            _ => "other",
+        })
+        .collect()
+}
+
+/// An unregistered name fails with nothing run, also while the workspace
+/// holds a file of that name that `dump:` would load (AC 6: no silent
+/// fallback).
+#[test]
+fn unregistered_dump_never_falls_back() {
+    let dir = HostDir::new("fallback");
+    let pod = Arc::new(FakePod::new().with_file("x", &seed(&["a"])));
+    let data = with_dumps(&pod, vec![dir.dump("other", b"b\n", DumpFormat::Custom)]);
+    let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+    assert!(d.contains("\"x\" is not registered"), "{d}");
+    assert_eq!(pod.copy_outs(), 0);
+    assert!(pod.calls().is_empty(), "{:?}", pod.calls());
+    // `dump:x` itself still loads, and the name counter was not used.
+    let snapshot = data.load(&FakePod::id(), &src("dump:x")).expect("dump:x");
+    assert_eq!(snapshot.as_str(), "k_s1");
+}
+
+/// Every host file the rules refuse fails before any exec and before a
+/// name is issued: missing, a symlink at the path or above it, a `.` in
+/// it, a FIFO (without blocking), a directory, a character device, and a
+/// size one byte off.
+#[test]
+fn registered_file_refused_before_any_exec() {
+    let dir = HostDir::new("refused");
+    let good = dir.dump("good", &seed(&["a"]), DumpFormat::Custom);
+    std::os::unix::fs::symlink(&good.path, dir.0.join("link")).expect("symlink");
+    std::fs::create_dir(dir.0.join("real")).expect("dir");
+    std::fs::copy(&good.path, dir.0.join("real").join("dump")).expect("copy");
+    std::os::unix::fs::symlink(dir.0.join("real"), dir.0.join("linked")).expect("dir link");
+    let fifo = dir.0.join("fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    let at = |path: std::path::PathBuf, bytes: u64| RegisteredDump {
+        path,
+        bytes,
+        ..good.clone()
+    };
+    let cases = [
+        ("missing", at(dir.0.join("absent"), good.bytes)),
+        ("symlink", at(dir.0.join("link"), good.bytes)),
+        (
+            "symlinked directory",
+            at(dir.0.join("linked").join("dump"), good.bytes),
+        ),
+        ("dot", at(dir.0.join(".").join("good"), good.bytes)),
+        (
+            "dot-dot",
+            at(dir.0.join("real").join("..").join("good"), good.bytes),
+        ),
+        ("fifo", at(fifo, good.bytes)),
+        ("directory", at(dir.0.join("real"), good.bytes)),
+        (
+            "character device",
+            at(std::path::PathBuf::from("/dev/null"), good.bytes),
+        ),
+        ("one byte short", at(good.path.clone(), good.bytes + 1)),
+        ("one byte long", at(good.path.clone(), good.bytes - 1)),
+    ];
+    let started = std::time::Instant::now();
+    for (what, dump) in cases {
+        let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.dumps = vec![RegisteredDump {
+            name: String::from("x"),
+            ..dump
+        }];
+        let data = PostgresData::new(Arc::clone(&pod), c).expect("a valid config");
+        let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+        assert!(
+            d.starts_with("open the registered dump \"x\": "),
+            "{what}: {d}"
+        );
+        assert!(pod.calls().is_empty(), "{what}: {:?}", pod.calls());
+        let snapshot = data
+            .load(&FakePod::id(), &src("database:seeded"))
+            .expect("a later load");
+        assert_eq!(snapshot.as_str(), "k_s1", "{what}: a name was issued");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "an open blocked"
+    );
+    // The registered file itself loads.
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(
+        &pod,
+        vec![RegisteredDump {
+            name: String::from("x"),
+            ..good
+        }],
+    );
+    data.load(&FakePod::id(), &src("registered:x"))
+        .expect("the good file loads");
+}
+
+/// Both formats load: version, prepare, one append per chunk, create,
+/// the restore of the format with the registered size and digest, make
+/// template; no `copy_out`, nothing left in `/tmp`. A late kill of the
+/// restore leaves no database (ADR-052's cleanup, `create` runs first).
+#[test]
+fn registered_loads_custom_and_directory() {
+    let dir = HostDir::new("loads");
+    let bytes = rows_of(3);
+    let custom = dir.dump("custom", &bytes, DumpFormat::Custom);
+    let directory = dir.dump("tar", &bytes, DumpFormat::DirectoryTar);
+    for (dump, restore, script) in [
+        (custom, RESTORE_REGISTERED, "restore-registered"),
+        (directory, RESTORE_REGISTERED_DIRECTORY, "restore-directory"),
+    ] {
+        let pod = Arc::new(FakePod::new());
+        let data = with_dumps(&pod, vec![dump.clone()]);
+        let source = format!("registered:{}", dump.name);
+        let snapshot = data.load(&FakePod::id(), &src(&source)).expect("loads");
+        let calls = pod.calls();
+        assert_eq!(
+            scripts_of(&calls),
+            [
+                "psql", "prepare", "append", "append", "append", "psql", script, "psql"
+            ],
+            "{source}"
+        );
+        let restored = calls
+            .iter()
+            .find(|c| c.script == restore)
+            .expect("a restore");
+        assert_eq!(
+            restored.args,
+            [
+                String::from("/tmp/boneli-data/k_s1"),
+                bytes.len().to_string(),
+                String::from("k_s1"),
+                dump.sha256.clone(),
+            ]
+        );
+        assert_eq!(pod.copy_outs(), 0, "{source}");
+        assert!(
+            pod.tmp_files().is_empty(),
+            "{source}: {:?}",
+            pod.tmp_files()
+        );
+        let copy = data.copy(&snapshot, &run("bug-1")).expect("copy");
+        let rows = pod.rows(copy.as_str()).expect("rows");
+        assert_eq!(
+            rows.join("\n") + "\n",
+            String::from_utf8_lossy(&bytes),
+            "{source}"
+        );
+
+        // The late kill.
+        for running in [false, true] {
+            let pod = Arc::new(FakePod::new());
+            let data = with_dumps(&pod, vec![dump.clone()]);
+            pod.fail(move |c| c.script == restore, late(running), 1);
+            let d = detail(data.load(&FakePod::id(), &src(&source)));
+            assert!(d.starts_with("restore: timed out"), "{source}: {d}");
+            assert!(!d.contains("may remain"), "{source}: {d}");
+            // One more exec, after which anything still running has run.
+            let _ = data.load(&FakePod::id(), &src("database:absent"));
+            assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new(), "{source}");
+            cleanup_follows_its_create(&pod.calls(), "k_s1");
+            assert!(
+                pod.calls()
+                    .iter()
+                    .any(|c| c.script == REMOVE && c.args == ["/tmp/boneli-data/k_s1"])
+            );
+        }
+    }
+}
+
+/// The host file changes while it is carried (before append 2 of 3): one
+/// that grew fails at its end, one that shrank at its short read, both
+/// before any database; one with other bytes of the same size fails the
+/// pod's digest check, so no restore runs and the database is dropped.
+#[test]
+fn registered_file_changed_during_transport() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = HostDir::new("changed");
+    let bytes = rows_of(3);
+    type Change = fn(&std::path::Path);
+    let cases: [(&str, Change, &str, bool); 3] = [
+        (
+            "grown",
+            |p| {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(p)
+                    .expect("open");
+                f.write_all(b"more\n").expect("grow");
+            },
+            "grew past",
+            false,
+        ),
+        (
+            "truncated",
+            |p| {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .expect("open");
+                f.set_len((CHUNK_BYTES * 2 + 10) as u64).expect("truncate");
+            },
+            "ended after 196612 bytes",
+            false,
+        ),
+        (
+            "other bytes",
+            |p| {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .expect("open");
+                f.seek(SeekFrom::Start((CHUNK_BYTES * 2 + 5) as u64))
+                    .expect("seek");
+                f.write_all(b"Y").expect("write");
+            },
+            "has SHA-256",
+            true,
+        ),
+    ];
+    for (what, change, says, created) in cases {
+        let dump = dir.dump("x", &bytes, DumpFormat::Custom);
+        let pod = Arc::new(FakePod::new());
+        let data = with_dumps(&pod, vec![dump.clone()]);
+        let path = dump.path.clone();
+        pod.before_append(2, move || change(&path));
+        let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+        assert!(d.contains(says), "{what}: {d}");
+        let calls = pod.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .any(|c| c.statement().is_some_and(|s| s.starts_with("CREATE"))),
+            created,
+            "{what}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.script == RESTORE_REGISTERED) || created,
+            "{what}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.script == REMOVE && c.args == ["/tmp/boneli-data/k_s1"]),
+            "{what}: no REMOVE"
+        );
+        assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new(), "{what}");
+        assert!(pod.tmp_files().is_empty(), "{what}");
+    }
+}
+
+/// The transport bound on a fake clock of 10 ms per exec, 3 chunks and a
+/// configured wall time of 120,000 ms: with `transfer_ms` 30 the third
+/// append would start at the bound and never runs; with 40 the load
+/// completes. Every transport exec runs with the wall time left. An
+/// append killed at its cut wall time names `transfer_ms`.
+#[test]
+fn transfer_deadline_bounds_the_transport() {
+    let dir = HostDir::new("deadline");
+    let bytes = rows_of(3);
+    for (transfer_ms, walls, loads) in [
+        (30, vec![30, 20, 10], false),
+        (40, vec![40, 30, 20, 10], true),
+    ] {
+        let pod = Arc::new(FakePod::new().with_exec_ms(10));
+        let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
+        dump.transfer_ms = transfer_ms;
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.limits.wall_ms = 120_000;
+        c.dumps = vec![dump];
+        let data = PostgresData::new(Arc::clone(&pod), c)
+            .expect("config")
+            .with_clock(pod.clock());
+        let result = data.load(&FakePod::id(), &src("registered:x"));
+        let calls = pod.calls();
+        let transport: Vec<u64> = calls
+            .iter()
+            .filter(|c| c.script == PREPARE || c.script == APPEND)
+            .map(|c| c.limits.wall_ms)
+            .collect();
+        assert_eq!(transport, walls, "{transfer_ms}");
+        for call in calls
+            .iter()
+            .filter(|c| c.script != PREPARE && c.script != APPEND)
+        {
+            assert_eq!(call.limits.wall_ms, 120_000, "{call:?}");
+        }
+        if loads {
+            result.expect("loads within 40 ms");
+        } else {
+            let d = detail(result);
+            assert_eq!(
+                d, "transfer of \"x\" passed transfer_ms 30 after chunk 2 of 3",
+                "{d}"
+            );
+            assert!(calls.iter().any(|c| c.script == REMOVE));
+            assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new());
+        }
+    }
+    // An append killed at its cut wall time.
+    let pod = Arc::new(FakePod::new().with_exec_ms(10));
+    let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
+    dump.transfer_ms = 40;
+    let mut c = config();
+    c.prefix = String::from("k");
+    c.limits.wall_ms = 120_000;
+    c.dumps = vec![dump];
+    let data = PostgresData::new(Arc::clone(&pod), c)
+        .expect("config")
+        .with_clock(pod.clock());
+    let appends = std::sync::atomic::AtomicUsize::new(0);
+    pod.fail(
+        move |c| {
+            c.script == APPEND && appends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        },
+        Outcome::Status(ExitStatus::TimedOut, vec![]),
+        1,
+    );
+    let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+    assert!(
+        d.starts_with(
+            "append chunk 2 of 3: timed out after 20 ms; the wall time was cut to what \
+                       was left of transfer_ms 40"
+        ),
+        "{d}"
+    );
+}
+
+/// ENOSPC or another failure of an append: the load fails naming the
+/// chunk, the file is removed, no database is made.
+#[test]
+fn registered_append_failure_cleans_up() {
+    let dir = HostDir::new("enospc");
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(
+        &pod,
+        vec![dir.dump("x", &rows_of(3), DumpFormat::DirectoryTar)],
+    );
+    let appends = std::sync::atomic::AtomicUsize::new(0);
+    pod.fail(
+        move |c| {
+            c.script == APPEND && appends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        },
+        Outcome::Status(
+            ExitStatus::Code(1),
+            b"base64: write error: No space left on device".to_vec(),
+        ),
+        1,
+    );
+    let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+    assert!(
+        d.starts_with("append chunk 2 of 3: exit code 1; stderr: base64: write error: No space"),
+        "{d}"
+    );
+    let calls = pod.calls();
+    assert_eq!(calls.iter().filter(|c| c.script == APPEND).count(), 2);
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.script == REMOVE && c.args == ["/tmp/boneli-data/k_s1"])
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.statement().is_some_and(|s| s.starts_with("CREATE")))
+    );
+    assert!(pod.tmp_files().is_empty());
+}
+
+/// The contract suite with a registered dump as the source: its clause
+/// `load-leaves-workspace` reads the fake's workspace, which a registered
+/// load never writes.
+#[test]
+fn fake_pod_passes_contract_with_a_registered_dump() {
+    let dir = HostDir::new("contract");
+    let dump = dir.dump("seed", &seed(&["seed"]), DumpFormat::Custom);
+    let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["other"])));
+    let n = Cell::new(0);
+    let make = || {
+        n.set(n.get() + 1);
+        let mut c = config();
+        c.prefix = format!("k{}", n.get());
+        c.dumps = vec![dump.clone()];
+        contract::data::Database {
+            adapter: PostgresData::new(Arc::clone(&pod), c).expect("a valid config"),
+            sandbox: FakePod::id(),
+            source: src("registered:seed"),
+        }
+    };
+    assert_eq!(
+        contract::data::run(make, &RowProbe(Arc::clone(&pod))),
+        Ok(())
+    );
+    assert_eq!(n.get(), contract::data::CLAUSES.len());
+    assert_eq!(pod.copy_outs(), 0);
+}
+
+/// The adapter has no network path (ADR-056, D6): its normal dependencies
+/// are exactly the domain, the application and the two support crates the
+/// host file needs, of which it uses only the file calls (D2), and no
+/// source file it ships names a socket type or the HTTP crates. `fake.rs` and `tests.rs`
+/// are test-only; in the others only the text before the first
+/// `#[cfg(test)]` ships.
+#[test]
+fn no_network_path() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest");
+    let deps: Vec<&str> = manifest
+        .split("\n[dependencies]\n")
+        .nth(1)
+        .expect("a [dependencies] table")
+        .split("\n[")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(
+        deps,
+        [
+            "boneli-domain.workspace = true",
+            "boneli-app.workspace = true",
+            "boneli-sys.workspace = true",
+            "boneli-private-dir.workspace = true"
+        ]
+    );
+    let mut files = 0;
+    for entry in std::fs::read_dir(root.join("src")).expect("src") {
+        let path = entry.expect("entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name == "fake.rs" || name == "tests.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("source");
+        let shipped = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for token in [
+            "std::net",
+            "TcpStream",
+            "UdpSocket",
+            "UnixStream",
+            "UnixDatagram",
+            "ToSocketAddrs",
+            "boneli_http",
+        ] {
+            assert!(!shipped.contains(token), "{name} names {token}");
+        }
+        for (krate, allowed) in [
+            (
+                "boneli_sys::",
+                &[
+                    "fs::open_beneath(",
+                    "fs::file_system_type(",
+                    "fs::{Met, Open}",
+                ][..],
+            ),
+            (
+                "boneli_private_dir::",
+                &["check_ancestor_dirs(", "Error::Rule {", "Error::Io {"][..],
+            ),
+        ] {
+            for (at, _) in shipped.match_indices(krate) {
+                let rest = &shipped[at + krate.len()..];
+                assert!(
+                    allowed.iter().any(|a| rest.starts_with(a)),
+                    "{name} uses {krate}{}",
+                    rest.chars().take(40).collect::<String>()
+                );
+            }
+        }
+        files += 1;
+    }
+    assert!(files >= 8, "{files} source files");
+}
+
+/// The eight scripts are distinct, and a registered load runs only them.
+#[test]
+fn registered_scripts_are_fixed() {
+    let distinct: std::collections::BTreeSet<&str> = SCRIPTS.iter().copied().collect();
+    assert_eq!(distinct.len(), 8);
+    let dir = HostDir::new("fixed");
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(
+        &pod,
+        vec![
+            dir.dump("a", &seed(&["a"]), DumpFormat::Custom),
+            dir.dump("b", &seed(&["b"]), DumpFormat::DirectoryTar),
+        ],
+    );
+    for source in ["registered:a", "registered:b"] {
+        data.load(&FakePod::id(), &src(source)).expect(source);
+    }
+    for call in pod.calls() {
+        assert!(SCRIPTS.contains(&call.script.as_str()), "{call:?}");
+        assert!(
+            !call
+                .args
+                .iter()
+                .any(|a| a.contains(dir.0.to_str().expect("UTF-8"))),
+            "a host path reached the pod: {call:?}"
+        );
+    }
+}
+
+/// The mountinfo of a host whose procfs shows every process to every
+/// user, as the dev host's and the CI runners' do.
+const OPEN_PROC: &str =
+    "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n";
+
+/// A registered load crosses the host as exec arguments, so it is refused
+/// unless every procfs mount hides other users' processes (ADR-056, D8;
+/// #182 STOP 2): no hidepid, `hidepid=off`, no procfs mount and a
+/// mountinfo that does not parse all fail before any exec and before a
+/// name is issued, naming the override. `allow_dump_in_argv` lets each
+/// through and `overridden` reports it; a hidden host needs no override
+/// and reports nothing, also after an overridden load. Workspace and
+/// database sources are not gated.
+#[test]
+fn registered_load_needs_hidden_processes() {
+    let dir = HostDir::new("hidepid");
+    let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    let off = OPEN_PROC.replace(" rw\n", " rw,hidepid=off\n");
+    let cases = [
+        ("no hidepid", OPEN_PROC, "/proc has no hidepid"),
+        ("hidepid=off", off.as_str(), "/proc has hidepid=off"),
+        (
+            "no procfs",
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "lists no procfs mount",
+        ),
+        ("malformed", "not a mountinfo line\n", "cannot be judged"),
+    ];
+    for (what, mountinfo, why) in cases {
+        let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+        let data = with_dumps(&pod, vec![dump.clone()]).with_mountinfo(Some(mountinfo));
+        let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+        assert!(
+            d.starts_with("check the host for the registered dump \"x\": "),
+            "{what}: {d}"
+        );
+        assert!(d.contains(why), "{what}: {d}");
+        assert!(d.contains("allow_dump_in_argv"), "{what}: {d}");
+        assert!(pod.calls().is_empty(), "{what}: {:?}", pod.calls());
+        assert!(data.overridden().is_empty(), "{what}");
+        let snapshot = data
+            .load(&FakePod::id(), &src("database:seeded"))
+            .expect("a later load");
+        assert_eq!(snapshot.as_str(), "k_s1", "{what}: a name was issued");
+
+        let pod = Arc::new(FakePod::new());
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.dumps = vec![dump.clone()];
+        c.allow_dump_in_argv = true;
+        let data = PostgresData::new(Arc::clone(&pod), c)
+            .expect("a valid config")
+            .with_mountinfo(Some(mountinfo));
+        data.load(&FakePod::id(), &src("registered:x"))
+            .expect("loads under the override");
+        let reported = data.overridden();
+        assert_eq!(reported.len(), 1, "{what}: {reported:?}");
+        let Overridden::DumpInArgv { why: said } = &reported[0];
+        assert!(said.contains(why), "{what}: {said}");
+        assert!(
+            reported[0].to_string().starts_with("allow_dump_in_argv: "),
+            "{what}"
+        );
+        // The report is the last registered load's.
+        let data = data.with_mountinfo(Some(crate::adapter::HIDDEN_PROC));
+        data.load(&FakePod::id(), &src("registered:x"))
+            .expect("loads on a hidden host");
+        assert!(data.overridden().is_empty(), "{what}");
+    }
+    // Workspace and database sources carry no registered dump.
+    let pod = Arc::new(
+        FakePod::new()
+            .with_file("x", &seed(&["a"]))
+            .with_database("seeded", &["s"]),
+    );
+    let data = adapter(&pod, "k").with_mountinfo(Some(OPEN_PROC));
+    for source in ["sql:x", "dump:x", "database:seeded"] {
+        data.load(&FakePod::id(), &src(source)).expect(source);
+    }
+    assert!(data.overridden().is_empty());
+}
+
+/// On this host, the gate reads the runner's real mountinfo and decides
+/// as the parser does on it.
+#[test]
+fn registered_gate_reads_the_real_host() {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let mounts = crate::host::parse_mountinfo(&text).expect("this host's mountinfo parses");
+    let exposed = crate::host::argv_exposure(&mounts);
+    let dir = HostDir::new("realhost");
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(&pod, vec![dir.dump("x", &seed(&["a"]), DumpFormat::Custom)])
+        .with_mountinfo(None);
+    let result = data.load(&FakePod::id(), &src("registered:x"));
+    match exposed {
+        None => {
+            result.expect("a hidden host loads");
+        }
+        Some(why) => {
+            let d = detail(result);
+            assert!(d.contains(&why), "{d}");
+        }
     }
 }

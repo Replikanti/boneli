@@ -11,8 +11,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the domain and the application only (ADR-048). No external
-# edge and no support crate: every command runs through the `Sandbox` port.
+# Adapter crate: the domain, the application and two support crates for
+# the registered dump's host file (ADR-056, D2). No external edge: every
+# command runs through the `Sandbox` port.
 [dependencies]
 # `RunId`, which `DataSnapshot::copy` takes and the adapter never turns into
 # a name (ADR-048, D5).
@@ -21,9 +22,23 @@ boneli-domain.workspace = true
 # commands through, `RelativePath` (the shared path rule for `sql:` and
 # `dump:` sources) and `cap_detail` (ADR-048, D2 and D6).
 boneli-app.workspace = true
+# A registered dump (ADR-056, D2) is opened in its directory with
+# `openat2` and `O_NOFOLLOW` (`fs::open_beneath`), and its file system type
+# is read with `fstatfs` (`fs::file_system_type`): the one crate with
+# syscalls. A support crate; nothing else of it is used (`no_network_path`).
+boneli-sys.workspace = true
+# The store roots' ancestor rule for the directories above a registered
+# dump (`check_ancestor_dirs`, ADR-021 D2, as for the shim, ADR-050 D4).
+# A std-only support crate.
+boneli-private-dir.workspace = true
 
 [dev-dependencies]
 # The strict base64 decoder of boneli-sigstore, the independent oracle for
 # this crate's encoder in its round-trip tests and the fake pod's decoder
 # (ADR-048, D3). A support crate, dev-only.
 boneli-sigstore.workspace = true
+# SHA-256, the repository's one implementation, for the fake pod's and the
+# sh tests' digests of registered dumps (ADR-056, D4). A support crate,
+# dev-only and already in the dev graph through boneli-sigstore: the
+# adapter itself has no network code (ADR-056, D6).
+boneli-https.workspace = true

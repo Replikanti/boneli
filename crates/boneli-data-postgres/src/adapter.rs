@@ -1,26 +1,41 @@
 //! [`PostgresData`]: the `DataSnapshot` port on PostgreSQL in a pod
-//! (ADR-048, D5; ADR-052).
+//! (ADR-048, D5; ADR-052; ADR-056).
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use boneli_app::{
-    Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus, Sandbox, SandboxError,
-    SandboxId, SnapshotId, SnapshotSource,
+    Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus, Limits, Sandbox,
+    SandboxError, SandboxId, SnapshotId, SnapshotSource,
 };
 use boneli_domain::RunId;
 
-use crate::config::{ConfigProblem, PostgresConfig};
-use crate::detail::{failed, from_exec, from_sandbox};
-use crate::source::{self, DbName, DbOid, Source};
+use crate::config::{ConfigProblem, DumpFormat, Overridden, PostgresConfig, RegisteredDump};
+use crate::detail::{self, failed, from_exec, from_sandbox};
+use crate::host::{self, Mount};
+use crate::host_file::{self, Chunks};
+use crate::source::{self, DbName, DbOid, DumpName, Source};
 use crate::sql;
 use crate::transport::{
-    APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_SQL, SCRIPTS, chunks, encode,
-    file_for,
+    APPEND, NAME, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_REGISTERED,
+    RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL, SCRIPTS, chunks, encode, file_for,
 };
 
+/// A registered dump opened on the host for one load (ADR-056, D2).
+type Opened = (RegisteredDump, Chunks<File>);
+
+/// The mountinfo of a host whose one procfs mount hides other users'
+/// processes, where test builds start (ADR-056, D8).
+#[cfg(test)]
+pub(crate) const HIDDEN_PROC: &str = "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw,hidepid=invisible\n";
+
+/// A clock in milliseconds from an arbitrary start (tests).
+#[cfg(test)]
+pub(crate) type TestClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// The handles the adapter issued and the pod of each.
-#[derive(Debug)]
 struct State {
     /// The number of the next name, from 1; one counter for snapshots and
     /// copies. `u64::MAX` is never issued, so it never wraps.
@@ -33,6 +48,16 @@ struct State {
     /// real source (tests that need to know an OID).
     #[cfg(test)]
     draws: std::collections::VecDeque<u64>,
+    /// The clock of the transport bound, in place of the real one
+    /// (tests of `transfer_ms`).
+    #[cfg(test)]
+    clock: Option<TestClock>,
+    /// The mountinfo the host checks read in place of the runner's
+    /// (tests); `None` reads the real one. Test builds start with
+    /// [`HIDDEN_PROC`](crate::adapter::HIDDEN_PROC), a host whose procfs
+    /// hides other users' processes (ADR-056, D8).
+    #[cfg(test)]
+    mountinfo: Option<String>,
 }
 
 impl State {
@@ -55,6 +80,11 @@ pub struct PostgresData<S: Sandbox + ?Sized> {
     config: PostgresConfig,
     maintenance: DbName,
     state: Mutex<State>,
+    /// Where the transport's clock starts (ADR-056, D3).
+    epoch: Instant,
+    /// What the last registered load let through under an override
+    /// (ADR-056, D8).
+    overridden: Mutex<Vec<Overridden>>,
 }
 
 /// Which handle a name is for.
@@ -80,7 +110,13 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 copies: BTreeMap::new(),
                 #[cfg(test)]
                 draws: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                clock: None,
+                #[cfg(test)]
+                mountinfo: Some(String::from(HIDDEN_PROC)),
             }),
+            epoch: Instant::now(),
+            overridden: Mutex::new(Vec::new()),
         })
     }
 
@@ -91,6 +127,18 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .copies
             .get(copy.as_str())
             .map(|(pod, _)| pod.clone())
+    }
+
+    /// The host requirements that do not hold and that the last
+    /// registered load let through under an override of the
+    /// configuration, for the operator's log next to
+    /// `LinuxSandbox::overridden` (ADR-056, D8); empty before the first
+    /// registered load and after one that needed no override.
+    pub fn overridden(&self) -> Vec<Overridden> {
+        self.overridden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -110,6 +158,30 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     pub(crate) fn drawing(self, draws: &[u64]) -> PostgresData<S> {
         self.state().draws.extend(draws);
         self
+    }
+
+    /// The host checks read this mountinfo, or the runner's real one for
+    /// `None` (tests of ADR-056 D8).
+    #[cfg(test)]
+    pub(crate) fn with_mountinfo(self, text: Option<&str>) -> PostgresData<S> {
+        self.state().mountinfo = text.map(String::from);
+        self
+    }
+
+    /// The transport's clock reads this instead of the real one.
+    #[cfg(test)]
+    pub(crate) fn with_clock(self, clock: TestClock) -> PostgresData<S> {
+        self.state().clock = Some(clock);
+        self
+    }
+
+    /// Milliseconds since the adapter was made: `Instant`, monotonic.
+    fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.state().clock.clone() {
+            return clock();
+        }
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// A fresh name and the OID its `CREATE` chooses, or `Failed` once the
@@ -142,13 +214,26 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
 
     /// Runs one of the fixed scripts with these positional arguments, as
     /// the session `application_name` (libpq's `PGAPPNAME`, which replaces
-    /// one the configuration has).
+    /// one the configuration has), under the configured limits.
     fn run_as(
         &self,
         id: &SandboxId,
         script: &str,
         args: Vec<String>,
         application: String,
+    ) -> Result<ExecResult, SandboxError> {
+        self.run_limited(id, script, args, application, &self.config.limits)
+    }
+
+    /// [`Self::run_as`] under these limits: a step of a registered dump's
+    /// transport, cut to what is left of its bound (ADR-056, D3).
+    fn run_limited(
+        &self,
+        id: &SandboxId,
+        script: &str,
+        args: Vec<String>,
+        application: String,
+        limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
         debug_assert!(SCRIPTS.contains(&script), "not one of the fixed scripts");
         let mut argv = vec![String::from("-c"), String::from(script), String::from(NAME)];
@@ -167,7 +252,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             args: argv,
             environment,
         };
-        self.sandbox.exec(id, &command, &self.config.limits)
+        self.sandbox.exec(id, &command, limits)
     }
 
     /// [`Self::run_as`] as the adapter's plain session name.
@@ -285,15 +370,155 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         }
     }
 
+    /// The registration of `name` and its file, opened under the host-file
+    /// rules (ADR-056, D1 and D2) once the host hides the dump from other
+    /// users (D8). Nothing else is tried: an unknown name never falls back
+    /// to a workspace file.
+    fn open_registered(&self, name: &DumpName) -> Result<Opened, DataError> {
+        let dump = self
+            .config
+            .dumps
+            .iter()
+            .find(|d| d.name == name.as_str())
+            .cloned()
+            .ok_or_else(|| failed(detail::not_registered(name.as_str())))?;
+        let mounts = self.hidden_host(&dump.name)?;
+        let chunks = host_file::open(&dump, &mounts)
+            .map_err(|problem| failed(format!("{}: {problem}", detail::open_step(&dump.name))))?;
+        Ok((dump, chunks))
+    }
+
+    /// The runner's mountinfo, once it shows that another local user cannot
+    /// read a registered dump's chunks in `/proc/<pid>/cmdline` while they
+    /// are carried, or under [`PostgresConfig::allow_dump_in_argv`], which
+    /// [`Self::overridden`] then reports (ADR-056, D8). A mountinfo that
+    /// cannot be read or parsed shows nothing and is refused the same way.
+    fn hidden_host(&self, name: &str) -> Result<Vec<Mount>, DataError> {
+        let (mounts, exposure) = match self.mountinfo().and_then(|t| host::parse_mountinfo(&t)) {
+            Ok(mounts) => {
+                let exposure = host::argv_exposure(&mounts);
+                (mounts, exposure)
+            }
+            Err(problem) => (
+                Vec::new(),
+                Some(format!(
+                    "the runner's mountinfo cannot be judged: {problem}"
+                )),
+            ),
+        };
+        let mut overridden = self
+            .overridden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        overridden.clear();
+        match exposure {
+            None => Ok(mounts),
+            Some(why) if self.config.allow_dump_in_argv => {
+                overridden.push(Overridden::DumpInArgv { why });
+                Ok(mounts)
+            }
+            Some(why) => Err(failed(detail::argv_visible(name, &why))),
+        }
+    }
+
+    /// The runner's `/proc/self/mountinfo`, or the test's.
+    fn mountinfo(&self) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(text) = self.state().mountinfo.clone() {
+            return Ok(text);
+        }
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("/proc/self/mountinfo: {e}"))
+    }
+
+    /// Carries a registered dump into the container's `file`: the prepare
+    /// and one append per chunk, read from the host file one at a time
+    /// (ADR-056, D2). Each exec starts only while less than `transfer_ms`
+    /// has passed since the prepare, and runs with the configured wall
+    /// time cut to what is left (D3). After the last chunk the file must
+    /// end.
+    fn transfer(
+        &self,
+        id: &SandboxId,
+        file: &str,
+        (dump, chunks): &mut Opened,
+    ) -> Result<(), DataError> {
+        let total = host_file::chunk_count(dump.bytes);
+        let start = self.now_ms();
+        let left = |done: u64| -> Result<Limits, DataError> {
+            let elapsed = self.now_ms().saturating_sub(start);
+            if elapsed >= dump.transfer_ms {
+                return Err(failed(detail::transfer_passed(
+                    &dump.name,
+                    dump.transfer_ms,
+                    done,
+                    total,
+                )));
+            }
+            Ok(Limits {
+                wall_ms: self.config.limits.wall_ms.min(dump.transfer_ms - elapsed),
+                output_bytes: self.config.limits.output_bytes,
+            })
+        };
+        let limits = left(0)?;
+        let result = self.run_limited(
+            id,
+            PREPARE,
+            vec![String::from(file)],
+            String::from(NAME),
+            &limits,
+        );
+        self.transfer_checked("prepare", result, &limits, dump)?;
+        for k in 1..=total {
+            let step = format!("append chunk {k} of {total}");
+            let chunk = chunks
+                .next_chunk()
+                .map_err(|problem| failed(format!("{step}: {problem}")))?
+                .ok_or_else(|| failed(format!("{step}: the registered dump has no more bytes")))?;
+            let limits = left(k - 1)?;
+            let result = self.run_limited(
+                id,
+                APPEND,
+                vec![String::from(file), encode(&chunk)],
+                String::from(NAME),
+                &limits,
+            );
+            self.transfer_checked(&step, result, &limits, dump)?;
+        }
+        chunks
+            .finish()
+            .map_err(|problem| failed(format!("{}: {problem}", detail::open_step(&dump.name))))
+    }
+
+    /// [`Self::checked`] for a transport step: a step killed at a wall time
+    /// cut by `transfer_ms` names the bound.
+    fn transfer_checked(
+        &self,
+        step: &str,
+        result: Result<ExecResult, SandboxError>,
+        limits: &Limits,
+        dump: &RegisteredDump,
+    ) -> Result<(), DataError> {
+        let result = result.map_err(|error| from_sandbox(step, &error))?;
+        if result.status == ExitStatus::Code(0) {
+            return Ok(());
+        }
+        let cut = (result.status == ExitStatus::TimedOut
+            && limits.wall_ms < self.config.limits.wall_ms)
+            .then(|| detail::transfer_cut(&dump.name, dump.transfer_ms));
+        Err(from_exec(step, &result, limits, cut.as_deref()))
+    }
+
     /// Fills the new snapshot `name`, created with `oid`, from the source;
     /// `made` says whether its database may exist, so a failure knows what
-    /// to drop.
+    /// to drop. A registered source comes with its opened file.
     fn fill(
         &self,
         id: &SandboxId,
         name: &DbName,
         oid: DbOid,
         source: &Source,
+        opened: Option<&mut Opened>,
         made: &mut Made,
     ) -> Result<(), DataError> {
         match source {
@@ -324,6 +549,34 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                         id,
                         restore,
                         vec![file, bytes.len().to_string(), String::from(name.as_str())],
+                    ),
+                )?;
+            }
+            Source::Registered(_) => {
+                let Some(opened) = opened else {
+                    return Err(failed(String::from(
+                        "the registered dump was not opened before the load",
+                    )));
+                };
+                let file = file_for(name.as_str());
+                self.transfer(id, &file, opened)?;
+                self.create(id, name, oid, sql::create_empty(name, oid), made)?;
+                let dump = &opened.0;
+                let restore = match dump.format {
+                    DumpFormat::Custom => RESTORE_REGISTERED,
+                    DumpFormat::DirectoryTar => RESTORE_REGISTERED_DIRECTORY,
+                };
+                self.checked(
+                    "restore",
+                    self.run(
+                        id,
+                        restore,
+                        vec![
+                            file,
+                            dump.bytes.to_string(),
+                            String::from(name.as_str()),
+                            dump.sha256.clone(),
+                        ],
                     ),
                 )?;
             }
@@ -441,6 +694,12 @@ fn with_cleanup(
 impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
     fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
         let source = source::parse(source).map_err(failed)?;
+        // A registered dump is opened before any exec: an unknown name or
+        // a refused file fails with nothing run in the pod (ADR-056, D2).
+        let mut opened = match &source {
+            Source::Registered(dump) => Some(self.open_registered(dump)?),
+            _ => None,
+        };
         let version = self.checked(
             "version",
             self.psql(sandbox, &self.maintenance, String::from(sql::SHOW_VERSION)),
@@ -450,7 +709,8 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
         })?;
         let (name, oid) = self.issue(Kind::Snapshot)?;
         let mut made = Made::No;
-        if let Err(mut error) = self.fill(sandbox, &name, oid, &source, &mut made) {
+        if let Err(mut error) = self.fill(sandbox, &name, oid, &source, opened.as_mut(), &mut made)
+        {
             // Best effort: the first failure is the one reported. Only a
             // database this call may have created is removed, never one
             // that was there before (another adapter's with the same
@@ -461,7 +721,10 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
                 let cleanup = self.discard(sandbox, &name, oid);
                 error = with_cleanup(error, cleanup, &name, &self.config.prefix);
             }
-            if matches!(source, Source::Sql(_) | Source::Dump(_)) {
+            if matches!(
+                source,
+                Source::Sql(_) | Source::Dump(_) | Source::Registered(_)
+            ) {
                 let _ = self.run(sandbox, REMOVE, vec![file_for(name.as_str())]);
             }
             return Err(error);

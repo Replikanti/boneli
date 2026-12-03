@@ -4,6 +4,11 @@
 //! adapter reads the file on the host with `copy_out` and writes it into
 //! the container's `/tmp` as base64 chunks, one exec argument each.
 //!
+//! A registered dump (ADR-056, D2) takes the same way: the adapter reads it
+//! from the runner's host file one chunk at a time instead of from
+//! `copy_out`, and the pod checks its exact size and its SHA-256 before the
+//! restore (D4).
+//!
 //! Every command is the configured shell running one of [`SCRIPTS`], fixed
 //! text; whatever comes from the source, the workspace or the adapter's
 //! names reaches a script only as a positional argument.
@@ -46,6 +51,21 @@ macro_rules! size_check {
     };
 }
 
+/// The digest check of a registered dump's restores, after the size check
+/// (ADR-056, D4): the file's SHA-256 from the image's `sha256sum` must
+/// equal `$4`, the registered digest, or the file is removed and the
+/// restore never runs. `sha256sum < file` prints the digest, two blanks
+/// and `-` in GNU coreutils and in busybox; the digest is the text up to
+/// the first blank.
+macro_rules! digest_check {
+    () => {
+        concat!(
+            "sum=$(sha256sum < \"$1\") && sum=${sum%% *} && [ \"$sum\" = \"$4\" ] || ",
+            "{ rm -f \"$1\"; echo \"boneli-data: $1 has SHA-256 ${sum:-none}, expected $4\" >&2; exit 1; }; "
+        )
+    };
+}
+
 /// How a restore runs (ADR-052, amending ADR-048 D3): its query results go
 /// to `/dev/null`, and its error output goes through a pipe into `tail -c
 /// 65536`, so only the last 64 KiB are passed on, where the error that
@@ -67,12 +87,17 @@ macro_rules! restore_start {
     };
 }
 
-/// See [`restore_start`].
+/// See [`restore_start`]. With an argument, that command removes what the
+/// restore leaves instead of `rm -f "$1"`.
 macro_rules! restore_end {
     () => {
+        restore_end!("rm -f \"$1\"")
+    };
+    ($cleanup:literal) => {
         concat!(
             " 2>&1 >/dev/null 3>&-; echo \"$?\" >&3; } 2>&1 | tail -c 65536 >&2 3>&-; } 3>&1 ); ",
-            "rm -f \"$1\"; exit \"$s\""
+            $cleanup,
+            "; exit \"$s\""
         )
     };
 }
@@ -112,11 +137,50 @@ pub(crate) const RESTORE_DUMP: &str = concat!(
     restore_end!()
 );
 
-/// Removes a file, best effort after a failure. `$1`: the file.
-pub(crate) const REMOVE: &str = "rm -f \"$1\"";
+/// A registered custom-format dump (ADR-056, D4): the size check, the
+/// digest check, then pg_restore as for `dump:`. `$1`: the file; `$2`:
+/// its registered size; `$3`: the database; `$4`: its registered SHA-256.
+pub(crate) const RESTORE_REGISTERED: &str = concat!(
+    size_check!(),
+    digest_check!(),
+    quiet!(),
+    restore_start!(),
+    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" \"$1\"",
+    restore_end!()
+);
+
+/// A registered directory-format dump packed as a tar file (ADR-056, D1
+/// and D4): the two checks, then the tar is extracted into `$1.d`
+/// (`-o`: the files get the extracting user as owner, in GNU tar and in
+/// busybox) and removed, then pg_restore reads the directory. `$1` and
+/// `$1.d` are removed on every path. Arguments as for
+/// [`RESTORE_REGISTERED`].
+pub(crate) const RESTORE_REGISTERED_DIRECTORY: &str = concat!(
+    size_check!(),
+    digest_check!(),
+    "mkdir \"$1.d\" && tar -x -o -f \"$1\" -C \"$1.d\"; t=$?; rm -f \"$1\"; ",
+    "[ \"$t\" -eq 0 ] || { rm -rf \"$1.d\"; echo \"boneli-data: $1 did not extract (tar exit $t)\" >&2; exit 1; }; ",
+    quiet!(),
+    restore_start!(),
+    "pg_restore --exit-on-error --no-owner --no-privileges --dbname=\"$3\" --format=directory \"$1.d\"",
+    restore_end!("rm -rf \"$1\" \"$1.d\"")
+);
+
+/// Removes a file and the directory a registered directory dump extracts
+/// to, best effort after a failure. `$1`: the file.
+pub(crate) const REMOVE: &str = "rm -rf \"$1\" \"$1.d\"";
 
 /// Every script the adapter runs.
-pub(crate) const SCRIPTS: [&str; 6] = [PSQL, PREPARE, APPEND, RESTORE_SQL, RESTORE_DUMP, REMOVE];
+pub(crate) const SCRIPTS: [&str; 8] = [
+    PSQL,
+    PREPARE,
+    APPEND,
+    RESTORE_SQL,
+    RESTORE_DUMP,
+    RESTORE_REGISTERED,
+    RESTORE_REGISTERED_DIRECTORY,
+    REMOVE,
+];
 
 /// The standard base64 alphabet (RFC 4648, §4).
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -171,6 +235,7 @@ yes \"$line\" | head -c 2097152
 yes \"WARNING:  $line\" | head -c 2097152 >&2
 echo 'ERROR:  the last error' >&2
 cat \"$STUB_SEEDS\"/* 2>/dev/null | wc -c > \"$STUB_SIZE\"
+[ -n \"$STUB_LIST\" ] && { for a; do last=$a; done; ls \"$last\" > \"$STUB_LIST\" 2>&1; }
 [ \"$STUB_EXIT\" = kill ] && kill -9 $$
 exit \"$STUB_EXIT\"
 ";
@@ -234,6 +299,7 @@ exit \"$STUB_EXIT\"
             .env("STUB_EXIT", exit)
             .env("STUB_SEEDS", dir.join("seeds"))
             .env("STUB_SIZE", dir.join("size"))
+            .env("STUB_LIST", dir.join("list"))
             .env_remove("PGOPTIONS");
         if let Some(options) = options {
             command.env("PGOPTIONS", options);
@@ -326,6 +392,163 @@ exit \"$STUB_EXIT\"
         );
         assert!(!file.exists());
         assert!(!s.0.join("options").exists(), "the restore ran");
+    }
+
+    /// The SHA-256 of `bytes`, as `sha256sum` prints it.
+    fn hex_digest(bytes: &[u8]) -> String {
+        boneli_https::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A registered dump whose bytes differ from the registration (#182
+    /// plan): exit 1, the file removed, pg_restore never ran; the right
+    /// digest restores.
+    #[test]
+    fn digest_mismatch_stops_before_the_restore() {
+        let s = scratch("digest");
+        let file = s.0.join("seeds").join("k_s1");
+        let file_text = file.to_str().expect("UTF-8");
+        let bytes = b"PGDMP fake archive\n";
+        let right = hex_digest(bytes);
+        let mut wrong = right.clone().into_bytes();
+        wrong[63] = if wrong[63] == b'0' { b'1' } else { b'0' };
+        let wrong = String::from_utf8(wrong).expect("hex");
+        for restore in [RESTORE_REGISTERED, RESTORE_REGISTERED_DIRECTORY] {
+            std::fs::write(&file, bytes).expect("dump");
+            let _ = std::fs::remove_file(s.0.join("options"));
+            let size = bytes.len().to_string();
+            let out = script(
+                &s.0,
+                restore,
+                &[file_text, &size, "k_s1", &wrong],
+                None,
+                "0",
+            );
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("has SHA-256 {right}, expected {wrong}")),
+                "{err}"
+            );
+            assert!(!file.exists(), "the dump stayed");
+            assert!(!s.0.join("options").exists(), "pg_restore ran");
+        }
+        std::fs::write(&file, bytes).expect("dump");
+        let size = bytes.len().to_string();
+        let out = script(
+            &s.0,
+            RESTORE_REGISTERED,
+            &[file_text, &size, "k_s1", &right],
+            None,
+            "quiet",
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(s.0.join("options").exists(), "pg_restore did not run");
+        assert!(!file.exists(), "the dump stayed");
+    }
+
+    /// A directory dump packed as tar (#182 plan): a corrupt tar fails
+    /// before pg_restore, a failing pg_restore reports its last error
+    /// through the 64 KiB tail, and a success restores the extracted
+    /// directory; `$1` and `$1.d` are gone on every path.
+    #[test]
+    fn directory_restore_extracts_and_cleans_up() {
+        let s = scratch("directory");
+        let file = s.0.join("seeds").join("k_s1");
+        let file_text = file.to_str().expect("UTF-8");
+        let extracted = s.0.join("seeds").join("k_s1.d");
+        // A directory dump: toc.dat and one data file, packed as the
+        // operator guide says.
+        let source = s.0.join("dumpdir");
+        std::fs::create_dir_all(&source).expect("dump dir");
+        std::fs::write(source.join("toc.dat"), b"PGDMP toc").expect("toc");
+        std::fs::write(source.join("3001.dat.gz"), b"rows").expect("data");
+        let tar = s.0.join("dump.tar");
+        let status = Command::new("tar")
+            .arg("-cf")
+            .arg(&tar)
+            .arg("-C")
+            .arg(&source)
+            .arg(".")
+            .status()
+            .expect("tar runs");
+        assert!(status.success());
+        let packed = std::fs::read(&tar).expect("tar");
+        let corrupt = vec![b'x'; 2048];
+        for (what, bytes, exit, code) in [
+            ("corrupt", &corrupt, "0", 1),
+            ("pg_restore fails", &packed, "1", 1),
+            ("success", &packed, "0", 0),
+        ] {
+            std::fs::write(&file, bytes).expect("dump");
+            for f in ["options", "list"] {
+                let _ = std::fs::remove_file(s.0.join(f));
+            }
+            let size = bytes.len().to_string();
+            let digest = hex_digest(bytes);
+            let out = script(
+                &s.0,
+                RESTORE_REGISTERED_DIRECTORY,
+                &[file_text, &size, "k_s1", &digest],
+                None,
+                exit,
+            );
+            assert_eq!(out.status.code(), Some(code), "{what}: {out:?}");
+            assert!(!file.exists(), "{what}: the tar stayed");
+            assert!(!extracted.exists(), "{what}: the directory stayed");
+            assert!(
+                out.stderr.len() <= 65_536,
+                "{what}: {} bytes",
+                out.stderr.len()
+            );
+            match what {
+                "corrupt" => {
+                    assert!(!s.0.join("options").exists(), "pg_restore ran");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("did not extract"),
+                        "{out:?}"
+                    );
+                }
+                _ => {
+                    let listed = std::fs::read_to_string(s.0.join("list")).expect("list");
+                    assert_eq!(listed, "3001.dat.gz\ntoc.dat\n", "{what}");
+                    assert!(
+                        out.stderr.ends_with(b"ERROR:  the last error\n"),
+                        "{what}: the tail lost the error"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `REMOVE`, the cleanup after a failed load, clears a directory
+    /// dump's extraction `$1.d` too, in a real shell: with the tar still
+    /// there and with only the extraction left (a kill during pg_restore,
+    /// after the script removed the tar), nested files included.
+    #[test]
+    fn remove_clears_the_extraction() {
+        let s = scratch("remove");
+        let file = s.0.join("seeds").join("k_s1");
+        let file_text = file.to_str().expect("UTF-8");
+        let extracted = s.0.join("seeds").join("k_s1.d");
+        for with_tar in [true, false] {
+            std::fs::create_dir_all(extracted.join("sub")).expect("extraction");
+            std::fs::write(extracted.join("toc.dat"), b"PGDMP toc").expect("toc");
+            std::fs::write(extracted.join("sub").join("3001.dat.gz"), b"rows").expect("data");
+            if with_tar {
+                std::fs::write(&file, b"tar bytes").expect("tar");
+            }
+            let out = script(&s.0, REMOVE, &[file_text], None, "0");
+            assert_eq!(out.status.code(), Some(0), "{with_tar}: {out:?}");
+            assert!(!file.exists(), "{with_tar}: the tar stayed");
+            assert!(!extracted.exists(), "{with_tar}: the extraction stayed");
+        }
+        let left: Vec<_> = std::fs::read_dir(s.0.join("seeds"))
+            .expect("seed dir")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
