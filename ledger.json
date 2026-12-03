@@ -2283,41 +2283,61 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 205,
+   "title": "Replica configuration for Twenty and a green baseline in the sandbox",
+   "epic": 24,
+   "order": 89,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T18:06:28+00:00",
+   "priority": "P2",
+   "size": "large",
+   "deps": [
+    13
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 204,
+   "title": "Replica configuration for Documenso and a green baseline in the sandbox",
+   "epic": 24,
+   "order": 90,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T18:06:28+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    13
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T00:40:49+00:00",
-   "issue": 182,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e9643621",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-03T00:40:49+00:00",
-   "issue": 191,
-   "from": "ready",
-   "to": "claimed",
-   "by": "a994ac16",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-03T00:59:19+00:00",
-   "issue": 182,
-   "from": "claimed",
-   "to": "claimed",
-   "by": "dispatch",
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
-  },
-  {
-   "at": "2026-12-03T00:59:23+00:00",
-   "issue": 191,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "a994ac16",
-   "note": null
-  },
   {
    "at": "2026-12-03T01:05:31+00:00",
    "issue": 179,
@@ -2685,6 +2705,38 @@
    "to": "implementing",
    "by": "0cc9fde2",
    "note": null
+  },
+  {
+   "at": "2026-12-03T18:06:28+00:00",
+   "issue": 205,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T18:06:28+00:00",
+   "issue": 204,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T18:06:28+00:00",
+   "issue": 205,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-03T18:06:28+00:00",
+   "issue": 204,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2708,10 +2760,12 @@
   182,
   196,
   198,
-  199
+  199,
+  204,
+  205
  ],
  "xopen": [],
- "updated_at": "2026-12-03T18:03:17+00:00",
+ "updated_at": "2026-12-03T18:06:28+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
