@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "1e688737",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T02:01:42+00:00",
+   "updated_at": "2026-12-03T02:01:50+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -308,10 +308,10 @@
     "agent"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2213,14 +2213,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T08:41:19+00:00",
-   "issue": 180,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "62d6804c",
-   "note": null
-  },
-  {
    "at": "2026-12-02T08:43:05+00:00",
    "issue": 156,
    "from": "claimed",
@@ -2611,6 +2603,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-03T02:01:50+00:00",
+   "issue": 12,
+   "from": "ready",
+   "to": "claimed",
+   "by": "1e688737",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2638,7 +2638,7 @@
   192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T02:01:42+00:00",
+ "updated_at": "2026-12-03T02:01:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
