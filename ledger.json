@@ -2090,16 +2090,16 @@
    "title": "boneli-sys: measure whether fsync from a sandbox on ext4 with fast_commit holds host writes, and decide",
    "epic": null,
    "order": 81,
-   "state": "pr-review",
-   "owner": "1177f9a5",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 186,
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-02T19:56:44+00:00",
+   "updated_at": "2026-12-03T01:05:31+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2188,14 +2188,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T08:34:09+00:00",
-   "issue": 180,
-   "from": "claimed",
-   "to": "ready",
-   "by": "fb9793c2",
-   "note": "Waits for PR #177 (closes #8): delayed_allocation is not on main yet"
-  },
   {
    "at": "2026-12-02T08:34:15+00:00",
    "issue": 180,
@@ -2587,6 +2579,14 @@
    "to": "plan-review",
    "by": "a994ac16",
    "note": null
+  },
+  {
+   "at": "2026-12-03T01:05:31+00:00",
+   "issue": 179,
+   "from": "pr-review",
+   "to": "done",
+   "by": "1177f9a5",
+   "note": null
   }
  ],
  "open": [
@@ -2609,13 +2609,12 @@
   49,
   69,
   178,
-  179,
   182,
   190,
   191
  ],
  "xopen": [],
- "updated_at": "2026-12-03T00:59:23+00:00",
+ "updated_at": "2026-12-03T01:05:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
