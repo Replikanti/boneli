@@ -318,6 +318,23 @@ pub enum Error {
     /// A cgroup did not report `frozen 1` within this bound after a write
     /// of `cgroup.freeze`; it was thawed again (ADR-042, D5).
     CgroupFreezeTimeout(Duration),
+    /// This process cannot hold a [`crate::init::Init`] (ADR-050).
+    NotInit(crate::init::NotInit),
+    /// A signal number outside 1 to 64, or one an
+    /// [`crate::init::Init`] cannot block or takes for itself (`SIGKILL`,
+    /// `SIGSTOP`, `SIGCHLD`).
+    InvalidSignal(i32),
+    /// A pid of 0 or below, which would signal a process group or every
+    /// process (ADR-050); nothing was sent.
+    ForwardTarget(i32),
+    /// The program of [`crate::init::Init::spawn`] could not be executed:
+    /// the errno of its `execve`. The child exited and was reaped.
+    Exec {
+        /// The `errno`.
+        errno: i32,
+    },
+    /// A Unix socket path that cannot be addressed.
+    SocketPath(&'static str),
 }
 
 impl Error {
@@ -510,6 +527,18 @@ impl fmt::Display for Error {
                 f,
                 "the cgroup was not frozen {t:?} after cgroup.freeze; thawed again"
             ),
+            Error::NotInit(why) => write!(f, "not a PID namespace's init: {why}"),
+            Error::InvalidSignal(signo) => {
+                write!(f, "{signo} is not a signal an init can block and forward")
+            }
+            Error::ForwardTarget(pid) => write!(
+                f,
+                "refusing to signal pid {pid}, which names a process group or every process"
+            ),
+            Error::Exec { errno } => {
+                write!(f, "the program could not be executed: {}", strerror(*errno))
+            }
+            Error::SocketPath(why) => write!(f, "the Unix socket path {why}"),
         }
     }
 }

@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier};
 
-use boneli_private_dir::{Error, create_new_root, prepare_root};
+use boneli_private_dir::{Error, check_ancestor_dirs, create_new_root, prepare_root};
 
 /// A directory under `CARGO_TARGET_TMPDIR`, unique per process and call,
 /// removed on drop even when a test left directories without `u+w`.
@@ -224,6 +224,60 @@ fn root_ancestor_rules() {
         let root = parent.join("store");
         assert_eq!(prepare_root(&root, &any).expect("an accepted parent"), root);
         assert_eq!(mode_of(&root), 0o700, "{mode:o}");
+    }
+}
+
+/// The ancestor rule alone (`check_ancestor_dirs`, ADR-050 D4): the
+/// directory given and each above it, deepest offender first; a relative
+/// path or one with a dot component is refused on its text.
+#[test]
+fn ancestor_dirs_alone() {
+    let tmp = TempDir::new("ancestor-dirs");
+    for (i, mode) in [0o777, 0o775, 0o757, 0o770, 0o707].into_iter().enumerate() {
+        let shared = tmp.path().join(format!("shared{i}"));
+        std::fs::create_dir(&shared).expect("dir");
+        chmod(&shared, mode);
+        let (path, reason) = match check_ancestor_dirs(&shared) {
+            Err(Error::Rule { path, reason }) => (path, reason),
+            other => panic!("{mode:o}: {other:?}"),
+        };
+        assert_eq!((path.as_path(), reason), (shared.as_path(), ANCESTOR_MODE));
+        let deep = shared.join("mid");
+        std::fs::create_dir(&deep).expect("dir");
+        chmod(&deep, 0o755);
+        match check_ancestor_dirs(&deep) {
+            Err(Error::Rule { path, .. }) => assert_eq!(path, shared, "{mode:o}"),
+            other => panic!("{mode:o}: {other:?}"),
+        }
+    }
+    for (i, mode) in [0o1777, 0o1775, 0o1757, 0o755, 0o711, 0o700]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = tmp.path().join(format!("ok{i}"));
+        std::fs::create_dir(&dir).expect("dir");
+        chmod(&dir, mode);
+        check_ancestor_dirs(&dir).unwrap_or_else(|e| panic!("{mode:o}: {e}"));
+    }
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"").expect("write");
+    match check_ancestor_dirs(&file) {
+        Err(Error::Rule { path, reason }) => {
+            assert_eq!(path, file);
+            assert_eq!(reason, "an ancestor of the root must be a directory");
+        }
+        other => panic!("a file: {other:?}"),
+    }
+    for bad in [
+        PathBuf::from("relative"),
+        tmp.path().join("ok0/../shared0"),
+        tmp.path().join("./ok0"),
+    ] {
+        assert!(
+            matches!(check_ancestor_dirs(&bad), Err(Error::Rule { .. })),
+            "{}",
+            bad.display()
+        );
     }
 }
 

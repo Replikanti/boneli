@@ -281,6 +281,7 @@ fn pod_of_node_and_postgres() {
             allow_supplementary_groups: true,
             allow_binfmt_interpreters: true,
         },
+        shim: None,
     })
     .unwrap_or_else(|e| panic!("new: {e}"));
     let spec = SandboxSpec {

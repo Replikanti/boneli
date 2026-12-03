@@ -61,13 +61,24 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Creates `<CARGO_TARGET_TMPDIR>/<tag>-<pid>-<counter>`.
+    /// Creates `<CARGO_TARGET_TMPDIR>/<tag>-<pid>-<counter>`. A tree of
+    /// that name is stale: a process that ended without dropping its tree
+    /// (one that `_exit`s) had the same pid, and a restored CI cache keeps
+    /// such trees, so [`Tree::at`] removes it first.
     pub fn new(tag: &str) -> Tree {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create the fixture dir");
+        Tree::at(
+            &Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("{tag}-{}-{n}", std::process::id())),
+        )
+    }
+
+    /// Creates the empty directory `path`, after removing whatever a
+    /// stale tree left there.
+    pub fn at(path: &Path) -> Tree {
+        remove_tree(path);
+        std::fs::create_dir_all(path).expect("create the fixture dir");
         let path = path.canonicalize().expect("canonicalize the fixture dir");
         Tree { path }
     }
@@ -87,17 +98,25 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        fn open_up(dir: &Path) {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    open_up(&entry.path());
-                }
+        remove_tree(&self.path);
+    }
+}
+
+/// Removes the tree at `path`, if any, after making every directory in it
+/// writable again: overlay creates `work/work` with mode 0.
+fn remove_tree(path: &Path) {
+    fn open_up(dir: &Path) {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                open_up(&entry.path());
             }
         }
-        open_up(&self.path);
-        let _ = std::fs::remove_dir_all(&self.path);
     }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        open_up(path);
+    }
+    let _ = std::fs::remove_dir_all(path);
 }
 
 /// Creates the base layer at `layer`: the mount points, `etc/ld.so.cache`

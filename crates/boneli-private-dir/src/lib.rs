@@ -15,6 +15,10 @@
 //! `mkdir` under its resolved, checked parent, and one that exists is an
 //! error.
 //!
+//! [`check_ancestor_dirs`] applies the ancestor rule alone, to the
+//! directory of a file the caller trusts in place (the sandbox's shim,
+//! ADR-050).
+//!
 //! [`remove_tree`] removes a tree of any depth while it holds one directory
 //! descriptor, for the stores' own trees and the sandbox's sealed layers
 //! (ADR-042, D6).
@@ -169,6 +173,25 @@ fn check_ancestors(dir: &Path, uid: u32) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Checks `dir` and each of its ancestors by the ancestor rule of a root
+/// (sshd's `StrictModes`, ADR-021 D2): a directory owned by root or the
+/// caller, not writable by its group or others unless it is sticky. For a
+/// file the caller must trust in place, such as the sandbox's shim
+/// (ADR-050, D4): pass the file's parent, so no one else can rename
+/// another file over it once it is checked. `dir` must be absolute,
+/// without a `.` or `..` component, and its own resolved path, so the walk
+/// sees no symlink; an error names the deepest offender.
+pub fn check_ancestor_dirs(dir: &Path) -> Result<(), Error> {
+    if !dir.is_absolute() || has_dot_component(dir) {
+        return Err(rule(
+            dir,
+            "must be absolute, without a '.' or '..' component",
+        ));
+    }
+    let uid = own_uid(dir)?;
+    check_ancestors(dir, uid)
 }
 
 /// Creates `dir` with mode `0o700` where it is missing, its missing
