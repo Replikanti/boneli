@@ -1845,6 +1845,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-data-postgres` (#207, ADR-059 proposed, amends ADR-056 D2, D3
+  and D8): a registered dump's host side is bounded. The open with its
+  checks, every chunk read and the end check run on a reader thread per
+  load, `boneli-dump-reader`, and the load waits for each answer at most
+  `transfer_ms` (the open) or what is left of it (each chunk), so a
+  lookup or read that hangs on any file system (Lustre, GPFS, a loop
+  device over NFS, a stacking layer on a network mount) fails the load
+  instead of blocking it. A hung reader stays until its read returns or
+  the runner exits; until then later loads of the same registered path
+  are refused at once, and every other dump keeps loading. The runner's
+  mountinfo is read as bytes with strict octal escapes, so a mount point
+  that is not UTF-8 no longer fails every registered load; a mountinfo
+  that cannot be read or parsed, or that has no mount covering the dump,
+  now refuses the load also under `allow_dump_in_argv`, which covers
+  `hidepid` only (before, a mountinfo that did not parse skipped the
+  mount check under the override). The refused file systems grow from 15
+  to 27 (ACFS, aufs, BeeGFS, GPFS, IBRIX, Lustre, PanFS, Parallels and
+  VirtualBox and VMware shared folders, StorNext, OrangeFS), and
+  `fuseblk.<subtype>` is refused by name like `fuse.<subtype>`.
+
 - `boneli-sandbox-linux` (#190, ADR-049 D7): the fast commit check of the
   adapter root sees through overlayfs and ecryptfs. A root on either
   passed on its own type before, although a pod's `fsync` reaches the
