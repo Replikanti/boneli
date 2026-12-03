@@ -2114,7 +2114,7 @@
    "title": "Deliver a customer's anonymized database snapshot into a pod (data ladder step 2)",
    "epic": null,
    "order": 82,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e9643621",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2123,7 +2123,7 @@
    "parked": null,
    "pr": null,
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-03T00:59:19+00:00",
+   "updated_at": "2026-12-03T03:21:10+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2238,14 +2238,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T19:46:37+00:00",
-   "issue": 156,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "4a278e47",
-   "note": null
-  },
   {
    "at": "2026-12-02T19:52:13+00:00",
    "issue": 178,
@@ -2637,6 +2629,14 @@
    "to": "stopped",
    "by": "0cc9fde2",
    "note": "scout RESCOPE: real size is large (replica format, three application environments, seeds and template databases); waits for the operator's decision on the split"
+  },
+  {
+   "at": "2026-12-03T03:21:10+00:00",
+   "issue": 182,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e9643621",
+   "note": null
   }
  ],
  "open": [
@@ -2662,7 +2662,7 @@
   196
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:20:07+00:00",
+ "updated_at": "2026-12-03T03:21:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
