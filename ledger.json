@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: runner selection, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "8e6785b9",
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-03T02:22:04+00:00",
+   "note": "scout RESCOPE: the criterion 'boneli-runner selects its Sandbox adapter from configuration' needs boneli-runner, which is not on main (#33 open, behind #32 and #12). Everything else is ready (#8, #9 closed). Waits for a decision: move that criterion to #33, or add #33 to Depends on.",
+   "updated_at": "2026-12-03T02:24:53+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2213,14 +2213,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-02T09:40:28+00:00",
-   "issue": 162,
-   "from": "pr-review",
-   "to": "done",
-   "by": "1e5b8ccb",
-   "note": null
-  },
-  {
    "at": "2026-12-02T09:40:39+00:00",
    "issue": 31,
    "from": "ready",
@@ -2611,6 +2603,14 @@
    "to": "claimed",
    "by": "8e6785b9",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-03T02:24:53+00:00",
+   "issue": 49,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "8e6785b9",
+   "note": "scout RESCOPE: the criterion 'boneli-runner selects its Sandbox adapter from configuration' needs boneli-runner, which is not on main (#33 open, behind #32 and #12). Everything else is ready (#8, #9 closed). Waits for a decision: move that criterion to #33, or add #33 to Depends on."
   }
  ],
  "open": [
@@ -2637,7 +2637,7 @@
   192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T02:22:42+00:00",
+ "updated_at": "2026-12-03T02:24:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
