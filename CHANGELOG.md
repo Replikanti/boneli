@@ -1344,6 +1344,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sessions, and noisy seeds and late kills on PostgreSQL 17 in a pod,
   and `oci-acceptance` now also runs on pull requests that touch
   `crates/boneli-data-postgres/**`.
+- ADR-054 (proposed, part 1 of #49): how a composition root selects its
+  `Sandbox` adapter. One compiled-in adapter by the configuration key
+  `sandbox.adapter` (a name `[a-z][a-z0-9-]{0,30}`, `linux` today) from a
+  static table in the root; an unknown name, an adapter not compiled in
+  or a failing constructor ends the root at startup with an error that
+  lists the names the build has, and no other adapter is tried; an absent
+  key selects `linux` while it is the only adapter. No Cargo features for
+  adapter selection, with the trigger to revisit; an adapter is compiled
+  in only if it passes the contract and isolation suites in CI on every
+  shipped target; the root writes the selected name at startup. The
+  roots implement it: `boneli-runner` (#33) and `boneli-cli` (#32).
 
 - `boneli-agent-claude-code`, part 1 of #12 (ADR-053, proposed): the
   pure core of the `Agent` adapter on Claude Code, no sandbox yet.
