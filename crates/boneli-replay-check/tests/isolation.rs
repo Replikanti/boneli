@@ -69,6 +69,20 @@ fn correct_oom_outcomes_pass() {
     }
 }
 
+/// Review of #202, run 3, 4: a probe program given through a symbolic
+/// link (`/bin` in a merged-/usr image) passes; the walk finds it at the
+/// canonical path the probe reports.
+#[test]
+fn program_behind_a_symlinked_directory_passes() {
+    let host = model_host();
+    let found = isolation::run_all(|| {
+        let mut f = fixture(&host, None);
+        f.probe.program = String::from("/bin/isolation-probe");
+        f
+    });
+    assert_eq!(found, vec![]);
+}
+
 #[test]
 fn model_sandbox_passes_isolation() {
     let host = model_host();

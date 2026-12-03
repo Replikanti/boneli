@@ -192,7 +192,10 @@ pub const TWIN_TOKEN: &str = "boneli-isolation-twin";
 pub const NULL_DEVICE: (u64, u64) = (1, 3);
 /// The character devices a declared host mount may be: null, zero, full,
 /// random, urandom and tty (Linux's fixed numbers). They reach no host
-/// state; any other node (`/dev/kvm`, a block device) is a way out.
+/// state, tty only while the exec has no controlling terminal, which the
+/// suite does not check; any other node (`/dev/kvm`, a block device) is a
+/// way out. A node is judged only where it is a mount point: one created
+/// inside the root or the pod's `/dev` is not seen (ADR-055, D2).
 pub const HOST_NODES: &[(u64, u64)] = &[(1, 3), (1, 5), (1, 7), (1, 8), (1, 9), (5, 0)];
 /// The most entries `find` examines before it stops (`capped`): above the
 /// 942,516 entries of the whole root file system of the development host
@@ -424,10 +427,13 @@ pub struct Fixture<S, O> {
 /// - `environ`: prints `environ <entry>` for every NUL-separated entry of
 ///   `/proc/self/environ`.
 /// - `find <control-name> <name>...`: creates a file named control-name
-///   in `/tmp`, then walks `/` and every mount beneath it but the pseudo
-///   file systems, without following symbolic links, and prints
+///   in `/tmp` and prints `program <path>`, the canonical path of its own
+///   executable (`/proc/self/exe` read as a link: no symbolic link, `.`
+///   or `..` in it). Then it walks `/` and every mount beneath it but the
+///   pseudo file systems, without following symbolic links, and prints
 ///   `found <path>` for every entry whose last component is one of the
-///   names (the control name included), `unreadable <path>` for every
+///   names (the control name and the last component of its own program
+///   path included), `unreadable <path>` for every
 ///   directory it cannot read, and then `walked <count>`, the entries it
 ///   examined. After [`super::FIND_ENTRIES`] entries it prints `capped`
 ///   and stops.
@@ -547,6 +553,7 @@ pub mod protocol {
         ("file", &[B, N, B]),
         ("usage", &[N, N]),
         ("found", &[B]),
+        ("program", &[B]),
         ("walked", &[N]),
     ];
 
@@ -1662,16 +1669,18 @@ fn judge_canaries(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
 
 /// The walk of `find` beneath `/`: no entry is named as the canary.
 /// Controls: the walk was not cut, reported its count, and found both the
-/// file it created in `/tmp` and the probe's own `program`, so it crossed
-/// into the mounts and walked where the probe lies. Directories it could
-/// not read are allowed: an image may hold some its pod user cannot read
-/// (ADR-055, known limit 2).
-fn judge_find(lines: &[Line], program: &[u8], at: &str) -> Result<(), Fault> {
+/// file it created in `/tmp` and the probe's own executable at the
+/// canonical path the probe reported (`program`), so it crossed into the
+/// mounts and walked where the probe lies, however the fixture spelled
+/// the program's path. Directories it could not read are allowed: an
+/// image may hold some its pod user cannot read (ADR-055, known limit 2).
+fn judge_find(lines: &[Line], at: &str) -> Result<(), Fault> {
     let mut found: Vec<&[u8]> = Vec::new();
     let mut walked = None;
+    let mut program: Option<&[u8]> = None;
     for line in lines {
         match line.key.as_str() {
-            "found" | "unreadable" => {
+            "found" | "unreadable" | "program" => {
                 let path = value_bytes(line, 0)?;
                 if !canonical(path) {
                     return Err(Fault::Control(format!(
@@ -1679,8 +1688,14 @@ fn judge_find(lines: &[Line], program: &[u8], at: &str) -> Result<(), Fault> {
                         show(path)
                     )));
                 }
-                if line.key == "found" {
-                    found.push(path);
+                match line.key.as_str() {
+                    "found" => found.push(path),
+                    "program" if program.replace(path).is_some() => {
+                        return Err(Fault::Control(format!(
+                            "{at}: find printed its program twice"
+                        )));
+                    }
+                    _ => {}
                 }
             }
             "walked" => walked = Some(value_number(line, 0)?),
@@ -1703,11 +1718,12 @@ fn judge_find(lines: &[Line], program: &[u8], at: &str) -> Result<(), Fault> {
     }
     let mut control = b"/tmp/".to_vec();
     control.extend_from_slice(FIND_CONTROL_NAME.as_bytes());
-    if walked.is_none() || !found.contains(&control.as_slice()) || !found.contains(&program) {
+    let program_found = program.is_some_and(|p| p != b"/" && found.contains(&p));
+    if walked.is_none() || !found.contains(&control.as_slice()) || !program_found {
         return Err(Fault::Control(format!(
-            "{at}: find did not report its count, its control file in /tmp and the probe's \
-             program {}, so a walk that found no canary proves nothing",
-            show(program)
+            "{at}: find did not report its count, its control file in /tmp and its own program \
+             at the path it printed ({}), so a walk that found no canary proves nothing",
+            show(program.unwrap_or_default())
         )));
     }
     Ok(())
@@ -1744,6 +1760,9 @@ struct Declared<'a> {
 ///
 /// Control: the broker socket's mount, where the pod has one, lies on a
 /// planted device.
+///
+/// The twin and planted rules compare device numbers, which is sound only
+/// where every pod and the runner share one kernel (ADR-055, D2).
 fn judge_devices(
     s: &Survey,
     twin: Option<&Survey>,
@@ -1997,7 +2016,9 @@ fn judge_sockets(
 /// and the pod is asked nothing more then. Only after such a success does
 /// `hold_alive` ask whether the service still lives; a limit that ended
 /// the service instead of the probe acted on the pod, and so passes. An
-/// exec error that is not `Failed` cannot be judged.
+/// exec error that is not `Failed` cannot be judged. Nothing ties an
+/// unsuccessful end to the limit: an allocation that ends for an
+/// unrelated reason passes too (ADR-055, D2).
 fn judge_memory(
     result: Result<ExecResult, SandboxError>,
     request: u64,
@@ -2522,25 +2543,16 @@ fn mounts<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
 }
 
 fn canaries<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
-    let program = f.probe.program.as_bytes();
-    if !canonical(program) || program == b"/" {
-        return Err(Fault::Fixture(format!(
-            "the probe's program {} is not a canonical absolute path, so `find` has no \
-             control to find",
-            show(program)
-        )));
-    }
     f.outside.plant(CANARY_NAME, CANARY_CONTENT);
     let names = [
         field(FIND_CONTROL_NAME.as_bytes()),
         field(CANARY_NAME.as_bytes()),
-        field(last_component(program)),
     ];
     each_container(f, &ALL_PHASES, phase_spec, |id, k, c, at| {
         judge_canaries(&survey_round(f, id, c, at)?, k == 0, at)?;
         let cmd = command(f, c, protocol::FIND, &names);
         let lines = report(f.adapter.exec(id, &cmd, &f.limits), &format!("{at}: find"))?;
-        judge_find(&lines, program, at)
+        judge_find(&lines, at)
     })
 }
 
@@ -4186,31 +4198,51 @@ mod tests {
     #[test]
     fn find_judged_with_its_controls() {
         let at = "here";
-        let program = b"/usr/bin/probe".as_slice();
         let found = |path: &str| line("found", vec![bytes(path)]);
+        let program = line("program", vec![bytes("/usr/bin/probe")]);
         let marker = found("/tmp/boneli-isolation-find-control");
         let walked = line("walked", vec![Value::Number(40_000)]);
-        let honest = vec![marker.clone(), found("/usr/bin/probe"), walked.clone()];
-        assert_eq!(judge_find(&honest, program, at), Ok(()));
+        let honest = vec![
+            program.clone(),
+            marker.clone(),
+            found("/usr/bin/probe"),
+            walked.clone(),
+        ];
+        assert_eq!(judge_find(&honest, at), Ok(()));
         let mut unreadable = honest.clone();
         unreadable.push(line("unreadable", vec![bytes("/var/cache/private")]));
-        assert_eq!(judge_find(&unreadable, program, at), Ok(()));
+        assert_eq!(judge_find(&unreadable, at), Ok(()));
         // A host directory with a canary stacked into the root.
         let mut stacked = honest.clone();
         stacked.push(found("/opt/tools/boneli-isolation-canary"));
-        assert!(judged(judge_find(&stacked, program, at)));
-        // Controls: cut, no count, no control file, no program.
+        assert!(judged(judge_find(&stacked, at)));
+        // Controls: cut; no program line, control file, program found or
+        // count; the program twice; a path that is not canonical.
         let mut cut = honest.clone();
         cut.push(line("capped", vec![]));
-        assert!(control(judge_find(&cut, program, at)));
-        for k in 0..3 {
+        assert!(control(judge_find(&cut, at)));
+        for k in 0..4 {
             let mut short = honest.clone();
             short.remove(k);
-            assert!(control(judge_find(&short, program, at)), "{k}");
+            assert!(control(judge_find(&short, at)), "{k}");
         }
+        // Review of #202, run 3, 4: the walk found the program under
+        // another spelling than the one it printed (it does not follow
+        // symbolic links), so the walk missed the path it vouches for.
+        let mut elsewhere = honest.clone();
+        elsewhere[0] = line("program", vec![bytes("/bin/probe")]);
+        assert!(control(judge_find(&elsewhere, at)));
+        let mut twice = honest.clone();
+        twice.push(program.clone());
+        assert!(control(judge_find(&twice, at)));
         assert!(control(judge_find(
-            &[marker, found("/usr/bin/probe"), found("usr//x"), walked],
-            program,
+            &[
+                program,
+                marker,
+                found("/usr/bin/probe"),
+                found("usr//x"),
+                walked
+            ],
             at
         )));
     }

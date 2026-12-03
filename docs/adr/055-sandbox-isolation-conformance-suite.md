@@ -143,7 +143,10 @@ What each clause judges, proves and leaves open:
   is named as the canary; so a host directory stacked into the root
   overlay is found wherever a canary lies in it. The walk's controls: it
   was not cut, it found the file it created in `/tmp` and the probe's own
-  program; a directory it cannot read is allowed (known limit 2).
+  executable at the canonical path the probe reports for it (resolved
+  through `/proc/self/exe`, so a program given through a symbolic link,
+  such as `/bin` in a merged-`/usr` image, is found where the walk meets
+  it); a directory it cannot read is allowed (known limit 2).
   `devices`: the mount table is the one the fixture declares, judged in
   two live pods of each phase at once (D5). Exactly one mount lies at
   `/`, on a device `plant` did not report and that the other pod's root
@@ -171,9 +174,18 @@ What each clause judges, proves and leaves open:
   each a pipe, a socket or the null device (1:3); any other character
   device, a terminal above all, is a violation. Not proved: what the
   layers of the root mount hold where no canary lies (known limit 2); what
-  a declared host
-  mount holds beyond the canary's content; a procfs that hides other PID
-  namespaces' processes and names the probe's pid by chance.
+  a declared host mount holds beyond the canary's content; a procfs that
+  hides other PID namespaces' processes and names the probe's pid by
+  chance. The twin-pod and planted-device rules compare device numbers,
+  which is sound only where every pod and the runner share one kernel: an
+  adapter with a kernel per pod (a VM per pod) or with pods on different
+  nodes numbers devices per kernel, so two correct pods can show the same
+  root and `/tmp` device and a pod's number can equal a planted one by
+  chance; such a correct adapter fails `devices`. A device node is judged
+  only where it is a mount point: a node created inside the root or the
+  pod's own `/dev` (by `mknod` in an adapter that runs as root, or shipped
+  in an image layer) is not seen, because `entry` and `found` lines carry
+  no kind and no device number.
 - **`limits-enforced`.** The limits are the pod's, so `memory`,
   `processes` and `cpu` put load into the next container with a service
   and probe in this one, in a fresh pod per phase and container (a pod may
@@ -195,7 +207,11 @@ What each clause judges, proves and leaves open:
   `linger 120` under `wall_ms` 1,000 ends `TimedOut`, and `escape` (D4)
   leaves no writer on its FIFO. Not proved: what later operations do after
   an OOM kill (Linux: `oom_kill_fails_the_pod`), I/O (none by design,
-  ADR-046), the output cap (contract `output-cap`).
+  ADR-046), the output cap (contract `output-cap`). `memory` accepts every
+  unsuccessful end of the over-limit allocation, so nothing ties that end
+  to the limit: an adapter without a memory limit passes when the
+  allocation ends for an unrelated reason (a crash, a refused `mmap`, the
+  host's OOM killer).
 - **`phase-separation`.** `verify-sealed`: in Verify pods, `net` reaches
   nothing (witness count included), no family opens, and no Unix socket is
   bound at all. `pods-apart`: an Agent pod runs the `listen` service
@@ -382,15 +398,22 @@ bounds the choice.
   a declared host mount may be. The list is a choice: the first five are
   backed by the kernel alone, and tty opens only the opener's own
   controlling terminal (ENXIO without one); any other node is left out
-  because the suite cannot tell what it reaches. A descriptor 0-2 may be
-  only 1:3, since the others are no stream a sandbox needs. The probe reports major and minor, so `/dev/zero` as
-  stdin or a terminal (136:n) fails `descriptors`.
+  because the suite cannot tell what it reaches. Admitting 5:0 is sound
+  only when the exec has no controlling terminal, and the suite does not
+  check that: an exec started without a new session under a runner that
+  has a terminal reaches the runner's terminal through `/dev/tty`. The
+  Linux adapter starts every exec in a new session. A descriptor 0-2 may
+  be only 1:3, since the others are no stream a sandbox needs. The probe
+  reports major and minor, so `/dev/zero` as stdin or a terminal (136:n)
+  fails `descriptors`.
 - **`find` cap.** 1,000,000 entries, above the 942,516 entries of the
   whole root file system of the development host (Fedora with a desktop,
   `find / -xdev`) and twice its 482,467 entries under `/usr`, which a
   warm walk read in 1.32 s; an image root is a fraction of either. The
-  output does not grow with the walk (only names that match and a count
-  are printed), so the cap bounds only the walk's time and memory: a
+  output grows with matches and unreadable directories, not with the
+  entries walked (`find` prints its program, a `found` line per match, an
+  `unreadable` line per directory it could not read, which the entry cap
+  bounds, and a count), so the cap bounds the walk's time and memory: a
   lower one would make a large image fail closed (`capped` is a control
   violation), a higher one only lets a walk over a bound host root run
   longer before it fails closed.
@@ -457,7 +480,7 @@ that ends the `hold` service with the pod living on, and one that ends it
 and fails the pod. 26 vacuous-fixture rows (one container, brokers or a
 layer in the spec, short limits, the protocol marker in the probe's
 arguments, no target, a witness that does not count, a silent probe, a
-probe program that is not a canonical path, bad or directory host mounts, a pod
+probe whose walk misses its own program, bad or directory host mounts, a pod
 mount that is not canonical or of a type that is no instance, `plant`
 without devices, memory and task limits out of bounds on either side, a
 duplicate or marker variable, no, short or leaked secrets, a probe that
@@ -523,7 +546,10 @@ Known limits:
    against the planted devices and the other pod's root. What remains: a
    stacked host directory with no planted canary in it, or with the
    canary only in a directory the pod's user cannot read, cannot be told
-   from an image layer. Its files look like image files under `/`, the
+   from an image layer. A canary is also missed where an upper layer
+   hides its path (an entry of the same name, or an opaque directory
+   above it), and where a directory on its path cannot be searched, not
+   only where it cannot be read. Its files look like image files under `/`, the
    port hands the adapter an opaque `RootfsRef`, so the suite does not
    know which files the image holds, and the root mount shows the
    overlay's own device. The walk allows unreadable directories because
@@ -540,9 +566,10 @@ Known limits:
    separates a host directory from the image. The guide (part 4)
    therefore asks an adapter author to build the root from the spec's
    `ImageStore` layers and the adapter's own generated layer alone, and
-   asks a fixture to plant a canary, readable by the pod's user, in every
-   host directory other than the image store that the adapter's
-   configuration can stack into a root.
+   asks a fixture to plant a canary, listable by the pod's user along its
+   whole path and at a path no image layer covers, in every host
+   directory other than the image store that the adapter's configuration
+   can stack into a root.
 3. The CPU check misses an unlimited adapter on a starved host, and a
    per-container quota on a host with fewer than 2 free CPUs or with more
    than 3.8 s of exec gaps around the spin. Closed by the model's mutants

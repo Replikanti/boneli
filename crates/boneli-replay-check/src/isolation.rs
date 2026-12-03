@@ -511,9 +511,24 @@ impl ModelSandbox {
                     return bad();
                 };
                 self.write(pod, ask.k, &format!("/tmp/{control}"), b"");
+                // The image merges /usr: /bin is a symbolic link to
+                // usr/bin, so the executable's canonical path is below
+                // /usr/bin however the command spells it.
+                let program = match command.program.strip_prefix("/bin/") {
+                    Some(rest) => format!("/usr/bin/{rest}"),
+                    None => command.program.clone(),
+                };
+                lines.push(encode(
+                    "program",
+                    &[Value::Bytes(program.clone().into_bytes())],
+                ));
+                let mut names = names.clone();
+                names.push(String::from(program.rsplit('/').next().unwrap_or_default()));
                 let mut walked = self.walk(pod, ask, &workspace);
-                // The image's own files, the probe among them.
+                // The image's own files, the probe among them; the walk
+                // lists /bin, the link, and does not follow it.
                 for path in [
+                    "/bin",
                     "/usr",
                     "/usr/bin",
                     "/etc",
@@ -523,7 +538,9 @@ impl ModelSandbox {
                 ] {
                     walked.push(String::from(path));
                 }
-                walked.push(command.program.clone());
+                if !self.has(IsolationBug::FindMissesProgram) {
+                    walked.push(program);
+                }
                 if self.has(IsolationBug::CanaryInRootLayer) {
                     // A host directory stacked into the root overlay.
                     walked.push(String::from("/opt/tools"));

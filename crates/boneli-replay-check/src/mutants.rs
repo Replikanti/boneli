@@ -3382,6 +3382,8 @@ pub enum IsolationBug {
     /// Not a mutant: the probe says every dumped file is one byte longer
     /// than what it printed.
     CutsDumpFiles,
+    /// Not a mutant: the probe's `find` walk misses its own executable.
+    FindMissesProgram,
     /// Not a mutant: a correct adapter whose pod fails once an OOM kill
     /// ended the probe, as the Linux adapter's does (review of #202,
     /// round 2).
@@ -4101,9 +4103,9 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             on_host(isolation::ModelOutside::without_devices),
         ),
         (
-            "a probe program that is not a canonical absolute path",
+            "a probe whose walk misses its own program",
             HOST,
-            with(|f| f.probe.program = String::from("isolation-probe")),
+            with_bug(IsolationBug::FindMissesProgram, |_| {}),
         ),
         (
             "a declared pod mount that is not canonical",
