@@ -458,9 +458,13 @@ target runs `boneli-data-postgres` on PostgreSQL in such pods (ADR-048):
 its contract suite (`postgres_data_passes_contract`, which prints the
 load, copy and remove timings) and its source forms, sessions and
 refusals (`postgres_data_forms_and_sessions`), noisy seeds and late
-kills (`postgres_data_noise_and_late_kills`), and late kills under a
+kills (`postgres_data_noise_and_late_kills`), late kills under a
 misconfigured prefix or session name (`postgres_data_misconfiguration`,
-ADR-052). Its `agent::` tests run `boneli-agent-claude-code` in
+ADR-052), and a registered dump of 1 GiB carried from the runner's disk
+into a pod (`postgres_data_registered_dump_at_size`, ADR-056), which
+prints the transport, restore and copy times and takes about 4.5 minutes
+on the dev host; the contract and forms tests load registered dumps too.
+Its `agent::` tests run `boneli-agent-claude-code` in
 `node:22` pods on the static shim, with a stub egress broker and a fake
 `claude` sealed through `prepare_binary` (ADR-053): no model and no
 credential. They need `BONELI_SHIM_BINARY` (as the shim's host tests;

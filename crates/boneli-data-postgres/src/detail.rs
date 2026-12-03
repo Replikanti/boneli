@@ -21,6 +21,42 @@ pub(crate) fn from_sandbox(step: &str, error: &SandboxError) -> DataError {
     failed(format!("{step}: {error}"))
 }
 
+/// The step that opens a registered dump on the host (ADR-056, D2).
+pub(crate) fn open_step(name: &str) -> String {
+    format!("open the registered dump \"{name}\"")
+}
+
+/// A registered dump refused because another local user could read it in
+/// the exec arguments that carry it (ADR-056, D8).
+pub(crate) fn argv_visible(name: &str, why: &str) -> String {
+    format!(
+        "check the host for the registered dump \"{name}\": {why}. The dump crosses the host \
+         as exec arguments; mount /proc with hidepid=invisible (or noaccess or ptraceable), \
+         or accept the risk with the override allow_dump_in_argv (ADR-056, D8)"
+    )
+}
+
+/// A `registered:` name the configuration does not list.
+pub(crate) fn not_registered(name: &str) -> String {
+    format!(
+        "the dump \"{name}\" is not registered: the operator lists the dumps registered:<name> \
+         can load in the adapter's configuration (ADR-056, D1)"
+    )
+}
+
+/// The transport passed its bound before the next exec (ADR-056, D3).
+pub(crate) fn transfer_passed(name: &str, transfer_ms: u64, done: u64, total: u64) -> String {
+    format!("transfer of \"{name}\" passed transfer_ms {transfer_ms} after chunk {done} of {total}")
+}
+
+/// A transport step killed at a wall time its bound cut.
+pub(crate) fn transfer_cut(name: &str, transfer_ms: u64) -> String {
+    format!(
+        "the wall time was cut to what was left of transfer_ms {transfer_ms} of the registered \
+         dump \"{name}\""
+    )
+}
+
 /// How a command ended, in words.
 fn status(status: ExitStatus, limits: &Limits) -> String {
     match status {

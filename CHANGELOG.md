@@ -1424,6 +1424,35 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `oci-acceptance` runs with the static shim, also on pull requests that
   touch `crates/boneli-agent-claude-code/**`.
 
+- `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
+  `registered:<name>` loads a dump the operator registered in
+  `PostgresConfig::dumps` (name, absolute host path, exact size up to
+  1 GiB, SHA-256, format `Custom` or `DirectoryTar`, `transfer_ms`). The
+  runner reads the host file one 98,301-byte chunk at a time under a
+  canonical-path, ancestor-directory (ADR-050 D4's), owner-and-mode,
+  `O_NOFOLLOW`, same-inode and exact-size rule, refuses it on a network,
+  FUSE or stacking file system (by `fstatfs` after the open, and by
+  mountinfo before the lookup: a network, FUSE or cluster mount anywhere
+  on the way, a stacking one only where the dump sits), carries
+  it into the database container's `/tmp` with ADR-048's exec-argument
+  transport, and the pod checks size and SHA-256 before `pg_restore`; a
+  directory dump packed as tar is extracted in the pod first. The dump
+  never enters the workspace. Because the dump crosses the host as exec
+  arguments, a registered load is refused unless every procfs mount the
+  runner sees has `hidepid` `noaccess`, `invisible` or `ptraceable`
+  (the guide's mount adds `gid=` the runner's primary group, so the
+  sandbox preflight can still read `/proc/1` below Linux 6.17);
+  `PostgresConfig::allow_dump_in_argv` overrides it and
+  `PostgresData::overridden()` reports it (ADR-056 D8). The transport's execs start within
+  `transfer_ms`, each cut to what is left. The `DataSnapshot` contract
+  gains `load-leaves-workspace` with its mutant; `boneli-acceptance`
+  loads a 1 GiB dump into a pod and prints the transport, restore and
+  copy times (`postgres_data_registered_dump_at_size`). Operator guide:
+  `docs/data-postgres.md`.
+
+- `boneli_sys::fs::file_system_type`: the `f_type` of an open file's file
+  system by `fstatfs` (ADR-056, D2).
+
 ### Changed
 
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind

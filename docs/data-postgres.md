@@ -1,0 +1,138 @@
+# PostgreSQL data in a pod: registering a dump
+
+`boneli-data-postgres` loads a replica's data into the pod's PostgreSQL
+(ADR-048). Next to seed files in the repository (`sql:<path>`,
+`dump:<path>`) and databases a program filled in the pod
+(`database:<name>`), it loads an anonymized dump you prepared on your
+side, for example with Greenmask: you register it on the runner's host
+under a name, and a source `registered:<name>` loads it (ADR-056). The
+dump never enters the workspace, so it is never part of a fix's diff.
+
+Boneli cannot check that a dump is masked. Registering one is your
+statement that it is fit to be read by the agent, whose model provider
+sees what it reads (`docs/ARCHITECTURE.md`, "Data and the LLM").
+
+## Formats
+
+- **Custom** (`DumpFormat::Custom`): an archive of `pg_dump -Fc`.
+- **Directory packed as tar** (`DumpFormat::DirectoryTar`): a directory of
+  `pg_dump -Fd`, Greenmask's format, packed into one file from inside the
+  dump directory:
+
+  ```sh
+  tar -cf /srv/boneli/dumps/shop.tar -C /path/to/greenmask/dump .
+  ```
+
+  Remote storage (Greenmask's S3 back-end) is not read: copy the dump to a
+  local file first.
+
+## Registering
+
+Each `RegisteredDump` in `PostgresConfig::dumps` has:
+
+| Field | Value |
+|---|---|
+| `name` | what the source names: `[a-z0-9][a-z0-9._-]{0,62}` |
+| `path` | the absolute path of the file, with no symlink at it or above it, no `.` or `..` and no trailing `/`; see where it may sit, below |
+| `bytes` | its exact size, `stat -c %s <file>`; at most 1 GiB (1,073,741,824 bytes) |
+| `sha256` | its digest as `sha256sum <file>` prints it: 64 lower-case hex digits |
+| `format` | `Custom` or `DirectoryTar` |
+| `transfer_ms` | the bound on carrying it into the pod, see below |
+
+A new dump is a new registration: its size and digest change. The pod
+compares both with what arrived before it restores anything, and a dump
+whose bytes differ fails the load with both digests in the detail.
+
+## Where a dump may sit
+
+A load opens the file only if (ADR-056 D2):
+
+- it lies on a local file system: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda,
+  FUSE (sshfs, virtiofs, GlusterFS, ...), OCFS2 and GFS2 are refused at
+  the dump and on every mount above it, because a lookup or read there
+  can wait on a server or a daemon without end, and nothing bounds a
+  read on the host; overlayfs and eCryptfs are refused where the dump
+  sits, but not above it (an overlay at `/` on ostree or composefs hosts
+  is fine for a dump on the local file system at `/var`). Other cluster
+  and network file systems (Lustre, GPFS, BeeGFS, OrangeFS) and a local
+  file system on a loop device backed by a network file are not
+  detected: do not put a dump there;
+- every directory above it is owned by root or the runner's user and not
+  writable by its group or others, unless sticky (`/tmp`), as for the
+  shim: whoever could rename one could put another file in the dump's
+  place after the check;
+- the file itself is owned by root or the runner's user and not writable
+  by its group or others.
+
+So keep dumps in a directory such as `/srv/boneli/dumps` (`chmod 700`,
+owned by the runner's user) on a local disk, at mode 0600.
+
+## Hiding the dump from other users
+
+The dump travels into the pod as exec arguments, 131,068 base64
+characters per process, and a process's arguments are readable in
+`/proc/<pid>/cmdline`. On a host whose `/proc` shows every process to
+every user, any local user could read the dump while it loads. A load is
+therefore refused unless every procfs mount the runner sees hides other
+users' processes (ADR-056 D8). Give the runner's user a group of its
+own as its primary group (here `boneli`, which no other user may hold,
+as primary or supplementary group), and mount `/proc` with it:
+
+```sh
+sudo mount -o remount,hidepid=invisible,gid=boneli /proc
+```
+
+and, to keep it, `hidepid=invisible,gid=boneli` in the options of
+`/proc` in `/etc/fstab` (systemd hosts: a `proc` line there is applied
+at boot). `noaccess` counts as well. `ptraceable` passes the dump
+check but exempts no one through `gid=`, so below Linux 6.17 it breaks
+every pod as plain `hidepid` does (next paragraph); use it only from
+6.17. Check with
+`grep ' - proc ' /proc/self/mountinfo`: every line needs one of them.
+
+The `gid=` matters below Linux 6.17 (Debian 12 and 13, RHEL 10, Ubuntu
+24.04): there the sandbox's host preflight reads `/proc/1/mountinfo` to
+tell the runner's mount namespace from the host's, and with plain
+`hidepid=invisible` the runner cannot see `/proc/1`. Every pod is then
+refused with `module-autoload` and `binfmt-interpreter` gaps, also
+without a registered dump (`docs/sandbox-linux.md`). With `gid=` the
+runner's primary group the runner still reads it. It must be the primary
+group: the preflight refuses supplementary groups. From 6.17 the
+preflight needs no `/proc/1`, and plain `hidepid=invisible` works too.
+
+Even then the arguments stay readable to root, to processes of the
+runner's own user, and to every member of the group named by `gid=` on
+the procfs mount (root's group when it is absent): they see all
+processes, so that group must hold the runner's user alone. And if the host audits `execve`
+(auditd, a common hardening rule), the kernel writes every argument into
+the audit log whatever `hidepid` says: about 1.4 GB of base64 per GiB
+loaded, per pod, and a run loads at least two pods. Exclude the runner's
+user from that rule or accept that the audit log holds the dump.
+
+To load on a host that does not hide processes, set
+`PostgresConfig::allow_dump_in_argv`. The adapter then loads, and
+`PostgresData::overridden()` reports what it let through
+(`allow_dump_in_argv: ...`) for your log. This is a stop-gap until the
+sandbox can pass an input to a command (#13).
+
+## Sizing
+
+- **`transfer_ms`.** The transport is one exec per 98,301 bytes, 10,924 per
+  GiB. The measurements of ADR-056 D7 give its time per GiB on the test
+  hosts; take 2 x the slowest time you measure on your runner at your
+  size, rounded up to a minute. A bound near the measured time fails
+  loads on a busy runner; one far above it only delays the failure of a
+  hung transport.
+- **`limits.wall_ms`** bounds every command, the restore included, which
+  is the slowest at size: the same rule over the restore's time.
+- **`tmp_bytes`** of the database container must hold, at once:
+  - for a directory dump, the tar and its extraction (2 x the dump), then
+    for both formats
+  - the restored snapshot, a copy per live run, and the WAL near
+    `max_wal_size`.
+
+  At 1 GiB of random data the restored database was 1.03 GB and `/tmp`
+  held 2.05 GiB after a load and one copy (ADR-056 D7). Real data usually
+  compresses, so its database is larger than its dump.
+- **`memory_bytes`** of the pod must cover the workspace and every
+  container's `tmp_bytes` and `shm_bytes` (`PodLimits::check`).

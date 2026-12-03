@@ -375,6 +375,24 @@ pub fn file_system_id(path: &std::path::Path) -> Result<u64> {
     Ok(u64::from(low as u32) | (u64::from(high as u32) << 32))
 }
 
+/// The type `fstatfs` reports for the file system `file` is on: `f_type`,
+/// one of the magic numbers of `include/uapi/linux/magic.h`
+/// (`NFS_SUPER_MAGIC` 0x6969, `FUSE_SUPER_MAGIC` 0x65735546, ...). Read
+/// from the descriptor, so it is the file system of what was opened,
+/// whatever a path names later; the Postgres adapter refuses a registered
+/// dump on a network or FUSE file system by it (ADR-056, D2). A stacking
+/// file system reports its own type, not its lower one's.
+pub fn file_system_type(file: BorrowedFd<'_>) -> Result<u64> {
+    // SAFETY: an all-zero statfs is valid storage for fstatfs to fill.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: file is an open descriptor and st is valid storage, both
+    // alive for the call.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } < 0 {
+        return Err(Error::last("fstatfs"));
+    }
+    Ok(st.f_type as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +863,27 @@ mod tests {
             file_system_id(std::path::Path::new("/a\0b")),
             Err(Error::Nul(_))
         ));
+    }
+
+    /// procfs reads `PROC_SUPER_MAGIC` (0x9fa0), a directory and a file of
+    /// one file system read one type, which is not procfs's.
+    #[test]
+    fn file_system_types_are_read() {
+        let proc = std::fs::File::open("/proc/self/stat").expect("open /proc");
+        assert_eq!(
+            file_system_type(proc.as_fd()).expect("fstatfs /proc"),
+            0x9fa0
+        );
+        let scratch = Scratch::new("fstype");
+        let file = scratch.0.join("file");
+        std::fs::write(&file, b"x").expect("write");
+        let dir = scratch.fd();
+        let kind = file_system_type(dir.as_fd()).expect("fstatfs scratch");
+        let opened = std::fs::File::open(&file).expect("open file");
+        assert_eq!(
+            file_system_type(opened.as_fd()).expect("fstatfs file"),
+            kind
+        );
+        assert_ne!(kind, 0x9fa0);
     }
 }

@@ -3089,6 +3089,10 @@ enum DataBug {
     /// `remove_copy` forgets the handle, so a second remove is
     /// `UnknownCopy`, but keeps the copy's data (#31).
     RemoveForgetsOnly,
+    /// `load` writes its source into the sandbox's workspace, where
+    /// `Sandbox::export`, the diff and the patch policy would see it
+    /// (#182, ADR-056).
+    LoadWritesWorkspace,
 }
 
 struct DataMutant {
@@ -3101,6 +3105,9 @@ struct DataMutant {
     loaded: Mutex<Option<SnapshotId>>,
     /// The copies removed so far (`RemoveForgetsOnly`).
     removed: Mutex<Vec<DatabaseCopy>>,
+    /// The sandbox's workspace as the mutant leaves it
+    /// (`LoadWritesWorkspace`).
+    workspace: Mutex<Vec<u8>>,
 }
 
 impl DataMutant {
@@ -3119,6 +3126,11 @@ impl DataMutant {
 impl DataSnapshot for DataMutant {
     fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
         let snapshot = self.inner.load(sandbox, source)?;
+        if let DataBug::LoadWritesWorkspace = self.bug {
+            Mutex::lock(&self.workspace)
+                .expect("not poisoned")
+                .extend_from_slice(source.as_str().as_bytes());
+        }
         Mutex::lock(&self.loaded)
             .expect("not poisoned")
             .get_or_insert_with(|| snapshot.clone());
@@ -3194,6 +3206,12 @@ impl contract::data::Probe<DataMutant> for RowProbe {
     fn exists(&self, adapter: &DataMutant, copy: &DatabaseCopy) -> Result<bool, String> {
         Ok(adapter.inner.rows(&adapter.data_of(copy)).is_ok())
     }
+
+    fn workspace(&self, adapter: &DataMutant, _: &SandboxId) -> Result<Vec<u8>, String> {
+        Ok(Mutex::lock(&adapter.workspace)
+            .expect("not poisoned")
+            .clone())
+    }
 }
 
 fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
@@ -3206,6 +3224,7 @@ fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
             named: Mutex::new(Vec::new()),
             loaded: Mutex::new(None),
             removed: Mutex::new(Vec::new()),
+            workspace: Mutex::new(Vec::new()),
         },
         sandbox: SandboxId::new(String::from("sandbox-1")),
         source,
@@ -3451,6 +3470,7 @@ pub fn mutants() -> Vec<Mutant> {
         data("hostile-run-ids", DataBug::LastComponent),
         data("unknown-snapshot", DataBug::CopiesUnknown),
         data("removed-copy-dropped", DataBug::RemoveForgetsOnly),
+        data("load-leaves-workspace", DataBug::LoadWritesWorkspace),
     ]);
     for &operation in contract::agent::OPERATIONS {
         all.push(silent_mutant("Agent", operation, move || {
