@@ -14,7 +14,8 @@
 //! [`Evidence`], [`Clock`] and [`Ids`], which [`DebugTicket`] drives
 //! through one run (`Git` for the patch check, ADR-023), and [`Sandbox`],
 //! [`ImageStore`] and [`DataSnapshot`], which the verifier, the
-//! environments and the agent's workspace build on. Paths
+//! environments and the agent's workspace build on, and [`Replica`],
+//! which prepares and opens a repository's replica on them (#13, ADR-058). Paths
 //! that ports take are [`RelativePath`]s, the citation path rule of the
 //! domain; the paths a tree holds are [`TreePath`]s, which also carry
 //! names an agent cannot cite (ADR-018). An [`ImageRef`] carries who
@@ -37,6 +38,7 @@ pub mod ids;
 pub mod image;
 pub mod job;
 pub mod path;
+pub mod replica;
 pub mod sandbox;
 pub mod store;
 pub mod verifier;
@@ -57,6 +59,10 @@ pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
+pub use replica::{
+    CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
+    Selection, SuiteRun, TestCase, TestReport,
+};
 pub use sandbox::{
     BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,
     LayerRef, LimitProblem, Limits, NameProblem, Phase, PodLimits, Refusal, Refusals, Sandbox,

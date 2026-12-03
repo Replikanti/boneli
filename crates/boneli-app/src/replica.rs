@@ -1,0 +1,367 @@
+//! The `Replica` port: a repository prepared into sealed dependency
+//! layers, opened as a pod with its services, setup steps and data, and its
+//! tests run with their JUnit report read (#13, ADR-058;
+//! `docs/ARCHITECTURE.md`, "Environment and data").
+//!
+//! The configuration is opaque here ([`ReplicaConfig`]): the format and
+//! its rules belong to the adapter (`boneli-replica-toml`), and the core
+//! never parses it. What the port promises is the flow: `prepare` runs the
+//! install with the egress broker and seals the dependencies, `open` makes a
+//! pod from the sealed layer for the agent or for the gates, `run_data`
+//! gives every run its own copy of the template database (ADR-048, D5), and
+//! `test` runs a selection and says whether it is green. Mapping a
+//! [`CaseOutcome`] to the domain's `TestStatus` is the verifier's (#17).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use boneli_domain::RunId;
+
+use crate::image::ImageOrigin;
+use crate::path::RelativePath;
+use crate::sandbox::{Broker, ExitStatus, Phase, Refusals, SandboxId, WorkspaceBytes};
+
+/// A replica configuration as it entered the runner: its bytes, opaque to
+/// the core, and who wrote it. The origin is set where the configuration
+/// enters and never changed after: every image the adapter pulls for it
+/// carries the same origin (ADR-032).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaConfig {
+    /// The configuration in the adapter's format.
+    pub bytes: Vec<u8>,
+    /// `Operator` for a file the operator wrote, `Agent` for one an agent
+    /// proposed (#14).
+    pub origin: ImageOrigin,
+}
+
+/// The adapter's handle to a prepared repository: its sealed dependency
+/// layer and the configuration it was prepared from. Opaque; the adapter
+/// issues it and never issues the same handle twice.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PreparedId(String);
+
+impl PreparedId {
+    /// Wraps a handle the adapter issued.
+    pub fn new(id: String) -> PreparedId {
+        PreparedId(id)
+    }
+
+    /// The handle as issued.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The adapter's handle to an open replica pod. Opaque; the adapter issues
+/// it and never issues the same handle twice.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReplicaPodId(String);
+
+impl ReplicaPodId {
+    /// Wraps a handle the adapter issued.
+    pub fn new(id: String) -> ReplicaPodId {
+        ReplicaPodId(id)
+    }
+
+    /// The handle as issued.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a run gets to reach its own data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunData {
+    /// The connection URL of the run's own copy of the template database;
+    /// `None` for a replica without data.
+    pub database_url: Option<String>,
+}
+
+/// Which tests to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Every suite of the configuration, judged against its minimum of
+    /// passing cases.
+    Baseline,
+    /// One test: the case `name` in the file `file`. The report must hold
+    /// at least one case and only cases of exactly this file and name.
+    Single {
+        /// The test file, relative to the workspace.
+        file: RelativePath,
+        /// The case's full name as the report writes it.
+        name: String,
+    },
+}
+
+/// How one test case ended, as its report says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CaseOutcome {
+    /// It passed.
+    Passed,
+    /// An assertion failed.
+    Failed,
+    /// It ended with an error other than a failed assertion.
+    Errored,
+    /// It did not run.
+    Skipped,
+}
+
+/// One case of a report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestCase {
+    /// The test file, relative to the workspace, as the report names it.
+    pub file: String,
+    /// The case's full name, as the report writes it.
+    pub name: String,
+    /// How it ended.
+    pub outcome: CaseOutcome,
+}
+
+/// One suite's run: how its command ended and the cases its report holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuiteRun {
+    /// The suite's name in the configuration.
+    pub suite: String,
+    /// How the suite's command ended.
+    pub status: ExitStatus,
+    /// The report's cases, in report order; duplicates are kept.
+    pub cases: Vec<TestCase>,
+    /// The calls the sandbox refused the suite's command (ADR-042, D10).
+    pub refusals: Refusals,
+}
+
+/// The result of [`Replica::test`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestReport {
+    /// One run per suite that ran, in configuration order.
+    pub runs: Vec<SuiteRun>,
+    /// Whether the selection is green under the configuration's rule. A
+    /// selection without any case is never green.
+    pub green: bool,
+}
+
+impl TestReport {
+    /// The number of cases with this outcome over every run.
+    pub fn count(&self, outcome: CaseOutcome) -> u64 {
+        let n = self
+            .runs
+            .iter()
+            .flat_map(|run| run.cases.iter())
+            .filter(|case| case.outcome == outcome)
+            .count();
+        u64::try_from(n).unwrap_or(u64::MAX)
+    }
+}
+
+/// Why the replica did not do what was asked. Every detail is not blank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplicaError {
+    /// The configuration is refused: it does not parse, breaks a rule of
+    /// the format, or does not fit what was asked of it (a broker for a
+    /// `Verify` pod).
+    Config {
+        /// Which rule, as the adapter reports it.
+        detail: String,
+    },
+    /// Preparing failed: a step, the discovery or the seal.
+    Prepare {
+        /// What went wrong.
+        detail: String,
+    },
+    /// A service did not become healthy in time.
+    Unhealthy {
+        /// The service's name in the configuration.
+        service: String,
+        /// The tries and the last output.
+        detail: String,
+    },
+    /// A setup step of an opened pod failed.
+    Setup {
+        /// Which step and how.
+        detail: String,
+    },
+    /// The data could not be built, sized or copied, or the run's copy
+    /// would pass the configuration's bound of live copies.
+    Data {
+        /// What went wrong.
+        detail: String,
+    },
+    /// A suite's report could not be read whole, or it contradicts the
+    /// suite's exit status.
+    NoReport {
+        /// Which suite and why.
+        detail: String,
+    },
+    /// The selection cannot be run or its report does not hold exactly
+    /// what was selected.
+    Selection {
+        /// Why.
+        detail: String,
+    },
+    /// No prepared repository with this handle exists: never prepared, or
+    /// released.
+    UnknownPrepared,
+    /// No pod with this handle exists: never opened, or closed.
+    UnknownPod,
+    /// The adapter or a port it uses failed, or refused an operation in
+    /// the state it was asked in.
+    Failed {
+        /// What went wrong.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ReplicaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReplicaError::Config { detail } => {
+                write!(f, "the replica configuration is refused: {detail}")
+            }
+            ReplicaError::Prepare { detail } => write!(f, "preparing the replica failed: {detail}"),
+            ReplicaError::Unhealthy { service, detail } => {
+                write!(
+                    f,
+                    "the service {service:?} did not become healthy: {detail}"
+                )
+            }
+            ReplicaError::Setup { detail } => write!(f, "a setup step failed: {detail}"),
+            ReplicaError::Data { detail } => write!(f, "the replica's data failed: {detail}"),
+            ReplicaError::NoReport { detail } => {
+                write!(f, "no test report could be read whole: {detail}")
+            }
+            ReplicaError::Selection { detail } => {
+                write!(f, "the test selection is refused: {detail}")
+            }
+            ReplicaError::UnknownPrepared => f.write_str("unknown prepared replica"),
+            ReplicaError::UnknownPod => f.write_str("unknown replica pod"),
+            ReplicaError::Failed { detail } => write!(f, "the replica failed: {detail}"),
+        }
+    }
+}
+
+impl core::error::Error for ReplicaError {}
+
+/// Replicas of a repository: prepared once, opened per job, with one copy
+/// of the data per run.
+pub trait Replica {
+    /// Every rule of the format the adapter can check without a pod. A
+    /// configuration it refuses is `Config`, and `prepare` refuses it the
+    /// same way before any pod exists.
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError>;
+
+    /// The `host:port` entries the composition root's egress proxy allows
+    /// while the configuration prepares (ADR-006), in canonical form. A
+    /// configuration `check` refuses is `Config`.
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError>;
+
+    /// Prepares the repository in `workspace`: runs the configuration's
+    /// steps in a `Prepare` pod with `egress` as its only way out, seals the
+    /// dependency directories and destroys the pod. A configuration without
+    /// egress takes no broker.
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> Result<PreparedId, ReplicaError>;
+
+    /// Opens an `Agent` or `Verify` pod from the prepared layer with
+    /// `workspace` copied in: starts the services and waits for them,
+    /// runs the setup steps and builds the template database. A `Verify`
+    /// pod takes no broker; one asked with a broker is `Config`, and so is
+    /// a `Prepare` pod.
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError>;
+
+    /// The run's own data: made on the run's first use, the same on every
+    /// later one, and never another run's (ADR-048, D5). A run past the
+    /// configuration's bound of live copies is `Data`.
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError>;
+
+    /// Runs the selection against the run's data and reads every suite's
+    /// report.
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError>;
+
+    /// The pod's sandbox, so a caller can run its own commands in it (the
+    /// agent, the acceptance's checks).
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError>;
+
+    /// Removes the runs' copies and destroys the pod; its handle is
+    /// unknown from then on.
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError>;
+
+    /// Releases the prepared layer; its handle is unknown from then on. A
+    /// layer an open pod uses is `Failed`, and stays prepared.
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use alloc::vec;
+
+    fn case(outcome: CaseOutcome) -> TestCase {
+        TestCase {
+            file: String::from("a.test.ts"),
+            name: String::from("a"),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn report_counts_every_run() {
+        let run = |cases| SuiteRun {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(0),
+            cases,
+            refusals: Refusals::none(),
+        };
+        let report = TestReport {
+            runs: vec![
+                run(vec![case(CaseOutcome::Passed), case(CaseOutcome::Skipped)]),
+                run(vec![case(CaseOutcome::Passed), case(CaseOutcome::Failed)]),
+            ],
+            green: false,
+        };
+        assert_eq!(report.count(CaseOutcome::Passed), 2);
+        assert_eq!(report.count(CaseOutcome::Skipped), 1);
+        assert_eq!(report.count(CaseOutcome::Failed), 1);
+        assert_eq!(report.count(CaseOutcome::Errored), 0);
+    }
+
+    /// Every error has a text that is not blank (ADR-004, D4).
+    #[test]
+    fn failure_details_are_never_blank() {
+        let detail = || String::from("x");
+        for error in [
+            ReplicaError::Config { detail: detail() },
+            ReplicaError::Prepare { detail: detail() },
+            ReplicaError::Unhealthy {
+                service: detail(),
+                detail: detail(),
+            },
+            ReplicaError::Setup { detail: detail() },
+            ReplicaError::Data { detail: detail() },
+            ReplicaError::NoReport { detail: detail() },
+            ReplicaError::Selection { detail: detail() },
+            ReplicaError::UnknownPrepared,
+            ReplicaError::UnknownPod,
+            ReplicaError::Failed { detail: detail() },
+        ] {
+            let text = format!("{error}");
+            assert!(!boneli_domain::values::is_blank(&text), "{error:?}");
+        }
+    }
+}

@@ -217,6 +217,7 @@ flowchart LR
         store["boneli-store-fs"]
         oci["boneli-oci"]
         data["boneli-data-postgres"]
+        replica["boneli-replica-toml"]
     end
     cli --> app
     webhooks --> app
@@ -229,6 +230,7 @@ flowchart LR
     store --> app
     oci --> app
     data --> app
+    replica --> app
 ```
 
 Arrows show the direction of dependencies between crates. The domain and the application know nothing about Linux, the network or formats. All of that lives in adapters, which tests replace with in-memory ones. The gateway, egress proxy and shim (`boneli-gw`, `boneli-egress`, `boneli-shim`) are separate processes behind the security boundary and talk to the runner over Unix sockets.
@@ -254,6 +256,7 @@ Arrows show the direction of dependencies between crates. The domain and the app
 | `EventStore`, `Evidence` | `boneli-store-fs`, append-only log and content-addressed storage (ADR-012) | Postgres in the control plane |
 | `ImageStore` | `boneli-oci`, images pinned by digest from allowlisted registries, one directory per layer for the overlay root (ADR-009); layers in use pinned by leases, unused ones evicted least recently used first under a byte budget (ADR-025); signature policy over cosign signatures and Sigstore bundles (ADR-029), SLSA v1 provenance claims (ADR-031) and Fulcio certificate claims (ADR-034), and keyless bundles without a log under a per-trust opt-in (ADR-040); references an agent chose pass only under a `Required` rule or an operator exemption (ADR-032); registry credentials per allowlisted registry and pulls through the customer's HTTP proxy (ADR-039) | a credentials file read by the runner (#33) |
 | `DataSnapshot` | `boneli-data-postgres`, psql and pg_restore run in the pod's database container through the `Sandbox` port: sources `sql:<path>` and `dump:<path>` from the workspace, carried in as base64 chunks in exec arguments, `database:<name>` already in the pod, or `registered:<name>`, a dump the operator registered on the runner's host, carried the same way and checked by size and SHA-256 in the pod (ADR-056); a snapshot is a template database without connections, a copy `CREATE DATABASE <copy> TEMPLATE <snapshot>`, removed with `DROP DATABASE ... WITH (FORCE)` (ADR-048) | MySQL |
+| `Replica` | `boneli-replica-toml`: a repository as a replica from a configuration file (TOML): install with egress to exact hosts and seal the dependencies, then pods with services, setup and one data copy per run, tests read from their JUnit reports under a strict reader (ADR-058; the pod adapter is part 3 of #13) | |
 | `Standards` | repository files, web pages through a broker | Confluence, Notion |
 | `Broker` | | SQL, Sentry, logs |
 | `Clock`, `Ids` | system | |

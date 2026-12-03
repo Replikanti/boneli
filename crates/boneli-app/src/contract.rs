@@ -5034,6 +5034,386 @@ pub mod data {
     }
 }
 
+/// The `Replica` suite (#13, ADR-058).
+pub mod replica {
+    use super::*;
+    use crate::replica::{
+        CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
+    };
+    use crate::sandbox::{Broker, Phase, WorkspaceBytes};
+
+    const PORT: &str = "Replica";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &[
+        "check-agrees-with-prepare",
+        "run-data-is-per-run",
+        "live-copies-are-bounded",
+        "empty-selection-is-never-green",
+        "baseline-green-needs-min-passed",
+        "verify-pod-takes-no-broker",
+        "closed-pod-is-unknown",
+        "release-while-open-fails",
+    ];
+
+    /// The most live copies a fixture may declare: the clause asks for
+    /// one run more than the bound, so the bound keeps it short. The
+    /// format allows at most 8 (ADR-058); 64 leaves room for an adapter
+    /// whose own bound is larger.
+    pub const MAX_FIXTURE_COPIES: u64 = 64;
+
+    /// An adapter and the configurations its own test knows: only it can
+    /// write them in its format and make a baseline pass.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Replicas<R> {
+        /// The adapter.
+        pub adapter: R,
+        /// A configuration `check` accepts, with data, whose baseline is
+        /// green with exactly [`Replicas::min_passed`] passing cases.
+        pub config: ReplicaConfig,
+        /// A configuration `check` refuses.
+        pub refused: ReplicaConfig,
+        /// [`Replicas::config`] with a minimum of passing cases one higher,
+        /// so its baseline, the same cases, is not green.
+        pub above: ReplicaConfig,
+        /// The minimum of passing cases of [`Replicas::config`].
+        pub min_passed: u64,
+        /// The bound of live copies of [`Replicas::config`], 1 to
+        /// [`MAX_FIXTURE_COPIES`].
+        pub max_live_copies: u64,
+        /// The workspace to prepare and open.
+        pub workspace: WorkspaceBytes,
+        /// The egress broker `prepare` takes for [`Replicas::config`] and
+        /// [`Replicas::above`]; `None` when they have no egress.
+        pub egress: Option<Broker>,
+        /// A broker that `open` of a `Verify` pod must refuse.
+        pub broker: Broker,
+        /// A single test whose report holds no case.
+        pub empty: Selection,
+    }
+
+    /// What only the adapter's own test can see.
+    pub trait Probe<R> {
+        /// How many pods the adapter has created so far, of any phase,
+        /// destroyed ones included.
+        fn pods_created(&self, adapter: &R) -> Result<u64, String>;
+    }
+
+    /// Checks every clause; each clause gets a fresh adapter from `make`.
+    pub fn run<R: Replica>(
+        make: impl Fn() -> Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        check_agrees_with_prepare(&make(), probe)?;
+        run_data_is_per_run(&make())?;
+        live_copies_are_bounded(&make())?;
+        empty_selection_is_never_green(&make())?;
+        baseline_green_needs_min_passed(&make())?;
+        verify_pod_takes_no_broker(&make(), probe)?;
+        closed_pod_is_unknown(&make())?;
+        release_while_open_fails(&make())
+    }
+
+    fn call<T>(
+        clause: &'static str,
+        what: &str,
+        result: Result<T, ReplicaError>,
+    ) -> Result<T, Violation> {
+        result.map_err(|error| violation(PORT, clause, format!("{what} failed: {error:?}")))
+    }
+
+    fn pods<R>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+        clause: &'static str,
+    ) -> Result<u64, Violation> {
+        probe.pods_created(&r.adapter).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("probing the pods created failed: {error}"),
+            )
+        })
+    }
+
+    fn prepare<R: Replica>(
+        r: &Replicas<R>,
+        clause: &'static str,
+        config: &ReplicaConfig,
+    ) -> Result<PreparedId, Violation> {
+        call(
+            clause,
+            "prepare",
+            r.adapter.prepare(config, &r.workspace, r.egress.clone()),
+        )
+    }
+
+    fn open<R: Replica>(
+        r: &Replicas<R>,
+        clause: &'static str,
+        prepared: &PreparedId,
+    ) -> Result<ReplicaPodId, Violation> {
+        call(
+            clause,
+            "open",
+            r.adapter
+                .open(prepared, Phase::Verify, &r.workspace, Vec::new()),
+        )
+    }
+
+    /// A `Verify` pod of `config`, prepared for the clause.
+    fn opened<R: Replica>(
+        r: &Replicas<R>,
+        clause: &'static str,
+        config: &ReplicaConfig,
+    ) -> Result<(PreparedId, ReplicaPodId), Violation> {
+        let prepared = prepare(r, clause, config)?;
+        let pod = open(r, clause, &prepared)?;
+        Ok((prepared, pod))
+    }
+
+    fn run_id(name: &str) -> RunId {
+        RunId::new(String::from(name))
+    }
+
+    fn refused_with_detail(got: &Result<impl core::fmt::Debug, ReplicaError>) -> bool {
+        matches!(got, Err(ReplicaError::Config { detail }) if !is_blank(detail))
+    }
+
+    /// What `check` refuses, `prepare` refuses with `Config` too, before
+    /// any pod exists: an adapter that checked only parts of the format in
+    /// `check`, or that started a pod before it checked, would run an
+    /// install for a configuration the runner was told is invalid.
+    fn check_agrees_with_prepare<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "check-agrees-with-prepare";
+        let checked = r.adapter.check(&r.refused);
+        ensure(refused_with_detail(&checked), PORT, clause, || {
+            format!(
+                "check of the refused configuration gave {checked:?}, expected Config with a \
+                 detail"
+            )
+        })?;
+        let before = pods(r, probe, clause)?;
+        let got = r
+            .adapter
+            .prepare(&r.refused, &r.workspace, r.egress.clone());
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "prepare of a configuration check refuses gave {got:?}, expected Config with a \
+                 detail"
+            )
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare of a configuration check refuses created {} pods before it refused",
+                after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// Every run has its own data, and the same run gets the same data
+    /// again (ADR-048, D5): "per bug" is one copy per run id.
+    fn run_data_is_per_run<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "run-data-is-per-run";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let one = call(clause, "run_data", r.adapter.run_data(&pod, &run_id("r1")))?;
+        ensure(one.database_url.is_some(), PORT, clause, || {
+            format!("fixture: the configuration has no data, run r1 got {one:?}")
+        })?;
+        let two = call(clause, "run_data", r.adapter.run_data(&pod, &run_id("r2")))?;
+        ensure(one != two, PORT, clause, || {
+            format!("runs r1 and r2 got the same data {one:?}")
+        })?;
+        let again = call(clause, "run_data", r.adapter.run_data(&pod, &run_id("r1")))?;
+        ensure(again == one, PORT, clause, || {
+            format!("run r1 got {one:?} and then {again:?}")
+        })
+    }
+
+    /// Every copy is a whole database in the pod's memory, so the runs a
+    /// pod holds copies for are bounded: the run one past the bound is
+    /// `Data`, before any copy is made.
+    fn live_copies_are_bounded<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "live-copies-are-bounded";
+        let max = r.max_live_copies;
+        ensure(
+            (1..=MAX_FIXTURE_COPIES).contains(&max),
+            PORT,
+            clause,
+            || format!("fixture: max_live_copies {max} is outside 1 to {MAX_FIXTURE_COPIES}"),
+        )?;
+        let (_, pod) = opened(r, clause, &r.config)?;
+        for k in 0..max {
+            let run = run_id(&format!("bounded-{k}"));
+            call(clause, "run_data", r.adapter.run_data(&pod, &run))?;
+        }
+        let past = run_id(&format!("bounded-{max}"));
+        let got = r.adapter.run_data(&pod, &past);
+        ensure(
+            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "run {} of a bound of {max} gave {got:?}, expected Data",
+                    max + 1
+                )
+            },
+        )
+    }
+
+    /// A single test whose report holds no case is refused, never green:
+    /// a test runner that passes when no file or name matches would
+    /// otherwise turn any misspelt selection into a pass.
+    fn empty_selection_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "empty-selection-is-never-green";
+        ensure(
+            matches!(r.empty, Selection::Single { .. }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the empty selection {:?} is not a single test",
+                    r.empty
+                )
+            },
+        )?;
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let got = r.adapter.test(&pod, &run_id("empty"), &r.empty);
+        ensure(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || format!("a single test whose report holds no case gave {got:?}, expected Selection"),
+        )
+    }
+
+    /// The baseline is green at exactly its minimum of passing cases and
+    /// not at one more: the bound is inclusive and it is read.
+    fn baseline_green_needs_min_passed<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "baseline-green-needs-min-passed";
+        let min = r.min_passed;
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("baseline"), &Selection::Baseline),
+        )?;
+        let passed = report.count(CaseOutcome::Passed);
+        ensure(passed == min, PORT, clause, || {
+            format!(
+                "fixture: the baseline passed {passed} cases, the clause needs exactly \
+                 min_passed {min}"
+            )
+        })?;
+        ensure(report.green, PORT, clause, || {
+            format!("the baseline passed min_passed {min} cases and is not green: {report:?}")
+        })?;
+        let (_, above) = opened(r, clause, &r.above)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&above, &run_id("baseline"), &Selection::Baseline),
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "the baseline passed {} cases under a minimum of {} and is green",
+                report.count(CaseOutcome::Passed),
+                min.saturating_add(1)
+            )
+        })
+    }
+
+    /// The gates run "without any broker socket" (ADR-042, D2): an `open`
+    /// of a `Verify` pod with a broker is `Config`, and no pod is created
+    /// for it.
+    fn verify_pod_takes_no_broker<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "verify-pod-takes-no-broker";
+        let prepared = prepare(r, clause, &r.config)?;
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.open(
+            &prepared,
+            Phase::Verify,
+            &r.workspace,
+            vec![r.broker.clone()],
+        );
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!("open of a Verify pod with a broker gave {got:?}, expected Config")
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "open of a Verify pod with a broker created {} pods before it refused",
+                after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// A closed pod's handle is unknown to every operation that takes it,
+    /// so no caller can reach a destroyed sandbox or a dropped copy.
+    fn closed_pod_is_unknown<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "closed-pod-is-unknown";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        let unknown = |what: &str, got: Result<(), ReplicaError>| {
+            ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
+                format!("{what} of a closed pod gave {got:?}, expected UnknownPod")
+            })
+        };
+        let run = run_id("closed");
+        unknown("run_data", r.adapter.run_data(&pod, &run).map(|_| ()))?;
+        unknown(
+            "test",
+            r.adapter.test(&pod, &run, &Selection::Baseline).map(|_| ()),
+        )?;
+        unknown("sandbox", r.adapter.sandbox(&pod).map(|_| ()))?;
+        unknown("close", r.adapter.close(&pod))
+    }
+
+    /// A prepared layer an open pod mounts stays: `release` is `Failed`
+    /// and the pod keeps working. Once the pod is closed the release goes
+    /// through, and the handle is unknown after it.
+    fn release_while_open_fails<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "release-while-open-fails";
+        let (prepared, pod) = opened(r, clause, &r.config)?;
+        let got = r.adapter.release(&prepared);
+        ensure(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || format!("release of a layer an open pod uses gave {got:?}, expected Failed"),
+        )?;
+        call(clause, "sandbox", r.adapter.sandbox(&pod))?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        call(clause, "release", r.adapter.release(&prepared))?;
+        let again = r.adapter.release(&prepared);
+        ensure(
+            again == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || format!("a second release gave {again:?}, expected UnknownPrepared"),
+        )?;
+        let reopened = r
+            .adapter
+            .open(&prepared, Phase::Verify, &r.workspace, Vec::new());
+        ensure(
+            reopened == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || format!("open of a released layer gave {reopened:?}, expected UnknownPrepared"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5074,6 +5454,7 @@ mod tests {
             git::CLAUSES,
             image::CLAUSES,
             data::CLAUSES,
+            replica::CLAUSES,
         ] {
             let unique: BTreeSet<&str> = clauses.iter().copied().collect();
             assert_eq!(unique.len(), clauses.len(), "{clauses:?}");

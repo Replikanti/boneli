@@ -1,0 +1,1352 @@
+//! The replica configuration format: types, the loader and every rule it
+//! checks (ADR-058, D2 to D5).
+//!
+//! A configuration is TOML in the subset of ADR-011, read with
+//! [`boneli_toml::parse`] under [`MAX_CONFIG_BYTES`] and
+//! [`MAX_CONFIG_DEPTH`]. Every key is required unless the format marks it
+//! optional, an unknown key is an error, and so is a value of another type:
+//! nothing is defaulted, trimmed or repaired. Every refusal is
+//! `ReplicaError::Config` whose detail starts with the key's path, as in
+//! `container[1].digest: ...`. The rules that need a pod (the sizing of the
+//! data, the discovery, health) belong to the pod adapter (#13, part 3).
+
+use std::net::Ipv4Addr;
+
+use boneli_app::{
+    ContainerName, ImageOrigin, Limits, PodLimits, RelativePath, ReplicaConfig, ReplicaError,
+    overlapping_paths,
+};
+use boneli_domain::values::is_blank;
+use boneli_http::Target;
+use boneli_toml::{Table, Value};
+
+use crate::template::{Placeholder, Template, escape_for_detail};
+
+/// The longest configuration, inclusive: 256 KiB.
+pub const MAX_CONFIG_BYTES: usize = 262_144;
+
+/// The deepest nesting a configuration needs, inclusive: the root (1),
+/// `tests` (2), the `suite` array (3), one suite (4) and its `environment`
+/// or argument array (5).
+pub const MAX_CONFIG_DEPTH: usize = 5;
+
+/// Containers in a pod, inclusive.
+pub const MAX_CONTAINERS: usize = 8;
+/// Services, inclusive.
+pub const MAX_SERVICES: usize = 8;
+/// Prepare egress entries, inclusive.
+pub const MAX_EGRESS: usize = 32;
+/// Steps of one phase, inclusive.
+pub const MAX_STEPS: usize = 32;
+/// Test suites, inclusive.
+pub const MAX_SUITES: usize = 16;
+/// File-name suffixes of one suite, inclusive.
+pub const MAX_SUFFIXES: usize = 16;
+/// Bytes of one suffix, inclusive.
+pub const MAX_SUFFIX_BYTES: usize = 64;
+/// Elements of one argument vector, program included, inclusive.
+pub const MAX_ARGS: usize = 64;
+/// Bytes of one argument, one environment value or one URL, inclusive.
+pub const MAX_ARG_BYTES: usize = 4_096;
+/// Variables of one environment, inclusive.
+pub const MAX_ENVIRONMENT: usize = 64;
+/// Bytes of one variable name, inclusive.
+pub const MAX_VARIABLE_BYTES: usize = 255;
+/// Explicit seal paths, inclusive.
+pub const MAX_SEAL_PATHS: usize = 1_024;
+/// The bound of live data copies a pod may hold, inclusive.
+pub const MAX_LIVE_COPIES: u64 = 8;
+/// The longest wall time of one command or one health wait, inclusive:
+/// 4 hours.
+pub const MAX_WALL_MS: u64 = 14_400_000;
+/// The most output bytes of one command or one report, inclusive:
+/// 256 MiB.
+pub const MAX_OUTPUT_BYTES: u64 = 268_435_456;
+/// The most cases a baseline may require, inclusive: the reader's bound.
+pub const MAX_MIN_PASSED: u64 = 100_000;
+/// One quarantine entry per this many required passing cases: at most 2 %
+/// of the baseline is quarantined.
+pub const QUARANTINE_RATIO: u64 = 50;
+/// Bytes of a quarantine reason, inclusive.
+pub const MAX_REASON_BYTES: usize = 1_024;
+/// Bytes of a pinned repository URL, inclusive.
+pub const MAX_URL_BYTES: usize = 2_048;
+
+/// The egress port a prepare entry must name: HTTPS.
+pub const EGRESS_PORT: u16 = 443;
+
+/// The domains no prepare egress entry may be or lie beneath: GitHub's
+/// (decision 3 of #13's STOP 1). A dependency from GitHub could bypass the
+/// registry's pins, and the repository's own host must not be reachable
+/// while an install runs.
+pub const GITHUB_DOMAINS: [&str; 5] = [
+    "github.com",
+    "githubusercontent.com",
+    "github.io",
+    "githubassets.com",
+    "ghcr.io",
+];
+
+/// The environment variables the runner sets itself for the egress proxy,
+/// in ASCII upper case: no configuration may set them in any case.
+pub const RUNNER_VARIABLES: [&str; 9] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "YARN_HTTPS_PROXY",
+    "YARN_HTTP_PROXY",
+    "NPM_CONFIG_PROXY",
+    "NPM_CONFIG_HTTPS_PROXY",
+    "NPM_CONFIG_NOPROXY",
+];
+
+/// The architecture a run is on, as the image platform names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Arch {
+    /// `amd64` (x86_64).
+    Amd64,
+    /// `arm64` (aarch64).
+    Arm64,
+}
+
+impl Arch {
+    fn parse(text: &str) -> Option<Arch> {
+        match text {
+            "amd64" => Some(Arch::Amd64),
+            "arm64" => Some(Arch::Arm64),
+            _ => None,
+        }
+    }
+}
+
+/// What an operator allows a configuration it did not write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadPolicy {
+    agent_egress: Vec<String>,
+}
+
+impl LoadPolicy {
+    /// A policy under which an `Agent`-origin configuration may name only
+    /// these egress entries. Each is checked as a configuration's entry is
+    /// and kept in canonical form.
+    pub fn new(agent_egress: &[&str]) -> Result<LoadPolicy, ReplicaError> {
+        let mut entries = Vec::new();
+        for (k, entry) in agent_egress.iter().enumerate() {
+            let canonical = egress_entry(&format!("policy.agent_egress[{k}]"), entry)?;
+            if !entries.contains(&canonical) {
+                entries.push(canonical);
+            }
+        }
+        Ok(LoadPolicy {
+            agent_egress: entries,
+        })
+    }
+
+    /// The entries an `Agent`-origin configuration may name.
+    pub fn agent_egress(&self) -> &[String] {
+        &self.agent_egress
+    }
+}
+
+/// `[repository]`: the commit a shipped configuration was written for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// An `https://` URL.
+    pub url: String,
+    /// 40 lowercase hexadecimal digits.
+    pub commit: String,
+}
+
+/// One `[[container]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    /// Its name in the pod.
+    pub name: ContainerName,
+    /// The repository name, without a tag.
+    pub image: String,
+    /// `sha256:` and 64 lowercase hexadecimal digits.
+    pub digest: String,
+}
+
+/// A program and its arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Argv {
+    /// An absolute path without placeholders: the pod resolves no `PATH`.
+    pub program: String,
+    /// The arguments.
+    pub args: Vec<Template>,
+}
+
+/// Variables as written, in file order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Environment(pub Vec<(String, Template)>);
+
+/// A step of `prepare`, `setup` or `data`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The container it runs in.
+    pub container: ContainerName,
+    /// What it runs.
+    pub run: Argv,
+    /// Its wall time and output.
+    pub limits: Limits,
+    /// Its variables.
+    pub environment: Environment,
+}
+
+/// One `[[service]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Service {
+    /// Its name.
+    pub name: String,
+    /// The container it runs in.
+    pub container: ContainerName,
+    /// What starts it.
+    pub start: Argv,
+    /// What says it is ready, by exiting 0.
+    pub health: Argv,
+    /// How long to wait for it to be ready, in milliseconds.
+    pub health_ms: u64,
+    /// Its variables.
+    pub environment: Environment,
+}
+
+/// `[prepare.seal]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seal {
+    /// Directories to seal, canonical and relative to the workspace.
+    pub paths: Vec<RelativePath>,
+    /// A directory name whose outermost occurrences are sealed too.
+    pub discover: Option<String>,
+}
+
+/// `[prepare]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepare {
+    /// The egress allowlist, canonical `host:443`.
+    pub egress: Vec<String>,
+    /// The port the shim forwards to the egress broker inside the pod.
+    pub egress_port: u16,
+    /// The steps, in the first container.
+    pub steps: Vec<Step>,
+    /// What is sealed.
+    pub seal: Seal,
+}
+
+/// `[data]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Data {
+    /// The container the database runs in.
+    pub container: ContainerName,
+    /// The variables of the adapter's database commands.
+    pub environment: Environment,
+    /// The database the adapter connects to for its own statements.
+    pub maintenance_database: String,
+    /// The database the data steps build, the template's source.
+    pub seed_database: String,
+    /// The connection URL of a database, with `{database}` for its name.
+    pub url: Template,
+    /// The bound of live copies, one per run.
+    pub max_live_copies: u64,
+    /// The steps that build the seed database.
+    pub steps: Vec<Step>,
+}
+
+/// One quarantine entry: a case whose failure does not count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quarantine {
+    /// The case's file.
+    pub file: RelativePath,
+    /// The case's full name.
+    pub name: String,
+    /// Why, for the reader of the configuration.
+    pub reason: String,
+    /// The one architecture it applies to; every one when `None`.
+    pub arch: Option<Arch>,
+}
+
+impl Quarantine {
+    /// Whether the entry applies on `arch`.
+    pub fn applies_on(&self, arch: Arch) -> bool {
+        self.arch.is_none_or(|a| a == arch)
+    }
+}
+
+/// One `[[tests.suite]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suite {
+    /// Its name.
+    pub name: String,
+    /// File-name suffixes; a single test goes to the first suite in file
+    /// order with a suffix its file ends with.
+    pub suffixes: Vec<String>,
+    /// The command of the baseline.
+    pub baseline: Argv,
+    /// The command of one test, with `{test_file}` and
+    /// `{test_name_pattern}` as whole arguments, each once.
+    pub single: Argv,
+    /// Its variables.
+    pub environment: Environment,
+    /// Its wall time and output.
+    pub limits: Limits,
+}
+
+/// `[tests]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tests {
+    /// The absolute path under `/tmp` every suite writes its report to.
+    pub junit: String,
+    /// The largest report the adapter reads, in bytes.
+    pub report_bytes: u64,
+    /// The exit code the test runner uses for failed tests.
+    pub failure_exit: i32,
+    /// The baseline's minimum of passing cases.
+    pub min_passed: u64,
+    /// Cases whose failure does not count in the baseline.
+    pub quarantine: Vec<Quarantine>,
+    /// The suites, in order.
+    pub suites: Vec<Suite>,
+}
+
+/// A configuration that passed every rule of the format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Who wrote it (ADR-032).
+    pub origin: ImageOrigin,
+    /// Its name.
+    pub name: String,
+    /// The commit it was written for, if it ships with one.
+    pub repository: Option<Repository>,
+    /// The containers; the first holds the workspace.
+    pub containers: Vec<Container>,
+    /// The limits of the `Prepare` pod, which has the first container only.
+    pub prepare_limits: PodLimits,
+    /// The limits of `Agent` and `Verify` pods, which have every container.
+    pub run_limits: PodLimits,
+    /// The services.
+    pub services: Vec<Service>,
+    /// The install.
+    pub prepare: Prepare,
+    /// The steps every opened pod runs, offline.
+    pub setup: Vec<Step>,
+    /// The data, if the replica has a database.
+    pub data: Option<Data>,
+    /// The tests.
+    pub tests: Tests,
+}
+
+type Res<T> = Result<T, ReplicaError>;
+
+/// A refusal at `at`.
+pub(crate) fn refuse(at: &str, why: impl std::fmt::Display) -> ReplicaError {
+    ReplicaError::Config {
+        detail: format!("{at}: {why}"),
+    }
+}
+
+/// A table whose keys were checked against a list.
+struct Keys<'a> {
+    table: &'a Table,
+    at: String,
+}
+
+impl<'a> Keys<'a> {
+    /// The table at `at`, refusing a key outside `allowed`.
+    fn new(table: &'a Table, at: &str, allowed: &[&str]) -> Res<Keys<'a>> {
+        let keys = Keys {
+            table,
+            at: String::from(at),
+        };
+        if let Some(key) = table.keys().find(|k| !allowed.contains(k)) {
+            return Err(refuse(
+                &keys.path(key),
+                "unknown key; every key of the format is listed in ADR-058",
+            ));
+        }
+        Ok(keys)
+    }
+
+    fn path(&self, key: &str) -> String {
+        let key = escape_for_detail(key);
+        if self.at.is_empty() {
+            key
+        } else {
+            format!("{}.{key}", self.at)
+        }
+    }
+
+    fn optional(&self, key: &str) -> Option<&'a Value> {
+        self.table.get(key)
+    }
+
+    fn required(&self, key: &str) -> Res<&'a Value> {
+        self.table
+            .get(key)
+            .ok_or_else(|| refuse(&self.path(key), "missing"))
+    }
+
+    fn string(&self, key: &str) -> Res<&'a str> {
+        as_string(&self.path(key), self.required(key)?)
+    }
+
+    fn integer(&self, key: &str, min: u64, max: u64) -> Res<u64> {
+        as_integer(&self.path(key), self.required(key)?, min, max)
+    }
+
+    fn array(&self, key: &str) -> Res<&'a [Value]> {
+        as_array(&self.path(key), self.required(key)?)
+    }
+
+    fn table(&self, key: &str) -> Res<&'a Table> {
+        as_table(&self.path(key), self.required(key)?)
+    }
+}
+
+fn as_string<'a>(at: &str, value: &'a Value) -> Res<&'a str> {
+    value.as_str().ok_or_else(|| refuse(at, "must be a string"))
+}
+
+fn as_integer(at: &str, value: &Value, min: u64, max: u64) -> Res<u64> {
+    let n = value
+        .as_integer()
+        .ok_or_else(|| refuse(at, "must be an integer"))?;
+    match u64::try_from(n) {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => Err(refuse(at, format!("{n} is outside {min} to {max}"))),
+    }
+}
+
+fn as_array<'a>(at: &str, value: &'a Value) -> Res<&'a [Value]> {
+    value
+        .as_array()
+        .ok_or_else(|| refuse(at, "must be an array"))
+}
+
+fn as_table<'a>(at: &str, value: &'a Value) -> Res<&'a Table> {
+    value
+        .as_table()
+        .ok_or_else(|| refuse(at, "must be a table"))
+}
+
+fn count(at: &str, n: usize, min: usize, max: usize) -> Res<()> {
+    if (min..=max).contains(&n) {
+        Ok(())
+    } else {
+        Err(refuse(
+            at,
+            format!("{n} entries, the format allows {min} to {max}"),
+        ))
+    }
+}
+
+/// The first name that occurs twice.
+fn duplicate<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        if seen.contains(&name) {
+            return Some(name);
+        }
+        seen.push(name);
+    }
+    None
+}
+
+/// `[a-z0-9-]`, 1 to 63 bytes: the name of the configuration, a service
+/// or a suite.
+fn plain_name(at: &str, name: &str) -> Res<String> {
+    let ok = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok {
+        Ok(String::from(name))
+    } else {
+        Err(refuse(
+            at,
+            format!(
+                "{:?} is not 1 to 63 bytes of a-z, 0-9 and -",
+                escape_for_detail(name)
+            ),
+        ))
+    }
+}
+
+/// `[a-z_][a-z0-9_]*`, 1 to 63 bytes: a PostgreSQL identifier that needs
+/// no quoting and fits `NAMEDATALEN`.
+fn database_name(at: &str, name: &str) -> Res<String> {
+    let ok = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(k, b)| b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit()));
+    if ok {
+        Ok(String::from(name))
+    } else {
+        Err(refuse(
+            at,
+            format!(
+                "{:?} is not 1 to 63 bytes of [a-z_][a-z0-9_]*",
+                escape_for_detail(name)
+            ),
+        ))
+    }
+}
+
+fn lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn container_name(at: &str, value: &Value) -> Res<ContainerName> {
+    let text = as_string(at, value)?;
+    ContainerName::parse(text).map_err(|problem| refuse(at, problem))
+}
+
+/// One egress entry: the proxy's own grammar, a name and not an address,
+/// port 443, and not GitHub's. Returned as `host:443`.
+pub(crate) fn egress_entry(at: &str, entry: &str) -> Res<String> {
+    let (host, port) = match Target::parse_authority(entry) {
+        Ok(Target::Authority { host, port }) => (host, port),
+        _ => {
+            return Err(refuse(
+                at,
+                format!(
+                    "{:?} is not host:port in the egress proxy's grammar (ASCII letters, digits, \
+                     - and . only)",
+                    escape_for_detail(entry)
+                ),
+            ));
+        }
+    };
+    if host.contains(':') || host.parse::<Ipv4Addr>().is_ok() {
+        return Err(refuse(
+            at,
+            format!("{host} is an IP address; prepare egress names hosts"),
+        ));
+    }
+    if port != EGRESS_PORT {
+        return Err(refuse(
+            at,
+            format!("{host}:{port} is not on port {EGRESS_PORT}"),
+        ));
+    }
+    if let Some(domain) = GITHUB_DOMAINS
+        .iter()
+        .find(|d| host == **d || host.ends_with(&format!(".{d}")))
+    {
+        return Err(refuse(
+            at,
+            format!("{host} is {domain} or beneath it; prepare never reaches GitHub"),
+        ));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+/// The places a placeholder may stand, by what the string is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Prepare, setup and service commands and their variables.
+    None,
+    /// Data steps and their variables.
+    Data,
+    /// `[data] url`.
+    DataUrl,
+    /// A suite's baseline command and its variables.
+    Baseline,
+    /// A suite's single-test command.
+    Single,
+}
+
+impl Place {
+    fn allowed(self) -> &'static [Placeholder] {
+        match self {
+            Place::None => &[],
+            Place::Data => &[Placeholder::SeedUrl],
+            Place::DataUrl => &[Placeholder::Database],
+            Place::Baseline => &[Placeholder::Junit, Placeholder::DatabaseUrl],
+            Place::Single => &[
+                Placeholder::Junit,
+                Placeholder::DatabaseUrl,
+                Placeholder::TestFile,
+                Placeholder::TestNamePattern,
+            ],
+        }
+    }
+}
+
+/// A string that is a template: bounded, without NUL, placeholders of its
+/// place only.
+fn template(at: &str, text: &str, place: Place) -> Res<Template> {
+    if text.len() > MAX_ARG_BYTES {
+        return Err(refuse(
+            at,
+            format!("{} bytes, at most {MAX_ARG_BYTES}", text.len()),
+        ));
+    }
+    if text.contains('\0') {
+        return Err(refuse(at, "contains NUL"));
+    }
+    Template::parse(text, place.allowed()).map_err(|why| refuse(at, why))
+}
+
+/// An absolute path: `/` and a canonical relative path.
+fn absolute(at: &str, text: &str) -> Res<String> {
+    match text.strip_prefix('/').map(RelativePath::parse) {
+        Some(Ok(_)) => Ok(String::from(text)),
+        _ => Err(refuse(
+            at,
+            format!(
+                "{:?} is not an absolute canonical path",
+                escape_for_detail(text)
+            ),
+        )),
+    }
+}
+
+fn argv(at: &str, value: &Value, place: Place) -> Res<Argv> {
+    let items = as_array(at, value)?;
+    count(at, items.len(), 1, MAX_ARGS)?;
+    let mut args = Vec::new();
+    let mut program = String::new();
+    for (k, item) in items.iter().enumerate() {
+        let at = format!("{at}[{k}]");
+        let text = as_string(&at, item)?;
+        if k == 0 {
+            let t = template(&at, text, Place::None).map_err(|_| {
+                refuse(
+                    &at,
+                    "the program is a literal absolute path, never a placeholder",
+                )
+            })?;
+            let Some(literal) = t.literal() else {
+                return Err(refuse(&at, "the program is never a placeholder"));
+            };
+            program = absolute(&at, &literal)?;
+        } else {
+            args.push(template(&at, text, place)?);
+        }
+    }
+    Ok(Argv { program, args })
+}
+
+fn environment(at: &str, value: &Value, place: Place) -> Res<Environment> {
+    let table = as_table(at, value)?;
+    count(at, table.len(), 0, MAX_ENVIRONMENT)?;
+    let mut vars = Vec::new();
+    for (name, value) in table.iter() {
+        let at = format!("{at}.{}", escape_for_detail(name));
+        let grammar = (1..=MAX_VARIABLE_BYTES).contains(&name.len())
+            && name.bytes().enumerate().all(|(k, b)| {
+                b.is_ascii_alphabetic() || b == b'_' || (k > 0 && b.is_ascii_digit())
+            });
+        if !grammar {
+            return Err(refuse(
+                &at,
+                "a variable name is [A-Za-z_][A-Za-z0-9_]*, at most 255 bytes",
+            ));
+        }
+        if RUNNER_VARIABLES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+        {
+            return Err(refuse(
+                &at,
+                "the runner sets the proxy variables itself; a configuration never does",
+            ));
+        }
+        let text = as_string(&at, value)?;
+        vars.push((String::from(name), template(&at, text, place)?));
+    }
+    Ok(Environment(vars))
+}
+
+fn limits(k: &Keys<'_>) -> Res<Limits> {
+    Ok(Limits {
+        wall_ms: k.integer("wall_ms", 1, MAX_WALL_MS)?,
+        output_bytes: k.integer("output_bytes", 1, MAX_OUTPUT_BYTES)?,
+    })
+}
+
+const STEP_KEYS: &[&str] = &["container", "run", "wall_ms", "output_bytes", "environment"];
+
+fn step(at: &str, value: &Value, place: Place, containers: &[Container]) -> Res<Step> {
+    let k = Keys::new(as_table(at, value)?, at, STEP_KEYS)?;
+    let container = known_container(&k.path("container"), k.required("container")?, containers)?;
+    Ok(Step {
+        container,
+        run: argv(&k.path("run"), k.required("run")?, place)?,
+        limits: limits(&k)?,
+        environment: environment(&k.path("environment"), k.required("environment")?, place)?,
+    })
+}
+
+fn steps(
+    at: &str,
+    value: &Value,
+    place: Place,
+    containers: &[Container],
+    min: usize,
+) -> Res<Vec<Step>> {
+    let items = as_array(at, value)?;
+    count(at, items.len(), min, MAX_STEPS)?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(k, item)| step(&format!("{at}[{k}]"), item, place, containers))
+        .collect()
+}
+
+fn known_container(at: &str, value: &Value, containers: &[Container]) -> Res<ContainerName> {
+    let name = container_name(at, value)?;
+    if containers.iter().any(|c| c.name == name) {
+        Ok(name)
+    } else {
+        Err(refuse(
+            at,
+            format!("no container is named {:?}", name.as_str()),
+        ))
+    }
+}
+
+fn container(at: &str, value: &Value) -> Res<Container> {
+    let k = Keys::new(as_table(at, value)?, at, &["name", "image", "digest"])?;
+    let name = container_name(&k.path("name"), k.required("name")?)?;
+    let image = k.string("image")?;
+    let last = image.rsplit('/').next().unwrap_or_default();
+    let image_ok = (1..=255).contains(&image.len())
+        && image.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        && !image.split('/').any(str::is_empty)
+        && !last.contains(':');
+    if !image_ok {
+        return Err(refuse(
+            &k.path("image"),
+            format!(
+                "{:?} is not a repository name of 1 to 255 bytes of a-z, 0-9, ., _, -, / and a \
+                 registry port, without a tag",
+                escape_for_detail(image)
+            ),
+        ));
+    }
+    let digest = k.string("digest")?;
+    if !digest
+        .strip_prefix("sha256:")
+        .is_some_and(|h| lower_hex(h, 64))
+    {
+        return Err(refuse(
+            &k.path("digest"),
+            format!(
+                "{:?} is not sha256: and 64 lowercase hexadecimal digits",
+                escape_for_detail(digest)
+            ),
+        ));
+    }
+    Ok(Container {
+        name,
+        image: String::from(image),
+        digest: String::from(digest),
+    })
+}
+
+const LIMIT_KEYS: &[&str] = &[
+    "memory_bytes",
+    "processes",
+    "cpu_millis",
+    "workspace_bytes",
+    "workspace_inodes",
+    "tmp_bytes",
+    "shm_bytes",
+];
+
+/// One pod's limits, checked with the sandbox's own rule
+/// (`PodLimits::check`) and the shim's three extra tasks (ADR-050).
+fn pod_limits(at: &str, value: &Value, containers: usize) -> Res<PodLimits> {
+    let k = Keys::new(as_table(at, value)?, at, LIMIT_KEYS)?;
+    let max = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
+    let small = |key: &str| -> Res<u32> {
+        let n = k.integer(key, 1, u64::from(u32::MAX))?;
+        u32::try_from(n).map_err(|_| refuse(&k.path(key), "too large"))
+    };
+    let limits = PodLimits {
+        memory_bytes: k.integer("memory_bytes", 1, max)?,
+        processes: small("processes")?,
+        cpu_millis: small("cpu_millis")?,
+        workspace_bytes: k.integer("workspace_bytes", 1, max)?,
+        workspace_inodes: k.integer("workspace_inodes", 1, max)?,
+        tmp_bytes: k.integer("tmp_bytes", 1, max)?,
+        shm_bytes: k.integer("shm_bytes", 1, max)?,
+    };
+    limits
+        .check(containers)
+        .map_err(|problem| refuse(at, problem))?;
+    let needed = u64::try_from(containers)
+        .unwrap_or(u64::MAX)
+        .saturating_add(3);
+    if u64::from(limits.processes) < needed {
+        return Err(refuse(
+            &k.path("processes"),
+            format!(
+                "{} is below {needed}: one anchor per container, the shim and two for an exec \
+                 while it starts (ADR-050)",
+                limits.processes
+            ),
+        ));
+    }
+    Ok(limits)
+}
+
+fn service(at: &str, value: &Value, containers: &[Container]) -> Res<Service> {
+    let k = Keys::new(
+        as_table(at, value)?,
+        at,
+        &[
+            "name",
+            "container",
+            "start",
+            "health",
+            "health_ms",
+            "environment",
+        ],
+    )?;
+    Ok(Service {
+        name: plain_name(&k.path("name"), k.string("name")?)?,
+        container: known_container(&k.path("container"), k.required("container")?, containers)?,
+        start: argv(&k.path("start"), k.required("start")?, Place::None)?,
+        health: argv(&k.path("health"), k.required("health")?, Place::None)?,
+        health_ms: k.integer("health_ms", 1, MAX_WALL_MS)?,
+        environment: match k.optional("environment") {
+            Some(v) => environment(&k.path("environment"), v, Place::None)?,
+            None => Environment::default(),
+        },
+    })
+}
+
+fn prepare(
+    value: &Value,
+    containers: &[Container],
+    origin: ImageOrigin,
+    policy: &LoadPolicy,
+) -> Res<Prepare> {
+    let k = Keys::new(
+        as_table("prepare", value)?,
+        "prepare",
+        &["egress", "egress_port", "step", "seal"],
+    )?;
+    let entries = k.array("egress")?;
+    count(&k.path("egress"), entries.len(), 0, MAX_EGRESS)?;
+    let mut egress: Vec<String> = Vec::new();
+    for (n, entry) in entries.iter().enumerate() {
+        let at = format!("prepare.egress[{n}]");
+        let canonical = egress_entry(&at, as_string(&at, entry)?)?;
+        if egress.contains(&canonical) {
+            return Err(refuse(&at, format!("{canonical} is listed twice")));
+        }
+        if origin == ImageOrigin::Agent && !policy.agent_egress.contains(&canonical) {
+            return Err(refuse(
+                &at,
+                format!(
+                    "{canonical} is not on the operator's list for configurations an agent wrote"
+                ),
+            ));
+        }
+        egress.push(canonical);
+    }
+    let port = k.integer("egress_port", 1, u64::from(u16::MAX))?;
+    let egress_port =
+        u16::try_from(port).map_err(|_| refuse(&k.path("egress_port"), "too large"))?;
+    let steps = steps(
+        &k.path("step"),
+        k.required("step")?,
+        Place::None,
+        containers,
+        1,
+    )?;
+    let first = &containers[0].name;
+    if let Some((n, _)) = steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.container != *first)
+    {
+        return Err(refuse(
+            &format!("prepare.step[{n}].container"),
+            format!(
+                "a Prepare pod has the first container only, {:?}",
+                first.as_str()
+            ),
+        ));
+    }
+    let seal = seal(k.table("seal")?)?;
+    Ok(Prepare {
+        egress,
+        egress_port,
+        steps,
+        seal,
+    })
+}
+
+fn seal(table: &Table) -> Res<Seal> {
+    let k = Keys::new(table, "prepare.seal", &["paths", "discover"])?;
+    let items = k.array("paths")?;
+    count(&k.path("paths"), items.len(), 0, MAX_SEAL_PATHS)?;
+    let mut paths = Vec::new();
+    for (n, item) in items.iter().enumerate() {
+        let at = format!("prepare.seal.paths[{n}]");
+        let text = as_string(&at, item)?;
+        let path = RelativePath::parse(text).map_err(|_| {
+            refuse(
+                &at,
+                format!(
+                    "{:?} is not a canonical relative path (no leading / or ./, no trailing /, \
+                     no . or .. component)",
+                    escape_for_detail(text)
+                ),
+            )
+        })?;
+        paths.push(path);
+    }
+    if let Some((a, b)) = overlapping_paths(&paths) {
+        return Err(refuse(
+            "prepare.seal.paths",
+            format!(
+                "{:?} and {:?} are equal or one lies beneath the other",
+                a.as_str(),
+                b.as_str()
+            ),
+        ));
+    }
+    let discover = match k.optional("discover") {
+        None => None,
+        Some(v) => {
+            let at = k.path("discover");
+            let name = as_string(&at, v)?;
+            if RelativePath::parse(name).is_err() || name.contains('/') {
+                return Err(refuse(
+                    &at,
+                    format!("{:?} is not one directory name", escape_for_detail(name)),
+                ));
+            }
+            Some(String::from(name))
+        }
+    };
+    if paths.is_empty() && discover.is_none() {
+        return Err(refuse(
+            "prepare.seal",
+            "nothing to seal: no paths and no discover",
+        ));
+    }
+    Ok(Seal { paths, discover })
+}
+
+fn data(value: &Value, containers: &[Container]) -> Res<Data> {
+    let k = Keys::new(
+        as_table("data", value)?,
+        "data",
+        &[
+            "container",
+            "environment",
+            "maintenance_database",
+            "seed_database",
+            "url",
+            "max_live_copies",
+            "step",
+        ],
+    )?;
+    let container = known_container(&k.path("container"), k.required("container")?, containers)?;
+    let maintenance = database_name(
+        &k.path("maintenance_database"),
+        k.string("maintenance_database")?,
+    )?;
+    let seed = database_name(&k.path("seed_database"), k.string("seed_database")?)?;
+    if seed == maintenance {
+        return Err(refuse(
+            &k.path("seed_database"),
+            "the seed database is not the maintenance database",
+        ));
+    }
+    let url = template(&k.path("url"), k.string("url")?, Place::DataUrl)?;
+    if url.slots().next().is_none() {
+        return Err(refuse(&k.path("url"), "must contain {database}"));
+    }
+    Ok(Data {
+        container,
+        environment: environment(
+            &k.path("environment"),
+            k.required("environment")?,
+            Place::Data,
+        )?,
+        maintenance_database: maintenance,
+        seed_database: seed,
+        url,
+        max_live_copies: k.integer("max_live_copies", 1, MAX_LIVE_COPIES)?,
+        steps: steps(
+            &k.path("step"),
+            k.required("step")?,
+            Place::Data,
+            containers,
+            1,
+        )?,
+    })
+}
+
+fn quarantine(at: &str, value: &Value) -> Res<Quarantine> {
+    let k = Keys::new(
+        as_table(at, value)?,
+        at,
+        &["file", "name", "reason", "arch"],
+    )?;
+    let file_text = k.string("file")?;
+    let file = RelativePath::parse(file_text).map_err(|_| {
+        refuse(
+            &k.path("file"),
+            format!(
+                "{:?} is not a canonical relative path",
+                escape_for_detail(file_text)
+            ),
+        )
+    })?;
+    let name = k.string("name")?;
+    if name.is_empty() || name.contains(['\0', '\n', '\r']) || name.len() > MAX_ARG_BYTES {
+        return Err(refuse(
+            &k.path("name"),
+            "a case name is 1 to 4,096 bytes without NUL, line feed or carriage return",
+        ));
+    }
+    let reason = k.string("reason")?;
+    if is_blank(reason) || reason.len() > MAX_REASON_BYTES {
+        return Err(refuse(
+            &k.path("reason"),
+            "a reason is not blank and at most 1,024 bytes",
+        ));
+    }
+    let arch = match k.optional("arch") {
+        None => None,
+        Some(v) => {
+            let at = k.path("arch");
+            let text = as_string(&at, v)?;
+            Some(Arch::parse(text).ok_or_else(|| {
+                refuse(
+                    &at,
+                    format!("{:?} is not amd64 or arm64", escape_for_detail(text)),
+                )
+            })?)
+        }
+    };
+    Ok(Quarantine {
+        file,
+        name: String::from(name),
+        reason: String::from(reason),
+        arch,
+    })
+}
+
+fn suite(at: &str, value: &Value) -> Res<Suite> {
+    let k = Keys::new(
+        as_table(at, value)?,
+        at,
+        &[
+            "name",
+            "suffixes",
+            "baseline",
+            "single",
+            "environment",
+            "wall_ms",
+            "output_bytes",
+        ],
+    )?;
+    let name = plain_name(&k.path("name"), k.string("name")?)?;
+    let items = k.array("suffixes")?;
+    count(&k.path("suffixes"), items.len(), 1, MAX_SUFFIXES)?;
+    let mut suffixes: Vec<String> = Vec::new();
+    for (n, item) in items.iter().enumerate() {
+        let at = format!("{}[{n}]", k.path("suffixes"));
+        let text = as_string(&at, item)?;
+        let ok = (1..=MAX_SUFFIX_BYTES).contains(&text.len())
+            && text.bytes().all(|b| b.is_ascii_graphic() && b != b'/');
+        if !ok {
+            return Err(refuse(
+                &at,
+                "a suffix is 1 to 64 visible ASCII bytes without /",
+            ));
+        }
+        if suffixes.iter().any(|s| s == text) {
+            return Err(refuse(&at, format!("{text:?} is listed twice")));
+        }
+        suffixes.push(String::from(text));
+    }
+    let baseline = argv(
+        &k.path("baseline"),
+        k.required("baseline")?,
+        Place::Baseline,
+    )?;
+    let single = argv(&k.path("single"), k.required("single")?, Place::Single)?;
+    for slot in [Placeholder::TestFile, Placeholder::TestNamePattern] {
+        let n = single
+            .args
+            .iter()
+            .flat_map(Template::slots)
+            .filter(|s| *s == slot)
+            .count();
+        if n != 1 {
+            return Err(refuse(
+                &k.path("single"),
+                format!("must contain {slot} exactly once, as a whole argument; it has {n}"),
+            ));
+        }
+    }
+    Ok(Suite {
+        name,
+        suffixes,
+        baseline,
+        single,
+        environment: environment(
+            &k.path("environment"),
+            k.required("environment")?,
+            Place::Baseline,
+        )?,
+        limits: limits(&k)?,
+    })
+}
+
+fn tests(value: &Value) -> Res<Tests> {
+    let k = Keys::new(
+        as_table("tests", value)?,
+        "tests",
+        &[
+            "junit",
+            "report_bytes",
+            "failure_exit",
+            "min_passed",
+            "quarantine",
+            "suite",
+        ],
+    )?;
+    let junit = k.string("junit")?;
+    if !junit
+        .strip_prefix("/tmp/")
+        .is_some_and(|rest| RelativePath::parse(rest).is_ok())
+    {
+        return Err(refuse(
+            &k.path("junit"),
+            format!(
+                "{:?} is not an absolute canonical path under /tmp",
+                escape_for_detail(junit)
+            ),
+        ));
+    }
+    let report_bytes = k.integer("report_bytes", 1, MAX_OUTPUT_BYTES)?;
+    let failure_exit = k.integer("failure_exit", 1, 255)?;
+    let failure_exit =
+        i32::try_from(failure_exit).map_err(|_| refuse(&k.path("failure_exit"), "too large"))?;
+    let min_passed = k.integer("min_passed", 1, MAX_MIN_PASSED)?;
+    let mut entries: Vec<Quarantine> = Vec::new();
+    if let Some(v) = k.optional("quarantine") {
+        let items = as_array(&k.path("quarantine"), v)?;
+        for (n, item) in items.iter().enumerate() {
+            let at = format!("tests.quarantine[{n}]");
+            let q = quarantine(&at, item)?;
+            let clash = entries.iter().any(|e| {
+                e.file == q.file
+                    && e.name == q.name
+                    && (e.arch.is_none() || q.arch.is_none() || e.arch == q.arch)
+            });
+            if clash {
+                return Err(refuse(
+                    &at,
+                    "the case is already quarantined on an architecture this entry covers",
+                ));
+            }
+            entries.push(q);
+        }
+        let n = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        if n.saturating_mul(QUARANTINE_RATIO) > min_passed {
+            return Err(refuse(
+                &k.path("quarantine"),
+                format!(
+                    "{n} entries need min_passed of at least {}, it is {min_passed}: one \
+                     entry per {QUARANTINE_RATIO} required passing cases",
+                    n.saturating_mul(QUARANTINE_RATIO)
+                ),
+            ));
+        }
+    }
+    let items = k.array("suite")?;
+    count(&k.path("suite"), items.len(), 1, MAX_SUITES)?;
+    let suites = items
+        .iter()
+        .enumerate()
+        .map(|(n, item)| suite(&format!("tests.suite[{n}]"), item))
+        .collect::<Res<Vec<Suite>>>()?;
+    if let Some(name) = duplicate(suites.iter().map(|s| s.name.as_str())) {
+        return Err(refuse(
+            "tests.suite",
+            format!("two suites are named {name:?}"),
+        ));
+    }
+    Ok(Tests {
+        junit: String::from(junit),
+        report_bytes,
+        failure_exit,
+        min_passed,
+        quarantine: entries,
+        suites,
+    })
+}
+
+fn repository(value: &Value) -> Res<Repository> {
+    let k = Keys::new(
+        as_table("repository", value)?,
+        "repository",
+        &["url", "commit"],
+    )?;
+    let url = k.string("url")?;
+    let ok = url.len() <= MAX_URL_BYTES
+        && url
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty())
+        && url.bytes().all(|b| b.is_ascii_graphic());
+    if !ok {
+        return Err(refuse(
+            &k.path("url"),
+            "an https:// URL of visible ASCII, at most 2,048 bytes",
+        ));
+    }
+    let commit = k.string("commit")?;
+    if !lower_hex(commit, 40) {
+        return Err(refuse(&k.path("commit"), "40 lowercase hexadecimal digits"));
+    }
+    Ok(Repository {
+        url: String::from(url),
+        commit: String::from(commit),
+    })
+}
+
+/// Every place a placeholder that needs `[data]` stands, as a path.
+fn uses_data(tests: &Tests) -> Option<String> {
+    let in_argv = |argv: &Argv| {
+        argv.args
+            .iter()
+            .flat_map(Template::slots)
+            .any(|s| s == Placeholder::DatabaseUrl)
+    };
+    tests.suites.iter().enumerate().find_map(|(n, s)| {
+        let env = s
+            .environment
+            .0
+            .iter()
+            .any(|(_, t)| t.slots().any(|p| p == Placeholder::DatabaseUrl));
+        (in_argv(&s.baseline) || in_argv(&s.single) || env).then(|| format!("tests.suite[{n}]"))
+    })
+}
+
+const TOP_KEYS: &[&str] = &[
+    "format",
+    "name",
+    "repository",
+    "container",
+    "limits",
+    "service",
+    "prepare",
+    "setup",
+    "data",
+    "tests",
+];
+
+/// Loads a configuration: parses it and checks every rule of the format.
+pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
+    let limits = boneli_toml::Limits::new(MAX_CONFIG_BYTES, MAX_CONFIG_DEPTH)
+        .map_err(|e| refuse("format", e))?;
+    let root = boneli_toml::parse(&config.bytes, &limits).map_err(|e| {
+        refuse(
+            "format",
+            format!(
+                "not TOML of the ADR-011 subset within {MAX_CONFIG_BYTES} bytes and depth \
+                 {MAX_CONFIG_DEPTH}: {e:?}"
+            ),
+        )
+    })?;
+    match root.get("format").map(Value::as_integer) {
+        Some(Some(1)) => {}
+        Some(_) => return Err(refuse("format", "this loader reads format = 1 only")),
+        None => return Err(refuse("format", "missing; the first key is format = 1")),
+    }
+    let k = Keys::new(&root, "", TOP_KEYS)?;
+    let name = plain_name("name", k.string("name")?)?;
+    let repository = k.optional("repository").map(repository).transpose()?;
+    let items = k.array("container")?;
+    count("container", items.len(), 1, MAX_CONTAINERS)?;
+    let containers = items
+        .iter()
+        .enumerate()
+        .map(|(n, item)| container(&format!("container[{n}]"), item))
+        .collect::<Res<Vec<Container>>>()?;
+    if let Some(name) = duplicate(containers.iter().map(|c| c.name.as_str())) {
+        return Err(refuse(
+            "container",
+            format!("two containers are named {name:?}"),
+        ));
+    }
+    let lk = Keys::new(k.table("limits")?, "limits", &["prepare", "run"])?;
+    let prepare_limits = pod_limits("limits.prepare", lk.required("prepare")?, 1)?;
+    let run_limits = pod_limits("limits.run", lk.required("run")?, containers.len())?;
+    let services = match k.optional("service") {
+        None => Vec::new(),
+        Some(v) => {
+            let items = as_array("service", v)?;
+            count("service", items.len(), 0, MAX_SERVICES)?;
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| service(&format!("service[{n}]"), item, &containers))
+                .collect::<Res<Vec<Service>>>()?
+        }
+    };
+    if let Some(name) = duplicate(services.iter().map(|s| s.name.as_str())) {
+        return Err(refuse(
+            "service",
+            format!("two services are named {name:?}"),
+        ));
+    }
+    let prepare = prepare(k.required("prepare")?, &containers, config.origin, policy)?;
+    let setup = match k.optional("setup") {
+        None => Vec::new(),
+        Some(v) => {
+            let sk = Keys::new(as_table("setup", v)?, "setup", &["step"])?;
+            steps(
+                "setup.step",
+                sk.required("step")?,
+                Place::None,
+                &containers,
+                1,
+            )?
+        }
+    };
+    let data = k
+        .optional("data")
+        .map(|v| data(v, &containers))
+        .transpose()?;
+    let tests = tests(k.required("tests")?)?;
+    if data.is_none()
+        && let Some(at) = uses_data(&tests)
+    {
+        return Err(refuse(&at, "{database_url} needs a [data] table"));
+    }
+    Ok(Config {
+        origin: config.origin,
+        name,
+        repository,
+        containers,
+        prepare_limits,
+        run_limits,
+        services,
+        prepare,
+        setup,
+        data,
+        tests,
+    })
+}

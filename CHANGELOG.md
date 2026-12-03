@@ -1453,6 +1453,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli_sys::fs::file_system_type`: the `f_type` of an open file's file
   system by `fstatfs` (ADR-056, D2).
 
+- The `Replica` port (part 2 of #13, ADR-058 proposed): a repository as a
+  replica, prepared into sealed dependency layers, opened as a pod with
+  services, setup and per-run data, and tested through its JUnit reports
+  (`check`, `egress`, `prepare`, `open`, `run_data`, `test`, `sandbox`,
+  `close`, `release`). `contract::replica` holds 8 clauses, each failed by
+  a mutant in `boneli-replay-check`; `MemoryReplica` in `boneli-memory`
+  serves scripted reports with one data copy per run.
+- `boneli-replica-toml` (part 2 of #13, ADR-058 proposed), a new adapter
+  crate with no external dependency: the replica configuration format
+  (TOML in ADR-011's subset) and its loader, which refuses unknown keys,
+  missing keys, duplicates and values outside bounded sizes and counts;
+  images by digest only; prepare egress as exact `host:443` names in the
+  egress proxy's grammar, never GitHub's domains, and for a configuration
+  an agent wrote only the operator's entries; pod limits through
+  `PodLimits::check` plus the shim's task (ADR-050); runner-owned proxy
+  variables; placeholders with fixed places and the test file and name as
+  whole arguments; a quarantine of at most 2 % of `min_passed`. A strict,
+  bounded JUnit XML reader of its own (no DTD, no unknown elements, at
+  most 100,000 cases, never a partial report), the escaped name pattern
+  of a single test, and the green rule: every report read whole, exits 0
+  or the failure code with only quarantined failures, `min_passed`
+  reached; a single test only with exactly the selected cases. The pod
+  adapter follows in part 3.
+
 ### Changed
 
 - `boneli-sandbox-linux` (part 1 of #13, ADR-057 proposed): `seal` walks

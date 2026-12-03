@@ -25,8 +25,9 @@ use boneli_app::{
     Agent, BranchName, CheckoutId, Clock, CommitInfo, DataError, DebugReport, DebugRequest,
     DebugTicket, DebugTicketError, EventStore, Evidence, EvidenceError, FixRequest, Forge,
     ForgeRef, Git, GitError, Ids, ImageError, JobFailure, PreviousRunError, PullRequest,
-    RelativePath, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest, RunLog,
-    RunStart, SandboxError, StoreError, TreePath, TriageReport, TriageRequest, Verifier, Written,
+    RelativePath, ReplicaError, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest,
+    RunLog, RunStart, SandboxError, StoreError, TreePath, TriageReport, TriageRequest, Verifier,
+    Written,
 };
 use boneli_app::{
     BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
@@ -767,6 +768,35 @@ pub fn render_app_errors() -> String {
             detail: unavailable(),
         },
     ];
+    let replica = [
+        ReplicaError::Config {
+            detail: unavailable(),
+        },
+        ReplicaError::Prepare {
+            detail: unavailable(),
+        },
+        ReplicaError::Unhealthy {
+            service: String::from("postgres"),
+            detail: unavailable(),
+        },
+        ReplicaError::Setup {
+            detail: unavailable(),
+        },
+        ReplicaError::Data {
+            detail: unavailable(),
+        },
+        ReplicaError::NoReport {
+            detail: unavailable(),
+        },
+        ReplicaError::Selection {
+            detail: unavailable(),
+        },
+        ReplicaError::UnknownPrepared,
+        ReplicaError::UnknownPod,
+        ReplicaError::Failed {
+            detail: unavailable(),
+        },
+    ];
     let mut out = String::new();
     for error in store {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
@@ -787,6 +817,9 @@ pub fn render_app_errors() -> String {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     for error in data {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    for error in replica {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     // The pod spec problems of ADR-042 (D2), every variant.
