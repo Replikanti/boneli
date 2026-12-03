@@ -606,6 +606,7 @@ impl DbPod {
                     allow_supplementary_groups: true,
                     allow_binfmt_interpreters: true,
                 },
+                shim: None,
             })
             .unwrap_or_else(|e| panic!("new: {e}")),
         );
