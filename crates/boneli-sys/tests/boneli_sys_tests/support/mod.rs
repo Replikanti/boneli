@@ -8,6 +8,7 @@ pub mod domain;
 pub mod gated;
 pub mod probe;
 pub mod rootfs;
+pub mod run_delay;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -27,16 +28,154 @@ use boneli_sys::{Cgroup, Child, ExitStatus, Ids, Root, Spec, Stdio, spawn};
 pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 
 /// Setup timeout of the spawns in the host tests: a hang bound for the
-/// child's setup, which takes milliseconds. The setup runs inside the
-/// sandbox's cgroup: a quota that leaves it less CPU than it needs stretches
-/// it by its CPU debt, and with it every `spawn` whose report pipe the child
-/// was cloned with. A test that wants such a quota lowers `cpu.max` after
-/// `spawn` (#151). The exception is `cpu_limit_throttles`: it protects the
-/// write of `cpu.max` by `Cgroup::create`, so its quota is in force during
-/// the setup; it has a longer setup timeout and excludes the other spawns of
-/// its test binary ([`exclusive`]), so no other report pipe waits for it
-/// (#165).
-pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// child's setup, which takes milliseconds on an idle host. It is the setup
+/// bound `LinuxSandbox` derives from measured setups (ADR-042 D8, "Hang
+/// bounds"): `max(5 s, 10 × the slowest setup)`, over the slowest measured
+/// (32,498.0 ms, the dev host at the CPU floor) 324,980 ms, rounded up to
+/// 325 s. It covers the worst starvation measured: in #165 a sandbox child
+/// got 38 ms of CPU in 338 s, and at that rate the most CPU a setup was
+/// measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s. A shorter
+/// bound sends a starved setup into the kill and the reap after it, which
+/// waits for the child without a bound (ADR-051). A real setup hang still
+/// fails in 10 s in the unit tests of `src/spawn.rs`, `src/anchor.rs` and
+/// `src/host.rs`, which keep their own bounds (ADR-051).
+///
+/// The setup runs inside the sandbox's cgroup: a quota that leaves it less
+/// CPU than it needs stretches it by its CPU debt, and with it every
+/// `spawn` whose report pipe the child was cloned with. A test that wants
+/// such a quota lowers `cpu.max` after `spawn` (#151).
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(325);
+
+// The bound covers the starved setup above (213,473 ms).
+const _: () = assert!(SETUP_TIMEOUT.as_millis() >= 24 * 338_000 / 38);
+
+/// Whether a source line (leading blanks trimmed) leaves the setup timeout
+/// alone or sets it to [`SETUP_TIMEOUT`] in one of two exact forms: the
+/// field `setup_timeout: <it>,` or the assignment `<path>.setup_timeout =
+/// <it>;`, where `<it>` is `SETUP_TIMEOUT` with one of the paths this
+/// harness or the unit tests' `test_guard` gives it, and nothing else on
+/// the line (#184 review, run 2: an expression, a call or a comment after
+/// it passed a substring check). Any other mention outside a comment line
+/// fails, a read too: the field is the harness's to set.
+fn setup_timeout_line_ok(code: &str) -> bool {
+    let field = concat!("setup", "_timeout");
+    let ident = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let names_it = code.match_indices(field).any(|(at, _)| {
+        let bytes = code.as_bytes();
+        !ident(at.checked_sub(1).and_then(|p| bytes.get(p))) && !ident(bytes.get(at + field.len()))
+    });
+    if code.starts_with("//") || !names_it {
+        return true;
+    }
+    let it = |v: &str| {
+        [
+            "SETUP_TIMEOUT",
+            "support::SETUP_TIMEOUT",
+            "crate::support::SETUP_TIMEOUT",
+            "crate::test_guard::SETUP_TIMEOUT",
+        ]
+        .contains(&v)
+    };
+    if let Some(v) = code
+        .strip_prefix(field)
+        .and_then(|r| r.strip_prefix(": "))
+        .and_then(|r| r.strip_suffix(','))
+    {
+        return it(v);
+    }
+    let Some((lhs, v)) = code
+        .strip_suffix(';')
+        .and_then(|r| r.split_once(&format!(".{field} = ")))
+    else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && it(v)
+}
+
+#[test]
+fn setup_timeout_lines() {
+    let f = |rest: &str| format!("{}{rest}", concat!("setup", "_timeout"));
+    for ok in [
+        f(": SETUP_TIMEOUT,"),
+        f(": support::SETUP_TIMEOUT,"),
+        f(": crate::support::SETUP_TIMEOUT,"),
+        f(": crate::test_guard::SETUP_TIMEOUT,"),
+        format!("s.{}", f(" = SETUP_TIMEOUT;")),
+        format!("spec.{}", f(" = support::SETUP_TIMEOUT;")),
+        "let x = 1;".to_string(),
+        format!("// {}", f(": from_secs(10),")),
+        format!("fn other_{}s() -> Vec<String> {{", f("")),
+        format!("if !{}(code) {{", f("_line_ok")),
+    ] {
+        assert!(setup_timeout_line_ok(&ok), "{ok}");
+    }
+    // The forms of the #184 review, run 2, and the plain one.
+    for bad in [
+        f(": support::SETUP_TIMEOUT / 32,"),
+        f(": support::SETUP_TIMEOUT.min(BOUND),"),
+        f(": BOUND, // was SETUP_TIMEOUT"),
+        format!("std::mem::replace(&mut s.{}, BOUND);", f("")),
+        f(": Duration::from_secs(10),"),
+        format!("s.{}", f(" = BOUND;")),
+        format!("s.{}", f(" = SETUP_TIMEOUT * 2;")),
+        format!("let t = s.{};", f("")),
+        f(": OTHER_SETUP_TIMEOUT,"),
+    ] {
+        assert!(!setup_timeout_line_ok(&bad), "{bad}");
+    }
+}
+
+/// The lines of this test target's sources, and of the unit tests in
+/// `src/seccomp/notify.rs`, that set a spawn's setup timeout to anything
+/// but [`SETUP_TIMEOUT`] ([`setup_timeout_line_ok`]): `file:line: text`,
+/// relative to the crate.
+fn other_setup_timeouts() -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.join("tests/boneli_sys_tests")];
+    let mut files = vec![root.join("src/seccomp/notify.rs")];
+    while let Some(dir) = dirs.pop() {
+        for entry in
+            std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut found = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for (n, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if !setup_timeout_line_ok(code) {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                found.push(format!("{}:{}: {code}", rel.display(), n + 1));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_spawn_takes_the_harness_setup_timeout() {
+    // A shorter setup timeout sends a starved setup into the kill and the
+    // reap after it, which waits without a bound (ADR-051, #184 review).
+    let found = other_setup_timeouts();
+    assert!(
+        found.is_empty(),
+        "setup timeouts other than SETUP_TIMEOUT:\n{}",
+        found.join("\n")
+    );
+}
 
 /// Writes one line to the test's stderr directly. libtest captures the
 /// `print!` family, not writes to the stream itself, so the line shows in
@@ -125,6 +264,139 @@ pub fn wait_bounded(child: &mut Child, bound: Duration) -> ExitStatus {
             "poll on the pidfd failed"
         );
     }
+}
+
+/// What [`wait_own`] measured: the wait's wall time, the child's most
+/// delayed thread's run delay over it ([`run_delay::ProcessDelay`]) and the
+/// wall time less that delay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnWait {
+    /// From the call to the child's end.
+    pub wall: Duration,
+    /// `wall` less `delay`.
+    pub own: Duration,
+    /// `None`: the kernel did not say, so `own` is the plain clock.
+    pub delay: Option<Duration>,
+}
+
+/// Whether a wait of `wall` with `delay` has reached `bound` in its own
+/// time, or its wall-clock ceiling ([`own_wait_ceiling`]); inclusive, as
+/// [`wait_bounded`].
+pub fn own_wait_over(wall: Duration, delay: Option<Duration>, bound: Duration) -> bool {
+    run_delay::own_time(wall, delay) >= bound || wall >= own_wait_ceiling(bound)
+}
+
+/// The wall-clock ceiling of a [`wait_own`] with `bound`: 2.5 × `bound`,
+/// 300 s for the buffered writer's 120 s. Own time alone never ends a hang
+/// that spins on a starved host: at the 48th of the wall time the writers
+/// got at 100 %/24×2 (#178, the least own/wall ratio measured), 120 s of
+/// own time take 96 min, past the end of both CI jobs that run the
+/// writers, which then end with no message. The factor sits between two
+/// limits:
+///
+/// - Above: the ceiling must fire inside the shorter job, `floor`
+///   (`timeout-minutes: 15`, 900 s), for both buffered writers, which take
+///   `exclusive()` and so run one after the other, and a regression that
+///   spins hangs both (#184 review, run 3). On this PR's run 46979156143
+///   the steps before the host tests took 109 s and the host tests 97 s in
+///   all: 109 + 97 + 2 × 300 = 806 s, 94 s left. A factor of 3 (360 s)
+///   gives 926 s, past the job's end.
+/// - Below: an honest writer must not reach it. Its own time was at most
+///   5 s on an idle host, where own time is about wall time, and 1.57 s at
+///   100 %/24×2; at 300 s that needs under 1.57 / 300 = a 191st of the wall
+///   time as own time, 4 times less than the least ratio measured (a 48th).
+///   The slowest honest wall run measured passed the old 120 s wall bound
+///   (100 %/16×2, #165): 300 s is 2.5 times that.
+pub fn own_wait_ceiling(bound: Duration) -> Duration {
+    bound.saturating_mul(5) / 2
+}
+
+/// [`wait_bounded`] in the child's own time: the wait fails once its wall
+/// time less the run delay of the child's most delayed thread since the
+/// call reaches `bound`. Or once its wall time reaches
+/// [`own_wait_ceiling`], so a spinning hang on a starved host still fails
+/// with the measured facts. For a wait that a starved host stretches, not one
+/// that a test throttles on purpose: a throttled thread's wait for its
+/// quota counts as run delay, so that child would get a longer bound.
+pub fn wait_own(child: &mut Child, bound: Duration) -> (ExitStatus, OwnWait) {
+    let start = Instant::now();
+    let mut delay = run_delay::ProcessDelay::start(child.pid());
+    loop {
+        delay.sample();
+        let (wall, most) = (start.elapsed(), delay.most());
+        let own = run_delay::own_time(wall, most);
+        assert!(
+            !own_wait_over(wall, most, bound),
+            "child {} still running after {own:?} of its own time ({wall:?} of wall time, run \
+             delay {}; bound {bound:?} of own time, ceiling {:?} of wall time)",
+            child.pid(),
+            most.map_or("unknown".to_string(), |d| format!("{d:?}")),
+            own_wait_ceiling(bound)
+        );
+        let mut pfd = libc::pollfd {
+            fd: child.pidfd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // At most 100 ms between samples, so a thread that exits leaves
+        // little of its delay unread.
+        let step = bound.saturating_sub(own).min(Duration::from_millis(100));
+        let ms = i32::try_from(step.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: pfd is one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        if rc > 0 {
+            // The child has exited; what is left of it can still be read
+            // until it is reaped.
+            delay.sample();
+            let (wall, delay) = (start.elapsed(), delay.most());
+            let own = run_delay::own_time(wall, delay);
+            let status = child.wait().expect("wait for the child");
+            return (status, OwnWait { wall, own, delay });
+        }
+        assert!(
+            rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+            "poll on the pidfd failed"
+        );
+    }
+}
+
+#[test]
+fn own_wait_bound_is_inclusive() {
+    let s = Duration::from_secs;
+    let bound = s(120);
+    assert!(own_wait_over(s(120), None, bound));
+    assert!(!own_wait_over(Duration::from_millis(119_999), None, bound));
+    assert!(!own_wait_over(s(250), Some(s(200)), bound));
+    assert!(own_wait_over(s(270), Some(s(140)), bound));
+    assert!(!own_wait_over(s(10), Some(s(20)), bound));
+}
+
+#[test]
+fn own_wait_has_a_wall_ceiling() {
+    let s = Duration::from_secs;
+    let bound = s(120);
+    // Inside the shorter of the two CI jobs that run the buffered writers,
+    // `floor` (15 min), for both writers one after the other (they take
+    // `exclusive()`), after the 109 s of steps and the 97 s of host tests
+    // measured, with a minute left (#184 review, run 3).
+    assert_eq!(own_wait_ceiling(bound), s(300));
+    assert!(s(109) + s(97) + own_wait_ceiling(bound) * 2 + s(60) <= s(15 * 60));
+    // A spinning hang on a host that gives it a 48th of the wall time
+    // (#178) has 6.25 s of own time after 300 s: the ceiling ends it,
+    // inclusive.
+    assert!(own_wait_over(
+        s(300),
+        Some(Duration::from_millis(293_750)),
+        bound
+    ));
+    assert!(!own_wait_over(
+        Duration::from_millis(299_999),
+        Some(Duration::from_millis(293_750)),
+        bound
+    ));
+    // A starved honest writer (past 120 s of wall time at 100 %/16×2, #165)
+    // is below it.
+    assert!(!own_wait_over(s(200), Some(s(190)), bound));
 }
 
 /// The output of one program run in a sandbox.

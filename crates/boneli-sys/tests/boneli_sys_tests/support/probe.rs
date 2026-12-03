@@ -379,7 +379,7 @@ fn closed_stdio_spawn() {
         env: Vec::new(),
         stdio,
         ids: boneli_sys::Ids::new(0, 0).unwrap_or_else(|e| fail(3, &e.to_string())),
-        setup_timeout: std::time::Duration::from_secs(10),
+        setup_timeout: crate::support::SETUP_TIMEOUT,
         root: boneli_sys::Root {
             layers: vec![input("BONELI_PROBE_LAYER").into()],
             staging: input("BONELI_PROBE_STAGING").into(),

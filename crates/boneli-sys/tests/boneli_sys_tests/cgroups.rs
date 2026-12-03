@@ -271,9 +271,7 @@ fn cpu_limit_throttles() {
     let mut spinner = None;
     let cg = cgroup::create("cpu", &limits(256 << 20, 16, (CPU_QUOTA_US, CPU_PERIOD_US)));
     let fixture = Fixture::new("cpu");
-    let mut s = spin_spec(&fixture, &cg);
-    // Not SETUP_TIMEOUT: the setup runs under the quota here (see there).
-    s.setup_timeout = CPU_WAIT;
+    let s = spin_spec(&fixture, &cg);
     let start = Instant::now();
     let child = spinner.insert(spawn(&s).expect("spawn the spinner"));
     let spawned = start.elapsed();
@@ -519,9 +517,21 @@ const IO_BUF_MEMORY_MAX: u64 = 256 << 20;
 /// The smallest `memory.max` the statistics keeper protects (ADR-007 D8,
 /// #54 M3, rule R-S1).
 const KEEPER_FLOOR: u64 = 64 << 20;
-/// Hang bound of the buffered writer: more than 20 times its slowest
-/// measured run (5 s, [`BUFFERED_ATTEMPTS`]).
+/// Hang bound of the buffered writer in its own time
+/// ([`support::wait_own`]): 24 times its slowest measured run (5 s, on an
+/// idle host, where own time is about wall time). In wall time a starved
+/// host stretched its loop to 88 s and the run past 120 s at 100 %/16×2
+/// (#165, #178); own time leaves out what the writer spent waiting for a
+/// CPU, so the same run finishes. A hang still ends at the wall-clock
+/// ceiling of 2.5 times this, 5 min ([`support::own_wait_ceiling`]).
 const IO_BUF_HANG: Duration = Duration::from_secs(120);
+
+/// Cap of the wait for the keeper's next read after the writer's end
+/// ([`keeper_resume`]), in wall time: the wait ends at
+/// [`KEEPER_RESUME_TICKS`] witness ticks, and this only stops a witness
+/// that gets fewer than 200 / 120 = 1.67 ticks per second from holding the
+/// test. A wait it ends judges nothing ([`resume_unjudged`]).
+const KEEPER_RESUME_CAP: Duration = Duration::from_secs(120);
 
 /// Whether files in `dir` are written back to a disk, else why not: on
 /// tmpfs they are memory the sandbox is charged for, and the writer is
@@ -678,6 +688,8 @@ struct BufferedRun {
     /// The same to `keeper_after`.
     witness_run: WitnessCount,
     run_ms: u64,
+    /// The wait for the writer's end, in wall and own time.
+    wait: support::OwnWait,
     /// What [`keeper_resume`] saw after `keeper_after`.
     resume: KeeperResume,
 }
@@ -834,7 +846,7 @@ fn keeper_resume(
 }
 
 /// Runs the buffered writer in `cg` on `fixture` and waits for it within
-/// [`IO_BUF_HANG`]. Its output goes through pipes read on threads, so the
+/// [`IO_BUF_HANG`] of its own time. Its output goes through pipes read on threads, so the
 /// hang bound starts at once: `run_in` reads the pipes to EOF before its
 /// hang bound starts, so a stuck writer would hold the job until its
 /// timeout. Not files: the probe's output written to a file is a dirty
@@ -903,7 +915,7 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
                 .expect("read the buffered writer's stderr");
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let status = wait_bounded(&mut child, IO_BUF_HANG);
+        let (status, wait) = support::wait_own(&mut child, IO_BUF_HANG);
         // The keeper runs until the cgroup is destroyed, so this report
         // covers the whole run, a killed one too.
         let witness_run = witness.count().since(ticks_before);
@@ -911,7 +923,7 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
         let run_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let resume = keeper_resume(
             keeper_after,
-            IO_BUF_HANG,
+            KEEPER_RESUME_CAP,
             || cg.stats_keeper(),
             || witness.count().ticks,
         );
@@ -932,6 +944,7 @@ fn buffered_writer_run(fixture: &Fixture, cg: &Cgroup, size: u64) -> BufferedRun
             witness_loop: at_loop_end.map(|(count, _)| count),
             witness_run,
             run_ms,
+            wait,
             resume,
         }
     })
@@ -974,6 +987,8 @@ struct BufferedFacts {
     witness_run: WitnessCount,
     /// From the spawn to the writer's end.
     run_ms: u64,
+    /// The wait for the writer's end, in wall and own time.
+    wait: support::OwnWait,
     /// What the wait for the keeper's next read after the run saw.
     resume: KeeperResume,
 }
@@ -1019,6 +1034,7 @@ fn buffered_facts(
         witness_loop: run.witness_loop,
         witness_run: run.witness_run,
         run_ms: run.run_ms,
+        wait: run.wait,
         resume: run.resume,
     }
 }
@@ -1050,9 +1066,13 @@ enum BufferedHold {
     NotBuffered,
     /// No disk saw every byte.
     OffDevice,
-    /// The witness did not tick once during the loop, so nothing says how
-    /// often the keeper could have read: the host starved the witness, an
-    /// inconclusive run ([`buffered_inconclusive`]).
+    /// The host starved the witness, an inconclusive run
+    /// ([`buffered_inconclusive`]): it did not tick once during the loop,
+    /// so nothing says how often the keeper could have read; or, in a run
+    /// that would otherwise be [`BufferedHold::Held`], it ticked fewer than
+    /// [`KEEPER_RESUME_TICKS`] times before the wait for the keeper's next
+    /// read reached its cap ([`resume_unjudged`]), so nothing says whether
+    /// the keeper stopped (#178).
     NoWitness,
     /// The keeper did not read at least once per 10 witness ticks of the
     /// loop, its largest gap left out ([`keeper_need`]).
@@ -1130,9 +1150,20 @@ fn keeper_stalled(f: &BufferedFacts) -> bool {
 }
 
 /// No read within [`KEEPER_RESUME_TICKS`] after the writer's end: the gap
-/// still open when the run was judged.
+/// still open when the run was judged. A wait that its cap ended before
+/// that many ticks judged nothing ([`resume_unjudged`]).
 fn keeper_stopped(f: &BufferedFacts) -> bool {
+    f.resume.settled.reads <= f.keeper_after.reads && f.resume.ticks >= KEEPER_RESUME_TICKS
+}
+
+/// The wait for the keeper's next read ended at its cap
+/// ([`KEEPER_RESUME_CAP`]) before the witness ticked
+/// [`KEEPER_RESUME_TICKS`] times, with no read and no failure: the host
+/// starved the witness, so the run does not show whether the keeper stopped.
+fn resume_unjudged(f: &BufferedFacts) -> bool {
     f.resume.settled.reads <= f.keeper_after.reads
+        && f.resume.settled.failed.is_none()
+        && f.resume.ticks < KEEPER_RESUME_TICKS
 }
 
 /// The first `errno` a keeper report shows, before, at the loop's end or
@@ -1178,6 +1209,10 @@ fn buffered_verdict(f: &BufferedFacts) -> BufferedHold {
         BufferedHold::NoWitness
     } else if done < need {
         BufferedHold::KeeperIdle
+    } else if resume_unjudged(f) {
+        // Only a run that would be Held: the wait says nothing about the
+        // loop's reads or the bytes on the disk.
+        BufferedHold::NoWitness
     } else {
         BufferedHold::Held
     }
@@ -1206,7 +1241,8 @@ fn buffered_text(f: &BufferedFacts) -> String {
          last progress {}, loop wbytes {}, loop file_dirty {}, loop file_writeback {}, \
          wbytes {} after fdatasync, io.stat [{}], size {}, memory.max {}, \
          keeper reads in the loop {done} (need {need}), in the run {run_done} (need {run_need}) \
-         over run_ms {}, witness ticks in the loop {}, in the run {}, \
+         over run_ms {}, writer wait {} ms, own_ms {}, writer run delay {}, \
+         witness ticks in the loop {}, in the run {}, \
          keeper before [{}], at the loop's end [{}], after the run [{}], \
          next read after the run {}, settled [{}], period {:?}",
         f.kernel,
@@ -1225,6 +1261,11 @@ fn buffered_text(f: &BufferedFacts) -> String {
         f.setup.size,
         f.setup.memory_max,
         f.run_ms,
+        f.wait.wall.as_millis(),
+        f.wait.own.as_millis(),
+        f.wait
+            .delay
+            .map_or("none".to_string(), |d| format!("{d:?}")),
         witness_text(f.witness_loop),
         witness_text(Some(f.witness_run)),
         keeper_text(Some(f.keeper_before)),
@@ -1305,6 +1346,16 @@ fn buffered_failure(v: BufferedHold, f: &BufferedFacts) -> String {
              the most, under the {} bytes written",
             f.wbytes, f.setup.size
         ),
+        BufferedHold::NoWitness
+            if f.witness_loop.unwrap_or_default().ticks > 0 && resume_unjudged(f) =>
+        {
+            format!(
+                "the witness thread ticked {} of {KEEPER_RESUME_TICKS} times before the wait for the \
+             keeper's next read ended at its cap of {KEEPER_RESUME_CAP:?}, so the run does not \
+             show whether the statistics keeper stopped",
+                f.resume.ticks
+            )
+        }
         BufferedHold::NoWitness => format!(
             "the witness thread did not tick during the loop's {} ms, so the run does not show \
              how often the statistics keeper could have read",
@@ -1368,6 +1419,12 @@ fn buffered_facts_for(loop_ms: Option<u64>) -> BufferedFacts {
         witness_loop: loop_ms.map(|l| ticks(l / STATS_KEEPER_PERIOD.as_millis() as u64)),
         witness_run: ticks(run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
         run_ms,
+        // A writer that waited for no CPU.
+        wait: support::OwnWait {
+            wall: Duration::from_millis(run_ms),
+            own: Duration::from_millis(run_ms),
+            delay: Some(Duration::ZERO),
+        },
         // It read again one period after the run.
         resume: KeeperResume {
             settled: keeper(101 + run_ms / STATS_KEEPER_PERIOD.as_millis() as u64),
@@ -1557,6 +1614,70 @@ fn buffered_verdicts() {
     g.loop_file_dirty = u64::MAX;
     g.loop_file_writeback = 1;
     assert_eq!(buffered_verdict(&g), BufferedHold::Held);
+
+    // A resume wait its cap ended before 200 ticks (#178). An OOM kill is
+    // never retried: the keeper's reads in the run decide, as when it read
+    // again; one less than the need is the keeper's.
+    let killed = |reads: u64| {
+        let mut g = f(None);
+        g.oom_kill = 1;
+        g.keeper_at_loop_end = None;
+        g.witness_run = ticks(94);
+        g.keeper_after = g.keeper_before;
+        g.keeper_after.reads += reads;
+        g.resume = unjudged(&g);
+        assert!(resume_unjudged(&g));
+        buffered_verdict(&g)
+    };
+    assert_eq!(killed(9), BufferedHold::OomKilled);
+    assert_eq!(killed(8), BufferedHold::KeeperStalled);
+    // A writer that failed is that, not inconclusive.
+    let mut g = f(Some(14_600));
+    g.status = ExitStatus::Exited(1);
+    g.resume = unjudged(&g);
+    assert_eq!(buffered_verdict(&g), BufferedHold::WriterFailed);
+    // A run that would be Held is NoWitness instead.
+    g.status = ExitStatus::Exited(0);
+    assert_eq!(buffered_verdict(&g), BufferedHold::NoWitness);
+    // The loop's verdicts come first (#184 review, run 1): the resume wait
+    // says only whether the keeper stopped after the run, nothing about the
+    // loop's reads or the bytes on the disk. A keeper that read 149 times
+    // where 1,500 witness ticks ask for 150 is idle, capped wait or not;
+    // and so is a run whose bytes reached no disk off the device.
+    let mut idle = with(7500, 149, Some(ticks(1500)));
+    assert_eq!(buffered_verdict(&idle), BufferedHold::KeeperIdle);
+    idle.resume = unjudged(&idle);
+    assert!(resume_unjudged(&idle));
+    assert_eq!(buffered_verdict(&idle), BufferedHold::KeeperIdle);
+    let mut off = f(Some(14_600));
+    off.wbytes = IO_BUF_SIZE - 1;
+    off.resume = unjudged(&off);
+    assert_eq!(buffered_verdict(&off), BufferedHold::OffDevice);
+    // The inconclusive ones stay inconclusive, under their own name.
+    let mut g = f(Some(14_600));
+    g.resume = unjudged(&g);
+    g.loop_file_dirty = 0;
+    g.loop_file_writeback = 0;
+    assert_eq!(buffered_verdict(&g), BufferedHold::NotBuffered);
+    let mut g = f(Some(14_600));
+    g.resume = unjudged(&g);
+    g.witness_loop = Some(ticks(0));
+    assert_eq!(buffered_verdict(&g), BufferedHold::NoWitness);
+    assert!(
+        buffered_failure(BufferedHold::NoWitness, &g)
+            .starts_with("the witness thread did not tick during the loop's 14600 ms"),
+        "{}",
+        buffered_failure(BufferedHold::NoWitness, &g)
+    );
+}
+
+/// The wait after the run that its cap ended at tick 7, with no read.
+fn unjudged(f: &BufferedFacts) -> KeeperResume {
+    KeeperResume {
+        settled: f.keeper_after,
+        read_ms: None,
+        ticks: 7,
+    }
 }
 
 /// Runs [`buffered_assert_retrying`] over `script`, one entry per run,
@@ -1687,6 +1808,24 @@ fn buffered_retry() {
     }
     assert!(buffered_inconclusive(BufferedHold::NotBuffered));
     assert!(buffered_inconclusive(BufferedHold::NoWitness));
+    // A resume wait its cap ended is retried (#178), and five fail with
+    // that reason.
+    let capped = || {
+        let mut g = held();
+        g.resume = unjudged(&g);
+        g
+    };
+    assert_eq!(retried(vec![capped(), held()]), (None, 2));
+    let (m, runs) = retried((0..6).map(|_| capped()).collect());
+    assert_eq!(runs, 5);
+    let m = m.expect("five capped waits fail");
+    assert!(
+        m.contains(
+            "inconclusive in all 5 attempts (5 NoWitness), the last: the witness thread ticked \
+             7 of 200 times before the wait for the keeper's next read ended at its cap of 120s"
+        ),
+        "{m}"
+    );
 }
 
 #[test]
@@ -1850,7 +1989,7 @@ fn resume_at(at: u64, reads: u64, failed: Option<i32>) -> KeeperResume {
     let tick = std::cell::Cell::new(1000);
     keeper_resume(
         after,
-        IO_BUF_HANG,
+        KEEPER_RESUME_CAP,
         || {
             // The last look was one tick ago.
             let now = tick.get() - 1 - 1000;
@@ -1897,6 +2036,37 @@ fn keeper_resume_counts_witness_ticks() {
     let r = keeper_resume(after, hang, || after, || 7);
     assert!(start.elapsed() >= hang);
     assert_eq!((r.read_ms, r.ticks, r.settled), (None, 0, after));
+    // The cap ended that wait, not the ticks: nothing is judged, and the
+    // run is retried (#178; it was KeeperStalled).
+    let mut f = buffered_facts_for(Some(14_600));
+    f.keeper_after = after;
+    f.resume = r;
+    assert!(resume_unjudged(&f));
+    assert_eq!(buffered_verdict(&f), BufferedHold::NoWitness);
+    // The same at tick 7.
+    let first = std::cell::Cell::new(true);
+    let r = keeper_resume(
+        after,
+        hang,
+        || after,
+        || if first.replace(false) { 0 } else { 7 },
+    );
+    assert_eq!((r.read_ms, r.ticks), (None, 7));
+    f.resume = r;
+    assert!(resume_unjudged(&f));
+    assert_eq!(buffered_verdict(&f), BufferedHold::NoWitness);
+    // 200 ticks without a read is a stop, a read at tick 200 is seen, a
+    // failure at tick 3 is a failure: none of them is unjudged.
+    let r = resume_at(201, 1, None);
+    f.resume = r;
+    assert!(!resume_unjudged(&f));
+    assert_eq!(buffered_verdict(&f), BufferedHold::KeeperStalled);
+    f.resume = resume_at(200, 1, None);
+    assert!(!resume_unjudged(&f));
+    assert_eq!(buffered_verdict(&f), BufferedHold::Held);
+    f.resume = resume_at(3, 0, Some(libc::EIO));
+    assert!(!resume_unjudged(&f));
+    assert_eq!(buffered_verdict(&f), BufferedHold::KeeperFailed);
 }
 
 #[test]
@@ -1908,7 +2078,10 @@ fn witness_stops_on_drop() {
     let wait_for_tick = |w: &Witness<'_>| {
         let start = Instant::now();
         while w.count().ticks < 2 {
-            assert!(start.elapsed() < IO_BUF_HANG, "the witness does not tick");
+            assert!(
+                start.elapsed() < KEEPER_RESUME_CAP,
+                "the witness does not tick"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -2077,6 +2250,7 @@ fn buffered_failure_messages() {
             witness_loop: None,
             witness_run: ticks(94),
             run_ms: 470,
+            wait: f(None).wait,
             resume: f(None).resume,
         },
         f(None).setup,
@@ -2171,6 +2345,11 @@ fn buffered_failure_messages() {
             ),
             format!("after the run [{}]", keeper_text(Some(facts.keeper_after))),
             format!("over run_ms {}", facts.run_ms),
+            format!(
+                "writer wait {} ms, own_ms {}, writer run delay 0ns",
+                facts.wait.wall.as_millis(),
+                facts.wait.own.as_millis()
+            ),
             format!(
                 "witness ticks in the loop {}, in the run {}",
                 witness_text(facts.witness_loop),
@@ -3226,6 +3405,50 @@ fn spinners(pid: i32) -> usize {
         .filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok())
         .filter(|name| name.trim_end() == support::probe::SPINNER)
         .count()
+}
+
+#[test]
+#[ignore = "host: cgroup v2 delegation (cpu)"]
+fn wait_own_leaves_out_a_throttled_childs_delay() {
+    // `support::wait_own` judges a wait in the child's own time (#178). This
+    // pins, on every leg and on the 6.1 floor, that the runner can read a
+    // sandboxed child's schedstat, and that the time a quota keeps a
+    // runnable thread off the CPU counts as its run delay (inferred from
+    // `sched_info_depart`/`sched_info_arrive` for both throttle models, so
+    // pinned here). One spinner for 2 s of wall time at 0.1 CPU: about
+    // 1.8 s of the 2 s held off the CPU (computed); half is asserted.
+    let _runs = support::shared();
+    let cg = cgroup::sandbox("own-wait");
+    let fixture = Fixture::new("own-wait");
+    let mut s = spin_spec(&fixture, &cg);
+    s.env = [
+        (support::probe::ACTION_VAR, "spin"),
+        ("BONELI_PROBE_MS", "2000"),
+        ("BONELI_PROBE_THREADS", "1"),
+    ]
+    .iter()
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+    .collect();
+    let mut child = spawn(&s).expect("spawn the spinner");
+    drop(s);
+    // Lowered after the setup, never during it (#151).
+    std::fs::write(cg.path().join("cpu.max"), "10000 100000").expect("lower cpu.max");
+    assert_eq!(read(&cg, "cpu.max").trim(), "10000 100000");
+    let (status, w) = support::wait_own(&mut child, support::PROBE_HANG_BOUND);
+    let stat = read(&cg, "cpu.stat");
+    report(&format!(
+        "wait_own_leaves_out_a_throttled_childs_delay: {w:?}, cpu.stat [{}]",
+        stat.lines().collect::<Vec<_>>().join("; ")
+    ));
+    cg.destroy().expect("destroy");
+    assert_eq!(status, ExitStatus::Exited(0), "{w:?}");
+    let delay = w.delay.expect("the child's run delay could not be read");
+    assert!(
+        delay >= w.wall / 2,
+        "a run delay of {delay:?} in {:?} at 0.1 CPU: throttled time did not count",
+        w.wall
+    );
+    assert!(w.own <= w.wall / 2, "{w:?}");
 }
 
 #[test]

@@ -190,7 +190,10 @@ fn exec_errors() {
 #[test]
 #[ignore = "host: unprivileged user namespaces"]
 fn concurrent_spawns_from_threads() {
-    // Hang bound per spawn and wait: /bin/true takes milliseconds.
+    // Hang bound of each wait: /bin/true takes milliseconds. The setup
+    // timeout is the harness's (`spec`, `support::SETUP_TIMEOUT`): a
+    // shorter one sends a starved setup into the reap without a bound
+    // (ADR-051).
     const BOUND: Duration = Duration::from_secs(10);
     // The churn thread loads the host: keep the timing tests out.
     let _runs = support::shared();
@@ -213,8 +216,7 @@ fn concurrent_spawns_from_threads() {
             std::thread::spawn(move || {
                 for _ in 0..8 {
                     let cg = support::cgroup::sandbox("concurrent");
-                    let mut s = spec(&fixture, &cg, "/bin/true", &[]);
-                    s.setup_timeout = BOUND;
+                    let s = spec(&fixture, &cg, "/bin/true", &[]);
                     let mut child = spawn(&s).expect("spawn /bin/true");
                     assert_eq!(wait_bounded(&mut child, BOUND), ExitStatus::Exited(0));
                     drop(s);
