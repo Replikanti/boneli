@@ -61,14 +61,22 @@ name: oci-acceptance
 # (`postgres_data_passes_contract`) and its source forms, sessions and
 # refusals (`postgres_data_forms_and_sessions`); the two share one pull of
 # postgres:17 into a store of their own (index and manifest), 21 Docker
-# Hub requests per architecture per run in all.
-# Not a required check. `pull_request` runs it for two paths only. This
+# Hub requests per architecture per run in all. And of ADR-053 (#12):
+# the Claude Code agent adapter in node:22 pods with the static shim, a
+# stub egress broker and a fake `claude` sealed as the binary layer
+# (`agent::` in the same target; no model, no credential): one more pull
+# of node:22 into a store of their own (index and manifest), 23 Docker Hub
+# requests per architecture per run in all. `binary_layer_prepare_cost`
+# runs with them and prints what sealing a binary of the real size costs.
+# Not a required check. `pull_request` runs it for three paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
 # before merge. And `crates/boneli-data-postgres/**` (ADR-048, D8): the
 # data adapter has no host test of its own, so a PR that touches it runs
 # the real PostgreSQL before merge, and the whole workflow with it, so a
 # Docker Hub, GHCR or TUF outage holds such a PR until a re-run is green.
+# The same holds for `crates/boneli-agent-claude-code/**` (ADR-053, D6):
+# its pod tests run the adapter through the real sandbox and shim.
 # Every other code path runs only weekly, so such an outage cannot block
 # it; a change elsewhere that breaks the data tests shows up at the next
 # weekly run.
@@ -81,6 +89,7 @@ on:
     paths:
       - .github/workflows/oci-acceptance.yml
       - crates/boneli-data-postgres/**
+      - crates/boneli-agent-claude-code/**
 
 concurrency:
   group: oci-acceptance-${{ github.ref }}
@@ -100,20 +109,33 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-latest
+            # The target the shim is built for natively, as in ci.yml
+            # (ADR-050, D8).
+            musl: x86_64-unknown-linux-musl
           - arch: arm64
             runner: ubuntu-24.04-arm
+            musl: aarch64-unknown-linux-musl
     env:
       # As in ci.yml: the installed toolchain outranks any toolchain file
       # in the checkout (ADR-001).
       RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.musl }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl }}
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: |
           cargo test -p boneli-oci --test boneli_oci_tests --no-run
           cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      # The shim as it ships, static for musl, as the sandbox legs of
+      # ci.yml build it (ADR-050, D8): the agent pod tests run claude under
+      # it. No `--target` build is in the AppArmor profile, and the shim
+      # needs none: it runs inside the sandboxes.
+      - name: Static shim
+        run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
       # The same host preparation as the sandbox job of ci.yml: the
       # host-setup block from CLAUDE.md, extracted between its markers.
       - name: Prepare the runner host
@@ -142,12 +164,15 @@ jobs:
       # overrides the runner needs and every record of refused calls are
       # printed. ADR-048 (#31): the data adapter's contract suite and its
       # source forms and sessions on PostgreSQL in such pods; the load,
-      # copy and remove timings are printed. Also when a pull above failed.
-      - name: Run node:22 and postgres:17 as one pod, and the data tests
+      # copy and remove timings are printed. ADR-053 (#12): the agent
+      # adapter's pod tests on the static shim; the refusals of the fake
+      # claude and the prepare cost are printed. Also when a pull above
+      # failed.
+      - name: Run node:22 and postgres:17 as one pod, the data and the agent tests
         if: ${{ !cancelled() }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
-            env BONELI_SYS_TEST_CGROUP=self \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times

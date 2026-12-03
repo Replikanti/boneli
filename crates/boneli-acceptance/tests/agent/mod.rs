@@ -1,0 +1,1577 @@
+//! The Claude Code adapter in real pods (#12, ADR-053): `node:22` from
+//! Docker Hub, the static shim, a stub egress broker on the host, a
+//! `file://` repository through `boneli-git-cli`, and a fake `claude`
+//! sealed through `prepare_binary` under a test pin. The fake is a POSIX
+//! sh script, never a model: it reads the mode word in the request's
+//! ticket title, does what the mode says and prints a stream-json
+//! transcript. No credential and no network beyond the pull: the token is
+//! synthetic, made here, and the broker answers every CONNECT with 403.
+//!
+//! The pods run the shim named by `BONELI_SHIM_BINARY` (a relative path is
+//! taken from the workspace root); a test that needs it fails, naming the
+//! variable, when it is unset. `binary_layer_prepare_cost` needs neither
+//! the shim nor the network: it measures `prepare_binary` on a file of the
+//! real binary's size in a test process of its own.
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write as _};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
+use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
+
+use boneli_agent_claude_code::{
+    Access, BINARY_PROGRAM, BinaryLayer, BinarySpec, ClaudeCodeAgent, ClaudeCodeConfig,
+    DEFAULT_PROXY_PORT, Environment, JobKind, JobLimits, JobRecord, MAX_ENTRY_BYTES,
+    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, TOKEN_VARIABLE, USER_SETTINGS_JSON,
+    WORKLOAD_ENV_PATH, prepare_binary, request_json, workload_entry_cost,
+};
+use boneli_app::{
+    Agent, BranchName, CheckoutId, CommitInfo, Evidence, EvidenceError, FixRequest, Git, GitError,
+    RepoUrl, ReproductionRequest, TriageRequest,
+};
+use boneli_domain::{CommitSha, EvidenceRef, Patch, Ticket, TicketSource, UnreadablePath};
+use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+use boneli_https::{Sha256, fill_random};
+use boneli_sandbox_linux::SHIM_PATH;
+
+use super::*;
+
+/// The variable that names the shim binary, as in the shim's own host
+/// tests (ADR-050, D8).
+const SHIM_VAR: &str = "BONELI_SHIM_BINARY";
+
+/// The pod user of the agent tests: `node:22`'s `node`.
+const AGENT_USER: u32 = 1000;
+
+/// The fake `claude`. Every mode prints the init line and the path it
+/// runs from first; `exit 3` with no result is the default, which the
+/// contract suite's sample ticket gets.
+const FAKE: &str = r#"#!/bin/sh
+# The fake claude of the agent pod tests (ADR-053): never a model. It acts
+# by the mode word in the request's ticket title and prints stream-json.
+set -u
+request=/tmp/boneli/request.json
+mode=$(grep -o 'mode-[a-z]*' "$request" | head -n 1)
+say() { printf '%s\n' "$1"; }
+ready=',"structured_output":{"verdict":"ready","questions":[]}'
+result() {
+  say "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"total_cost_usd\":0.01,\"modelUsage\":{},\"permission_denials\":[]$1}"
+}
+digest() { sha256sum | cut -c1-64; }
+say '{"type":"system","subtype":"init","tools":[]}'
+say "{\"type\":\"boneli_test_self\",\"program\":\"$0\"}"
+case $mode in
+mode-ready) result "$ready" ;;
+mode-edit) printf 'checked\n' >>/workspace/notes.txt; result '' ;;
+mode-testedit) printf 'checked\n' >>/workspace/notes.txt; printf 'assert true\n' >/workspace/tests/repro.test; result '' ;;
+mode-testdelete) printf 'checked\n' >>/workspace/notes.txt; rm /workspace/tests/repro.test; result '' ;;
+mode-testlink)
+  printf 'checked\n' >>/workspace/notes.txt
+  rm /workspace/tests/repro.test; ln -s ../notes.txt /workspace/tests/repro.test; result '' ;;
+mode-testexec) printf 'checked\n' >>/workspace/notes.txt; chmod +x /workspace/tests/repro.test; result '' ;;
+mode-service)
+  i=0; while [ ! -e /tmp/svc/seen ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  seen=$(base64 -w0 </tmp/svc/seen)
+  mine=$(for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum "$f"; done | base64 -w0)
+  say "{\"type\":\"boneli_test_service\",\"seen\":\"$seen\",\"mine\":\"$mine\"}"
+  result "$ready" ;;
+mode-bound)
+  out=$(/bin/bash -c '. "$1" && /usr/bin/env' sh "$CLAUDE_ENV_FILE" 2>/dev/null); rc=$?
+  n=$(printf '%s\n' "$out" | grep -c '^B_[0-9]*=')
+  say "{\"type\":\"boneli_test_bound\",\"rc\":\"$rc\",\"seen\":\"$n\",\"stack\":\"$(ulimit -s)\"}"
+  result "$ready" ;;
+mode-token) printf '%s\n' "$CLAUDE_CODE_OAUTH_TOKEN" >/workspace/leak.txt; result '' ;;
+mode-tokenname) : >"/workspace/leak-$CLAUDE_CODE_OAUTH_TOKEN.txt"; result '' ;;
+mode-request)
+  r=$(digest <"$request"); s=$(digest </tmp/boneli/system.md)
+  say "{\"type\":\"boneli_test_files\",\"request\":\"$r\",\"system\":\"$s\"}"
+  result "$ready" ;;
+mode-names)
+  names=$(tr '\0' '\n' </proc/$$/environ | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/"\1"/p' | paste -sd, -)
+  say "{\"type\":\"boneli_test_env\",\"names\":[$names]}"
+  result "$ready" ;;
+mode-workload)
+  file=$CLAUDE_ENV_FILE
+  names=$(sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$file")
+  for shell in /bin/sh /bin/bash; do
+    for n in $names; do
+      h=$("$shell" -c '. "$1" && eval "test \"\${$2+set}\" = set" && eval "printf %s \"\${$2}\"" | sha256sum | cut -c1-64' sh "$file" "$n")
+      say "{\"type\":\"boneli_test_workload\",\"shell\":\"$shell\",\"name\":\"$n\",\"sha256\":\"$h\"}"
+    done
+  done
+  for shell in /bin/sh /bin/bash; do
+    e=$("$shell" -c '. "$1"' sh "$file" 2>&1 | head -c 2000 | base64 -w0)
+    say "{\"type\":\"boneli_test_workload_errors\",\"shell\":\"$shell\",\"base64\":\"$e\"}"
+  done
+  v=$(/bin/bash -c 'printf %s "$BASH_VERSION"')
+  say "{\"type\":\"boneli_test_bash\",\"version\":\"$v\"}"
+  st=$(stat -c '%a %u' "$file")
+  c=$(grep -cF "$CLAUDE_CODE_OAUTH_TOKEN" "$file" || true)
+  say "{\"type\":\"boneli_test_workload_file\",\"stat\":\"$st\",\"token_lines\":\"$c\"}"
+  result "$ready" ;;
+mode-proxy)
+  ports=$(tr -s ' \t' '  ' </proc/sys/net/ipv4/ip_local_port_range)
+  say "{\"type\":\"boneli_test_ports\",\"range\":\"$ports\"}"
+  node -e '
+const net = require("net");
+const u = new URL(process.env.HTTPS_PROXY);
+const say = (o) => console.log(JSON.stringify(Object.assign({type: "boneli_test_proxy"}, o)));
+const s = net.connect(Number(u.port), u.hostname, () =>
+  s.write("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n"));
+let d = "";
+s.on("data", (c) => { d += c; });
+s.on("end", () => say({reply: d.split("\r\n")[0]}));
+s.on("error", (e) => say({error: String(e.code)}));
+'
+  result "$ready" ;;
+*) exit 3 ;;
+esac
+"#;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finish()
+}
+
+/// A pin of `bytes`, never a release's.
+fn test_pin(bytes: &[u8]) -> Pin {
+    Pin {
+        version: "0.0.0-test",
+        platform: "linux-test",
+        size: bytes.len() as u64,
+        sha256: sha256(bytes),
+    }
+}
+
+/// A synthetic token of 40 ASCII letters and digits, made here, and its
+/// text for the scans.
+fn synthetic_token() -> (OauthToken, String) {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut raw = [0u8; 40];
+    fill_random(&mut raw).expect("random");
+    let text: String = raw
+        .iter()
+        .map(|b| char::from(ALPHABET[usize::from(*b) % ALPHABET.len()]))
+        .collect();
+    (
+        OauthToken::new(text.clone()).expect("a token of valid shape"),
+        text,
+    )
+}
+
+/// Fresh placeholder playbooks, each text with its own random marker.
+fn placeholder_playbooks() -> Playbooks {
+    let mut raw = [0u8; 16];
+    fill_random(&mut raw).expect("random");
+    let marker = hex(&raw);
+    let one = |id: &str| Playbook {
+        id: id.to_owned(),
+        version: "1".to_owned(),
+        system: format!(
+            "Placeholder system text for an adapter test, marker {marker}-{id}. End your final \
+             reply with the word done."
+        ),
+        task: format!("Append one line with the word checked to notes.txt ({id})."),
+    };
+    Playbooks::new(one("t"), one("r"), one("c"), one("f")).expect("playbooks")
+}
+
+/// The shim binary [`SHIM_VAR`] names.
+fn shim_binary() -> PathBuf {
+    let named = std::env::var_os(SHIM_VAR)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "the agent pod tests need {SHIM_VAR}: the static shim (cargo build --release \
+                 --locked -p boneli-shim --target <arch>-unknown-linux-musl)"
+            )
+        });
+    let path = PathBuf::from(named);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path)
+    };
+    path.canonicalize()
+        .unwrap_or_else(|e| panic!("{SHIM_VAR} {}: {e}", path.display()))
+}
+
+/// `node:22`, pulled once into the agent tests' own store for as long as
+/// one of them runs.
+struct NodeImage {
+    rootfs: RootfsRef,
+    env: Vec<(String, String)>,
+    store: Arc<OciImageStore>,
+    _scratch: Scratch,
+}
+
+fn node_image() -> Arc<NodeImage> {
+    static SHARED: Mutex<Weak<NodeImage>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(image) = shared.upgrade() {
+        return image;
+    }
+    let scratch = Scratch::new("agent-image");
+    let mut config = StoreConfig::new(dial()).expect("config");
+    config.signatures = SignaturePolicy::off()
+        .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
+        .expect("policy");
+    let store = Arc::new(OciImageStore::open(&scratch.path("store"), config).expect("open"));
+    let started = Instant::now();
+    let pulled = store
+        .pull(&ImageRef {
+            name: "library/node".to_owned(),
+            digest: NODE.to_owned(),
+            platform: platform().to_owned(),
+            origin: ImageOrigin::Agent,
+        })
+        .unwrap_or_else(|e| panic!("pull node: {e}"));
+    println!(
+        "agent acceptance: pulled node:22 for {} in {:.1} s",
+        platform(),
+        started.elapsed().as_secs_f64()
+    );
+    let env = environment(&store, &pulled.rootfs);
+    let image = Arc::new(NodeImage {
+        rootfs: pulled.rootfs,
+        env,
+        store,
+        _scratch: scratch,
+    });
+    *shared = Arc::downgrade(&image);
+    image
+}
+
+/// The egress broker's stand-in on the host: records the first line of
+/// every connection and answers `403`.
+struct StubBroker {
+    path: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    dir: PathBuf,
+}
+
+impl StubBroker {
+    /// A broker whose socket lies in `scratch`, or, where that path would
+    /// pass the 107 bytes of a socket address, in the runtime directory.
+    fn new(scratch: &Scratch) -> StubBroker {
+        let mut dir = scratch.path("sock");
+        if dir.as_os_str().len() > 90 {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            dir = base.join(format!("bacc-agent-{}-{}", std::process::id(), next()));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).expect("the socket's directory");
+        let socket = dir.join("egress.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the broker");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let seen = Arc::clone(&seen);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).expect("blocking");
+                            s.set_read_timeout(Some(Duration::from_secs(30)))
+                                .expect("timeout");
+                            let mut head = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while head.len() < 65_536 && !head.ends_with(b"\r\n\r\n") {
+                                match s.read(&mut byte) {
+                                    Ok(1) => head.push(byte[0]),
+                                    _ => break,
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&head);
+                            let first = text.split("\r\n").next().unwrap_or("").to_owned();
+                            seen.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(first);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept: {e}"),
+                    }
+                }
+            })
+        };
+        StubBroker {
+            path: socket.to_str().expect("a UTF-8 path").to_owned(),
+            seen,
+            stop,
+            thread: Some(thread),
+            dir,
+        }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for StubBroker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn next() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An `Evidence` store in memory, by SHA-256.
+#[derive(Default)]
+struct MapEvidence(Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+impl Evidence for MapEvidence {
+    fn put(&self, content: &[u8]) -> Result<EvidenceRef, EvidenceError> {
+        let key = format!("sha256:{}", hex(&sha256(content)));
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), content.to_vec());
+        EvidenceRef::parse(&key).map_err(|e| EvidenceError::Unavailable {
+            detail: e.to_string(),
+        })
+    }
+
+    fn get(&self, reference: &EvidenceRef) -> Result<Vec<u8>, EvidenceError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(reference.as_str())
+            .cloned()
+            .ok_or(EvidenceError::NotFound)
+    }
+}
+
+/// `GitCli` over the fixture repository, with the contract suite's samples
+/// read as the fixture's: its base names no commit here, so every base is
+/// the fixture's, and its test `b"test"` is the diff that adds
+/// `tests/repro.test`.
+struct FixtureGit {
+    inner: GitCli,
+    base: CommitSha,
+    test: Vec<u8>,
+}
+
+impl Git for FixtureGit {
+    fn fetch_base(&self, repo: &RepoUrl, _base: &CommitSha) -> Result<CheckoutId, GitError> {
+        self.inner.fetch_base(repo, &self.base)
+    }
+    fn read(
+        &self,
+        checkout: &CheckoutId,
+        path: &RelativePath,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        self.inner.read(checkout, path)
+    }
+    fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
+        self.inner.snapshot(checkout)
+    }
+    fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
+        self.inner.diff(checkout, workspace)
+    }
+    fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
+        if diff == b"test" {
+            return self.inner.apply(checkout, &self.test);
+        }
+        self.inner.apply(checkout, diff)
+    }
+    fn patch_between(
+        &self,
+        base: &CheckoutId,
+        after: &CheckoutId,
+    ) -> Result<Result<Patch, UnreadablePath>, GitError> {
+        self.inner.patch_between(base, after)
+    }
+    fn push(
+        &self,
+        checkout: &CheckoutId,
+        branch: &BranchName,
+        commit: &CommitInfo,
+    ) -> Result<CommitSha, GitError> {
+        self.inner.push(checkout, branch, commit)
+    }
+}
+
+/// The host's git, from `PATH`.
+fn host_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH")
+}
+
+/// The test's own git, with a cleared environment and fixed identities.
+fn fixture_git(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(host_git())
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("UTF-8")
+        .trim_end()
+        .to_owned()
+}
+
+/// One agent test's world: the sandbox with the shim, the fake sealed as
+/// the binary layer, the repository and the broker.
+struct Rig {
+    sandbox: LinuxSandbox,
+    git: FixtureGit,
+    evidence: MapEvidence,
+    broker: StubBroker,
+    binary: BinaryLayer,
+    repo: RepoUrl,
+    token: OauthToken,
+    token_text: String,
+    playbooks: Playbooks,
+    image: Arc<NodeImage>,
+    _scratch: Scratch,
+}
+
+impl Rig {
+    fn new(tag: &str) -> Rig {
+        let image = node_image();
+        let scratch = Scratch::new(&format!("agent-{tag}"));
+        let shim = scratch.path("shim");
+        fs::copy(shim_binary(), &shim).expect("copy the shim");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod the shim");
+        let sandbox = LinuxSandbox::new(LinuxSandboxConfig {
+            parent: parent(),
+            root: scratch.path("sandbox"),
+            rootfs: Box::new(OciRootfs(Arc::clone(&image.store))),
+            host: HostOverrides {
+                allow_runner_swap: false,
+                allow_module_autoload: true,
+                allow_supplementary_groups: true,
+                allow_binfmt_interpreters: true,
+                allow_ext4_fast_commit: false,
+            },
+            shim: Some(shim),
+        })
+        .unwrap_or_else(|e| panic!("new: {e}"));
+
+        // The repository: two files, one commit.
+        let source = scratch.path("repo");
+        fs::create_dir(&source).expect("mkdir repo");
+        fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+        fs::write(source.join("notes.txt"), "one\n").expect("notes.txt");
+        fs::create_dir(source.join("src")).expect("mkdir src");
+        fs::write(source.join("src/a.js"), "module.exports = 1;\n").expect("a.js");
+        fixture_git(&source, &["add", "-A"]);
+        fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+        let base = CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha");
+        let repo = RepoUrl::new(format!("file://{}", source.display()));
+        let cli = GitCli::open(GitCliConfig {
+            git: host_git(),
+            root: scratch.path("git"),
+            transports: Transports::HttpsAndFile,
+            max_workspace_nodes: DEFAULT_MAX_NODES,
+            credentials: None,
+        })
+        .unwrap_or_else(|e| panic!("open git: {e}"));
+        // The reproduction test as a diff of this repository.
+        let checkout = cli.fetch_base(&repo, &base).expect("fetch the base");
+        let snapshot = cli.snapshot(&checkout).expect("snapshot");
+        let workspace =
+            Workspace::<TreeRule>::decode(&snapshot, DEFAULT_MAX_NODES).expect("decode");
+        let mut entries: Vec<(TreePath, Kind, Vec<u8>)> = workspace
+            .iter()
+            .map(|(p, k, d)| (p.clone(), k, d.to_vec()))
+            .collect();
+        entries.push((
+            TreePath::parse(b"tests/repro.test").expect("path"),
+            Kind::File,
+            b"assert notes\n".to_vec(),
+        ));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let with_test = Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES)
+            .expect("workspace")
+            .encode();
+        let test = cli.diff(&checkout, &with_test).expect("the test diff");
+
+        let bytes = FAKE.as_bytes().to_vec();
+        let pin = test_pin(&bytes);
+        let binary = prepare_binary(
+            &sandbox,
+            &BinarySpec {
+                rootfs: image.rootfs.clone(),
+                user: AGENT_USER,
+            },
+            bytes,
+            &pin,
+        )
+        .unwrap_or_else(|e| panic!("prepare_binary: {e}"));
+        let broker = StubBroker::new(&scratch);
+        let (token, token_text) = synthetic_token();
+        Rig {
+            sandbox,
+            git: FixtureGit {
+                inner: cli,
+                base,
+                test,
+            },
+            evidence: MapEvidence::default(),
+            broker,
+            binary,
+            repo,
+            token,
+            token_text,
+            playbooks: placeholder_playbooks(),
+            image,
+            _scratch: scratch,
+        }
+    }
+
+    /// The configuration of these tests, the image's environment plus
+    /// `extra` as the base environment.
+    fn config(&self, extra: &[(String, String)]) -> ClaudeCodeConfig {
+        let mut base_environment = self.image.env.clone();
+        base_environment.extend(extra.iter().cloned());
+        let limits = Limits {
+            wall_ms: WALL_MS,
+            output_bytes: 1 << 20,
+        };
+        ClaudeCodeConfig {
+            repo: self.repo.clone(),
+            access: Access::Subscription(self.token.clone()),
+            playbooks: self.playbooks.clone(),
+            environment: Environment {
+                containers: vec![ContainerSpec {
+                    name: name("app"),
+                    rootfs: self.image.rootfs.clone(),
+                }],
+                dependencies: Vec::new(),
+                services: Vec::new(),
+                limits: PodLimits {
+                    memory_bytes: 1 << 30,
+                    processes: 256,
+                    cpu_millis: 2_000,
+                    workspace_bytes: 64 << 20,
+                    workspace_inodes: 10_000,
+                    tmp_bytes: 256 << 20,
+                    shm_bytes: 64 << 20,
+                },
+                user: AGENT_USER,
+                base_environment,
+            },
+            binary: self.binary.clone(),
+            egress_socket: self.broker.path.clone(),
+            proxy_port: DEFAULT_PROXY_PORT,
+            shim_path: SHIM_PATH.to_owned(),
+            model: "haiku".to_owned(),
+            max_turns: 10,
+            job_limits: JobLimits {
+                triage: limits,
+                reproduction: limits,
+                root_cause: limits,
+                fix: limits,
+            },
+            max_job_cost_micro_usd: 1_000_000,
+        }
+    }
+
+    fn agent(&self, extra: &[(String, String)]) -> ClaudeCodeAgent<'_> {
+        ClaudeCodeAgent::new(self.config(extra), &self.git, &self.sandbox, &self.evidence)
+            .unwrap_or_else(|e| panic!("agent: {e}"))
+    }
+
+    /// The token's text, for the scans of these tests; never printed.
+    fn token(&self) -> &str {
+        &self.token_text
+    }
+
+    /// The stored transcript of `record`, as text.
+    fn transcript(&self, record: &JobRecord) -> String {
+        let reference = record.transcript.as_ref().expect("a stored transcript");
+        String::from_utf8(self.evidence.get(reference).expect("stored")).expect("UTF-8")
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = self.sandbox.release(&self.binary.layer);
+    }
+}
+
+fn ticket(mode: &str) -> Ticket {
+    Ticket {
+        source: TicketSource::GitHub,
+        key: "BUG-1".to_owned(),
+        title: format!("mode-{mode}"),
+        body: "A placeholder report.".to_owned(),
+    }
+}
+
+fn triage_request(rig: &Rig, mode: &str) -> TriageRequest {
+    TriageRequest {
+        ticket: ticket(mode),
+        base: rig.git.base.clone(),
+        previous: None,
+    }
+}
+
+/// The lines of `transcript` of the fake's type `kind`.
+fn lines_of(transcript: &str, kind: &str) -> Vec<boneli_json::Value> {
+    transcript
+        .lines()
+        .filter_map(|l| boneli_json::parse(l.as_bytes(), &json_limits()).ok())
+        .filter(|v| v.get("type").and_then(boneli_json::Value::as_str) == Some(kind))
+        .collect()
+}
+
+fn json_limits() -> boneli_json::Limits {
+    boneli_json::Limits::new(1 << 20, 64, 1 << 16).expect("limits")
+}
+
+fn field<'v>(value: &'v boneli_json::Value, key: &str) -> &'v str {
+    value
+        .get(key)
+        .and_then(boneli_json::Value::as_str)
+        .unwrap_or_else(|| panic!("no string {key}"))
+}
+
+/// The fake runs from the sealed layer at the path the adapter names, its
+/// transcript is stored, and the triage verdict and the cost come back.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn fake_claude_runs_from_the_sealed_layer() {
+    let rig = Rig::new("layer");
+    let agent = rig.agent(&[]);
+    let report = agent
+        .triage(&triage_request(&rig, "ready"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    assert_eq!(report.verdict, boneli_domain::TriageVerdict::Ready);
+    assert_eq!(report.cost_micro_usd, 10_000);
+    let record = &agent.records()[0];
+    assert_eq!(record.status.split(';').next(), Some("exit status 0"));
+    print_refusals("the fake claude", &record.refusals);
+    let transcript = rig.transcript(record);
+    let me = lines_of(&transcript, "boneli_test_self");
+    assert_eq!(me.len(), 1);
+    assert_eq!(field(&me[0], "program"), BINARY_PROGRAM);
+}
+
+/// `request.json` and `system.md` in the pod are the serializer's output
+/// and the playbook's text byte for byte, also for a ticket that argv
+/// would have to be careful with.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn request_file_round_trips_in_the_pod() {
+    let rig = Rig::new("request");
+    let agent = rig.agent(&[]);
+    let ticket = Ticket {
+        title: "mode-request --help \"$(id)\" `id`".to_owned(),
+        body: "--version\n'quoted' é \u{1F600}\n".to_owned(),
+        ..ticket("request")
+    };
+    let request = TriageRequest {
+        ticket: ticket.clone(),
+        base: rig.git.base.clone(),
+        previous: None,
+    };
+    agent
+        .triage(&request)
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let expected = request_json(&boneli_agent_claude_code::JobRequest {
+        job: JobKind::Triage,
+        ticket: &ticket,
+        base: &rig.git.base,
+        previous_questions: &[],
+        test_paths: &[],
+        analysis: None,
+    })
+    .expect("request");
+    let files = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        field(&files[0], "request"),
+        hex(&sha256(expected.as_bytes()))
+    );
+    assert_eq!(
+        field(&files[0], "system"),
+        hex(&sha256(
+            rig.playbooks.get(JobKind::Triage).system.as_bytes()
+        ))
+    );
+}
+
+/// The claude process's proxy route ends at the egress broker: the stub
+/// sees the CONNECT, and its 403 comes back.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn proxy_route_reaches_the_broker() {
+    let rig = Rig::new("proxy");
+    let agent = rig.agent(&[]);
+    agent
+        .triage(&triage_request(&rig, "proxy"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    assert_eq!(
+        rig.broker.seen(),
+        ["CONNECT api.anthropic.com:443 HTTP/1.1"]
+    );
+    let transcript = rig.transcript(&agent.records()[0]);
+    let proxy = lines_of(&transcript, "boneli_test_proxy");
+    assert_eq!(proxy.len(), 1);
+    assert_eq!(field(&proxy[0], "reply"), "HTTP/1.1 403 Forbidden");
+    // The pod's own ephemeral range ends below the proxy port, so no
+    // outgoing connection in the pod takes the port first (ADR-053, D4).
+    let ports = lines_of(&transcript, "boneli_test_ports");
+    let range: Vec<u16> = field(&ports[0], "range")
+        .split_whitespace()
+        .map(|p| p.parse().expect("a port"))
+        .collect();
+    println!("agent acceptance: the pod's ip_local_port_range is {range:?}");
+    assert_eq!(range.len(), 2);
+    assert!(range[1] < DEFAULT_PROXY_PORT, "{range:?}");
+}
+
+/// A fix job edits `notes.txt`: the diff is against the base and holds
+/// the test and the edit, and the transcript is in the store.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn pod_job_edits_and_stores_the_transcript() {
+    let rig = Rig::new("edit");
+    let agent = rig.agent(&[]);
+    let written = agent
+        .write_fix(&FixRequest {
+            ticket: ticket("edit"),
+            base: rig.git.base.clone(),
+            test: b"test".to_vec(),
+            analysis: b"The notes lack a line.".to_vec(),
+        })
+        .unwrap_or_else(|f| panic!("write_fix: {}", f.detail()));
+    assert_eq!(written.cost_micro_usd, 10_000);
+    let base = rig.git.fetch_base(&rig.repo, &rig.git.base).expect("base");
+    let after = rig.git.inner.apply(&base, &written.content).expect("apply");
+    let read = |path: &str| {
+        rig.git
+            .read(&after, &RelativePath::parse(path).expect("path"))
+            .expect("read")
+    };
+    assert_eq!(read("notes.txt").as_deref(), Some(&b"one\nchecked\n"[..]));
+    assert_eq!(
+        read("tests/repro.test").as_deref(),
+        Some(&b"assert notes\n"[..])
+    );
+    // The binary's layer is no part of the diff.
+    assert_eq!(read(".boneli-claude-code/claude"), None);
+    let record = &agent.records()[0];
+    let transcript = rig.transcript(record);
+    assert!(transcript.ends_with("\n"));
+    assert_eq!(lines_of(&transcript, "result").len(), 1);
+    assert!(!transcript.contains(rig.token()));
+}
+
+/// A token written into the workspace fails the job; the detail names the
+/// path, never the value, and no diff comes back.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn token_in_workspace_fails_the_job() {
+    let rig = Rig::new("token");
+    let agent = rig.agent(&[]);
+    for (mode, path) in [
+        ("token", "leak.txt"),
+        ("tokenname", "leak-[credential].txt"),
+    ] {
+        let failure = agent
+            .write_reproduction(&ReproductionRequest {
+                ticket: ticket(mode),
+                base: rig.git.base.clone(),
+            })
+            .expect_err("the token fails the job");
+        let detail = failure.detail();
+        assert!(
+            detail.contains(&format!(
+                "the exported workspace holds the credential at {path}"
+            )),
+            "{detail}"
+        );
+        assert!(!detail.contains(rig.token()));
+        assert_eq!(failure.cost_micro_usd(), 10_000);
+    }
+}
+
+/// The `Agent` contract suite in real pods: the fake exits 3 with nothing
+/// on stdout for the suite's sample ticket.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn agent_contract_holds_in_the_pod() {
+    let rig = Rig::new("contract");
+    contract::agent::run(|| contract::SilentFailure {
+        adapter: rig.agent(&[]),
+        status: "exit status 3".to_owned(),
+    })
+    .unwrap_or_else(|v| panic!("{v:?}"));
+}
+
+/// The names the claude process starts with: exactly the adapter's own,
+/// the token's and `PATH`; no workload name, so the shim passes the
+/// environment on unchanged.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn claude_environment_names_in_the_pod() {
+    let rig = Rig::new("names");
+    let extra = vec![
+        ("NODE_ENV".to_owned(), "test".to_owned()),
+        (
+            "BUN_OPTIONS".to_owned(),
+            "--preload /workspace/x.js".to_owned(),
+        ),
+        ("LANG".to_owned(), "C.UTF-8".to_owned()),
+    ];
+    let agent = rig.agent(&extra);
+    agent
+        .triage(&triage_request(&rig, "names"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let env = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_env");
+    assert_eq!(env.len(), 1);
+    let names: BTreeSet<String> = env[0]
+        .get("names")
+        .and_then(boneli_json::Value::as_array)
+        .expect("names")
+        .iter()
+        .map(|n| n.as_str().expect("a name").to_owned())
+        .collect();
+    let expected: BTreeSet<String> = [
+        "PATH",
+        TOKEN_VARIABLE,
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "CLAUDE_CODE_CERT_STORE",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DISABLE_UPDATES",
+        "ENABLE_CLAUDEAI_MCP_SERVERS",
+        "CLAUDE_CODE_DISABLE_ARTIFACT",
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_TMPDIR",
+        "TMPDIR",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+        "CLAUDE_ENV_FILE",
+        "CLAUDE_CODE_SHELL",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(names, expected);
+    for (name, _) in rig.image.env.iter().chain(&extra) {
+        assert!(name == "PATH" || !names.contains(name), "{name}");
+    }
+}
+
+/// The workload file in the pod: sh and bash read back every configured
+/// value exactly, the file is mode 0600 and the pod user's, and it holds
+/// no line with the token.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn workload_file_round_trips_in_sh_and_bash() {
+    let rig = Rig::new("workload");
+    let values: Vec<(String, String)> = [
+        ("W_Q1", "'".to_owned()),
+        ("W_Q2", "''".to_owned()),
+        ("W_Q3", r"'\''".to_owned()),
+        ("W_NL", "a\nb\n".to_owned()),
+        ("W_SUB", "$(id)".to_owned()),
+        ("W_TICK", "`id`".to_owned()),
+        ("W_BS", "\\".to_owned()),
+        ("W_BANG", "!".to_owned()),
+        ("W_PCT", "%s%n".to_owned()),
+        ("W_E", "\u{e9}".to_owned()),
+        ("W_EMOJI", "\u{1F600}".to_owned()),
+        ("W_EMPTY", String::new()),
+        // The longest value an exec carries under this name (ADR-053,
+        // D5): `W_BIG=`, the value and the NUL are 131,072 bytes.
+        ("W_BIG", "x'y".repeat(43_689)[..131_065].to_owned()),
+    ]
+    .into_iter()
+    .map(|(n, v)| (n.to_owned(), v))
+    .collect();
+    assert_eq!(values.last().map(|(_, v)| v.len()), Some(131_065));
+    let agent = rig.agent(&values);
+    agent
+        .triage(&triage_request(&rig, "workload"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let transcript = rig.transcript(&agent.records()[0]);
+    let seen = lines_of(&transcript, "boneli_test_workload");
+    // The image's own variables travel too.
+    let mut all = rig.image.env.clone();
+    all.retain(|(n, _)| n != "PATH");
+    all.extend(values.iter().cloned());
+    for line in lines_of(&transcript, "boneli_test_workload_errors") {
+        let errors = field(&line, "base64");
+        assert!(
+            errors.is_empty(),
+            "{} printed errors when it read the file (base64): {errors}",
+            field(&line, "shell")
+        );
+    }
+    for shell in ["/bin/sh", "/bin/bash"] {
+        for (name, value) in &all {
+            let line = seen
+                .iter()
+                .find(|l| field(l, "shell") == shell && field(l, "name") == name)
+                .unwrap_or_else(|| panic!("{shell} did not see {name}"));
+            assert_eq!(
+                field(line, "sha256"),
+                hex(&sha256(value.as_bytes())),
+                "{shell} {name}"
+            );
+        }
+    }
+    assert_eq!(seen.len(), 2 * all.len());
+    let file = lines_of(&transcript, "boneli_test_workload_file");
+    assert_eq!(file.len(), 1);
+    assert_eq!(field(&file[0], "stat"), format!("600 {AGENT_USER}"));
+    assert_eq!(field(&file[0], "token_lines"), "0");
+    assert!(WORKLOAD_ENV_PATH.starts_with("/tmp/"));
+    // The bash whose variables the workload rule is taken from (ADR-053,
+    // D5): node:22's.
+    let bash = lines_of(&transcript, "boneli_test_bash");
+    let version = field(&bash[0], "version");
+    println!("agent acceptance: node:22's bash is {version}");
+    assert!(version.starts_with("5.2."), "{version}");
+}
+
+/// Workload variables at the bound: the claude process's exec carries
+/// none of them, and a command run after the file is sourced still
+/// starts, with every one of them in its environment (ADR-053, D5).
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn workload_at_the_bound_still_runs_a_command() {
+    let rig = Rig::new("bound");
+    // The image's own variables count; `B_<i>` fill the rest exactly.
+    let image: usize = rig
+        .image
+        .env
+        .iter()
+        .filter(|(n, _)| n != "PATH")
+        .map(|(n, v)| workload_entry_cost(n, v))
+        .sum();
+    let mut left = MAX_WORKLOAD_BYTES - image;
+    let mut extra = Vec::new();
+    while left > 0 {
+        let name = format!("B_{}", extra.len());
+        let overhead = workload_entry_cost(&name, "");
+        let value_len = (left - overhead).min(MAX_ENTRY_BYTES - name.len() - 1);
+        extra.push((name, "x".repeat(value_len)));
+        left -= overhead + value_len;
+        assert!(left == 0 || left > workload_entry_cost("B_99", ""));
+    }
+    let total: usize = image
+        + extra
+            .iter()
+            .map(|(n, v)| workload_entry_cost(n, v))
+            .sum::<usize>();
+    assert_eq!(total, MAX_WORKLOAD_BYTES);
+    let agent = rig.agent(&extra);
+    agent
+        .triage(&triage_request(&rig, "bound"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let bound = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_bound");
+    println!(
+        "agent acceptance: {} workload variables, {total} bytes; the pod's stack limit is {} KiB",
+        extra.len(),
+        field(&bound[0], "stack")
+    );
+    assert_eq!(field(&bound[0], "rc"), "0");
+    assert_eq!(field(&bound[0], "seen"), extra.len().to_string());
+}
+
+/// A service started by the job finds the four files complete: the
+/// writers run before any service (ADR-053, D5).
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn service_finds_the_files_complete() {
+    let rig = Rig::new("service");
+    let mut config = rig.config(&[("NODE_ENV".to_owned(), "test".to_owned())]);
+    config.environment.services = vec![Command {
+        container: name("app"),
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "mkdir -p /tmp/svc; for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md \
+             /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum \"$f\" 2>&1; done \
+             >/tmp/svc/seen.part; mv /tmp/svc/seen.part /tmp/svc/seen; exec sleep 600"
+                .to_owned(),
+        ],
+        environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+    }];
+    let agent = ClaudeCodeAgent::new(config, &rig.git, &rig.sandbox, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    agent
+        .triage(&triage_request(&rig, "service"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let line = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_service");
+    assert_eq!(line.len(), 1);
+    let decode = |key: &str| {
+        let text = field(&line[0], key);
+        String::from_utf8(base64_decode(text)).expect("UTF-8")
+    };
+    let (seen, mine) = (decode("seen"), decode("mine"));
+    assert_eq!(seen.lines().count(), 4, "{seen}");
+    assert_eq!(seen, mine);
+    let system = &rig.playbooks.get(JobKind::Triage).system;
+    assert!(seen.contains(&hex(&sha256(system.as_bytes()))), "{seen}");
+    assert!(seen.contains(&hex(&sha256(USER_SETTINGS_JSON.as_bytes()))));
+}
+
+/// The standard base64 alphabet, padded: the fake's `base64 -w0`.
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut bits = 0u32;
+    let mut count = 0;
+    for byte in text.bytes().filter(|b| *b != b'=') {
+        let value = ALPHABET.iter().position(|a| *a == byte).expect("base64") as u32;
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    out
+}
+
+/// A fix that changes the reproduction test fails, whatever the change:
+/// its content, its removal, a symlink in its place or its mode (ADR-053,
+/// D1). The detail names the path.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn fix_must_leave_the_test_unchanged_in_the_pod() {
+    let rig = Rig::new("testpath");
+    let agent = rig.agent(&[]);
+    for mode in ["testedit", "testdelete", "testlink", "testexec"] {
+        let failure = agent
+            .write_fix(&FixRequest {
+                ticket: ticket(mode),
+                base: rig.git.base.clone(),
+                test: b"test".to_vec(),
+                analysis: b"The notes lack a line.".to_vec(),
+            })
+            .expect_err("the test changed");
+        assert!(
+            failure
+                .detail()
+                .contains("the job changed the reproduction test at tests/repro.test"),
+            "{mode}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.cost_micro_usd(), 10_000, "{mode}");
+    }
+}
+
+/// The pod's sandbox with one plant: before the first exec whose last
+/// argument is `target` (one of the adapter's own writers), it runs
+/// `plant` in the same pod; before `destroy`, it runs `check` and keeps its
+/// output.
+struct Planting<'s> {
+    inner: &'s LinuxSandbox,
+    target: &'static str,
+    plant: &'static str,
+    check: &'static str,
+    planted: Mutex<bool>,
+    checked: Mutex<Option<String>>,
+}
+
+impl Planting<'_> {
+    /// `script` under `/bin/sh` (node:22's dash) in `container`.
+    fn run(&self, id: &SandboxId, container: &ContainerName, script: &str) -> ExecResult {
+        let command = Command {
+            container: container.clone(),
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+        };
+        let limits = Limits {
+            wall_ms: WALL_MS,
+            output_bytes: 1 << 16,
+        };
+        self.inner
+            .exec(id, &command, &limits)
+            .unwrap_or_else(|e| panic!("{script}: {e}"))
+    }
+}
+
+impl Sandbox for Planting<'_> {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.inner.create(spec)
+    }
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let mut planted = self.planted.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*planted && command.args.last().map(String::as_str) == Some(self.target) {
+            assert_eq!(command.program, "/bin/sh", "the target is a writer's");
+            let out = self.run(id, &command.container, self.plant);
+            assert_eq!(
+                out.status,
+                ExitStatus::Code(0),
+                "plant: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            *planted = true;
+        }
+        drop(planted);
+        self.inner.exec(id, command, limits)
+    }
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.inner.start(id, command)
+    }
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.inner.service_refusals(id)
+    }
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.inner.copy_out(id, path)
+    }
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.inner.export(id)
+    }
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.inner.seal(id, paths)
+    }
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.inner.release(layer)
+    }
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        let out = self.run(id, &name("app"), self.check);
+        *self.checked.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+        self.inner.destroy(id)
+    }
+}
+
+/// The adapter's own writers against paths planted in the pod first, under
+/// `node:22`'s `/bin/sh`, dash (ADR-053, D2): an existing `/tmp/boneli`,
+/// and at a file's path a regular file, a symlink to a regular file, a
+/// dangling symlink or a directory, each fail the writer, so the job
+/// fails before claude at cost 0, and the planted object stays as it
+/// was. A symlink to `/dev/null` is opened, as POSIX noclobber allows for
+/// a file that is not regular. (A FIFO takes the same path in dash's
+/// `redir.c`, but opening one for writing blocks until a reader comes, so
+/// the test plants the device.) In production nothing of the pod's uid
+/// runs before or between the writers, which is what keeps every such
+/// plant out.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn writers_refuse_planted_paths_in_the_pod() {
+    const SETTINGS: &str = "/tmp/boneli/config/settings.json";
+    const SYSTEM: &str = "/tmp/boneli/system.md";
+    let rig = Rig::new("planted");
+    // (case, the writer it precedes, plant, check, the check's output
+    // after a refusal)
+    let refused: [(&str, &str, &str, &str, &str); 5] = [
+        (
+            "existing /tmp/boneli",
+            SETTINGS,
+            "mkdir -m 755 /tmp/boneli && printf 'PLANTED\\n' >/tmp/boneli/marker",
+            "stat -c %a /tmp/boneli; cat /tmp/boneli/marker; ls -A /tmp/boneli | tr '\\n' ' '; \
+             test -e /tmp/boneli/config/settings.json && echo written; true",
+            // The writer's `mkdir` still makes the operands after the
+            // first: two empty directories; no file is written.
+            "755\nPLANTED\nconfig home marker ",
+        ),
+        (
+            "regular file",
+            SYSTEM,
+            "printf 'PLANTED\\n' >/tmp/boneli/system.md",
+            "cat /tmp/boneli/system.md",
+            "PLANTED\n",
+        ),
+        (
+            "symlink to a regular file",
+            SYSTEM,
+            "printf 'PLANTED\\n' >/tmp/target && ln -s /tmp/target /tmp/boneli/system.md",
+            "readlink /tmp/boneli/system.md; cat /tmp/target",
+            "/tmp/target\nPLANTED\n",
+        ),
+        (
+            "dangling symlink",
+            SYSTEM,
+            "ln -s /tmp/absent /tmp/boneli/system.md",
+            "readlink /tmp/boneli/system.md; test -e /tmp/absent && echo created; true",
+            "/tmp/absent\n",
+        ),
+        (
+            "directory",
+            SYSTEM,
+            "mkdir /tmp/boneli/system.md",
+            "test -d /tmp/boneli/system.md && ls -A /tmp/boneli/system.md | wc -l",
+            "0\n",
+        ),
+    ];
+    let planting = |target, plant, check| Planting {
+        inner: &rig.sandbox,
+        target,
+        plant,
+        check,
+        planted: Mutex::new(false),
+        checked: Mutex::new(None),
+    };
+    for (case, target, plant, check, expected) in refused {
+        let sandbox = planting(target, plant, check);
+        let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+        let failure = agent
+            .triage(&triage_request(&rig, "ready"))
+            .expect_err(case);
+        println!("agent acceptance: planted {case}: {}", failure.detail());
+        assert!(
+            *sandbox
+                .planted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            "{case}"
+        );
+        assert!(
+            failure
+                .detail()
+                .contains(&format!("writing {target} failed")),
+            "{case}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.cost_micro_usd(), 0, "{case}");
+        assert!(agent.records().is_empty(), "{case}: claude ran");
+        let checked = sandbox
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(checked.as_deref(), Some(expected), "{case}");
+    }
+    // A symlink to /dev/null: noclobber opens it, the writer succeeds, the
+    // job runs on with an empty system text.
+    let sandbox = planting(
+        SYSTEM,
+        "ln -s /dev/null /tmp/boneli/system.md",
+        "readlink /tmp/boneli/system.md; wc -c </tmp/boneli/system.md",
+    );
+    let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    agent
+        .triage(&triage_request(&rig, "ready"))
+        .unwrap_or_else(|f| panic!("symlink to /dev/null: {}", f.detail()));
+    println!("agent acceptance: planted symlink to /dev/null: opened, the job ran");
+    let checked = sandbox
+        .checked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(checked.as_deref(), Some("/dev/null\n0\n"));
+}
+
+/// The child process marker of `binary_layer_prepare_cost`, holding the
+/// cgroup parent's path.
+const COST_CHILD_VAR: &str = "BONELI_ACCEPTANCE_PREPARE_COST_PARENT";
+
+/// The 2.1.332 `linux-x64` binary's size, from its manifest (ADR-053, D5).
+const REAL_SIZE: usize = 402_325_736;
+
+/// What `MemAvailable` must exceed before the measurement starts.
+const MIN_AVAILABLE_KB: u64 = 6 * 1024 * 1024;
+
+/// A `Sandbox` that times `create`, `seal` and `destroy`.
+struct Timed<'s> {
+    inner: &'s LinuxSandbox,
+    times: Mutex<Vec<(&'static str, Duration)>>,
+}
+
+impl Timed<'_> {
+    fn time<T>(&self, step: &'static str, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = f();
+        self.times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((step, started.elapsed()));
+        out
+    }
+}
+
+impl Sandbox for Timed<'_> {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.time("create", || self.inner.create(spec))
+    }
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        self.inner.exec(id, command, limits)
+    }
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.inner.start(id, command)
+    }
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.inner.service_refusals(id)
+    }
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.inner.copy_out(id, path)
+    }
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.inner.export(id)
+    }
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.time("seal", || self.inner.seal(id, paths))
+    }
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.inner.release(layer)
+    }
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.time("destroy", || self.inner.destroy(id))
+    }
+}
+
+/// A field of `/proc/self/status`, in kB.
+fn status_kb(key: &str) -> u64 {
+    let text = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    text.lines()
+        .find_map(|l| l.strip_prefix(key))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {key} in /proc/self/status"))
+}
+
+fn mem_available_kb() -> u64 {
+    let text = fs::read_to_string("/proc/meminfo").expect("/proc/meminfo");
+    text.lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("MemAvailable")
+}
+
+/// What `prepare_binary` costs for a file of the real binary's size:
+/// 402,325,736 bytes of fixed pseudo-random content under a test pin. The
+/// step runs in a test process of its own, so its high-water mark is the
+/// step's; it prints the peak (`VmHWM` less the `VmRSS` before the step)
+/// and the wall time of the check, the workspace, `create`, `seal` and
+/// `destroy`. The prepare pod's root is the host's `/usr`: nothing runs in
+/// it (ADR-053, D5).
+#[test]
+#[ignore = "host: user namespaces, cgroup v2 delegation; more than 6 GB of available memory"]
+fn binary_layer_prepare_cost() {
+    if let Some(parent_path) = std::env::var_os(COST_CHILD_VAR) {
+        prepare_cost_child(Path::new(&parent_path));
+        return;
+    }
+    let available = mem_available_kb();
+    assert!(
+        available > MIN_AVAILABLE_KB,
+        "MemAvailable is {available} kB; the measurement needs more than {MIN_AVAILABLE_KB} kB"
+    );
+    let parent = parent();
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "agent::binary_layer_prepare_cost",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(COST_CHILD_VAR, parent.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the measuring process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // libtest prints a test's name and its output on one line.
+    for line in stdout
+        .lines()
+        .filter_map(|l| l.find("prepare cost:").map(|k| &l[k..]))
+    {
+        println!("{line}");
+    }
+    assert!(
+        out.status.success() && stdout.contains("prepare cost: done"),
+        "the measuring process failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn prepare_cost_child(parent_path: &Path) {
+    let rss_start = status_kb("VmRSS:");
+    let scratch = Scratch::new("prepare-cost");
+    let base = scratch.path("base");
+    fs::create_dir_all(base.join("etc")).expect("mkdir etc");
+    symlink(".", base.join("usr")).expect("symlink usr");
+    fs::write(base.join("etc/passwd"), "root:x:0:0::/:/bin/sh\n").expect("passwd");
+    let rootfs = RootfsRef::new("host-usr".to_owned());
+    let sandbox = LinuxSandbox::new(LinuxSandboxConfig {
+        parent: Parent::open(parent_path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", parent_path.display())),
+        root: scratch.path("sandbox"),
+        rootfs: Box::new(HostUsr {
+            layers: vec![PathBuf::from("/usr"), base.clone()],
+        }),
+        host: HostOverrides {
+            allow_runner_swap: false,
+            allow_module_autoload: true,
+            allow_supplementary_groups: true,
+            allow_binfmt_interpreters: true,
+            allow_ext4_fast_commit: false,
+        },
+        shim: None,
+    })
+    .unwrap_or_else(|e| panic!("new: {e}"));
+
+    // Fixed pseudo-random content: xorshift64*, seed 1.
+    let generated = Instant::now();
+    let mut bytes = vec![0u8; REAL_SIZE];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in bytes.chunks_mut(8) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    let pin = test_pin(&bytes);
+    let generated = generated.elapsed();
+    let checked = Instant::now();
+    pin.check(&bytes).expect("the pin");
+    let checked = checked.elapsed();
+
+    let rss_before = status_kb("VmRSS:");
+    let hwm_before = status_kb("VmHWM:");
+    let timed = Timed {
+        inner: &sandbox,
+        times: Mutex::new(Vec::new()),
+    };
+    let started = Instant::now();
+    let layer = prepare_binary(
+        &timed,
+        &BinarySpec {
+            rootfs,
+            user: AGENT_USER,
+        },
+        bytes,
+        &pin,
+    )
+    .unwrap_or_else(|e| panic!("prepare_binary: {e}"));
+    let total = started.elapsed();
+    let hwm_after = status_kb("VmHWM:");
+    let rss_after = status_kb("VmRSS:");
+    let times = timed
+        .times
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let in_pod: Duration = times.iter().map(|(_, d)| *d).sum();
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    println!(
+        "prepare cost: file {REAL_SIZE} bytes; generated in {:.0} ms; a separate pin check {:.0} ms",
+        ms(generated),
+        ms(checked)
+    );
+    println!(
+        "prepare cost: VmRSS at start {rss_start} kB, before the step {rss_before} kB \
+         (VmHWM {hwm_before} kB), after it {rss_after} kB"
+    );
+    println!(
+        "prepare cost: VmHWM after the step {hwm_after} kB; peak of the step = VmHWM - VmRSS \
+         before = {} kB",
+        hwm_after.saturating_sub(rss_before)
+    );
+    for (step, d) in &times {
+        println!("prepare cost: {step} {:.0} ms", ms(*d));
+    }
+    println!(
+        "prepare cost: prepare_binary {:.0} ms in all; pin check and workspace encoding {:.0} ms",
+        ms(total),
+        ms(total.saturating_sub(in_pod))
+    );
+    // The layer holds the binary at its path; then it goes.
+    sandbox.release(&layer.layer).expect("release");
+    println!("prepare cost: done");
+}
+
+/// The host's `/usr` and a base layer as the one root filesystem.
+struct HostUsr {
+    layers: Vec<PathBuf>,
+}
+
+struct HostUsrLease {
+    layers: Vec<PathBuf>,
+}
+
+impl Rootfs for HostUsr {
+    fn lease(&self, _rootfs: &RootfsRef) -> Result<Box<dyn LeasedRootfs>, RootfsError> {
+        Ok(Box::new(HostUsrLease {
+            layers: self.layers.clone(),
+        }))
+    }
+}
+
+impl LeasedRootfs for HostUsrLease {
+    fn layers(&self) -> &[PathBuf] {
+        &self.layers
+    }
+
+    fn pin_descriptors(&self) -> Result<Vec<OwnedFd>, RootfsError> {
+        let mut pins = Vec::new();
+        for layer in &self.layers {
+            pins.push(fs::File::open(layer)?.into());
+        }
+        Ok(pins)
+    }
+}

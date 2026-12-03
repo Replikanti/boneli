@@ -1344,6 +1344,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sessions, and noisy seeds and late kills on PostgreSQL 17 in a pod,
   and `oci-acceptance` now also runs on pull requests that touch
   `crates/boneli-data-postgres/**`.
+- ADR-054 (proposed, part 1 of #49): how a composition root selects its
+  `Sandbox` adapter. One compiled-in adapter by the configuration key
+  `sandbox.adapter` (a name `[a-z][a-z0-9-]{0,30}`, `linux` today) from a
+  static table in the root; an unknown name, an adapter not compiled in
+  or a failing constructor ends the root at startup with an error that
+  lists the names the build has, and no other adapter is tried; an absent
+  key selects `linux` while it is the only adapter. No Cargo features for
+  adapter selection, with the trigger to revisit; an adapter is compiled
+  in only if it passes the contract and isolation suites in CI on every
+  shipped target; the root writes the selected name at startup. The
+  roots implement it: `boneli-runner` (#33) and `boneli-cli` (#32).
 
 - `boneli-agent-claude-code`, part 1 of #12 (ADR-053, proposed): the
   pure core of the `Agent` adapter on Claude Code, no sandbox yet.
@@ -1376,6 +1387,42 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deterministic request file `boneli-agent-request 1`. ADR-053 states the
   rule for every agent adapter: the playbook is the only instruction
   source, and instruction files of any agent in the repository are data.
+
+- `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
+  the adapter. `ClaudeCodeAgent` implements the `Agent` port over the
+  `Git`, `Sandbox` and `Evidence` ports, one fresh pod per job (the
+  environment's containers and layers plus the binary's layer and the
+  broker `egress`), the writers, which create `/tmp/boneli` (a plain
+  `mkdir`) and every file (noclobber) while no other process of the pod's
+  uid runs, then the services as given,
+  the claude exec under the shim, the export, `destroy` on every path
+  (its failure fails the job), the token and playbook-text scans of the
+  export, the diff, the questions, the analysis and the citations, a
+  fix that changes the reproduction test refused, the transcript into
+  the evidence store and a
+  `JobRecord` per job (`records()`), with the cost rules of D8 and status
+  texts that name the shim's own exit codes and the transcript's
+  reference. `prepare_binary` checks a binary against its `Pin` (size
+  before any hashing, then SHA-256) and seals it as a layer from a
+  `Prepare` pod with derived limits; measured for a binary of the real
+  size (402,325,736 bytes): a peak of one encoded copy above the file
+  and 6.3 s on the dev host. The environment rule is inverted: the claude
+  process gets the adapter's own names and `PATH` under the `PATH` rule
+  (absolute entries, no empty, `.` or `..` component, none at or beneath
+  `/workspace`, `/tmp`, `/dev/shm`, `/dev`, `/proc` or `/sys`; required); every other
+  entry is a workload variable that reaches only the agent's Bash
+  commands, through `/tmp/boneli/workload.env` and `CLAUDE_ENV_FILE`,
+  quoted for sh and bash; owned, `ANTHROPIC_`, `CLAUDE_` and proxy
+  names, the token and entries over 131,071 bytes stay refused, and so
+  are workload names bash 5.2 protects or resets (its readonly and
+  dynamic variables, `_` and `PIPESTATUS` included, and `POSIXLY_CORRECT`)
+  and workload variables over 1,048,576
+  bytes of an exec's environment together. Tests:
+  the `Agent` contract suite and orchestration tests over the in-memory
+  adapters, and pod tests in `boneli-acceptance` (`agent::`, a fake
+  `claude` in `node:22` on the static shim with a stub broker), which
+  `oci-acceptance` runs with the static shim, also on pull requests that
+  touch `crates/boneli-agent-claude-code/**`.
 
 - `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
   `registered:<name>` loads a dump the operator registered in

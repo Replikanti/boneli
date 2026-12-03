@@ -464,16 +464,25 @@ ADR-052), and a registered dump of 1 GiB carried from the runner's disk
 into a pod (`postgres_data_registered_dump_at_size`, ADR-056), which
 prints the transport, restore and copy times and takes about 4.5 minutes
 on the dev host; the contract and forms tests load registered dumps too.
-It needs the network and a
+Its `agent::` tests run `boneli-agent-claude-code` in
+`node:22` pods on the static shim, with a stub egress broker and a fake
+`claude` sealed through `prepare_binary` (ADR-053): no model and no
+credential. They need `BONELI_SHIM_BINARY` (as the shim's host tests;
+they fail, naming it, when it is unset), and `binary_layer_prepare_cost`
+needs more than 6 GB of available memory and prints what sealing a
+binary of the real size costs. It needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
-`crates/boneli-data-postgres/**`, so a change to the data adapter needs
-no run by hand; run it by hand before a change to the sandbox adapter or
-to the image store's leases merges.
+`crates/boneli-data-postgres/**` or `crates/boneli-agent-claude-code/**`,
+so a change to either adapter needs no run by hand; run it by hand
+before a change to the sandbox adapter or to the image store's leases
+merges.
 
 ```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 ```
 

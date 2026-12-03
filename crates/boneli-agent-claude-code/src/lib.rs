@@ -8,12 +8,14 @@
 //! session is resumed, so a job sees only its request, and a fresh pod
 //! leaves nothing for the next.
 //!
-//! This part holds the pure core: the credential and the redaction rule
-//! ([`Access`], [`OauthToken`]), the commands a job runs (argv,
-//! environment, the file writers), the stream-json reader, the cost
+//! [`ClaudeCodeAgent`] runs the jobs through the `Git`, `Sandbox` and
+//! `Evidence` ports, built from a [`ClaudeCodeConfig`]; [`prepare_binary`]
+//! checks the Claude Code binary against its [`Pin`] and seals it as the
+//! layer every agent pod mounts. Under them: the credential and the
+//! redaction rule ([`Access`], [`OauthToken`]), the commands a job runs
+//! (argv, environment, the file writers), the stream-json reader, the cost
 //! conversion ([`micro_usd`]), the output schemas and their validators,
-//! and the request file. The adapter that runs them through the ports
-//! follows in part 2.
+//! and the request file.
 //!
 //! # Jobs
 //!
@@ -24,12 +26,19 @@
 //! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
 //!
-//! A code-writing job whose export equals its starting tree fails.
+//! A code-writing job whose export equals its starting tree fails, and so
+//! does a fix that changes any path of the reproduction test.
+//!
+//! In each pod: the writers, then the environment's services, then the
+//! claude exec, then the export of a code-writing job, then `destroy`.
 //!
 //! # The files a playbook is written against
 //!
 //! Everything a job reads lies on the pod's `/tmp` tmpfs, written before
-//! claude starts, each file mode 0600 in directories of mode 0700:
+//! any service starts and before claude starts, while no other process of
+//! the pod's uid runs. The first writer makes `/tmp/boneli` and fails when
+//! it exists; every file is created by its writer under noclobber; so each
+//! file is mode 0600 in directories of mode 0700, the pod user's:
 //!
 //! - `/tmp/boneli/system.md`: the playbook's system text, appended to
 //!   Claude Code's system prompt with `--append-system-prompt-file`;
@@ -38,6 +47,12 @@
 //!   [`REQUEST_FORMAT`];
 //! - `/tmp/boneli/config/settings.json`: the constant user settings file,
 //!   [`USER_SETTINGS_JSON`];
+//! - `/tmp/boneli/workload.env`: the workload variables, every entry of
+//!   the image's and the operator's environment but `PATH`, one
+//!   `export NAME='value'` line each ([`workload_env_file`]); Claude Code
+//!   sources it before every Bash command (`CLAUDE_ENV_FILE`), so the
+//!   commands the agent runs see them and the claude process does not
+//!   (ADR-053, D5);
 //! - `/tmp/boneli/home`: `HOME`; `/tmp/boneli/config`: `CLAUDE_CONFIG_DIR`.
 //!
 //! The playbook's task is the one prompt in argv. The ticket, which the
@@ -75,12 +90,19 @@
 //! every loader (ADR-053, D5).
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod agent;
 mod cost;
 mod credential;
 mod invocation;
+mod layer;
 mod output;
+mod pin;
 mod request;
 mod stream;
+
+pub use agent::{
+    ClaudeCodeAgent, ClaudeCodeConfig, ConfigProblem, Environment, JobLimits, JobRecord,
+};
 
 pub use cost::{CostProblem, EXPONENT_CLAMP, MAX_COST_LEXEME_BYTES, micro_usd};
 pub use credential::{
@@ -88,9 +110,17 @@ pub use credential::{
     TOKEN_VARIABLE, TokenProblem,
 };
 pub use invocation::{
-    DEFAULT_PROXY_PORT, EnvironmentProblem, InvocationProblem, JobKind, MAX_CHUNK_BYTES,
-    MAX_TASK_BYTES, MIN_PROXY_PORT, Playbook, PlaybookField, PlaybookProblem, Playbooks, Tools,
-    USER_SETTINGS_JSON, check_base_environment, check_playbook,
+    BASH_DYNAMIC, BASH_READONLY, DEFAULT_PROXY_PORT, EnvironmentProblem, InvocationProblem,
+    JobKind, KERNEL_MOUNTS, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES, MAX_TASK_BYTES, MAX_WORKLOAD_BYTES,
+    MIN_PROXY_PORT, PathProblem, Playbook, PlaybookField, PlaybookProblem, Playbooks, Tools,
+    USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, WRITABLE_MOUNTS, check_path, check_playbook,
+    workload_entry_cost, workload_env_file,
+};
+pub use layer::{
+    BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, PrepareError, prepare_binary,
+    prepare_limits,
 };
 pub use output::{OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, root_cause, triage_verdict};
+pub use pin::{Pin, PinProblem};
 pub use request::{JobRequest, REQUEST_FORMAT, RequestProblem, request_json};
+pub use stream::ModelUsage;
