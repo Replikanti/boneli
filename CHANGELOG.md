@@ -1293,6 +1293,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `boneli_sys::fs::delayed_allocation` is built only for tests: behind
+  `cfg(test)` and the `test-seam` feature, with the FIEMAP items it uses
+  (#180). Its unit test `delayed_allocation_follows_the_write_back` asks
+  once on a file just written and reports a skip with the reason, instead
+  of failing, where the file system cannot show delayed allocation (no
+  FIEMAP, or no delayed extent: ZFS, tmpfs, ext4 with `nodelalloc`,
+  `data=journal` or `inline_data`); any other FIEMAP error still fails
+  it. CI requires the run, not the skip, on the runner's ext4.
 - The host tests run on the kernel floor (#144, ADR-045): the workflow
   `floor` boots Debian 12's cloud image (Linux 6.1) under QEMU with KVM on
   PRs that touch its inputs, weekly and on dispatch, and runs every
