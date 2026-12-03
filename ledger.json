@@ -2241,16 +2241,16 @@
    "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
    "epic": null,
    "order": 87,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3a18bdcd",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan approved at STOP 1 on 2026-12-03 (plan comment 7371745292, decisions A and B applied); released to give its medium place to P1 work; next step is implementation, full implementer lane",
-   "updated_at": "2026-12-03T20:44:26+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T20:44:34+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2362,14 +2362,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:22:04+00:00",
-   "issue": 49,
-   "from": "ready",
-   "to": "claimed",
-   "by": "8e6785b9",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-03T02:24:53+00:00",
    "issue": 49,
@@ -2761,6 +2753,14 @@
    "to": "ready",
    "by": "8e9f7e55",
    "note": "plan approved at STOP 1 on 2026-12-03 (plan comment 7371745292, decisions A and B applied); released to give its medium place to P1 work; next step is implementation, full implementer lane"
+  },
+  {
+   "at": "2026-12-03T20:44:34+00:00",
+   "issue": 198,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3a18bdcd",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2789,7 +2789,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:44:26+00:00",
+ "updated_at": "2026-12-03T20:44:34+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
