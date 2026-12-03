@@ -1442,9 +1442,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the same order (pinned against the old key), so a directory of names
   sharing a long prefix sorts in about 2.6 s at the name cap instead of
   12.5 s (release build), and a destroy waits at most that long.
-  ADR-057 states the disk a sealed layer can take: the byte budget plus
-  the file system's worst allocation per node, measured per file system
-  (on btrfs not the one-byte file, which it keeps inline).
+  ADR-057 states the disk a sealed layer took per node in a sweep over
+  ext4, xfs (with and without parent pointers) and btrfs, names of up to
+  255 bytes included, as the largest allocation measured, not a bound:
+  the caps do not bound blocks, and the runner enforces no disk budget on
+  a layer (a known limit).
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind
   `cfg(test)` and the `test-seam` feature, with the FIEMAP items it uses
   (#180). Its unit test `delayed_allocation_follows_the_write_back` asks

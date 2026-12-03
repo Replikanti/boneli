@@ -66,8 +66,8 @@ as ADR-042 D5 requires.
   - What breaks at another value: 500,000 is 1.4 times the largest
     estimate, too little for a lower bound that generated files grow; a
     tree of that size would fail closed in Part 4 and reopen this
-    decision. 2,000,000 or more doubles the worst case below (disk,
-    memory, the walk's time) for no tree we know of.
+    decision. 2,000,000 or more doubles the costs below (disk, memory,
+    the walk's time) for no tree we know of.
 - **Names: 2,000,000**, twice the node cap, for ADR-042 D5's reason: every
   name the walk sees costs an open and an `fstat`, skipped or not. A tree
   at the node cap may hold as many names again that git would skip
@@ -85,8 +85,8 @@ as ADR-042 D5 requires.
   - The caps are still the runner's own: `workspace_inodes` comes from
     the caller, from #14 on from an agent-proposed configuration, and
     `SandboxSpec::check` asks only that it is not zero, so without the
-    caps the runner's disk and memory per seal (Consequences) would be
-    whatever the caller grants.
+    caps the nodes, bytes and memory per seal, and the disk that grows
+    with them (Consequences), would be whatever the caller grants.
   - ADR-042 D5 gives the opposite premise for its name cap (hardlinks of
     one FIFO as one inode and any number of names). On the pod's tmpfs it
     does not hold; this ADR amends D5 for the seal, and its caps stand
@@ -202,10 +202,11 @@ run deadline, or drops the adapter, would wait with it.
   with the old key. These are the host's numbers for a directory built
   to be slow to sort; a directory of short names reads and sorts in a
   fraction of that, and a runner on a slower CPU waits longer.
-- **Measured** end to end (`destroy_stops_a_seal`, one run each, debug
-  build): a destroy during the seal of 100,000 files returned in 241 ms,
-  teardown included, and in 3,234 ms with the flag not handed to the walk
-  (the control, which waits for the whole copy).
+- **Measured** end to end (`destroy_stops_a_seal`, debug build): a
+  destroy during the seal of 100,000 files returned in 241 ms alone and
+  in 233 ms in the full host run, teardown included, and in 3,234 ms with
+  the flag not handed to the walk (the control, run once, which waits for
+  the whole copy).
 - The export keeps its behaviour: its walk is handed no flag, so a
   destroy during an export still waits for it, as before this ADR, for at
   most the format's 200,000 nodes (ADR-042 D5). Handing it the flag
@@ -218,89 +219,136 @@ What the larger cap costs the runner, per seal, at the cap. Derived from
 the code, not measured unless the line says so:
 
 - **Disk.** The layer is written to the adapter's layer directory
-  (`<root>/layers/<n>/`) and keeps its disk until `release`. The byte cap
-  counts what the walk reads (file data, link targets, and 17 + the path
-  length per entry), not what the file system allocates for it: every
-  non-empty file and every directory the copier writes takes at least
-  one block, and every node an inode and a directory entry. The copier
-  writes a hardlink as a file of its own, one file per name, and every
-  name costs the pod an inode (D1), so a layer holds no more files than
-  the pod had names. The upper bound of host disk per sealed layer is
+  (`<root>/layers/<n>/`) and keeps its disk until `release`. The caps
+  bound nodes, names and the bytes the walk counts (file data, link
+  targets, and 17 + the path length per file or symlink; a directory
+  counts as a node and no bytes). They do not bound the blocks the file
+  system allocates for them: every non-empty file and every directory
+  the copier writes can take a block of its own, every node an inode and
+  a directory entry, and on xfs with parent pointers every name is stored
+  a second time, as an attribute of the child. The copier writes a
+  hardlink as a file of its own, one file per name, sets no extended
+  attribute itself, and every name costs the pod an inode (D1), so a
+  layer holds no more files than the pod had names. What follows is the
+  **largest allocation measured** over the sweep below, per file system,
+  and **not a proven upper bound**: inputs and file systems outside the
+  sweep can cost more (the last sub-bullet), and the runner enforces no
+  disk budget (Known limit, below). It is stated as
 
-  `(workspace_bytes + 259,000,000) × (1 + k) + N × a`
+  `C × (1 + k) + N × a`
 
-  where N is the layer's nodes, at most min(1,000,000, `workspace_inodes`),
-  plus the directories above each sealed path, at most as many as its
-  components (ADR-042 D6), `a` is the most the file system allocates for
-  one node beyond the data bytes the budget counted, and `k` is what it
-  allocates per byte of data on top of that: 0 on ext4 and xfs, the
-  data's checksums on btrfs.
-  - **Measured** on 2,000-node samples, each written into a fresh image
-    by the file system's own populate option (`mke2fs -d`, `mkfs.xfs -p`,
-    `mkfs.btrfs --rootdir`; 4 KiB blocks, the defaults of e2fsprogs
-    1.47.3, xfsprogs 7.1.1 and btrfs-progs 7.1), against the same image
-    of an empty directory; the used bytes from the superblock (ext4, xfs:
-    used blocks; btrfs: `bytes_used`, and the raw bytes as each block
-    group's use times its copies, two for btrfs's default DUP metadata).
-    Files of 0, 1, 60, 2,048, 2,049, 3,000, 4,095, 4,096, 4,097, 8,192,
-    8,193, 12,289, 65,537 and 131,073 bytes, empty directories, and
-    symlinks with targets of 1 to 4,095 bytes, which cross each file
-    system's inline limits and the block boundary. Bytes a node beyond
-    its data:
-    - ext4: 4,110 for an empty directory (one block), 4,109 for files of
-      1 and of 4,097 bytes (4,095 bytes of the last block unused), 14
-      for a file of 4,096; symlinks at most 4,050 (a 60-byte target, past
-      the inode's 59 bytes). `a` = 4,110, `k` = 0.
-    - xfs: 4,645 for files of 1 and of 4,097 bytes, 550 for a file of
-      4,096 and for an empty directory, which fits in its 512-byte inode;
-      symlinks at most 4,346 (a 300-byte target, past the inode).
-      `a` = 4,645, `k` = 0.
-    - btrfs, which keeps small files inline in its metadata: 4,897 bytes
-      (5,700 raw) for a 4,097-byte file, the first size past one block,
-      and 547 (1,096 raw) for a one-byte file. The worst raw figure is
-      7,193 for a 4,095-byte file, which mkfs keeps inline, so its data is
-      written twice in DUP metadata; the kernel's default `max_inline` of
-      2,048 bytes keeps a file the runner writes inline only up to 2,048
-      bytes (3,735 raw at 2,048), and a 4,095-byte one then takes a data
-      block (from the documented default, not run). Past one block a file
-      costs more with its size, for the checksum of every 4 KiB block:
-      4,914 at 8,193 bytes, 5,135 (6,175 raw) at 131,073 and, on a second
-      sample of 200 files, 6,061 (8,027 raw) at 1,048,577.
-      Symlinks at most 843 (3,735 raw, a 2,048-byte target). `a` =
-      7,200 bytes raw (4,900 logical) and `k` = 0.004 raw (0.002
-      logical), round values with which `a` + `k` × a file's size bounds
-      every sample: `a` from the 4,095-byte file, `k` from the files past
-      one block, whose cost grows by up to about 0.002 a byte logical
-      (4,897 at 4,097 bytes to 5,020 at 65,537), doubled raw for the DUP
-      copy of the checksums.
-    The one-byte file is not the worst case everywhere: on btrfs it is
-    inline and costs about a fifth of a 4,097-byte file. Not measured:
-    what the kernel allocates when the runner writes the layer (the
-    populate options place files as their tools do, and a file the
-    kernel writes in more than one extent costs more extent items), other
-    block sizes, other file systems and other btrfs profiles (a RAID1
-    data profile writes the data twice, which `k` does not cover).
-    xfsprogs refused symlink targets of 1,024 bytes and more and
-    btrfs-progs one of 4,095 bytes, so those were not measured.
-  - At the cap, **scaled linearly from those samples, not run at the
-    cap**: N × a is 1,000,000 × 4,645 = 4,645,000,000 bytes on xfs,
-    4,110,000,000 on ext4 and 7,200,000,000 raw (4,900,000,000 logical)
-    on btrfs, on top of the byte budget, which btrfs's checksums raise
-    by 0.4 % raw; at the export's 200,000 nodes, which bounded a seal
-    before this ADR, it was 929,000,000, 822,000,000 and 1,440,000,000
-    raw (980,000,000 logical). A hostile install that writes 1,000,000
-    one-byte files, in a pod with a `workspace_inodes` above that, costs
-    about 29,000,000 bytes of the byte budget (17 + an 11-byte path + 1
-    byte each, derived) and about 4.1 GB of ext4 or 4.6 GB of xfs beyond
-    it, against about 0.82 GB and 0.93 GB at 200,000. On btrfs the costly
-    install is 1,000,000 files of 4,097 bytes: about 4,125,000,000 bytes
-    of the byte budget (17 + 11 + 4,097 each, derived), which the pod's
-    `workspace_bytes` must admit, and about 5.7 GB raw (4.9 GB logical)
-    beyond it; with files of 4,095 bytes placed inline as mkfs places
-    them, about 7.2 GB raw.
+  where C is the bytes the walk counted, at most the byte cap
+  (`workspace_bytes + 259,000,000`), N the layer's nodes, at most
+  min(1,000,000, `workspace_inodes`) plus the directories above each
+  sealed path, at most as many as its components (ADR-042 D6), `a` the
+  largest measured allocation of one node beyond what the walk counted
+  for it, and `k` what btrfs allocates per byte of data on top (its
+  checksums); `k` = 0 on ext4 and xfs. On btrfs, where a node's cost
+  grows with its data, `a` and `k` are measured values that together
+  cover every sample, as stated below.
+  - **Measured** on samples of 2,000 nodes under a `node_modules`
+    directory, each written into a fresh image by the file system's own
+    populate option (`mke2fs -d`, `mkfs.xfs -p`, `mkfs.btrfs --rootdir`;
+    4 KiB blocks, otherwise the defaults of e2fsprogs 1.47.3, xfsprogs
+    7.1.1 and btrfs-progs 7.1), against the same image of an empty
+    `node_modules`; the used bytes from the superblock (ext4, xfs: used
+    blocks; btrfs: `bytes_used`, and the raw bytes as each block group's
+    use times its copies, two for btrfs's default DUP metadata). xfsprogs
+    7.1.1 turns parent pointers on by default (`-n parent=1`); xfs was
+    measured with `parent=1` and with `parent=0`. Inputs: names of 5 and
+    of 255 bytes (the longest a name can be) for files of 0, 1, 60,
+    2,048, 2,049, 3,000, 4,095, 4,096, 4,097, 8,192, 8,193, 12,289,
+    65,537 and 131,073 bytes, for symlinks with targets of 1 to 3,000
+    bytes, for directories that hold one file and for chains of 14 or 15
+    directories down to one file; and names of 11 lengths from 32 to 248
+    bytes for files of 0, 1 and 4,097 bytes, 60-byte symlinks and
+    directory chains. An empty directory is not in the sweep: the copier
+    creates a directory only as the parent of an entry it writes. Every
+    sampled node carried the source tree's SELinux label, a 36-byte
+    `security.selinux` attribute that the populate options copy, as the
+    kernel labels every file the runner writes on a host with SELinux.
+    The largest `a`, in bytes a node beyond what the walk counted:
+    - ext4: 4,091 (one-byte files with 248-byte names; 4,076 with 5-byte
+      names, 4,084 with 255-byte ones). `k` = 0.
+    - xfs with `parent=1`: 8,725, for files of 1 byte, or one byte past a
+      block, with 255-byte names: a data block and an attribute block,
+      because from a name length between 209 and 224 bytes on the parent
+      pointer no longer fits in the 512-byte inode beside the label. With
+      5-byte names the same file costs 4,612; with 255-byte names an
+      empty file costs 4,630, and a directory holding one such file 8,588
+      a node over the two. `k` = 0.
+    - xfs with `parent=0`: 4,629, the same one-byte file with a 255-byte
+      name. `k` = 0.
+    - btrfs, which keeps small files inline in its metadata: 5,530
+      logical and 7,250 raw for a 4,097-byte file with a 255-byte name,
+      the first size past one block, and 8,186 raw for a 4,095-byte one,
+      which mkfs keeps inline, so its data is written twice in DUP
+      metadata. Past one block a file costs more with its size, for the
+      checksum of every 4 KiB block: 5,735 logical and 7,660 raw at
+      131,073 bytes. `a` = 5,530 logical (8,186 raw) with `k` = 0.002
+      (0.004 raw), with which `a` + `k` × a file's size is at least every
+      btrfs sample, one of 200 files of 1,048,577 bytes included. The
+      kernel's default `max_inline` of 2,048 bytes keeps a file the
+      runner writes inline only up to 2,048 bytes, so a 4,095-byte one
+      then takes a data block (from the documented default, not run).
+      The btrfs figures depend on the names, not only on their length:
+      5,530 and 7,250 (and 8,186) come from names of 251 letters and a
+      four-digit number; names of 249 letters and a six-digit number gave
+      5,489 logical and 7,168 raw for the same 4,097-byte files.
+  - At the cap, **scaled linearly from the 2,000-node samples, not run
+    at the cap**: N × a at 1,000,000 nodes is 4,091,000,000 bytes on
+    ext4, 8,725,000,000 on xfs with `parent=1`, 4,629,000,000 with
+    `parent=0` and 5,530,000,000 logical (8,186,000,000 raw) on btrfs, on
+    top of C, which btrfs's checksums raise by 0.2 % (0.4 % raw). At the
+    export's 200,000 nodes, the node cap of a seal before this ADR, it is
+    818,200,000, 1,745,000,000, 925,800,000 and 1,106,000,000
+    (1,637,200,000 raw).
+  - A hostile install that writes 1,000,000 one-byte files with 255-byte
+    names, in a pod whose `workspace_inodes` is above that, is counted at
+    286,000,000 bytes (17 + a 268-byte path + 1 byte each, derived), which
+    the byte budget admits from a `workspace_bytes` of 27,000,000 on. By
+    its measured per-node figures the layer takes about 9.0 GB on xfs
+    with `parent=1` (286,000,000 + 1,000,000 × 8,725), 4.9 GB with
+    `parent=0` (+ 4,629 each) and 4.4 GB on ext4 (+ 4,084 each), against
+    about 1.8, 0.98 and 0.87 GB at 200,000 nodes (scaled, not run). On
+    btrfs the costly install is 1,000,000 files of 4,097 bytes with
+    255-byte names: counted at 4,382,000,000 bytes (17 + 268 + 4,097
+    each), which a `workspace_bytes` of 4,123,000,000 or more admits, and
+    about 9.9 GB logical (+ 5,530 each) and 11.6 GB raw (+ 7,250 each);
+    with files of 4,095 bytes placed inline as mkfs places them, about
+    12.6 GB raw (4,380,000,000 + 1,000,000 × 8,186).
+  - **Not measured, and able to cost more:** what the kernel allocates
+    when the runner writes the layer (the populate options place files
+    as their tools do; a file the kernel writes in more than one extent
+    costs more extent items, and copy-on-write metadata, speculative
+    preallocation and space a file system reserves ahead can hold more
+    than the samples' used bytes; mkfs.xfs adds parent pointers through
+    the kernel's own xfs code, so the same layout is expected there,
+    reasoned, not run); other block sizes (a 64 KiB block per non-empty
+    file is 16 times a 4 KiB one, reasoned); other file systems and
+    other mkfs options (ext4's `inline_data`, xfs inode sizes, btrfs node
+    sizes and profiles: a RAID1 data profile writes the data twice, which
+    `k` does not cover); another security label or a default ACL on the
+    layer directory, which adds an attribute to every node (a longer
+    label moves xfs's spill to shorter names, none moves it to longer
+    ones, reasoned); btrfs names in patterns other than the two above;
+    and a directory of 1,000,000 entries, whose index the 2,000-node
+    samples scale linearly. xfsprogs refused symlink targets of 1,024
+    bytes and more, and btrfs-progs a chain of 248-byte names, so those
+    were not measured.
   - On ext4, whose inode count is fixed at mkfs time, a layer also takes
     up to 1,000,000 free inodes; at mkfs's default of one inode per
     16 KiB that is the inode share of about 16 GB of the file system.
+- **Known limit: no disk budget.** The runner does not enforce a disk
+  budget on a sealed layer today. The caps bound what the walk reads,
+  and the figures under Disk are measured allocations, not a bound on
+  what the file system takes. A hostile install inside a `Prepare` pod
+  can make a layer take the measured worst case per node (8,725 bytes on
+  xfs with parent pointers), or more on an input or a file system the
+  sweep did not cover, and the layer keeps that disk until `release`. A
+  hard bound would have to measure what the runner actually wrote, for
+  example the allocated blocks of the written tree, and fail the seal
+  closed above a budget; this ADR does not do that.
 - **Memory.** The seal's copier holds no file data (it writes each entry
   as it comes); its memory is the walk's name lists, which the name cap
   bounds. Per name the walk holds, at most: 24 bytes in the listing's
@@ -333,9 +381,9 @@ the code, not measured unless the line says so:
   every entry classified by `fstat` of its own `O_PATH` descriptor, the
   pod frozen, and a refusal at the first node, name or byte past a cap,
   which removes the partial copy (ADR-042 D5, D6). A hostile install can
-  make the runner use up to the disk and memory bounds above, the disk
-  bound with the file system's allocation per node: the byte cap alone
-  does not bound the disk a layer takes.
+  make the runner use up to the memory bound above, and as much disk as
+  the measured worst case per node or more (Known limit: the caps do not
+  bound the blocks a layer takes).
 - Tests: `seal_caps_of_a_pod` pins the three values, the byte sum at
   2^64 − 1 and one byte past it, and the export's caps next to them;
   `seal_caps_hold_across_paths` and `seal_name_cap_inclusive` walk a
@@ -379,12 +427,13 @@ the code, not measured unless the line says so:
   `workspace_inodes` does bound the names a seal sees and the files it
   writes, one per name. It is not the runner's bound: the value comes
   from the caller, and from #14 on from an agent-proposed configuration,
-  and `SandboxSpec::check` asks only that it is not zero, so the runner's
-  disk and memory per seal (Consequences) would be whatever the caller
-  grants.
+  and `SandboxSpec::check` asks only that it is not zero, so the nodes,
+  bytes and memory per seal, and the disk that grows with them
+  (Consequences), would be whatever the caller grants.
 - **A cap taken from the pod's `workspace_inodes`.** The same bound as
   the alternative above under another name, with the same flaw: the
-  runner's disk and memory would have no bound of its own.
+  runner's nodes, bytes and memory per seal would have no cap of its
+  own.
 - **Seal a large tree as several layers under the old cap.** The caller
   would have to know the tree to split it, every replica configuration
   would carry the split, and a single package directory past 200,000

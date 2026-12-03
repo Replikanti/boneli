@@ -239,24 +239,28 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   runner's CPU, not the pod's: a workload that spins on refused calls costs
   at most one runner core per exec or service (ADR-043).
 - **Disk.** Sealed dependency layers live under `<root>/layers/` on the
-  file system of the adapter's root, which must be on disk. A sealed layer
-  takes at most `(workspace_bytes + 259,000,000) × (1 + k) + N × a`
-  bytes of that disk and keeps them until `release` (ADR-057): the first
-  term bounds file data, link targets and paths, N is the layer's nodes,
-  at most 1,000,000 and fewer than the pod's `workspace_inodes`, `a` is
-  the most the file system allocates for one node beyond its data, and
-  `k` what it allocates per byte of data on top (btrfs's checksums).
-  Measured on 2,000-node samples with 4 KiB blocks over file sizes that
-  cross the inline limits and the block boundary, the worst node is an
-  empty directory or a file one byte into a block on ext4 (`a` = 4,110,
-  `k` = 0), a file one byte into a block on xfs (4,645, `k` = 0), and on
-  btrfs a 4,095-byte file kept inline in DUP metadata (`a` = 7,200 raw,
-  `k` = 0.004 raw; 4,900 and 0.002 logical). A hostile install of
-  1,000,000 one-byte files takes about 4.1 GB on ext4 and 4.6 GB on xfs
-  beyond its data; on btrfs, where small files are inline, 1,000,000
-  files of 4,097 bytes take about 5.7 GB raw beyond their 4.1 GB of data,
-  and about 7.2 GB at the bound (scaled from the samples, not run at the
-  cap).
+  file system of the adapter's root, which must be on disk, and keep
+  their disk until `release`. The seal's caps bound nodes (at most
+  1,000,000, and fewer than the pod's `workspace_inodes`), names and the
+  bytes the walk counts (file data, link targets and paths), not the
+  blocks a layer takes, and the runner enforces no disk budget on a layer
+  (ADR-057, known limit). Plan with the largest allocation measured per
+  node beyond what the walk counted, on 2,000-node samples with 4 KiB
+  blocks, names of 5 to 255 bytes and file sizes across each file
+  system's inline limit and block boundaries: 4,091 bytes on ext4, 8,725
+  on xfs with parent pointers (`-n parent=1`, the default of xfsprogs
+  7.1.1; 4,629 with `parent=0`), and on btrfs 5,530 logical and 8,186 raw
+  plus 0.2 % (0.4 % raw) of the data for checksums. By these figures a
+  hostile install of 1,000,000 one-byte files with 255-byte names takes
+  about 9.0 GB on xfs with parent pointers, 4.9 GB without and 4.4 GB on
+  ext4, its 0.29 GB of counted bytes included; on btrfs 1,000,000 files
+  of 4,097 bytes with such names take about 9.9 GB logical and 11.6 GB
+  raw, their 4.4 GB
+  of counted bytes included (scaled from the samples, not run at the
+  cap). These are measurements, not a bound: other block sizes, file
+  systems, mkfs options and security labels, and what the kernel
+  allocates when the runner writes the layer, were not measured and can
+  cost more.
   On ext4, whose inodes are fixed at mkfs time, count a free inode per
   node as well. A seal ends with a `syncfs` of that file system
   (ADR-046 D6), which also waits for everything else dirty on it; keep the
