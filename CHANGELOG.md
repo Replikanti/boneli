@@ -1434,6 +1434,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keep `Caps::for_workspace`, the format's caps, and a `Prepare` pod alone
   gets seal caps. The host test `seal_beyond_the_export_cap` seals 200,001
   files that the export refuses, and mounts the layer in a Verify pod.
+  A `destroy` during a seal no longer waits for the copy: the walk looks
+  at the pod's destroy flag before every name and every 64 KiB chunk of
+  a file and stops, the seal fails, and its partial layer is removed
+  (`destroy_stops_a_seal`). ADR-057 states the disk a sealed layer can
+  take: the byte budget plus the file system's allocation per node.
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind
   `cfg(test)` and the `test-seam` feature, with the FIEMAP items it uses
   (#180). Its unit test `delayed_allocation_follows_the_write_back` asks

@@ -638,6 +638,13 @@ impl Pod {
         self.destroying.load(Ordering::SeqCst)
     }
 
+    /// The flag `destroy` sets before it kills: a seal's walk stops at it
+    /// (ADR-057), so the destroy, which waits for the pod's lock, does not
+    /// wait for the whole copy.
+    pub(crate) fn destroying_flag(&self) -> &AtomicBool {
+        &self.destroying
+    }
+
     fn cgroup<T>(&self, f: impl FnOnce(&Cgroup) -> T) -> Option<T> {
         let guard = self.cgroup.read().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().map(f)

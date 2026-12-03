@@ -11,6 +11,7 @@ use std::time::Duration;
 use boneli_sys::{Child, Collected};
 
 use crate::pod::Pod;
+use crate::tree::TreeError;
 
 #[cfg(test)]
 use boneli_sys::End;
@@ -67,6 +68,9 @@ pub(crate) struct Faults {
     /// whether it was held as delayed allocation right then.
     #[cfg(test)]
     unwritten: Mutex<Vec<(PathBuf, bool)>>,
+    /// What every seal's copier gave, in order.
+    #[cfg(test)]
+    copies: Mutex<Vec<Result<(), TreeError>>>,
 }
 
 #[cfg(test)]
@@ -199,6 +203,19 @@ impl Faults {
             .clone()
     }
 
+    /// Records what a seal's copier gave.
+    pub(crate) fn copied(&self, copied: &Result<(), TreeError>) {
+        self.copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(copied.clone());
+    }
+
+    /// Takes what [`Faults::copied`] recorded, in order.
+    pub(crate) fn take_copies(&self) -> Vec<Result<(), TreeError>> {
+        std::mem::take(&mut self.copies.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub(crate) fn thawed(
         &self,
         thawed: Result<(), boneli_sys::Error>,
@@ -215,6 +232,8 @@ impl Faults {
 
 #[cfg(not(test))]
 impl Faults {
+    pub(crate) fn copied(&self, _: &Result<(), TreeError>) {}
+
     pub(crate) fn exec_started(&self, _: &mut Child, _: &AtomicBool) {}
 
     pub(crate) fn created(&self, _: &Pod) {}

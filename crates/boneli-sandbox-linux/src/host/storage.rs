@@ -360,6 +360,65 @@ fn seal_beyond_the_export_cap() {
     assert_eq!(host.layer_dirs(), 0);
 }
 
+/// ADR-057: a `destroy` during a seal does not wait for the walk to end.
+/// The walk stops at its next name once the pod is being destroyed, so the
+/// copy of 100,000 files ends with `Stopped` as soon as the destroy has
+/// killed the pod, the seal fails as any operation a destroy overtakes,
+/// and the partial layer is removed and never becomes a layer.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn destroy_stops_a_seal() {
+    const FILES: usize = 100_000;
+    let _runs = shared();
+    let host = Host::new("seal-destroy");
+    let mut prepare = prepare();
+    // As `seal_beyond_the_export_cap`: about 1 KiB of pod memory a file.
+    prepare.limits.memory_bytes = 1 << 30;
+    prepare.limits.workspace_inodes = 150_000;
+    let id = host.pod(&prepare);
+    host.sh(
+        &id,
+        &format!(
+            "mkdir deps && i=0 && while [ $i -lt {FILES} ]; do : > deps/$i; i=$((i + 1)); done"
+        ),
+    );
+    // The first layer's directory, which `reserve` names after its number.
+    let partial = host.scratch.path("root/layers/1/deps");
+    let (sealed, destroyed) = std::thread::scope(|s| {
+        let seal = s.spawn(|| host.adapter.seal(&id, &[path("deps")]));
+        until("the seal copies", || {
+            fs::read_dir(&partial).is_ok_and(|mut d| d.next().is_some())
+        });
+        let started = std::time::Instant::now();
+        let destroyed = host.adapter.destroy(&id);
+        report(&format!(
+            "destroy_stops_a_seal: the destroy returned in {} ms",
+            started.elapsed().as_millis()
+        ));
+        (seal.join().expect("no panic"), destroyed)
+    });
+    assert_eq!(destroyed, Ok(()));
+    let why = detail(sealed);
+    assert!(why.contains("destroyed while"), "{why}");
+    let copies = host.adapter.faults.take_copies();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(
+        matches!(
+            &copies[0],
+            Err(crate::tree::TreeError::Refused {
+                problem: crate::tree::Problem::Stopped,
+                ..
+            })
+        ),
+        "the walk stopped before its end: {copies:?}"
+    );
+    assert_eq!(host.layer_dirs(), 0, "no partial layer");
+    let mounts = with_layers(&[&LayerRef::new(String::from("layer-1"))]);
+    let why = detail(host.adapter.create(&mounts));
+    assert!(why.contains("unknown or released"), "{why}");
+    assert_eq!(host.pod_dirs(), 0);
+}
+
 /// std's remover holds a descriptor per level, and the copier admits more
 /// levels than the soft descriptor limit (D6).
 #[test]

@@ -388,7 +388,11 @@ impl Sandbox for LinuxSandbox {
                 .mode(0o700)
                 .create(&dir)
                 .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
-            Ok(tree::copy_tree(root, paths, &dir, &caps)?)
+            // Stops early once a destroy began (ADR-057); the destroy's
+            // `Failed` then stands for the operation, as for an exec.
+            let copied = tree::copy_tree(root, paths, &dir, &caps, pod.destroying_flag());
+            self.faults.copied(&copied);
+            Ok(copied?)
         });
         // After the thaw: the pod waits for no disk.
         let sealed = sealed.and_then(|()| durable(&dir));

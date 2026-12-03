@@ -239,15 +239,27 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   runner's CPU, not the pod's: a workload that spins on refused calls costs
   at most one runner core per exec or service (ADR-043).
 - **Disk.** Sealed dependency layers live under `<root>/layers/` on the
-  file system of the adapter's root, which must be on disk. A seal writes
-  at most `workspace_bytes + 259,000,000` bytes of file data and link
-  targets and up to 1,000,000 nodes (ADR-057), and its layer stays until
-  `release`; on ext4, whose inodes are fixed at mkfs time, count a free
-  inode per node. A seal ends with a `syncfs` of that file system
+  file system of the adapter's root, which must be on disk. A sealed layer
+  takes at most `(workspace_bytes + 259,000,000) + N × a` bytes of that
+  disk and keeps them until `release` (ADR-057): the first term bounds
+  file data, link targets and paths, N is the layer's nodes, at most
+  1,000,000 and fewer than the pod's `workspace_inodes`, and `a` is the
+  file system's allocation per node beyond its data, at least one block
+  for every non-empty file and directory. Measured on small samples with
+  4 KiB blocks, `a` is up to about 4,100 bytes on ext4, 4,600 on xfs and
+  830 on btrfs, so a hostile install of 1,000,000 one-byte files takes
+  about 4.1 GB on ext4 and 4.6 GB on xfs (scaled, not run at the cap).
+  On ext4, whose inodes are fixed at mkfs time, count a free inode per
+  node as well. A seal ends with a `syncfs` of that file system
   (ADR-046 D6), which also waits for everything else dirty on it; keep the
   root off a file system that other heavy writers share.
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
-  past one a pod fails and keeps no worker thread longer.
+  past one a pod fails and keeps no worker thread longer. A `destroy`
+  during a seal stops the seal's copy at its next name or 64 KiB chunk
+  and waits at most for one directory listing, under a second for
+  917,569 names on the development host (ADR-057 D4); the seal then
+  fails and leaves no layer. A `destroy` during an export still waits for
+  the export's walk.
 - **The runner's process.** It is the parent of every anchor and every
   program, so nothing else in it may reap with `waitpid(-1)` or ignore
   `SIGCHLD`.

@@ -5,7 +5,7 @@
 use super::*;
 use boneli_workspace::{Metadata, materialize};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// A fresh directory of mode 0700 next to the test binary, on the target
@@ -1031,6 +1031,7 @@ fn failure_details_are_never_blank() {
         Problem::TooManyBytes { max: 1 },
         Problem::PathTooLong { max: 1 },
         Problem::Target,
+        Problem::Stopped,
         Problem::Format(String::from("why")),
         Problem::Io {
             call: "read",
@@ -1062,6 +1063,17 @@ fn failure_details_are_never_blank() {
 /// A new, empty layer directory of mode 0700 next to the test binary.
 fn layer(tag: &str) -> Scratch {
     Scratch::new(tag)
+}
+
+/// The seal's copier with a stop flag nothing sets.
+fn copy_tree(
+    root: BorrowedFd<'_>,
+    paths: &[RelativePath],
+    target: &Path,
+    caps: &Caps,
+) -> Result<(), TreeError> {
+    static GO: AtomicBool = AtomicBool::new(false);
+    super::copy_tree(root, paths, target, caps, &GO)
 }
 
 #[test]
@@ -1283,6 +1295,156 @@ fn seal_name_cap_inclusive() {
         )),
         (b"b".to_vec(), Problem::TooManyNames { max: 2 })
     );
+}
+
+/// A sink that sets the stop flag in its `at`-th entry, as a `destroy` of
+/// the pod does from another thread, and counts the entries it was given.
+struct StopAt<'s> {
+    stop: &'s AtomicBool,
+    at: usize,
+    entries: usize,
+}
+
+impl StopAt<'_> {
+    fn count(&mut self) {
+        self.entries += 1;
+        if self.entries == self.at {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Sink for StopAt<'_> {
+    fn file(&mut self, _: &[u8], _: bool, _: File, _: u64) -> Result<u64, TreeError> {
+        self.count();
+        Ok(0)
+    }
+
+    fn link(&mut self, _: &[u8], _: Vec<u8>) -> Result<(), TreeError> {
+        self.count();
+        Ok(())
+    }
+}
+
+/// ADR-057: a seal's walk looks at the stop flag before every name, so once
+/// the flag is set it takes no other entry: it stops at the next name,
+/// here the 6th file of 20, and fails closed.
+#[test]
+fn walk_stops_at_the_next_name() {
+    let s = Scratch::new("stop-name");
+    for i in 0..20 {
+        s.write(&format!("d/f{i:02}"), b"x");
+    }
+    let stop = AtomicBool::new(false);
+    let caps = caps();
+    let mut walk = Walk::new(&caps, 0).with_stop(&stop);
+    let mut sink = StopAt {
+        stop: &stop,
+        at: 5,
+        entries: 0,
+    };
+    let dir = File::open(s.path("d")).expect("open d").into();
+    assert_eq!(
+        refused(walk.walk(dir, b"d", &mut sink)),
+        (b"d/f05".to_vec(), Problem::Stopped)
+    );
+    assert_eq!(sink.entries, 5, "no entry after the flag");
+}
+
+/// A listing looks at the flag before it opens each name: with the flag
+/// set, the walk of a directory of 100 names does the `getdents64` of its
+/// listing (one unit of work) and opens none of them.
+#[test]
+fn listing_stops_before_its_first_open() {
+    let s = Scratch::new("stop-list");
+    for i in 0..100 {
+        s.write(&format!("d/f{i:03}"), b"x");
+    }
+    let stop = AtomicBool::new(true);
+    let caps = caps();
+    let mut walk = Walk::new(&caps, 0).with_stop(&stop);
+    let mut sink = StopAt {
+        stop: &stop,
+        at: 0,
+        entries: 0,
+    };
+    let dir = File::open(s.path("d")).expect("open d").into();
+    let (path, problem) = refused(walk.walk(dir, b"d", &mut sink));
+    assert_eq!(problem, Problem::Stopped);
+    assert!(path.starts_with(b"d/f"), "{}", path.escape_ascii());
+    assert_eq!(walk.work, 1, "the listing only");
+    assert_eq!(sink.entries, 0);
+}
+
+/// A reader that sets the stop flag in its first read.
+struct SetsStop<'s> {
+    data: io::Cursor<Vec<u8>>,
+    stop: &'s AtomicBool,
+}
+
+impl Read for SetsStop<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.data.read(buf)
+    }
+}
+
+/// Inside one file the copy looks at the flag before every chunk: a flag
+/// set during the first chunk of a 1 MiB file ends the copy after that
+/// chunk, [`COPY_CHUNK`] bytes.
+#[test]
+fn file_copy_stops_after_one_chunk() {
+    let stop = AtomicBool::new(false);
+    let mut from = SetsStop {
+        data: io::Cursor::new(vec![7; 1 << 20]),
+        stop: &stop,
+    };
+    let mut out = Vec::new();
+    assert_eq!(
+        copy_chunks(&mut from, &mut out, 1 << 20, &stop).expect("copy"),
+        None
+    );
+    assert_eq!(out.len() as u64, COPY_CHUNK);
+}
+
+/// Without the flag the chunks add up to the whole file, and past `limit`
+/// to `limit + 1` bytes, which the walk refuses as over the byte cap.
+#[test]
+fn file_copy_in_chunks_is_whole() {
+    let stop = AtomicBool::new(false);
+    for (len, limit, copied) in [
+        (0, 10, 0),
+        (3 * COPY_CHUNK + 5, 3 * COPY_CHUNK + 5, 3 * COPY_CHUNK + 5),
+        (3 * COPY_CHUNK + 5, COPY_CHUNK, COPY_CHUNK + 1),
+    ] {
+        let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_chunks(&mut io::Cursor::new(&data), &mut out, limit, &stop).expect("copy"),
+            Some(copied),
+            "{len} bytes under {limit}"
+        );
+        assert_eq!(out, data[..copied as usize], "{len} bytes under {limit}");
+    }
+}
+
+/// A seal whose flag is set before it begins writes nothing and fails
+/// closed with `Stopped`.
+#[test]
+fn seal_stopped_writes_nothing() {
+    let s = Scratch::new("stop-seal");
+    s.write("deps/a/f", b"1");
+    let target = layer("layer-stopped");
+    let stop = AtomicBool::new(true);
+    let (_, problem) = refused(super::copy_tree(
+        s.fd().as_fd(),
+        &[rel("deps")],
+        &target.0,
+        &caps(),
+        &stop,
+    ));
+    assert_eq!(problem, Problem::Stopped);
+    assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
 }
 
 /// The variable that tells a re-run of this binary that it runs inside
