@@ -1,0 +1,34 @@
+[package]
+name = "boneli-shim"
+description = "Boneli shim: PID 1 of an exec in a sandbox, which reaps it, hands signals on to its program, puts it in a file-system Landlock domain and relays loopback ports to the broker sockets (ADR-050)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Composition root: may depend on any member that is not a root (ADR-001).
+# It ships as a static musl binary, so its graph holds no C code and no
+# build script but libc's (ADR-050, D8).
+[dependencies]
+# `BrokerName`, whose grammar the shim's `--forward` takes, and
+# `socket_inside`, the one place the broker's path inside a container comes
+# from (ADR-050, D3). A core crate, no dependencies.
+boneli-app.workspace = true
+# Every call beyond std: the init of a PID namespace (`Init`, `poll`,
+# `connect_unix`) and Landlock (`Ruleset`), so this crate has no `unsafe`
+# and no edge into libc (ADR-050, D2). A support crate.
+boneli-sys.workspace = true
+
+[dev-dependencies]
+# The host tests run the shim in pods of the real adapter (ADR-050, D4).
+boneli-sandbox-linux.workspace = true
+# The empty workspace those pods start with.
+boneli-workspace.workspace = true
+# `remove_tree`, which removes a test's scratch directory whatever its
+# depth, as the adapter's own host tests do.
+boneli-private-dir.workspace = true

@@ -3,19 +3,20 @@
 # Debian cloud image and checks it against its pin, checks the image's
 # kernel against Debian's signed archive without booting it, seeds and
 # boots the image under QEMU with KVM, copies the test executables of
-# boneli-sys and boneli-sandbox-linux in and runs tools/floor-guest.sh
-# there over SSH.
+# boneli-sys, boneli-sandbox-linux and boneli-shim and the static shim in
+# and runs tools/floor-guest.sh there over SSH.
 # .github/workflows/floor.yml runs it; it runs the same way on any x86_64
 # host with KVM. Usage:
 #
 #   tools/floor-vm.sh fetch                  image -> $FLOOR_WORK/image.qcow2, pin checked
 #   tools/floor-vm.sh verify-kernel          the image's kernel files against the archive
-#   tools/floor-vm.sh executables <json>     the three test executables from cargo's JSON
+#   tools/floor-vm.sh executables <json>     the four test executables from cargo's JSON
+#   tools/floor-vm.sh shim <path>            the static shim the shim's host tests run
 #   tools/floor-vm.sh glibc-check            their glibc needs against $FLOOR_GUEST_GLIBC
 #   tools/floor-vm.sh count                  their ignored (host) tests, for the guest check
 #   tools/floor-vm.sh seed                   keys, cloud-init seed ISO, pinned host key
 #   tools/floor-vm.sh boot                   QEMU with KVM, wait for SSH, check `uname -r`
-#   tools/floor-vm.sh copy <target-dir>      executables and guest scripts into the guest
+#   tools/floor-vm.sh copy <target-dir>      executables, shim and guest scripts into the guest
 #   tools/floor-vm.sh run <step> [NAME=value...]   a floor-guest.sh step in the guest
 #   tools/floor-vm.sh logs                   serial log tail, guest journal and dmesg
 #   tools/floor-vm.sh stop                   stop the VM
@@ -174,26 +175,31 @@ glibc_max() {
     }' "$1"
 }
 
-# The three executables with host tests from cargo's `--message-format=json`
+# The four executables with host tests from cargo's `--message-format=json`
 # output $1, as `<target> <path>` lines in this order: boneli-sys's unit
-# tests (boneli_sys) and integration tests (boneli_sys_tests), and the
-# unit tests of boneli-sandbox-linux (boneli_sandbox_linux), which hold the
-# adapter's host tests (ADR-042). boneli-sys's harness-less
-# exit_main_thread holds no host test; any other test executable of the two
-# packages, or a missing or repeated one, is refused.
+# tests (boneli_sys) and integration tests (boneli_sys_tests), the unit
+# tests of boneli-sandbox-linux (boneli_sandbox_linux), which hold the
+# adapter's host tests (ADR-042), and boneli-shim's host tests
+# (boneli_shim_tests, ADR-050). boneli-sys's harness-less
+# exit_main_thread holds no host test, nor do boneli-shim's unit tests,
+# so only boneli_shim_tests of that package is taken; any other test
+# executable of the first two packages, or a missing or repeated one, is
+# refused.
 test_executables() {
   test_executables_list=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true
                 and .executable != null
                 and ((.manifest_path | endswith("/crates/boneli-sys/Cargo.toml"))
-                     or (.manifest_path | endswith("/crates/boneli-sandbox-linux/Cargo.toml")))
+                     or (.manifest_path | endswith("/crates/boneli-sandbox-linux/Cargo.toml"))
+                     or ((.manifest_path | endswith("/crates/boneli-shim/Cargo.toml"))
+                         and .target.name == "boneli_shim_tests"))
                 and .target.name != "exit_main_thread")
          | "\(.target.name) \(.executable)"' "$1") || return 1
   test_executables_names=$(printf '%s\n' "$test_executables_list" | cut -d' ' -f1 | sort | tr '\n' ' ')
-  if [ "$test_executables_names" != "boneli_sandbox_linux boneli_sys boneli_sys_tests " ]; then
-    echo "floor-vm: want the test executables boneli_sys, boneli_sys_tests and boneli_sandbox_linux, cargo built: ${test_executables_names:-none}" >&2
+  if [ "$test_executables_names" != "boneli_sandbox_linux boneli_shim_tests boneli_sys boneli_sys_tests " ]; then
+    echo "floor-vm: want the test executables boneli_sys, boneli_sys_tests, boneli_sandbox_linux and boneli_shim_tests, cargo built: ${test_executables_names:-none}" >&2
     return 1
   fi
-  for test_executables_name in boneli_sys boneli_sys_tests boneli_sandbox_linux; do
+  for test_executables_name in boneli_sys boneli_sys_tests boneli_sandbox_linux boneli_shim_tests; do
     printf '%s\n' "$test_executables_list" | grep "^$test_executables_name "
   done
 }
@@ -561,6 +567,21 @@ cmd_executables() {
   cat "$work/exes"
 }
 
+# The static shim $1 (ADR-050, D8) that the shim's host tests run in the
+# guest through BONELI_SHIM_BINARY: an absolute path to an executable file,
+# copied in at the same path. It needs no glibc, so glibc-check skips it.
+cmd_shim() {
+  [ "$#" = 1 ] || refuse "usage: shim <path>"
+  case $1 in
+    /*) ;;
+    *) refuse "the shim must be named by an absolute path: $1" ;;
+  esac
+  path_ok "$1" || refuse "the shim's path must match [A-Za-z0-9._/-]: $1"
+  [ -f "$1" ] && [ -x "$1" ] || refuse "not an executable file: $1"
+  printf '%s\n' "$1" > "$work/shim"
+  echo "floor-vm: the shim is $1"
+}
+
 cmd_glibc_check() {
   need FLOOR_GUEST_GLIBC
   [ -s "$work/exes" ] || refuse "no $work/exes: run executables first"
@@ -651,6 +672,7 @@ cmd_copy() {
   esac
   target=$1
   [ -s "$work/exes" ] || refuse "no $work/exes: run executables first"
+  [ -s "$work/shim" ] || refuse "no $work/shim: run shim first"
   [ -s "$work/host-setup.sh" ] || refuse "no $work/host-setup.sh"
   dirs="$target/tmp"
   rel=""
@@ -662,7 +684,9 @@ cmd_copy() {
     remote_value_ok "$exe" || refuse "path must match [A-Za-z0-9._,/-]: $exe"
     dirs="$dirs ${exe%/*}"
     rel="$rel ${exe#/}"
-  done < "$work/exes"
+  done <<EOF
+$(cat "$work/exes" "$work/shim")
+EOF
   # The same absolute paths as on the runner: CARGO_TARGET_TMPDIR is
   # compiled in.
   vm_ssh "sudo mkdir -p $dirs /home/runner/floor && sudo chown -R runner:runner $target /home/runner/floor" < /dev/null ||
@@ -749,6 +773,7 @@ case $sub in
   fetch) cmd_fetch "$@" ;;
   verify-kernel) cmd_verify_kernel "$@" ;;
   executables) cmd_executables "$@" ;;
+  shim) cmd_shim "$@" ;;
   glibc-check) cmd_glibc_check "$@" ;;
   count) cmd_count "$@" ;;
   seed) cmd_seed "$@" ;;

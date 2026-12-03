@@ -349,16 +349,22 @@ jobs:
             # systemd-journal); the module check passes after step 4 of
             # the host-setup block.
             expect-refused: supplementary-groups
+            # The target the shim is built for natively (ADR-050, D8).
+            musl: x86_64-unknown-linux-musl
           - arch: arm64
             runner: ubuntu-24.04-arm
             expect-missing: userns-apparmor,cgroup-not-delegated
             host-gaps: syslog,shmget-hugetlb,alarm-rtc
             expect-refused: supplementary-groups
+            musl: aarch64-unknown-linux-musl
     env:
       RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.musl }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl }}
       - uses: Swatinem/rust-cache@v2
       # Nothing in the repository runs Python (ADR-015, D10). Every Python
       # executable on PATH is shadowed by a stub of the same name that logs
@@ -407,7 +413,23 @@ jobs:
       # The crates' test binaries in one build, before the host is
       # prepared: the AppArmor profile names their paths (ADR-009).
       - name: Build
-        run: cargo test -p boneli-sys -p boneli-oci -p boneli-sandbox-linux --no-run
+        run: cargo test -p boneli-sys -p boneli-oci -p boneli-sandbox-linux -p boneli-shim --no-run
+      # The shim as it ships: static, for musl, built natively with the
+      # target's self-contained musl objects and no C toolchain of its own
+      # (ADR-050, D8). No `--target` build is in the AppArmor profile, and
+      # the shim needs none: it runs inside the sandboxes. The grep makes
+      # sure the check ran and passed.
+      - name: Static shim
+        run: |
+          cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+          out="$RUNNER_TEMP/shim-static.out"
+          code=0
+          BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            cargo test -p boneli-shim --test boneli_shim_tests -- --ignored --exact binary::shim_binary_is_static > "$out" 2>&1 || code=$?
+          cat "$out"
+          test "$code" = 0
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; ' "$out"
+          grep -q '^boneli-shim test: shim binary from BONELI_SHIM_BINARY: .*, static$' "$out"
       # The error a user gets on an unprepared host, asserted exactly.
       - name: Unprepared runner
         env:
@@ -462,6 +484,14 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SANDBOX_LINUX_EXPECT_REFUSED="$BONELI_SANDBOX_LINUX_EXPECT_REFUSED" \
             cargo test -p boneli-sandbox-linux -- --ignored
+      # The shim's host tests (#9, ADR-050) on the static binary of the
+      # step above: PID 1 of an exec, its signals and exit codes, its
+      # domain next to the same probes without it, and the relay in pods.
+      - name: boneli-shim host tests
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            cargo test -p boneli-shim --test boneli_shim_tests -- --ignored
       - name: No Python was called
         if: always()
         run: |
