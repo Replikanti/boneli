@@ -2341,16 +2341,16 @@
    "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
    "epic": null,
    "order": 91,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
+   "state": "claimed",
+   "owner": "0257e2ff",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
    "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium.",
-   "updated_at": "2026-12-03T20:34:40+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T20:35:30+00:00",
    "priority": "P?",
    "size": "medium",
    "deps": [
@@ -2362,14 +2362,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:01:42+00:00",
-   "issue": 49,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-03T02:01:50+00:00",
    "issue": 12,
@@ -2761,6 +2753,14 @@
    "to": "ready",
    "by": "0257e2ff",
    "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium."
+  },
+  {
+   "at": "2026-12-03T20:35:30+00:00",
+   "issue": 207,
+   "from": "ready",
+   "to": "claimed",
+   "by": "0257e2ff",
+   "note": ""
   }
  ],
  "open": [
@@ -2789,7 +2789,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:34:55+00:00",
+ "updated_at": "2026-12-03T20:35:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
