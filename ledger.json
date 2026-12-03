@@ -2167,16 +2167,16 @@
    "title": "boneli-sandbox-linux: apply the ext4 fast-commit root check through stacking file systems (overlayfs, ecryptfs)",
    "epic": null,
    "order": 84,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "b42a3107",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T00:27:23+00:00",
+   "note": "",
+   "updated_at": "2026-12-03T01:05:40+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2188,14 +2188,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T08:34:15+00:00",
-   "issue": 180,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-02T08:37:16+00:00",
    "issue": 8,
@@ -2587,6 +2579,14 @@
    "to": "done",
    "by": "1177f9a5",
    "note": null
+  },
+  {
+   "at": "2026-12-03T01:05:40+00:00",
+   "issue": 190,
+   "from": "ready",
+   "to": "claimed",
+   "by": "b42a3107",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2614,7 +2614,7 @@
   191
  ],
  "xopen": [],
- "updated_at": "2026-12-03T01:05:33+00:00",
+ "updated_at": "2026-12-03T01:05:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
