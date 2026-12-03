@@ -290,8 +290,8 @@
    "state": "plan-review",
    "owner": "1e688737",
    "pr": 203,
-   "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 (real pin, read-only delivery, live run) being planned",
-   "updated_at": "2026-12-03T19:15:48+00:00",
+   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
+   "updated_at": "2026-12-03T20:06:26+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -310,9 +310,9 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
-   "parked": null
+   "parked": true
   },
   {
    "issue": 11,
@@ -2361,14 +2361,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T01:56:27+00:00",
-   "issue": 192,
-   "from": "ready",
-   "to": "claimed",
-   "by": "38a5bd5c",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-03T02:00:29+00:00",
    "issue": 190,
    "from": "plan-review",
@@ -2759,6 +2751,14 @@
    "to": "claimed",
    "by": "0257e2ff",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-03T20:06:26+00:00",
+   "issue": 12,
+   "from": "plan-review",
+   "to": "plan-review",
+   "by": "dispatch",
+   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
   }
  ],
  "open": [
@@ -2788,7 +2788,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:06:19+00:00",
+ "updated_at": "2026-12-03T20:06:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
