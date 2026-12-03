@@ -2191,16 +2191,16 @@
    "title": "Flaky failed_supervisor_seam in boneli-sys seccomp notify tests",
    "epic": null,
    "order": 85,
-   "state": "pr-review",
-   "owner": "38a5bd5c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 195,
-   "note": "PR #195 open",
-   "updated_at": "2026-12-03T03:02:58+00:00",
+   "note": "fixed by #184; PR #195 closed as superseded",
+   "updated_at": "2026-12-03T03:05:33+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2212,14 +2212,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T16:56:13+00:00",
-   "issue": 179,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "1177f9a5",
-   "note": null
-  },
   {
    "at": "2026-12-02T16:56:18+00:00",
    "issue": 9,
@@ -2611,6 +2603,14 @@
    "to": "plan-review",
    "by": "8e6785b9",
    "note": null
+  },
+  {
+   "at": "2026-12-03T03:05:33+00:00",
+   "issue": 192,
+   "from": "pr-review",
+   "to": "done",
+   "by": "38a5bd5c",
+   "note": "fixed by #184; PR #195 closed as superseded"
   }
  ],
  "open": [
@@ -2633,11 +2633,10 @@
   69,
   182,
   190,
-  191,
-  192
+  191
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:04:10+00:00",
+ "updated_at": "2026-12-03T03:05:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
