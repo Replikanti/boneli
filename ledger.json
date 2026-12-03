@@ -2341,16 +2341,16 @@
    "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
    "epic": null,
    "order": 91,
-   "state": "stopped",
-   "owner": "0257e2ff",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "Scout NO-GO: builds on the registered-dump loader and ADR-056 of #182, which exist only on PR #201 (open, not on main). Issue body has no Depends-on line; scout sizes it medium, not small.",
-   "updated_at": "2026-12-03T20:08:13+00:00",
+   "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium.",
+   "updated_at": "2026-12-03T20:34:40+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2360,14 +2360,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T02:01:42+00:00",
-   "issue": 12,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-03T02:01:42+00:00",
    "issue": 49,
@@ -2759,6 +2751,14 @@
    "to": "claimed",
    "by": "50b257fa",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-03T20:34:40+00:00",
+   "issue": 207,
+   "from": "stopped",
+   "to": "ready",
+   "by": "0257e2ff",
+   "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium."
   }
  ],
  "open": [
@@ -2787,7 +2787,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:25:34+00:00",
+ "updated_at": "2026-12-03T20:34:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
