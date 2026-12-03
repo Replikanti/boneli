@@ -1391,20 +1391,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the isolation conformance suite of the `Sandbox` port, generic over the
   port and public, so an adapter outside this repository runs it too. Six
   clauses (`no-network`, `read-only-root`, `no-host-filesystem`,
-  `limits-enforced`, `phase-separation`, `no-secrets`) with 16
+  `limits-enforced`, `phase-separation`, `no-secrets`) with 17
   sub-checks, judged from a probe program that runs in every container of
   a two-container pod and answers in a normative line protocol
   (`isolation::protocol`), an `Outside` witness (counted knocks, planted
-  canaries and their devices) and the runner's secrets. A violation's
-  detail names its sub-check, or says `control:` when a control inside
-  the sub-check failed and `fixture:` when the fixture would make it
-  vacuous. `boneli-replay-check` holds the model (`ModelSandbox` over
-  `MemorySandbox`, `ModelOutside`), 16 primary and 33 regression mutants
-  that each break their own sub-check and no other under `run_all`, 21
-  vacuous-fixture rows, and an integration test that builds the fixture
+  canaries and their devices), the runner's secrets and the declared
+  mounts (`host_mounts`, `pod_mounts`). `devices` judges the whole mount
+  table against the declarations in two live pods at once, so an overlay
+  over a host directory or a host procfs at any point but `/` fails;
+  `pid-namespace` requires every declared procfs to be the probe's own;
+  `descriptors` allows only the null device among character devices;
+  `memory`, `processes` and `cpu` load the next container with a service,
+  so a limit per container or per process fails; `secret-bytes` dumps
+  every mounted file system too, and a dumped file reports its length, so
+  a cut file fails closed. A violation's detail names its sub-check, or
+  says `control:` when a control inside the sub-check failed and
+  `fixture:` when the fixture would make it vacuous. `boneli-replay-check`
+  holds the model (`ModelSandbox` over `MemorySandbox`, `ModelOutside`),
+  17 primary and 43 regression mutants that each break their own
+  sub-check and no other under `run_all`, 25 vacuous-fixture rows (both
+  table sizes pinned), and an integration test that builds the fixture
   from `pub` items only. The replay tripwire of ADR-004 D10 now walks
-  core sources recursively and skips exactly `boneli-app`'s `contract.rs`
-  and `contract/`.
+  core sources recursively, names a source by its path below the crate's
+  own `src/`, and skips exactly `boneli-app`'s `contract.rs` and
+  `contract/`.
 
 - `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
   the adapter. `ClaudeCodeAgent` implements the `Agent` port over the

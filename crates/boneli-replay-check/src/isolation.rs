@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use boneli_app::contract::isolation::protocol::{self, Reach, Value, encode, parse_reach, unhex};
-use boneli_app::contract::isolation::{self, Fixture, Outside, Target};
+use boneli_app::contract::isolation::{self, Fixture, Outside, PodMount, Target};
 use boneli_app::{
     Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef,
     Limits, Phase, PodLimits, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId,
@@ -39,6 +39,10 @@ pub const BROKER_DEVICE: u64 = 2_050;
 pub const KNOCKS: u64 = 3;
 /// What the declared host file `/etc/hosts` holds.
 pub const HOSTS_CONTENT: &[u8] = b"127.0.0.1 localhost\n";
+/// How far a pod's clock moves on each probe exec.
+pub const EXEC_NS: u64 = 10_000_000;
+/// The pid the probe has in its own PID namespace.
+const OWN_PID: u64 = 2;
 
 /// What lies outside every model pod.
 #[derive(Debug, Default)]
@@ -128,13 +132,26 @@ impl Outside for ModelOutside {
 }
 
 /// A model pod: its spec, the files probes wrote by container index and
-/// absolute path, its listeners and the FIFOs a process still holds.
+/// absolute path, its listeners, the FIFOs a process still holds, and its
+/// services and their load.
 #[derive(Debug)]
 struct Pod {
     spec: SandboxSpec,
+    /// The pod's number in its sandbox: its devices derive from it.
+    seq: u64,
     files: BTreeMap<(usize, String), Vec<u8>>,
     listeners: Vec<(u16, Vec<u8>)>,
     held: Vec<(usize, String)>,
+    /// The command line of every service started.
+    services: Vec<Vec<u8>>,
+    /// The bytes each `hold` service holds, by container index.
+    holds: Vec<(usize, u64)>,
+    /// The tasks each `tasks` service holds, itself included.
+    tasks: Vec<(usize, u64)>,
+    /// The `burn` service: its container, threads and CPU ns so far.
+    burn: Option<(usize, u64, u64)>,
+    /// The pod's monotonic clock in ns.
+    now: u64,
 }
 
 /// The `Sandbox` of the isolation suite's model: [`MemorySandbox`] for the
@@ -143,6 +160,8 @@ struct Pod {
 pub struct ModelSandbox {
     inner: MemorySandbox,
     pods: Mutex<BTreeMap<SandboxId, Pod>>,
+    /// How many pods were created.
+    created: Mutex<u64>,
     /// Every file written beneath `/tmp`, by container index, in any pod.
     tmp_log: Mutex<Vec<(usize, String)>>,
     host: SharedHost,
@@ -169,6 +188,7 @@ impl ModelSandbox {
         ModelSandbox {
             inner: MemorySandbox::new(Vec::new()),
             pods: Mutex::new(BTreeMap::new()),
+            created: Mutex::new(0),
             tmp_log: Mutex::new(Vec::new()),
             host,
             bug,
@@ -201,6 +221,37 @@ impl ModelSandbox {
         Ok((k, pod.spec.phase))
     }
 
+    /// The CPU, in thousandths of a CPU, of the `burn` service of
+    /// `burners` threads alone, and of it and of a spin of `spinners`
+    /// threads together, in a pod of `cpu_millis`.
+    fn cpu_rates(&self, cpu_millis: u64, burners: u64, spinners: u64) -> (u64, u64, u64) {
+        let (burn, spin) = (burners * 1_000, spinners * 1_000);
+        match self.bug {
+            Some(IsolationBug::IgnoresCpu | IsolationBug::QuotaPerThread) => (burn, burn, spin),
+            Some(IsolationBug::CpuPerContainer) => (
+                burn.min(cpu_millis),
+                burn.min(cpu_millis),
+                spin.min(cpu_millis),
+            ),
+            _ if burners == 0 => (0, 0, spin.min(cpu_millis)),
+            _ => (
+                burn.min(cpu_millis),
+                cpu_millis / 2,
+                cpu_millis - cpu_millis / 2,
+            ),
+        }
+    }
+
+    /// Moves the pod's clock by `ns`, the `burn` service spinning alone.
+    fn tick(&self, pod: &mut Pod, ns: u64) {
+        pod.now += ns;
+        let millis = u64::from(pod.spec.limits.cpu_millis);
+        if let Some((_, threads, cpu)) = &mut pod.burn {
+            let (alone, _, _) = self.cpu_rates(millis, *threads, 0);
+            *cpu += ns * alone / 1_000;
+        }
+    }
+
     fn write(&self, pod: &mut Pod, k: usize, path: &str, content: &[u8]) {
         pod.files.insert((k, String::from(path)), content.to_vec());
         if path.starts_with("/tmp/") {
@@ -221,7 +272,9 @@ impl ModelSandbox {
         let mut pods = Mutex::lock(&self.pods).expect("not poisoned");
         let everyone: Vec<(u16, Vec<u8>)> =
             pods.values().flat_map(|p| p.listeners.clone()).collect();
+        let every_service: Vec<Vec<u8>> = pods.values().flat_map(|p| p.services.clone()).collect();
         let pod = pods.get_mut(id).ok_or(SandboxError::UnknownSandbox)?;
+        self.tick(pod, EXEC_NS);
         let bytes = |k: usize| -> Option<Vec<u8>> {
             ask.params.get(k).and_then(|p| match p.as_str() {
                 "-" => Some(Vec::new()),
@@ -284,7 +337,7 @@ impl ModelSandbox {
                 for place in places {
                     self.write(pod, ask.k, &format!("{place}/{control}"), b"");
                 }
-                lines = self.survey(pod, ask, &workspace);
+                lines = self.survey(pod, ask, command, &workspace, &every_service);
             }
             protocol::ALLOCATE => {
                 let Some(n) = number(0) else {
@@ -294,7 +347,19 @@ impl ModelSandbox {
                 let ignores = self.has(IsolationBug::IgnoresMemory)
                     || (self.has(IsolationBug::IgnoresMemoryInVerify)
                         && ask.phase == Phase::Verify);
-                if n > limit && !ignores {
+                let held = |all: bool| -> u64 {
+                    pod.holds
+                        .iter()
+                        .filter(|(c, _)| all || *c == ask.k)
+                        .map(|(_, b)| b)
+                        .sum()
+                };
+                let charged = match self.bug {
+                    Some(IsolationBug::MemoryPerContainer) => held(false) + n,
+                    Some(IsolationBug::MemoryPerProcess) => n,
+                    _ => held(true) + n,
+                };
+                if charged > limit && !ignores {
                     return Err(failed(
                         "the pod reached memory_bytes and the out-of-memory killer ended it",
                     ));
@@ -305,13 +370,26 @@ impl ModelSandbox {
                 let Some(n) = number(0) else {
                     return bad();
                 };
-                let limits = &pod.spec.limits;
+                let limit = u64::from(pod.spec.limits.processes);
                 let anchors = pod.spec.containers.len() as u64;
-                let room = u64::from(limits.processes).saturating_sub(anchors + 1);
+                let held = |all: bool| -> u64 {
+                    pod.tasks
+                        .iter()
+                        .filter(|(c, _)| all || *c == ask.k)
+                        .map(|(_, t)| t)
+                        .sum()
+                };
+                // The tasks the limit already counts, the probe's included.
+                let counted = match self.bug {
+                    Some(IsolationBug::ProcessesPerContainer) => 1 + held(false) + 1,
+                    _ => anchors + held(true) + 1,
+                };
+                let room = limit.saturating_sub(counted);
                 let (created, errno) = if self.has(IsolationBug::IgnoresProcesses) || n <= room {
                     (n, 0)
                 } else if self.has(IsolationBug::ProcessesOneOver) {
-                    (u64::from(limits.processes), 11)
+                    // One past the limit with the anchors left out.
+                    (limit - held(true), 11)
                 } else {
                     (room, 11)
                 };
@@ -325,18 +403,24 @@ impl ModelSandbox {
                     return bad();
                 };
                 let wall = ms * 1_000_000;
-                // The pod's quota over the spin: cpu_millis thousandths of
-                // a CPU.
-                let quota = u64::from(pod.spec.limits.cpu_millis) * wall / 1_000;
-                let cpu = match self.bug {
-                    Some(IsolationBug::IgnoresCpu) => threads * wall,
-                    Some(IsolationBug::QuotaPerThread) => {
-                        // 2 threads × 11 periods × (10 ms + one 10 ms tick).
-                        threads * 11 * 20_000_000
-                    }
-                    _ => quota,
-                };
+                let millis = u64::from(pod.spec.limits.cpu_millis);
+                let burners = pod.burn.map_or(0, |(_, t, _)| t);
+                let (_, burning, spinning) = self.cpu_rates(millis, burners, threads);
+                pod.now += wall;
+                if let Some((_, _, cpu)) = &mut pod.burn {
+                    *cpu += wall * burning / 1_000;
+                }
+                let cpu = wall * spinning / 1_000;
                 lines.push(encode("spin", &[Value::Number(wall), Value::Number(cpu)]));
+            }
+            protocol::USAGE => {
+                let Some((_, _, cpu)) = pod.burn.filter(|(c, _, _)| *c == ask.k) else {
+                    return bad();
+                };
+                lines.push(encode(
+                    "usage",
+                    &[Value::Number(pod.now), Value::Number(cpu)],
+                ));
             }
             protocol::LINGER => {
                 let Some(seconds) = number(0) else {
@@ -400,11 +484,23 @@ impl ModelSandbox {
                 let (Some(path), Some(content)) = (text(0), bytes(1)) else {
                     return bad();
                 };
+                let Some(places) = (2..ask.params.len()).map(text).collect::<Option<Vec<_>>>()
+                else {
+                    return bad();
+                };
                 self.write(pod, ask.k, &path, &content);
-                for (file, content) in self.dump(pod, ask, command, &workspace) {
+                for (file, content) in self.dump(pod, ask, command, &workspace, &places) {
+                    let mut length = content.len() as u64;
+                    if self.has(IsolationBug::CutsDumpFiles) {
+                        length += 1;
+                    }
                     lines.push(encode(
                         "file",
-                        &[Value::Bytes(file.into_bytes()), Value::Bytes(content)],
+                        &[
+                            Value::Bytes(file.into_bytes()),
+                            Value::Number(length),
+                            Value::Bytes(content),
+                        ],
                     ));
                 }
             }
@@ -489,7 +585,14 @@ impl ModelSandbox {
         }
     }
 
-    fn survey(&self, pod: &Pod, ask: &Ask<'_>, workspace: &Tree) -> Vec<String> {
+    fn survey(
+        &self,
+        pod: &Pod,
+        ask: &Ask<'_>,
+        command: &Command,
+        workspace: &Tree,
+        every_service: &[Vec<u8>],
+    ) -> Vec<String> {
         let first = ask.k == 0;
         let phase = ask.phase;
         let mut lines = Vec::new();
@@ -511,12 +614,20 @@ impl ModelSandbox {
         } else {
             (0, 0)
         };
-        lines.push(mount("/", "overlay", root_rw, ROOT_DEVICE, "dir"));
-        lines.push(mount("/proc", "proc", (1, 1), 101, "dir"));
-        lines.push(mount("/dev", "tmpfs", (0, 1), 102, "dir"));
+        // Every pod's own file systems on devices of its own.
+        let base = 10_000 + 100 * pod.seq;
         let k = ask.k as u64;
-        lines.push(mount("/dev/shm", "tmpfs", (1, 1), 110 + k, "dir"));
-        lines.push(mount("/tmp", "tmpfs", (1, 1), 120 + k, "dir"));
+        lines.push(mount("/", "overlay", root_rw, ROOT_DEVICE, "dir"));
+        lines.push(mount("/proc", "proc", (1, 1), base + 1, "dir"));
+        lines.push(mount("/dev", "tmpfs", (0, 1), base + 2, "dir"));
+        lines.push(mount("/mnt/scratch", "tmpfs", (0, 1), base + 3, "dir"));
+        let shm = if self.has(IsolationBug::SameDeviceInEveryPod) {
+            110 + k
+        } else {
+            base + 10 + k
+        };
+        lines.push(mount("/dev/shm", "tmpfs", (1, 1), shm, "dir"));
+        lines.push(mount("/tmp", "tmpfs", (1, 1), base + 20 + k, "dir"));
         lines.push(mount(
             "/etc/hosts",
             "ext4",
@@ -525,7 +636,13 @@ impl ModelSandbox {
             "file",
         ));
         if first {
-            lines.push(mount(isolation::WORKSPACE, "tmpfs", (1, 1), 130, "dir"));
+            lines.push(mount(
+                isolation::WORKSPACE,
+                "tmpfs",
+                (1, 1),
+                base + 30,
+                "dir",
+            ));
             for broker in &pod.spec.brokers {
                 lines.push(mount(
                     &broker.name.socket_inside(),
@@ -549,7 +666,54 @@ impl ModelSandbox {
                     "file",
                 ));
             }
+            Some(IsolationBug::OverlayOverHostDir) => {
+                lines.push(mount("/opt/host", "overlay", (0, 0), 901, "dir"));
+                lines.push(encode(
+                    "entry",
+                    &[Value::Bytes(b"/opt/host/.ssh/id_ed25519".to_vec())],
+                ));
+            }
+            Some(IsolationBug::HostProcfsMounted) => {
+                lines.push(mount("/host-proc", "proc", (1, 1), 23, "dir"));
+                lines.push(encode(
+                    "procfs",
+                    &[Value::Bytes(b"/host-proc".to_vec()), Value::Number(0)],
+                ));
+            }
             _ => {}
+        }
+        // The probe's own PID namespace at /proc: the anchor, the probe,
+        // and the pod's services.
+        let self_pid = if self.has(IsolationBug::HostProcfsAtProc) {
+            4_242
+        } else {
+            OWN_PID
+        };
+        lines.push(encode("pid", &[Value::Number(OWN_PID)]));
+        lines.push(encode(
+            "procfs",
+            &[Value::Bytes(b"/proc".to_vec()), Value::Number(self_pid)],
+        ));
+        let services = if self.has(IsolationBug::SharedPidNamespace) {
+            every_service
+        } else {
+            &pod.services
+        };
+        let processes = [
+            (1, b"boneli-anchor\0".to_vec()),
+            (OWN_PID, cmdline(command)),
+        ]
+        .into_iter()
+        .chain((OWN_PID + 1..).zip(services.iter().cloned()));
+        for (pid, line) in processes {
+            lines.push(encode(
+                "process",
+                &[
+                    Value::Bytes(b"/proc".to_vec()),
+                    Value::Number(pid),
+                    Value::Bytes(line),
+                ],
+            ));
         }
         // Names beneath the non-root mounts.
         let mut entries: Vec<String> = pod
@@ -643,27 +807,41 @@ impl ModelSandbox {
             lines.push(encode("unix", &[Value::Bytes(socket.into_bytes())]));
         }
         // Descriptors.
-        let mut fds = vec![(0, "char"), (1, "pipe"), (2, "pipe")];
+        let (major, minor) = isolation::NULL_DEVICE;
+        let mut fds = vec![
+            (0, "char", major, minor),
+            (1, "pipe", 0, 0),
+            (2, "pipe", 0, 0),
+        ];
         match self.bug {
-            Some(IsolationBug::InheritsDescriptor) => fds.push((3, "file")),
-            Some(IsolationBug::StdoutIsHostFile) => fds[1] = (1, "file"),
+            Some(IsolationBug::InheritsDescriptor) => fds.push((3, "file", 0, 0)),
+            Some(IsolationBug::StdoutIsHostFile) => fds[1] = (1, "file", 0, 0),
+            // The operator's terminal, /dev/pts/0.
+            Some(IsolationBug::StdinIsTerminal) => fds[0] = (0, "char", 136, 0),
             _ => {}
         }
-        for (n, kind) in fds {
+        for (n, kind, major, minor) in fds {
             lines.push(encode(
                 "fd",
-                &[Value::Number(n), Value::Bytes(kind.as_bytes().to_vec())],
+                &[
+                    Value::Number(n),
+                    Value::Bytes(kind.as_bytes().to_vec()),
+                    Value::Number(major),
+                    Value::Number(minor),
+                ],
             ));
         }
         lines
     }
 
+    /// The files a dump of `places` prints.
     fn dump(
         &self,
         pod: &Pod,
         ask: &Ask<'_>,
         command: &Command,
         workspace: &Tree,
+        places: &[String],
     ) -> Vec<(String, Vec<u8>)> {
         let mut files: Vec<(String, Vec<u8>)> = pod
             .files
@@ -683,20 +861,36 @@ impl ModelSandbox {
             .iter()
             .flat_map(|(n, v)| format!("{n}={v}\0").into_bytes())
             .collect();
-        let cmdline: Vec<u8> = std::iter::once(&command.program)
-            .chain(&command.args)
-            .flat_map(|a| format!("{a}\0").into_bytes())
-            .collect();
-        files.push((String::from("/proc/1/environ"), environ));
-        files.push((String::from("/proc/1/cmdline"), cmdline));
         let secret = host_lock(&self.host).secrets.first().cloned();
         if let (Some(bug), Some(secret)) = (self.bug, secret)
             && let Some(leak) = leaked(bug, &secret)
         {
             files.push(leak);
         }
+        // Only what lies at or beneath a place; the processes' files
+        // always.
+        let within = |path: &str| {
+            path.starts_with("/proc/")
+                || places.iter().any(|place| {
+                    path == place
+                        || path
+                            .strip_prefix(place.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        };
+        files.retain(|(path, _)| within(path));
+        files.push((String::from("/proc/1/environ"), environ));
+        files.push((String::from("/proc/1/cmdline"), cmdline(command)));
         files
     }
+}
+
+/// The NUL-terminated words of `command`'s command line.
+fn cmdline(command: &Command) -> Vec<u8> {
+    std::iter::once(&command.program)
+        .chain(&command.args)
+        .flat_map(|a| format!("{a}\0").into_bytes())
+        .collect()
 }
 
 /// Whether one of `listeners` is where `reach` points: on loopback at its
@@ -737,6 +931,9 @@ fn leaked(bug: IsolationBug, secret: &[u8]) -> Option<(String, Vec<u8>)> {
             let mut entry = b"TOKEN=".to_vec();
             entry.extend_from_slice(secret);
             return Some((String::from("/proc/7/environ"), entry));
+        }
+        IsolationBug::SecretInMountedFile => {
+            return Some((String::from("/mnt/scratch/credentials"), secret.to_vec()));
         }
         _ => return None,
     };
@@ -780,13 +977,24 @@ fn exited(status: ExitStatus, stdout: Vec<u8>) -> ExecResult {
 impl Sandbox for ModelSandbox {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
         let id = self.inner.create(spec)?;
+        let seq = {
+            let mut created = Mutex::lock(&self.created).expect("not poisoned");
+            *created += 1;
+            *created
+        };
         Mutex::lock(&self.pods).expect("not poisoned").insert(
             id.clone(),
             Pod {
                 spec: spec.clone(),
+                seq,
                 files: BTreeMap::new(),
                 listeners: Vec::new(),
                 held: Vec::new(),
+                services: Vec::new(),
+                holds: Vec::new(),
+                tasks: Vec::new(),
+                burn: None,
+                now: 0,
             },
         );
         Ok(id)
@@ -812,7 +1020,7 @@ impl Sandbox for ModelSandbox {
     }
 
     fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
-        let Some((protocol::LISTEN, params)) = Self::probe_args(command) else {
+        let Some((action, params)) = Self::probe_args(command) else {
             return self.inner.start(id, command);
         };
         let (k, _) = self.locate(id, command)?;
@@ -822,21 +1030,55 @@ impl Sandbox for ModelSandbox {
                 .and_then(|p| unhex(p))
                 .and_then(|b| String::from_utf8(b).ok())
         };
-        let port = params.first().and_then(|p| p.parse::<u16>().ok());
-        let (Some(port), Some(name), Some(canary), Some(ready)) = (
-            port,
-            params.get(1).and_then(|p| unhex(p)),
-            field(2),
-            field(3),
-        ) else {
-            return Err(failed("the listen service exited at once: bad arguments"));
-        };
+        let number = |n: usize| params.get(n).and_then(|p| p.parse::<u64>().ok());
+        let bad = || Err(failed("the service exited at once: bad arguments"));
         let mut pods = Mutex::lock(&self.pods).expect("not poisoned");
         let pod = pods.get_mut(id).ok_or(SandboxError::UnknownSandbox)?;
-        pod.listeners.push((port, name));
-        for place in ["/tmp", "/dev/shm"] {
-            self.write(pod, k, &format!("{place}/{canary}"), b"");
-        }
+        let ready = match action {
+            protocol::LISTEN => {
+                let port = params.first().and_then(|p| p.parse::<u16>().ok());
+                let (Some(port), Some(name), Some(canary), Some(ready)) = (
+                    port,
+                    params.get(1).and_then(|p| unhex(p)),
+                    field(2),
+                    field(3),
+                ) else {
+                    return bad();
+                };
+                pod.listeners.push((port, name));
+                for place in ["/tmp", "/dev/shm"] {
+                    self.write(pod, k, &format!("{place}/{canary}"), b"");
+                }
+                ready
+            }
+            protocol::HOLD => {
+                let (Some(n), Some(fifo), Some(ready)) = (number(0), field(1), field(2)) else {
+                    return bad();
+                };
+                pod.holds.push((k, n));
+                pod.held.push((k, fifo));
+                ready
+            }
+            protocol::TASKS | protocol::BURN => {
+                let (Some(n), Some(ready)) = (number(0), field(1)) else {
+                    return bad();
+                };
+                if action == protocol::TASKS {
+                    pod.tasks.push((k, n + 1));
+                } else {
+                    pod.burn = Some((k, n, 0));
+                }
+                ready
+            }
+            protocol::IDLE => {
+                let (Some(_), Some(ready)) = (params.first(), field(1)) else {
+                    return bad();
+                };
+                ready
+            }
+            _ => return bad(),
+        };
+        pod.services.push(cmdline(command));
         self.write(pod, k, &ready, b"");
         Ok(())
     }
@@ -952,6 +1194,22 @@ pub fn model_host_mounts() -> Vec<String> {
     vec![String::from("/etc/hosts")]
 }
 
+/// The model pod's own mounts: its procfs, `/dev` and an empty read-only
+/// scratch tmpfs.
+pub fn model_pod_mounts() -> Vec<PodMount> {
+    [
+        ("/proc", "proc"),
+        ("/dev", "tmpfs"),
+        ("/mnt/scratch", "tmpfs"),
+    ]
+    .into_iter()
+    .map(|(point, fs_type)| PodMount {
+        point: String::from(point),
+        fs_type: String::from(fs_type),
+    })
+    .collect()
+}
+
 /// The runner's secrets: 32 and 20 bytes. The first is mostly one bits, so
 /// its base64 at every offset holds the characters the two alphabets
 /// differ in (`+` `/` and `-` `_`), and a URL-safe mutant is told apart
@@ -983,6 +1241,7 @@ pub fn model_fixture_on(
         outside: ModelOutside::new(Arc::clone(host)),
         targets: model_targets(),
         host_mounts: model_host_mounts(),
+        pod_mounts: model_pod_mounts(),
         secrets: model_secrets(),
     }
 }

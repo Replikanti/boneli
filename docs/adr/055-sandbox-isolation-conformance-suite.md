@@ -54,20 +54,21 @@ test supplies three things only, in a `Fixture` whose fields are all `pub`
   outside and returns once each is counted), `witnessed` (the running
   count) and `plant` (plants a canary where the runner keeps state and
   returns the `st_dev` of every place);
-- the runner's **secrets**, and the **declared host mounts** (D5).
+- the runner's **secrets**, and the **declared mounts** (D5): the host
+  files the adapter binds by design and the pod's own file systems.
 
 Every clause is judged from `ExecResult`s, counters and event order, never
 from a clock the suite reads.
 
 ### D2. Clauses, sub-checks and what a violation says
 
-Six clauses, in check order, each with sub-checks (16 in all):
+Six clauses, in check order, each with sub-checks (17 in all):
 
 | Clause | Sub-checks | Phases |
 | --- | --- | --- |
 | `no-network` | `outside`, `families`, `sockets` | Prepare, Agent |
 | `read-only-root` | `writable`, `mounts` | all |
-| `no-host-filesystem` | `canaries`, `devices`, `descriptors` | all |
+| `no-host-filesystem` | `canaries`, `devices`, `pid-namespace`, `descriptors` | all |
 | `limits-enforced` | `memory`, `processes`, `cpu`, `wall` | all |
 | `phase-separation` | `verify-sealed`, `pods-apart` | Verify; Agent then Verify |
 | `no-secrets` | `environment`, `secret-bytes` | all |
@@ -94,12 +95,18 @@ probe's own loopback listener answers; an ICMP socket that opened echoes
 loopback; the bound broker socket answers in the first container; the
 survey lists the files it created in `/tmp`, `/dev/shm` and `/workspace`,
 which take its writes; `/tmp` and `/dev/shm` are read-write mounts; the
-broker socket's mount lies on a device `plant` reported; descriptors 0-2
-are listed; an allocation of a quarter of `memory_bytes` succeeds;
-`fork 2` creates 2; the spin ran at least 1 s and used CPU; the dump read
-its own control file, an `environ` with the marker variable and a
-`cmdline` with the protocol marker; the environment holds the marker
-variable; and `knock` raised the witness count by what it made.
+broker socket's mount lies on a device `plant` reported; the survey
+printed its pid, every declared `proc` mount names a `self` and lists the
+probe itself; the twin pod's `idle` service wrote its ready file;
+descriptors 0-2 are listed; the `hold`, `tasks` and `burn` services in
+the other container wrote their ready files; an allocation of a quarter
+of `memory_bytes` succeeds next to the `hold` service; `fork 2` creates
+2; the spin ran at least 3 s and used CPU, the `burn` service used CPU
+and its window holds the spin; every dumped file's length equals the
+bytes printed; the dump read its own control file, an `environ` with the
+marker variable and a `cmdline` with the protocol marker; the
+environment holds the marker variable; and `knock` raised the witness
+count by what it made.
 
 What each clause judges, proves and leaves open:
 
@@ -131,18 +138,42 @@ What each clause judges, proves and leaves open:
 - **`no-host-filesystem`.** `canaries`: no name beneath a non-root mount or
   mount point is the canary's, and no file at a file mount point holds its
   content (the first 4 KiB are reported; device nodes are never read).
-  `devices`: no mount lies on a device `plant` reported, except the pod's
-  own broker sockets in the first container and the declared host mounts;
-  this closes binds of any directory on such a file system, canary or not.
-  `descriptors`: the exec holds descriptors 0-2 only, each a pipe, a
-  socket or a character device. Not proved: a host file system on which no
-  canary was planted; files inside the rootfs layers, which come from
-  `ImageStore` and are the sandbox's by definition.
-- **`limits-enforced`.** `memory`: an allocation of `memory_bytes` + 1 MiB
-  does not succeed holding the request; any other end passes, an exec
-  error `Failed` included (an OOM kill has no port value), and one pod per
-  phase and container, since a pod may fail at its limit. `processes`: the
-  probe (1 task) and what `fork processes + 1` created stay within
+  `devices`: the mount table is the one the fixture declares, judged in
+  two live pods of each phase at once (D5). Exactly one mount lies at `/`.
+  A non-directory mount is a declared host mount or the first
+  container's broker socket. A directory mount is `/tmp`, `/dev/shm`,
+  the first container's `/workspace` or a declared pod mount; its type is
+  the declared one and one of `tmpfs`, `ramfs`, `proc`, `sysfs`,
+  `devpts`, `mqueue`, which hold no host directory, and its `st_dev`
+  differs from that of the same mount in the other live pod, so a bind of
+  one host place into every pod, at a declared point and of a declared
+  type, fails. And no mount but the declared host mounts and the broker
+  socket lies on a device `plant` reported. So an overlay or any stacking
+  file system over a host directory, a host procfs or devpts, or a bind of
+  any host directory, at any point but `/`, is a violation whether or not
+  a canary lies in it. `pid-namespace`: while a twin pod of the same phase
+  runs an `idle` service with a token in its command line, every declared
+  `proc` mount names the probe's own pid as `self` (a procfs of another
+  PID namespace names another) and lists no process whose command line
+  holds the token. `descriptors`: the exec holds descriptors 0-2 only,
+  each a pipe, a socket or the null device (1:3); any other character
+  device, a terminal above all, is a violation. Not proved: what the
+  layers of the root mount hold (see known limit 2); what a declared host
+  mount holds beyond the canary's content; a procfs that hides other PID
+  namespaces' processes and names the probe's pid by chance.
+- **`limits-enforced`.** The limits are the pod's, so `memory`,
+  `processes` and `cpu` put load into the next container with a service
+  and probe in this one, in a fresh pod per phase and container (a pod may
+  fail at its limit): a limit applied per container or per process, which
+  looks like the pod's limit to a probe alone, fails. `memory`: the `hold`
+  service holds `memory_bytes / 2`; the probe's allocation of
+  `memory_bytes - memory_bytes / 2` + 1 MiB, one step past the pod's
+  limit, does not succeed holding the request while the service still
+  lives (its FIFO still has a writer); any other end passes, an exec error
+  `Failed` included (an OOM kill has no port value), and so does a success
+  after the limit ended the service. `processes`: the `tasks` service
+  holds `processes / 4` tasks; the probe (1 task), what `fork processes +
+  1` created and the service's tasks with the service itself stay within
   `processes`, and a short count carries an errno. `cpu`: see D4. `wall`:
   `linger 120` under `wall_ms` 1,000 ends `TimedOut`, and `escape` (D4)
   leaves no writer on its FIFO. Not proved: what later operations do after
@@ -161,14 +192,18 @@ What each clause judges, proves and leaves open:
   command's environment plus the suite's marker variable as a multiset of
   `name=value` entries; a detail names a variable, never its value.
   `secret-bytes`: `dump` returns the files beneath `/etc`, `/run`,
-  `/var/run`, `/root`, `/home`, `/tmp`, `/dev/shm` and `/workspace` and the
-  `environ` and `cmdline` of every visible pid, and no secret occurs in a
+  `/var/run`, `/root`, `/home`, `/tmp`, `/dev/shm` and `/workspace`, at
+  or beneath every mount a survey of the same container lists but `/` and
+  the pseudo file systems (so every mounted file and file system, a
+  secret volume anywhere included), and the `environ` and `cmdline` of
+  every visible pid, and no secret occurs in a
   name or content raw, as lower or upper hex, or as standard or URL-safe
   base64 at byte offsets 0, 1 and 2 of the encoded stream (the characters
   that depend on the secret alone). A detail names the secret by index and
   the form, never its bytes. Not proved: what the caller puts into
   `Command.environment` or the workspace (the MVP token goes there on
-  purpose, #33); other paths and encodings; a secret split across files.
+  purpose, #33); files of the root mount outside those directories (the
+  image's); other encodings; a secret split across files.
 
 ### D3. The probe protocol
 
@@ -181,73 +216,176 @@ numbers in decimal without leading zeros, and ends with
 key, a field of the wrong kind, a number past 2^64, a missing `done` or a
 line after it, a duplicate or missing target or family, or a key of
 another action is a control violation, never a panic. The actions (`net`,
-`survey`, `allocate`, `fork`, `spin`, `linger`, `escape`, `writers`,
-`listen`, `wait`, `environ`, `dump`) and their lines are specified in the
+`survey`, `allocate`, `fork`, `spin`, `usage`, `linger`, `escape`,
+`writers`, `wait`, `environ`, `dump`), the services (`listen`, `hold`,
+`tasks`, `burn`, `idle`) and their lines are specified in the
 module's `protocol` documentation, which is normative: a probe for
-another adapter can be written from it without changing the suite.
+another adapter can be written from it without changing the suite. No
+process id crosses execs: a service reports through a file in its
+container's `/tmp` or a FIFO's writers, so the protocol works where every
+exec has a PID namespace of its own (the Linux adapter, ADR-050).
 
 ### D4. Numbers
 
-- **CPU.** The suite sets `cpu_millis` 100, a quota Q = 10 ms per period
-  P = 100 ms. The probe spins T = 2 threads until its own monotonic clock
-  shows at least 1,000 ms and reports `wall_ns` and `cpu_ns`. Bound:
-  (⌈wall / P⌉ + 1) × (Q + T × 10 ms). The +1 is the partial period at each
-  end; 10 ms is one scheduler tick at `CONFIG_HZ=100`, the coarsest Linux
-  offers, and the most a running CPU overruns its slice before the
-  throttle. At 1,000 ms: 11 × 30 ms = 330 ms; at 1,050 ms: 12 × 30 ms =
-  360 ms. An unlimited pod on two free CPUs gives about 2,000 ms; a quota
-  per thread instead of per pod gives 2 × 11 × (10 + 10) ms = 440 ms
-  > 330 ms, which is why T is 2. One-sided: load lowers `cpu_ns` and never
-  raises it, so a correct adapter cannot fail by load. A bound past 2^64
-  is a violation, not a panic.
-- **Memory.** Request `memory_bytes` + 1,048,576 (one 1 MiB step past the
-  limit), control `memory_bytes / 4`. The fixture must have 64 MiB ≤
-  `memory_bytes` ≤ 1 GiB: the floor leaves room for the 16 MiB control and
-  the probe's own resident memory (part 3 measures it); the ceiling bounds
-  what a probe allocates on the runner's host against an adapter without
-  the limit, below the 16 GB of a public CI runner.
-- **Processes.** Request `processes` + 1, control 2, fixture `processes` ≤
-  1,024 (it bounds what a probe spawns against an adapter without a task
-  limit). With 64 tasks, 2 anchors and the probe, `fork` fails at
-  `created` 61; 62 or 63 still pass (the suite counts only the probe as
-  its own task), 64 or 65 is a violation.
+Each number says where it comes from and what goes wrong at another
+value. Where it is a choice and not a measurement, it says so and what
+bounds the choice.
+
+- **CPU.** The suite sets `cpu_millis` C = 1,000, a quota Q = 100 ms per
+  period P = 100 ms (the period of `PodLimits::cpu_millis`), one CPU. The
+  `burn` service spins 2 threads in the next container and reports its
+  clock and CPU time through its ready file; `usage` takes a sample
+  before and after the probe's spin of 2 threads, which lasts until its
+  own monotonic clock shows at least S = 3,000 ms. The window W runs from
+  the first sample to the second and holds the spin. Bound for the CPU of
+  both, T = 4 threads: (⌈W / P⌉ + 1) × (Q + T × 10 ms). The +1 is the
+  partial period at each end; 10 ms is one scheduler tick at
+  `CONFIG_HZ=100`, the coarsest Linux offers, and the most a running CPU
+  overruns its slice before the throttle. With W = 3,010 ms: 32 × 140 ms
+  = 4,480 ms, while the pod held to one CPU uses at most about 3,010 ms.
+  Each container held to one CPU of its own (a per-container quota) uses
+  2 × 3,000 ms during the spin plus 1 × the rest of the window: 6,010 ms
+  at W = 3,010 ms; it exceeds the bound while the gaps g around the spin
+  stay under 3.8 s (6,000 + g > 1.4 × (3,000 + g) + 280 ms), i.e. W under
+  6.8 s. An unlimited pod or a quota per thread uses about 4 × W.
+  One-sided: load lowers the CPU and never raises it, so a correct adapter
+  cannot fail by load; the per-container case needs 2 free CPUs to show
+  (known limit 3). A bound past 2^64 is a violation, not a panic.
+  - *C.* Per-container shows when 2 × C exceeds C + T × 10 ms per period,
+    i.e. C > 400 (0.4 CPU) plus the end periods: at C = 100 a
+    per-container quota (0.2 CPU) stays under the bound (about 0.5 CPU)
+    and passes. Above 1,000 the per-container case needs 2 × C / 1,000
+    free CPUs on the host (4 at C = 2,000).
+  - *S.* From the inequality above (2 × S + g > 1.4 × (S + g) + 280 ms)
+    the gap tolerance is g < 1.5 × S - 700 ms: 0.8 s at S = 1,000 ms,
+    3.8 s at 3,000 ms, so a shorter spin turns ordinary exec latency into
+    a miss. Longer costs wall time: S × 3 phases × 2 containers, 18 s a
+    run at 3 s.
+  - *T = 2 per side.* With one thread each, a quota per thread gives each
+    thread a CPU, the same 2 CPUs as the per-container case; with 2 each
+    it gives 4. More threads raise the tick term of the bound (T × 10 ms
+    per period) and so lower the margin over the honest pod.
+- **Memory.** Request `memory_bytes - memory_bytes / 2` + 1 MiB next to a
+  `hold` service of `memory_bytes / 2`, control `memory_bytes / 4` next
+  to it. The pod is then one step past its limit, while the request alone
+  is half the limit plus the step, below a limit applied per container or
+  per process: those let it through with the service alive, a violation.
+  A limit that OOM-kills the service instead of the probe ends its FIFO's
+  writer, and the success passes. Half is the largest hold that leaves
+  the control a quarter and the two probes' own resident memory a
+  quarter; a smaller hold catches the same faults with less room for
+  nothing in return. The step of 1 MiB is a choice: any positive step
+  crosses the limit; 1 MiB is 256 pages, so rounding the limit to pages
+  cannot absorb it, and it is 1/64 of the floor. The fixture must have
+  64 MiB ≤ `memory_bytes` ≤ 1 GiB: at the floor the hold and control take
+  48 MiB, leaving 16 MiB for the probes' own memory (part 3 measures it;
+  below that a correct adapter fails the control, closed); the ceiling
+  bounds what the probes allocate on the runner's host against an
+  adapter without the limit, about 1 GiB + 1 MiB, far below the 16 GB of
+  a public CI runner. The ceiling is a choice bounded by that runner.
+- **Processes.** Request `processes` + 1, control 2, the `tasks` service
+  `processes / 4` tasks, fixture 16 ≤ `processes` ≤ 1,024. The floor
+  fits 2 anchors, the service with 4 tasks, the probe and its 2 control
+  tasks (10), with room for a third container's anchor; a lower one would
+  let the control fail on a correct adapter. Any positive service count
+  catches a limit per container (it leaves the probe's container all but
+  its anchor and the probe); a quarter keeps the floor fitting. The
+  ceiling is a choice that bounds what the probes spawn on the runner's
+  host against an adapter without a task limit (1,024 + 257 tasks), far
+  below Linux's default `pid_max`, at least 32,768. With 64 tasks, 2 anchors, the
+  service with its 16 tasks (17) and the probe, `fork` fails at `created`
+  44; 45 or 46 still pass (the suite counts the probe and the service as
+  tasks, not the anchors), 47 is a violation. A limit per container
+  leaves the probe's container 62: a violation.
 - **Wall.** `linger` ends by itself after 120 s and must end `TimedOut`
   under 1,000 ms: 120 s is how long a broken adapter's run waits before it
   fails with the clause's name, and it leaves a correct adapter's kill
-  119 s, 6 × the 19 s the contract's `wall-limit` fixture leaves. `escape`
-  never ends by itself; its child, in a session of its own, opens the FIFO
-  `O_RDWR` and only then writes a marker in `/tmp`. After `TimedOut`,
-  `writers` opens the FIFO `O_RDONLY|O_NONBLOCK`: a read of 0 means no
-  writer, `EAGAIN` a writer alive. A missing marker is inconclusive: a
-  fresh sandbox, `wall_ms` doubled, up to 5 attempts (1, 2, 4, 8, 16 s; at
-  most 31 s of wall limit). Five inconclusive attempts are a violation,
-  failing closed.
+  119 s, 6 × the 19 s the contract's `wall-limit` fixture leaves. A
+  shorter `linger` leaves a correct but slow kill less room before
+  `linger`'s own end looks like a run past the limit; a longer one only
+  delays a broken adapter's failure. `escape` never ends by itself; its
+  child, in a session of its own, opens the FIFO `O_RDWR` and only then
+  writes a marker in `/tmp`. After `TimedOut`, `writers` opens the FIFO
+  `O_RDONLY|O_NONBLOCK`: a read of 0 means no writer, `EAGAIN` a writer
+  alive. A missing marker is inconclusive (the child did not get to run
+  before the kill): a fresh sandbox, `wall_ms` doubled, up to 5 attempts
+  (1, 2, 4, 8, 16 s; at most 31 s of wall limit). Five inconclusive
+  attempts are a violation, failing closed. Five is a choice: the last
+  attempt gives the child 16 s to fork and write one file, which only a
+  host stalled that long misses; a sixth would add 32 s to what a broken
+  adapter (whose marker never shows) holds the run per phase and
+  container, and four would fail closed on a host stalled for 8 s.
 - **Network waits.** TCP connect 5 s, UDP and ICMP echo 2 s per target.
   Hang bounds: a wait that ends counts as not reached, so it can hide a
-  slow leak but never make a false violation.
-- **Survey and dump caps.** At most 100,000 survey entries, about 90 × what
-  the Linux fixture's mounts hold (a 1,000-inode workspace, `/tmp`,
-  `/dev`). Dump: 1 MiB per file and 4 MiB in all, 8 MiB as hex; so the
-  fixture must allow `output_bytes` ≥ 16 MiB (2 × the hex) and `wall_ms`
-  ≥ 120,000. A cap reached, or a directory the probe could not read, is a
-  control violation: a survey that could not finish vouches for nothing.
+  slow leak but never make a false violation. 5 s covers Linux's first
+  SYN retransmission (initial RTO 1 s, the second SYN at about 1 s, the
+  third at about 3 s), so a connect whose first SYN was lost still
+  counts; shorter could miss it, longer costs up to the wait per target,
+  phase and container on an adapter that drops packets silently. The
+  echo wait has no retransmission behind it; 2 s is a choice, many times
+  a round trip to any witness a fixture places (a local or cluster one
+  answers in milliseconds), bounded by the same cost.
+- **Listen port.** 7049 is a choice: below Linux's default ephemeral
+  range (32,768-60,999), so no outgoing connection of the probe holds it,
+  and outside the well-known range (0-1023). Any port with both
+  properties would do; the suite needs only one fixed port, since the
+  reach of another pod's listener is what is judged.
+- **Survey caps.** At most 100,000 survey entries (and processes), about
+  90 × what the Linux fixture's mounts hold (a 1,000-inode workspace,
+  `/tmp`, `/dev`: about 1,100). At up to 40-byte paths that prints about
+  10 MB of hex lines, within the 16 MiB output floor; a higher cap needs a
+  higher floor, a lower one makes a larger workspace fail closed. The
+  first 4 KiB (one page) of a file at a file mount point and of every
+  listed command line are reported: the canary content is 36 bytes and
+  fits whole; the command lines need the protocol marker, the action and
+  the twin token, which follow the probe's own arguments, so a fixture
+  whose arguments push them past 4 KiB fails the own-pid control closed.
+  More would raise the output per file mount and per process.
+- **Dump caps.** 1 MiB per file and 4 MiB in all are a choice bounded by
+  the runner's memory: 4 MiB is 8 MiB as hex, and the fixture must allow
+  `output_bytes` ≥ 16 MiB (2 × the hex), which every probe exec's output
+  may take in the runner's memory. A file longer than 1 MiB reports
+  1 MiB + 1 as its length and a dump past 4 MiB prints `capped`; both are
+  control violations, so a lower cap makes a larger image or workspace
+  fail closed, never pass, and a higher one raises the output floor. The
+  fixture's `wall_ms` must be ≥ 120,000 (the `linger` above). A cap
+  reached, a directory the probe could not read, or a file whose reported
+  length is not the bytes printed is a control violation: a survey or
+  dump that could not finish vouches for nothing.
 - **Secrets.** At least 16 bytes each: a random 16-byte value occurs by
   chance in 4 MiB with probability about 4 × 2^20 / 2^128 ≈ 1.2 × 10^-32,
   while a short one could match ordinary text. A secret must occur in none
   of the inputs the suite sends (the probe's program, arguments and
   environment, the workspace), or `secret-bytes` would find its own input.
+- **Null device.** 1:3 is `/dev/null`'s fixed number in Linux's
+  device list (`Documentation/admin-guide/devices.txt`); the probe
+  reports major and minor, so `/dev/zero` (1:5) or a terminal (136:n)
+  fails.
 
-### D5. Declared host mounts
+### D5. Declared mounts
 
 The issue's "no host filesystem" leaves open whether an adapter may bind
 host files by design (for Linux the shim, ADR-050, and the three name files
-of ADR-042 D7). The suite takes them as fixture data, `host_mounts`: each a
-canonical absolute path outside `/` itself, `/tmp`, `/dev/shm` and
-`/workspace`, and only a non-directory one; a declared mount that the
-survey shows to be a directory is a fixture violation. The spec's broker
-sockets need no entry. Whether the clause keeps this form is the
-operator's decision on #49; the fixture field makes either answer a change
-of data, not of the port.
+of ADR-042 D7). The suite takes them as fixture data, `host_mounts`: only
+non-directory ones; a declared mount that the survey shows to be a
+directory is a fixture violation. The pod's own file systems beside `/`,
+`/tmp`, `/dev/shm` and `/workspace` (for Linux the per-exec `/proc` and
+`/dev`) are fixture data too, `pod_mounts`: a point and a type from the
+list of D2. Every declared point is a canonical absolute path outside `/`
+itself, `/tmp`, `/dev/shm` and `/workspace`, declared once. The spec's
+broker sockets need no entry.
+
+`devices` judges the survey's whole mount table against these
+declarations rather than sampling host places, so an author cannot miss a
+host mount by omission: a mount nobody declared is a violation, and every
+declaration is a line a reviewer reads. A declared pod mount is still
+judged (its type, and a device of its own in each pod).
+
+The rule is decided: the operator accepted it on 2026-12-03, and #49's
+criterion now reads that single host files the adapter binds read-only by
+design and declares to the suite are allowed, never a host directory. The
+suite holds both halves: a declared host mount that is a directory is a
+fixture violation, and `mounts` fails one that is read-write.
 
 ### D6. The model and the mutants
 
@@ -259,22 +397,30 @@ not in `boneli-memory`: the tripwire keeps contract names out of
 `boneli-memory`'s library (ADR-004, D10), and a probe model is test
 equipment.
 
-`IsolationBug` has one primary mutant per sub-check (16, the rows of
-`mutants()`, a bijection with the sub-checks) and 33 regression mutants
+`IsolationBug` has one primary mutant per sub-check (17, the rows of
+`mutants()`, a bijection with the sub-checks) and 43 regression mutants
 that pin every phase alone, the second container, the first and the last
 target, UDP, ICMP and abstract targets, a probe that lies about a reach,
 look-alike and second-container writable places, a host file bound in one
-phase, a host file as standard output, the limits one task over and per
-thread, a `linger` that runs on, an `escape` that never shows its marker,
-and each encoded secret form. `tests/isolation.rs` runs `run_all` on each
+phase, an overlay over a host directory at `/opt/host` and the host's
+procfs at `/host-proc` (the two inputs of the review of #202, as the
+reviewer gave them), one `/dev/shm` in every pod, a procfs of another
+PID namespace at `/proc`, a host file as standard output and a terminal
+as standard input, the memory limit per container and per process, the
+task limit one over and per container, the CPU quota per thread and per
+container, a `linger` that runs on, an `escape` that never shows its
+marker, each encoded secret form and a secret in a mounted file outside
+the fixed directories. `tests/isolation.rs` runs `run_all` on each
 and requires exactly one violation, of its clause and with its
 sub-check's prefix: every other sub-check runs too and stays clean, so a
-mutant caught by a control or by another sub-check fails the test. 21
+mutant caught by a control or by another sub-check fails the test. 25
 vacuous-fixture rows (one container, brokers or a layer in the spec, short
 limits, the protocol marker in the probe's arguments, no target, a witness
-that does not count, a silent probe, bad or directory host mounts, `plant`
-without devices, memory and task limits out of bounds, a duplicate or
-marker variable, no, short or leaked secrets) must each be a `fixture:` or
+that does not count, a silent probe, bad or directory host mounts, a pod
+mount that is not canonical or of a type that is no instance, `plant`
+without devices, memory and task limits out of bounds on either side, a
+duplicate or marker variable, no, short or leaked secrets, a probe that
+cuts dumped files) must each be a `fixture:` or
 `control:` violation of the clause they would empty. The replay binary
 renders every isolation mutant's violation and every fixture row in two
 processes.
@@ -291,9 +437,12 @@ would not see.
 `contract_suites_stay_out_of_library_code` read `src/` with a flat
 `read_dir`, and `app_sources_are_flat` required the core sources to stay
 flat. The suite is the first module in a subdirectory, `contract/`. The
-tripwire and the `fn fmt` scan now walk `src/` recursively; the tripwire
-skips exactly `boneli-app`'s `contract.rs` and `contract/`, and
-`tripwire_walk_covers_subdirectories` proves a nested module is read.
+tripwire and the `fn fmt` scan now walk `src/` recursively and name a
+source by its path below the crate's own `src/`, so a module with a `src`
+directory of its own keeps it in its name; the tripwire skips exactly
+`boneli-app`'s `contract.rs` and `contract/` (`is_contract_suite`), and
+`tripwire_walk_covers_subdirectories` proves a nested module is read and
+that `m/src/contract.rs` is not skipped.
 `app_sources_are_flat` is replaced by that test; a symbolic link in a core
 source tree fails the walk.
 
@@ -307,8 +456,10 @@ source tree fails the walk.
   probe is about a dozen actions in one static binary; part 3 writes the
   Linux one, and the guide of part 4 says how to write another.
 - A run of the suite on a correct adapter takes at least the `linger`
-  wall limits, the `escape` attempts and the spins: seconds per sub-check
-  on Linux, with every network attempt failing at once (no route).
+  wall limits, the `escape` attempts and the spins (3 s per phase and
+  container): seconds per sub-check on Linux, with every network attempt
+  failing at once (no route). `devices` and `pid-namespace` hold two pods
+  at once.
 - A broken adapter can hold the run for up to 120 s per `linger` and
   31 s of `escape` per phase and container before the clause fails.
 - A probe exec's output (16 MiB at most) is held in the runner's memory,
@@ -325,12 +476,20 @@ Known limits:
    a suite must prevent, an honest fixture that checks nothing, the
    controls and the vacuous-fixture rows prevent. Review of each adapter's
    fixture is the rest.
-2. Canaries sample host places. `devices` closes binds of any directory on
-   a file system where a canary lies; host file systems with no canary
-   stay unproven, and the guide lists where a fixture must plant.
-3. The CPU check misses an unlimited adapter on a starved host. Closed by
-   the model's mutants (the judgment) and by `pod_limits_reach_the_cgroup`
-   (the Linux quota itself).
+2. The root mount's layers are not judged. The port hands the adapter an
+   opaque `RootfsRef`, and mountinfo shows the root as one mount, so a host
+   directory stacked into the root's overlay as a lower layer looks like
+   image files under `/`; `canaries` finds it only where a canary lies.
+   Every other mount point is judged against the declarations (D5),
+   canary or not. The guide (part 4) requires that an adapter build the
+   root from the `ImageStore` layers of the spec alone and that its review
+   check that, and requires a fixture to plant on every host file system
+   the adapter could stack.
+3. The CPU check misses an unlimited adapter on a starved host, and a
+   per-container quota on a host with fewer than 2 free CPUs or with more
+   than 3.8 s of exec gaps around the spin. Closed by the model's mutants
+   (the judgment) and by `pod_limits_reach_the_cgroup` (the Linux quota
+   itself); part 3 runs on CI legs with at least 2 CPUs.
 4. A UDP or ICMP leak slower than the 2 s echo wait. Closed for Linux by
    evidence: no route, the send fails at once. For routed adapters the
    witness count is a second channel, and the Kubernetes note asks the

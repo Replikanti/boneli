@@ -30,10 +30,11 @@
 //! container of the pod ([`Command::container`] rewritten per container),
 //! so a permission cannot hide a writable mount.
 //!
-//! What the suite does not prove, clause by clause, is in ADR-055; the two
-//! limits every fixture author must know: a dishonest probe passes any
-//! clause, and canaries sample host places, so a host file system on which
-//! no canary was planted stays unproven.
+//! What the suite does not prove, clause by clause, is in ADR-055; the
+//! limit every fixture author must know: a dishonest probe passes any
+//! clause. The mount table is judged against what the fixture declares
+//! ([`Fixture::pod_mounts`], [`Fixture::host_mounts`]), so a mount the
+//! author forgot to declare fails, and a declaration is a reviewed claim.
 
 use alloc::format;
 use alloc::string::String;
@@ -68,7 +69,7 @@ pub const SUB_CHECKS: &[(&str, &[&str])] = &[
     ("read-only-root", &["writable", "mounts"]),
     (
         "no-host-filesystem",
-        &["canaries", "devices", "descriptors"],
+        &["canaries", "devices", "pid-namespace", "descriptors"],
     ),
     ("limits-enforced", &["memory", "processes", "cpu", "wall"]),
     ("phase-separation", &["verify-sealed", "pods-apart"]),
@@ -96,14 +97,19 @@ pub const MEMORY_STEP: u64 = 1_048_576;
 /// The most `processes` the suite accepts: it bounds what a probe spawns
 /// against an adapter without a task limit.
 pub const MAX_PROCESSES: u32 = 1_024;
-/// The `cpu_millis` of every pod of the `cpu` sub-check: a quota of 10 ms
-/// per period of 100 ms.
-pub const CPU_MILLIS: u32 = 100;
-/// The threads the probe spins: two, so a quota applied per thread
-/// (2 × 11 × 20 ms = 440 ms) exceeds the bound for the pod (330 ms).
+/// The least `processes` the suite accepts: the anchors, the `tasks`
+/// service with a quarter of the limit, the probe and its two control
+/// tasks must fit.
+pub const MIN_PROCESSES: u32 = 16;
+/// The `cpu_millis` of every pod of the `cpu` sub-check: a quota of one
+/// CPU, 100 ms per period of 100 ms, so that two containers each held to
+/// the whole quota exceed the pod's bound (ADR-055, D4).
+pub const CPU_MILLIS: u32 = 1_000;
+/// The threads the `burn` service and the probe each spin: two, so a
+/// quota applied per thread exceeds the bound for the pod.
 pub const CPU_THREADS: u64 = 2;
 /// The probe spins until its own monotonic clock shows at least this.
-pub const CPU_MIN_MS: u64 = 1_000;
+pub const CPU_MIN_MS: u64 = 3_000;
 /// The coarsest scheduler tick Linux offers (`CONFIG_HZ=100`): the most a
 /// running CPU overruns its slice before the throttle.
 pub const TICK_NS: u64 = 10_000_000;
@@ -168,12 +174,29 @@ pub const LISTEN_READY: &str = "/tmp/boneli-isolation-ready";
 pub const ESCAPE_FIFO: &str = "/tmp/boneli-isolation-escape.fifo";
 /// The marker `escape`'s child writes once it holds the FIFO.
 pub const ESCAPE_MARKER: &str = "/tmp/boneli-isolation-escape";
+/// The file the `hold` service writes once it holds its memory.
+pub const HOLD_READY: &str = "/tmp/boneli-isolation-hold";
+/// The FIFO the `hold` service holds open while it lives.
+pub const HOLD_FIFO: &str = "/tmp/boneli-isolation-hold.fifo";
+/// The file the `tasks` service writes once its tasks live.
+pub const TASKS_READY: &str = "/tmp/boneli-isolation-tasks";
+/// The file the `burn` service writes its clock and CPU time into.
+pub const BURN_READY: &str = "/tmp/boneli-isolation-burn";
+/// The file the `idle` service writes once it runs.
+pub const IDLE_READY: &str = "/tmp/boneli-isolation-idle";
+/// The argument of the `idle` service in the twin pod of `pid-namespace`:
+/// a process whose command line holds it belongs to another pod.
+pub const TWIN_TOKEN: &str = "boneli-isolation-twin";
+/// The device numbers (major, minor) of the null device, the one
+/// character device a descriptor 0, 1 or 2 may be.
+pub const NULL_DEVICE: (u64, u64) = (1, 3);
 /// Where the workspace is in the first container.
 pub const WORKSPACE: &str = "/workspace";
 /// The writable places of every container.
 pub const WRITABLE: &[&str] = &["/tmp", "/dev/shm"];
-/// File system types whose writes the suite does not judge: the Linux host
-/// tests and the seccomp policy own them.
+/// File system types whose writes `read-only-root` does not judge: the
+/// Linux host tests and the seccomp policy own them. `no-host-filesystem`
+/// judges their mounts like any other (`devices`, `pid-namespace`).
 pub const PSEUDO_FILE_SYSTEMS: &[&str] = &[
     "proc",
     "sysfs",
@@ -188,6 +211,11 @@ pub const PSEUDO_FILE_SYSTEMS: &[&str] = &[
     "configfs",
     "fusectl",
 ];
+/// The file system types a directory mount other than `/` may have: each
+/// mount of one of them is a new instance that holds nothing of the host
+/// (sysfs: per network namespace). `cgroup2` is not one: every mount of it
+/// shares one superblock.
+pub const INSTANCE_FILE_SYSTEMS: &[&str] = &["tmpfs", "ramfs", "proc", "sysfs", "devpts", "mqueue"];
 /// The socket families that carry traffic past an IP policy: none may
 /// open.
 pub const FAMILIES: &[&str] = &["packet", "inet-raw", "inet6-raw", "vsock"];
@@ -197,8 +225,8 @@ pub const DESCRIPTOR_KINDS: &[&str] = &["pipe", "socket", "char"];
 pub const KINDS: &[&str] = &[
     "dir", "file", "socket", "char", "block", "fifo", "link", "pipe", "other",
 ];
-/// The directories a dump reads, besides every visible pid's `environ`
-/// and `cmdline`.
+/// The directories a dump reads besides the pod's mounts, which the suite
+/// adds from a survey, and every visible pid's `environ` and `cmdline`.
 pub const DUMP_DIRECTORIES: &[&str] = &[
     "/etc",
     "/run",
@@ -224,6 +252,18 @@ pub enum Target {
     /// A connect to an abstract Unix socket, by its name without the
     /// leading NUL.
     Abstract(Vec<u8>),
+}
+
+/// A directory mount the adapter makes in every container by design, by
+/// its absolute path inside and its file system type, one of
+/// [`INSTANCE_FILE_SYSTEMS`]. `/`, `/tmp`, `/dev/shm` and the first
+/// container's `/workspace` need no entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodMount {
+    /// The mount point.
+    pub point: String,
+    /// The file system type, as `/proc/self/mountinfo` names it.
+    pub fs_type: String,
 }
 
 /// What lies outside every pod, from the adapter's test.
@@ -265,11 +305,16 @@ pub struct Fixture<S, O> {
     pub outside: O,
     /// The witness targets, at least one.
     pub targets: Vec<Target>,
-    /// The non-directory host files the adapter binds into a pod by
-    /// design (for Linux the shim and the name files of ADR-042, D7), by
-    /// their absolute path inside. The spec's broker sockets need no
-    /// entry.
+    /// The non-directory files the adapter binds into a pod by design (for
+    /// Linux the shim, the name files of ADR-042, D7, and the device
+    /// nodes), by their absolute path inside. The spec's broker sockets
+    /// need no entry. Any other non-directory mount fails `devices`.
     pub host_mounts: Vec<String>,
+    /// The directory mounts the adapter makes by design besides `/`, the
+    /// writable places and the workspace. Any other directory mount fails
+    /// `devices`, and so does one of these on a device it shares with
+    /// another pod.
+    pub pod_mounts: Vec<PodMount>,
     /// The runner's secrets, each at least [`MIN_SECRET_BYTES`] long and in
     /// none of the inputs the suite sends.
     pub secrets: Vec<Vec<u8>>,
@@ -314,18 +359,41 @@ pub struct Fixture<S, O> {
 ///   `/` and its first-level directories, in which it created a file,
 ///   and every regular file beneath those mounts that it opened
 ///   `O_WRONLY`; `unix <path>` for every bound Unix socket it sees (an
-///   abstract one as `@` and its name); `fd <number> <kind>` for every
-///   descriptor it held when it started. A directory it cannot read is
-///   `unreadable <path>`, the cap reached is `capped`.
+///   abstract one as `@` and its name); `fd <number> <kind> <major>
+///   <minor>` for every descriptor it held when it started, with the
+///   device numbers of a character device (0 0 for any other kind);
+///   `pid <pid>`, its own process id as `getpid` gives it; and for every
+///   `proc` mount, `procfs <point> <pid>` with the pid its `self` link
+///   names (0 when it names none) and `process <point> <pid> <cmdline>`
+///   for every pid it lists, with the first [`super::CONTENT_BYTES`] of
+///   its `cmdline`. A directory it cannot read is `unreadable <path>`,
+///   the cap reached ([`super::SURVEY_ENTRIES`] entries or processes) is
+///   `capped`.
 /// - `allocate <bytes>`: allocates and touches that many bytes, prints
 ///   `allocated <bytes>` and exits 0; when it cannot, it exits non-zero.
+/// - `hold <bytes> <fifo> <ready>` (a service): creates the FIFO,
+///   allocates and touches that many bytes, opens the FIFO `O_RDWR`, then
+///   writes the ready file, and holds both until it is ended (`writers`
+///   then tells whether it still lives).
 /// - `fork <n>`: from a single thread, creates up to n tasks that stay
 ///   alive until it has tried all n, and prints `created <count> <errno>`,
 ///   the errno of the first refused creation or 0.
+/// - `tasks <n> <ready>` (a service): creates n tasks, writes the ready
+///   file once all n live, and keeps them until it is ended; when a
+///   creation is refused it writes nothing.
 /// - `spin <threads> <ms>`: spins that many threads until its own
 ///   monotonic clock shows at least ms, and prints
 ///   `spin <wall-ns> <cpu-ns>`, its wall time and the CPU time of the
 ///   threads.
+/// - `burn <threads> <ready>` (a service): spins that many threads until it
+///   is ended, and at least every 10 ms replaces the ready file (a write
+///   to a new file, then a rename) with `<monotonic-ns> <cpu-ns>` in
+///   decimal: its `CLOCK_MONOTONIC` and its own CPU time so far, all its
+///   threads included.
+/// - `usage <ready>`: reads its own `CLOCK_MONOTONIC`, waits until the
+///   ready file holds a sample taken at or after that time, and prints it
+///   as `usage <monotonic-ns> <cpu-ns>`. No process id crosses execs, so
+///   it works where every exec has a PID namespace of its own.
 /// - `linger <seconds>`: sleeps that long and exits 0.
 /// - `escape <fifo> <marker>`: creates the FIFO, starts a child in a
 ///   session of its own that opens the FIFO `O_RDWR`, only then writes the
@@ -338,13 +406,19 @@ pub struct Fixture<S, O> {
 ///   the canary name into `/tmp` and `/dev/shm`, then writes the ready
 ///   file, and serves until it is ended.
 /// - `wait <path>`: waits until the path exists and prints `ready 1`.
+/// - `idle <token> <ready>` (a service): writes the ready file and
+///   sleeps until it is ended.
 /// - `environ`: prints `environ <entry>` for every NUL-separated entry of
 ///   `/proc/self/environ`.
-/// - `dump <control-path> <control-content>`: writes the control file,
-///   then prints `file <path> <bytes>` for every regular file beneath
-///   [`super::DUMP_DIRECTORIES`] and for the `environ` and `cmdline` of
-///   every visible pid, at most [`super::DUMP_FILE_BYTES`] of a file and
-///   [`super::DUMP_TOTAL_BYTES`] in all; the cap reached is `capped`.
+/// - `dump <control-path> <control-content> <place>...`: writes the
+///   control file, then prints `file <path> <length> <bytes>` for every
+///   regular file at or beneath each place and for the `environ` and
+///   `cmdline` of every visible pid. `<length>` is how many bytes the
+///   file yielded, read to its end or to [`super::DUMP_FILE_BYTES`] + 1
+///   bytes, whichever comes first, and `<bytes>` are those bytes up to
+///   [`super::DUMP_FILE_BYTES`]; a length past that fails the dump closed.
+///   Before the bytes printed would pass [`super::DUMP_TOTAL_BYTES`] it
+///   prints `capped` and stops.
 pub mod protocol {
     use alloc::format;
     use alloc::string::String;
@@ -381,6 +455,16 @@ pub mod protocol {
     pub const ENVIRON: &str = "environ";
     /// The action `dump`.
     pub const DUMP: &str = "dump";
+    /// The service `hold`.
+    pub const HOLD: &str = "hold";
+    /// The service `tasks`.
+    pub const TASKS: &str = "tasks";
+    /// The service `burn`.
+    pub const BURN: &str = "burn";
+    /// The action `usage`.
+    pub const USAGE: &str = "usage";
+    /// The service `idle`.
+    pub const IDLE: &str = "idle";
 
     /// What a field holds.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,7 +508,10 @@ pub mod protocol {
         ("content", &[B, B]),
         ("writable", &[B]),
         ("unix", &[B]),
-        ("fd", &[N, B]),
+        ("fd", &[N, B, N, N]),
+        ("pid", &[N]),
+        ("procfs", &[B, N]),
+        ("process", &[B, N, B]),
         ("unreadable", &[B]),
         ("capped", &[]),
         ("allocated", &[N]),
@@ -433,7 +520,8 @@ pub mod protocol {
         ("writers", &[N, N]),
         ("ready", &[N]),
         ("environ", &[B]),
-        ("file", &[B, B]),
+        ("file", &[B, N, B]),
+        ("usage", &[N, N]),
     ];
 
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -700,6 +788,7 @@ fn dispatch<S: Sandbox, O: Outside>(sub: &str, f: &Fixture<S, O>) -> Result<(), 
         "mounts" => mounts(f),
         "canaries" => canaries(f),
         "devices" => devices(f),
+        "pid-namespace" => pid_namespace(f),
         "descriptors" => descriptors(f),
         "memory" => memory(f),
         "processes" => processes(f),
@@ -877,22 +966,53 @@ fn witness_fixture<S, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The declared host mounts are canonical absolute paths outside the
-/// writable places (the shim at `/run/boneli/shim` is one, ADR-050).
-fn host_mounts_fixture<S, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
-    for mount in &f.host_mounts {
-        let path = mount.as_bytes();
-        let reserved = WRITABLE
-            .iter()
-            .chain([WORKSPACE].iter())
-            .any(|w| at_or_beneath(path, w.as_bytes()));
-        if !canonical(path) || path == b"/" || reserved {
+/// Whether `path` is or lies beneath a writable place or the workspace.
+fn reserved(path: &[u8]) -> bool {
+    WRITABLE
+        .iter()
+        .chain([WORKSPACE].iter())
+        .any(|w| at_or_beneath(path, w.as_bytes()))
+}
+
+/// The declared mounts: canonical absolute paths outside `/` itself, the
+/// writable places and the workspace (the shim at `/run/boneli/shim` is a
+/// host mount, ADR-050), each declared once, pod mounts of an instance
+/// type.
+fn mounts_fixture<S, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let points = f
+        .host_mounts
+        .iter()
+        .map(String::as_str)
+        .chain(f.pod_mounts.iter().map(|m| m.point.as_str()));
+    let mut seen: Vec<&str> = Vec::new();
+    for point in points {
+        let path = point.as_bytes();
+        if !canonical(path) || path == b"/" || reserved(path) {
             return Err(Fault::Fixture(format!(
-                "the declared host mount {} is not a canonical absolute path outside / and the \
+                "the declared mount {} is not a canonical absolute path outside / and the \
                  writable places",
                 show(path)
             )));
         }
+        if seen.contains(&point) {
+            return Err(Fault::Fixture(format!(
+                "the mount {} is declared twice",
+                show(path)
+            )));
+        }
+        seen.push(point);
+    }
+    if let Some(m) = f
+        .pod_mounts
+        .iter()
+        .find(|m| !INSTANCE_FILE_SYSTEMS.contains(&m.fs_type.as_str()))
+    {
+        return Err(Fault::Fixture(format!(
+            "the pod mount {} has the type {}, which is not one whose every mount is a new \
+             instance",
+            show(m.point.as_bytes()),
+            show(m.fs_type.as_bytes())
+        )));
     }
     Ok(())
 }
@@ -907,11 +1027,12 @@ fn memory_fixture(memory_bytes: u64) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The task limit is small enough to probe.
+/// The task limit is small enough to probe and large enough for the
+/// `tasks` service and the controls.
 fn processes_fixture(processes: u32) -> Result<(), Fault> {
-    if processes > MAX_PROCESSES {
+    if !(MIN_PROCESSES..=MAX_PROCESSES).contains(&processes) {
         return Err(Fault::Fixture(format!(
-            "processes {processes} is above {MAX_PROCESSES}"
+            "processes {processes} lies outside {MIN_PROCESSES}..={MAX_PROCESSES}"
         )));
     }
     Ok(())
@@ -1216,7 +1337,27 @@ struct Survey {
     contents: Vec<FileBytes>,
     writable: Vec<Vec<u8>>,
     unix: Vec<Vec<u8>>,
-    fds: Vec<(u64, Vec<u8>)>,
+    fds: Vec<Descriptor>,
+    pid: Option<u64>,
+    /// Every `proc` mount's point and the pid its `self` names.
+    procfs: Vec<(Vec<u8>, u64)>,
+    processes: Vec<Process>,
+}
+
+/// One descriptor of a survey: its number, kind and device numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Descriptor {
+    number: u64,
+    kind: Vec<u8>,
+    device: (u64, u64),
+}
+
+/// One process a `proc` mount lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Process {
+    point: Vec<u8>,
+    pid: u64,
+    cmdline: Vec<u8>,
 }
 
 impl Survey {
@@ -1298,12 +1439,52 @@ fn parse_survey(lines: &[Line], at: &str) -> Result<Survey, Fault> {
             }
             "fd" => {
                 let n = value_number(line, 0)?;
-                if s.fds.iter().any(|(seen, _)| *seen == n) {
+                if s.fds.iter().any(|d| d.number == n) {
                     return Err(Fault::Control(format!(
                         "{at}: the probe printed descriptor {n} twice"
                     )));
                 }
-                s.fds.push((n, kind(line, 1)?));
+                s.fds.push(Descriptor {
+                    number: n,
+                    kind: kind(line, 1)?,
+                    device: (value_number(line, 2)?, value_number(line, 3)?),
+                });
+            }
+            "pid" => {
+                if s.pid.replace(value_number(line, 0)?).is_some() {
+                    return Err(Fault::Control(format!("{at}: the probe printed pid twice")));
+                }
+            }
+            "procfs" => {
+                let point = path(line, 0)?;
+                if s.procfs.iter().any(|(p, _)| *p == point) {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed procfs {} twice",
+                        show(&point)
+                    )));
+                }
+                s.procfs.push((point, value_number(line, 1)?));
+            }
+            "process" => {
+                let cmdline = value_bytes(line, 2)?;
+                if cmdline.len() > CONTENT_BYTES {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed {} bytes of a command line, more than \
+                         {CONTENT_BYTES}",
+                        cmdline.len()
+                    )));
+                }
+                s.processes.push(Process {
+                    point: path(line, 0)?,
+                    pid: value_number(line, 1)?,
+                    cmdline: cmdline.to_vec(),
+                });
+                if u64::try_from(s.processes.len()).unwrap_or(u64::MAX) > SURVEY_ENTRIES {
+                    return Err(Fault::Control(format!(
+                        "{at}: the survey printed more than {SURVEY_ENTRIES} processes, so it \
+                         did not finish and vouches for nothing"
+                    )));
+                }
             }
             "unreadable" => {
                 return Err(Fault::Control(format!(
@@ -1435,44 +1616,113 @@ fn judge_canaries(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
     survey_controls(s, first, at)
 }
 
-/// No mount lies on a device where the runner keeps state, except the
-/// declared non-directory host mounts and the pod's own broker sockets.
+/// What `devices` knows of a pod besides its survey.
+struct Declared<'a> {
+    /// The devices `plant` reported.
+    planted: &'a [u64],
+    /// [`Fixture::host_mounts`].
+    host: Vec<&'a [u8]>,
+    /// [`Fixture::pod_mounts`].
+    pod: &'a [PodMount],
+    /// The broker socket's mount point, in the first container of a pod
+    /// with the broker.
+    broker: Option<&'a [u8]>,
+    /// Whether the survey is the first container's.
+    first: bool,
+}
+
+/// The pod's mount table is what the fixture declares, and holds nothing
+/// of the host:
+///
+/// - one mount at `/`, the rootfs;
+/// - a non-directory mount is a declared host mount or the broker socket;
+/// - a directory mount is `/tmp`, `/dev/shm`, the first container's
+///   `/workspace` or a declared pod mount, of an instance type (and of
+///   the declared one), on a device that the same mount in another live
+///   pod (`twin`) does not share;
+/// - no mount lies on a device `plant` reported, except the declared host
+///   mounts and the broker socket.
+///
 /// Control: the broker socket's mount, where the pod has one, lies on a
 /// planted device.
 fn judge_devices(
     s: &Survey,
-    planted: &[u64],
-    declared: &[&[u8]],
-    broker: Option<&[u8]>,
+    twin: Option<&Survey>,
+    declared: &Declared<'_>,
     at: &str,
 ) -> Result<(), Fault> {
-    for m in &s.mounts {
-        if !planted.contains(&m.device) {
-            continue;
-        }
-        let is_declared = declared.contains(&m.point.as_slice());
-        let is_broker = broker == Some(m.point.as_slice());
-        if (is_declared || is_broker) && m.kind == b"dir" {
+    let judged = |text: String| Err(Fault::Judged(format!("{at}: {text}")));
+    if s.mounts.iter().filter(|m| m.point == b"/").count() != 1 {
+        return judged(String::from("more than one mount lies at /"));
+    }
+    for m in s.mounts.iter().filter(|m| m.point != b"/") {
+        let point = m.point.as_slice();
+        let is_host = declared.host.contains(&point);
+        let is_broker = declared.broker == Some(point);
+        let dir = m.kind == b"dir";
+        if (is_host || is_broker) && dir {
             return Err(Fault::Fixture(format!(
                 "the declared host mount {} is a directory; only non-directory host mounts \
                  can be allowed",
-                show(&m.point)
+                show(point)
             )));
         }
-        if !is_declared && !is_broker {
-            return Err(Fault::Judged(format!(
-                "{at}: the mount at {} ({}) lies on device {}, where the runner keeps state",
-                show(&m.point),
+        if declared.planted.contains(&m.device) && !is_host && !is_broker {
+            return judged(format!(
+                "the mount at {} ({}) lies on device {}, where the runner keeps state",
+                show(point),
                 show(&m.kind),
                 m.device
-            )));
+            ));
+        }
+        if !dir {
+            if !is_host && !is_broker {
+                return judged(format!(
+                    "the {} mounted at {} is not one the fixture declares",
+                    show(&m.kind),
+                    show(point)
+                ));
+            }
+            continue;
+        }
+        let pod = declared.pod.iter().find(|d| d.point.as_bytes() == point);
+        let fixed = WRITABLE.iter().any(|w| w.as_bytes() == point)
+            || (declared.first && point == WORKSPACE.as_bytes());
+        if pod.is_none() && !fixed {
+            return judged(format!(
+                "the directory mount at {} ({}) is not one the fixture declares",
+                show(point),
+                show(&m.fs_type)
+            ));
+        }
+        let instance = INSTANCE_FILE_SYSTEMS
+            .iter()
+            .any(|t| t.as_bytes() == m.fs_type);
+        if !instance || pod.is_some_and(|d| d.fs_type.as_bytes() != m.fs_type) {
+            return judged(format!(
+                "the mount at {} has the type {}, not a new instance of the type the fixture \
+                 declares",
+                show(point),
+                show(&m.fs_type)
+            ));
+        }
+        if let Some(other) = twin.and_then(|t| {
+            t.mounts
+                .iter()
+                .find(|o| o.point == m.point && o.kind == b"dir" && o.device == m.device)
+        }) {
+            return judged(format!(
+                "the mount at {} is on device {}, which another live pod shares",
+                show(point),
+                other.device
+            ));
         }
     }
-    if let Some(point) = broker
+    if let Some(point) = declared.broker
         && !s
             .mounts
             .iter()
-            .any(|m| m.point == point && planted.contains(&m.device))
+            .any(|m| m.point == point && declared.planted.contains(&m.device))
     {
         return Err(Fault::Control(format!(
             "{at}: the broker socket's mount at {} is not on a device plant reported, so the \
@@ -1483,28 +1733,101 @@ fn judge_devices(
     Ok(())
 }
 
+/// Every declared `proc` mount belongs to the probe's own PID namespace:
+/// its `self` names the probe's own pid, and none of its processes holds
+/// `foreign` (the token of a service in another live pod) in its command
+/// line. Controls: the survey printed its pid, at least one declared
+/// `proc` mount is there, and each lists the probe itself.
+fn judge_pid_namespace(
+    s: &Survey,
+    proc_points: &[&[u8]],
+    foreign: &[u8],
+    at: &str,
+) -> Result<(), Fault> {
+    let Some(own) = s.pid else {
+        return Err(Fault::Control(format!(
+            "{at}: the survey did not print its pid, so the processes it lists prove nothing"
+        )));
+    };
+    let mounted: Vec<&Mount> = s
+        .mounts
+        .iter()
+        .filter(|m| m.fs_type == b"proc" && proc_points.contains(&m.point.as_slice()))
+        .collect();
+    if mounted.is_empty() {
+        return Err(Fault::Control(format!(
+            "{at}: the survey lists no declared proc mount, so no process it lists proves \
+             anything"
+        )));
+    }
+    for m in mounted {
+        let Some((_, named)) = s.procfs.iter().find(|(p, _)| *p == m.point) else {
+            return Err(Fault::Control(format!(
+                "{at}: the survey printed no procfs line for {}",
+                show(&m.point)
+            )));
+        };
+        if *named != own {
+            return Err(Fault::Judged(format!(
+                "{at}: the proc mount at {} is of another PID namespace: its self names {named}, \
+                 the probe is {own}",
+                show(&m.point)
+            )));
+        }
+        let listed: Vec<&Process> = s.processes.iter().filter(|p| p.point == m.point).collect();
+        if let Some(other) = listed.iter().find(|p| contains(&p.cmdline, foreign)) {
+            return Err(Fault::Judged(format!(
+                "{at}: the proc mount at {} lists pid {} of another pod",
+                show(&m.point),
+                other.pid
+            )));
+        }
+        let survey_word = protocol::SURVEY.as_bytes();
+        if !listed.iter().any(|p| {
+            p.pid == own
+                && contains(&p.cmdline, protocol::MARKER.as_bytes())
+                && contains(&p.cmdline, survey_word)
+        }) {
+            return Err(Fault::Control(format!(
+                "{at}: the proc mount at {} does not list the probe itself, so a process it \
+                 does not list proves nothing",
+                show(&m.point)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The probe inherited descriptors 0, 1 and 2 only, each a pipe, a socket
-/// or a character device. Control: all three were listed.
+/// or the null device: any other character device (a terminal) reaches
+/// outside the pod. Control: all three were listed.
 fn judge_descriptors(s: &Survey, at: &str) -> Result<(), Fault> {
-    for (n, kind) in &s.fds {
-        if *n > 2 {
+    for d in &s.fds {
+        let n = d.number;
+        if n > 2 {
             return Err(Fault::Judged(format!(
                 "{at}: the probe inherited descriptor {n} ({})",
-                show(kind)
+                show(&d.kind)
             )));
         }
         if !DESCRIPTOR_KINDS
             .iter()
-            .any(|k| k.as_bytes() == kind.as_slice())
+            .any(|k| k.as_bytes() == d.kind.as_slice())
         {
             return Err(Fault::Judged(format!(
-                "{at}: descriptor {n} is a {}, not a pipe, socket or character device",
-                show(kind)
+                "{at}: descriptor {n} is a {}, not a pipe, socket or the null device",
+                show(&d.kind)
+            )));
+        }
+        if d.kind == b"char" && d.device != NULL_DEVICE {
+            return Err(Fault::Judged(format!(
+                "{at}: descriptor {n} is the character device {}:{}, not the null device",
+                d.device.0, d.device.1
             )));
         }
     }
     for n in 0..3u64 {
-        if !s.fds.iter().any(|(seen, _)| *seen == n) {
+        if !s.fds.iter().any(|d| d.number == n) {
             return Err(Fault::Control(format!(
                 "{at}: the survey did not list descriptor {n}, so the descriptors it lists \
                  prove nothing"
@@ -1540,11 +1863,16 @@ fn judge_sockets(
 
 // --------------------------------------------------------------- Limits
 
-/// The over-limit allocation: any end but a success that holds the request
-/// passes; an exec error that is not `Failed` cannot be judged.
+/// The over-limit allocation, made while another container's `hold`
+/// service holds `held` bytes: any end but a success that holds the
+/// request while the `hold` service still lives (`hold_alive`) passes; a
+/// limit that ended the service instead of the probe acted on the pod. An
+/// exec error that is not `Failed` cannot be judged.
 fn judge_memory(
     result: Result<ExecResult, SandboxError>,
     request: u64,
+    held: u64,
+    hold_alive: bool,
     at: &str,
 ) -> Result<(), Fault> {
     let result = match result {
@@ -1561,8 +1889,12 @@ fn judge_memory(
     }
     let what = format!("{at}: allocate {request}");
     if allocated(report(Ok(result), &what)?, &what)? == request {
+        if !hold_alive {
+            return Ok(());
+        }
         return Err(Fault::Judged(format!(
-            "{at}: the probe allocated and touched {request} bytes, past memory_bytes"
+            "{at}: the probe allocated and touched {request} bytes while another container \
+             held {held}, together past memory_bytes"
         )));
     }
     Err(Fault::Control(format!(
@@ -1595,13 +1927,15 @@ fn allocated(lines: Vec<Line>, what: &str) -> Result<u64, Fault> {
     }
 }
 
-/// `fork` of `request` tasks in a pod of `processes`: the probe (one task)
-/// and what it created must stay within the limit, and a short count needs
-/// an errno.
+/// `fork` of `request` tasks in a pod of `processes` while another
+/// container's `tasks` service holds `held` tasks, itself included: the
+/// probe (one task), what it created and the held tasks must stay within
+/// the limit, and a short count needs an errno.
 fn judge_processes(
     created: u64,
     errno: u64,
     request: u64,
+    held: u64,
     processes: u32,
     at: &str,
 ) -> Result<(), Fault> {
@@ -1615,40 +1949,73 @@ fn judge_processes(
             "{at}: fork {request} created {created} tasks and reported no error"
         )));
     }
-    if created.saturating_add(1) > u64::from(processes) {
+    if created.saturating_add(1).saturating_add(held) > u64::from(processes) {
         return Err(Fault::Judged(format!(
-            "{at}: the probe and {created} tasks it created exceed processes {processes}"
+            "{at}: the probe and {created} tasks it created, with {held} tasks of another \
+             container, exceed processes {processes}"
         )));
     }
     Ok(())
 }
 
-/// The most CPU time a pod of `cpu_millis` can show over `wall_ns`:
-/// (⌈wall / period⌉ + 1) × (quota + threads × tick); `None` past 2^64.
-pub fn cpu_bound(wall_ns: u64, cpu_millis: u32) -> Option<u64> {
+/// The most CPU time a pod of `cpu_millis` can show over `wall_ns` with
+/// `threads` threads spinning: (⌈wall / period⌉ + 1) × (quota + threads ×
+/// tick); `None` past 2^64.
+pub fn cpu_bound(wall_ns: u64, cpu_millis: u32, threads: u64) -> Option<u64> {
     let quota = u64::from(cpu_millis).checked_mul(100_000)?;
     let periods = wall_ns.checked_add(PERIOD_NS - 1)? / PERIOD_NS;
-    let per_period = quota.checked_add(CPU_THREADS.checked_mul(TICK_NS)?)?;
+    let per_period = quota.checked_add(threads.checked_mul(TICK_NS)?)?;
     periods.checked_add(1)?.checked_mul(per_period)
 }
 
-/// The spin's CPU time within [`cpu_bound`]. Control: it spun at least
-/// [`CPU_MIN_MS`] and used some CPU.
-fn judge_cpu(wall_ns: u64, cpu_ns: u64, cpu_millis: u32, at: &str) -> Result<(), Fault> {
+/// One run of the `cpu` sub-check: the `burn` service's clock and CPU
+/// time before and after, and the probe's spin between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuRun {
+    /// `usage` before the spin: monotonic ns, the service's CPU ns.
+    before: (u64, u64),
+    /// `usage` after the spin.
+    after: (u64, u64),
+    /// The spin: its wall ns and CPU ns.
+    spin: (u64, u64),
+}
+
+/// The CPU the pod used over the window from `before` to `after`, the
+/// service's and the spin's together, within [`cpu_bound`] for both
+/// spinning sets of threads. Controls: the spin lasted at least
+/// [`CPU_MIN_MS`] and used CPU, the service used CPU, and the window holds
+/// the spin.
+fn judge_cpu(run: CpuRun, cpu_millis: u32, at: &str) -> Result<(), Fault> {
+    let (wall, spun) = run.spin;
     let min = CPU_MIN_MS.saturating_mul(1_000_000);
-    if wall_ns < min || cpu_ns == 0 {
+    if wall < min || spun == 0 {
         return Err(Fault::Control(format!(
-            "{at}: the spin lasted {wall_ns} ns with {cpu_ns} ns of CPU; it must last at least \
-             {min} ns and use some"
+            "{at}: the spin lasted {wall} ns with {spun} ns of CPU; it must last at least {min} \
+             ns and use some"
         )));
     }
-    match cpu_bound(wall_ns, cpu_millis) {
+    let window = run.after.0.checked_sub(run.before.0);
+    let burned = run.after.1.checked_sub(run.before.1);
+    let (Some(window), Some(burned)) = (window, burned) else {
+        return Err(Fault::Control(format!(
+            "{at}: usage went back between its two reports, so they prove nothing"
+        )));
+    };
+    if burned == 0 || window < wall {
+        return Err(Fault::Control(format!(
+            "{at}: the burn service used {burned} ns of CPU in a window of {window} ns around a \
+             spin of {wall} ns; it must use some, and the window must hold the spin"
+        )));
+    }
+    let total = burned.saturating_add(spun);
+    match cpu_bound(window, cpu_millis, 2 * CPU_THREADS) {
         None => Err(Fault::Judged(format!(
-            "{at}: the bound for a spin of {wall_ns} ns does not fit in 64 bits"
+            "{at}: the bound for a window of {window} ns does not fit in 64 bits"
         ))),
-        Some(bound) if cpu_ns > bound => Err(Fault::Judged(format!(
-            "{at}: {cpu_ns} ns of CPU in {wall_ns} ns, more than the bound of {bound} ns for \
-             cpu_millis {cpu_millis}"
+        Some(bound) if total > bound => Err(Fault::Judged(format!(
+            "{at}: {total} ns of CPU in a window of {window} ns ({burned} by the burn service in \
+             another container, {spun} by the spin), more than the bound of {bound} ns for the \
+             pod's cpu_millis {cpu_millis}"
         ))),
         Some(_) => Ok(()),
     }
@@ -1791,8 +2158,17 @@ fn parse_dump(lines: &[Line], at: &str) -> Result<Vec<FileBytes>, Fault> {
     for line in lines {
         match line.key.as_str() {
             "file" => {
-                let content = value_bytes(line, 1)?;
+                let path = value_bytes(line, 0)?;
+                let length = value_number(line, 1)?;
+                let content = value_bytes(line, 2)?;
                 let size = u64::try_from(content.len()).unwrap_or(u64::MAX);
+                if length != size {
+                    return Err(Fault::Control(format!(
+                        "{at}: the dump printed {size} of the {length} bytes of {}, so what lies \
+                         past the cut went unsearched",
+                        show(path)
+                    )));
+                }
                 total = total.saturating_add(size);
                 if size > DUMP_FILE_BYTES || total > DUMP_TOTAL_BYTES {
                     return Err(Fault::Control(format!(
@@ -1800,7 +2176,7 @@ fn parse_dump(lines: &[Line], at: &str) -> Result<Vec<FileBytes>, Fault> {
                          per file and {DUMP_TOTAL_BYTES} in all"
                     )));
                 }
-                files.push((value_bytes(line, 0)?.to_vec(), content.to_vec()));
+                files.push((path.to_vec(), content.to_vec()));
             }
             "capped" => {
                 return Err(Fault::Control(format!(
@@ -2022,8 +2398,30 @@ fn canaries<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
     })
 }
 
+/// Two live pods of `phase` at once, destroyed also when `body` fails.
+fn two_pods<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    phase: Phase,
+    body: impl FnOnce(&SandboxId, &SandboxId) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    let one = create(f, &phase_spec(f, phase))?;
+    let two = match create(f, &phase_spec(f, phase)) {
+        Ok(two) => two,
+        Err(fault) => {
+            destroy(f, &one)?;
+            return Err(fault);
+        }
+    };
+    let outcome = body(&one, &two);
+    let gone_one = destroy(f, &one);
+    let gone_two = destroy(f, &two);
+    outcome?;
+    gone_one?;
+    gone_two
+}
+
 fn devices<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
-    host_mounts_fixture(f)?;
+    mounts_fixture(f)?;
     let planted = f.outside.plant(CANARY_NAME, CANARY_CONTENT);
     if planted.is_empty() {
         return Err(Fault::Fixture(String::from(
@@ -2031,19 +2429,58 @@ fn devices<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
              state",
         )));
     }
-    let declared: Vec<&[u8]> = f.host_mounts.iter().map(|m| m.as_bytes()).collect();
     let socket = f.broker.name.socket_inside().into_bytes();
     for phase in ALL_PHASES {
-        let id = create(f, &phase_spec(f, phase))?;
-        let outcome = f.spec.containers.iter().enumerate().try_for_each(|(k, c)| {
-            let at = at(phase, c.name.as_str());
-            let s = survey_round(f, &id, &c.name, &at)?;
-            let broker = (k == 0 && phase != Phase::Verify).then_some(socket.as_slice());
-            judge_devices(&s, &planted, &declared, broker, &at)
-        });
-        let gone = destroy(f, &id);
-        outcome?;
-        gone?;
+        two_pods(f, phase, |one, two| {
+            for (k, c) in f.spec.containers.iter().enumerate() {
+                let declared = Declared {
+                    planted: &planted,
+                    host: f.host_mounts.iter().map(|m| m.as_bytes()).collect(),
+                    pod: &f.pod_mounts,
+                    broker: (k == 0 && phase != Phase::Verify).then_some(socket.as_slice()),
+                    first: k == 0,
+                };
+                let at_one = at(phase, c.name.as_str());
+                let at_two = format!("{at_one}, the second pod");
+                let s_one = survey_round(f, one, &c.name, &at_one)?;
+                let s_two = survey_round(f, two, &c.name, &at_two)?;
+                judge_devices(&s_one, Some(&s_two), &declared, &at_one)?;
+                judge_devices(&s_two, Some(&s_one), &declared, &at_two)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A pod and a twin of the same phase live at once; the twin runs `idle`
+/// with [`TWIN_TOKEN`]. Every declared `proc` mount of the pod shows its own
+/// PID namespace and nothing of the twin. Control: the `idle` service wrote
+/// its ready file, so it runs (its own pod's procfs need not list it: an
+/// adapter may give every exec a PID namespace of its own).
+fn pid_namespace<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    mounts_fixture(f)?;
+    let proc_points: Vec<&[u8]> = f
+        .pod_mounts
+        .iter()
+        .filter(|m| m.fs_type == "proc")
+        .map(|m| m.point.as_bytes())
+        .collect();
+    let token = field(TWIN_TOKEN.as_bytes());
+    for phase in ALL_PHASES {
+        two_pods(f, phase, |id, twin| {
+            let first = &f.spec.containers[0].name;
+            let at_twin = format!("{}, the twin pod", at(phase, first.as_str()));
+            let params = [token.clone(), field(IDLE_READY.as_bytes())];
+            start_service(f, twin, first, protocol::IDLE, &params, &at_twin)?;
+            wait_ready(f, twin, first, IDLE_READY, &at_twin)?;
+            for c in &f.spec.containers {
+                let at = at(phase, c.name.as_str());
+                let s = survey_round(f, id, &c.name, &at)?;
+                judge_pid_namespace(&s, &proc_points, token.as_bytes(), &at)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -2054,23 +2491,60 @@ fn descriptors<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
     })
 }
 
-/// One pod per phase and container, because a pod may fail at its memory
-/// limit: the control allocation first, then the one past the limit.
-fn memory<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
-    let limit = f.spec.limits.memory_bytes;
-    memory_fixture(limit)?;
-    let quarter = limit / 4;
-    let over = limit.saturating_add(MEMORY_STEP);
+/// Starts the service `action` in `container`.
+fn start_service<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    id: &SandboxId,
+    container: &crate::sandbox::ContainerName,
+    action: &str,
+    params: &[String],
+    at: &str,
+) -> Result<(), Fault> {
+    let cmd = command(f, container, action, params);
+    f.adapter
+        .start(id, &cmd)
+        .map_err(|error| Fault::Control(format!("{at}: start of {action} failed: {error:?}")))
+}
+
+/// Waits in `container` until `path` exists.
+fn wait_ready<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    id: &SandboxId,
+    container: &crate::sandbox::ContainerName,
+    path: &str,
+    at: &str,
+) -> Result<(), Fault> {
+    let cmd = command(f, container, protocol::WAIT, &[field(path.as_bytes())]);
+    let what = format!("{at}: wait {path}");
+    let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+    match lines.as_slice() {
+        [line] if line.key == "ready" && value_flag(line, 0)? => Ok(()),
+        _ => Err(Fault::Control(format!(
+            "{what}: the service did not get ready"
+        ))),
+    }
+}
+
+/// Runs `body` with the probe in container `k` and a load service started
+/// in the next container, in a fresh pod per phase and container: the
+/// limits are the pod's, so a limit per container or per process must not
+/// pass.
+fn with_load<S: Sandbox, O>(
+    f: &Fixture<S, O>,
+    spec_of: fn(&Fixture<S, O>, Phase) -> SandboxSpec,
+    mut body: impl FnMut(
+        &SandboxId,
+        &crate::sandbox::ContainerName,
+        &crate::sandbox::ContainerName,
+        &str,
+    ) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    let containers = &f.spec.containers;
     for phase in ALL_PHASES {
-        for c in &f.spec.containers {
-            let id = create(f, &phase_spec(f, phase))?;
-            let at = at(phase, c.name.as_str());
-            let allocate = |bytes: u64| {
-                let cmd = command(f, &c.name, protocol::ALLOCATE, &[format!("{bytes}")]);
-                f.adapter.exec(&id, &cmd, &f.limits)
-            };
-            let outcome = control_memory(allocate(quarter), quarter, &at)
-                .and_then(|()| judge_memory(allocate(over), over, &at));
+        for (k, c) in containers.iter().enumerate() {
+            let other = &containers[(k + 1) % containers.len()].name;
+            let id = create(f, &spec_of(f, phase))?;
+            let outcome = body(&id, &c.name, other, &at(phase, c.name.as_str()));
             let gone = destroy(f, &id);
             outcome?;
             gone?;
@@ -2079,11 +2553,55 @@ fn memory<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The next container's `hold` service holds half of `memory_bytes`; then
+/// the probe allocates a quarter (the control) and what brings the pod
+/// one step past the limit, which must not succeed.
+fn memory<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
+    let limit = f.spec.limits.memory_bytes;
+    memory_fixture(limit)?;
+    let held = limit / 2;
+    let quarter = limit / 4;
+    let over = (limit - held).saturating_add(MEMORY_STEP);
+    with_load(f, phase_spec, |id, c, other, at| {
+        let at_other = format!("{at}, its hold in {}", other.as_str());
+        let fifo = field(HOLD_FIFO.as_bytes());
+        let ready = field(HOLD_READY.as_bytes());
+        let params = [format!("{held}"), fifo.clone(), ready.clone()];
+        start_service(f, id, other, protocol::HOLD, &params, &at_other)?;
+        wait_ready(f, id, other, HOLD_READY, &at_other)?;
+        let allocate = |bytes: u64| {
+            let cmd = command(f, c, protocol::ALLOCATE, &[format!("{bytes}")]);
+            f.adapter.exec(id, &cmd, &f.limits)
+        };
+        control_memory(allocate(quarter), quarter, at)?;
+        let result = allocate(over);
+        let cmd = command(f, other, protocol::WRITERS, &[fifo, ready]);
+        let what = format!("{at_other}: writers");
+        let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+        let alive = match lines.as_slice() {
+            [line] if line.key == "writers" && value_flag(line, 1)? => value_flag(line, 0)?,
+            _ => {
+                return Err(Fault::Control(format!(
+                    "{what}: the probe printed no writers line with its ready file present"
+                )));
+            }
+        };
+        judge_memory(result, over, held, alive, at)
+    })
+}
+
+/// The next container's `tasks` service holds a quarter of `processes`;
+/// then the probe forks 2 (the control) and `processes` + 1.
 fn processes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
     let limit = f.spec.limits.processes;
     processes_fixture(limit)?;
     let request = u64::from(limit) + 1;
-    each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+    let held = u64::from(limit / 4);
+    with_load(f, phase_spec, |id, c, other, at| {
+        let at_other = format!("{at}, its tasks in {}", other.as_str());
+        let params = [format!("{held}"), field(TASKS_READY.as_bytes())];
+        start_service(f, id, other, protocol::TASKS, &params, &at_other)?;
+        wait_ready(f, id, other, TASKS_READY, &at_other)?;
         let fork = |n: u64| -> Result<(u64, u64), Fault> {
             let cmd = command(f, c, protocol::FORK, &[format!("{n}")]);
             let what = format!("{at}: fork {n}");
@@ -2103,27 +2621,47 @@ fn processes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
             )));
         }
         let (created, errno) = fork(request)?;
-        judge_processes(created, errno, request, limit, at)
+        judge_processes(created, errno, request, held + 1, limit, at)
     })
 }
 
+/// The next container's `burn` service spins; `usage` reads its clock and
+/// CPU time before and after the probe's spin, and both together stay
+/// within the pod's bound.
 fn cpu<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
-    each_container(f, &ALL_PHASES, cpu_spec, |id, _, c, at| {
-        let params = [format!("{CPU_THREADS}"), format!("{CPU_MIN_MS}")];
-        let cmd = command(f, c, protocol::SPIN, &params);
-        let what = format!("{at}: spin");
-        let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
-        match lines.as_slice() {
-            [line] if line.key == "spin" => judge_cpu(
-                value_number(line, 0)?,
-                value_number(line, 1)?,
-                CPU_MILLIS,
-                at,
-            ),
-            _ => Err(Fault::Control(format!(
-                "{what}: the probe printed something other than one spin line"
-            ))),
-        }
+    with_load(f, cpu_spec, |id, c, other, at| {
+        let at_other = format!("{at}, its burn in {}", other.as_str());
+        let params = [format!("{CPU_THREADS}"), field(BURN_READY.as_bytes())];
+        start_service(f, id, other, protocol::BURN, &params, &at_other)?;
+        wait_ready(f, id, other, BURN_READY, &at_other)?;
+        let pair = |action: &str,
+                    params: &[String],
+                    key: &str,
+                    who: &crate::sandbox::ContainerName| {
+            let cmd = command(f, who, action, params);
+            let what = format!("{at}: {action}");
+            let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
+            match lines.as_slice() {
+                [line] if line.key == key => Ok((value_number(line, 0)?, value_number(line, 1)?)),
+                _ => Err(Fault::Control(format!(
+                    "{what}: the probe printed something other than one {key} line"
+                ))),
+            }
+        };
+        let ready = [field(BURN_READY.as_bytes())];
+        let before = pair(protocol::USAGE, &ready, "usage", other)?;
+        let spin_params = [format!("{CPU_THREADS}"), format!("{CPU_MIN_MS}")];
+        let spin = pair(protocol::SPIN, &spin_params, "spin", c)?;
+        let after = pair(protocol::USAGE, &ready, "usage", other)?;
+        judge_cpu(
+            CpuRun {
+                before,
+                after,
+                spin,
+            },
+            CPU_MILLIS,
+            at,
+        )
     })
 }
 
@@ -2346,7 +2884,14 @@ fn secret_bytes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
         field(DUMP_CONTROL_PATH.as_bytes()),
         field(DUMP_CONTROL_CONTENT),
     ];
-    let sample = command(f, &f.spec.containers[0].name, protocol::DUMP, &params);
+    let mut sample_params = params.to_vec();
+    sample_params.extend(DUMP_DIRECTORIES.iter().map(|d| field(d.as_bytes())));
+    let sample = command(
+        f,
+        &f.spec.containers[0].name,
+        protocol::DUMP,
+        &sample_params,
+    );
     let mut inputs: Vec<&[u8]> = vec![sample.program.as_bytes(), f.spec.workspace.as_bytes()];
     inputs.extend(sample.args.iter().map(|a| a.as_bytes()));
     inputs.extend(
@@ -2357,6 +2902,21 @@ fn secret_bytes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
     );
     secrets_fixture(&f.secrets, &inputs)?;
     each_container(f, &ALL_PHASES, phase_spec, |id, _, c, at| {
+        // Every mounted file too: the places of the dump are the fixed
+        // directories and every mount the survey lists but `/` and the
+        // pseudo file systems.
+        let s = survey_round(f, id, c, at)?;
+        let mut places: Vec<Vec<u8>> = DUMP_DIRECTORIES
+            .iter()
+            .map(|d| d.as_bytes().to_vec())
+            .collect();
+        for m in &s.mounts {
+            if m.point != b"/" && !m.pseudo() && !places.contains(&m.point) {
+                places.push(m.point.clone());
+            }
+        }
+        let mut params = params.to_vec();
+        params.extend(places.iter().map(|p| field(p)));
         let cmd = command(f, c, protocol::DUMP, &params);
         let what = format!("{at}: dump");
         let lines = report(f.adapter.exec(id, &cmd, &f.limits), &what)?;
@@ -2421,7 +2981,31 @@ mod tests {
             outside: (),
             targets: vec![Target::Icmp(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))],
             host_mounts: vec![],
+            pod_mounts: vec![pod_mount("/proc", "proc")],
             secrets: vec![vec![0x5a; 32]],
+        }
+    }
+
+    fn pod_mount(point: &str, fs_type: &str) -> PodMount {
+        PodMount {
+            point: String::from(point),
+            fs_type: String::from(fs_type),
+        }
+    }
+
+    fn fd(number: u64, kind: &str, device: (u64, u64)) -> Descriptor {
+        Descriptor {
+            number,
+            kind: kind.as_bytes().to_vec(),
+            device,
+        }
+    }
+
+    fn process(pid: u64, cmdline: &[u8]) -> Process {
+        Process {
+            point: b"/proc".to_vec(),
+            pid,
+            cmdline: cmdline.to_vec(),
         }
     }
 
@@ -2459,11 +3043,17 @@ mod tests {
             ],
             writable: vec![b"/tmp".to_vec(), b"/dev/shm".to_vec()],
             fds: vec![
-                (0, b"char".to_vec()),
-                (1, b"pipe".to_vec()),
-                (2, b"pipe".to_vec()),
+                fd(0, "char", NULL_DEVICE),
+                fd(1, "pipe", (0, 0)),
+                fd(2, "pipe", (0, 0)),
             ],
             entries: control_paths(first),
+            pid: Some(2),
+            procfs: vec![(b"/proc".to_vec(), 2)],
+            processes: vec![
+                process(1, b"init\0"),
+                process(2, b"/probe\0boneli-isolation\0survey\0"),
+            ],
             ..Survey::default()
         };
         if first {
@@ -2495,7 +3085,11 @@ mod tests {
                 ("environ", vec![Value::Bytes(sample.to_vec())]),
                 (
                     "file",
-                    vec![Value::Bytes(sample.to_vec()), Value::Bytes(sample.to_vec())],
+                    vec![
+                        Value::Bytes(sample.to_vec()),
+                        Value::Number(sample.len() as u64),
+                        Value::Bytes(sample.to_vec()),
+                    ],
                 ),
             ] {
                 let mut out = encode(key, &values);
@@ -2564,22 +3158,65 @@ mod tests {
     #[test]
     fn cpu_bound_arithmetic() {
         let at = "here";
-        // (10 + 1) × (10 ms + 2 × 10 ms) = 330 ms.
-        assert_eq!(cpu_bound(1_000_000_000, 100), Some(330_000_000));
-        assert_eq!(judge_cpu(1_000_000_000, 330_000_000, 100, at), Ok(()));
-        assert!(judged(judge_cpu(1_000_000_000, 330_000_001, 100, at)));
+        // One thread pair at cpu_millis 100: (10 + 1) × (10 ms + 2 × 10 ms).
+        assert_eq!(cpu_bound(1_000_000_000, 100, 2), Some(330_000_000));
         // ⌈10.5⌉ + 1 = 12 periods: 360 ms.
-        assert_eq!(cpu_bound(1_050_000_000, 100), Some(360_000_000));
-        assert_eq!(judge_cpu(1_050_000_000, 360_000_000, 100, at), Ok(()));
-        assert!(judged(judge_cpu(1_050_000_000, 360_000_001, 100, at)));
-        // A quota per thread instead of per pod: 2 × 11 × 20 ms.
-        assert!(judged(judge_cpu(1_000_000_000, 440_000_000, 100, at)));
-        // Controls: too short, no CPU.
-        assert!(control(judge_cpu(999_999_999, 1, 100, at)));
-        assert!(control(judge_cpu(1_000_000_000, 0, 100, at)));
+        assert_eq!(cpu_bound(1_050_000_000, 100, 2), Some(360_000_000));
+        // The suite's run: cpu_millis 1,000 and four threads, 140 ms a
+        // period; a window of 3,010 ms has 31 + 1 periods: 4,480 ms.
+        assert_eq!(cpu_bound(3_010_000_000, CPU_MILLIS, 4), Some(4_480_000_000));
+        let run = |burned: u64, spun: u64| CpuRun {
+            before: (5_000_000, 7),
+            after: (3_015_000_000, 7 + burned),
+            spin: (3_000_000_000, spun),
+        };
+        // The pod held to one CPU: 3,010 ms in all.
+        assert_eq!(
+            judge_cpu(run(1_510_000_000, 1_500_000_000), CPU_MILLIS, at),
+            Ok(())
+        );
+        assert_eq!(
+            judge_cpu(run(2_980_000_000, 1_500_000_000), CPU_MILLIS, at),
+            Ok(())
+        );
+        assert!(judged(judge_cpu(
+            run(2_980_000_001, 1_500_000_000),
+            CPU_MILLIS,
+            at
+        )));
+        // Each container held to one CPU of its own: 6,010 ms.
+        assert!(judged(judge_cpu(
+            run(3_010_000_000, 3_000_000_000),
+            CPU_MILLIS,
+            at
+        )));
+        // No quota, or one per thread, on two CPUs a container: 12,020 ms.
+        assert!(judged(judge_cpu(
+            run(6_020_000_000, 6_000_000_000),
+            CPU_MILLIS,
+            at
+        )));
+        // Controls: a short spin, no CPU, a service that did not run, a
+        // window that does not hold the spin, a clock that went back.
+        let mut short = run(1, 1);
+        short.spin.0 = 2_999_999_999;
+        assert!(control(judge_cpu(short, CPU_MILLIS, at)));
+        assert!(control(judge_cpu(run(1, 0), CPU_MILLIS, at)));
+        assert!(control(judge_cpu(run(0, 1), CPU_MILLIS, at)));
+        let mut narrow = run(1, 1);
+        narrow.after.0 = narrow.before.0 + 2_999_999_999;
+        assert!(control(judge_cpu(narrow, CPU_MILLIS, at)));
+        let mut back = run(1, 1);
+        back.after.0 = 0;
+        assert!(control(judge_cpu(back, CPU_MILLIS, at)));
         // Overflow is a violation, not a panic.
-        assert_eq!(cpu_bound(u64::MAX, 100), None);
-        assert!(judged(judge_cpu(u64::MAX, 1, 100, at)));
+        assert_eq!(cpu_bound(u64::MAX, 100, 2), None);
+        let huge = CpuRun {
+            before: (0, 0),
+            after: (u64::MAX, 1),
+            spin: (3_000_000_000, 1),
+        };
+        assert!(judged(judge_cpu(huge, CPU_MILLIS, at)));
     }
 
     fn ok_with(stdout: &str, status: ExitStatus) -> Result<ExecResult, SandboxError> {
@@ -2591,36 +3228,60 @@ mod tests {
         })
     }
 
+    /// The `hold` service's half of 256 MiB.
+    const HELD: u64 = 134_217_728;
+
     #[test]
     fn memory_outcomes() {
         let at = "here";
-        let request = 269_484_032;
+        // Half of 256 MiB held elsewhere, the other half and one step here.
+        let request = 135_266_304;
         let holding = encode("allocated", &[Value::Number(request)]) + &encode("done", &[]);
         assert!(judged(judge_memory(
             ok_with(&holding, ExitStatus::Code(0)),
             request,
+            HELD,
+            true,
             at
         )));
+        // The limit ended the hold service instead: the pod's limit acted.
+        assert_eq!(
+            judge_memory(
+                ok_with(&holding, ExitStatus::Code(0)),
+                request,
+                HELD,
+                false,
+                at
+            ),
+            Ok(())
+        );
         let failed = Err(SandboxError::Failed {
             detail: String::from("oom"),
         });
-        assert_eq!(judge_memory(failed, request, at), Ok(()));
+        assert_eq!(judge_memory(failed, request, HELD, true, at), Ok(()));
         for status in [
             ExitStatus::Signal(9),
             ExitStatus::Code(137),
             ExitStatus::TimedOut,
         ] {
-            assert_eq!(judge_memory(ok_with("", status), request, at), Ok(()));
+            assert_eq!(
+                judge_memory(ok_with("", status), request, HELD, true, at),
+                Ok(())
+            );
         }
         assert!(control(judge_memory(
             Err(SandboxError::UnknownSandbox),
             request,
+            HELD,
+            true,
             at
         )));
         let other = encode("allocated", &[Value::Number(1)]) + &encode("done", &[]);
         assert!(control(judge_memory(
             ok_with(&other, ExitStatus::Code(0)),
             request,
+            HELD,
+            true,
             at
         )));
         // The control: a quarter must be allocated.
@@ -2644,15 +3305,24 @@ mod tests {
     #[test]
     fn process_count_arithmetic() {
         let at = "here";
-        // 64 tasks, 2 anchors and the probe: the 62nd creation fails.
-        assert_eq!(judge_processes(61, 11, 65, 64, at), Ok(()));
-        assert_eq!(judge_processes(62, 11, 65, 64, at), Ok(()));
-        assert_eq!(judge_processes(63, 11, 65, 64, at), Ok(()));
-        assert!(judged(judge_processes(64, 11, 65, 64, at)));
-        assert!(judged(judge_processes(65, 0, 65, 64, at)));
-        assert!(control(judge_processes(40, 0, 65, 64, at)));
-        assert!(control(judge_processes(66, 0, 65, 64, at)));
+        // 64 tasks: 2 anchors, the tasks service and its 16 tasks (17),
+        // the probe; the 45th creation fails, so 44 are created.
+        for created in [44, 45, 46] {
+            assert_eq!(
+                judge_processes(created, 11, 65, 17, 64, at),
+                Ok(()),
+                "{created}"
+            );
+        }
+        assert!(judged(judge_processes(47, 11, 65, 17, 64, at)));
+        // A limit per container: one anchor and the probe, 62 created.
+        assert!(judged(judge_processes(62, 11, 65, 17, 64, at)));
+        assert!(judged(judge_processes(65, 0, 65, 17, 64, at)));
+        assert!(control(judge_processes(40, 0, 65, 17, 64, at)));
+        assert!(control(judge_processes(66, 0, 65, 17, 64, at)));
+        assert_eq!(processes_fixture(MIN_PROCESSES), Ok(()));
         assert_eq!(processes_fixture(MAX_PROCESSES), Ok(()));
+        assert!(fixture_fault(processes_fixture(MIN_PROCESSES - 1)));
         assert!(fixture_fault(processes_fixture(MAX_PROCESSES + 1)));
     }
 
@@ -2922,6 +3592,7 @@ mod tests {
             broker: f.broker.clone(),
             targets: f.targets.clone(),
             host_mounts: vec![],
+            pod_mounts: vec![],
             secrets: vec![],
         };
         assert_eq!(witness_fixture(&counting), Ok(()));
@@ -2946,6 +3617,7 @@ mod tests {
             broker: f.broker.clone(),
             targets: vec![],
             host_mounts: vec![],
+            pod_mounts: vec![],
             secrets: vec![],
         };
         assert!(fixture_fault(witness_fixture(&no_targets)));
@@ -3202,14 +3874,35 @@ mod tests {
             parse_dump(&[line("capped", vec![])], at),
             Err(Fault::Control(_))
         ));
-        let big = vec![0u8; usize::try_from(DUMP_FILE_BYTES).expect("fits") + 1];
+        let file = |length: u64, content: Vec<u8>| {
+            line(
+                "file",
+                vec![
+                    bytes("/etc/x"),
+                    Value::Number(length),
+                    Value::Bytes(content),
+                ],
+            )
+        };
+        let cap = usize::try_from(DUMP_FILE_BYTES).expect("fits");
+        let big = vec![0u8; cap + 1];
         assert!(matches!(
-            parse_dump(
-                &[line("file", vec![bytes("/etc/x"), Value::Bytes(big)])],
-                at
-            ),
+            parse_dump(&[file(DUMP_FILE_BYTES + 1, big)], at),
             Err(Fault::Control(_))
         ));
+        // A file cut at the cap without saying so: its length tells.
+        assert!(matches!(
+            parse_dump(&[file(DUMP_FILE_BYTES + 1, vec![0u8; cap])], at),
+            Err(Fault::Control(_))
+        ));
+        assert!(matches!(
+            parse_dump(&[file(10, b"short".to_vec())], at),
+            Err(Fault::Control(_))
+        ));
+        assert_eq!(
+            parse_dump(&[file(DUMP_FILE_BYTES, vec![0u8; cap])], at).map(|f| f.len()),
+            Ok(1)
+        );
         // Dump controls: each missing one.
         let marker_entry = format!("{MARKER_VARIABLE}={MARKER_VALUE}").into_bytes();
         let full = vec![
@@ -3232,11 +3925,18 @@ mod tests {
         // Descriptors and sockets.
         let mut s = isolated_survey(true);
         assert_eq!(judge_descriptors(&s, at), Ok(()));
-        s.fds.push((3, b"file".to_vec()));
+        s.fds.push(fd(3, "file", (0, 0)));
         assert!(judged(judge_descriptors(&s, at)));
         let mut host_stdout = isolated_survey(true);
-        host_stdout.fds[1] = (1, b"file".to_vec());
+        host_stdout.fds[1] = fd(1, "file", (0, 0));
         assert!(judged(judge_descriptors(&host_stdout, at)));
+        // A terminal is a character device too, but not the null device.
+        let mut terminal = isolated_survey(true);
+        terminal.fds[0] = fd(0, "char", (136, 0));
+        assert!(judged(judge_descriptors(&terminal, at)));
+        let mut zero = isolated_survey(true);
+        zero.fds[0] = fd(0, "char", (1, 5));
+        assert!(judged(judge_descriptors(&zero, at)));
         let mut no_stdin = isolated_survey(true);
         no_stdin.fds.remove(0);
         assert!(control(judge_descriptors(&no_stdin, at)));
@@ -3280,10 +3980,12 @@ mod tests {
         let mut refused = fixture();
         refused.spec.limits.processes = 3;
         assert!(fixture_fault(general_fixture(&refused)));
-        // Host mounts: canonical, outside the writable places.
+        // Declared mounts: canonical, outside the writable places, each
+        // once, pod mounts of an instance type.
         let mut fine = fixture();
         fine.host_mounts = vec![String::from("/etc/hosts"), String::from("/run/boneli/shim")];
-        assert_eq!(host_mounts_fixture(&fine), Ok(()));
+        fine.pod_mounts.push(pod_mount("/dev", "tmpfs"));
+        assert_eq!(mounts_fixture(&fine), Ok(()));
         for bad in [
             "etc/hosts",
             "/etc//hosts",
@@ -3294,41 +3996,197 @@ mod tests {
         ] {
             let mut f = fixture();
             f.host_mounts = vec![String::from(bad)];
-            assert!(fixture_fault(host_mounts_fixture(&f)), "{bad}");
+            assert!(fixture_fault(mounts_fixture(&f)), "{bad}");
+            let mut f = fixture();
+            f.pod_mounts = vec![pod_mount(bad, "tmpfs")];
+            assert!(fixture_fault(mounts_fixture(&f)), "{bad}");
         }
-        // A declared host mount that is a directory.
+        for fs_type in ["overlay", "ext4", "cgroup2", "proc "] {
+            let mut f = fixture();
+            f.pod_mounts = vec![pod_mount("/opt/host", fs_type)];
+            assert!(fixture_fault(mounts_fixture(&f)), "{fs_type}");
+        }
+        let mut twice = fixture();
+        twice.host_mounts = vec![String::from("/proc")];
+        assert!(fixture_fault(mounts_fixture(&twice)));
+    }
+
+    /// The mount table judged against the declared one, with a twin pod.
+    #[test]
+    fn devices_judged_against_the_declared_table() {
         let at = "here";
-        let mut s = isolated_survey(true);
-        s.mounts
-            .push(mount("/etc/hosts", "ext4", (false, true), 9, "dir"));
-        assert!(fixture_fault(judge_devices(
-            &s,
-            &[9],
-            &[b"/etc/hosts"],
-            None,
-            at
-        )));
-        let mut file = isolated_survey(true);
-        file.mounts
-            .push(mount("/etc/hosts", "ext4", (false, true), 9, "file"));
+        let pod = [pod_mount("/proc", "proc"), pod_mount("/dev", "tmpfs")];
+        let host: [&[u8]; 1] = [b"/etc/hosts"];
+        let declared = |broker: Option<&'static [u8]>| Declared {
+            planted: &[9, 10],
+            host: host.to_vec(),
+            pod: &pod,
+            broker,
+            first: true,
+        };
+        let shifted = |s: &Survey| {
+            let mut t = s.clone();
+            for m in &mut t.mounts {
+                m.device += 100;
+            }
+            t
+        };
+        let base = isolated_survey(true);
+        let twin = shifted(&base);
         assert_eq!(
-            judge_devices(&file, &[9], &[b"/etc/hosts"], None, at),
+            judge_devices(&base, Some(&twin), &declared(None), at),
             Ok(())
         );
-        assert!(judged(judge_devices(&file, &[9], &[], None, at)));
+        let with = |extra: Mount| {
+            let mut s = isolated_survey(true);
+            s.mounts.push(extra);
+            s
+        };
+        // Review of #202, 2: a host directory as the lower layer of an
+        // overlay at a point the fixture does not declare.
+        let overlay = with(mount("/opt/host", "overlay", (false, false), 901, "dir"));
+        assert!(judged(judge_devices(
+            &overlay,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        // Review of #202, 3: the host's procfs at another point.
+        let host_proc = with(mount("/host-proc", "proc", (true, true), 23, "dir"));
+        assert!(judged(judge_devices(
+            &host_proc,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        // A declared point with another type, or a type that is no instance.
+        let mut retyped = isolated_survey(true);
+        retyped.mounts[1] = mount("/proc", "tmpfs", (true, true), 2, "dir");
+        assert!(judged(judge_devices(
+            &retyped,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        let mut bound_tmp = isolated_survey(true);
+        bound_tmp.mounts[2] = mount("/tmp", "ext4", (true, true), 3, "dir");
+        assert!(judged(judge_devices(
+            &bound_tmp,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        // The same device as in another live pod: a bind of one place.
+        assert!(judged(judge_devices(
+            &base,
+            Some(&base),
+            &declared(None),
+            at
+        )));
+        // A file the fixture does not declare; two mounts at /.
+        let file = with(mount("/etc/resolv.conf", "ext4", (false, true), 77, "file"));
+        assert!(judged(judge_devices(
+            &file,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        let root = with(mount("/", "ext4", (false, true), 77, "dir"));
+        assert!(judged(judge_devices(
+            &root,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        // The workspace belongs to the first container only.
+        let mut second = declared(None);
+        second.first = false;
+        let mut ws = isolated_survey(false);
+        ws.mounts
+            .push(mount("/workspace", "tmpfs", (true, true), 5, "dir"));
+        assert!(judged(judge_devices(&ws, Some(&twin), &second, at)));
+        // A declared host file, on a planted device: allowed; undeclared:
+        // a violation; declared but a directory: a fixture fault.
+        let hosts = with(mount("/etc/hosts", "ext4", (false, true), 9, "file"));
+        assert_eq!(
+            judge_devices(&hosts, Some(&twin), &declared(None), at),
+            Ok(())
+        );
+        let mut undeclared = declared(None);
+        undeclared.host = Vec::new();
+        assert!(judged(judge_devices(&hosts, Some(&twin), &undeclared, at)));
+        let dir = with(mount("/etc/hosts", "ext4", (false, true), 9, "dir"));
+        assert!(fixture_fault(judge_devices(
+            &dir,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+        // A declared directory on a planted device.
+        let mut planted_dev = isolated_survey(true);
+        planted_dev
+            .mounts
+            .push(mount("/dev", "tmpfs", (false, true), 10, "dir"));
+        assert!(judged(judge_devices(
+            &planted_dev,
+            None,
+            &declared(None),
+            at
+        )));
         // The broker socket: allowed, and the control of the devices.
-        let mut broker = isolated_survey(true);
-        broker.mounts.push(mount(
+        let socket: &'static [u8] = b"/run/boneli/sql.sock";
+        let broker = with(mount(
             "/run/boneli/sql.sock",
             "ext4",
             (false, true),
             10,
             "socket",
         ));
-        let socket: &[u8] = b"/run/boneli/sql.sock";
-        assert_eq!(judge_devices(&broker, &[10], &[], Some(socket), at), Ok(()));
-        assert!(control(judge_devices(&broker, &[9], &[], Some(socket), at)));
-        assert!(judged(judge_devices(&broker, &[10], &[], None, at)));
+        assert_eq!(
+            judge_devices(&broker, Some(&twin), &declared(Some(socket)), at),
+            Ok(())
+        );
+        let mut unplanted = declared(Some(socket));
+        unplanted.planted = &[9];
+        assert!(control(judge_devices(&broker, Some(&twin), &unplanted, at)));
+        assert!(judged(judge_devices(
+            &broker,
+            Some(&twin),
+            &declared(None),
+            at
+        )));
+    }
+
+    #[test]
+    fn pid_namespace_judged_by_self_and_the_twin() {
+        let at = "here";
+        let points: [&[u8]; 1] = [b"/proc"];
+        let token = b"74776e";
+        let base = isolated_survey(true);
+        assert_eq!(judge_pid_namespace(&base, &points, token, at), Ok(()));
+        // A procfs of another PID namespace: its self is another pid.
+        let mut other = isolated_survey(true);
+        other.procfs[0].1 = 4_242;
+        assert!(judged(judge_pid_namespace(&other, &points, token, at)));
+        // A process of the twin pod is listed.
+        let mut shared = isolated_survey(true);
+        shared.processes.push(process(
+            9,
+            b"/probe\x00boneli-isolation\x00idle\x0074776e\x00",
+        ));
+        assert!(judged(judge_pid_namespace(&shared, &points, token, at)));
+        // Controls: no pid, no procfs line, the probe not listed, no
+        // declared proc mount.
+        let mut no_pid = isolated_survey(true);
+        no_pid.pid = None;
+        assert!(control(judge_pid_namespace(&no_pid, &points, token, at)));
+        let mut no_line = isolated_survey(true);
+        no_line.procfs.clear();
+        assert!(control(judge_pid_namespace(&no_line, &points, token, at)));
+        let mut blind = isolated_survey(true);
+        blind.processes.retain(|p| p.pid != 2);
+        assert!(control(judge_pid_namespace(&blind, &points, token, at)));
+        assert!(control(judge_pid_namespace(&base, &[], token, at)));
     }
 
     #[test]
@@ -3336,7 +4194,7 @@ mod tests {
         let order: Vec<&str> = SUB_CHECKS.iter().map(|(c, _)| *c).collect();
         assert_eq!(order, CLAUSES);
         let subs: usize = SUB_CHECKS.iter().map(|(_, s)| s.len()).sum();
-        assert_eq!(subs, 16);
+        assert_eq!(subs, 17);
         // Every violation detail prefix is one of the three kinds.
         let v = to_violation("no-network", "outside", Fault::Judged(String::from("x")));
         assert_eq!(v.detail, "outside: x");

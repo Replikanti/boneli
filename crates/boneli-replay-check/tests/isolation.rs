@@ -16,7 +16,7 @@ use boneli_app::contract::isolation::{Fixture, Outside};
 use boneli_app::contract::{self, isolation};
 use boneli_replay_check::isolation::{
     ModelOutside, ModelSandbox, SharedHost, model_broker, model_host, model_host_mounts,
-    model_limits, model_probe, model_secrets, model_spec, model_targets,
+    model_limits, model_pod_mounts, model_probe, model_secrets, model_spec, model_targets,
 };
 use boneli_replay_check::mutants::{
     IsolationBug, isolation_fixture_violations, isolation_primary, isolation_regression_bugs,
@@ -48,6 +48,7 @@ fn fixture(host: &SharedHost, bug: Option<IsolationBug>) -> Fixture<ModelSandbox
         outside: OwnWitness(ModelOutside::new(Arc::clone(host))),
         targets: model_targets(),
         host_mounts: model_host_mounts(),
+        pod_mounts: model_pod_mounts(),
         secrets: model_secrets(),
     }
 }
@@ -71,8 +72,17 @@ fn isolation_mutants_break_only_their_case() {
         .flat_map(|(c, subs)| subs.iter().map(move |s| (*c, *s)))
         .collect();
     assert_eq!(subs, expected, "one primary mutant per sub-check");
-    assert_eq!(primary.len(), 16);
-    for (clause, sub, bug) in primary.into_iter().chain(isolation_regression_bugs()) {
+    assert_eq!(primary.len(), 17);
+    // The table sizes are pinned (ADR-055, D6), so a row cannot vanish
+    // unnoticed; the bugs are all distinct.
+    let regressions = isolation_regression_bugs();
+    assert_eq!(regressions.len(), 43);
+    let mut bugs: Vec<IsolationBug> = primary.iter().map(|(_, _, b)| *b).collect();
+    bugs.extend(regressions.iter().map(|(_, _, b)| *b));
+    for (k, bug) in bugs.iter().enumerate() {
+        assert!(!bugs[..k].contains(bug), "{bug:?} is in the tables twice");
+    }
+    for (clause, sub, bug) in primary.into_iter().chain(regressions) {
         let host = model_host();
         let found = isolation::run_all(|| fixture(&host, Some(bug)));
         assert_eq!(
@@ -115,7 +125,14 @@ fn wall_tries_five_doubling_attempts() {
 #[test]
 fn isolation_fixture_violations_name_their_clause() {
     let rows = isolation_fixture_violations();
-    assert!(rows.len() >= 20);
+    // Pinned (ADR-055, D6), and each row named once.
+    assert_eq!(rows.len(), 25);
+    for (k, (name, _, _)) in rows.iter().enumerate() {
+        assert!(
+            !rows[..k].iter().any(|(other, _, _)| other == name),
+            "{name} is a row twice"
+        );
+    }
     for (name, clause, result) in rows {
         let Err(v) = result else {
             panic!("{name}: the fixture was accepted");

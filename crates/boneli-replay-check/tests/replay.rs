@@ -175,12 +175,18 @@ fn every_hand_written_fmt_impl_is_rendered() {
     );
 }
 
-/// The core sources the tripwire reads, sorted; at least `min_files`.
-fn core_sources(krate: &str, min_files: usize) -> Vec<std::path::PathBuf> {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// A crate's own `src/` directory.
+fn crate_src(krate: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join(krate)
-        .join("src");
+        .join("src")
+}
+
+/// The core sources the tripwire reads, sorted, each with its name below
+/// the crate's `src/`; at least `min_files`.
+fn core_sources(krate: &str, min_files: usize) -> Vec<(String, std::path::PathBuf)> {
+    let src = crate_src(krate);
     let files = rust_sources(&src);
     assert!(
         files.len() >= min_files,
@@ -188,6 +194,9 @@ fn core_sources(krate: &str, min_files: usize) -> Vec<std::path::PathBuf> {
         src.display()
     );
     files
+        .into_iter()
+        .map(|path| (source_name(&src, &path), path))
+        .collect()
 }
 
 /// Every file beneath `dir`, in subdirectories too, sorted. Anything that
@@ -218,17 +227,23 @@ fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// A source's name as the tripwires report it: its path below `src/`.
-fn source_name(path: &std::path::Path) -> String {
-    let parts: Vec<String> = path
+/// A source's name as the tripwires report it: its path below `src`, the
+/// crate's own `src/` that the walk started at, so a `src` directory
+/// further down stays part of the name.
+fn source_name(src: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(src)
+        .expect("a source below the walk's src/")
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let at = parts
-        .iter()
-        .rposition(|p| p == "src")
-        .expect("a source below src/");
-    parts[at + 1..].join("/")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether the source `name` of `krate` is one of the contract suites,
+/// which the contract tripwire leaves out: `boneli-app`'s `contract.rs`
+/// and every module below its `contract/`.
+fn is_contract_suite(krate: &str, name: &str) -> bool {
+    krate == "boneli-app" && (name == "contract.rs" || name.starts_with("contract/"))
 }
 
 /// The tripwires walk subdirectories: a module in `src/a/b/` is read like
@@ -237,21 +252,44 @@ fn source_name(path: &std::path::Path) -> String {
 fn tripwire_walk_covers_subdirectories() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("tripwire-walk");
     let _ = std::fs::remove_dir_all(&root);
-    let deep = root.join("src").join("a").join("b");
+    let src = root.join("src");
+    let deep = src.join("a").join("b");
+    // A module with a `src` directory of its own (review of #202, 7).
+    let nested = src.join("m").join("src").join("contract");
     std::fs::create_dir_all(&deep).expect("a scratch tree");
-    std::fs::write(root.join("src").join("lib.rs"), "").expect("a file");
+    std::fs::create_dir_all(&nested).expect("a scratch tree");
+    std::fs::write(src.join("lib.rs"), "").expect("a file");
     std::fs::write(deep.join("deep.rs"), "").expect("a file");
-    let names: Vec<String> = rust_sources(&root.join("src"))
+    std::fs::write(src.join("m").join("src").join("contract.rs"), "").expect("a file");
+    std::fs::write(nested.join("x.rs"), "").expect("a file");
+    let names: Vec<String> = rust_sources(&src)
         .iter()
-        .map(|p| source_name(p))
+        .map(|p| source_name(&src, p))
         .collect();
-    assert_eq!(names, ["a/b/deep.rs", "lib.rs"]);
+    assert_eq!(
+        names,
+        [
+            "a/b/deep.rs",
+            "lib.rs",
+            "m/src/contract/x.rs",
+            "m/src/contract.rs"
+        ]
+    );
     std::fs::remove_dir_all(&root).expect("the scratch tree removed");
+    // Only the suites themselves are left out, not a look-alike below
+    // another directory.
+    let skipped: Vec<&String> = names
+        .iter()
+        .filter(|n| is_contract_suite("boneli-app", n))
+        .collect();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert!(is_contract_suite("boneli-app", "contract.rs"));
+    assert!(is_contract_suite("boneli-app", "contract/isolation.rs"));
+    assert!(!is_contract_suite("boneli-memory", "contract.rs"));
     // The core crates' walks see the subdirectory that is there today.
     let app = core_sources("boneli-app", 17);
     assert!(
-        app.iter()
-            .any(|p| source_name(p) == "contract/isolation.rs"),
+        app.iter().any(|(name, _)| name == "contract/isolation.rs"),
         "the walk missed contract/isolation.rs"
     );
 }
@@ -263,9 +301,8 @@ fn hand_written_fmt_impls(krate: &str, min_files: usize) -> Vec<String> {
     let files = core_sources(krate, min_files);
     let compact = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
     let mut found = Vec::new();
-    for file in files {
+    for (name, file) in files {
         let text = std::fs::read_to_string(&file).expect("a core source is UTF-8");
-        let name = source_name(&file);
         let whole = compact(&text);
         let total: usize = DEFINITIONS.iter().map(|d| whole.matches(d).count()).sum();
         let mut on_lines = 0;
@@ -497,11 +534,10 @@ fn contract_suites_stay_out_of_library_code() {
     // path in a use case, and core, alloc and std are the only other
     // macro sources these crates see.
     for krate in ["boneli-domain", "boneli-app", "boneli-memory"] {
-        for path in rust_sources(&root.join(krate).join("src")) {
-            let name = source_name(&path);
-            // The suites themselves: `contract.rs` and every module below
-            // `contract/`.
-            if krate == "boneli-app" && (name == "contract.rs" || name.starts_with("contract/")) {
+        let src = root.join(krate).join("src");
+        for path in rust_sources(&src) {
+            let name = source_name(&src, &path);
+            if is_contract_suite(krate, &name) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("UTF-8 source");

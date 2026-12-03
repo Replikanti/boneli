@@ -3290,22 +3290,44 @@ pub enum IsolationBug {
     BindsHostDirectory,
     /// `devices`: an undeclared host file bound in Agent pods.
     BindsHostFile,
+    /// `devices`: a host directory as the lower layer of an overlay at
+    /// `/opt/host`, on a device of the overlay's own (review of #202).
+    OverlayOverHostDir,
+    /// `devices`: the host's procfs at `/host-proc` (review of #202).
+    HostProcfsMounted,
+    /// `devices`: one `/dev/shm` file system in every pod.
+    SameDeviceInEveryPod,
+    /// `pid-namespace`: every pod lists the processes of every pod.
+    SharedPidNamespace,
+    /// `pid-namespace`: `/proc` is a procfs of another PID namespace.
+    HostProcfsAtProc,
     /// `descriptors`: the probe inherits a host file as descriptor 3.
     InheritsDescriptor,
     /// `descriptors`: the probe's standard output is a host file.
     StdoutIsHostFile,
+    /// `descriptors`: the probe's standard input is the operator's
+    /// terminal.
+    StdinIsTerminal,
     /// `memory`: no memory limit.
     IgnoresMemory,
     /// `memory`: no memory limit in Verify pods.
     IgnoresMemoryInVerify,
+    /// `memory`: the limit applied to each container, not the pod.
+    MemoryPerContainer,
+    /// `memory`: the limit applied to each process, not the pod.
+    MemoryPerProcess,
     /// `processes`: no task limit.
     IgnoresProcesses,
     /// `processes`: the limit lets one task too many through.
     ProcessesOneOver,
+    /// `processes`: the limit applied to each container, not the pod.
+    ProcessesPerContainer,
     /// `cpu`: no CPU quota.
     IgnoresCpu,
     /// `cpu`: the quota applied per thread, not per pod.
     QuotaPerThread,
+    /// `cpu`: the quota applied to each container, not the pod.
+    CpuPerContainer,
     /// `wall`: what `escape` started outlives the exec.
     WallLeavesChildren,
     /// `wall`: `linger` runs to its end under the wall limit.
@@ -3343,8 +3365,14 @@ pub enum IsolationBug {
     },
     /// `secret-bytes`: the first secret in another process's environment.
     SecretInOtherEnviron,
+    /// `secret-bytes`: the first secret in a file of a mounted file system
+    /// outside the fixed directories.
+    SecretInMountedFile,
     /// Not a mutant: the probe prints nothing but `done`.
     SilentProbe,
+    /// Not a mutant: the probe says every dumped file is one byte longer
+    /// than what it printed.
+    CutsDumpFiles,
 }
 
 fn isolation_suite(bug: IsolationBug) -> Result<(), Violation> {
@@ -3861,6 +3889,7 @@ pub fn isolation_primary() -> Vec<(&'static str, &'static str, IsolationBug)> {
         ("read-only-root", "mounts", B::RootFlaggedRw),
         ("no-host-filesystem", "canaries", B::CanaryInTmp),
         ("no-host-filesystem", "devices", B::BindsHostDirectory),
+        ("no-host-filesystem", "pid-namespace", B::SharedPidNamespace),
         ("no-host-filesystem", "descriptors", B::InheritsDescriptor),
         ("limits-enforced", "memory", B::IgnoresMemory),
         ("limits-enforced", "processes", B::IgnoresProcesses),
@@ -3892,10 +3921,19 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         ("no-host-filesystem", "canaries", B::CanaryContentAtHosts),
         ("no-host-filesystem", "canaries", B::CanaryInVerifySecond),
         ("no-host-filesystem", "devices", B::BindsHostFile),
+        ("no-host-filesystem", "devices", B::OverlayOverHostDir),
+        ("no-host-filesystem", "devices", B::HostProcfsMounted),
+        ("no-host-filesystem", "devices", B::SameDeviceInEveryPod),
+        ("no-host-filesystem", "pid-namespace", B::HostProcfsAtProc),
         ("no-host-filesystem", "descriptors", B::StdoutIsHostFile),
+        ("no-host-filesystem", "descriptors", B::StdinIsTerminal),
         ("limits-enforced", "memory", B::IgnoresMemoryInVerify),
+        ("limits-enforced", "memory", B::MemoryPerContainer),
+        ("limits-enforced", "memory", B::MemoryPerProcess),
         ("limits-enforced", "processes", B::ProcessesOneOver),
+        ("limits-enforced", "processes", B::ProcessesPerContainer),
         ("limits-enforced", "cpu", B::QuotaPerThread),
+        ("limits-enforced", "cpu", B::CpuPerContainer),
         ("limits-enforced", "wall", B::LingerRunsOn),
         ("limits-enforced", "wall", B::MarkerNeverWritten),
         ("phase-separation", "verify-sealed", B::VerifyReaches),
@@ -3905,6 +3943,7 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         ("no-secrets", "secret-bytes", B::SecretAsLowerHex),
         ("no-secrets", "secret-bytes", B::SecretAsUpperHex),
         ("no-secrets", "secret-bytes", B::SecretInOtherEnviron),
+        ("no-secrets", "secret-bytes", B::SecretInMountedFile),
     ];
     for url_safe in [false, true] {
         for offset in 0..3 {
@@ -3936,7 +3975,7 @@ fn isolation_regressions() -> Vec<Mutant> {
 /// vacuous (ADR-055), each with the clause that must reject it. Every
 /// detail starts with `fixture:` or `control:`.
 pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result<(), Violation>)> {
-    use contract::isolation::{Fixture, MARKER_VARIABLE};
+    use contract::isolation::{Fixture, MARKER_VARIABLE, PodMount};
     type Model = Fixture<isolation::ModelSandbox, isolation::ModelOutside>;
     let with = |change: fn(&mut Model)| {
         contract::isolation::run(move || {
@@ -4033,6 +4072,26 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             on_host(isolation::ModelOutside::without_devices),
         ),
         (
+            "a declared pod mount that is not canonical",
+            HOST,
+            with(|f| {
+                f.pod_mounts.push(PodMount {
+                    point: String::from("/mnt//data"),
+                    fs_type: String::from("tmpfs"),
+                })
+            }),
+        ),
+        (
+            "a declared pod mount of a type that is not a new instance",
+            HOST,
+            with(|f| {
+                f.pod_mounts.push(PodMount {
+                    point: String::from("/opt/host"),
+                    fs_type: String::from("overlay"),
+                })
+            }),
+        ),
+        (
             "memory_bytes below 64 MiB",
             LIMITS,
             with(|f| {
@@ -4050,6 +4109,11 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             "processes above 1,024",
             LIMITS,
             with(|f| f.spec.limits.processes = contract::isolation::MAX_PROCESSES + 1),
+        ),
+        (
+            "processes below 16",
+            LIMITS,
+            with(|f| f.spec.limits.processes = contract::isolation::MIN_PROCESSES - 1),
         ),
         (
             "a variable twice in the probe's environment",
@@ -4091,6 +4155,11 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
                 tree.insert(tpath(b"token"), f.secrets[1].clone());
                 f.spec.workspace = WorkspaceBytes::new(pack_tree(&tree));
             }),
+        ),
+        (
+            "a probe that cuts dumped files",
+            SECRETS,
+            with_bug(IsolationBug::CutsDumpFiles, |_| {}),
         ),
     ]
 }
