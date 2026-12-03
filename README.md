@@ -6,7 +6,7 @@ Boneli builds a replica of your application with data for every bug, reproduces 
 
 ## Status
 
-Early design. The workspace holds only the empty core crates so far. Start with the [architecture proposal](docs/ARCHITECTURE.md); work is tracked in GitHub issues, and the pinned task ledger issue lists them in processing order.
+In development, with no release yet. The parts of the runner are on `main` as crates: the run state machine and its gates, the sandbox on our own Linux runtime, the image store with Sigstore verification, the egress proxy, the shim, the run log and evidence store, and the adapters for git, GitHub, Postgres and Claude Code. The command-line program that wires them into one run is still open, and so are the gateway and the long-running runner, so there is nothing to install yet. Start with the [architecture proposal](docs/ARCHITECTURE.md); work is tracked in GitHub issues, and the pinned task ledger issue lists them in processing order.
 
 ## Principles
 
