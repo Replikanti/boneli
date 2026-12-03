@@ -1834,6 +1834,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   empty `cgroup.procs` at once, then waits for `populated 0` for at most
   1 s and names `cgroup.events`, `cgroup.procs` and `cgroup.threads` if it
   never comes.
+- `boneli-sys` unit tests (#192): `failed_supervisor_seam` no longer fails
+  when the joined supervisor thread is still listed in `/proc/self/task`.
+  glibc's join returns when the kernel clears the thread's tid, before the
+  exiting task leaves that list, so the instant count read 1 in 7 to 19
+  of 100 runs under 24 spinners. The test waits for the count to reach 0
+  before it starts a sandbox and after the seam, for at most the module's
+  30 s hang bound, as the integration tests' copy of the wait already did.
 - `boneli-oci` (#117, ADR-035, accepted): a Docker Hub blob request that
   Docker Hub redirects to its S3 host
   `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` is followed

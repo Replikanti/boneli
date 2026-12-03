@@ -439,7 +439,9 @@ fn supervisor_threads() -> usize {
 /// returns when the kernel clears the thread's tid, before the exiting
 /// task leaves `/proc/self/task`, so the count catches up a moment later
 /// (2 of 20 runs saw the old count at once in review, 9 of 50 under load).
-/// A supervisor that does not end fails here after the bound.
+/// A supervisor that does not end fails here after the bound. The unit
+/// tests' copy is `await_supervisor_threads` in `src/seccomp/notify.rs`
+/// (arch-check refuses a `#[path]` share); a change updates both.
 fn await_supervisor_threads(n: usize, when: &str) {
     let deadline = Instant::now() + support::PROBE_HANG_BOUND;
     loop {

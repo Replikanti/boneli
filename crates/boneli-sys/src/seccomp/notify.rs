@@ -1337,6 +1337,31 @@ mod host {
             .count()
     }
 
+    /// Waits until [`supervisor_threads`] is `n`, within [`HANG_BOUND`].
+    /// The supervisor is joined when `fail_supervisor`, `wait` or the drop
+    /// returns, but glibc's join returns when the kernel clears the
+    /// thread's tid, before the exiting task leaves `/proc/self/task`, so
+    /// the count catches up a moment later (an instant count read 1 in 7 to
+    /// 19 of 100 runs under 24 spinners, #192). A supervisor that
+    /// does not end fails here after the bound. The integration tests'
+    /// copy is `await_supervisor_threads` in
+    /// `tests/boneli_sys_tests/notify.rs` (arch-check refuses a `#[path]`
+    /// share); a change updates both.
+    fn await_supervisor_threads(n: usize, when: &str) {
+        let deadline = Instant::now() + HANG_BOUND;
+        loop {
+            let got = supervisor_threads();
+            if got == n {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{when}: {got} supervisor threads, want {n}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The `test-seam` (ADR-042, D10): as a lost supervisor, the thread is
     /// gone, the record is incomplete and keeps what it held, and a later
     /// denied call gets ENOSYS.
@@ -1344,6 +1369,8 @@ mod host {
     #[ignore = "host: user namespaces, cgroup v2 delegation, seccomp user notification"]
     fn failed_supervisor_seam() {
         let _host = host_lock();
+        // An earlier test's joined supervisor may still be listed.
+        await_supervisor_threads(0, "before");
         let mut run = start("vsock-wait-vsock", &[], Seam::None);
         let first = run.await_line("errno0");
         assert_eq!(first, libc::EAFNOSUPPORT.to_string(), "answered");
@@ -1355,7 +1382,7 @@ mod host {
             Some(&SupervisorFailure::Stopped),
             "while the sandbox runs"
         );
-        assert_eq!(supervisor_threads(), 0, "the thread ended");
+        await_supervisor_threads(0, "the thread ended");
         let (status, v, denials) = run.finish();
         assert_eq!(status, ExitStatus::Exited(0), "{v:?}");
         assert_eq!(
