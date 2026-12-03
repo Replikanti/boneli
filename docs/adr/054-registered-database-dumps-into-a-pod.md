@@ -162,7 +162,8 @@ arrived, so it covers a file changed on the host during the transport
 and the operator's digest covers a dump replaced on the host between two
 loads. The image's `sha256sum` does the hashing: the image is pinned by
 digest (ADR-009), and the load runs before any agent process in that pod
-(the verify pod is clean, invariant 6). Cost at 1 GiB: D7. Decided at
+(the verify pod is clean, invariant 6). Cost at 1 GiB: 0.63 to 1.23 s
+of `sha256sum` (D7), against the plan's estimate of 1 to 3 s. Decided at
 #182 STOP 1, against the size alone, which would miss a same-size change.
 
 The tar is the operator's, checked by its digest; it is extracted inside
@@ -197,8 +198,7 @@ the tests' SHA-256 only. The transport has no upload step: the bytes go
 from a host file into the pod through exec arguments. The pod has loopback
 only (ADR-042 D7): the acceptance reads `/proc/net/dev` in the database
 container (only `lo`), `/proc/net/route` (no route), and a connect to
-192.0.2.1:443 fails at once (`Network is unreachable`, 10 ms on the dev
-host).
+192.0.2.1:443 fails at once (`Network is unreachable`, 3 to 10 ms).
 
 ### D7. Acceptance at size and the measurements
 
@@ -228,24 +228,51 @@ loads a registered dump into two pods (agent and verify) with equal
 rows, an unregistered name runs no exec, and a registration with another
 file's digest fails with no database and no file left.
 
-**Measurements.** Dev host: x86_64, Fedora 44, Linux 7.3.6, `heavy.slice`
-at 300 % CPU, load average 2 to 3, test build (unoptimized, as on CI).
-Transport is the load's time minus its other execs: the prepare, the
-appends and the runner's own reads and base64 encoding; MB/s is the
-dump's bytes over the appends' time alone.
+**Measurements.** Dev host: x86_64, Fedora 44, Linux 7.3.6, 31 GiB,
+`heavy.slice` at 300 % CPU, load average 2 to 3 (run 1), 4 to 6 (run
+2) and 1 to 3 (run 3). CI: the two `oci-acceptance` legs of this PR (run 47071245509,
+`ubuntu-latest` and `ubuntu-24.04-arm`, 16 GiB each by `/proc/meminfo`).
+All in a test build (unoptimized), as CI runs it. Transport is the
+load's time minus its other execs: the prepare, the appends and the
+runner's own reads and base64 encoding; MB/s is the dump's bytes over
+the appends' time alone. Restore is the whole script: size check, digest
+check, extraction and `pg_restore`.
 
-| Host | Transport | Append (min / median / max) | MB/s over the appends | Restore (checks, extraction, pg_restore) | Make template | Copy |
-|---|---|---|---|---|---|---|
-| dev host | 162.2 s | 4.9 / 6.6 / 53.2 ms | 12.73 | 20.0 s | 0.053 s | 2.03 s |
+| Host | Transport | Appends (sum) | Append (min / median / max) | MB/s over the appends | Restore | Make template | Copy |
+|---|---|---|---|---|---|---|---|
+| dev host, run 1 | 162.2 s | 84.4 s | 4.9 / 6.6 / 53.2 ms | 12.73 | 20.0 s | 0.053 s | 2.03 s |
+| dev host, run 2 | 145.1 s | 73.8 s | 4.6 / 6.2 / 92.9 ms | 14.55 | 19.1 s | 0.057 s | 2.14 s |
+| dev host, run 3, under the values below | 140.3 s | 71.6 s | 5.0 / 6.2 / 90.3 ms | 14.99 | 18.8 s | 0.054 s | 1.86 s |
+| CI x86_64 | 74.3 s | 38.0 s | 3.0 / 3.5 / 7.5 ms | 28.25 | 10.8 s | 0.028 s | 1.26 s |
+| CI arm64 | 127.9 s | 52.1 s | 4.0 / 4.7 / 7.7 ms | 20.59 | 9.2 s | 0.028 s | 1.17 s |
 
-On the same bytes in the pod, a `cat` from `/tmp` to `/tmp`, the floor
-any transport into the pod's tmpfs pays, took 0.633 s on the dev host.
-The restored database is 1,032,148,659 bytes (`pg_database_size`), and
-`/tmp` of the database container held 2,148,100 KiB after the load and
-one copy.
+On the same bytes in the pod:
 
-**Values.** `transfer_ms` and the load's `limits.wall_ms` in the
-acceptance are set by D3's rule from the table.
+| Host | `cat` `/tmp` to `/tmp` (the floor of any transport into tmpfs) | `sha256sum` (the digest check) | tar extraction and removal |
+|---|---|---|---|
+| dev host, run 2 | 0.675 s (run 1: 0.633 s) | 1.227 s | 0.771 s |
+| CI x86_64 | 0.551 s | 0.716 s | 0.749 s |
+| CI arm64 | 0.485 s | 0.629 s | 0.586 s |
+
+On every host the restored database is 1,032,148,659 bytes
+(`pg_database_size`), and `/tmp` of the database container held about
+2,148,100 KiB (2.05 GiB) after the load and one copy. The 1 GiB of
+appends took 3.5 to 6.6 ms each (median), against ADR-048's 3.1 to
+7.1 ms from three appends: its extrapolation of 33.9 to 77.6 s per GiB
+for the appends held within 12 % (33.9 against 38.0 s on CI x86_64,
+49.2 against 52.1 s on arm64, 77.6 against 84.4 s on the dev host), and
+the dev host, at a lower load than ADR-048's runs 1 and 2 (about 10),
+stayed far below their 57 to 61 ms. The runner's side, reading
+and encoding in a test build, is about as long again as the appends
+(36 to 78 s).
+
+**Values.** By D3's rule: `transfer_ms` 360,000 (2 x the dev host's
+162.2 s, the slowest transport, is 324.4 s, rounded up to 6 minutes),
+2.2 times the dev host's slowest and 2.8 times CI arm64's;
+`limits.wall_ms` of the load 60,000 (2 x the restore's 20.0 s on the dev
+host, rounded up to 1 minute), 5.6 times CI's slowest restore. The
+commands that make the dump keep a hang bound of their own; they are the
+test's setup, not the load.
 
 ## Consequences
 
@@ -255,14 +282,16 @@ acceptance are set by D3's rule from the table.
 - The operator registers every dump with its size and digest, and
   registers it again (new digest) for every new dump.
 - **Throughput.** The transport is one exec per 98,301 bytes, 10,924 per
-  GiB, at about 160 s per GiB on the dev host in a test build, where the
-  appends themselves took 84 s and the rest is the runner's reading and
-  encoding; an in-pod copy of the same bytes takes under a second. A run
-  loads at least two pods (agent and verify), each paying it. **Trigger
-  for the exec-input lever** (ADR-048's Alternatives): a measured load at
-  the operator's size whose transport takes longer than its restore. At
-  1 GiB on the dev host it does (162 s against 20 s), so #13 is where the
-  lever is weighed against its cost, with this table as the input.
+  GiB: 74 to 162 s per GiB measured (D7), of which the appends are about
+  half and the runner's reading and encoding in a test build the rest;
+  an in-pod copy of the same bytes takes 0.5 to 0.7 s. A run loads at
+  least two pods (agent and verify), each paying it. **Trigger for the
+  exec-input lever** (ADR-048's Alternatives): a measured load at the
+  operator's size whose transport takes longer than its restore. At 1 GiB
+  it does on every host measured (74 s against 10.8 s on CI x86_64, 162 s
+  against 20 s on the dev host), so the trigger has fired: #13, which
+  wires the adapter into runs, weighs the lever against its cost (about
+  three PRs on the always-review list) with D7's table as the input.
 - **Pod memory.** A `DirectoryTar` dump needs twice its size in `tmp`
   during the extraction, on top of the snapshot, copies and WAL (D3).
 - **Per-exec leaks.** 10,924 execs per GiB amplify any leak in the sandbox
@@ -270,7 +299,8 @@ acceptance are set by D3's rule from the table.
   soak, and a failure there is a sandbox bug to fix, not a reason to
   loosen the test.
 - `oci-acceptance` runs one test more, its longest: about 4.5 minutes on
-  the dev host, inside the job's 45-minute timeout.
+  the dev host; on this PR's run the whole acceptance job took 5.3
+  minutes on x86_64 and 7.2 on arm64, inside its 45-minute timeout.
 - Greenmask compatibility rests on its documentation; the tests use
   `pg_dump -Fd` as the stand-in, and no real Greenmask dump is run.
 
@@ -278,7 +308,7 @@ acceptance are set by D3's rule from the table.
 
 - **An exec-input extension of the `Sandbox` port** (decided at #182 STOP
   1: not now). One exec per dump instead of one per chunk; its floor is
-  the in-pod copy, 0.633 s per GiB on the dev host. It needs a writer
+  the in-pod copy, 0.5 to 0.7 s per GiB (D7). It needs a writer
   arm in `boneli-sys`' output loop with a SIGPIPE/EPIPE path, changes the
   port, its contract and both adapters, all on the always-review list,
   about three PRs. The trigger above says when it pays.

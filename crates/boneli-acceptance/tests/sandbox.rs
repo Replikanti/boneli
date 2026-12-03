@@ -1862,13 +1862,20 @@ const AT_SIZE: u64 = boneli_data_postgres::MAX_DUMP_BYTES;
 /// and zero blocks then fill it to exactly [`AT_SIZE`].
 const SAMPLE_ROWS: u64 = 20_000;
 
-/// `transfer_ms` of the 1 GiB registration (ADR-054, D3): provisional,
-/// replaced by 2 x the slowest measured transport rounded up to a minute.
-const BIG_TRANSFER_MS: u64 = 1_800_000;
+/// `transfer_ms` of the 1 GiB registration (ADR-054, D3): 2 x the slowest
+/// transport measured, the dev host's 162.2 s, rounded up to a whole
+/// minute (CI: 74.3 s on x86_64, 127.9 s on arm64).
+const BIG_TRANSFER_MS: u64 = 360_000;
 
-/// `limits.wall_ms` of the 1 GiB load, and of the generation's commands:
-/// provisional, as [`BIG_TRANSFER_MS`], over the slowest exec, the restore.
-const BIG_WALL_MS: u64 = 1_800_000;
+/// `limits.wall_ms` of the 1 GiB load (ADR-054, D3): 2 x its slowest
+/// exec, the restore, 20.0 s on the dev host, rounded up to a whole
+/// minute (CI: 10.8 s on x86_64, 9.2 s on arm64).
+const BIG_WALL_MS: u64 = 60_000;
+
+/// The wall time of each command that makes the dump: a hang bound of the
+/// test's own setup, not a value ADR-054 decides (`pg_dump` took up to
+/// 47 s on the dev host).
+const MAKE_WALL_MS: u64 = 1_800_000;
 
 /// The pods of the at-size test (ADR-054, D3): each container's `/tmp` of
 /// 4 GiB holds the 1 GiB tar, the 1 GiB it extracts to, the restored
@@ -1931,7 +1938,7 @@ fn postgres_data_registered_dump_at_size() {
         format!("t_{r:016x}")
     };
     let long = Limits {
-        wall_ms: BIG_WALL_MS,
+        wall_ms: MAKE_WALL_MS,
         output_bytes: 1 << 20,
     };
     let workspace = || workspace_with("README", b"the workspace of the at-size run\n".to_vec());
@@ -2048,7 +2055,10 @@ fn postgres_data_registered_dump_at_size() {
     let before = pod.sandbox.export(&pod.id).expect("export");
     let timed_pod = Timed::new(&pod.sandbox);
     let mut config = pod.registered("b", vec![big.clone()]);
-    config.limits = long;
+    config.limits = Limits {
+        wall_ms: BIG_WALL_MS,
+        output_bytes: 1 << 20,
+    };
     let data = PostgresData::new(Arc::clone(&timed_pod), config).expect("config");
     let from = timed_pod.logged();
     let (snapshot, load) = timed(|| {
