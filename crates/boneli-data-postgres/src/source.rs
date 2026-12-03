@@ -48,6 +48,32 @@ impl DbName {
     }
 }
 
+/// The OID a call chooses for the database it creates, the identity its
+/// cleanup checks (ADR-052): in [16,384, 2,147,483,647]. Below 16,384
+/// only pg_upgrade may choose one (`FirstNormalObjectId`); at most
+/// 2^31 - 1, every OID is a plain `int4` literal in SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbOid(u32);
+
+/// The lowest OID a `CREATE DATABASE ... OID` may choose.
+pub(crate) const FIRST_OID: u32 = 16_384;
+
+/// How many OIDs [`DbOid`] spans: 2,147,483,647 - 16,384 + 1.
+pub(crate) const OID_COUNT: u64 = 2_147_467_264;
+
+impl DbOid {
+    /// The OID for 64 random bits: `16,384 + r mod 2,147,467,264`.
+    pub(crate) fn from_random(r: u64) -> DbOid {
+        let oid = u64::from(FIRST_OID) + r % OID_COUNT;
+        DbOid(u32::try_from(oid).unwrap_or(FIRST_OID))
+    }
+
+    /// The OID as a number.
+    pub(crate) fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// A parsed [`SnapshotSource`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -163,6 +189,28 @@ mod tests {
                     "{scheme}:{name:?} -> {parsed:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn oid_range_bounds() {
+        assert_eq!(
+            u64::from(i32::MAX as u32) - u64::from(FIRST_OID) + 1,
+            OID_COUNT
+        );
+        for (r, oid) in [
+            (0, 16_384),
+            (2_147_467_263, 2_147_483_647),
+            (2_147_467_264, 16_384),
+            (2_147_467_265, 16_385),
+        ] {
+            assert_eq!(DbOid::from_random(r).get(), oid, "{r}");
+        }
+        let top = DbOid::from_random(u64::MAX).get();
+        assert!((16_384..=2_147_483_647).contains(&top), "{top}");
+        for _ in 0..10_000 {
+            let oid = DbOid::from_random(crate::adapter::random_u64()).get();
+            assert!((16_384..=2_147_483_647).contains(&oid), "{oid}");
         }
     }
 

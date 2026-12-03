@@ -13,8 +13,10 @@
 //! The data tests (#31, ADR-048) run `boneli-data-postgres` on PostgreSQL
 //! in such a pod: its contract suite (`postgres_data_passes_contract`) and
 //! its source forms, sessions and refusals
-//! (`postgres_data_forms_and_sessions`), and noisy seeds and late kills
-//! (`postgres_data_noise_and_late_kills`). They share one pull of
+//! (`postgres_data_forms_and_sessions`), noisy seeds and late kills
+//! (`postgres_data_noise_and_late_kills`), and late kills under a
+//! misconfigured prefix or session name (`postgres_data_misconfiguration`,
+//! #191, ADR-052). They share one pull of
 //! `postgres:17` into a store of their own while they run.
 //!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
@@ -833,10 +835,14 @@ enum Kill {
     /// kill: the server committed.
     After(String),
     /// The run goes to a service that sleeps 5 s in its session before
-    /// the statements, and the exec reports a wall-time kill once the
-    /// server lists that session: a backend that runs on after its psql
-    /// was killed, and commits unless the adapter ends it.
+    /// the statements, with the adapter's own psql flags, and the exec
+    /// reports a wall-time kill once the server lists that session: a
+    /// backend that runs on after its psql was killed, and commits unless
+    /// the adapter ends it.
     Before(String),
+    /// The same, waiting for the session under this listed name (one a
+    /// setting of the configuration gives it, #191).
+    BeforeAs(String, String),
 }
 
 /// The adapter's sandbox with a late kill to order (#188 review).
@@ -855,7 +861,7 @@ impl Late {
         let mut kill = self.kill.lock().unwrap_or_else(PoisonError::into_inner);
         let last = command.args.last().map_or("", String::as_str);
         let matches = match &*kill {
-            Kill::After(p) | Kill::Before(p) => last.starts_with(p.as_str()),
+            Kill::After(p) | Kill::Before(p) | Kill::BeforeAs(p, _) => last.starts_with(p.as_str()),
             Kill::Nothing => false,
         };
         if matches {
@@ -893,19 +899,22 @@ impl Sandbox for Late {
                 assert_eq!(result.status, ExitStatus::Code(0), "{}", shown(&result));
                 Late::killed(result.refusals)
             }
-            Kill::Before(_) => {
-                let application = command
-                    .environment
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == "PGAPPNAME")
-                    .map(|(_, v)| v.clone())
-                    .expect("the adapter names its session");
+            kill @ (Kill::Before(_) | Kill::BeforeAs(..)) => {
+                let application = match kill {
+                    Kill::BeforeAs(_, listed) => listed,
+                    _ => command
+                        .environment
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "PGAPPNAME")
+                        .map(|(_, v)| v.clone())
+                        .expect("the adapter names its session"),
+                };
                 let mut args = vec![
                     String::from("-c"),
                     String::from(
-                        "psql -X -q -c 'SELECT pg_sleep(5)' \"$@\" >/dev/null 2>&1; \
-                         exec sleep 86400",
+                        "psql -X -q -v ON_ERROR_STOP=1 -c 'SELECT pg_sleep(5)' \"$@\" \
+                         >/dev/null 2>&1; exec sleep 86400",
                     ),
                     String::from("late"),
                 ];
@@ -934,7 +943,8 @@ impl Sandbox for Late {
                         String::from("sh"),
                         format!(
                             "SELECT count(*) FROM pg_stat_activity \
-                             WHERE application_name = '{application}'"
+                             WHERE application_name = '{application}' \
+                             AND pid <> pg_backend_pid()"
                         ),
                     ],
                     environment,
@@ -1390,5 +1400,152 @@ fn postgres_data_noise_and_late_kills() {
     }
     assert_eq!(ours(), kept);
     assert!(data.copy(&snapshot, &run("bug-4")).is_ok());
+    pod.sandbox.destroy(&pod.id).expect("destroy");
+}
+
+/// #191 on real PostgreSQL: a misconfigured prefix and settings that
+/// rename the adapter's sessions, each under a kill while the server
+/// still runs the session (ADR-052).
+///
+/// - R1: a second adapter with the first's prefix, killed before its
+///   `CREATE` of the name the first adapter's snapshot has: its cleanup
+///   leaves that snapshot as it was.
+/// - R2: a service file that sets `application_name`: a killed copy
+///   leaves no database, and a copy that is not killed fails at the
+///   session's guard.
+/// - R3: `PGOPTIONS` with `-c application_name=` and `track_activities`
+///   off: the startup packet's name wins and stays listed, so loads and
+///   copies run and a killed copy leaves no database.
+#[test]
+#[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
+fn postgres_data_misconfiguration() {
+    let image = data_image();
+    let pod = DbPod::start(&image, "misconfig", workspace_with("seed.sql", seed_sql()));
+    let late = Arc::new(Late {
+        pod: Arc::clone(&pod.sandbox),
+        kill: Mutex::new(Kill::Nothing),
+    });
+    let source = |text: &str| SnapshotSource::new(text.to_owned());
+    let run = |text: &str| RunId::new(text.to_owned());
+    let names = |prefix: &str| {
+        pod.query(
+            "postgres",
+            &format!(
+                "SELECT datname FROM pg_database WHERE datname LIKE '{prefix}\\_%' \
+                 ORDER BY datname"
+            ),
+        )
+    };
+    // A killed session sleeps 5 s before its statements.
+    let after_the_sleep = |started: Instant| {
+        std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()))
+    };
+    pod.query("postgres", "CREATE DATABASE seeded");
+    pod.query(
+        "seeded",
+        "CREATE TABLE t (v text); INSERT INTO t VALUES ('a')",
+    );
+
+    // R1: the same prefix twice.
+    let first = PostgresData::new(Arc::clone(&late), pod.config("m")).expect("config");
+    let snapshot = first
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load database:seeded: {e}"));
+    assert_eq!(snapshot.as_str(), "m_s1");
+    let second = PostgresData::new(Arc::clone(&late), pod.config("m")).expect("config");
+    late.arm(Kill::Before(String::from("CREATE DATABASE")));
+    let started = Instant::now();
+    match second.load(&pod.id, &source("database:seeded")) {
+        Err(DataError::Failed { detail }) => {
+            println!("data acceptance: a killed load under the same prefix: {detail}");
+            assert!(detail.starts_with("create: timed out"), "{detail}");
+            assert!(detail.contains("not the one this call created"), "{detail}");
+        }
+        other => panic!("a killed load under the same prefix gave {other:?}"),
+    }
+    after_the_sleep(started);
+    let flags = "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = 'm_s1'";
+    assert_eq!(pod.query("postgres", flags), "t|f\n");
+    let copy = first
+        .copy(&snapshot, &run("bug-1"))
+        .unwrap_or_else(|e| panic!("copy of m_s1: {e}"));
+    assert_eq!(pod.query(copy.as_str(), "SELECT v FROM t"), "a\n");
+
+    // R2: a service file. It names the server only, then also the
+    // session.
+    let service = |lines: &[&str]| {
+        let out = pod.sh("printf '%s\\n' \"$@\" > /tmp/pg_service.conf", lines);
+        assert_eq!(out.status, ExitStatus::Code(0), "{}", shown(&out));
+    };
+    service(&["[boneli]", "host=127.0.0.1", "port=5432", "user=postgres"]);
+    let mut config = pod.config("o");
+    config.environment.extend([
+        (String::from("PGSERVICE"), String::from("boneli")),
+        (
+            String::from("PGSERVICEFILE"),
+            String::from("/tmp/pg_service.conf"),
+        ),
+    ]);
+    let data = PostgresData::new(Arc::clone(&late), config).expect("config");
+    let snapshot = data
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load through the service: {e}"));
+    service(&[
+        "[boneli]",
+        "host=127.0.0.1",
+        "port=5432",
+        "user=postgres",
+        "application_name=operator",
+    ]);
+    late.arm(Kill::BeforeAs(
+        String::from("CREATE DATABASE"),
+        String::from("operator"),
+    ));
+    let started = Instant::now();
+    match data.copy(&snapshot, &run("bug-2")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a killed copy under the service gave {other:?}"),
+    }
+    after_the_sleep(started);
+    assert_eq!(names("o"), format!("{}\n", snapshot.as_str()));
+    match data.copy(&snapshot, &run("bug-3")) {
+        Err(DataError::Failed { detail }) => {
+            println!("data acceptance: a copy under the service: {detail}");
+            assert!(detail.starts_with("copy: exit code 1"), "{detail}");
+            assert!(detail.contains("listed as \\\"operator\\\""), "{detail}");
+        }
+        other => panic!("a copy under the service gave {other:?}"),
+    }
+    assert_eq!(names("o"), format!("{}\n", snapshot.as_str()));
+
+    // R3: options in the startup packet.
+    let mut config = pod.config("p");
+    config.environment.push((
+        String::from("PGOPTIONS"),
+        String::from("-c application_name=operator -c track_activities=off"),
+    ));
+    let data = PostgresData::new(Arc::clone(&late), config).expect("config");
+    let snapshot = data
+        .load(&pod.id, &source("database:seeded"))
+        .unwrap_or_else(|e| panic!("load under PGOPTIONS: {e}"));
+    let copy = data
+        .copy(&snapshot, &run("bug-4"))
+        .unwrap_or_else(|e| panic!("copy under PGOPTIONS: {e}"));
+    let kept = format!("{}\n{}\n", copy.as_str(), snapshot.as_str());
+    assert_eq!(names("p"), kept);
+    late.arm(Kill::Before(String::from("CREATE DATABASE")));
+    let started = Instant::now();
+    match data.copy(&snapshot, &run("bug-5")) {
+        Err(DataError::Failed { detail }) => {
+            assert!(detail.starts_with("copy: timed out"), "{detail}");
+            assert!(!detail.contains("may remain"), "{detail}");
+        }
+        other => panic!("a killed copy under PGOPTIONS gave {other:?}"),
+    }
+    after_the_sleep(started);
+    assert_eq!(names("p"), kept);
     pod.sandbox.destroy(&pod.id).expect("destroy");
 }
