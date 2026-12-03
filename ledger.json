@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: runner selection, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "8e6785b9",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T02:01:42+00:00",
+   "updated_at": "2026-12-03T02:22:04+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -921,10 +921,10 @@
     "sandbox"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2039,16 +2039,16 @@
    "title": "boneli-sys: host-test time bounds fail on a host that starves one thread for minutes (CADENCE_STALL, SETUP_TIMEOUT, IO_BUF_HANG, reap after SetupTimeout)",
    "epic": null,
    "order": 79,
-   "state": "pr-review",
-   "owner": "3e89490c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 184,
-   "note": "PR #184 open",
-   "updated_at": "2026-12-02T19:52:13+00:00",
+   "note": "closed on GitHub",
+   "updated_at": "2026-12-03T02:22:04+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -2212,22 +2212,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T09:16:08+00:00",
-   "issue": 9,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "d1d668e0",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T09:35:33+00:00",
-   "issue": 175,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "32b593b4",
-   "note": null
-  },
   {
    "at": "2026-12-02T09:40:28+00:00",
    "issue": 162,
@@ -2611,6 +2595,22 @@
    "to": "implementing",
    "by": "38a5bd5c",
    "note": null
+  },
+  {
+   "at": "2026-12-03T02:22:04+00:00",
+   "issue": 178,
+   "from": "pr-review",
+   "to": "done",
+   "by": "sync",
+   "note": "closed on GitHub"
+  },
+  {
+   "at": "2026-12-03T02:22:04+00:00",
+   "issue": 49,
+   "from": "ready",
+   "to": "claimed",
+   "by": "8e6785b9",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2631,14 +2631,13 @@
   33,
   49,
   69,
-  178,
   182,
   190,
   191,
   192
  ],
  "xopen": [],
- "updated_at": "2026-12-03T02:17:20+00:00",
+ "updated_at": "2026-12-03T02:22:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
