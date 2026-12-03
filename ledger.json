@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: selection ADR, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "8e6785b9",
-   "pr": null,
+   "pr": 202,
    "note": "",
-   "updated_at": "2026-12-03T07:58:50+00:00",
+   "updated_at": "2026-12-03T17:48:43+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2288,14 +2288,6 @@
  "log": [
   {
    "at": "2026-12-03T00:40:34+00:00",
-   "issue": 182,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-03T00:40:34+00:00",
    "issue": 191,
    "from": "blocked",
    "to": "ready",
@@ -2685,6 +2677,14 @@
    "to": "pr-review",
    "by": "1e688737",
    "note": null
+  },
+  {
+   "at": "2026-12-03T17:48:43+00:00",
+   "issue": 49,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "8e6785b9",
+   "note": null
   }
  ],
  "open": [
@@ -2711,7 +2711,7 @@
   199
  ],
  "xopen": [],
- "updated_at": "2026-12-03T09:17:54+00:00",
+ "updated_at": "2026-12-03T17:48:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2721,7 +2721,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796284306,
+  "at": 1796320123,
   "private": false
  },
  "schema": 2,
