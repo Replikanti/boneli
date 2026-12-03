@@ -2067,11 +2067,13 @@ code.
   judges wiring and liveness only (own file read in at least 5 of 20
   slots, the parent's in at most 5, a stall bound of 3 s, since #178
   judged on the largest gap less the keeper thread's run delay over it,
-  at most the gap: the increment from the last look before the gap began
-  (a read in progress allowed for by `max_read`) to the first look after
-  it ended, since the kernel books a wait for a CPU when the thread runs
-  again; the first gap from the keeper thread's start; the plain gap
-  where neither end was measured); the
+  at most the gap: the increment from the delay read before the report of
+  the last look showing at most r − 2 reads (r = the reads of the look
+  before the gap shows, so before the gap began) to the delay read after
+  the report of the first look that shows the gap, since the kernel books
+  a wait for a CPU when the thread runs again; no read duration enters
+  the bound; the first gap from the keeper thread's start; the plain gap
+  where a sample is missing); the
   cadence (reads per period, late reads, longest gap) is pinned by unit
   tests of `run` on a fake clock (the real wait by the quickest of up
   to 200 one-period waits, under 1.5 periods), because under

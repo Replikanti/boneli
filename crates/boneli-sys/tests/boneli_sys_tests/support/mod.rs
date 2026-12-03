@@ -286,26 +286,29 @@ pub fn own_wait_over(wall: Duration, delay: Option<Duration>, bound: Duration) -
     run_delay::own_time(wall, delay) >= bound || wall >= own_wait_ceiling(bound)
 }
 
-/// The wall-clock ceiling of a [`wait_own`] with `bound`: 5 × `bound`, 600 s
-/// for the buffered writer's 120 s. Own time alone never ends a hang that
-/// spins on a starved host: at the 48th of the wall time the writers got at
-/// 100 %/24×2 (#178, the least own/wall ratio measured), 120 s of own time
-/// take 96 min, past the end of both CI jobs that run the writers, which
-/// then end with no message. The factor sits between two limits:
+/// The wall-clock ceiling of a [`wait_own`] with `bound`: 2.5 × `bound`,
+/// 300 s for the buffered writer's 120 s. Own time alone never ends a hang
+/// that spins on a starved host: at the 48th of the wall time the writers
+/// got at 100 %/24×2 (#178, the least own/wall ratio measured), 120 s of
+/// own time take 96 min, past the end of both CI jobs that run the
+/// writers, which then end with no message. The factor sits between two
+/// limits:
 ///
 /// - Above: the ceiling must fire inside the shorter job, `floor`
-///   (`timeout-minutes: 15`), with room for the rest of it. On this PR's
-///   run 46979156143 the steps before the host tests took 109 s and the
-///   host tests 97 s in all, 3.4 min together; 5 leaves 5 min of the 15 for
-///   them (and 20 of the `sandbox` job's 30). 7 (840 s) would leave 1 min.
+///   (`timeout-minutes: 15`, 900 s), for both buffered writers, which take
+///   `exclusive()` and so run one after the other, and a regression that
+///   spins hangs both (#184 review, run 3). On this PR's run 46979156143
+///   the steps before the host tests took 109 s and the host tests 97 s in
+///   all: 109 + 97 + 2 × 300 = 806 s, 94 s left. A factor of 3 (360 s)
+///   gives 926 s, past the job's end.
 /// - Below: an honest writer must not reach it. Its own time was at most
-///   5 s (idle, own about wall) and 1.57 s at 100 %/24×2; at 600 s it would
-///   need under 5 / 600 = a 120th of the wall time as own time, 2.5 times
-///   less than the least ratio measured (a 48th). At 1 (120 s) the
-///   slowest honest wall runs measured would reach it: a run past 120 s,
-///   its loop 88 s, at 100 %/16×2 (#165, #178).
+///   5 s on an idle host, where own time is about wall time, and 1.57 s at
+///   100 %/24×2; at 300 s that needs under 1.57 / 300 = a 191st of the wall
+///   time as own time, 4 times less than the least ratio measured (a 48th).
+///   The slowest honest wall run measured passed the old 120 s wall bound
+///   (100 %/16×2, #165): 300 s is 2.5 times that.
 pub fn own_wait_ceiling(bound: Duration) -> Duration {
-    bound.saturating_mul(5)
+    bound.saturating_mul(5) / 2
 }
 
 /// [`wait_bounded`] in the child's own time: the wait fails once its wall
@@ -363,8 +366,8 @@ fn own_wait_bound_is_inclusive() {
     let bound = s(120);
     assert!(own_wait_over(s(120), None, bound));
     assert!(!own_wait_over(Duration::from_millis(119_999), None, bound));
-    assert!(!own_wait_over(s(300), Some(s(200)), bound));
-    assert!(own_wait_over(s(320), Some(s(200)), bound));
+    assert!(!own_wait_over(s(250), Some(s(200)), bound));
+    assert!(own_wait_over(s(270), Some(s(140)), bound));
     assert!(!own_wait_over(s(10), Some(s(20)), bound));
 }
 
@@ -373,26 +376,27 @@ fn own_wait_has_a_wall_ceiling() {
     let s = Duration::from_secs;
     let bound = s(120);
     // Inside the shorter of the two CI jobs that run the buffered writers,
-    // `floor` (15 min), with 5 min left for the rest of it (#184 review,
-    // run 2).
-    assert_eq!(own_wait_ceiling(bound), s(600));
-    assert!(own_wait_ceiling(bound) + s(300) <= s(15 * 60));
+    // `floor` (15 min), for both writers one after the other (they take
+    // `exclusive()`), after the 109 s of steps and the 97 s of host tests
+    // measured, with a minute left (#184 review, run 3).
+    assert_eq!(own_wait_ceiling(bound), s(300));
+    assert!(s(109) + s(97) + own_wait_ceiling(bound) * 2 + s(60) <= s(15 * 60));
     // A spinning hang on a host that gives it a 48th of the wall time
-    // (#178) has 12.5 s of own time after 600 s: the ceiling ends it,
+    // (#178) has 6.25 s of own time after 300 s: the ceiling ends it,
     // inclusive.
     assert!(own_wait_over(
-        s(600),
-        Some(Duration::from_millis(587_500)),
+        s(300),
+        Some(Duration::from_millis(293_750)),
         bound
     ));
     assert!(!own_wait_over(
-        Duration::from_millis(599_999),
-        Some(Duration::from_millis(587_500)),
+        Duration::from_millis(299_999),
+        Some(Duration::from_millis(293_750)),
         bound
     ));
     // A starved honest writer (past 120 s of wall time at 100 %/16×2, #165)
-    // is far below it.
-    assert!(!own_wait_over(s(300), Some(s(290)), bound));
+    // is below it.
+    assert!(!own_wait_over(s(200), Some(s(190)), bound));
 }
 
 /// The output of one program run in a sandbox.

@@ -523,7 +523,7 @@ const KEEPER_FLOOR: u64 = 64 << 20;
 /// host stretched its loop to 88 s and the run past 120 s at 100 %/16×2
 /// (#165, #178); own time leaves out what the writer spent waiting for a
 /// CPU, so the same run finishes. A hang still ends at the wall-clock
-/// ceiling of 5 times this, 10 min ([`support::own_wait_ceiling`]).
+/// ceiling of 2.5 times this, 5 min ([`support::own_wait_ceiling`]).
 const IO_BUF_HANG: Duration = Duration::from_secs(120);
 
 /// Cap of the wait for the keeper's next read after the writer's end

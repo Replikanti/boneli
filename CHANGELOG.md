@@ -1743,12 +1743,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-sys` host tests (#178): three bounds no longer fail on a host
   that starves one thread for minutes. `keeper_reads_its_own_sandbox`
   judges its 3 s stall bound on the keeper's largest gap less the keeper
-  thread's run delay over that gap, read from `schedstat` after every
-  slot from before the gap to after it, at most the gap (the plain gap
+  thread's run delay over that gap, read from `schedstat` around the
+  keeper's report after every slot, from a look before the gap (found by
+  read counts) to the look that shows it, at most the gap (the plain gap
   where that delay was not measured); the buffered writer's 120 s hang
   bound is its own time, wall time less its most delayed thread's run
-  delay (`support::wait_own`), with a wall-clock ceiling of 5 times the
-  bound, inside the 15 min `floor` job; a run that would be `Held` but
+  delay (`support::wait_own`), with a wall-clock ceiling of 2.5 times
+  the bound, so both writers fit inside the 15 min `floor` job; a run that would be `Held` but
   whose wait for the keeper's next read its 120 s cap ends before 200
   witness ticks is inconclusive and retried, not `KeeperStalled`. Where
   the kernel does not count run delays, the plain clock applies. Every
