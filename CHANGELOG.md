@@ -1716,6 +1716,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sandbox-linux` (#190, ADR-049 D7): the fast commit check of the
+  adapter root sees through overlayfs and ecryptfs. A root on either
+  passed on its own type before, although a pod's `fsync` reaches the
+  file system beneath: overlay's upper file, ecryptfs's lower one. The
+  check now reads the backing directory from mountinfo (`upperdir=`, the
+  ecryptfs source), proves it (a mark file made in the root must appear in
+  the upper directory, at `new` and every `create`; the ecryptfs mount
+  point's inode must be the source's) and runs the unchanged counter and
+  probe steps on its file system. What it cannot read or prove, a second
+  stacking level, and aufs and shiftfs roots refuse as "cannot be told";
+  same id `ext4-fast-commit`, same override. The floor leg's new `stacked`
+  step runs `stacked_roots_on_real_overlays` on overlays over loop-mounted
+  ext4 with and without fast commits.
 - `boneli-sys` (#156): the child of `spawn` closes every descriptor but its
   three stdio sources, its listener socket and its report pipe right after
   the clone, as an anchor's and a join's do (ADR-042 D3). Before, a child

@@ -553,3 +553,123 @@ fn fake_proc_root_check_is_host_independent() {
         other => panic!("not refused: {other:?}"),
     }
 }
+
+/// The directory of the floor guest's stacked fixtures (`tools/floor-guest.sh
+/// stacked`); unset or empty, `stacked_roots_on_real_overlays` skips.
+const STACKED_VAR: &str = "BONELI_SANDBOX_LINUX_STACKED";
+
+/// What a verdict of the root check was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    FastCommits,
+    CannotTell,
+    Passes,
+}
+
+/// The stacked-root check of ADR-049 D7 on real overlays over loop-mounted
+/// ext4 with and without fast commits, and a tmpfs (made by the floor
+/// guest's `stacked` step): each fresh root gets the verdict of its
+/// fixture, by kind, with the real stat, mark and probes. Prints every
+/// verdict and a summary line `floor.yml` looks for.
+#[test]
+#[ignore = "host: overlays over loop-mounted ext4 (the floor guest's stacked step)"]
+fn stacked_roots_on_real_overlays() {
+    let base = std::env::var(STACKED_VAR).unwrap_or_default();
+    if base.is_empty() {
+        report(&format!(
+            "stacked_roots_on_real_overlays: skipped: {STACKED_VAR} is unset (the floor guest \
+             sets it)"
+        ));
+        return;
+    }
+    let base = PathBuf::from(base);
+    // In this order: the first `ovl-fc` check probes, so its counters have
+    // moved by the last one.
+    let cases: [(&str, u32, Verdict); 7] = [
+        (
+            "ovl-fc",
+            preflight::FAST_COMMIT_PROBES,
+            Verdict::FastCommits,
+        ),
+        ("ovl-nofc", preflight::FAST_COMMIT_PROBES, Verdict::Passes),
+        ("ovl-tmpfs", preflight::FAST_COMMIT_PROBES, Verdict::Passes),
+        (
+            "fc/plain",
+            preflight::FAST_COMMIT_PROBES,
+            Verdict::FastCommits,
+        ),
+        (
+            "ovl-stale",
+            preflight::FAST_COMMIT_PROBES,
+            Verdict::CannotTell,
+        ),
+        ("ovl-nofc", 0, Verdict::Passes),
+        ("ovl-fc", 0, Verdict::FastCommits),
+    ];
+    let mut expected = 0;
+    for (n, (dir, probes, want)) in cases.iter().enumerate() {
+        let root = base
+            .join(dir)
+            .join(format!("root-{}-{n}", std::process::id()));
+        fs::create_dir(&root).unwrap_or_else(|e| panic!("mkdir {}: {e}", root.display()));
+        let start = std::time::Instant::now();
+        let found =
+            preflight::root_file_system(&Sources::host(), &root, HostOverrides::default(), *probes);
+        let took = start.elapsed();
+        // Empty: the mark and the probes removed their files.
+        fs::remove_dir(&root).unwrap_or_else(|e| panic!("rmdir {}: {e}", root.display()));
+        let (got, text) = match &found {
+            Ok(None) => (Verdict::Passes, String::new()),
+            Err(gap) => {
+                assert_eq!(gap.id(), ROOT_ID);
+                let text = gap.to_string();
+                if text.contains("cannot be told") {
+                    (Verdict::CannotTell, text)
+                } else {
+                    assert!(text.contains("with fast commits"), "{text}");
+                    (Verdict::FastCommits, text)
+                }
+            }
+            Ok(Some(o)) => panic!("overridden without an override: {o}"),
+        };
+        report(&format!(
+            "stacked_roots_on_real_overlays: {dir}, {probes} probes, {:.1} ms: {got:?}: {text}",
+            took.as_secs_f64() * 1000.0
+        ));
+        assert_eq!(got, *want, "{dir}, {probes} probes: {text}");
+        match (*dir, *probes) {
+            // The symlink in upperdir= was followed to the loop device.
+            ("ovl-fc", 3) => assert!(
+                text.contains("is on overlay, whose upper directory")
+                    && text.contains("/fc-link/")
+                    && text.contains("device loop"),
+                "{text}"
+            ),
+            ("fc/plain", _) => assert!(
+                !text.contains("overlay") && text.contains("device loop"),
+                "{text}"
+            ),
+            ("ovl-stale", _) => assert!(text.contains("did not appear"), "{text}"),
+            ("ovl-nofc", 3) => {
+                // Three real probes through the overlay left the upper's
+                // counters at 0.
+                let (dev, _) = fs::metadata(base.join("nofc"))
+                    .map(|m| (m.dev(), m.ino()))
+                    .expect("stat nofc");
+                let (major, minor) = preflight::dev_numbers(dev);
+                let device = fs::read_link(format!("/sys/dev/block/{major}:{minor}"))
+                    .expect("its sysfs link");
+                let name = device.file_name().expect("a name").to_string_lossy();
+                let info = fs::read_to_string(format!("/proc/fs/ext4/{name}/fc_info"))
+                    .expect("its fc_info");
+                assert_eq!(preflight::fc_counters(&info), Ok((0, 0)), "{name}");
+            }
+            _ => {}
+        }
+        expected += 1;
+    }
+    report(&format!(
+        "stacked_roots_on_real_overlays: {expected} of {} verdicts as expected",
+        cases.len()
+    ));
+}

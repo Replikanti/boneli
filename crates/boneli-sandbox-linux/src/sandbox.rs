@@ -118,7 +118,9 @@ impl LinuxSandbox {
     }
 
     /// [`LinuxSandbox::new`] with the runner's own cgroup at `cgroup` and
-    /// the host read from `sources`.
+    /// the host read from `sources`. A root on overlayfs gets one mark in
+    /// its check, an empty file made and removed there, no sync, which
+    /// proves its upper directory (ADR-049, D7).
     pub(crate) fn new_in(
         config: LinuxSandboxConfig,
         cgroup: Result<PathBuf, String>,
@@ -139,7 +141,8 @@ impl LinuxSandbox {
             }
         }
         // The root's file system, with probes: nothing has written there
-        // yet (ADR-049).
+        // yet (ADR-049). A stacked root: the file system of its upper or
+        // lower directory (D7).
         match preflight::root_file_system(&sources, &root, config.host, FAST_COMMIT_PROBES) {
             Ok(found) => overridden.extend(found),
             Err(gap) => {
@@ -176,6 +179,8 @@ impl LinuxSandbox {
     /// refused check, else what its overrides let through is reported. The
     /// root's file system is read without a probe: every `create` writes
     /// and syncs the pod's name files there, which is one (ADR-049, D3).
+    /// A root on overlayfs gets one mark here too, at every `create` (one
+    /// create and one unlink, no sync; D7).
     fn preflight(&self) -> Result<(), SandboxError> {
         let host = preflight::check(&self.sources, self.host);
         let root = preflight::root_file_system(&self.sources, &self.root, self.host, 0);

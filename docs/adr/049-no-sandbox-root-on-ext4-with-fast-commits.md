@@ -5,7 +5,10 @@
 
 Implements #179. Closes the ext4 `fast_commit` known limit of ADR-046 D6:
 measured on Linux 6.1 and 7.2, and refused. Adds a fifth check with an
-override to the host preflight of ADR-042 D9.
+override to the host preflight of ADR-042 D9. Amended by #190 while still
+proposed (operator decision at STOP 1 of #190): D7 applies the same check
+through overlayfs and ecryptfs to the file system beneath, with the same
+id and override.
 
 ## Context
 
@@ -46,6 +49,38 @@ root (`LinuxSandboxConfig::root`). Container root filesystems come from
 `Rootfs` and are overlays; an `fsync` through an overlay without an upper
 layer never reaches a lower file (`ovl_fsync`). Broker sockets are no
 files to sync.
+
+**Stacked roots** (#190, read in the v6.1.192 and v7.2.10 stable trees,
+not run there; the floor run of D5 runs the overlay case on 6.1). The root
+itself may sit on a stacking file system, whose `fsync` reaches the file
+system beneath in the caller:
+
+- overlayfs syncs the upper file only: `ovl_fsync`, "Don't sync lower
+  file" (6.1 `fs/overlayfs/file.c:463-480`, 7.2 `:442-465`), so `lowerdir`
+  never matters. An overlay without an upper layer is forced read-only
+  (6.1 `super.c:2110-2112`, 7.2 `super.c:1464-1466`). An overlay cannot be
+  the upper layer of another (`DCACHE_OP_REAL`; 6.1 `super.c:906-907`, 7.2
+  `params.c:328-329`).
+- `upperdir=` in mountinfo is the string the mounter passed (6.1
+  `super.c:542`, `match_strdup`; 7.2 `params.c:451`, "Store the user
+  provided path string"), or the `d_path` of a layer passed by descriptor
+  (7.2 `params.c:480`). `seq_show_option` octal-escapes `,`, blank, tab,
+  newline and `\` in the value (`include/linux/seq_file.h`, 6.1 `:239-248`,
+  7.2 `:264-273`). The kernel looked the string up relative to the
+  mounter's working directory after its own unescaping (`ovl_unescape`;
+  6.1 `super.c:897-903`, 7.2 `params.c:269-292`), so a relative path, or
+  one that holds `\`, cannot be read back exactly; and the directory the
+  string names now may not be the one looked up then.
+- ecryptfs: `kern_path(source)` (6.1 `fs/ecryptfs/main.c:527`, 7.2 `:484`)
+  on an anonymous device of its own; `inode->i_ino = lower_inode->i_ino`
+  (6.1 `inode.c:52`), which `ecryptfs_getattr` reports (`inode.c:1007` to
+  `1024`); `ecryptfs_fsync` calls `vfs_fsync` on the lower file (6.1
+  `file.c:318-327`). `mangle` prints the source with blank, tab, newline,
+  `\` and `#` escaped (`fs/proc_namespace.c:87-89`, both trees).
+- FUSE is no such case: `fuse_fsync` sends `FUSE_FSYNC` to the daemon (7.2
+  `fs/fuse/file.c:540-581`), and `passthrough.c` forwards read, write,
+  splice and mmap, not `fsync`.
+- Out of tree, aufs and Ubuntu's shiftfs also pass `fsync` down.
 
 ## Measurement
 
@@ -214,8 +249,9 @@ systems of the host are not the adapter's to check.
    No line names it where a file system gives its files a device number of
    their own (the files of a btrfs subvolume); ext4 reports its block
    device in `st_dev` and in mountinfo alike. Such a root passes, and so
-   does a type other than `ext2`, `ext3` or `ext4` (tmpfs, overlay,
-   btrfs, xfs, f2fs). Lines that disagree cannot be told.
+   does a type other than `ext2`, `ext3` or `ext4` (tmpfs, btrfs, xfs,
+   f2fs, FUSE), except the stacking types of D7. Lines that disagree
+   cannot be told.
 3. The device's name: the last component of the link
    `/sys/dev/block/<major>:<minor>`, which is the name ext4 uses under
    `/proc/fs/ext4/` (`sda1`, `dm-0`, `nvme0n1p2`, `loop0`).
@@ -240,6 +276,13 @@ which is a probe of its own, and fast commits cannot be turned on by a
 remount (`ext4_fill_super` sets them from the superblock feature; the
 remount options have no such switch outside `CONFIG_EXT4_DEBUG`).
 
+A root on overlayfs gets one mark (D7) in every check, at `new` and at
+every `create`: one exclusive create and one unlink in the root, no data
+and no sync. `create` still runs no probe. The mark runs at `create` too
+because the upper directory's proof is only as old as the check: an
+operator can bind another directory over the string's path while the
+runner lives.
+
 ### D4. Numbers
 
 - **3 probes at `new`.** A probe is missed only when a full commit lands
@@ -258,6 +301,36 @@ remount options have no such switch outside `CONFIG_EXT4_DEBUG`).
   measured at 10 of 100 ms on 6.1; 4.07 s the longest at the floor quota.
 - **6.16 and 6.18**: release boundaries read in the stable tree, with the
   file each comes from (Context).
+- **1 resolved stacking level** (D7). The kernel's
+  `FILESYSTEM_MAX_STACK_DEPTH` of 2 allows a second level. Proving it would
+  need a second proof through a layer the runner does not write through,
+  and no host that stacks twice under an adapter root is known, so it is
+  refused as "cannot be told" (the override's case). At 2 levels the check
+  would carry code no host exercises; at 0 it would be the limit #190
+  closes.
+- **1 mark per check.** One exclusive create under a name unique per
+  process and call (`stack-mark-<pid>-<n>`) either appears in the upper
+  directory or not; a second mark in the same check adds nothing, and none
+  at `create` would leave the bind-over case of D3 open until the next
+  `new`.
+- **3 probes, unchanged, for a stacked root too.** The probes write
+  through the root, so through the stacking layer, and reach the backing
+  file in the same order as on a plain root: overlay writes the upper file
+  directly, and ecryptfs writes the lower page inside
+  `file_write_and_wait` of the same `fsync`. So the per-probe bound above
+  (commit rate times gap) holds for the backing file system: at most 0.024
+  per probe and 1.4 × 10⁻⁵ for three.
+- **128 MiB per floor image** (D5). e2fsprogs'
+  `ext2fs_default_journal_size` gives 4,096 journal blocks from 32,768
+  blocks of 4 KiB (128 MiB) up, and `-O fast_commit` adds 4,096 / 64 = 64
+  blocks for fast commits. The kernel refuses a fast-commit journal whose
+  remainder is under `JBD2_MIN_JOURNAL_BLOCKS` (1,024). At 64 MiB the
+  journal would get 1,024 + 16 blocks, a remainder of exactly that
+  minimum, so any change in the defaults would break the step; 128 MiB
+  gives 4,096 + 64, four times the minimum, for two sparse files in the
+  throwaway guest. Derived, not
+  measured: the step's `dumpe2fs -h` output (Journal size, Fast commit
+  length) in the PR's floor run shows the real values.
 
 ### D5. Tests
 
@@ -294,6 +367,54 @@ disagreeing lines decided by the first, the minor's high bits dropped, the
 override ignored, the root not removed on refusal, the `create` check
 removed, its override not reported, and a `create` that probes.
 
+Stacked roots (#190): unit tests `mountinfo_lines_decode`,
+`octal_unescape_round_trips_every_byte`, `overlay_upperdir_option`,
+`stacked_overlay_fast_commit_refuses`,
+`stacked_overlay_without_fast_commit_passes`,
+`stacked_ecryptfs_fast_commit_refuses`,
+`stacked_ecryptfs_without_fast_commit_passes`,
+`stacked_overlay_maps_root_into_upper`,
+`stacked_read_only_overlay_without_upper_passes`,
+`stacked_cannot_tell_refuses` (38 rows, each also under the override),
+`stacked_create_marks_without_probe`,
+`mark_is_seen_only_in_its_own_directory` and
+`mark_names_are_unique_across_threads`. Stat and mark are seams of
+`Sources` next to the probe; the mark seam sees a mark only in the one
+directory the fixture calls the true upper directory. The host test
+`stacked_roots_on_real_overlays` runs in the floor guest, whose `stacked`
+step makes, as root inside the throwaway VM, two 128 MiB ext4 images with
+ADR-049's mkfs flags, one with `-O fast_commit` (the step refuses unless
+`dumpe2fs -h` shows the feature on exactly that one), loop-mounts them,
+adds a tmpfs, and mounts overlays over each with `--no-canonicalize`: the
+fast-commit one names its upper directory through a symlink, and a fourth
+has a stale `upperdir=` (a bind mounted over the string's path after the
+overlay). The test binaries stay unprivileged (operator decision 1 at
+STOP 1 of #190: the floor guest, not a `sudo` step in `ci.yml`). It checks
+seven fresh roots with the real stat, mark and probes, by verdict kind:
+the fast-commit overlay refused for fast commits on a `loop` device with
+the symlinked string in the text, the other overlay passing with its
+upper's counters still at 0 after three real probes, the tmpfs overlay
+passing, a plain directory on the fast-commit image refused (the first
+real-host refusal of D2's plain path), the stale overlay refused as
+"cannot be told", and the two overlays again at `create` (no probe). It
+prints every verdict and `7 of 7 verdicts as expected`, which `floor.yml`
+looks for; elsewhere (`ci.yml`'s `sandbox` legs, the development host)
+`BONELI_SANDBOX_LINUX_STACKED` is unset, and it prints `skipped:`.
+ecryptfs is tested on fixtures only (D6).
+
+Eighteen hand-applied mutants of D7, each failing a unit test above:
+`upperdir=` ignored, the mark skipped, the mark's answer ignored, a
+relative `upperdir=` accepted, a `\` accepted, a two-digit escape, `\000`
+accepted, the first or the last holding mount instead of the deepest, a
+string prefix instead of a component prefix, a `rw` overlay without
+`upperdir=` passing, a second level passing, the ecryptfs inode check or
+its device check dropped, the probe on the backing directory instead of
+the root, `create` skipping the mark, aufs and shiftfs passing, and lines
+that disagree on source or options taken as one file system. Each
+"cannot be told" row asserts its own reason, so a mutant that refuses for
+another reason fails it (the relative and `\` mutants survived until the
+reasons were added).
+
 ### D6. Known limits
 
 - 6.2 to 6.17 and 6.18 to 7.1 were read, not run.
@@ -309,22 +430,76 @@ removed, its override not reported, and a `create` that probes.
   `/proc/fs/ext4` entry and is refused as "cannot be told" (the override).
   ext3 has had no driver of its own since 4.3, and a kernel built with
   `CONFIG_EXT4_USE_FOR_EXT2` mounts ext2 with the ext4 driver too.
-- A root on a stacking file system passes on its own type, also where
-  the file system beneath is ext4 with fast commits: the check reads the
-  type of the mount the root is on, not of the file systems a stacked one
-  sits on. Two such file systems pass a pod's `fsync` down in the caller,
-  so it reaches the ext4 beneath. **overlayfs**: `ovl_fsync` syncs the
-  upper file, so a sealed layer written through an overlay root is
-  reached (v7.2.10 `fs/overlayfs/file.c`; an overlay mounted `volatile`
-  syncs nothing). **ecryptfs**: `ecryptfs_fsync` calls `vfs_fsync` on the
-  lower file (v6.1.192 `fs/ecryptfs/file.c:318` to `327`, the same in
-  v7.2.10), for example a root under an ecryptfs home directory. Both read
-  in the source, not run.
+- Stacked roots (D7, #190), what stays open:
+  - Out-of-tree stacking file systems other than aufs and shiftfs pass on
+    their own type; the check does not know them.
+  - A second stacking level is refused as "cannot be told", also where the
+    file system at the bottom has no fast commits (the override).
+  - ecryptfs is tested on fixtures built from the source lines of Context
+    only: a real ecryptfs mount needs an auth token in the kernel keyring
+    (`ecryptfs_sig=`), and the offline floor guest has nothing to make one
+    (an assumption: Debian's generic cloud image is expected to carry
+    neither ecryptfs-utils nor keyutils; `dpkg-query -W ecryptfs-utils
+    keyutils` in the guest would show it). The overlay path runs on a real
+    6.1 kernel in the floor guest.
+  - An overlay whose upper directory the runner's user cannot look up (a
+    container engine's root-only storage) refuses as "cannot be told".
+    The text names the directory and the override.
+  - The proof is as old as the check: an upper directory replaced between
+    a `create`'s check and the pod's `fsync` is found by the next `create`.
 - An overridden host keeps the measured bound: on 6.1, a pod can hold every
   write to the root's file system for seconds.
 - The VM's disk sat on a tmpfs, with no device latency. Device latency
   lengthens each fast commit and so each hold; it does not remove it.
 - One VM setup, 3 to 5 runs per cell, on a quiet host.
+
+### D7. Stacked roots (#190)
+
+When the root's own mount (found by D2 steps 1 and 2) is `overlay` or
+`ecryptfs`, the check judges the file system of the directory beneath it
+that a pod's `fsync` reaches, by the unchanged D2 steps (device, type,
+`fc_info`, the probes through the root), with the same id
+`ext4-fast-commit` and the same override. Anything it cannot read, parse
+or prove refuses as "cannot be told" (operator decisions 3 and 4 at STOP 1
+of #190).
+
+1. **One superblock.** Every mountinfo line of the root's device must
+   agree on type, source and super options; otherwise cannot be told.
+2. **The mount the root is reached through**: the line whose mount point
+   is the longest prefix of the root, component by component (`/srv/a`
+   does not hold `/srv/ab`). No such line, or two lines with that mount
+   point and different mount roots: cannot be told.
+3. **overlay**: exactly one `upperdir=` super option, its key equal to
+   `upperdir` byte for byte after decoding the kernel's `\ooo` escapes,
+   its value decoded the same way (`\000`, a `\` without three octal
+   digits or a value above 255 is an error). Without one the root passes
+   only when the super options begin with `ro` (no upper layer); otherwise
+   cannot be told. The value must be absolute and hold no `\` after
+   decoding. The backing directory is upper / mount root / the root's path
+   below the mount point. **Proof**: a `create_new` empty file
+   `stack-mark-<pid>-<n>` (mode 0600) in the root must be a regular file
+   in that directory too; it is removed through the root on every path.
+   Not seen: cannot be told ("a file made in the root did not appear in
+   ..."); an error: cannot be told with the error. `lowerdir` is never
+   read: `ovl_fsync` does not sync a lower file.
+4. **ecryptfs**: the decoded source must be absolute. A line of the device
+   with the mount root `/` must exist, and the mount point of that line
+   must be on the root's device with the inode number of the source;
+   otherwise cannot be told. The backing directory is the source. No mark:
+   the inode is the proof.
+5. **Below**: the backing directory's device by `stat` (symlinks followed,
+   as the kernel's `LOOKUP_FOLLOW` was), its lines by mountinfo. No line
+   passes (a btrfs subvolume, D2.2). `overlay`, `ecryptfs`, `aufs` or
+   `shiftfs` there: a second level, cannot be told (D4). ext2, ext3, ext4:
+   D2 steps 3 to 5. Any other type passes.
+6. **aufs and shiftfs roots** cannot be told: both pass `fsync` down and
+   neither is resolved here. Other out-of-tree stacking types pass on
+   their own type (D6).
+
+Refusals name the chain: "the adapter root R is on overlay, whose upper
+directory U is on ext4 with fast commits: ...", and the fix text says that
+for a root on overlayfs or ecryptfs the upper or lower directory's file
+system is the one to change.
 
 ## Consequences
 
@@ -334,6 +509,13 @@ removed, its override not reported, and a `create` that probes.
   root passes.
 - `new` writes and syncs up to three one-byte files in a fresh root on
   ext4; every `create` reads one more `/proc` file there.
+- A root on overlayfs gets one mark per check, at `new` and at every
+  `create`: one create and one unlink in the root, no sync (D3). ENOSPC on
+  the upper layer then refuses a `create`, where the pod would fail
+  anyway.
+- A root on overlayfs whose upper directory is root-only, or that stacks
+  twice, or on aufs or shiftfs, now refuses where it passed before; the
+  error names the override.
 - ADR-046 D6's `fast_commit` bullet gets one sentence pointing here.
 
 ## Alternatives considered
@@ -356,10 +538,35 @@ removed, its override not reported, and a `create` that probes.
 - **Refuse only before 6.18**, or only on 6.1. Rejected at STOP 1: the
   boundary is read, not measured, and the gate would let through 6.18 to
   7.1 on the strength of one release run.
+- **Stacked roots, matching `statfs` `f_fsid`** to find the backing file
+  system (#190). Rejected: v7.2.10 `ovl_statfs` replaces `f_fsid` with the
+  overlay's own uuid under `uuid=on|auto` (`fs/overlayfs/super.c:290-291`),
+  so it matches nothing on current kernels, and it needs a new `unsafe`
+  wrapper in `boneli-sys`.
+- **Diffing every `/proc/fs/ext4/*/fc_info` around a probe.** Rejected:
+  a neighbour's `fsync` on any other fast-commit file system refuses a
+  good root, and `create` has no probe to look with.
+- **The mountinfo strings without a proof.** Rejected: a stale
+  `upperdir=` (a directory bound over the string's path after the mount)
+  would let the check read the wrong file system and pass.
+- **Resolving `lowerdir`.** Rejected: `ovl_fsync` never syncs a lower
+  file, so a lower layer on ext4 with fast commits holds nothing.
+- **Passing overlays mounted `volatile`**, which sync nothing. Rejected:
+  it needs every sync path re-read for a rare setup, and resolving them
+  like any other overlay fails closed.
+- **A `sudo` fixture step in `ci.yml`'s `sandbox` job** for the real
+  overlay test (a required check on 7.0, both architectures). Rejected at
+  STOP 1 of #190: it would be that job's first privileged step outside the
+  host-setup block, against the rule that tests never need root; the floor
+  guest is a throwaway VM and runs 6.1, the kernel that held host writes.
+  The cost: the floor is not a required check and covers one kernel.
+- **aufs and shiftfs named in the text only.** Rejected at STOP 1 of
+  #190: two names, refused, fail closed.
 
 ## Accept when
 
 CI's `check` and the kernel-floor leg (`floor.yml`) are green with
 `root_file_system_matches_this_host`, so the real probe ran on ext4 without
 fast commits on both, and `refused_root_is_removed` passed on the floor
-kernel.
+kernel; and the floor leg printed
+`stacked_roots_on_real_overlays: 7 of 7 verdicts as expected` (#190).
