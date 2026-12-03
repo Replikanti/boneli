@@ -1,6 +1,6 @@
 # ADR-056: Registered database dumps into a pod
 
-- Status: proposed
+- Status: accepted (2026-12-03, with #182)
 - Date: 2026-12-03
 - Numbered 056 at QA: 054 and 055 are held by #200 (merged) and the open
   PR #202, which came first.
