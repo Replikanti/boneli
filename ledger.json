@@ -2351,13 +2351,15 @@
    "pr": null,
    "note": "",
    "updated_at": "2026-12-03T20:53:24+00:00",
-   "priority": "P?",
+   "priority": "P2",
    "size": "medium",
    "deps": [
     182
    ],
    "xdeps": [],
-   "areas": [],
+   "areas": [
+    "env-builder"
+   ],
    "manual": false
   }
  ],
@@ -2789,7 +2791,7 @@
   207
  ],
  "xopen": [],
- "updated_at": "2026-12-03T20:53:24+00:00",
+ "updated_at": "2026-12-03T21:04:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
