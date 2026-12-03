@@ -19,6 +19,7 @@ name = "boneli-acceptance"
 version = "0.0.0"
 dependencies = [
  "boneli-app",
+ "boneli-data-postgres",
  "boneli-domain",
  "boneli-forge-github",
  "boneli-git-cli",
@@ -44,6 +45,15 @@ version = "0.0.0"
 dependencies = [
  "boneli-json",
  "boneli-toml",
+]
+
+[[package]]
+name = "boneli-data-postgres"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-domain",
+ "boneli-sigstore",
 ]
 
 [[package]]

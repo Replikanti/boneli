@@ -1,0 +1,29 @@
+[package]
+name = "boneli-data-postgres"
+description = "Boneli adapter: the DataSnapshot port for PostgreSQL in a pod, through psql and pg_restore run by the Sandbox port (ADR-048)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Adapter crate: the domain and the application only (ADR-048). No external
+# edge and no support crate: every command runs through the `Sandbox` port.
+[dependencies]
+# `RunId`, which `DataSnapshot::copy` takes and the adapter never turns into
+# a name (ADR-048, D5).
+boneli-domain.workspace = true
+# The `DataSnapshot` port this crate adapts, the `Sandbox` port it runs its
+# commands through, `RelativePath` (the shared path rule for `sql:` and
+# `dump:` sources) and `cap_detail` (ADR-048, D2 and D6).
+boneli-app.workspace = true
+
+[dev-dependencies]
+# The strict base64 decoder of boneli-sigstore, the independent oracle for
+# this crate's encoder in its round-trip tests and the fake pod's decoder
+# (ADR-048, D3). A support crate, dev-only.
+boneli-sigstore.workspace = true

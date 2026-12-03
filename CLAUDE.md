@@ -412,10 +412,17 @@ Hub with `boneli-oci` and runs them as one pod of `boneli-sandbox-linux`:
 PostgreSQL as a service with its data and socket under `/tmp`, node
 connecting to it on 127.0.0.1:5432, `localhost` resolving inside, no
 address outside loopback, every record of refused calls printed, and a
-second store's trim that keeps the pod's layers (ADR-042). It needs the
-network and a prepared host, as the host tests above, and runs in the
-weekly `oci-acceptance` workflow on both architectures; run it by hand
-before a change to the adapter or to the image store's leases merges.
+second store's trim that keeps the pod's layers (ADR-042). The same
+target runs `boneli-data-postgres` on PostgreSQL in such pods (ADR-048):
+its contract suite (`postgres_data_passes_contract`, which prints the
+load, copy and remove timings) and its source forms, sessions and
+refusals (`postgres_data_forms_and_sessions`), and noisy seeds and late
+kills (`postgres_data_noise_and_late_kills`). It needs the network and a
+prepared host, as the host tests above, and runs in the `oci-acceptance`
+workflow on both architectures, weekly and on every PR that touches
+`crates/boneli-data-postgres/**`, so a change to the data adapter needs
+no run by hand; run it by hand before a change to the sandbox adapter or
+to the image store's leases merges.
 
 ```sh
 systemd-run --user --scope -q -p Delegate=yes \

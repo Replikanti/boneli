@@ -56,11 +56,22 @@ name: oci-acceptance
 # anonymous limit of 100 per hour. A blob redirect to a host outside the
 # allowlist fails the pull and names the host: this is where a new Docker
 # Hub redirect target shows up first (ADR-035, #117). With the pod's 4,
-# 19 Docker Hub requests per architecture per run. Never on code paths
-# and not a required check, so a Docker Hub outage cannot block a code PR.
-# `pull_request` is limited to this file: GitHub dispatches
-# `workflow_dispatch` only for workflows already on the default branch, so
-# the PR that adds or edits this file runs it before merge.
+# 19 Docker Hub requests per architecture per run. And of ADR-048 (#31):
+# boneli-data-postgres on PostgreSQL in such a pod, its contract suite
+# (`postgres_data_passes_contract`) and its source forms, sessions and
+# refusals (`postgres_data_forms_and_sessions`); the two share one pull of
+# postgres:17 into a store of their own (index and manifest), 21 Docker
+# Hub requests per architecture per run in all.
+# Not a required check. `pull_request` runs it for two paths only. This
+# file: GitHub dispatches `workflow_dispatch` only for workflows already on
+# the default branch, so the PR that adds or edits this file runs it
+# before merge. And `crates/boneli-data-postgres/**` (ADR-048, D8): the
+# data adapter has no host test of its own, so a PR that touches it runs
+# the real PostgreSQL before merge, and the whole workflow with it, so a
+# Docker Hub, GHCR or TUF outage holds such a PR until a re-run is green.
+# Every other code path runs only weekly, so such an outage cannot block
+# it; a change elsewhere that breaks the data tests shows up at the next
+# weekly run.
 on:
   schedule:
     # Mondays 05:17 UTC, off the hour to spread scheduler load.
@@ -69,6 +80,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/oci-acceptance.yml
+      - crates/boneli-data-postgres/**
 
 concurrency:
   group: oci-acceptance-${{ github.ref }}
@@ -128,8 +140,10 @@ jobs:
       # service with its data and socket under /tmp, node reaching it on
       # 127.0.0.1:5432, no address outside loopback; pull times, the
       # overrides the runner needs and every record of refused calls are
-      # printed. Also when a pull above failed.
-      - name: Run node:22 and postgres:17 as one pod
+      # printed. ADR-048 (#31): the data adapter's contract suite and its
+      # source forms and sessions on PostgreSQL in such pods; the load,
+      # copy and remove timings are printed. Also when a pull above failed.
+      - name: Run node:22 and postgres:17 as one pod, and the data tests
         if: ${{ !cancelled() }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
