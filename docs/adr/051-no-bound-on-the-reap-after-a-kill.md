@@ -1,4 +1,4 @@
-# ADR-048: No bound on the reap after a kill that has no handle to give back
+# ADR-051: No bound on the reap after a kill that has no handle to give back
 
 - Status: accepted (2026-12-02, with #178)
 - Date: 2026-12-02

@@ -36,9 +36,9 @@ pub const PROBE_HANG_BOUND: Duration = Duration::from_secs(30);
 /// got 38 ms of CPU in 338 s, and at that rate the most CPU a setup was
 /// measured to use (24 ms, #151) takes 24 × 338 / 38 = 213.5 s. A shorter
 /// bound sends a starved setup into the kill and the reap after it, which
-/// waits for the child without a bound (ADR-048). A real setup hang still
+/// waits for the child without a bound (ADR-051). A real setup hang still
 /// fails in 10 s in the unit tests of `src/spawn.rs`, `src/anchor.rs` and
-/// `src/host.rs`, which keep their own bounds (ADR-048).
+/// `src/host.rs`, which keep their own bounds (ADR-051).
 ///
 /// The setup runs inside the sandbox's cgroup: a quota that leaves it less
 /// CPU than it needs stretches it by its CPU debt, and with it every
@@ -168,7 +168,7 @@ fn other_setup_timeouts() -> Vec<String> {
 #[test]
 fn every_spawn_takes_the_harness_setup_timeout() {
     // A shorter setup timeout sends a starved setup into the kill and the
-    // reap after it, which waits without a bound (ADR-048, #184 review).
+    // reap after it, which waits without a bound (ADR-051, #184 review).
     let found = other_setup_timeouts();
     assert!(
         found.is_empty(),

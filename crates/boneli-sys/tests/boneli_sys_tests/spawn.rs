@@ -193,7 +193,7 @@ fn concurrent_spawns_from_threads() {
     // Hang bound of each wait: /bin/true takes milliseconds. The setup
     // timeout is the harness's (`spec`, `support::SETUP_TIMEOUT`): a
     // shorter one sends a starved setup into the reap without a bound
-    // (ADR-048).
+    // (ADR-051).
     const BOUND: Duration = Duration::from_secs(10);
     // The churn thread loads the host: keep the timing tests out.
     let _runs = support::shared();

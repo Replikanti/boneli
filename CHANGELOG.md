@@ -1756,7 +1756,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spawn of the integration host tests and of the seccomp supervisor's
   unit host tests takes the 325 s setup bound of ADR-042 D8 instead of
   10 s (a test pins it), so a starved setup is not killed and reaped;
-  that reap has no bound, and ADR-048 says why. The new
+  that reap has no bound, and ADR-051 says why. The new
   `wait_own_leaves_out_a_throttled_childs_delay` pins that a throttled
   child's run delay can be read and counts.
 - `boneli-sys` host tests (#142): `keeper_reads_its_own_sandbox` no

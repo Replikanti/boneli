@@ -802,7 +802,7 @@ process until the clone:
    the same).
 4. **Wait for the report** with `poll` until the setup timeout; on
    timeout the child is killed through its pidfd and reaped. Why that
-   reap has no bound: ADR-048.
+   reap has no bound: ADR-051.
 
 The child runs a fixed sequence (`Step`): `deny` to `/proc/self/setgroups`,
 the gid map, the uid map; a new anonymous session keyring (D2, PR 4);
