@@ -1,0 +1,37 @@
+[package]
+name = "boneli-agent-claude-code"
+description = "Boneli adapter: the Agent port on Claude Code, one stream-json process per job in a fresh pod of the Sandbox port (ADR-053)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Adapter crate: the domain, the application and support crates, all
+# members (ADR-053, D7). No external edge: tools/architecture.toml and
+# deny.toml stay as they are. This part declares only the edges its code
+# uses; part 2 adds `boneli-workspace`, moves `boneli-https` to the normal
+# dependencies and adds the dev-only `boneli-memory`.
+[dependencies]
+# `Ticket`, `CommitSha`, `Citation`, `TriageVerdict` and `is_blank`: the
+# values the jobs take and return, and the domain's blank rule for model
+# output (ADR-053, D1 and D8).
+boneli-domain.workspace = true
+# The `Agent` port this crate adapts, the `Sandbox` port's `Command` the
+# invocation is built as, and `cap_detail` for error output (ADR-053, D1).
+boneli-app.workspace = true
+# The strict JSON parser and deterministic serializer: every stream-json
+# line Claude Code prints is untrusted model output, parsed under limits
+# and written again after redaction; the request file is serialized with
+# it (ADR-008; ADR-053, D2 and D3).
+boneli-json.workspace = true
+
+[dev-dependencies]
+# `fill_random`, for fresh synthetic tokens in the tests: never a real
+# credential (ADR-053, D9). Part 2 makes it a normal dependency for the
+# SHA-256 check of the Claude Code binary (D5).
+boneli-https.workspace = true
