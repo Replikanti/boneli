@@ -244,7 +244,27 @@ no pass/fail threshold is set on it.
 **At size.** `postgres_data_registered_dump_at_size` ran on this PR's
 `oci-acceptance` legs with the reader in the loop:
 
-(pending: the times of this run follow in the next commit of the PR.)
+| Run | Leg | Transport | Appends (sum) | Rest of the transport | Append median | Restore | Copy |
+|---|---|---|---|---|---|---|---|
+| ADR-056 D7 | CI x86_64 | 74.3 s | 38.0 s | 36.3 s | 3.5 ms | 10.8 s | 1.26 s |
+| ADR-056 D7 | CI arm64 | 127.9 s | 52.1 s | 75.8 s | 4.7 ms | 9.2 s | 1.17 s |
+| 4 runs of ADR-056's PR, the same day, no reader | CI x86_64 | 68.9 to 103.7 s | 39.0 to 61.5 s | 28.7 to 42.1 s | 3.5 to 5.5 ms | 10.8 to 12.4 s | 1.00 to 1.37 s |
+| the same 4 runs | CI arm64 | 92.6 to 146.3 s | 45.6 to 69.7 s | 47.0 to 76.6 s | 4.1 to 6.3 ms | 8.7 to 9.3 s | 1.04 to 1.24 s |
+| this PR, with the reader | CI x86_64 | 101.7 s | 59.3 s | 42.4 s | 5.3 ms | 12.7 s | 1.34 s |
+| this PR, with the reader | CI arm64 | 156.3 s | 78.2 s | 78.1 s | 7.1 ms | 9.3 s | 1.27 s |
+
+"Rest of the transport" is the transport minus the appends' exec time:
+the host read, the encoding and the per-exec work around the appends,
+where the reader's cost would show. On x86_64 this PR's run lies inside
+the same day's spread for the transport and 0.3 s above it for the rest
+(42.4 against 42.1 s); on arm64 its transport is 10.0 s above the
+spread, and of that its appends, which run in the pod and which this ADR
+does not change, are 8.5 s above theirs, the rest 1.5 s (78.1 against
+76.6 s). The reader's measured cost, 0.15 s per GiB, is below what one
+CI run can resolve: the same code moved its transport by 34.8 s
+(x86_64) and 53.7 s (arm64) between runs of one day. One run cannot
+tell those 1.5 s from runner variance; it shows that the reader adds no
+cost of the size of that variance.
 
 ### Tests and their time bounds
 
