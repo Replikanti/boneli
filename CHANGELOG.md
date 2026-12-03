@@ -1377,6 +1377,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rule for every agent adapter: the playbook is the only instruction
   source, and instruction files of any agent in the repository are data.
 
+- `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
+  the adapter. `ClaudeCodeAgent` implements the `Agent` port over the
+  `Git`, `Sandbox` and `Evidence` ports, one fresh pod per job (the
+  environment's containers and layers plus the binary's layer and the
+  broker `egress`), services as given, the writers, the claude exec under
+  the shim, the export, `destroy` on every path (its failure fails the
+  job), the token scans, the transcript into the evidence store and a
+  `JobRecord` per job (`records()`), with the cost rules of D8 and status
+  texts that name the shim's own exit codes and the transcript's
+  reference. `prepare_binary` checks a binary against its `Pin` (size
+  before any hashing, then SHA-256) and seals it as a layer from a
+  `Prepare` pod with derived limits; measured for a binary of the real
+  size (402,325,736 bytes): a peak of one encoded copy above the file
+  and 6.3 s on the dev host. The environment rule is inverted: the claude
+  process gets the adapter's own names and `PATH` under the `PATH` rule
+  (absolute entries, no empty, `.` or `..` component, none at or beneath
+  `/workspace`, `/tmp`, `/dev/shm` or `/dev`; required); every other
+  entry is a workload variable that reaches only the agent's Bash
+  commands, through `/tmp/boneli/workload.env` and `CLAUDE_ENV_FILE`,
+  quoted for sh and bash; owned, `ANTHROPIC_`, `CLAUDE_` and proxy
+  names, the token and entries over 131,071 bytes stay refused. Tests:
+  the `Agent` contract suite and orchestration tests over the in-memory
+  adapters, and pod tests in `boneli-acceptance` (`agent::`, a fake
+  `claude` in `node:22` on the static shim with a stub broker), which
+  `oci-acceptance` runs with the static shim, also on pull requests that
+  touch `crates/boneli-agent-claude-code/**`.
+
 ### Changed
 
 - `boneli_sys::fs::delayed_allocation` is built only for tests: behind

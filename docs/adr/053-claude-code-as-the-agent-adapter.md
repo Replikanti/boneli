@@ -181,6 +181,15 @@ One process per job, one fresh pod per job, no `--resume` or
   Claude Code then falls back or breaks Bash is an assumption the live
   test checks. If Bash breaks, part 3 drops the variable and records the
   measurement here.
+- **The scrub and the workload channel (D5).** The scrub removes
+  credentials from the environment a subprocess starts with; the
+  workload file's exports run inside the command's shell after that
+  start, so a credential-shaped workload variable such as `PGPASSWORD`
+  should still reach the command (assumption, checked by the live run).
+  **Decision rule:** if it does not, part 3 drops the scrub and records
+  why here. The token stays readable through `/proc` either way (the
+  known limit below), and a workload's test credentials are what its
+  tests need.
 
 ### D4. Egress
 
@@ -192,8 +201,9 @@ One process per job, one fresh pod per job, no `--resume` or
   Mozilla set inside the pinned binary. `NO_PROXY=127.0.0.1,localhost,::1`.
 - **Proxy port:** 61,000..=65,535, above the kernel's default ephemeral
   range 32,768..=60,999, so no outgoing connection in the pod takes it
-  first; default 61,000. That the range is per network namespace is an
-  assumption the pod tests of part 2 check.
+  first; default 61,000. The range is per network namespace; the pod
+  test `proxy_route_reaches_the_broker` reads the pod's own and requires
+  it to end below the port.
 - **Allowlist:** `api.anthropic.com:443` only, with
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_UPDATES=1`,
   `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `CLAUDE_CODE_DISABLE_ARTIFACT=1`;
@@ -218,10 +228,33 @@ One process per job, one fresh pod per job, no `--resume` or
   holding one executable at `.boneli-claude-code/claude`, seals it as a
   layer from a `Prepare` pod and destroys the pod; every agent pod mounts
   the layer read-only. The sealed bytes are the hashed bytes. Export skips
-  mounts (ADR-042, D5), so the binary never enters a diff. Part 2 measures
-  the runner's peak memory and the wall time of this step on a file of the
-  real size (402,325,736 bytes for 2.1.332 `linux-x64`) and records them
-  here.
+  mounts (ADR-042, D5), so the binary never enters a diff. A repository
+  that holds `.boneli-claude-code` cannot be worked on: the mount would
+  hide it, and `create` fails with the sandbox's detail.
+  - **The prepare pod's limits** are derived from the binary's size, not
+    configured: the workspace is the size plus 1 MiB (page rounding and
+    the directory), 6 workspace inodes (the root, the directory and the
+    file, doubled for a host that labels files, ADR-042 D4: 3 sufficed
+    on the SELinux dev host), `/tmp` and `/dev/shm` one page each,
+    memory their sum, 3 tasks and the 10 ms CPU floor: the smallest a
+    pod of one container accepts, because nothing runs in it. So
+    `BinarySpec` holds only the root filesystem and the user.
+  - **Every path ends in `destroy`.** A failed seal destroys the pod and
+    names both errors; a pod that cannot be destroyed after the seal
+    releases the layer it made and fails, so no half-made layer is
+    handed out.
+  - **Measured cost** (`binary_layer_prepare_cost`, one run on the dev
+    host: Fedora 44, Linux 7.3, x86_64, in a systemd scope capped at 3
+    CPUs; 402,325,736 bytes of fixed pseudo-random content under a test
+    pin, in a test process of its own, the prepare pod's root the host's
+    `/usr`). Runner memory: `VmRSS` 403,228 kB with the file held before
+    the step, `VmHWM` 796,872 kB after it, so the step's peak is 393,644
+    kB above the file, one encoded copy, as computed (2 × 402 MB in all);
+    `VmRSS` after it 11,812 kB, the bytes are moved in and dropped. Wall
+    time 6,270 ms in all: the pin check and the workspace encoding 695
+    ms, `create` 4,685 ms (the copy of the workspace into the pod's
+    tmpfs), `seal` 850 ms, `destroy` 41 ms. Once per runner start, this
+    is acceptable; the CI legs print the same lines weekly.
 - **State,** all on the pod's `/tmp` tmpfs: `HOME=/tmp/boneli/home`,
   `CLAUDE_CONFIG_DIR=/tmp/boneli/config`, `CLAUDE_CODE_TMPDIR=/tmp`,
   `TMPDIR=/tmp`, `--no-session-persistence`,
@@ -229,57 +262,116 @@ One process per job, one fresh pod per job, no `--resume` or
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
   `--allowedTools` the same list. `bypassPermissions` is refused as root.
-- **Environment ownership.** The base environment comes in as
-  `base_environment` and is refused when it names a variable the adapter
-  sets, starts `ANTHROPIC_` or `CLAUDE_`, or is a proxy variable
-  (`http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`), each in any
-  ASCII case; when it is in one of the runtime families: names starting
-  `LD_`, `BUN_`, `NODE_` or `SSL_CERT_`, names containing `_CA_`, and
-  `GLIBC_TUNABLES`, `BASH_ENV` and `ENV`, in any ASCII case; when a name
-  is outside `[A-Za-z_][A-Za-z0-9_]*` or given twice; or when a value
-  holds a NUL. The error names the variable, never a value.
-  - **Who supplies the entries.** The adapter itself never derives an
-    environment entry from the repository or from model output. The base
-    environment is whatever the composition root passes: the image's
-    environment and the operator's environment definition. The image
-    reference can be one an agent chose or one copied from the
-    repository under work, which ADR-032 classes as `Agent`, so the base
-    environment can be influenced by the repository.
-  - **What the rule refuses.** Exactly the families and names listed
-    above; every other name passes, including names that do affect the
-    claude process. Measured, with no model call and a scratch `HOME`:
+- **Environment ownership: an allowlist for the claude process, a
+  channel for the workload.** The base environment comes in as
+  `base_environment`: the image's environment and the operator's
+  definition, as the composition root passes it.
+  - **The claude process gets** the names the adapter sets (D3, D4, the
+    state above, `CLAUDE_ENV_FILE` and `CLAUDE_CODE_SHELL` below) and one
+    name of the base environment: `PATH`. Claude starts `git` and its
+    Bash shell by `PATH` lookup, and the commands of that shell inherit
+    it. `LANG`, `LC_*`, `TZ` and `TERM` are not passed: nothing claude
+    does in `-p` mode with stream-json on a pipe is documented to need
+    them, and `LANG`, `LC_*` and `TZ` take file paths the C library
+    opens and parses inside the process that reads them. If the live run
+    of part 3 shows the pinned binary needs one, part 3 adds it with a
+    value rule (no `/`) and the measurement.
+  - **The `PATH` rule.** The value is split at `:`; every entry must be
+    non-empty and absolute, with no empty, `.` or `..` component (so no
+    `//` and no trailing `/`), and at or beneath none of `/workspace`,
+    `/tmp`, `/dev/shm` and `/dev`, the locations the workload can write
+    (ADR-050, D5), compared by whole components (`/workspacefoo`
+    passes). A missing `PATH` is refused. An empty or relative entry
+    resolves against claude's working directory, `/workspace`, which is
+    repository content; an entry under a writable location would let a
+    file the agent's commands wrote be started by claude itself, for
+    example as its `git`. The error names the entry by index, never its
+    text.
+  - **Every other entry is a workload variable.** It never enters the
+    claude process. It reaches the commands the Bash tool runs through
+    `CLAUDE_ENV_FILE`, which the documentation describes as the "path to
+    a shell script whose contents Claude Code runs before each Bash
+    command in the same shell process, so exports in the file are
+    visible to the command": the exports happen in the command's shell,
+    not in claude. The families part 1 refused (`LD_*`, `BUN_*`,
+    `NODE_*`, `SSL_CERT_*`, `*_CA_*`, `GLIBC_TUNABLES`, `BASH_ENV`, `ENV`)
+    travel this way and reach only commands that run code of the agent's
+    choosing anyway.
+  - **Refused outright, also as workload variables,** because they would
+    change D3 to D5 for the commands: in any ASCII case, a name the
+    adapter sets (the token's included), a name starting `ANTHROPIC_` or
+    `CLAUDE_`, and the proxy variables (`http_proxy`, `https_proxy`,
+    `all_proxy`, `no_proxy`); a name outside `[A-Za-z_][A-Za-z0-9_]*`, a
+    name given twice, a NUL in a value; any value, or its line in the
+    file, that holds the token; and an entry whose `NAME=value` is over
+    131,071 bytes. The last is part 2's: with its NUL an entry must fit
+    `MAX_ARG_STRLEN`, 131,072, or every exec that carries it fails with
+    `E2BIG`, claude's for `PATH` and every command of the Bash shell for
+    a workload variable, which the file exports (found by the pod test:
+    a value of 131,070 bytes under `W_BIG` made `sha256sum` fail there;
+    131,065 bytes, the longest that fits, round-trips). The error names
+    the variable, never a value.
+  - **The file.** `/tmp/boneli/workload.env` on the pod's `/tmp` tmpfs,
+    outside the workspace, so never exported or diffed; written by the
+    writer execs of D2 after the other three files, mode 0600 under
+    umask 077 and owned by the pod user, the uid claude and its commands
+    run as. The first line is `# boneli workload environment`, so the
+    file exists and is not empty with no workload variable; then one
+    line per entry in input order, `export NAME='...'`, each `'` written
+    as `'\''`. Inside single quotes sh, bash and zsh take every byte
+    literally, newlines included; values are UTF-8 without NUL, so every
+    value round-trips (the pod test reads 14 hostile values back in
+    `/bin/sh` and `/bin/bash` of `node:22`, and the image's own
+    variables).
+  - **The two names that own the channel:**
+    `CLAUDE_ENV_FILE=/tmp/boneli/workload.env` and
+    `CLAUDE_CODE_SHELL=/bin/bash`, so zsh's start files never run. If
+    the image has no working `/bin/bash`, Claude Code falls back to
+    detecting a shell (documented).
+  - **Fallback, decided in advance.** If the live run of part 3 finds a
+    workload variable missing in a Bash command, part 3 switches the
+    channel to an adapter-owned `BASH_ENV=/tmp/boneli/workload.env` and
+    runs again. If a workload name shows up in the claude process's own
+    environment, or neither channel works, the channel does not ship and
+    the question goes back to the operator.
+  - **Who supplies the entries.** The adapter never derives an entry from
+    the repository or from model output. The image reference can be one
+    an agent chose or one copied from the repository under work, which
+    ADR-032 classes as `Agent`, so the base environment can be shaped by
+    the repository.
+  - **Why an allowlist.** Part 1 shipped a denylist, and two review runs
+    of part 1 measured names that passed it and still acted inside
+    claude, with no model call and a scratch `HOME`:
     `BUN_OPTIONS=--preload <file>` runs the file inside the claude
     process before the CLI parses its arguments, so it could edit
-    `process.env` and `process.argv` (review run 1 of part 1, the 2.1.335
-    binary with `--version`); `MIMALLOC_VERBOSE=1` visibly changes the
-    `--help` output of 2.1.335, so the bundled allocator reads
-    `MIMALLOC_*`, and no `MIMALLOC_` option was found that undoes a
-    switch (review run 2). Reasoned only, and passing the rule: `SHELL`
-    with `ZDOTDIR` (zsh start files when claude snapshots its shell),
-    `GIT_CONFIG_PARAMETERS` and `XDG_CONFIG_HOME` (git configuration of
-    claude's own git commands). The listed families are reasoned too:
-    `LD_*` and `GLIBC_TUNABLES` steer the dynamic loader and the C
-    library, `NODE_TLS_REJECT_UNAUTHORIZED` turns off certificate checks
-    and `NODE_EXTRA_CA_CERTS` adds a trusted authority, `SSL_CERT_*` and
-    `*_CA_*` name trust stores, and `BASH_ENV` and `ENV` are read by the
-    shells claude's Bash tool starts.
-  - **Why that limit adds nothing to the MVP exception.** The sealed
-    layer carries only the claude binary, and it is dynamically linked
-    (interpreter `/lib64/ld-linux-x86-64.so.2` on x86_64). The image
-    supplies the dynamic loader and the C library that run inside the
-    claude process, so a hostile image runs code there without any
-    environment variable, and code of the same uid can read the token
-    (D3's known limit). No rule on environment names can be more than a
-    guard against accidents.
-  - **Known limit, open until part 2.** Part 2 either replaces the rule
-    by an allowlist for the claude process, with a separate channel for
-    workload variables, or records here why the denylist stays. The
-    decision is taken before part 2 starts; part 1 does not pre-empt it.
-  - **For the composition root (#32), under the rule as it stands:** a
-    variable of the image such as `NODE_VERSION`, or one a workload needs
-    such as `NODE_ENV`, cannot go through the agent's base environment.
-    Workload-only variables go into the commands the agent runs or into
-    the services' own environments.
+    `process.env` and `process.argv` (2.1.335, `--version`);
+    `MIMALLOC_VERBOSE=1` visibly changes the `--help` output of 2.1.335,
+    so the bundled allocator reads `MIMALLOC_*`. Reasoned the same way:
+    `SHELL` with `ZDOTDIR` (zsh start files when claude snapshots its
+    shell), `GIT_CONFIG_PARAMETERS` and `XDG_CONFIG_HOME` (configuration
+    of claude's own git commands). A denylist has to name every such
+    variable of a runtime it does not control; an allowlist of one name
+    does not.
+  - **What remains.** The sealed layer carries only the claude binary,
+    which is dynamically linked (interpreter
+    `/lib64/ld-linux-x86-64.so.2` on x86_64). The image supplies the
+    dynamic loader and the C library that run inside the claude process,
+    so a hostile image runs code there without any environment variable,
+    and code of the same uid can read the token (D3's known limit). No
+    environment rule protects against that; #20 closes it.
+  - **Decided at the ship review of part 1 (2026-12-03).** The denylist's
+    known limit closes in part 2 by inverting the rule, as stated above.
+    The channel measurements (the probes of the live run) are part 3's.
+  - **For the composition root (#32):** an image's `NODE_VERSION` or a
+    workload's `NODE_ENV` no longer has to be kept out; it travels
+    through the channel. Only the owned names, `ANTHROPIC_` and `CLAUDE_`
+    names, the proxy variables, malformed or duplicate names, NUL, the
+    token and an entry over 131,071 bytes are refused. `PATH` must pass
+    the `PATH` rule, and a base environment without `PATH` is refused.
+    Services are unchanged: a service runs with exactly the environment
+    its `Command` names, and the adapter adds nothing to it, the token
+    included (a service that holds the token is refused at
+    configuration). Writers keep `PATH=/usr/bin:/bin` and `C`.
 
 #### Instruction sources: the rule for every agent adapter
 
@@ -343,6 +435,14 @@ by hand on the operator's subscription (part 3), and hand-applied mutants
 on the parser, cost, redaction, scans and the argument and environment
 rules, each killed by a named test.
 
+The contract suite's samples name no commit of a fixture repository: its
+base is a fixed SHA and its reproduction test is the four bytes `test`.
+The adapter's own `Git` port is what reads them, so the tests run the
+suite over a `Git` wrapper that maps the sample test to a diff that adds
+one file (and, in the pod, the sample base to the fixture's base); the
+adapter is unchanged. The suite's one clause, that the failure detail
+names the status, then holds against `exit status 3` from the fake.
+
 ### D7. Architecture
 
 The crate `crates/boneli-agent-claude-code`, the name in the ports table.
@@ -358,15 +458,16 @@ Each part declares only the edges its code uses: part 1 has
 `boneli-domain`, `boneli-app` and `boneli-json`, and `boneli-https` as a
 dev-dependency for random test tokens; part 2 makes `boneli-https` a
 normal dependency and adds `boneli-workspace` and the dev-only
-`boneli-memory`.
+`boneli-memory`. `boneli-acceptance` gains the edge to this crate for its
+pod tests.
 
-**Items of part 1 that only part 2 calls.** Each such item carries its
+**Items of part 1 that only part 2 calls.** Each such item carried its
 own `#[cfg_attr(not(test), expect(dead_code, ...))]`, one per item, not
-one per module. When part 2 calls an item, its expectation is no longer
-met, `unfulfilled_lint_expectations` fires, and the `-D warnings` build
-fails, so every attribute is removed by the PR that uses its item. An
-item only tests use is `#[cfg(test)]` instead, so no expectation hides
-code that stays unused.
+one per module. When part 2 called an item, its expectation was no
+longer met, `unfulfilled_lint_expectations` fired, and the `-D warnings`
+build failed, so part 2 removed every attribute; none is left. An item
+only tests use is `#[cfg(test)]` instead, so no expectation hides code
+that stays unused.
 
 ### D8. Cost
 
@@ -421,6 +522,42 @@ kind. The lines after it are still parsed for the token scan of D3, and
 the job is then charged the cap (D8). Unknown `type` values are kept and
 ignored.
 
+### D10. The adapter (part 2)
+
+- **Job order.** The workspace from the `Git` port (the base, or the base
+  with the test applied; a test that does not apply fails before any pod,
+  cost 0), the request file, `create` (the environment's containers,
+  limits and layers plus the binary's, the broker `egress` on the egress
+  socket), the services as given, the writers, the claude exec under the
+  shim, the export (code-writing jobs), `destroy`, the scans, the
+  transcript into the `Evidence` port, the result.
+- **`destroy` always runs, and its failure fails the job,** also after an
+  otherwise good one: a pod that may still run is not a clean end, and
+  the run must not go on as if it were. The detail carries the error; a
+  job whose claude ran is still charged what it cost.
+- **Before claude runs nothing is charged:** a failed fetch, test,
+  snapshot, `create`, service start or writer fails the job at cost 0 and
+  leaves no record. Every job that reached the claude exec leaves a
+  `JobRecord`: playbook id and version, the transcript's reference, the
+  status, the charge and whether the cost was known, subtype, turns,
+  `modelUsage`, the count of permission denials, the refusals of the
+  claude exec, the largest line's value count and the count of lines
+  withheld as playbook text (D3).
+- **Status and detail.** The status is `exit status N` (125, 126 and 127
+  named as the shim's own codes of ADR-050 D7, 129 to 192 as the signal
+  that ended claude), `killed by signal N` or `timed out after N ms`,
+  then `; transcript <reference>` (`not stored` when the evidence store
+  failed, which fails the job). An exec the sandbox could not finish
+  (over its output cap, for example) has no transcript and is charged
+  the cap. The detail is every problem found, then the error output,
+  redacted and then cut (D3).
+- **Charge.** The judged cost of D8 when the exec exited with a code; the
+  cap when it was killed or timed out, whatever the transcript says.
+- **Scans before results.** The error output, the export (paths and
+  contents; the detail names the first path that holds the token, the
+  path itself redacted), the questions, the analysis, the citations and
+  the diff are scanned for the token; a hit fails the job.
+
 ### Content
 
 Prompts are input through `ClaudeCodeConfig::playbooks`. No playbook or
@@ -445,8 +582,13 @@ for them.
   the strict reader turn that into a failing job, and a bump is a PR that
   reruns the live test.
 - The runner holds about 2 × 402 MB once per start while it prepares the
-  binary layer (the file and its encoded workspace; computed, part 2
-  measures it), and the sealed layer takes 402 MB on disk.
+  binary layer (the file and its encoded workspace; measured, D5: a peak
+  of 393,644 kB above the file held, 6.3 s on the dev host), and the
+  sealed layer takes 402 MB on disk.
+- A workload variable is visible to every command the agent runs, through
+  the workload file, and to no part of claude itself (D5). An image that
+  needs a variable in claude's own process other than `PATH` does not get
+  it; part 3's live run shows whether the pinned binary needs one.
 - A playbook text that occurs in model output is replaced by its marker in
   the stored transcript and in returned values, also where the model
   quoted it for a reason.
@@ -473,10 +615,26 @@ for them.
   Refused: the diff is computed against that tree, so a hidden file would
   look deleted or would need a second tree; turning the loaders off keeps
   the files as data.
+- **Keep the denylist of part 1.** Refused at the ship review of part 1:
+  two names that passed it were measured acting inside claude (D5), and a
+  denylist must know every such variable of a runtime it does not
+  control.
+- **The settings `env` key as the workload channel.** Refused: "Claude
+  Code copies these values into its environment" (documented), which is
+  what the allowlist forbids.
+- **`BASH_ENV` as the channel.** Not a Claude Code feature, so how it
+  interacts with claude's shell start is not documented. Kept as the
+  fallback of D5.
+- **A file named in the request that the playbook tells the agent to
+  source.** Refused: it leans on the playbook and on the model to do it.
 
 ## Accept when
 
 The live run of part 3 passes and its measurements are recorded here: the
 egress hosts, the refusals, the largest line's value count, the scrub
-outcome (D3) and the instruction-source plants (D5), together with the
-prepare cost part 2 measures (D5).
+outcome (D3: whether `PGPASSWORD` reached a Bash command, and whether
+Bash works under the scrub), the workload channel's probes (D5: both
+planted variables in a Bash command, in the working directory and after
+`cd src`, and the claude process's own names exactly the owned names,
+the token's and `PATH`) and the instruction-source plants (D5), together
+with the prepare cost part 2 measured (D5).
