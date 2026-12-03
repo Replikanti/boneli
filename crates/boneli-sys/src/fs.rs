@@ -202,6 +202,11 @@ pub fn read_link(link: BorrowedFd<'_>) -> Result<Vec<u8>> {
 /// without `FIEMAP_FLAG_SYNC`, so the question writes nothing back. A file
 /// system without FIEMAP (tmpfs: EOPNOTSUPP) fails with [`Error::Sys`] and
 /// the call `ioctl(FS_IOC_FIEMAP)`.
+///
+/// Built for this crate's tests and, through the `test-seam` feature,
+/// which only `[dev-dependencies]` enable, for the adapter's host test
+/// (ADR-042, D7); it has no production caller.
+#[cfg(any(test, feature = "test-seam"))]
 pub fn delayed_allocation(file: BorrowedFd<'_>) -> Result<bool> {
     let mut start = 0u64;
     loop {
@@ -385,14 +390,58 @@ mod tests {
         }
     }
 
+    /// Writes `line` to stderr, which libtest does not capture, so a run
+    /// shows it without `--nocapture`.
+    fn report(line: &str) {
+        use std::io::Write;
+        // A failed write to stderr leaves nothing to report to.
+        let _ = writeln!(std::io::stderr(), "boneli-sys test: {line}");
+    }
+
+    /// Reports that `test` did not run its checks, and why.
+    fn skip(test: &str, reason: &str) {
+        report(&format!("{test}: skipped: {reason}"));
+    }
+
+    /// Why the file system cannot show delayed allocation, from the first
+    /// [`delayed_allocation`] answer on a file just written: `None` when it
+    /// can (`Ok(true)`); a reason for `Ok(false)` (ext4 with `nodelalloc`,
+    /// `data=journal` or `inline_data`, ZFS) and for a file system without
+    /// FIEMAP (EOPNOTSUPP from tmpfs and ZFS); any other error is returned
+    /// as it is, never a skip. ENOTTY is one of them: it answers an ioctl
+    /// number the kernel does not know, so a wrong `FS_IOC_FIEMAP` fails.
+    fn fiemap_gap(first: Result<bool>) -> Result<Option<String>> {
+        match first {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(
+                "the file system reports no delayed allocation".to_string(),
+            )),
+            Err(Error::Sys {
+                errno: libc::EOPNOTSUPP,
+                ..
+            }) => Ok(Some("the file system has no FIEMAP".to_string())),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A file just written is held as delayed allocation until it is
-    /// written back, and is not after `fsync`; several extents are walked,
-    /// and a file system without FIEMAP is an error. Runs on the target
-    /// directory's file system (ext4 on CI, btrfs on the dev host).
+    /// written back, and is not after `fsync`; several extents are walked.
+    /// Runs on the target directory's file system (ext4 on CI, btrfs on the
+    /// dev host); where that file system cannot show delayed allocation
+    /// (ZFS, tmpfs, ext4 with `nodelalloc`, `data=journal` or
+    /// `inline_data`), the first answer says so and the test reports a skip
+    /// instead of failing. CI requires the `ran` line (`ci.yml`).
     #[test]
     fn delayed_allocation_follows_the_write_back() {
         use std::io::Write;
+        const TEST: &str = "delayed_allocation_follows_the_write_back";
         let s = Scratch::new("fiemap");
+        let mut probe = std::fs::File::create(s.0.join("probe")).expect("create");
+        probe.write_all(b"x").expect("write");
+        if let Some(reason) = fiemap_gap(delayed_allocation(probe.as_fd())).expect("fiemap") {
+            skip(TEST, &reason);
+            return;
+        }
         let empty = std::fs::File::create(s.0.join("empty")).expect("create");
         assert!(!delayed_allocation(empty.as_fd()).expect("fiemap"));
         let mut file = std::fs::File::create(s.0.join("data")).expect("create");
@@ -410,15 +459,74 @@ mod tests {
         assert!(delayed_allocation(sparse.as_fd()).expect("fiemap"));
         sparse.sync_all().expect("fsync");
         assert!(!delayed_allocation(sparse.as_fd()).expect("fiemap"));
-        // /dev/shm is tmpfs, which has no FIEMAP.
-        if let Ok(shm) = std::fs::File::open("/dev/shm") {
-            assert!(matches!(
-                delayed_allocation(shm.as_fd()),
-                Err(Error::Sys {
-                    call: "ioctl(FS_IOC_FIEMAP)",
-                    ..
-                })
-            ));
+        report(&format!("{TEST}: ran"));
+    }
+
+    /// The table of [`fiemap_gap`]: only a first answer of `false` or a
+    /// file system without FIEMAP is a skip; any other error stays an
+    /// error, so a real failure never hides as a skip.
+    #[test]
+    fn fiemap_gap_is_decided_by_the_first_answer() {
+        let sys = |errno| {
+            Err(Error::Sys {
+                call: "ioctl(FS_IOC_FIEMAP)",
+                errno,
+            })
+        };
+        assert!(matches!(fiemap_gap(Ok(true)), Ok(None)));
+        assert!(matches!(
+            fiemap_gap(Ok(false)),
+            Ok(Some(r)) if r == "the file system reports no delayed allocation"
+        ));
+        assert!(matches!(
+            fiemap_gap(sys(libc::EOPNOTSUPP)),
+            Ok(Some(r)) if r == "the file system has no FIEMAP"
+        ));
+        for errno in [
+            libc::ENOTTY,
+            libc::EIO,
+            libc::EBADF,
+            libc::EFAULT,
+            libc::EINVAL,
+        ] {
+            assert!(
+                matches!(
+                    fiemap_gap(sys(errno)),
+                    Err(Error::Sys { errno: e, .. }) if e == errno
+                ),
+                "errno {errno}"
+            );
+        }
+        assert!(matches!(
+            fiemap_gap(Err(Error::TooManyEntries { max: 1 })),
+            Err(Error::TooManyEntries { max: 1 })
+        ));
+    }
+
+    /// A file system without FIEMAP (`/dev/shm`, tmpfs on common hosts)
+    /// fails with the call and EOPNOTSUPP, which [`fiemap_gap`]
+    /// names as a skip. Where `/dev/shm` is missing or answers FIEMAP, there
+    /// is nothing to check.
+    #[test]
+    fn fiemap_gap_names_a_file_system_without_fiemap() {
+        let Ok(shm) = std::fs::File::open("/dev/shm") else {
+            return;
+        };
+        match delayed_allocation(shm.as_fd()) {
+            Ok(_) => {}
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e,
+                        Error::Sys {
+                            call: "ioctl(FS_IOC_FIEMAP)",
+                            errno: libc::EOPNOTSUPP,
+                        }
+                    ),
+                    "{e:?}"
+                );
+                assert!(matches!(fiemap_gap(Err(e)), Ok(Some(_))));
+            }
         }
     }
 
