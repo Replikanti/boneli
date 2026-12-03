@@ -110,7 +110,13 @@ One process per job, one fresh pod per job, no `--resume` or
   is created with `O_EXCL`, so a dangling symlink fails too; a directory
   fails on `EISDIR`. It does not refuse a symlink to a non-regular file,
   a FIFO or a device, which the redirection opens (bash and `dash`
-  alike). So the writers alone do not keep a planted path out; **the
+  alike). The pod test `writers_refuse_planted_paths_in_the_pod` shows
+  each case under `node:22`'s `dash` with the adapter's own writers: an
+  existing `/tmp/boneli` fails the first writer (its `mkdir` still makes
+  the two later operands inside it, and no file is written), a regular
+  file, a symlink to one, a dangling symlink and a directory at a file's
+  path fail its writer and stay as they were, and a symlink to
+  `/dev/null` is opened. So the writers alone do not keep a planted path out; **the
   guarantee rests on the order:** the pod's `/tmp` is a fresh tmpfs, and
   no process of the pod's uid runs before or between the writer execs
   (services start after them, claude after the services), so nothing

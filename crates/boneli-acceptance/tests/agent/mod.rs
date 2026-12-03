@@ -1115,6 +1115,211 @@ fn fix_must_leave_the_test_unchanged_in_the_pod() {
     }
 }
 
+/// The pod's sandbox with one plant: before the first exec whose last
+/// argument is `target` (one of the adapter's own writers), it runs
+/// `plant` in the same pod; before `destroy`, it runs `check` and keeps its
+/// output.
+struct Planting<'s> {
+    inner: &'s LinuxSandbox,
+    target: &'static str,
+    plant: &'static str,
+    check: &'static str,
+    planted: Mutex<bool>,
+    checked: Mutex<Option<String>>,
+}
+
+impl Planting<'_> {
+    /// `script` under `/bin/sh` (node:22's dash) in `container`.
+    fn run(&self, id: &SandboxId, container: &ContainerName, script: &str) -> ExecResult {
+        let command = Command {
+            container: container.clone(),
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+        };
+        let limits = Limits {
+            wall_ms: WALL_MS,
+            output_bytes: 1 << 16,
+        };
+        self.inner
+            .exec(id, &command, &limits)
+            .unwrap_or_else(|e| panic!("{script}: {e}"))
+    }
+}
+
+impl Sandbox for Planting<'_> {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.inner.create(spec)
+    }
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let mut planted = self.planted.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*planted && command.args.last().map(String::as_str) == Some(self.target) {
+            assert_eq!(command.program, "/bin/sh", "the target is a writer's");
+            let out = self.run(id, &command.container, self.plant);
+            assert_eq!(
+                out.status,
+                ExitStatus::Code(0),
+                "plant: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            *planted = true;
+        }
+        drop(planted);
+        self.inner.exec(id, command, limits)
+    }
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.inner.start(id, command)
+    }
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.inner.service_refusals(id)
+    }
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.inner.copy_out(id, path)
+    }
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.inner.export(id)
+    }
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.inner.seal(id, paths)
+    }
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.inner.release(layer)
+    }
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        let out = self.run(id, &name("app"), self.check);
+        *self.checked.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+        self.inner.destroy(id)
+    }
+}
+
+/// The adapter's own writers against paths planted in the pod first, under
+/// `node:22`'s `/bin/sh`, dash (ADR-053, D2): an existing `/tmp/boneli`,
+/// and at a file's path a regular file, a symlink to a regular file, a
+/// dangling symlink or a directory, each fail the writer, so the job
+/// fails before claude at cost 0, and the planted object stays as it
+/// was. A symlink to `/dev/null` is opened, as POSIX noclobber allows for
+/// a file that is not regular. (A FIFO takes the same path in dash's
+/// `redir.c`, but opening one for writing blocks until a reader comes, so
+/// the test plants the device.) In production nothing of the pod's uid
+/// runs before or between the writers, which is what keeps every such
+/// plant out.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn writers_refuse_planted_paths_in_the_pod() {
+    const SETTINGS: &str = "/tmp/boneli/config/settings.json";
+    const SYSTEM: &str = "/tmp/boneli/system.md";
+    let rig = Rig::new("planted");
+    // (case, the writer it precedes, plant, check, the check's output
+    // after a refusal)
+    let refused: [(&str, &str, &str, &str, &str); 5] = [
+        (
+            "existing /tmp/boneli",
+            SETTINGS,
+            "mkdir -m 755 /tmp/boneli && printf 'PLANTED\\n' >/tmp/boneli/marker",
+            "stat -c %a /tmp/boneli; cat /tmp/boneli/marker; ls -A /tmp/boneli | tr '\\n' ' '; \
+             test -e /tmp/boneli/config/settings.json && echo written; true",
+            // The writer's `mkdir` still makes the operands after the
+            // first: two empty directories; no file is written.
+            "755\nPLANTED\nconfig home marker ",
+        ),
+        (
+            "regular file",
+            SYSTEM,
+            "printf 'PLANTED\\n' >/tmp/boneli/system.md",
+            "cat /tmp/boneli/system.md",
+            "PLANTED\n",
+        ),
+        (
+            "symlink to a regular file",
+            SYSTEM,
+            "printf 'PLANTED\\n' >/tmp/target && ln -s /tmp/target /tmp/boneli/system.md",
+            "readlink /tmp/boneli/system.md; cat /tmp/target",
+            "/tmp/target\nPLANTED\n",
+        ),
+        (
+            "dangling symlink",
+            SYSTEM,
+            "ln -s /tmp/absent /tmp/boneli/system.md",
+            "readlink /tmp/boneli/system.md; test -e /tmp/absent && echo created; true",
+            "/tmp/absent\n",
+        ),
+        (
+            "directory",
+            SYSTEM,
+            "mkdir /tmp/boneli/system.md",
+            "test -d /tmp/boneli/system.md && ls -A /tmp/boneli/system.md | wc -l",
+            "0\n",
+        ),
+    ];
+    let planting = |target, plant, check| Planting {
+        inner: &rig.sandbox,
+        target,
+        plant,
+        check,
+        planted: Mutex::new(false),
+        checked: Mutex::new(None),
+    };
+    for (case, target, plant, check, expected) in refused {
+        let sandbox = planting(target, plant, check);
+        let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+        let failure = agent
+            .triage(&triage_request(&rig, "ready"))
+            .expect_err(case);
+        println!("agent acceptance: planted {case}: {}", failure.detail());
+        assert!(
+            *sandbox
+                .planted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            "{case}"
+        );
+        assert!(
+            failure
+                .detail()
+                .contains(&format!("writing {target} failed")),
+            "{case}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.cost_micro_usd(), 0, "{case}");
+        assert!(agent.records().is_empty(), "{case}: claude ran");
+        let checked = sandbox
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(checked.as_deref(), Some(expected), "{case}");
+    }
+    // A symlink to /dev/null: noclobber opens it, the writer succeeds, the
+    // job runs on with an empty system text.
+    let sandbox = planting(
+        SYSTEM,
+        "ln -s /dev/null /tmp/boneli/system.md",
+        "readlink /tmp/boneli/system.md; wc -c </tmp/boneli/system.md",
+    );
+    let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    agent
+        .triage(&triage_request(&rig, "ready"))
+        .unwrap_or_else(|f| panic!("symlink to /dev/null: {}", f.detail()));
+    println!("agent acceptance: planted symlink to /dev/null: opened, the job ran");
+    let checked = sandbox
+        .checked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(checked.as_deref(), Some("/dev/null\n0\n"));
+}
+
 /// The child process marker of `binary_layer_prepare_cost`, holding the
 /// cgroup parent's path.
 const COST_CHILD_VAR: &str = "BONELI_ACCEPTANCE_PREPARE_COST_PARENT";
