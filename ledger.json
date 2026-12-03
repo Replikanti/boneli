@@ -2241,7 +2241,7 @@
    "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
    "epic": null,
    "order": 87,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "8e9f7e55",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2250,7 +2250,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-03T07:51:56+00:00",
+   "updated_at": "2026-12-03T08:02:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2286,14 +2286,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T00:27:23+00:00",
-   "issue": 190,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-03T00:27:23+00:00",
    "issue": 191,
@@ -2685,6 +2677,14 @@
    "to": "implementing",
    "by": "1e688737",
    "note": "PR 1 of 3 merged (#197, b4aa2de); PR 2 next: adapter, pod tests, allowlist for the claude process environment (STOP 2 decision); follow-ups #196, #199"
+  },
+  {
+   "at": "2026-12-03T08:02:49+00:00",
+   "issue": 198,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "8e9f7e55",
+   "note": null
   }
  ],
  "open": [
@@ -2711,7 +2711,7 @@
   199
  ],
  "xopen": [],
- "updated_at": "2026-12-03T08:02:13+00:00",
+ "updated_at": "2026-12-03T08:02:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
