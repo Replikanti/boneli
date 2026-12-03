@@ -2114,16 +2114,16 @@
    "title": "Deliver a customer's anonymized database snapshot into a pod (data ladder step 2)",
    "epic": null,
    "order": 82,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e9643621",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-03T07:59:24+00:00",
+   "pr": 201,
+   "note": "PR #201 open",
+   "updated_at": "2026-12-03T08:53:02+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2286,14 +2286,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T00:28:50+00:00",
-   "issue": 180,
-   "from": "pr-review",
-   "to": "done",
-   "by": "62d6804c",
-   "note": null
-  },
   {
    "at": "2026-12-03T00:40:31+00:00",
    "issue": 31,
@@ -2685,6 +2677,14 @@
    "to": "plan-review",
    "by": "0cc9fde2",
    "note": null
+  },
+  {
+   "at": "2026-12-03T08:53:02+00:00",
+   "issue": 182,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #201 open"
   }
  ],
  "open": [
@@ -2711,7 +2711,7 @@
   199
  ],
  "xopen": [],
- "updated_at": "2026-12-03T08:38:59+00:00",
+ "updated_at": "2026-12-03T08:53:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
