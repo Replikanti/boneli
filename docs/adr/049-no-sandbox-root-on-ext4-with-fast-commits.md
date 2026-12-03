@@ -328,9 +328,10 @@ runner lives.
   journal would get 1,024 + 16 blocks, a remainder of exactly that
   minimum, so any change in the defaults would break the step; 128 MiB
   gives 4,096 + 64, four times the minimum, for two sparse files in the
-  throwaway guest. Derived, not
-  measured: the step's `dumpe2fs -h` output (Journal size, Fast commit
-  length) in the PR's floor run shows the real values.
+  throwaway guest. Derived from the source; the step prints `dumpe2fs -h`
+  (Total journal size and blocks, Fast commit length) on every floor run,
+  and the PR's first run showed "Fast commit length: 64" for the
+  fast-commit image (Debian 12's e2fsprogs).
 
 ### D5. Tests
 

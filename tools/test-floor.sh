@@ -363,7 +363,7 @@ features_end_to_end() {
 
 # The two images' `dumpe2fs -h` outputs: fc lists fast_commit, nofc not.
 stacked_features() {
-  feat() { printf 'Filesystem volume name:   <none>\nFilesystem features:      %s\nJournal size:             16M\n' "$2" > "$tmp/$1"; }
+  feat() { printf 'Filesystem volume name:   <none>\nFilesystem features:      %s\nTotal journal size:       16M\n' "$2" > "$tmp/$1"; }
   feat fc 'has_journal ext_attr fast_commit extent 64bit metadata_csum'
   feat nofc 'has_journal ext_attr extent 64bit metadata_csum'
   g features_ok "$tmp/fc" "$tmp/nofc"
@@ -378,7 +378,7 @@ stacked_features() {
   feat fc 'has_journal no_fast_commit_x extent'
   g features_ok "$tmp/fc" "$tmp/nofc"
   [ "$rc" != 0 ] || fail_msg "a look-alike feature accepted" || return 1
-  printf 'Journal size: 16M\n' > "$tmp/none"
+  printf 'Total journal size: 16M\n' > "$tmp/none"
   g features_ok "$tmp/none" "$tmp/nofc"
   [ "$rc" != 0 ] || fail_msg "no features line accepted" || return 1
   feat fc 'has_journal fast_commit'
@@ -394,7 +394,7 @@ stacked_step() {
   # shellcheck disable=SC2016 # the stub's own variables
   stub_dumpe2fs='case "$*" in *nofc.img*) f="has_journal extent" ;; *) f="has_journal fast_commit extent" ;; esac
 [ -z "${SWAP_FEATURES-}" ] || case "$*" in *nofc.img*) f="has_journal fast_commit" ;; *) f="has_journal" ;; esac
-printf "Filesystem features:      %s\nJournal size:             16M\nFast commit length:       64\n" "$f"'
+printf "Filesystem features:      %s\nTotal journal size:       16M\nFast commit length:       64\n" "$f"'
   stacked() {
     rm -rf "$st"
     rm -f "$fakes"/*
@@ -432,6 +432,8 @@ printf "Filesystem features:      %s\nJournal size:             16M\nFast commit
     fail_msg "ready is not written last: $(tail -n 1 "$fakes/calls")" || return 1
   [ -f "$d/ready" ] || fail_msg "no ready file" || return 1
   has "$out" "fc: Filesystem features:      has_journal fast_commit extent" || return 1
+  has "$out" "fc: Fast commit length:       64" || return 1
+  has "$out" "nofc: Total journal size:       16M" || return 1
   has "$out" "mke2fs: mke2fs 1.47.0" || return 1
   # Images that are not what they are named: refused, no ready, no mount.
   stacked SWAP_FEATURES=1

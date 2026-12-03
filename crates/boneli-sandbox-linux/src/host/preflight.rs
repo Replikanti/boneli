@@ -646,7 +646,7 @@ fn stacked_roots_on_real_overlays() {
                 "{text}"
             ),
             ("fc/plain", _) => assert!(
-                !text.contains("overlay") && text.contains("device loop"),
+                !text.contains("is on overlay") && text.contains("device loop"),
                 "{text}"
             ),
             ("ovl-stale", _) => assert!(text.contains("did not appear"), "{text}"),

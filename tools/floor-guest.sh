@@ -255,7 +255,7 @@ step_stacked() {
   img=${FLOOR_STACKED_IMAGES-/var/lib/boneli-stacked}
   sudo rm -f "$d/ready"
   sudo modprobe -a loop overlay
-  echo "mke2fs: $(mke2fs -V 2>&1 | head -n 1)"
+  echo "mke2fs: $(sudo mke2fs -V 2>&1 | head -n 1)"
   dir=$(mktemp -d)
   sudo mkdir -p "$img" "$d/fc" "$d/nofc" "$d/tmp" "$d/lower" "$d/stale" \
     "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale"
@@ -265,7 +265,7 @@ step_stacked() {
   for v in fc nofc; do
     # shellcheck disable=SC2024 # the output goes to the runner's own file
     sudo dumpe2fs -h "$img/$v.img" > "$dir/$v.txt" 2> /dev/null
-    grep -E '^(Filesystem features|Journal size|Fast commit length):' "$dir/$v.txt" | sed "s/^/$v: /"
+    grep -E '^(Filesystem features|Total journal size|Total journal blocks|Fast commit length):' "$dir/$v.txt" | sed "s/^/$v: /"
   done
   features_ok "$dir/fc.txt" "$dir/nofc.txt" || refuse "the images do not differ in fast_commit as named"
   sudo mount -o loop "$img/fc.img" "$d/fc"
