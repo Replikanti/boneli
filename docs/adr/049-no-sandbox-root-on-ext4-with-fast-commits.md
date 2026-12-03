@@ -1,6 +1,6 @@
 # ADR-049: No adapter root on ext4 with fast commits
 
-- Status: proposed
+- Status: accepted (2026-12-03, with #190)
 - Date: 2026-12-02
 
 Implements #179. Closes the ext4 `fast_commit` known limit of ADR-046 D6:
@@ -328,10 +328,10 @@ runner lives.
   journal would get 1,024 + 16 blocks, a remainder of exactly that
   minimum, so any change in the defaults would break the step; 128 MiB
   gives 4,096 + 64, four times the minimum, for two sparse files in the
-  throwaway guest. Derived from the source; the step prints `dumpe2fs -h`
-  (Total journal size and blocks, Fast commit length) on every floor run,
-  and the PR's first run showed "Fast commit length: 64" for the
-  fast-commit image (Debian 12's e2fsprogs).
+  throwaway guest. Derived from the source and confirmed by the step's
+  `dumpe2fs -h` in the PR's floor run (mke2fs 1.47.0): 4,160 total journal
+  blocks with fast commit length 64 for the fast-commit image, 4,096 and 0
+  for the other.
 
 ### D5. Tests
 
