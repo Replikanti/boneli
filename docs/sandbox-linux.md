@@ -240,15 +240,23 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   at most one runner core per exec or service (ADR-043).
 - **Disk.** Sealed dependency layers live under `<root>/layers/` on the
   file system of the adapter's root, which must be on disk. A sealed layer
-  takes at most `(workspace_bytes + 259,000,000) + N × a` bytes of that
-  disk and keeps them until `release` (ADR-057): the first term bounds
-  file data, link targets and paths, N is the layer's nodes, at most
-  1,000,000 and fewer than the pod's `workspace_inodes`, and `a` is the
-  file system's allocation per node beyond its data, at least one block
-  for every non-empty file and directory. Measured on small samples with
-  4 KiB blocks, `a` is up to about 4,100 bytes on ext4, 4,600 on xfs and
-  830 on btrfs, so a hostile install of 1,000,000 one-byte files takes
-  about 4.1 GB on ext4 and 4.6 GB on xfs (scaled, not run at the cap).
+  takes at most `(workspace_bytes + 259,000,000) × (1 + k) + N × a`
+  bytes of that disk and keeps them until `release` (ADR-057): the first
+  term bounds file data, link targets and paths, N is the layer's nodes,
+  at most 1,000,000 and fewer than the pod's `workspace_inodes`, `a` is
+  the most the file system allocates for one node beyond its data, and
+  `k` what it allocates per byte of data on top (btrfs's checksums).
+  Measured on 2,000-node samples with 4 KiB blocks over file sizes that
+  cross the inline limits and the block boundary, the worst node is an
+  empty directory or a file one byte into a block on ext4 (`a` = 4,110,
+  `k` = 0), a file one byte into a block on xfs (4,645, `k` = 0), and on
+  btrfs a 4,095-byte file kept inline in DUP metadata (`a` = 7,200 raw,
+  `k` = 0.004 raw; 4,900 and 0.002 logical). A hostile install of
+  1,000,000 one-byte files takes about 4.1 GB on ext4 and 4.6 GB on xfs
+  beyond its data; on btrfs, where small files are inline, 1,000,000
+  files of 4,097 bytes take about 5.7 GB raw beyond their 4.1 GB of data,
+  and about 7.2 GB at the bound (scaled from the samples, not run at the
+  cap).
   On ext4, whose inodes are fixed at mkfs time, count a free inode per
   node as well. A seal ends with a `syncfs` of that file system
   (ADR-046 D6), which also waits for everything else dirty on it; keep the
@@ -256,8 +264,11 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
   past one a pod fails and keeps no worker thread longer. A `destroy`
   during a seal stops the seal's copy at its next name or 64 KiB chunk
-  and waits at most for one directory listing, under a second for
-  917,569 names on the development host (ADR-057 D4); the seal then
+  and waits at most for the read or the sort of one directory's names:
+  measured on the development host in a release build, about 1.1 s for
+  917,569 names of 255 bytes that share a 248-byte prefix and about
+  2.6 s for the sort of 2,000,000 of them, the name cap, whose read is
+  shorter (ADR-057 D4); the seal then
   fails and leaves no layer. A `destroy` during an export still waits for
   the export's walk.
 - **The runner's process.** It is the parent of every anchor and every

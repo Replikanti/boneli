@@ -40,6 +40,7 @@
 //! walk also stops, failing closed, once the pod is being destroyed
 //! (ADR-057, D4); the export's runs to its end.
 
+use std::cmp;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -799,14 +800,34 @@ struct Child {
 }
 
 impl Child {
-    /// The key a git tree sorts by: a directory as `name/`.
-    fn key(&self) -> impl Iterator<Item = &u8> {
-        let slash: &[u8] = if self.node == Node::Directory {
+    /// What a git tree appends to the name when it sorts: `/` for a
+    /// directory, nothing for anything else.
+    fn suffix(&self) -> &'static [u8] {
+        if self.node == Node::Directory {
             b"/"
         } else {
             b""
-        };
-        self.name.iter().chain(slash)
+        }
+    }
+
+    /// The order of a git tree: by the bytes of `name/` for a directory and
+    /// of `name` for anything else. The two names' common length is
+    /// compared as one slice, which is a `memcmp`, not a step per byte, so
+    /// names that share a long prefix cost one pass over it (ADR-057, D4).
+    /// What is left after an equal common part is the rest of the longer
+    /// name and the suffix of the shorter one, at most one byte, and that
+    /// is compared byte by byte: at most three bytes in all.
+    fn tree_order(&self, other: &Child) -> cmp::Ordering {
+        let (a, b) = (self.name.as_slice(), other.name.as_slice());
+        let common = a.len().min(b.len());
+        sort_counted(1, 0);
+        a[..common].cmp(&b[..common]).then_with(|| {
+            let rest_a = a[common..].iter().chain(self.suffix());
+            let rest_b = b[common..].iter().chain(other.suffix());
+            rest_a
+                .inspect(|_| sort_counted(0, 1))
+                .cmp(rest_b.inspect(|_| sort_counted(0, 1)))
+        })
     }
 }
 
@@ -1160,10 +1181,43 @@ impl<'c> Walk<'c> {
                 ino,
             });
         }
-        children.sort_by(|a, b| a.key().cmp(b.key()));
+        sort_tree(&mut children);
         Ok(children)
     }
 }
+
+/// Sorts the names of one directory in git tree order
+/// ([`Child::tree_order`]). No look at a seal's stop flag splits the sort,
+/// so its time is part of what a destroy waits for (ADR-057, D4).
+fn sort_tree(children: &mut [Child]) {
+    children.sort_by(Child::tree_order);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sort's work on this thread, for `tree_order_cost_is_bounded`:
+    /// comparisons, and bytes compared one at a time after the slice
+    /// comparison.
+    static SORT_WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts `comparisons` and `bytes` of the sort's work (tests only).
+#[cfg(test)]
+fn sort_counted(comparisons: u64, bytes: u64) {
+    SORT_WORK.with(|work| {
+        let (c, b) = work.get();
+        work.set((c + comparisons, b + bytes));
+    });
+}
+
+/// Takes what [`sort_counted`] counted on this thread.
+#[cfg(test)]
+fn take_sort_work() -> (u64, u64) {
+    SORT_WORK.with(|work| work.replace((0, 0)))
+}
+
+#[cfg(not(test))]
+fn sort_counted(_: u64, _: u64) {}
 
 /// Appends `/name` to `path`, or `name` to an empty one.
 fn push_name(path: &mut Vec<u8>, name: &[u8]) {

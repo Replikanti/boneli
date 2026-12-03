@@ -163,18 +163,45 @@ run deadline, or drops the adapter, would wait with it.
   there comes before or after a seal, never during one.
 - What a destroy still waits for, after it set the flag: at most one of
   the open and `fstat` of one name, the copy of one chunk, the re-open of
-  a directory through at most 63 components (ADR-042 D5), or the listing
-  of one directory, a `getdents64` over all its names and their sort,
-  which no look splits; then the thaw and the checks of ADR-042 D8.
-  The listing is the largest of these. **Measured** on the development
-  host (Linux 7.3, under a 300 % CPU quota), a directory on a private
-  tmpfs: 917,569 names took 449-460 ms to read and 731-745 ms to read and
-  sort (`ls -f` and `LC_ALL=C ls`, three runs each). 1,000,000 files were
-  asked for; the tmpfs, mounted with `nr_inodes` 1,000,010, took 917,569,
-  because it charges each file's security label to the same budget. A
-  directory of the name cap, 2,000,000 names, would take about 1.6 s,
-  **scaled linearly, not run**, and needs a pod whose `workspace_inodes`
-  is above 2,000,000 (D1).
+  a directory through at most 63 components (ADR-042 D5), the
+  `getdents64` read of one directory's names, or the sort of those names
+  into git tree order; then the thaw and the checks of ADR-042 D8. No
+  look splits the read or the sort; the per-name opens between them are
+  looked at, so a flag lands in one of the two, and the wait is the
+  longer one, not their sum. The sort is the longer one for long names.
+- The sort compares two names' common length as one slice, a `memcmp`,
+  and then at most three bytes one at a time (`Child::tree_order`). It
+  first compared the keys byte by byte through a chained iterator, and
+  names that share a long prefix made every comparison a walk over it:
+  one directory of 255-byte names sharing a 248-byte prefix, which a
+  `Prepare` install can create, sorted for seconds with no look at the
+  flag. The order is unchanged: `tree_order_equals_the_reference_on_every_pair`
+  and `sort_tree_equals_the_reference_sort` compare it with the old key
+  on names that meet at every byte value after shared prefixes of up to
+  254 bytes, names that are prefixes of others, names at the 255-byte
+  limit and every kind, and `tree_order_cost_is_bounded` counts at most
+  three bytes compared one at a time per comparison (counted, not timed).
+- **Measured** on the development host (Linux 7.3, release build of the
+  walk's `Child` and both comparators, under a 300 % CPU quota shared
+  with another test run, three runs each): a directory on a private
+  tmpfs of 917,569 names of 255 bytes sharing a 248-byte prefix (asked
+  for 1,000,000 with `nr_inodes` 1,000,010; the tmpfs charges each
+  file's security label to the same budget) took 569-709 ms to read
+  (`std::fs::read_dir`, the same `getdents64` loop), and its names, in
+  the order the read gave them, 5,648-5,666 ms to sort with the old key
+  and 996-1,014 ms with `tree_order`; the same names shuffled 5,336-5,411
+  ms and 1,075-1,103 ms. 2,000,000 such names, the name cap, generated
+  and shuffled in memory, took 12,520-12,545 ms with the old key and
+  2,643-2,646 ms with `tree_order` (two runs each); a plain sort of the
+  same names as byte strings took 961-965 ms at 917,569 (two runs), so the sort is
+  now bounded by `memcmp` over the shared prefix, not by the comparator.
+  The read of 2,000,000 such names would take about 1.5 s, **scaled
+  linearly, not run** (it needs a pod whose `workspace_inodes` is above
+  2,000,000, D1). So a destroy now waits at most about 1.1 s at 917,569
+  names and about 2.6 s at the name cap, against about 5.7 s and 12.5 s
+  with the old key. These are the host's numbers for a directory built
+  to be slow to sort; a directory of short names reads and sorts in a
+  fraction of that, and a runner on a slower CPU waits longer.
 - **Measured** end to end (`destroy_stops_a_seal`, one run each, debug
   build): a destroy during the seal of 100,000 files returned in 241 ms,
   teardown included, and in 3,234 ms with the flag not handed to the walk
@@ -200,36 +227,77 @@ the code, not measured unless the line says so:
   name costs the pod an inode (D1), so a layer holds no more files than
   the pod had names. The upper bound of host disk per sealed layer is
 
-  `(workspace_bytes + 259,000,000) + N × a`
+  `(workspace_bytes + 259,000,000) × (1 + k) + N × a`
 
   where N is the layer's nodes, at most min(1,000,000, `workspace_inodes`),
   plus the directories above each sealed path, at most as many as its
-  components (ADR-042 D6), and `a` is the file system's allocation per
-  node beyond the data bytes the budget counted.
-  - `a`, **measured** on 2,000-node samples, each written into a fresh
-    image by the file system's own populate option (`mke2fs -d`,
-    `mkfs.xfs -p`, `mkfs.btrfs --rootdir`; 4 KiB blocks, the defaults of
-    e2fsprogs 1.47.3, xfsprogs 7.1.1 and btrfs-progs 7.1), against the
-    same image of an empty directory: 2,000 one-byte files cost 4,107
-    bytes a node beyond their data on ext4, 4,637 on xfs and 539 on btrfs
-    (which keeps small files inline in its metadata); 2,000 directories of
-    one one-byte file each cost 4,101, 2,581 and 687; 2,000 files of
-    2,049 bytes 2,059, 2,589 and 834. The one-byte file is the worst
-    case of the block rounding (4,095 bytes of its block unused, as of
-    the second block of a 4,097-byte file); xfs adds its 512-byte inode.
-    Not measured: what the kernel allocates when the runner writes the
-    layer (the populate options place files as their tools do), other
-    block sizes, and other file systems.
+  components (ADR-042 D6), `a` is the most the file system allocates for
+  one node beyond the data bytes the budget counted, and `k` is what it
+  allocates per byte of data on top of that: 0 on ext4 and xfs, the
+  data's checksums on btrfs.
+  - **Measured** on 2,000-node samples, each written into a fresh image
+    by the file system's own populate option (`mke2fs -d`, `mkfs.xfs -p`,
+    `mkfs.btrfs --rootdir`; 4 KiB blocks, the defaults of e2fsprogs
+    1.47.3, xfsprogs 7.1.1 and btrfs-progs 7.1), against the same image
+    of an empty directory; the used bytes from the superblock (ext4, xfs:
+    used blocks; btrfs: `bytes_used`, and the raw bytes as each block
+    group's use times its copies, two for btrfs's default DUP metadata).
+    Files of 0, 1, 60, 2,048, 2,049, 3,000, 4,095, 4,096, 4,097, 8,192,
+    8,193, 12,289, 65,537 and 131,073 bytes, empty directories, and
+    symlinks with targets of 1 to 4,095 bytes, which cross each file
+    system's inline limits and the block boundary. Bytes a node beyond
+    its data:
+    - ext4: 4,110 for an empty directory (one block), 4,109 for files of
+      1 and of 4,097 bytes (4,095 bytes of the last block unused), 14
+      for a file of 4,096; symlinks at most 4,050 (a 60-byte target, past
+      the inode's 59 bytes). `a` = 4,110, `k` = 0.
+    - xfs: 4,645 for files of 1 and of 4,097 bytes, 550 for a file of
+      4,096 and for an empty directory, which fits in its 512-byte inode;
+      symlinks at most 4,346 (a 300-byte target, past the inode).
+      `a` = 4,645, `k` = 0.
+    - btrfs, which keeps small files inline in its metadata: 4,897 bytes
+      (5,700 raw) for a 4,097-byte file, the first size past one block,
+      and 547 (1,096 raw) for a one-byte file. The worst raw figure is
+      7,193 for a 4,095-byte file, which mkfs keeps inline, so its data is
+      written twice in DUP metadata; the kernel's default `max_inline` of
+      2,048 bytes keeps a file the runner writes inline only up to 2,048
+      bytes (3,735 raw at 2,048), and a 4,095-byte one then takes a data
+      block (from the documented default, not run). Past one block a file
+      costs more with its size, for the checksum of every 4 KiB block:
+      4,914 at 8,193 bytes, 5,135 (6,175 raw) at 131,073 and, on a second
+      sample of 200 files, 6,061 (8,027 raw) at 1,048,577.
+      Symlinks at most 843 (3,735 raw, a 2,048-byte target). `a` =
+      7,200 bytes raw (4,900 logical) and `k` = 0.004 raw (0.002
+      logical), round values with which `a` + `k` × a file's size bounds
+      every sample: `a` from the 4,095-byte file, `k` from the files past
+      one block, whose cost grows by up to about 0.002 a byte logical
+      (4,897 at 4,097 bytes to 5,020 at 65,537), doubled raw for the DUP
+      copy of the checksums.
+    The one-byte file is not the worst case everywhere: on btrfs it is
+    inline and costs about a fifth of a 4,097-byte file. Not measured:
+    what the kernel allocates when the runner writes the layer (the
+    populate options place files as their tools do, and a file the
+    kernel writes in more than one extent costs more extent items), other
+    block sizes, other file systems and other btrfs profiles (a RAID1
+    data profile writes the data twice, which `k` does not cover).
+    xfsprogs refused symlink targets of 1,024 bytes and more and
+    btrfs-progs one of 4,095 bytes, so those were not measured.
   - At the cap, **scaled linearly from those samples, not run at the
-    cap**: N × a is 1,000,000 × 4,637 = 4,637,000,000 bytes on xfs,
-    4,107,000,000 on ext4 and 834,000,000 on btrfs, on top of the byte
-    budget; at the export's 200,000 nodes, which bounded a seal before
-    this ADR, it was 927,400,000, 821,400,000 and 166,800,000. A hostile
-    install that writes 1,000,000 one-byte files, in a pod with a
-    `workspace_inodes` above that, costs about 29,000,000 bytes of the
-    byte budget (17 + an 11-byte path + 1 byte each, derived) and
-    about 4.1 GB of ext4 or 4.6 GB of xfs, against about 0.82 GB and
-    0.93 GB before.
+    cap**: N × a is 1,000,000 × 4,645 = 4,645,000,000 bytes on xfs,
+    4,110,000,000 on ext4 and 7,200,000,000 raw (4,900,000,000 logical)
+    on btrfs, on top of the byte budget, which btrfs's checksums raise
+    by 0.4 % raw; at the export's 200,000 nodes, which bounded a seal
+    before this ADR, it was 929,000,000, 822,000,000 and 1,440,000,000
+    raw (980,000,000 logical). A hostile install that writes 1,000,000
+    one-byte files, in a pod with a `workspace_inodes` above that, costs
+    about 29,000,000 bytes of the byte budget (17 + an 11-byte path + 1
+    byte each, derived) and about 4.1 GB of ext4 or 4.6 GB of xfs beyond
+    it, against about 0.82 GB and 0.93 GB at 200,000. On btrfs the costly
+    install is 1,000,000 files of 4,097 bytes: about 4,125,000,000 bytes
+    of the byte budget (17 + 11 + 4,097 each, derived), which the pod's
+    `workspace_bytes` must admit, and about 5.7 GB raw (4.9 GB logical)
+    beyond it; with files of 4,095 bytes placed inline as mkfs places
+    them, about 7.2 GB raw.
   - On ext4, whose inode count is fixed at mkfs time, a layer also takes
     up to 1,000,000 free inodes; at mkfs's default of one inode per
     16 KiB that is the inode share of about 16 GB of the file system.
@@ -257,7 +325,9 @@ the code, not measured unless the line says so:
   the `syncfs` that makes the layer durable (ADR-042 D6) then writes up
   to 1,000,000 nodes. ADR-042 D6 said "up to 200,000" of them; it is up to
   1,000,000 for a seal now. A `destroy` during the walk does not wait for
-  it: the walk stops at its next name (D4).
+  it: the walk stops at its next name (D4). Those runs used short names;
+  names that share a long prefix add their sort, about 2.6 s for one
+  directory at the name cap (D4, measured in a release build).
 - **Security.** The walk is the same code with larger numbers: every name
   through `openat2` beneath the pod's root without following anything,
   every entry classified by `fstat` of its own `O_PATH` descriptor, the
@@ -292,6 +362,10 @@ the code, not measured unless the line says so:
   ("destroyed while"), no layer directory is left and `layer-1` is
   unknown to a later `create`; with the flag not handed to the walk (the
   control, run once) the copier's result is `Ok` and the test fails.
+  The sort's order and cost tests (D4) failed against four hand-applied
+  mutants, run once each: the old byte-by-byte key, a common length of 0
+  (every comparison byte by byte), no `/` for a directory, and a rest
+  ordered by length alone.
 
 ## Alternatives considered
 

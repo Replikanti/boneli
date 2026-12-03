@@ -442,6 +442,205 @@ fn export_orders_like_git() {
     );
 }
 
+/// The order the walk sorted by before ADR-057 D4's fix, kept as the
+/// reference [`Child::tree_order`] must equal: the bytes of `name/` for a
+/// directory and of `name` otherwise, compared one at a time.
+fn reference_order(a: &Child, b: &Child) -> std::cmp::Ordering {
+    fn key(c: &Child) -> impl Iterator<Item = &u8> {
+        let slash: &[u8] = if c.node == Node::Directory { b"/" } else { b"" };
+        c.name.iter().chain(slash)
+    }
+    key(a).cmp(key(b))
+}
+
+/// Every kind a name can be classified as; the key tells only a directory
+/// apart from the rest.
+const NODES: [Node; 5] = [
+    Node::Directory,
+    Node::File { exec: false },
+    Node::File { exec: true },
+    Node::Symlink,
+    Node::Skipped,
+];
+
+fn child(name: &[u8], node: Node) -> Child {
+    Child {
+        name: name.to_vec(),
+        node,
+        dev: 0,
+        ino: 0,
+    }
+}
+
+/// Names that meet at every byte value, in groups by a shared prefix of
+/// 0, 1, 8, 247 and 254 bytes (254 + 1 is the 255-byte limit of a name):
+/// the prefix alone, so one name is a prefix of the group's others, then
+/// each of the 256 byte values after it, and some of those with a tail
+/// byte, where `/` (0x2F) meets a directory's suffix and 0x00 and 0xFF
+/// sit at the ends.
+fn meeting_groups() -> Vec<Vec<Vec<u8>>> {
+    let mut groups = Vec::new();
+    for len in [0, 1, 8, 247, 254] {
+        let prefix = vec![b'q'; len];
+        let mut names = vec![prefix.clone()];
+        for byte in 0..=u8::MAX {
+            let mut name = prefix.clone();
+            name.push(byte);
+            names.push(name.clone());
+            if name.len() < 255 && [0x00, b'.', b'/', b'0', b'q', 0xFF].contains(&byte) {
+                name.push(b'z');
+                names.push(name);
+            }
+        }
+        groups.push(names);
+    }
+    groups.push(vec![
+        vec![0xFF; 255],
+        vec![0x00; 255],
+        [vec![b'q'; 254], b"/".to_vec()].concat(),
+        vec![b'q'; 255],
+    ]);
+    groups
+}
+
+#[test]
+fn tree_order_equals_the_reference_on_every_pair() {
+    let groups = meeting_groups();
+    let all: Vec<&Vec<u8>> = groups.iter().flatten().collect();
+    assert!(all.iter().all(|n| n.len() <= 255));
+    let mut pairs = 0u64;
+    let mut check = |a: &[u8], b: &[u8]| {
+        for (na, nb) in [
+            (Node::Directory, Node::Directory),
+            (Node::Directory, Node::File { exec: true }),
+            (Node::File { exec: false }, Node::Directory),
+            (Node::Symlink, Node::Skipped),
+        ] {
+            let (ca, cb) = (child(a, na), child(b, nb));
+            assert_eq!(
+                ca.tree_order(&cb),
+                reference_order(&ca, &cb),
+                "{a:?} as {na:?} against {b:?} as {nb:?}"
+            );
+            pairs += 1;
+        }
+    };
+    // Every pair inside a group, where the names meet after the prefix.
+    for group in &groups {
+        for a in group {
+            for b in group {
+                check(a, b);
+            }
+        }
+    }
+    // Every name against every group's first two names and the long
+    // names, both ways: the groups meet inside each other's prefixes.
+    for anchor in groups
+        .iter()
+        .flat_map(|g| g.iter().take(2))
+        .chain(&groups[5])
+    {
+        for name in &all {
+            check(anchor, name);
+            check(name, anchor);
+        }
+    }
+    // Every kind against every kind on names that are prefixes of each
+    // other and on equal names, where the suffix decides.
+    for (a, b) in [
+        (&b"q"[..], &b"q"[..]),
+        (b"q", b"q/"),
+        (b"q", b"q."),
+        (b"q", b"q0"),
+        (b"q", b"q\0"),
+        (b"q", b"q\xFF"),
+        (b"", b""),
+        (b"", b"/"),
+    ] {
+        for na in NODES {
+            for nb in NODES {
+                for (ca, cb) in [(child(a, na), child(b, nb)), (child(b, nb), child(a, na))] {
+                    assert_eq!(ca.tree_order(&cb), reference_order(&ca, &cb));
+                    pairs += 1;
+                }
+            }
+        }
+    }
+    assert!(pairs > 1_000_000, "{pairs} pairs");
+}
+
+/// A pseudo-random listing of `count` names: a 248-byte shared prefix,
+/// then 0 to 7 bytes from an alphabet of the bytes around `/` and the
+/// ends, so many names are prefixes of others; random kinds.
+fn hostile_listing(count: usize) -> Vec<Child> {
+    let alphabet = [0x00, b'.', b'/', b'0', b'q', b'z', 0xFF];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..count)
+        .map(|_| {
+            let mut name = vec![b'q'; 248];
+            let tail = next() % 8;
+            for _ in 0..tail {
+                name.push(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            child(&name, NODES[(next() % NODES.len() as u64) as usize])
+        })
+        .collect()
+}
+
+#[test]
+fn sort_tree_equals_the_reference_sort() {
+    let mut ours = hostile_listing(20_000);
+    let mut theirs = hostile_listing(20_000);
+    sort_tree(&mut ours);
+    theirs.sort_by(reference_order);
+    let view = |c: &[Child]| {
+        c.iter()
+            .map(|c| (c.name.clone(), c.node))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(view(&ours), view(&theirs));
+    assert!(ours.windows(2).any(|w| w[1].name.starts_with(&w[0].name)));
+}
+
+/// ADR-057 D4: a comparison is one slice comparison of the common length
+/// and at most three bytes one at a time, whatever the names share, so
+/// the sort of a listing of names with a 248-byte common prefix does not
+/// step through the prefix. Counted, not timed.
+#[test]
+fn tree_order_cost_is_bounded() {
+    let mut listing = hostile_listing(20_000);
+    let _ = take_sort_work();
+    sort_tree(&mut listing);
+    let (comparisons, bytes) = take_sort_work();
+    assert!(comparisons > 20_000, "{comparisons} comparisons");
+    assert!(bytes > 0, "no comparison reached a name's end");
+    assert!(
+        bytes <= 3 * comparisons,
+        "{bytes} bytes one at a time in {comparisons} comparisons"
+    );
+    for (a, b) in [
+        (vec![b'q'; 255], vec![b'q'; 255]),
+        (vec![b'q'; 254], vec![b'q'; 255]),
+        ([vec![b'q'; 254], vec![0]].concat(), vec![b'q'; 255]),
+    ] {
+        for (na, nb) in [
+            (Node::Directory, Node::Symlink),
+            (Node::Directory, Node::Directory),
+        ] {
+            let _ = child(&a, na).tree_order(&child(&b, nb));
+            let (c, n) = take_sort_work();
+            assert_eq!(c, 1);
+            assert!(n <= 3, "{n} bytes one at a time for {a:?} against {b:?}");
+        }
+    }
+}
+
 #[test]
 fn export_reads_hardlinks_as_content() {
     let s = Scratch::new("hardlink");
