@@ -20,12 +20,14 @@ use crate::credential::Redactor;
 /// A parsed value takes at most 56 bytes on 64-bit, an object member's
 /// `(String, Value)`, so a line costs at most 58,720,256 bytes beyond its
 /// own bytes (pinned by `value_size_is_bounded`).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const MAX_LINE_VALUES: usize = 1_048_576;
 
 /// The limits of one line: `max_bytes` is the exec's `output_bytes` (a
 /// line cannot be longer than its stream, which is already in memory),
 /// `max_depth` is `boneli_json::MAX_DEPTH` (512, stack-safe per ADR-008
 /// D6), and `max_values` is [`MAX_LINE_VALUES`].
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn line_limits(output_bytes: u64) -> Limits {
     let max_bytes = usize::try_from(output_bytes).unwrap_or(usize::MAX).max(1);
     // Every argument is within `Limits::new`'s rules: none is zero and the
@@ -38,6 +40,7 @@ pub fn line_limits(output_bytes: u64) -> Limits {
 
 /// What was wrong with a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub enum LineFault {
     /// An empty line.
     Empty,
@@ -60,6 +63,7 @@ pub enum LineFault {
 
 /// The first line that broke a rule, 1-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub struct LineProblem {
     /// Its number.
     pub line: u64,
@@ -86,6 +90,7 @@ impl fmt::Display for LineProblem {
 
 /// One model's entry of the result's `modelUsage`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub struct ModelUsage {
     /// The model's name, the member's key.
     pub model: String,
@@ -110,6 +115,7 @@ impl ModelUsage {
     /// Whether the model ran a server-side web search, which bypasses the
     /// egress proxy (ADR-053, D4). Fail closed: anything but an absent
     /// member or the integer 0 counts as used.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub fn web_search_used(&self) -> bool {
         match &self.web_search_requests {
             None => false,
@@ -120,6 +126,7 @@ impl ModelUsage {
 
 /// The result message: the last line of a complete transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub struct ResultMessage {
     /// `subtype`: `success`, `error_max_turns`, `error_max_budget_usd`,
     /// `error_during_execution`, ...
@@ -142,12 +149,14 @@ pub struct ResultMessage {
 
 /// The subtype whose costs may be zeroed (ADR-053, D1): its cost is
 /// unknown.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const CRASH_SUBTYPE: &str = "error_during_execution";
 
 impl ResultMessage {
     /// The cost the job ran up, in micro-USD, when it is known: a
     /// convertible `total_cost_usd`, no `costBasis` of `unknown` on any
     /// model, and a subtype other than [`CRASH_SUBTYPE`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub fn known_cost(&self) -> Option<u64> {
         if self.subtype == CRASH_SUBTYPE
             || self
@@ -160,6 +169,7 @@ impl ResultMessage {
         micro_usd(self.total_cost_usd.as_ref()?).ok()
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     fn from_value(value: &Value) -> Option<ResultMessage> {
         let subtype = value.get("subtype")?.as_str()?.to_owned();
         let is_error = value.get("is_error")?.as_bool()?;
@@ -215,6 +225,7 @@ impl ResultMessage {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn unsigned(value: &Value, key: &str) -> Option<u64> {
     value
         .get(key)
@@ -224,6 +235,7 @@ fn unsigned(value: &Value, key: &str) -> Option<u64> {
 
 /// What [`read_transcript`] made of stdout.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub struct Transcript {
     /// The redacted lines, each serialized again and ended by `\n`: the
     /// bytes the adapter stores as evidence.
@@ -239,8 +251,16 @@ pub struct Transcript {
     pub max_line_values: usize,
 }
 
+/// What is stored instead of a line that still holds the token after
+/// redaction and serialization.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+pub const WITHHELD_LINE: &str = r#"{"type":"boneli_withheld","reason":"credential"}"#;
+
 /// Reads `stdout` line by line under `limits`, redacting each line with
-/// `redactor`.
+/// `redactor`. After the first broken line nothing more is stored, but
+/// every later line is still parsed and walked for the token, so a token
+/// there fails the job as the credential fault.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn read_transcript(stdout: &[u8], limits: &Limits, redactor: &Redactor) -> Transcript {
     let mut transcript = Transcript {
         lines: Vec::new(),
@@ -253,31 +273,49 @@ pub fn read_transcript(stdout: &[u8], limits: &Limits, redactor: &Redactor) -> T
     let mut number: u64 = 0;
     while !rest.is_empty() {
         number += 1;
-        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
-            Some(at) => (&rest[..at], &rest[at + 1..]),
+        let (line, terminated) = match rest.iter().position(|&b| b == b'\n') {
+            Some(at) => {
+                let line = &rest[..at];
+                rest = &rest[at + 1..];
+                (line, true)
+            }
             None => {
-                transcript.problem = Some(LineProblem {
-                    line: number,
-                    fault: LineFault::Unterminated,
-                });
-                break;
+                let line = rest;
+                rest = &[];
+                (line, false)
             }
         };
-        rest = next;
-        match read_line(line, limits, redactor, &mut transcript) {
-            Ok(()) => {}
-            Err(fault) => {
-                transcript.problem = Some(LineProblem {
-                    line: number,
-                    fault,
-                });
-                break;
-            }
+        if transcript.problem.is_some() {
+            scan_line(line, limits, redactor, &mut transcript);
+            continue;
+        }
+        let fault = if terminated {
+            read_line(line, limits, redactor, &mut transcript).err()
+        } else {
+            scan_line(line, limits, redactor, &mut transcript);
+            Some(LineFault::Unterminated)
+        };
+        if let Some(fault) = fault {
+            transcript.problem = Some(LineProblem {
+                line: number,
+                fault,
+            });
         }
     }
     transcript
 }
 
+/// Looks for the token in the decoded strings and keys of a line after
+/// the first broken one, which is not stored: the failure must name the
+/// credential whenever the token is in stdout (ADR-053, D3).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+fn scan_line(line: &[u8], limits: &Limits, redactor: &Redactor, transcript: &mut Transcript) {
+    if let Ok(mut value) = boneli_json::parse(line, limits) {
+        transcript.credential_seen |= redactor.redact_value(&mut value).credential > 0;
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn read_line(
     line: &[u8],
     limits: &Limits,
@@ -307,7 +345,14 @@ fn read_line(
             Some(ResultMessage::from_value(&value).ok_or(LineFault::MalformedResult)?);
     }
     let bytes = boneli_json::to_vec(&value).map_err(|e| LineFault::Json(e.kind()))?;
-    transcript.lines.extend_from_slice(&bytes);
+    // Fail closed: a token the walk cannot reach, such as one that is a
+    // number lexeme, keeps the line out of the store.
+    if redactor.contains_token(&bytes) {
+        transcript.credential_seen = true;
+        transcript.lines.extend_from_slice(WITHHELD_LINE.as_bytes());
+    } else {
+        transcript.lines.extend_from_slice(&bytes);
+    }
     transcript.lines.push(b'\n');
     transcript.max_line_values = transcript.max_line_values.max(redactions.values);
     Ok(())
@@ -315,6 +360,7 @@ fn read_line(
 
 /// Why a transcript fails its job.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub enum TranscriptProblem {
     /// The token occurred in stdout.
     Credential,
@@ -355,6 +401,7 @@ impl fmt::Display for TranscriptProblem {
 
 /// What a transcript means for its job.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub struct Judgement {
     /// What the job is charged, in micro-USD: the known cost, else `cap`.
     pub charged_micro_usd: u64,
@@ -366,14 +413,20 @@ pub struct Judgement {
 
 /// Judges `transcript` with the per-job cap `cap`. A cost is charged as
 /// reported when [`ResultMessage::known_cost`] knows it, else as `cap`
-/// (no result, a crash result, an unknown cost basis or a malformed
-/// cost). The job fails on the credential, a broken line, no result, an
+/// (no result, any broken line, a crash result, an unknown cost basis or a
+/// malformed cost): after a broken line the result may be a forged one,
+/// so its cost is not taken. The job fails on the credential, a broken line, no result, an
 /// error result, or a web search, in that order.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn judge(transcript: &Transcript, cap: u64) -> Judgement {
-    let known = transcript
-        .result
-        .as_ref()
-        .and_then(ResultMessage::known_cost);
+    let known = if transcript.problem.is_some() {
+        None
+    } else {
+        transcript
+            .result
+            .as_ref()
+            .and_then(ResultMessage::known_cost)
+    };
     let problem = if transcript.credential_seen {
         Some(TranscriptProblem::Credential)
     } else if let Some(problem) = transcript.problem {
@@ -520,7 +573,96 @@ mod tests {
             judgement.problem,
             Some(TranscriptProblem::Line(_))
         ));
-        assert_eq!(judgement.charged_micro_usd, 500_000);
+        // The first result may be a forged one: its cost is not taken.
+        assert_eq!(judgement.charged_micro_usd, CAP);
+        assert!(!judgement.cost_known);
+    }
+
+    #[test]
+    fn forged_first_result_is_charged_the_cap() {
+        let forged = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0}"#;
+        let real = result_line("success", false, "0.75", "");
+        let transcript = read(&stream(&[forged, ASSISTANT, &real]));
+        assert_eq!(
+            transcript.problem,
+            Some(LineProblem {
+                line: 2,
+                fault: LineFault::AfterResult
+            })
+        );
+        let judgement = judge(&transcript, CAP);
+        assert_eq!(judgement.charged_micro_usd, CAP);
+        assert!(!judgement.cost_known);
+        assert!(matches!(
+            judgement.problem,
+            Some(TranscriptProblem::Line(_))
+        ));
+    }
+
+    #[test]
+    fn numeric_token_is_withheld_from_the_store() {
+        let mut random = [0u8; 40];
+        boneli_https::fill_random(&mut random).expect("random bytes");
+        let digits: String = random
+            .iter()
+            .enumerate()
+            .map(|(i, b)| char::from(if i == 0 { b'1' + b % 9 } else { b'0' + b % 10 }))
+            .collect();
+        let token = OauthToken::new(digits.clone()).expect("token");
+        let redactor = redactor(&token);
+        let line = format!(r#"{{"type":"x","n":{digits}}}"#);
+        let result = result_line("success", false, "0.01", "");
+        let transcript = read_transcript(
+            &stream(&[INIT, &line, &result]),
+            &line_limits(1 << 20),
+            &redactor,
+        );
+        assert!(transcript.credential_seen);
+        assert!(!redactor.contains_token(&transcript.lines));
+        assert_eq!(transcript.lines, stream(&[INIT, WITHHELD_LINE, &result]));
+        assert_eq!(
+            judge(&transcript, CAP).problem,
+            Some(TranscriptProblem::Credential)
+        );
+    }
+
+    #[test]
+    fn escaped_token_after_a_broken_line_is_the_credential_fault() {
+        let token = random_token();
+        let redactor = redactor(&token);
+        let escaped = token.expose().replace('/', "\\/");
+        for tail in [
+            format!("{{\"type\":\"x\",\"s\":\"<{escaped}>\"}}\n"),
+            format!("{{\"type\":\"x\",\"s\":\"<{escaped}>\"}}"),
+            format!("{{\"type\":\"x\"}}\n{{\"<{escaped}>\":1}}\n"),
+        ] {
+            let mut stdout = b"not json\n".to_vec();
+            stdout.extend_from_slice(tail.as_bytes());
+            assert!(!redactor.contains_token(&stdout));
+            let transcript = read_transcript(&stdout, &line_limits(1 << 20), &redactor);
+            assert_eq!(
+                transcript.problem,
+                Some(LineProblem {
+                    line: 1,
+                    fault: LineFault::Json(ErrorKind::UnexpectedByte)
+                })
+            );
+            assert!(transcript.credential_seen, "{tail}");
+            assert!(transcript.lines.is_empty());
+            assert_eq!(
+                judge(&transcript, CAP).problem,
+                Some(TranscriptProblem::Credential)
+            );
+        }
+        // An unterminated last line is scanned too.
+        let mut stdout = stream(&[INIT]);
+        stdout.extend_from_slice(format!("{{\"type\":\"x\",\"s\":\"{escaped}\"}}").as_bytes());
+        let transcript = read_transcript(&stdout, &line_limits(1 << 20), &redactor);
+        assert_eq!(
+            transcript.problem.map(|p| p.fault),
+            Some(LineFault::Unterminated)
+        );
+        assert!(transcript.credential_seen);
     }
 
     #[test]
@@ -718,6 +860,13 @@ mod tests {
             &String::from_utf8_lossy(&transcript.lines),
             token.expose()
         ));
+        // The key itself is redacted, not the line withheld as a whole.
+        assert!(
+            transcript
+                .lines
+                .starts_with(br#"{"type":"x","[credential]":1}"#),
+            "key not redacted"
+        );
         let raw = format!("{} not json", token.expose());
         let transcript = read_transcript(&stream(&[&raw]), &line_limits(1 << 20), &redactor);
         assert!(transcript.credential_seen);

@@ -10,13 +10,13 @@
 //! text and gets a byte replace before it is cut
 //! ([`Redactor::stderr_detail`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use boneli_app::cap_detail;
 use boneli_json::{Object, Value};
 
-use crate::invocation::Playbooks;
+use crate::invocation::{Playbooks, playbook_marker};
 
 /// The variable Claude Code reads a `claude setup-token` token from.
 pub const TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -110,6 +110,7 @@ impl OauthToken {
 
     /// The value, for the claude exec's environment and the redaction rule
     /// only.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -140,6 +141,7 @@ pub enum Access {
 
 /// The environment entries that sign the claude exec in: the only place
 /// the credential goes.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) fn access_environment(access: &Access) -> Vec<(String, String)> {
     match access {
         Access::Subscription(token) => {
@@ -163,6 +165,7 @@ impl fmt::Display for PlaybookHoldsToken {
 }
 
 /// The redaction rule of one adapter: its token, then its playbook texts.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct Redactor {
     token: String,
     /// Each playbook text with its marker, longest text first; ties by
@@ -180,6 +183,7 @@ impl fmt::Debug for Redactor {
 
 /// How many replacements one redaction made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct Redactions {
     /// Occurrences of the token.
     pub(crate) credential: usize,
@@ -192,6 +196,7 @@ impl Redactor {
     /// The rule for `access` and `playbooks`. A playbook text that holds
     /// the token is refused: it would carry the token into the pod's files,
     /// and its own marker would hide it in the transcript.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn new(
         access: &Access,
         playbooks: &Playbooks,
@@ -207,7 +212,7 @@ impl Redactor {
                         id: playbook.id.clone(),
                     });
                 }
-                let marker = format!("[playbook {} {}]", playbook.id, playbook.version);
+                let marker = playbook_marker(&playbook.id, &playbook.version);
                 texts.push((text.clone(), marker));
             }
         }
@@ -221,16 +226,19 @@ impl Redactor {
 
     /// Whether `bytes` hold the token as it is. A scan of raw bytes, for
     /// error output, workspace files and names, and returned values.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn contains_token(&self, bytes: &[u8]) -> bool {
         contains(bytes, self.token.as_bytes())
     }
 
     /// `text` with the token and then every playbook text replaced.
+    #[cfg(test)]
     pub(crate) fn redact_text(&self, text: &str) -> String {
         self.redact_counting(text).0
     }
 
     /// `text` redacted, and how often the token occurred in it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     fn redact_counting(&self, text: &str) -> (String, usize) {
         let credential = text.matches(self.token.as_str()).count();
         let mut out = if credential > 0 {
@@ -248,6 +256,7 @@ impl Redactor {
 
     /// `bytes` with the token and then every playbook text replaced, byte
     /// for byte: error output need not be UTF-8.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         let mut out = replace_bytes(bytes, self.token.as_bytes(), CREDENTIAL_MARKER.as_bytes());
         for (playbook, marker) in &self.playbooks {
@@ -259,6 +268,7 @@ impl Redactor {
     /// Error output as a failure detail: redacted first, then decoded
     /// lossily and cut by [`cap_detail`], so a cut can never leave a prefix
     /// of the token behind.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn stderr_detail(&self, stderr: &[u8]) -> String {
         cap_detail(String::from_utf8_lossy(&self.redact_bytes(stderr)).into_owned())
     }
@@ -267,6 +277,7 @@ impl Redactor {
     /// redaction makes equal to an earlier key of its object gets ` #<n>`
     /// appended, the smallest `n` that makes it unique, so no member is
     /// lost and the object stays valid JSON.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn redact_value(&self, value: &mut Value) -> Redactions {
         let mut counts = Redactions::default();
         self.walk(value, &mut counts);
@@ -275,6 +286,7 @@ impl Redactor {
 
     /// Recurses at most as deep as the parser allowed, `MAX_DEPTH` (512),
     /// which keeps it inside the stack (ADR-008, D6).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     fn walk(&self, value: &mut Value, counts: &mut Redactions) {
         counts.values += 1;
         match value {
@@ -311,37 +323,47 @@ impl Redactor {
 }
 
 /// An object of `members` in their order, with a key that repeats an
-/// earlier one suffixed ` #<n>`. O(m log m) for m members.
+/// earlier one suffixed ` #<n>`, the smallest `n` from 2 on that no member
+/// holds. O(m log m) for m members: the next suffix to try is kept per
+/// key, so a probe that fails hits a key an original member holds, and
+/// each original key fails one probe at most (a ` #<digits>` suffix parses
+/// off the end in one way only). At most 2m probes.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn unique_keys(members: Vec<(String, Value)>) -> Object {
-    let mut seen: BTreeSet<String> = members.iter().map(|(k, _)| k.clone()).collect();
-    let mut first: BTreeSet<String> = BTreeSet::new();
+    let mut taken: BTreeSet<String> = members.iter().map(|(k, _)| k.clone()).collect();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut next: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::with_capacity(members.len());
     for (key, item) in members {
-        if first.insert(key.clone()) {
+        if emitted.insert(key.clone()) {
             out.push((key, item));
             continue;
         }
-        let mut n = 2usize;
+        let n = next.entry(key.clone()).or_insert(2);
         let unique = loop {
             let candidate = format!("{key} #{n}");
-            if seen.insert(candidate.clone()) {
+            *n += 1;
+            #[cfg(test)]
+            tests::SUFFIX_PROBES.with(|probes| probes.set(probes.get() + 1));
+            if taken.insert(candidate.clone()) {
                 break candidate;
             }
-            n += 1;
         };
-        first.insert(unique.clone());
+        emitted.insert(unique.clone());
         out.push((unique, item));
     }
     out.into_iter().collect()
 }
 
 /// Whether `needle` occurs in `haystack`; an empty needle never does.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// `bytes` with every non-overlapping `from`, left to right, replaced by
 /// `to`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     if from.is_empty() || !contains(bytes, from) {
         return bytes.to_vec();
@@ -363,6 +385,12 @@ fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Suffix probes of `unique_keys` on this thread.
+        pub(crate) static SUFFIX_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
     use crate::invocation::tests::playbooks;
 
     /// The `b64token` alphabet before the padding.
@@ -592,5 +620,50 @@ pub(crate) mod tests {
             keys,
             ["k[credential]", "k[credential] #3", "k[credential] #2"]
         );
+    }
+
+    #[test]
+    fn colliding_keys_take_linear_suffix_probes() {
+        // Keys of L slots, each the fix task or its own marker, all redact
+        // to one text: 2^L keys collide.
+        let token = random_token();
+        let set = playbooks();
+        let redactor = Redactor::new(&Access::Subscription(token), &set).expect("redactor");
+        let task = set.fix().task.clone();
+        let marker = "[playbook f 1]";
+        let slots = 10;
+        let mut object = Object::new();
+        for bits in 0..1u32 << slots {
+            let key: String = (0..slots)
+                .map(|i| {
+                    if bits >> i & 1 == 1 {
+                        task.as_str()
+                    } else {
+                        marker
+                    }
+                })
+                .collect();
+            object.insert(key, u64::from(bits));
+        }
+        let m = object.len();
+        let mut value = Value::Object(object);
+        SUFFIX_PROBES.with(|probes| probes.set(0));
+        redactor.redact_value(&mut value);
+        let probes = SUFFIX_PROBES.with(Cell::get);
+        assert_eq!(probes, m - 1, "every duplicate takes one probe");
+        let keys: BTreeSet<&str> = value.as_object().expect("object").keys().collect();
+        assert_eq!(keys.len(), m, "no member is lost");
+        // Suffixes already held by members cost one failed probe each.
+        let mut members: Vec<(String, Value)> = (2..1_002)
+            .map(|n| (format!("x #{n}"), Value::Null))
+            .collect();
+        members.extend((0..2_000).map(|_| ("x".to_owned(), Value::Null)));
+        let m = members.len();
+        SUFFIX_PROBES.with(|probes| probes.set(0));
+        let object = unique_keys(members);
+        let probes = SUFFIX_PROBES.with(Cell::get);
+        assert!(probes <= 2 * m, "{probes} probes for {m} members");
+        assert_eq!(probes, 1_999 + 1_000);
+        assert_eq!(object.len(), m);
     }
 }

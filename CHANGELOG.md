@@ -1352,18 +1352,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CLAUDE_CODE_OAUTH_TOKEN` of the claude exec. The redaction rule
   replaces the token, then every playbook text longest first, in each
   decoded string and key of a stream-json line, and in error output
-  before it is cut. The claude command under the shim (`--forward
+  before it is cut. Playbook texts that hold a redaction marker or are
+  shorter than their own marker are refused. The claude command under the shim (`--forward
   egress=<port>`, proxy port 61,000 to 65,535) with the task as the one
   prompt in argv, the instruction-source switches (`--setting-sources
   user`, `--strict-mcp-config`, `--disable-slash-commands`,
   `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, a constant user settings file),
   and the writers that put the system text, the request and the settings
   under `/tmp/boneli` in chunks of at most 131,069 bytes through the
-  environment. The image environment may not name a variable the adapter
-  sets, an `ANTHROPIC_` or `CLAUDE_` variable or a proxy variable in any
-  case. A strict stream-json reader (per-line limits, one result as the
-  last line, named line faults), cost in micro-USD exact on the decimal
-  lexeme (half up, unknown cost charged the cap), web search fails the
+  environment, with a constant `PATH`. The image environment may not name
+  a variable the adapter sets, an `ANTHROPIC_` or `CLAUDE_` variable, a
+  proxy variable or one that steers the runtime (`LD_`, `BUN_`, `NODE_`,
+  `SSL_CERT_`, `_CA_`, `GLIBC_TUNABLES`, `BASH_ENV`, `ENV`), in any case.
+  A strict stream-json reader (per-line limits, one result as the last
+  line, named line faults, the token scan going on past a broken line, a
+  line still holding the token withheld), cost in micro-USD exact on the
+  decimal lexeme (half up; an unknown cost, also after any broken line,
+  charged the cap), web search fails the
   job, the triage and root-cause schemas with their validators, and the
   deterministic request file `boneli-agent-request 1`. ADR-053 states the
   rule for every agent adapter: the playbook is the only instruction

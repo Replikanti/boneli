@@ -40,8 +40,6 @@ dependencies = [
  "boneli-domain",
  "boneli-https",
  "boneli-json",
- "boneli-memory",
- "boneli-workspace",
 ]
 
 [[package]]

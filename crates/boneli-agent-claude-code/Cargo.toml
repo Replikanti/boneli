@@ -11,9 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the domain, the application and three support crates, all
+# Adapter crate: the domain, the application and support crates, all
 # members (ADR-053, D7). No external edge: tools/architecture.toml and
-# deny.toml stay as they are.
+# deny.toml stay as they are. This part declares only the edges its code
+# uses; part 2 adds `boneli-workspace`, moves `boneli-https` to the normal
+# dependencies and adds the dev-only `boneli-memory`.
 [dependencies]
 # `Ticket`, `CommitSha`, `Citation`, `TriageVerdict` and `is_blank`: the
 # values the jobs take and return, and the domain's blank rule for model
@@ -27,16 +29,9 @@ boneli-app.workspace = true
 # and written again after redaction; the request file is serialized with
 # it (ADR-008; ADR-053, D2 and D3).
 boneli-json.workspace = true
-# `Sha256`, with which the adapter of part 2 checks the Claude Code binary
-# against its pin before it seals it as a layer (ADR-053, D5). Part 1 uses
-# its `fill_random` in tests only, for fresh synthetic tokens.
-boneli-https.workspace = true
-# The workspace format, in which the adapter of part 2 builds the layer
-# that holds the pinned binary (ADR-042, D1; ADR-053, D5).
-boneli-workspace.workspace = true
 
 [dev-dependencies]
-# The in-memory `Sandbox`, `Git` and `Evidence` adapters, over which the
-# `Agent` contract suite and the orchestration tests of part 2 run the
-# adapter (ADR-004; ADR-053, D6). Dev-only.
-boneli-memory.workspace = true
+# `fill_random`, for fresh synthetic tokens in the tests: never a real
+# credential (ADR-053, D9). Part 2 makes it a normal dependency for the
+# SHA-256 check of the Claude Code binary (D5).
+boneli-https.workspace = true

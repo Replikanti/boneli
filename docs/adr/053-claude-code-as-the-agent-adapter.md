@@ -92,8 +92,11 @@ One process per job, one fresh pod per job, no `--resume` or
   the crate documentation states them.
 - **The writer.** `/bin/sh -c 'umask 077; mkdir -p /tmp/boneli/home
   /tmp/boneli/config; printf %s "$C" >> "$1"' sh <file>`, the text in the
-  one environment variable `C`, plus the image's `PATH` so that `mkdir`
-  is found; never the credential. Not argv, because argv is
+  one environment variable `C`, and the constant `PATH=/usr/bin:/bin` so
+  that `mkdir` is found; never the image's `PATH`, which could name a
+  directory of the repository (`/workspace/...` or a relative
+  `node_modules/.bin`) and run a repository file with the system text in
+  its environment, and never the credential. Not argv, because argv is
   world-readable in `/proc/<pid>/cmdline` and the environment only to the
   same uid. Raw text, not base64: both payloads are UTF-8 without NUL
   (NUL is refused at configuration, and JSON escapes it), so the image
@@ -112,6 +115,13 @@ One process per job, one fresh pod per job, no `--resume` or
   The ticket never reaches argv.
 - **Playbook names.** Id and version are `[A-Za-z0-9._-]{1,64}`: they
   appear in the redaction marker `[playbook <id> <version>]`.
+- **Playbook texts and the markers.** A system text or task that holds
+  `[playbook ` or `[credential]` is refused: redaction replaces the
+  longest text first, so a text that holds another's marker would be
+  made again from model output after the shorter text was replaced, and
+  stored as it is. A text shorter than its own marker (12 bytes plus id
+  and version, so 14 to 140 bytes) is refused too, so that redaction never
+  makes a string longer (D9).
 
 ### D3. The credential
 
@@ -135,16 +145,22 @@ One process per job, one fresh pod per job, no `--resume` or
   decoded string and every key is walked: the token becomes
   `[credential]`, then each playbook text, longest first (ties by text),
   becomes `[playbook <id> <version>]`; the line is serialized again.
-  Walking decoded strings catches JSON escapes (`\/`, `A`) that a
+  Walking decoded strings catches JSON escapes (`\/`, `\u0041`) that a
   byte search misses. A key that redaction makes equal to an earlier key
-  of its object gets ` #<n>` appended, the smallest `n` that makes it
-  unique, so no member is lost. Error output is plain text and gets a byte
-  replace before it is cut to the detail cap.
+  of its object gets ` #<n>` appended, the smallest `n` from 2 on that no
+  member holds, so no member is lost; the next `n` is kept per key, so m
+  colliding keys take at most 2m probes, not m² (a test counts them).
+  Error output is plain text and gets a byte replace before it is cut to
+  the detail cap.
 - **Fail closed.** The job fails when the token occurs in stdout (raw or
-  in a decoded string or key), stderr, the export (paths and contents) or
-  any value returned through the port (questions, analysis, quotes, test,
-  diff). The redacted transcript is still stored, so the failure can be
-  diagnosed.
+  in a decoded string or key, also on the lines after the first broken
+  one, which are scanned but not stored), stderr, the export (paths and
+  contents) or any value returned through the port (questions, analysis,
+  quotes, test, diff). A line that still holds the token after redaction
+  and serialization (a token of digits only is a valid number lexeme, and
+  numbers are not walked) is stored as the fixed line
+  `{"type":"boneli_withheld","reason":"credential"}`. The redacted
+  transcript is still stored, so the failure can be diagnosed.
 - **Defense in depth.** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips the
   token from Bash's subprocesses. On Linux the scrub also puts Bash in a
   new PID namespace, which the sandbox's seccomp policy refuses; whether
@@ -203,9 +219,38 @@ One process per job, one fresh pod per job, no `--resume` or
   `base_environment` and is refused when it names a variable the adapter
   sets, starts `ANTHROPIC_` or `CLAUDE_`, or is a proxy variable
   (`http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`), each in any
-  ASCII case; when a name is outside `[A-Za-z_][A-Za-z0-9_]*` or given
-  twice; or when a value holds a NUL. So no entry can undo a switch below,
-  move the credential or route around the proxy.
+  ASCII case; when it steers the runtime of the claude process: names
+  starting `LD_`, `BUN_`, `NODE_` or `SSL_CERT_`, names containing
+  `_CA_`, and `GLIBC_TUNABLES`, `BASH_ENV` and `ENV`, in any ASCII case;
+  when a name is outside `[A-Za-z_][A-Za-z0-9_]*` or given twice; or when
+  a value holds a NUL. The error names the variable, never a value.
+  - **What the rule guarantees.** The repository and the model output
+    never supply an environment entry: the base environment is
+    configuration, from the operator's environment definition and the
+    image. The rule refuses every name known to steer the claude process,
+    so a careless image cannot undo a switch below, move the credential
+    or route around the proxy by accident. It is a denylist, so it is no
+    proof against a hostile image.
+  - **Why that limit adds nothing to the MVP exception.** A hostile image
+    already controls every program the agent runs inside the pod, and
+    code of the same uid can already read the token (D3's known limit);
+    the gates judge what leaves the pod, from the base commit and the
+    diff only (invariant 6).
+  - **Measured and reasoned.** `BUN_OPTIONS=--preload <file>` was
+    measured at the review of part 1 on the 2.1.335 binary with
+    `--version` only (no model call): the file ran inside the claude
+    process before the CLI parsed its arguments, so it could have edited
+    `process.env` and `process.argv`. The other families are reasoned:
+    the binary is dynamically linked (`LD_*`, `GLIBC_TUNABLES`), its
+    runtime reads Node compatibility variables
+    (`NODE_TLS_REJECT_UNAUTHORIZED` turns off certificate checks,
+    `NODE_EXTRA_CA_CERTS` adds a trusted authority), `SSL_CERT_*` and
+    `*_CA_*` name trust stores, and `BASH_ENV` and `ENV` are read by the
+    shells claude's Bash tool starts.
+  - **For the composition root (#32):** a variable of the image such as
+    `NODE_VERSION`, or one a workload needs such as `NODE_ENV`, cannot go
+    through the agent's base environment. Workload-only variables go into
+    the commands the agent runs or into the services' own environments.
 
 #### Instruction sources: the rule for every agent adapter
 
@@ -280,6 +325,20 @@ script. The crate is on the always-review list: it holds the token,
 redacts it from what it stores and parses untrusted model output into the
 values a run acts on.
 
+Each part declares only the edges its code uses: part 1 has
+`boneli-domain`, `boneli-app` and `boneli-json`, and `boneli-https` as a
+dev-dependency for random test tokens; part 2 makes `boneli-https` a
+normal dependency and adds `boneli-workspace` and the dev-only
+`boneli-memory`.
+
+**Items of part 1 that only part 2 calls.** Each such item carries its
+own `#[cfg_attr(not(test), expect(dead_code, ...))]`, one per item, not
+one per module. When part 2 calls an item, its expectation is no longer
+met, `unfulfilled_lint_expectations` fires, and the `-D warnings` build
+fails, so every attribute is removed by the PR that uses its item. An
+item only tests use is `#[cfg(test)]` instead, so no expectation hides
+code that stays unused.
+
 ### D8. Cost
 
 `micro_usd` converts `total_cost_usd` exactly on its decimal lexeme,
@@ -289,7 +348,10 @@ refused. Exponents beyond ±10,000 are clamped without a loop over them,
 and a lexeme over 1,024 bytes is refused: with at most 1,024 digits the
 clamp never changes the result, so the conversion stays exact (Claude
 Code prints the shortest form of a double, at most 24 bytes). A cost is
-**unknown** when there is no result line, the result is
+**unknown** when there is no result line, any line broke a rule of the
+reader (D9; after a broken line the result may be a forged one, such as
+an earlier result line of cost 0 written onto claude's stdout), the
+result is
 `error_during_execution` (its costs may be zeroed), a model reports
 `costBasis: "unknown"`, the cost is malformed or negative, or the exec
 failed or timed out. Unknown is charged as `max_job_cost_micro_usd`, which
@@ -303,14 +365,23 @@ cannot exceed its stream, which is already in memory), `max_depth` = 512
 (`boneli_json::MAX_DEPTH`, stack-safe per ADR-008 D6) and `max_values` =
 1,048,576. A parsed value takes at most 56 bytes on 64-bit, an object
 member's `(String, Value)`, so a line costs at most 58,720,256 bytes
-beyond its own bytes (pinned by a `size_of` test). The largest line of the
+beyond its own bytes (pinned by a `size_of` test). Redaction does not add
+to it: the token (at least 27 bytes) becomes `[credential]` (12), and a
+playbook text is never shorter than its own marker (D2), so no string
+grows. The serializer escapes no more than RFC 8259 makes the input escape
+(short forms where they exist), so a line written again is no longer
+than the line Claude Code printed, apart from the ` #<n>` suffixes of
+keys that redaction made equal: at most 2 + 7 bytes per member, since a
+line holds at most 1,048,576 values. The largest line of the
 live run must stay under 16,384 values, 1/64 of the cap, or part 3
 revisits it. The reader refuses an empty line, a line that is not JSON
 (non-UTF-8, a duplicate key, ...), a line without a string `type`, a
 result without a string `subtype` and a boolean `is_error`, a second
 result, any line after the result and an unterminated last line; the
-first such line ends the reading, and the detail names its number and
-kind. Unknown `type` values are kept and ignored.
+first such line ends what is stored, and the detail names its number and
+kind. The lines after it are still parsed for the token scan of D3, and
+the job is then charged the cap (D8). Unknown `type` values are kept and
+ignored.
 
 ### Content
 
@@ -326,8 +397,12 @@ for them.
   pod can read `/proc/<claude pid>/environ`, and with it the token. This
   is the "subscription token in the sandbox" exception of
   `docs/ARCHITECTURE.md` ("Isolation"). The scans catch accidental leaks,
-  not a workload that encodes the token on purpose. #20's gateway mode
-  closes it.
+  not a workload that encodes the token on purpose. Nor do they see a
+  prefix of the token: Claude Code shortens long tool output in the
+  middle, and if that cut lands inside the token, the part before it
+  reaches the transcript as it is, where neither the raw nor the decoded
+  scan matches the whole token. #20's gateway mode closes both, since the
+  pod then holds no real credential.
 - A new Claude Code version can change stream-json or flags; the pin and
   the strict reader turn that into a failing job, and a bump is a PR that
   reruns the live test.

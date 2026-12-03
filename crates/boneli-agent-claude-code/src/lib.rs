@@ -76,31 +76,10 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod cost;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the adapter of part 2 (ADR-053, D8) redacts with it"
-    )
-)]
 mod credential;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the adapter of part 2 (ADR-053, D8) builds its commands"
-    )
-)]
 mod invocation;
 mod output;
 mod request;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the adapter of part 2 (ADR-053, D8) reads its stdout"
-    )
-)]
 mod stream;
 
 pub use cost::{CostProblem, EXPONENT_CLAMP, MAX_COST_LEXEME_BYTES, micro_usd};

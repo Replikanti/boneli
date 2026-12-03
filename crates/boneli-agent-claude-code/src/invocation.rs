@@ -15,18 +15,21 @@ use std::fmt;
 use boneli_app::{Command, ContainerName};
 use boneli_domain::values::is_blank;
 
-use crate::credential::{Access, TOKEN_VARIABLE, access_environment};
+use crate::credential::{Access, CREDENTIAL_MARKER, TOKEN_VARIABLE, access_environment};
 use crate::output::{ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
 
 /// The playbook's system text, passed with `--append-system-prompt-file`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const SYSTEM_PATH: &str = "/tmp/boneli/system.md";
 /// The job's request, `request_json` (`crate::request`).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const REQUEST_PATH: &str = "/tmp/boneli/request.json";
 /// Claude Code's `HOME`.
 pub const HOME_DIR: &str = "/tmp/boneli/home";
 /// Claude Code's `CLAUDE_CONFIG_DIR`, which holds the user settings file.
 pub const CONFIG_DIR: &str = "/tmp/boneli/config";
 /// The user settings file, [`USER_SETTINGS_JSON`].
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const SETTINGS_PATH: &str = "/tmp/boneli/config/settings.json";
 
 /// The user settings file, constant: it sets the built-in `AGENTS.md`
@@ -38,6 +41,7 @@ pub const USER_SETTINGS_JSON: &str = r#"{"pluginConfigs":{"cc-plugin-agents-md@b
 
 /// The broker the shim forwards the proxy port to: the egress proxy,
 /// `boneli-egress --allow api.anthropic.com:443` (ADR-006; ADR-050, D6).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub const EGRESS_BROKER: &str = "egress";
 
 /// The default loopback port of the shim's forwarder in the pod
@@ -65,8 +69,14 @@ pub const MAX_PLAYBOOK_NAME_BYTES: usize = 64;
 /// The longest model name, in bytes.
 pub const MAX_MODEL_BYTES: usize = 128;
 
+/// The writers' `PATH`, constant: `mkdir` from the image's system
+/// directories only.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
+pub const WRITER_PATH: &str = "/usr/bin:/bin";
+
 /// The writer: creates the job's directories private to the pod's user
 /// and appends `$C` to the file named by `$1`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 const WRITER_SCRIPT: &str =
     r#"umask 077; mkdir -p /tmp/boneli/home /tmp/boneli/config; printf %s "$C" >> "$1""#;
 
@@ -218,6 +228,26 @@ pub enum PlaybookProblem {
         /// The job.
         job: JobKind,
     },
+    /// A text that holds `[playbook ` or `[credential]`: redaction would
+    /// make such a text again from model output after it was replaced.
+    HoldsMarker {
+        /// The job.
+        job: JobKind,
+        /// The text.
+        field: PlaybookField,
+    },
+    /// A text shorter than its own marker `[playbook <id> <version>]`:
+    /// replacing it would make a line longer.
+    ShorterThanMarker {
+        /// The job.
+        job: JobKind,
+        /// The text.
+        field: PlaybookField,
+        /// Its length in bytes.
+        length: usize,
+        /// The marker's length in bytes.
+        marker: usize,
+    },
 }
 
 impl fmt::Display for PlaybookProblem {
@@ -242,6 +272,21 @@ impl fmt::Display for PlaybookProblem {
             PlaybookProblem::TaskStartsWithDash { job } => write!(
                 f,
                 "the {} playbook's task starts with '-' and would parse as an option",
+                job.as_str()
+            ),
+            PlaybookProblem::HoldsMarker { job, field } => write!(
+                f,
+                "the {} playbook's {field:?} holds a redaction marker",
+                job.as_str()
+            ),
+            PlaybookProblem::ShorterThanMarker {
+                job,
+                field,
+                length,
+                marker,
+            } => write!(
+                f,
+                "the {} playbook's {field:?} is {length} bytes, shorter than its {marker}-byte marker",
                 job.as_str()
             ),
         }
@@ -296,8 +341,10 @@ impl Playbooks {
 /// The rules of one job's playbook: id and version of
 /// `[A-Za-z0-9._-]{1,64}`, since they name the playbook in the redaction
 /// marker `[playbook <id> <version>]`; system text and task neither blank
-/// nor holding a NUL; the task at most [`MAX_TASK_BYTES`] and not starting
-/// with `-`. A task that starts with a space and then `-` is text, not an
+/// nor holding a NUL, a redaction marker (`[playbook ` or `[credential]`)
+/// or fewer bytes than their own marker, so that redaction never makes a
+/// line longer; the task at most [`MAX_TASK_BYTES`] and not starting with
+/// `-`. A task that starts with a space and then `-` is text, not an
 /// option, and passes.
 pub fn check_playbook(job: JobKind, playbook: &Playbook) -> Result<(), PlaybookProblem> {
     for (field, name) in [
@@ -323,6 +370,9 @@ pub fn check_playbook(job: JobKind, playbook: &Playbook) -> Result<(), PlaybookP
         if is_blank(text) {
             return Err(PlaybookProblem::Blank { job, field });
         }
+        if text.contains(PLAYBOOK_MARKER_START) || text.contains(CREDENTIAL_MARKER) {
+            return Err(PlaybookProblem::HoldsMarker { job, field });
+        }
     }
     if playbook.task.len() > MAX_TASK_BYTES {
         return Err(PlaybookProblem::TaskTooLong {
@@ -333,7 +383,29 @@ pub fn check_playbook(job: JobKind, playbook: &Playbook) -> Result<(), PlaybookP
     if playbook.task.starts_with('-') {
         return Err(PlaybookProblem::TaskStartsWithDash { job });
     }
+    let marker = playbook_marker(&playbook.id, &playbook.version).len();
+    for (field, text) in [
+        (PlaybookField::System, &playbook.system),
+        (PlaybookField::Task, &playbook.task),
+    ] {
+        if text.len() < marker {
+            return Err(PlaybookProblem::ShorterThanMarker {
+                job,
+                field,
+                length: text.len(),
+                marker,
+            });
+        }
+    }
     Ok(())
+}
+
+/// How every playbook marker starts.
+pub(crate) const PLAYBOOK_MARKER_START: &str = "[playbook ";
+
+/// The marker that replaces a playbook's texts: `[playbook <id> <version>]`.
+pub(crate) fn playbook_marker(id: &str, version: &str) -> String {
+    format!("{PLAYBOOK_MARKER_START}{id} {version}]")
 }
 
 /// Why the invocation's configuration was refused.
@@ -390,6 +462,13 @@ pub enum EnvironmentProblem {
         /// The name.
         name: String,
     },
+    /// A name known to steer the claude process's runtime: `LD_*`,
+    /// `BUN_*`, `NODE_*`, `SSL_CERT_*`, `*_CA_*`, `GLIBC_TUNABLES`,
+    /// `BASH_ENV` or `ENV`, in any ASCII case.
+    Runtime {
+        /// The name.
+        name: String,
+    },
     /// A name outside `[A-Za-z_][A-Za-z0-9_]*`.
     Malformed {
         /// The name.
@@ -413,6 +492,10 @@ impl fmt::Display for EnvironmentProblem {
             EnvironmentProblem::Owned { name } => {
                 write!(f, "base environment name {name:?} is the adapter's own")
             }
+            EnvironmentProblem::Runtime { name } => write!(
+                f,
+                "base environment name {name:?} steers the claude process's runtime"
+            ),
             EnvironmentProblem::Malformed { name } => write!(
                 f,
                 "base environment name {name:?} is outside [A-Za-z_][A-Za-z0-9_]*"
@@ -434,12 +517,29 @@ const PROXY_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_pr
 /// any ASCII case.
 const OWNED_PREFIXES: [&str; 2] = ["anthropic_", "claude_"];
 
+/// The prefixes of variables that steer the claude process's runtime,
+/// matched in any ASCII case: the dynamic loader (`LD_PRELOAD`), Bun
+/// (`BUN_OPTIONS=--preload` runs a file inside claude before it reads its
+/// arguments), Node compatibility (`NODE_TLS_REJECT_UNAUTHORIZED`,
+/// `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`) and the TLS trust store
+/// (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+const RUNTIME_PREFIXES: [&str; 4] = ["ld_", "bun_", "node_", "ssl_cert_"];
+
+/// A part that names a certificate authority bundle in a variable
+/// (`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), in any ASCII case.
+const RUNTIME_INFIX: &str = "_ca_";
+
+/// Single names that steer the runtime, in any ASCII case: glibc's
+/// tunables and the start files of a non-interactive bash and of `sh`.
+const RUNTIME_NAMES: [&str; 3] = ["glibc_tunables", "bash_env", "env"];
+
 /// The image environment the claude exec starts from (`PATH` and the
 /// like), checked: no name the adapter sets, no Anthropic or Claude
-/// variable, no proxy variable, each in any ASCII case; names of
-/// `[A-Za-z_][A-Za-z0-9_]*`, each once; no NUL in a value. So no entry can
-/// undo an instruction-source switch, move the credential or route around
-/// the egress proxy (ADR-053, D5).
+/// variable, no proxy variable, no variable known to steer the runtime of
+/// the claude process ([`EnvironmentProblem::Runtime`]), each in any ASCII
+/// case; names of `[A-Za-z_][A-Za-z0-9_]*`, each once; no NUL in a value.
+/// A denylist: it keeps a careless image from undoing a switch by
+/// accident, and it is no proof against a hostile image (ADR-053, D5).
 pub fn check_base_environment(entries: &[(String, String)]) -> Result<(), EnvironmentProblem> {
     let owned: BTreeSet<String> = owned_names();
     let mut seen = BTreeSet::new();
@@ -458,6 +558,12 @@ pub fn check_base_environment(entries: &[(String, String)]) -> Result<(), Enviro
             || OWNED_PREFIXES.iter().any(|p| folded.starts_with(p))
         {
             return Err(EnvironmentProblem::Owned { name: name.clone() });
+        }
+        if RUNTIME_PREFIXES.iter().any(|p| folded.starts_with(p))
+            || folded.contains(RUNTIME_INFIX)
+            || RUNTIME_NAMES.contains(&folded.as_str())
+        {
+            return Err(EnvironmentProblem::Runtime { name: name.clone() });
         }
         if !seen.insert(name.as_str()) {
             return Err(EnvironmentProblem::Duplicate { name: name.clone() });
@@ -515,6 +621,7 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
 /// `micro_usd` as the exact decimal `--max-budget-usd` takes: 1 is
 /// `0.000001`, 2,500,000 is `2.5`, 1,000,000 is `1`. `None` for 0, which
 /// would allow nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn budget_flag(micro_usd: u64) -> Option<String> {
     if micro_usd == 0 {
         return None;
@@ -531,6 +638,7 @@ pub fn budget_flag(micro_usd: u64) -> Option<String> {
 /// `text` cut into chunks of at most [`MAX_CHUNK_BYTES`], each ending on a
 /// character boundary; their concatenation is `text`. An empty text is one
 /// empty chunk, so its file is still created.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub fn chunks(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -550,6 +658,7 @@ pub fn chunks(text: &str) -> Vec<&str> {
 /// What the commands of one job are built from: the configuration, checked
 /// once by [`Invocation::new`].
 #[derive(Clone, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct Invocation<'a> {
     container: ContainerName,
     shim_path: String,
@@ -565,6 +674,7 @@ pub(crate) struct Invocation<'a> {
 
 /// The values [`Invocation::new`] checks.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
 pub(crate) struct InvocationConfig<'a> {
     /// The container the writers and claude run in.
     pub(crate) container: ContainerName,
@@ -591,6 +701,7 @@ pub(crate) struct InvocationConfig<'a> {
 
 impl<'a> Invocation<'a> {
     /// The invocation of `config`, or the first rule it breaks.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn new(config: InvocationConfig<'a>) -> Result<Invocation<'a>, InvocationProblem> {
         if config.proxy_port < MIN_PROXY_PORT {
             return Err(InvocationProblem::ProxyPort {
@@ -635,6 +746,7 @@ impl<'a> Invocation<'a> {
     /// The task follows `-p` at once: `--tools` and `--allowedTools` take
     /// a variadic list, which would swallow a prompt placed after them, so
     /// they come last.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn claude_command(&self, job: JobKind) -> Command {
         let tools = job.tools().as_str();
         let mut args: Vec<String> = [
@@ -688,6 +800,7 @@ impl<'a> Invocation<'a> {
 
     /// The writers of `job`'s three files, in order: the user settings
     /// file, the system text and the request.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn setup_commands(&self, job: JobKind, request_json: &str) -> Vec<Command> {
         let files = [
             (SETTINGS_PATH, USER_SETTINGS_JSON),
@@ -701,19 +814,17 @@ impl<'a> Invocation<'a> {
     }
 
     /// One writer per chunk of `text`, appending to `path`. Its environment
-    /// is `C` and the image's `PATH`, which `mkdir` needs; never the
-    /// credential.
+    /// is [`WRITER_PATH`] and `C`: never the image's `PATH`, which could
+    /// name a directory of the repository, and never the credential.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the adapter of part 2"))]
     pub(crate) fn writer_commands(&self, path: &str, text: &str) -> Vec<Command> {
-        let path_entry = self
-            .base_environment
-            .iter()
-            .find(|(name, _)| name == "PATH")
-            .cloned();
         chunks(text)
             .into_iter()
             .map(|chunk| {
-                let mut environment: Vec<(String, String)> = path_entry.iter().cloned().collect();
-                environment.push(("C".to_owned(), chunk.to_owned()));
+                let environment = vec![
+                    ("PATH".to_owned(), WRITER_PATH.to_owned()),
+                    ("C".to_owned(), chunk.to_owned()),
+                ];
                 Command {
                     container: self.container.clone(),
                     program: "/bin/sh".to_owned(),
@@ -810,7 +921,7 @@ pub(crate) mod tests {
                 "{task}"
             );
         }
-        assert!(with_task(" -p is text").is_ok());
+        assert!(with_task(" -p is text, not an option").is_ok());
     }
 
     #[test]
@@ -883,10 +994,89 @@ pub(crate) mod tests {
         let mut fix = playbook("f");
         fix.id = "a".repeat(64);
         fix.version = "2026.12-03_b".to_owned();
+        let marker = playbook_marker(&fix.id, &fix.version).len();
+        assert_eq!(marker, 12 + 64 + 12);
+        fix.task = "t".repeat(marker);
+        fix.system = "s".repeat(marker);
         assert!(check_playbook(JobKind::Fix, &fix).is_ok());
         // Debug prints no text.
         let printed = format!("{:?}", playbook("f"));
         assert!(!printed.contains("Placeholder"), "{printed}");
+    }
+
+    #[test]
+    fn playbook_text_holding_a_marker_is_refused() {
+        for (text, field) in [
+            (
+                "Read the file [playbook t 1] before you start, then append the line.",
+                PlaybookField::System,
+            ),
+            (
+                "Write [credential] where the key goes, then stop.",
+                PlaybookField::Task,
+            ),
+            (
+                "Text with [playbook  inside it, long enough.",
+                PlaybookField::Task,
+            ),
+        ] {
+            let mut fix = playbook("f");
+            match field {
+                PlaybookField::System => fix.system = text.to_owned(),
+                _ => fix.task = text.to_owned(),
+            }
+            assert_eq!(
+                check_playbook(JobKind::Fix, &fix),
+                Err(PlaybookProblem::HoldsMarker {
+                    job: JobKind::Fix,
+                    field
+                }),
+                "{text}"
+            );
+        }
+        // A bracket alone is text.
+        let mut fix = playbook("f");
+        fix.task = "Append [playbook] and [credentials] to notes.txt.".to_owned();
+        assert!(check_playbook(JobKind::Fix, &fix).is_ok());
+    }
+
+    #[test]
+    fn playbook_text_shorter_than_its_marker_is_refused() {
+        // `[playbook f 1]` is 14 bytes.
+        assert_eq!(playbook_marker("f", "1"), "[playbook f 1]");
+        for field in [PlaybookField::System, PlaybookField::Task] {
+            let mut fix = playbook("f");
+            let short = "a".repeat(13);
+            match field {
+                PlaybookField::System => fix.system = short,
+                _ => fix.task = short,
+            }
+            assert_eq!(
+                check_playbook(JobKind::Fix, &fix),
+                Err(PlaybookProblem::ShorterThanMarker {
+                    job: JobKind::Fix,
+                    field,
+                    length: 13,
+                    marker: 14
+                })
+            );
+            let mut fix = playbook("f");
+            match field {
+                PlaybookField::System => fix.system = "a".repeat(14),
+                _ => fix.task = "a".repeat(14),
+            }
+            assert!(check_playbook(JobKind::Fix, &fix).is_ok());
+        }
+        // So redaction never makes a line longer.
+        let set = playbooks();
+        let redactor =
+            crate::credential::Redactor::new(&Access::Subscription(random_token()), &set)
+                .expect("redactor");
+        for playbook in set.iter() {
+            for text in [&playbook.system, &playbook.task] {
+                assert!(redactor.redact_text(text).len() <= text.len());
+            }
+        }
     }
 
     #[test]
@@ -1249,17 +1439,75 @@ pub(crate) mod tests {
         for command in &setup {
             assert_eq!(command.program, "/bin/sh");
             assert_eq!(command.args[..3], ["-c", WRITER_SCRIPT, "sh"]);
-            assert_eq!(
-                variable(command, "PATH"),
-                Some("/usr/local/bin:/usr/bin:/bin")
-            );
+            assert_eq!(variable(command, "PATH"), Some("/usr/bin:/bin"));
             assert_eq!(command.environment.len(), 2);
         }
-        // Without PATH in the image environment the writer has `C` only.
-        let none: Vec<(String, String)> = Vec::new();
-        let bare = Invocation::new(config(&access, &set, &none)).expect("invocation");
-        for command in bare.setup_commands(JobKind::Fix, "{}") {
-            assert_eq!(command.environment.len(), 1);
+        // The image's PATH never reaches a writer, also when it names the
+        // workspace or a relative directory.
+        for path in ["/workspace/bin:/usr/bin", "node_modules/.bin:/bin", ""] {
+            let env = vec![("PATH".to_owned(), path.to_owned())];
+            let other = Invocation::new(config(&access, &set, &env)).expect("invocation");
+            for command in other.setup_commands(JobKind::Fix, "{}") {
+                assert_eq!(
+                    command.environment[0],
+                    ("PATH".to_owned(), WRITER_PATH.to_owned())
+                );
+                assert_eq!(command.environment.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_steering_names_are_refused() {
+        for name in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ld_audit",
+            "BUN_OPTIONS",
+            "BUN_BE_BUN",
+            "bun_config_registry",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_OPTIONS",
+            "Node_Path",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "x_ca_y",
+            "GLIBC_TUNABLES",
+            "glibc_tunables",
+            "BASH_ENV",
+            "ENV",
+            "Env",
+        ] {
+            let entries = vec![
+                ("PATH".to_owned(), "/bin".to_owned()),
+                (name.to_owned(), "--preload /workspace/x.js".to_owned()),
+            ];
+            let problem = check_base_environment(&entries).expect_err(name);
+            assert_eq!(
+                problem,
+                EnvironmentProblem::Runtime {
+                    name: name.to_owned()
+                }
+            );
+            let text = problem.to_string();
+            assert!(text.contains(name) && !text.contains("preload"), "{text}");
+        }
+        // Names that only look alike pass.
+        for name in [
+            "LANG",
+            "TZ",
+            "TERM",
+            "LC_ALL",
+            "ENVIRONMENT",
+            "MY_ENV",
+            "CARGO_HOME",
+            "LDFLAGS",
+        ] {
+            let entries = vec![(name.to_owned(), "x".to_owned())];
+            assert_eq!(check_base_environment(&entries), Ok(()), "{name}");
         }
     }
 
