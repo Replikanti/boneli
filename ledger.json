@@ -2209,25 +2209,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 196,
+   "title": "Run log names the transcript evidence reference of every agent job",
+   "epic": null,
+   "order": 86,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-03T03:13:17+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    12
+   ],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-02T16:56:18+00:00",
-   "issue": 9,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "d1d668e0",
-   "note": null
-  },
-  {
-   "at": "2026-12-02T16:56:37+00:00",
-   "issue": 156,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "4a278e47",
-   "note": null
-  },
   {
    "at": "2026-12-02T17:29:41+00:00",
    "issue": 31,
@@ -2611,6 +2621,22 @@
    "to": "done",
    "by": "38a5bd5c",
    "note": "fixed by #184; PR #195 closed as superseded"
+  },
+  {
+   "at": "2026-12-03T03:13:17+00:00",
+   "issue": 196,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-03T03:13:17+00:00",
+   "issue": 196,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2633,10 +2659,11 @@
   69,
   182,
   190,
-  191
+  191,
+  196
  ],
  "xopen": [],
- "updated_at": "2026-12-03T03:08:41+00:00",
+ "updated_at": "2026-12-03T03:13:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
