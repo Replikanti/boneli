@@ -352,6 +352,29 @@ pub fn mounted_noexec(path: &std::path::Path) -> Result<bool> {
     Ok(st.f_flag & libc::ST_NOEXEC != 0)
 }
 
+/// The file system id `statfs` reports for the file system `path` is on
+/// (`f_fsid`, both halves; 0 where the file system gives none, as a
+/// fuse-overlayfs mount did on 7.3). ecryptfs reports its lower file
+/// system's (`ecryptfs_statfs` calls the lower `statfs` and replaces the
+/// type and the name length), which is how the preflight proves an ecryptfs mount's lower
+/// directory (ADR-049, D7). `statfs` follows symlinks.
+pub fn file_system_id(path: &std::path::Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Nul("a path"))?;
+    // SAFETY: an all-zero statfs is valid storage for statfs to fill.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is NUL-terminated and st is valid storage, both alive for
+    // the call.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } < 0 {
+        return Err(Error::last("statfs"));
+    }
+    // SAFETY: fsid_t is a repr(C) struct of exactly two c_int, whose field
+    // the libc crate keeps private.
+    let [low, high] = unsafe { std::mem::transmute::<libc::fsid_t, [c_int; 2]>(st.f_fsid) };
+    // The bits of each half, as the kernel stored them.
+    Ok(u64::from(low as u32) | (u64::from(high as u32) << 32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +811,38 @@ mod tests {
         ));
         assert!(matches!(
             mounted_noexec(std::path::Path::new("/a\0b")),
+            Err(Error::Nul(_))
+        ));
+    }
+
+    /// One file system, one id, followed through a symlink; procfs has
+    /// another; a missing path and a NUL are errors.
+    #[test]
+    fn file_system_ids_are_read() {
+        let scratch = Scratch::new("fsid");
+        let dir = scratch.0.join("dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let link = scratch.0.join("link");
+        symlink(&dir, &link).expect("symlink");
+        let id = file_system_id(&scratch.0).expect("statfs scratch");
+        assert_eq!(file_system_id(&dir).expect("statfs dir"), id);
+        assert_eq!(file_system_id(&link).expect("statfs link"), id);
+        // Before Linux 6.7 `simple_statfs` (proc) reports an id of 0, and so
+        // do NFS, FUSE, virtiofs and 9p there, so two different file systems
+        // can both read 0; compare only when the scratch id is set.
+        let proc_id = file_system_id(std::path::Path::new("/proc/self")).expect("statfs /proc");
+        if id != 0 {
+            assert_ne!(proc_id, id);
+        }
+        assert!(matches!(
+            file_system_id(&scratch.0.join("missing")),
+            Err(Error::Sys {
+                call: "statfs",
+                errno: libc::ENOENT
+            })
+        ));
+        assert!(matches!(
+            file_system_id(std::path::Path::new("/a\0b")),
             Err(Error::Nul(_))
         ));
     }

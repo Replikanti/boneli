@@ -236,6 +236,12 @@ systemd-run --user --scope -q -p Delegate=yes \
   `module-autoload`, `supplementary-groups` and `binfmt-interpreter`
   (`HostOverrides`), so it runs on hosts that fail them; it does not
   override `ext4-fast-commit`.
+- `BONELI_SANDBOX_LINUX_STACKED`: the directory of the floor guest's
+  stacked fixtures (`tools/floor-guest.sh stacked`: overlays over
+  loop-mounted ext4 with and without fast commits, made as root inside
+  the throwaway VM). `stacked_roots_on_real_overlays` checks ADR-049 D7
+  on them; `floor.yml` sets it, and where it is unset the test prints
+  `skipped:` and passes.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
   real adapter; its `wall-limit` runs a command of 20 s to its end.
 - `adapter_timing_report` prints the times ADR-042 D8's hang bounds come

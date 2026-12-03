@@ -232,14 +232,14 @@ host_tests_end_to_end() {
   fake systemd-run 'while [ "$1" != env ]; do shift; done; exec "$@"'
   exe() {
     # shellcheck disable=SC2016 # the stub's own variables
-    printf '#!/bin/sh\necho "ran %s $* refused=$BONELI_SANDBOX_LINUX_EXPECT_REFUSED shim=$BONELI_SHIM_BINARY"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
+    printf '#!/bin/sh\necho "ran %s $* refused=$BONELI_SANDBOX_LINUX_EXPECT_REFUSED shim=$BONELI_SHIM_BINARY"\necho "stacked=$BONELI_SANDBOX_LINUX_STACKED"\nprintf "%%s\n" "%s"\nexit %s\n' "$1" "$2" "$3" > "$tmp/ht/$1"
     chmod +x "$tmp/ht/$1"
   }
   ok() { printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1s' "$1"; }
   ht() {
     run env PATH="$fakes:$PATH" FLOOR_EXES="$tmp/ht/unit,$tmp/ht/integ,$tmp/ht/adapter,$tmp/ht/shim" \
       FLOOR_COUNTS="${counts:-3,5,7,9}" FLOOR_HOST_GAPS=syslog FLOOR_EXPECT_REFUSED=binfmt-interpreter \
-      FLOOR_SHIM="${shim-$tmp/ht/static}" sh "$guest" tests
+      FLOOR_SHIM="${shim-$tmp/ht/static}" FLOOR_STACKED_DIR="$tmp/ht-st" sh "$guest" tests
   }
   good() {
     exe unit "$(ok 3)" 0
@@ -249,6 +249,9 @@ host_tests_end_to_end() {
   }
   printf '#!/bin/sh\n' > "$tmp/ht/static"
   chmod +x "$tmp/ht/static"
+  # The stacked step ran: its ready file.
+  mkdir -p "$tmp/ht-st"
+  : > "$tmp/ht-st/ready"
   good
   ht
   want_rc 0 || return 1
@@ -260,6 +263,15 @@ host_tests_end_to_end() {
   has "$out" "floor-guest: $tmp/ht/integ: 5 of 5 host tests passed" || return 1
   has "$out" "floor-guest: $tmp/ht/adapter: 7 of 7 host tests passed" || return 1
   has "$out" "floor-guest: $tmp/ht/shim: 9 of 9 host tests passed" || return 1
+  has "$out" "stacked=$tmp/ht-st" || return 1
+  # Without the stacked step: refused before the scope.
+  rm "$tmp/ht-st/ready"
+  rm -f "$fakes/calls"
+  ht
+  want_rc 2 || return 1
+  has "$err" "run the stacked step first" || return 1
+  [ ! -e "$fakes/calls" ] || fail_msg "the scope started: $(cat "$fakes/calls")" || return 1
+  : > "$tmp/ht-st/ready"
   # Each executable on its own: a failing exit code, a failed test with
   # exit code 0, a missing summary, too few and too many tests.
   for which in unit integ adapter shim; do
@@ -347,6 +359,98 @@ features_end_to_end() {
   fe kernel "1000 27"
   want_rc 2 || return 1
   has "$err" "supplementary groups"
+}
+
+# The two images' `dumpe2fs -h` outputs: fc lists fast_commit, nofc not.
+stacked_features() {
+  feat() { printf 'Filesystem volume name:   <none>\nFilesystem features:      %s\nTotal journal size:       16M\n' "$2" > "$tmp/$1"; }
+  feat fc 'has_journal ext_attr fast_commit extent 64bit metadata_csum'
+  feat nofc 'has_journal ext_attr extent 64bit metadata_csum'
+  g features_ok "$tmp/fc" "$tmp/nofc"
+  want_rc 0 || return 1
+  g features_ok "$tmp/nofc" "$tmp/nofc"
+  [ "$rc" != 0 ] || fail_msg "fc without fast_commit accepted" || return 1
+  has "$err" "does not list fast_commit" || return 1
+  g features_ok "$tmp/fc" "$tmp/fc"
+  [ "$rc" != 0 ] || fail_msg "nofc with fast_commit accepted" || return 1
+  has "$err" "lists fast_commit" || return 1
+  # A word that only contains the name, and no features line.
+  feat fc 'has_journal no_fast_commit_x extent'
+  g features_ok "$tmp/fc" "$tmp/nofc"
+  [ "$rc" != 0 ] || fail_msg "a look-alike feature accepted" || return 1
+  printf 'Total journal size: 16M\n' > "$tmp/none"
+  g features_ok "$tmp/none" "$tmp/nofc"
+  [ "$rc" != 0 ] || fail_msg "no features line accepted" || return 1
+  feat fc 'has_journal fast_commit'
+  g features_ok "$tmp/fc" "$tmp/none"
+  [ "$rc" != 0 ] || fail_msg "no features line for nofc accepted" || return 1
+}
+
+# The `stacked` step with fake sudo (runs what follows), modprobe, mke2fs,
+# mkfs.ext4, dumpe2fs, mount, chown and findmnt: the commands in order, a
+# refusal when an image is not what it is named, `ready` written last.
+stacked_step() {
+  st="$tmp/st"
+  # shellcheck disable=SC2016 # the stub's own variables
+  stub_dumpe2fs='case "$*" in *nofc.img*) f="has_journal extent" ;; *) f="has_journal fast_commit extent" ;; esac
+[ -z "${SWAP_FEATURES-}" ] || case "$*" in *nofc.img*) f="has_journal fast_commit" ;; *) f="has_journal" ;; esac
+printf "Filesystem features:      %s\nTotal journal size:       16M\nFast commit length:       64\n" "$f"'
+  stacked() {
+    rm -rf "$st"
+    rm -f "$fakes"/*
+    # shellcheck disable=SC2016 # the stub's own variables
+    fake sudo 'exec "$@"'
+    for c in modprobe mkfs.ext4 mount chown findmnt; do fake "$c"; done
+    fake mke2fs 'echo "mke2fs 1.47.0 (5-Feb-2023)"'
+    fake dumpe2fs "$stub_dumpe2fs"
+    run env PATH="$fakes:$PATH" FLOOR_STACKED_DIR="$st/mnt" FLOOR_STACKED_IMAGES="$st/img" "$@" \
+      sh "$guest" stacked
+  }
+  stacked
+  want_rc 0 || return 1
+  d="$st/mnt"
+  i="$st/img"
+  mk='mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0'
+  for line in "modprobe -a loop overlay" "$mk -O fast_commit $i/fc.img 128M" "$mk $i/nofc.img 128M" \
+              "mount -o loop $i/fc.img $d/fc" "mount -o loop $i/nofc.img $d/nofc" \
+              "mount -t tmpfs -o size=16m,mode=0755 tmpfs $d/tmp" \
+              "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/fc-link/ovl/upper,workdir=$d/fc/ovl/work $d/ovl-fc" \
+              "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/nofc/ovl/upper,workdir=$d/nofc/ovl/work $d/ovl-nofc" \
+              "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/tmp/ovl/upper,workdir=$d/tmp/ovl/work $d/ovl-tmpfs" \
+              "chown runner:runner $d/ovl-fc $d/ovl-nofc $d/ovl-tmpfs $d/ovl-stale $d/fc/plain"; do
+    grep -qxF -- "$line" "$fakes/calls" || fail_msg "calls lack: $line" || return 1
+  done
+  # ovl-stale between the two binds at stale.
+  grep -E '^mount (--bind|--no-canonicalize -t overlay overlay -o .*ovl-stale$)' "$fakes/calls" |
+    sed "s|$d/||g" > "$tmp/stale"
+  printf '%s\n' 'mount --bind fc/s stale' \
+    'mount --no-canonicalize -t overlay overlay -o lowerdir=lower,upperdir=stale/upper,workdir=stale/work ovl-stale' \
+    'mount --bind nofc/s stale' > "$tmp/stale.want"
+  cmp -s "$tmp/stale" "$tmp/stale.want" || fail_msg "stale mounts: $(cat "$tmp/stale")" || return 1
+  [ "$(readlink "$d/fc-link")" = fc ] || fail_msg "fc-link: $(readlink "$d/fc-link")" || return 1
+  [ "$(tail -n 1 "$fakes/calls")" = "sudo touch $d/ready" ] ||
+    fail_msg "ready is not written last: $(tail -n 1 "$fakes/calls")" || return 1
+  [ -f "$d/ready" ] || fail_msg "no ready file" || return 1
+  has "$out" "fc: Filesystem features:      has_journal fast_commit extent" || return 1
+  has "$out" "fc: Fast commit length:       64" || return 1
+  has "$out" "nofc: Total journal size:       16M" || return 1
+  has "$out" "mke2fs: mke2fs 1.47.0" || return 1
+  # Images that are not what they are named: refused, no ready, no mount.
+  stacked SWAP_FEATURES=1
+  want_rc 2 || return 1
+  has "$err" "do not differ in fast_commit" || return 1
+  [ ! -e "$d/ready" ] || fail_msg "ready written after a refusal" || return 1
+  hasnt "$fakes/calls" "mount " || return 1
+  # A failing mount stops the step before ready.
+  stacked
+  fake mount 'case "$*" in *ovl-nofc*) exit 32 ;; esac'
+  run env PATH="$fakes:$PATH" FLOOR_STACKED_DIR="$st/mnt" FLOOR_STACKED_IMAGES="$st/img" sh "$guest" stacked
+  [ "$rc" != 0 ] || fail_msg "a failed mount accepted" || return 1
+  [ ! -e "$d/ready" ] || fail_msg "ready written after a failed mount" || return 1
+  # floor.yml runs the step before the host tests and looks for the
+  # host test's summary line.
+  has "$root/.github/workflows/floor.yml" 'run: sh tools/floor-vm.sh run stacked' || return 1
+  has "$root/.github/workflows/floor.yml" 'stacked_roots_on_real_overlays: 7 of 7 verdicts as expected'
 }
 
 glibc_version_order() {
@@ -1024,6 +1128,8 @@ check modules_are_loaded
 check host_tests_end_to_end
 check prepare_runs_step_4
 check features_end_to_end
+check stacked_features
+check stacked_step
 check glibc_version_order
 check glibc_too_new_refused
 check pin_format

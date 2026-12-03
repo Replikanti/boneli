@@ -8,7 +8,9 @@ name: floor
 # guest with the host-setup block of CLAUDE.md as users run it (step 4
 # included), and runs the two boneli-sys test executables, the
 # adapter's and the shim's (on the static musl shim, #9, ADR-050) with
-# --ignored inside. The image is pinned by the SHA-512 Debian publishes; its kernel
+# --ignored inside. Before them, the guest gets overlays over loop-mounted
+# ext4 with and without fast commits (ADR-049 D7, #190). The image is
+# pinned by the SHA-512 Debian publishes; its kernel
 # files are checked on every run against Debian's signed archive, read
 # from the image without booting it. The tests are built on the runner
 # (glibc 2.35) and copied in: the guest has no compiler and no network.
@@ -243,6 +245,12 @@ jobs:
             "FLOOR_EXPECT_MISSING=$FLOOR_EXPECT_MISSING"
       - name: Prepare the guest
         run: sh tools/floor-vm.sh run prepare "FLOOR_TARGET_DIR=$GITHUB_WORKSPACE/target"
+      # Overlays over loop-mounted ext4 with and without fast commits and a
+      # tmpfs, made as root in the guest, for the adapter's
+      # stacked_roots_on_real_overlays (ADR-049 D7). The tests stay
+      # unprivileged.
+      - name: Stacked roots
+        run: sh tools/floor-vm.sh run stacked
       - name: Host tests
         run: |
           set -o pipefail
@@ -259,6 +267,9 @@ jobs:
             n=$((n + 1))
           done < "$FLOOR_WORK/exes"
           test "$n" = 5
+          # The stacked roots of ADR-049 D7 were checked on real overlays
+          # (the test prints `skipped:` and passes without the stacked step).
+          grep -qF "boneli-sandbox-linux test: stacked_roots_on_real_overlays: 7 of 7 verdicts as expected" "$out"
       - name: bpfilter on the floor kernel
         run: |
           sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \

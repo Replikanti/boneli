@@ -7,7 +7,10 @@
 #   features         Host features, plus the facts of the floor kernel
 #   unprepared       probe::reports_expected_missing before the host is prepared
 #   prepare          the host-setup block, as users run it
-#   tests            the four executables' host tests in one delegated scope
+#   stacked          overlays over loop-mounted ext4 and a tmpfs, for the adapter's
+#                    stacked_roots_on_real_overlays (ADR-049 D7)
+#   tests            the four executables' host tests in one delegated scope,
+#                    after stacked
 #   bpfilter-check   the kernel has no bpfilter, and the unfiltered call shows it
 #
 # Inputs from the environment: FLOOR_EXES (boneli-sys's unit and
@@ -114,6 +117,33 @@ bpfilter_call_ok() {
   [ "$(grep -o 'BONELI_PROBE errno=[0-9-]*' "$1" | tr '\n' ' ')" = "BONELI_PROBE errno=95 " ]
 }
 
+# Whether the `dumpe2fs -h` output $1 has one `Filesystem features:` line
+# and it lists fast_commit.
+lists_fast_commit() {
+  [ "$(grep -c '^Filesystem features:' "$1")" = 1 ] || {
+    echo "floor-guest: $1 has no single 'Filesystem features:' line" >&2
+    return 2
+  }
+  grep '^Filesystem features:' "$1" | tr ' \t' '\n\n' | grep -qx fast_commit
+}
+
+# The stacked step's two images are what they are named: the `dumpe2fs -h`
+# output $1 (fc) lists fast_commit, $2 (nofc) does not.
+features_ok() {
+  rc=0
+  lists_fast_commit "$1" || rc=$?
+  [ "$rc" = 0 ] || {
+    [ "$rc" = 2 ] || echo "floor-guest: $1 does not list fast_commit" >&2
+    return 1
+  }
+  rc=0
+  lists_fast_commit "$2" || rc=$?
+  [ "$rc" = 1 ] || {
+    [ "$rc" = 2 ] || echo "floor-guest: $2 lists fast_commit" >&2
+    return 1
+  }
+}
+
 # --- steps -------------------------------------------------------------------
 
 exes() {
@@ -188,11 +218,14 @@ step_tests() {
   need FLOOR_HOST_GAPS
   need FLOOR_SHIM
   [ -x "$FLOOR_SHIM" ] || refuse "FLOOR_SHIM is not an executable: $FLOOR_SHIM"
+  stacked=${FLOOR_STACKED_DIR-/mnt/boneli-stacked}
+  [ -f "$stacked/ready" ] || refuse "no $stacked/ready: run the stacked step first"
   out=$(mktemp -d)
   rc=0
   XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
     env BONELI_SYS_TEST_CGROUP=self BONELI_SYS_HOST_GAPS="$FLOOR_HOST_GAPS" \
     BONELI_SANDBOX_LINUX_EXPECT_REFUSED="${FLOOR_EXPECT_REFUSED-}" BONELI_SHIM_BINARY="$FLOOR_SHIM" \
+    BONELI_SANDBOX_LINUX_STACKED="$stacked" \
     sh "$here/floor-guest.sh" _both "$out" "$unit" "$integ" "$adapter" "$shim_tests" < /dev/null || rc=$?
   [ "$rc" = 0 ] || refuse "the delegated scope failed ($rc)"
   n=1
@@ -210,6 +243,62 @@ step_tests() {
   done
   rm -rf "$out"
   return "$rc"
+}
+
+# The fixtures of stacked_roots_on_real_overlays (ADR-049 D7): two ext4
+# images of 128 MiB, one with fast commits, loop-mounted, a tmpfs, and
+# overlays over each, as root inside the throwaway guest. The test binaries
+# stay unprivileged. `ready` is written last; `tests` refuses without it.
+step_stacked() {
+  # Variables for tools/test-floor.sh only.
+  d=${FLOOR_STACKED_DIR-/mnt/boneli-stacked}
+  img=${FLOOR_STACKED_IMAGES-/var/lib/boneli-stacked}
+  sudo rm -f "$d/ready"
+  sudo modprobe -a loop overlay
+  echo "mke2fs: $(sudo mke2fs -V 2>&1 | head -n 1)"
+  dir=$(mktemp -d)
+  sudo mkdir -p "$img" "$d/fc" "$d/nofc" "$d/tmp" "$d/lower" "$d/stale" \
+    "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale"
+  # ADR-049's mkfs flags: no lazy init, so no background writes.
+  sudo mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 -O fast_commit "$img/fc.img" 128M
+  sudo mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$img/nofc.img" 128M
+  for v in fc nofc; do
+    # shellcheck disable=SC2024 # the output goes to the runner's own file
+    sudo dumpe2fs -h "$img/$v.img" > "$dir/$v.txt" 2> /dev/null
+    grep -E '^(Filesystem features|Total journal size|Total journal blocks|Fast commit length):' "$dir/$v.txt" | sed "s/^/$v: /"
+  done
+  features_ok "$dir/fc.txt" "$dir/nofc.txt" || refuse "the images do not differ in fast_commit as named"
+  sudo mount -o loop "$img/fc.img" "$d/fc"
+  sudo mount -o loop "$img/nofc.img" "$d/nofc"
+  sudo mount -t tmpfs -o size=16m,mode=0755 tmpfs "$d/tmp"
+  for v in fc nofc tmp; do
+    sudo mkdir -p "$d/$v/ovl/upper" "$d/$v/ovl/work"
+  done
+  # ovl-fc names its upper directory through a symlink, as an operator
+  # may; the kernel follows it.
+  sudo ln -sfn fc "$d/fc-link"
+  # No canonicalizing: mountinfo shows upperdir= as passed.
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "lowerdir=$d/lower,upperdir=$d/fc-link/ovl/upper,workdir=$d/fc/ovl/work" "$d/ovl-fc"
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "lowerdir=$d/lower,upperdir=$d/nofc/ovl/upper,workdir=$d/nofc/ovl/work" "$d/ovl-nofc"
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "lowerdir=$d/lower,upperdir=$d/tmp/ovl/upper,workdir=$d/tmp/ovl/work" "$d/ovl-tmpfs"
+  # ovl-stale: its upper directory is fc/s/upper, reached through a bind
+  # at stale when it was mounted; then nofc/s is bound over stale, so the
+  # string upperdir= now leads to nofc/s/upper, where no mark appears.
+  sudo mkdir -p "$d/fc/s/upper" "$d/fc/s/work" "$d/nofc/s/upper" "$d/fc/plain"
+  sudo mount --bind "$d/fc/s" "$d/stale"
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "lowerdir=$d/lower,upperdir=$d/stale/upper,workdir=$d/stale/work" "$d/ovl-stale"
+  sudo mount --bind "$d/nofc/s" "$d/stale"
+  sudo chown runner:runner "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale" "$d/fc/plain"
+  for m in fc nofc tmp ovl-fc ovl-nofc ovl-tmpfs ovl-stale stale; do
+    findmnt -n -o TARGET,FSTYPE,SOURCE,OPTIONS "$d/$m"
+  done
+  rm -rf "$dir"
+  sudo touch "$d/ready"
+  echo "floor-guest: stacked fixtures ready in $d"
 }
 
 # Inside the scope: the executables in turn, each one's output to the
@@ -258,7 +347,7 @@ shift
 case $step in
   _t)
     case ${1-} in
-      summary_ok | modules_loaded | names_bpfilter | bpfilter_absent | bpfilter_call_ok) ;;
+      summary_ok | modules_loaded | names_bpfilter | bpfilter_absent | bpfilter_call_ok | features_ok) ;;
       *) refuse "no such check: ${1-}" ;;
     esac
     "$@"
@@ -267,6 +356,7 @@ case $step in
   features) step_features ;;
   unprepared) step_unprepared ;;
   prepare) step_prepare ;;
+  stacked) step_stacked ;;
   tests) step_tests ;;
   bpfilter-check) step_bpfilter_check ;;
   *) refuse "unknown step $step" ;;
