@@ -827,10 +827,13 @@ mod tests {
         let id = file_system_id(&scratch.0).expect("statfs scratch");
         assert_eq!(file_system_id(&dir).expect("statfs dir"), id);
         assert_eq!(file_system_id(&link).expect("statfs link"), id);
-        assert_ne!(
-            file_system_id(std::path::Path::new("/proc/self")).expect("statfs /proc"),
-            id
-        );
+        // Before Linux 6.7 `simple_statfs` (proc) reports an id of 0, and so
+        // do NFS, FUSE, virtiofs and 9p there, so two different file systems
+        // can both read 0; compare only when the scratch id is set.
+        let proc_id = file_system_id(std::path::Path::new("/proc/self")).expect("statfs /proc");
+        if id != 0 {
+            assert_ne!(proc_id, id);
+        }
         assert!(matches!(
             file_system_id(&scratch.0.join("missing")),
             Err(Error::Sys {
