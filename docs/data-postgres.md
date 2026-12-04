@@ -47,16 +47,21 @@ whose bytes differ fails the load with both digests in the detail.
 
 A load opens the file only if (ADR-056 D2, ADR-059):
 
-- it lies on a local file system: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda,
-  FUSE (sshfs, virtiofs, GlusterFS, every `fuse.<subtype>` and
-  `fuseblk.<subtype>`, ...), OCFS2, GFS2, Lustre, GPFS, BeeGFS,
-  OrangeFS, ACFS, IBRIX, PanFS, StorNext and the shared folders of
-  VirtualBox, VMware and Parallels are refused at the dump and on every
-  mount above it, because a lookup or read there can wait on a server or
-  a daemon without end; overlayfs, eCryptfs and aufs are refused where
-  the dump sits, but not above it (an overlay at `/` on ostree or
-  composefs hosts is fine for a dump on the local file system at
-  `/var`);
+- it lies on a local file system, because a lookup or read on a network
+  file system can wait on a server or a daemon without end:
+  - refused at the dump and on every mount above it, by the type the
+    runner's mountinfo shows: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda, FUSE
+    (sshfs, virtiofs, GlusterFS, every `fuse.<subtype>` and
+    `fuseblk.<subtype>`, ...), OCFS2, GFS2, Lustre, BeeGFS, OrangeFS and
+    the shared folders of VirtualBox;
+  - refused only where the dump itself sits, by the type of the opened
+    file, because their mountinfo names are not known for sure: GPFS,
+    ACFS, IBRIX, PanFS, StorNext and the shared folders of VMware and
+    Parallels. A lookup through one of them above the dump is not
+    refused; the bounded wait below covers its hang;
+  - overlayfs, eCryptfs and aufs are refused where the dump sits, but not
+    above it (an overlay at `/` on ostree or composefs hosts is fine for
+    a dump on the local file system at `/var`);
 - the runner's `/proc/self/mountinfo` can be read and parsed and has a
   mount that covers the dump's path. This holds also under
   `allow_dump_in_argv`, which covers only the `hidepid` check below:
@@ -78,7 +83,7 @@ iSCSI or NVMe-oF device whose storage is on the network, a stacking
 mount above the dump whose layer is, or a network file system it does
 not name. So every host step of a load (the mount check, the path
 checks, the open, each chunk read and the end check) runs on a thread of
-its own, `boneli-dump-reader`, and the load waits at most `transfer_ms`
+its own, `boneli-dumpread`, and the load waits at most `transfer_ms`
 for the open and at most what is left of it for each chunk. A load that
 gets no answer in time fails with `no answer from the host within ...`.
 

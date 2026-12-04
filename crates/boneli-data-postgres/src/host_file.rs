@@ -309,8 +309,13 @@ pub(crate) struct Reader {
     abandoned: bool,
 }
 
+/// The reader thread's name, as `ps -L`, `top -H` and
+/// `/proc/<pid>/task/*/comm` show it: Linux keeps 15 bytes of a thread
+/// name, so it has at most 15 (ADR-059, D1).
+pub(crate) const READER_THREAD: &str = "boneli-dumpread";
+
 impl Reader {
-    /// Starts the thread `boneli-dump-reader`, which runs `open` first and
+    /// Starts the thread [`READER_THREAD`], which runs `open` first and
     /// answers its result. A thread that cannot start fails the load
     /// before any exec.
     pub(crate) fn spawn<R, F>(open: F) -> Result<Reader, String>
@@ -326,7 +331,7 @@ impl Reader {
         let (chunks_tx, chunks) = sync_channel(1);
         let mark = Arc::clone(&ended);
         std::thread::Builder::new()
-            .name(String::from("boneli-dump-reader"))
+            .name(String::from(READER_THREAD))
             .spawn(move || {
                 let _ended = EndsOnDrop(mark);
                 serve(open, &opened_tx, &requests_rx, &chunks_tx);
@@ -580,6 +585,25 @@ mod tests {
             self.1.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
             Ok(n)
         }
+    }
+
+    /// The reader thread's name is whole in the kernel's 15 bytes, so the
+    /// thread the operator guide names is the one `ps -L` shows.
+    #[test]
+    fn reader_thread_name_is_kept_whole() {
+        assert!(READER_THREAD.len() <= 15, "{READER_THREAD}");
+        let (seen, comm) = std::sync::mpsc::channel();
+        let mut reader = Reader::spawn(move || {
+            let _ = seen.send(std::fs::read_to_string("/proc/thread-self/comm"));
+            Ok(Chunks::new(Cursor::new(Vec::new()), 0))
+        })
+        .expect("spawns");
+        let bound = Duration::from_secs(60);
+        reader
+            .wait_open(Instant::now().checked_add(bound))
+            .expect("opens");
+        let comm = comm.recv_timeout(bound).expect("answers").expect("comm");
+        assert_eq!(comm.trim_end_matches('\n'), READER_THREAD);
     }
 
     /// The reader thread reads one chunk per request and none ahead

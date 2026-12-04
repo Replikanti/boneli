@@ -1,9 +1,11 @@
 # ADR-059: Registered dumps: a bounded host read and mountinfo as bytes
 
-- Status: proposed
+- Status: accepted (2026-12-04, with #207)
 - Date: 2026-12-03
 - Numbered 059 when the PR opened: 058 is held by the open PR #211,
   which came first.
+- Accepted on its `Accept when`: both `oci-acceptance` legs of PR #212
+  passed with the reader in the loop, and D6 holds their at-size times.
 
 Implements #207. Amends ADR-056 D2 (the host file and the refused file
 systems), D3 (what `transfer_ms` bounds) and D8 (what the override
@@ -44,7 +46,7 @@ from review runs 2 and 3 of #182, are three gaps:
 ### D1. Every host step on a reader thread, waited for with a deadline
 
 Every host-side step of a registered load runs on one thread per load,
-`boneli-dump-reader` (`host_file::Reader`): the mountinfo check of the
+`boneli-dumpread` (`host_file::Reader`): the mountinfo check of the
 path, the canonical-path, ancestor, owner and mode checks, the open, the
 `fstat` and `fstatfs` checks (all of `host_file::open`, unchanged), each
 chunk read and the end check. Only the read of the runner's own
@@ -97,8 +99,12 @@ ignores every signal. So after a timeout the
 load abandons its reader and fails, and the thread stays. To keep such
 threads from piling up, each load leaves its reader's end marker
 (`Ended`, set by the thread's first local when it drops, after the file
-is closed) in a list in the adapter, and the next registered load looks
-at the entries of its own path first:
+is closed) in a list in the adapter: an abandoned reader the moment a
+wait for it gets no answer, before its load cleans up in the pod (the
+`REMOVE` exec, which runs under the full `limits.wall_ms`); any other
+reader that has not ended when its load returns, on every path out of
+the load. Each load lists its reader at most once. Every registered load
+looks at the entries of its own path first:
 
 - an abandoned reader of the same path that has not ended refuses the
   load at once ("an earlier read of <path> got no answer within
@@ -113,7 +119,10 @@ at the entries of its own path first:
 Entries of other paths are not looked at: other registered dumps,
 `sql:`, `dump:` and `database:` keep loading (decided at #207 STOP 1).
 Ended entries are dropped from the list at every registered load, and
-nothing waits while the list is locked.
+nothing waits while the list is locked: the lock is held for one push
+or one pass over the list. On a healthy host the list holds at most the
+readers still closing their files, which end in microseconds and are
+dropped at the next registered load.
 
 **The key is the registered path, as bytes**, compared without touching
 the file system. Two names registered with one path string share it.
@@ -127,8 +136,12 @@ reader hung in the lookup.
 most the number of distinct registered path strings plus the registered
 loads that were in flight when a file system hung. Each path has at most
 one reader that later loads see as stuck, because they refuse instead of
-starting another; only loads that had already started their reader can
-add one each. The configuration is fixed at `PostgresData::new` and a
+starting another, from the moment the first wait on that path went
+unanswered; only loads that had passed this check before that moment
+can add one each. A load that starts while the abandoning load still
+cleans up is refused (`abandoned_reader_refuses_loads_during_its_cleanup`;
+listing the reader only when the load returned let such a load start a
+second reader, found at review). The configuration is fixed at `PostgresData::new` and a
 source can only name a registered dump (ADR-056 D1), so the operator's
 registrations set the bound, not the agent. One file registered under
 two path strings (a bind mount, a hard link, a `//` or `/./` spelling,
@@ -309,12 +322,18 @@ holds and drops at its end, so the thread ends.
 - `back_to_back_registered_loads_do_not_refuse` closes files 50 ms late
   after loads that failed at chunk 1 of 2, so the next load meets a
   reader that is still closing and must wait for it (60 s deadline).
+- `abandoned_reader_refuses_loads_during_its_cleanup` holds the first
+  load in its `REMOVE` exec through a hook of the fake pod until the
+  second load has returned, so the order is fixed by the test, not by a
+  sleep; its hung read waits the 250 ms left on the fake clock.
 
-Hand-applied mutants M1 to M16 of the plan (listed in the PR) each fail
-their test. The hang and timing tests (13) ran 20 times with 24 CPU
+Hand-applied mutants M1 to M16 of the plan and M17 of the review (the
+abandoned reader listed only when its load returns; listed in the PR)
+each fail their test. The hang and timing tests (13) ran 20 times with 24 CPU
 spinners in one scope at 300 % CPU: 0 of 20 runs failed, after the
 first version of two tests had failed 15 of 20 (see the time bounds
-above).
+above); after the review round, with the cleanup and thread-name tests
+(15), 0 of 10 runs failed under the same load.
 
 ## Consequences
 

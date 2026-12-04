@@ -25,25 +25,47 @@ use crate::transport::{
 };
 
 /// A registered dump opened on the host for one load (ADR-056, D2), with
-/// the reader thread that does every host step of it (ADR-059, D1). On
-/// drop, on every path, it leaves its reader in the adapter's list, so a
-/// later load of the same path knows whether this one has ended (D2).
+/// the reader thread that does every host step of it (ADR-059, D1). It
+/// leaves its reader in the adapter's list, so a later load of the same
+/// path knows whether this one has ended (D2): an abandoned reader the
+/// moment a wait for it gets no answer, before this load's cleanup runs,
+/// and any other reader that has not ended on drop, on every path.
 struct Opened {
     dump: RegisteredDump,
     reader: Reader,
-    readers: Arc<Mutex<Vec<Earlier>>>,
+    listing: Listing,
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        let ended = self.reader.ended();
+        let abandoned = self.reader.abandoned();
+        self.listing.list(&self.dump, &self.reader, abandoned);
+    }
+}
+
+/// The adapter's list of earlier readers, as one load holds it: it lists
+/// that load's reader at most once.
+struct Listing {
+    readers: Arc<Mutex<Vec<Earlier>>>,
+    listed: bool,
+}
+
+impl Listing {
+    /// Lists `reader` of `dump` unless it is listed already or has ended.
+    /// The lock is held for the push only, never across a wait.
+    fn list(&mut self, dump: &RegisteredDump, reader: &Reader, abandoned: bool) {
+        if self.listed {
+            return;
+        }
+        self.listed = true;
+        let ended = reader.ended();
         if ended.is_done() {
             return;
         }
         let earlier = Earlier {
-            path: self.dump.path.clone(),
+            path: dump.path.clone(),
             ended,
-            abandoned: self.reader.abandoned(),
+            abandoned,
         };
         self.readers
             .lock()
@@ -477,15 +499,23 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         let mut opened = Opened {
             dump,
             reader,
-            readers: Arc::clone(&self.readers),
+            listing: Listing {
+                readers: Arc::clone(&self.readers),
+                listed: false,
+            },
         };
-        let answer = opened.reader.wait_open(deadline);
+        let Opened {
+            dump,
+            reader,
+            listing,
+        } = &mut opened;
+        let answer = reader.wait_open(deadline);
         answer.map_err(|failure| match failure {
             Failure::Problem(problem) => failed(format!("{step}: {problem}")),
-            Failure::NoAnswer => failed(detail::open_no_answer(
-                &opened.dump.name,
-                opened.dump.transfer_ms,
-            )),
+            Failure::NoAnswer => {
+                listing.list(dump, reader, true);
+                failed(detail::open_no_answer(&dump.name, dump.transfer_ms))
+            }
             Failure::Vanished => failed(detail::reader_vanished(&step)),
         })?;
         Ok(opened)
@@ -596,7 +626,11 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     /// left. The last chunk comes with the end check, so the file must
     /// end there, reported after its append.
     fn transfer(&self, id: &SandboxId, file: &str, opened: &mut Opened) -> Result<(), DataError> {
-        let Opened { dump, reader, .. } = opened;
+        let Opened {
+            dump,
+            reader,
+            listing,
+        } = opened;
         let total = host_file::chunk_count(dump.bytes);
         let start = self.now_ms();
         let left = |done: u64| -> Result<u64, DataError> {
@@ -633,6 +667,10 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 .map_err(|failure| match failure {
                     Failure::Problem(problem) => failed(format!("{step}: {problem}")),
                     Failure::NoAnswer => {
+                        // Listed now, not when the load returns: a load of
+                        // the same path that starts while this one cleans
+                        // up is refused (D2).
+                        listing.list(dump, reader, true);
                         failed(detail::chunk_no_answer(&step, wait, dump.transfer_ms))
                     }
                     Failure::Vanished => failed(detail::reader_vanished(&step)),

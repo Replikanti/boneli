@@ -2132,6 +2132,73 @@ fn alias_names_share_the_refusal() {
     load_once_ended(&data, "registered:b", "an earlier read of");
 }
 
+/// The abandoned reader is listed the moment its wait gets no answer, not
+/// when its load returns (ADR-059, D2): a load of the same path that
+/// starts while the first load still removes its file in the pod is
+/// refused at once, and only one reader was ever started on that path.
+#[test]
+fn abandoned_reader_refuses_loads_during_its_cleanup() {
+    let dir = HostDir::new("cleanup");
+    let mut dump = dir.dump("x", &rows_of(1), DumpFormat::Custom);
+    dump.transfer_ms = 30_000;
+    // Every open of the file hangs in its first read; the test holds the
+    // writers and drops them at its end, so every reader ends.
+    let writers = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&writers);
+    let opener: Opener = Arc::new(move |dump: &RegisteredDump| {
+        let (pipe, writer) = hang();
+        held.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(writer);
+        Ok(Chunks::new(
+            Box::new(pipe) as Box<dyn Read + Send>,
+            dump.bytes,
+        ))
+    });
+    let started = || writers.lock().unwrap_or_else(PoisonError::into_inner).len();
+    // The prepare leaves 250 ms on the fake clock for the hung read.
+    let pod = pod_leaving_250_ms(1);
+    let data = Arc::new(
+        with_dumps(&pod, vec![dump])
+            .with_clock(pod.clock())
+            .with_opener(opener),
+    );
+    // The first load's remove of its file waits until the second load
+    // has returned.
+    let (cleaning, in_cleanup) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    pod.before_remove(move || {
+        let _ = cleaning.send(());
+        let _ = released.recv();
+    });
+    let first = {
+        let data = Arc::clone(&data);
+        std::thread::spawn(move || load_bounded(&data, "registered:x").0)
+    };
+    in_cleanup
+        .recv_timeout(HANG_BOUND)
+        .expect("the first load reaches its cleanup");
+    assert_eq!(started(), 1);
+    let (second, _) = load_bounded(&data, "registered:x");
+    let readers = started();
+    release.send(()).expect("the first load waits");
+    let first = first.join().expect("the first load returns");
+    assert_eq!(readers, 1, "readers started on the path");
+    assert!(detail(first).starts_with(
+        "append chunk 1 of 1: no answer from the host within the 250 ms left of \
+             transfer_ms 30000"
+    ));
+    let d = detail(second);
+    assert!(
+        d.contains("an earlier read of") && d.contains("got no answer within transfer_ms"),
+        "{d}"
+    );
+    writers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
 /// A reader that ends a moment after its load returned is waited for,
 /// not refused (ADR-059, D2): 50 consecutive loads of a small dump through
 /// the real open all succeed; and 25 loads of a dump of two chunks that

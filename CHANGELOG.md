@@ -1845,10 +1845,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `boneli-data-postgres` (#207, ADR-059 proposed, amends ADR-056 D2, D3
+- `boneli-data-postgres` (#207, ADR-059, amends ADR-056 D2, D3
   and D8): a registered dump's host side is bounded. The open with its
   checks, every chunk read and the end check run on a reader thread per
-  load, `boneli-dump-reader`, and the load waits for each answer at most
+  load, `boneli-dumpread`, and the load waits for each answer at most
   `transfer_ms` (the open) or what is left of it (each chunk), so a
   lookup or read that hangs on any file system (Lustre, GPFS, a loop
   device over NFS, a stacking layer on a network mount) fails the load
