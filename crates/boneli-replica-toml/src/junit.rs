@@ -53,9 +53,12 @@
 //! element.
 //!
 //! **Layout**: where a case's file and name come from is decided in one
-//! place, [`case_file`], and is not yet checked against real output of
-//! vitest's `junit` reporter or of Node's built-in `junit` reporter; parts
-//! 3 and 4 of #13 run both and fix the rule there.
+//! place, [`case_file`]. Node's built-in `junit` reporter writes
+//! `classname="test"` and no `file` on every case (measured in a pod of the
+//! pinned `node:22` image, part 3 of #13; ADR-058, D6), so such a case's
+//! file is [`NO_FILE`], and the single-test rule of [`crate::verdict`]
+//! takes it as the selected file's only where that is sound. vitest's
+//! reporter is checked by part 4.
 
 use std::fmt;
 
@@ -162,12 +165,28 @@ impl Kind {
     }
 }
 
-/// The file of a case, from its attributes: `file` if present, else
-/// `classname`, with a leading [`WORKSPACE_PREFIX`] removed once. The one
-/// place that knows the reporters' layout; unverified against real
-/// output (see the module documentation).
+/// The `classname` Node's built-in `junit` reporter writes on every case
+/// (Node 22.23.5 of the pinned `node:22` image, measured in the pod of part
+/// 3 of #13, and 22.22.2 on a host): a constant, not a file.
+pub const NODE_CLASSNAME: &str = "test";
+
+/// The file of a case whose report names none: Node's reporter writes no
+/// `file` attribute and the constant [`NODE_CLASSNAME`] (ADR-058, D6).
+pub const NO_FILE: &str = "";
+
+/// The file of a case, from its attributes: `file` if present; else
+/// [`NO_FILE`] for Node's constant `classname` [`NODE_CLASSNAME`]; else
+/// `classname` (vitest's reporter, checked by part 4 of #13). A leading
+/// [`WORKSPACE_PREFIX`] is removed once. The one place that knows the
+/// reporters' layout.
 pub fn case_file(file: Option<String>, classname: Option<String>) -> Option<String> {
-    let raw = file.or(classname)?;
+    let raw = match (file, classname) {
+        (Some(file), _) => file,
+        (None, Some(classname)) if classname == NODE_CLASSNAME => {
+            return Some(String::from(NO_FILE));
+        }
+        (None, classname) => classname?,
+    };
     Some(match raw.strip_prefix(WORKSPACE_PREFIX) {
         Some(rest) => String::from(rest),
         None => raw,
@@ -1267,34 +1286,52 @@ AssertionError: expected 28 to be 29\n\
         );
     }
 
-    /// The shape Node's built-in `junit` reporter writes, as our own text:
-    /// suites nested per `describe`, a `classname` of `test` and the file
-    /// in a `file` attribute with its absolute path. Not checked against
-    /// Node's real output yet (#13, parts 3 and 4).
+    /// The shape Node's built-in `junit` reporter writes, as our own text
+    /// in the layout measured in a pod of the pinned `node:22` image (part
+    /// 3 of #13) and with Node 22.22.2 on a host: suites nested per
+    /// `describe`, tests outside any `describe` directly under the root,
+    /// `classname="test"` and no `file` on every case, so every file is
+    /// [`NO_FILE`]; a skipped case carries `<skipped type="skipped"
+    /// message="true"/>`. A `file` attribute, should a later Node write
+    /// one, still wins.
     #[test]
     fn junit_node_test_shape() {
         let text = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <testsuites>\n\
-\t<testsuite name=\"store\" time=\"0.010\" disabled=\"0\" errors=\"0\" tests=\"2\" failures=\"1\" skipped=\"0\" hostname=\"pod\">\n\
-\t\t<testcase name=\"connects\" time=\"0.004\" classname=\"test\" file=\"/workspace/test/db.test.js\"/>\n\
-\t\t<testcase name=\"reads\" time=\"0.001\" classname=\"test\" file=\"/workspace/test/db.test.js\">\n\
+\t<testcase name=\"top level\" time=\"0.006433\" classname=\"test\"/>\n\
+\t<testsuite name=\"outer\" time=\"0.003066\" disabled=\"0\" errors=\"0\" tests=\"2\" failures=\"1\" skipped=\"0\" hostname=\"pod\">\n\
+\t\t<testsuite name=\"inner group\" time=\"0.001263\" disabled=\"0\" errors=\"0\" tests=\"1\" failures=\"0\" skipped=\"0\" hostname=\"pod\">\n\
+\t\t\t<testcase name=\"deep case\" time=\"0.000793\" classname=\"test\"/>\n\
+\t\t</testsuite>\n\
+\t\t<testcase name=\"reads\" time=\"0.001\" classname=\"test\" failure=\"boom\">\n\
 \t\t\t<failure type=\"testCodeFailure\" message=\"boom\">\n\
 Error: boom\n\
     at TestContext.&lt;anonymous&gt; (/workspace/test/db.test.js:9:11)\n\
 \t\t\t</failure>\n\
 \t\t</testcase>\n\
 \t</testsuite>\n\
-\t<testcase name=\"top level\" time=\"0.001\" classname=\"test\" file=\"/workspace/test/top.test.js\"/>\n\
-\t<!-- tests 3 -->\n\
+\t<testcase name=\"skipped one\" time=\"0.000659\" classname=\"test\">\n\
+\t\t<skipped type=\"skipped\" message=\"true\"/>\n\
+\t</testcase>\n\
+\t<testcase name=\"later\" time=\"0.001\" classname=\"test\" file=\"/workspace/test/later.test.js\"/>\n\
+\t<!-- tests 5 -->\n\
+\t<!-- suites 2 -->\n\
+\t<!-- duration_ms 454.241948 -->\n\
 </testsuites>\n";
-        // Node puts a test outside any `describe` directly under the root.
         assert_eq!(
             read_str(text),
             Ok(vec![
-                tc("test/db.test.js", "connects", CaseOutcome::Passed),
-                tc("test/db.test.js", "reads", CaseOutcome::Failed),
-                tc("test/top.test.js", "top level", CaseOutcome::Passed),
+                tc(NO_FILE, "top level", CaseOutcome::Passed),
+                tc(NO_FILE, "deep case", CaseOutcome::Passed),
+                tc(NO_FILE, "reads", CaseOutcome::Failed),
+                tc(NO_FILE, "skipped one", CaseOutcome::Skipped),
+                tc("test/later.test.js", "later", CaseOutcome::Passed),
             ])
+        );
+        // Only the exact constant has no file: another classname is one.
+        assert_eq!(
+            read_str("<testsuites><testcase name=\"n\" classname=\"tests\"/></testsuites>"),
+            Ok(vec![tc("tests", "n", CaseOutcome::Passed)])
         );
     }
 

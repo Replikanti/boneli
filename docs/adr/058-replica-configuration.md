@@ -9,7 +9,8 @@ seal, which services to start, how to build the data and how to run the
 tests. This ADR fixes the port the core sees, the file format and its
 rules, the reader for the test reports and the rule that calls a run
 green. The pod adapter that implements the port over the `ImageStore`,
-`Sandbox` and `DataSnapshot` ports is part 3; the first real configuration
+`Sandbox` and `DataSnapshot` ports is part 3 (D9, added by it with what
+its fixture measured in a pod); the first real configuration
 (Cal.diy) and the measured numbers are part 4, which accepts this ADR.
 
 ## Context
@@ -129,7 +130,10 @@ A new adapter crate, `boneli-replica-toml`, on `boneli-app`,
 `boneli-toml` (ADR-011) and `boneli-http`; no external crate,
 so `tools/architecture.toml` and `deny.toml` do not change. It holds the
 loader (`config`), the placeholders (`template`), the JUnit reader
-(`junit`) and the verdict (`verdict`); part 3 adds the pod adapter.
+(`junit`) and the verdict (`verdict`); part 3 adds the pod adapter
+(`pod`, D9) and the strict readers of what it reads back from a pod
+(`readback`), with one more member edge, to `boneli-domain` for `RunId`
+(adapter to domain, which the crate graph allows without a record).
 
 The format is TOML in the subset of ADR-011, `format = 1` first. Every
 key is required unless marked optional, an unknown key is an error, a
@@ -250,7 +254,9 @@ run, before it or with no file named it was left out). That fails
 closed, the test runs and keeps the baseline red on that architecture,
 never green; but it excludes nothing. A Node suite that needs an
 exclusion therefore names no files after its options in `baseline`; if
-part 3's fixture needs both, the placement is revisited there.
+part 3's fixture needs both, the placement is revisited there. It needs
+neither: every test of the fixture passes on the architecture it ran on
+(D9), so the placement stays as decided.
 
 What an author gives up, compared with the tolerated failures of the
 first draft (removed in review, D7 "Why no failure is tolerated"):
@@ -332,18 +338,42 @@ than the five entities or outside XML's characters (`&#0;`, `&#xD800;`,
 name, or with neither `file` nor `classname`; anything after the root but
 whitespace and comments; and the bounds of D8.
 
-**Layout, not verified yet.** Where a case's file comes from is decided in
-one function, `junit::case_file`: the `file` attribute if present, else
-`classname`, with one leading `/workspace/` removed; the name is the
-`name` attribute as written. This is the assumed shape of vitest's `junit`
-reporter and of Node's built-in `junit` reporter, and **neither has been
-checked against real output in a pod**: part 3 runs Node's in the fixture
-pod and part 4 runs vitest on Cal.diy, and each fixes `case_file` from
-what it sees. The small local reports read for D7 point the same way
-for vitest 3.2.7 (`classname` is the test file, relative to the project)
-and against it for Node 22.22.2 (`classname="test"` and no `file`
-attribute), so Node needs a rule of its own in part 3. Until then the single-test check of D7 (exactly the requested file
-and name) turns a wrong assumption into `Selection`, not a false green.
+**Layout.** Where a case's file comes from is decided in one function,
+`junit::case_file`: the `file` attribute if present; else no file (the
+empty string, `junit::NO_FILE`) for the `classname` `test`; else
+`classname`; with one leading `/workspace/` removed. The name is the
+`name` attribute as written. vitest's reporter is still unverified in a
+pod: part 4 runs it on Cal.diy and fixes `case_file` from what it sees
+(the local reports of D7 for vitest 3.2.7 put the test file, relative to
+the project, in `classname`).
+
+Node's built-in reporter was checked in part 3, in a pod of the pinned
+`node:22` image (Node 22.23.5) running the fixture's baseline (D9): every
+case carries `classname="test"` and no `file` attribute, a case outside
+any `describe` stands directly under `<testsuites>`, each `describe` is a
+nested `<testsuite>`, the case's `name` is its own name without its
+describes', a skipped case holds `<skipped type="skipped"
+message="true"/>`, and the run's totals are comments (`<!-- tests 6
+-->`). The same layout came from Node 22.22.2 on a host. So the report
+does not say which file a case came from, and the rule of `case_file`
+above gives none. The single-test check of D7 then takes a case with no
+file as the selected file's only when that file names exactly one path:
+Node reads its file arguments as glob patterns (measured with 22.22.2:
+`t/[x].test.js` ran `t/x.test.js`), so a selected file that holds a glob
+character (`* ? [ ] { } ( ) ! + @`, and `\`, which no `RelativePath`
+holds) could have run other files, and such a report is `Selection`.
+Otherwise the suite's single command named one file and Node ran nothing
+else, so every case came from it; the name must still match exactly. One
+consequence of Node's layout fails closed: a case name with `"` comes
+back escaped twice (`&amp;quot;`), so its single test is `Selection`.
+Node also writes an error's text and its diagnostics into XML comments,
+and escapes every `--` in them as `&#45;&#45;` (checked with Node
+22.23.5, the pinned image's version, and 22.22.2: an error `late -- dash
+--- triple ending-` thrown after its test and a diagnostic with `--` and
+`----` gave valid comments), so such a report stays readable. The
+reader's refusal of `--` in a comment is kept for a reporter that does
+not escape; no runner measured here produces one, so that refusal is an
+untested fail-closed case (`NoReport` under a judged exit).
 
 ### D7. The green rule
 
@@ -425,6 +455,15 @@ shapes, and the contract clause `nonzero-exit-is-never-green` holds an
 adapter to it. This rests on the exit status the runner sets by default;
 a runner flag in a command or an exclusion can change it (D5).
 
+Part 3 ran both Node shapes in a pod (D9), as the fixture's baseline over
+one file with `node --test`, which runs each file in a process of its
+own. A test that throws after its passing subtest gave exit 1 and a
+report with the passing subtest and no failed case: `NoReport`
+("disagree"), as above. An exception after the tests gave exit 1 and,
+unlike the in-process run of the table, a failed case named after the
+file (`hidden/late.test.js`) next to the passing one: not green. Neither
+is green.
+
 ### D8. The numbers
 
 Labels: **derived** follows from a rule or another number; **estimated**
@@ -459,6 +498,160 @@ replica and adjusts what its measurements contradict.
 | Pod processes | ≥ containers + 3 | derived | ADR-050. |
 | Egress port | 443 | derived | #13 STOP 1, decision 3. |
 
+### D9. The pod adapter (part 3)
+
+`ReplicaPods` implements `Replica` over the `ImageStore`, `Sandbox` and
+`DataSnapshot` ports, the way `boneli-data-postgres` is built over
+`Sandbox` (an adapter takes ports, never another adapter). The
+composition root gives it the two ports, a factory that builds one pod's
+data adapter (`DataPlan` in: the data container, the rendered
+`[data] environment`, the maintenance database and the prefix; out: the
+`DataSnapshot` adapter and the shell, environment and limits the replica's
+own SQL runs with, so the two reach the server the same way), the data
+prefix (`[a-z][a-z0-9_]{0,15}`), the shim's path inside the pod, the
+platform and the pod user.
+
+- **The pod user is the root's choice**, not a key of the format: a pod
+  has one user (ADR-007, D1), and PostgreSQL's `initdb` refuses 0, so a
+  replica with a database runs as the database image's user (999 in
+  `postgres:17`). A configuration cannot pick it.
+- **prepare**: the loader's refusals first, then the data prefix rule:
+  `seed_database` must not start with `<prefix>_`, the names of the data
+  adapter's own databases (also in `check`, so the two agree). A
+  configuration with egress needs the broker named `egress`, one without
+  takes none; any other combination is `Config` before any pod. Every
+  image is pulled with the configuration's origin and the root's
+  platform, unchanged (ADR-032). A pull that reports an operator
+  exemption ends the `prepare` with `Prepare` before any pod: ADR-032 S5
+  requires the first use case that pulls an agent's reference to record
+  the exemption, and the `Replica` port has nowhere to return one.
+  Carrying the exemption through the port is a requirement on the issue
+  that first needs exempted images under a replica, #14; until then an
+  exempted image cannot be used in a replica, and nothing runs
+  unrecorded. The `Prepare` pod holds the first container only; each step
+  runs as `<shim> --forward egress=<port> --
+  <program> <args>` (ADR-050) with the step's environment followed by the
+  runner's proxy variables (`HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
+  `http_proxy`, `YARN_HTTPS_PROXY`, `YARN_HTTP_PROXY` =
+  `http://127.0.0.1:<port>`, `NO_PROXY`/`no_proxy` = loopback; the loader
+  refuses a configuration that sets them, D4). A step that does not exit
+  0 is `Prepare` with the end of its output. The discovery is `find .
+  -name <discover> -prune -type d -print0` (the name escaped, so it never
+  acts as a pattern), run once before the first step and once after the
+  last; each output is read strictly (NUL-separated, UTF-8, no line
+  breaks, a `RelativePath` that ends in the name, at most 1,024 entries,
+  D8). Only the directories of the second listing that the first did not
+  hold are sealed: dependency layers are what the steps created, and a
+  directory the workspace already carried (a repository that commits
+  `test/fixtures/node_modules`, for example) stays workspace content,
+  which the sandbox would refuse to seal or to mount over. The found
+  directories are joined with the explicit paths and sorted; nothing to
+  seal and overlapping paths are `Prepare`, and the sandbox's seal caps
+  (ADR-057) bound the rest. The limit of the rule: an install that writes
+  into a directory the repository already carries is not sealed there, so
+  those files are missing in every later pod and the run is red, never
+  green; listing that directory in `paths` does not help either, because
+  it holds tracked files, which the sandbox does not seal or mount over.
+  Every failure destroys the pod.
+- **open**: `Verify` takes no broker (contract), `Prepare` is refused.
+  Every image is pulled again, the way `prepare` pulled it, before the
+  pod is created, and the store must hand out the root filesystems of
+  `prepare` (otherwise `Failed`, and no pod is created; a pull that now
+  reports an exemption likewise). Nothing keeps an image in the store
+  between `prepare` and `open`: other pulls can trim it (ADR-025), and
+  the `ImageStore` port offers `pull` and no lease (`OciImageStore`'s
+  leases are its own, and an adapter cannot depend on another adapter).
+  A pull is what the port has: a warm one makes no request for an
+  operator's reference (ADR-009 D8) and one manifest request for an
+  agent's (ADR-032 S6, which asks the registry again on purpose), an
+  evicted image is fetched again by the digest the configuration pins,
+  and the port's contract gives the same root filesystem for the same
+  reference. Holding a lease would need a port change for no gain the
+  pull does not give; what is left is the moment between this pull and
+  the create, which every caller of the port has, and a create that fails
+  there is `Failed` and the next `open` pulls again. The pod holds every
+  container and the sealed layer, under `[limits.run]`. Services start
+  in order; each health command runs every 500 ms from the start of the
+  first try, each try bounded by 10 s or `health_ms` if shorter, the last
+  at or before `health_ms`; a try that times out is a failed try; with none passing it is
+  `Unhealthy` with the count of tries and the end of the last output.
+  Setup steps run in order and the first failure stops them (`Setup`
+  with the step). The data: `CREATE DATABASE "<seed>"` with the data
+  shell's `psql`, the data steps with `{seed_url}`, `load` of
+  `database:<seed>`, `DROP DATABASE "<seed>" WITH (FORCE)`, then
+  ADR-048's sizing rule before any copy: the snapshot's
+  `pg_database_size`, `pg_size_bytes(max_wal_size)` and
+  `current_setting('data_directory')` from the server in one query (the
+  directory read strictly: absolute, at most 4,095 bytes, `PATH_MAX`
+  less its NUL, no control characters), the free bytes of the file system
+  that holds that directory from `stat -f -- <directory>` (blocks free to
+  a user × block size), and free ≥ `max_live_copies` × size +
+  `max_wal_size`, inclusive, overflow refused. The data directory, not
+  `/tmp`, is measured because the copies and the WAL are written there,
+  and nothing in the format ties it to `/tmp`: a server with its data
+  under `/dev/shm` would pass a check of `/tmp` and fail a later copy
+  with ENOSPC in the middle of a run. Reading the setting needs a role
+  that may read it (a superuser, or a member of `pg_read_all_settings`);
+  without one the read fails and the open is `Data`. Tablespaces and a
+  `pg_wal` moved off the data directory's file system are not measured.
+  Any failure is `Data` and destroys the pod. A snapshot or copy handle that is not a
+  database name is refused before it reaches SQL or a URL.
+- **run_data and test**: a run's copy is made on its first use and kept
+  per `RunId`; one past `max_live_copies` is `Data` before any copy. A
+  single test's selection is checked before any copy. Every suite
+  command runs in the first container after `rm -f -- <junit>` (a failing
+  `rm` stops it), and the report is read with `cat -- <junit>` under an
+  output limit of `report_bytes`: one byte more fails the read, which is
+  `NoReport` under exit 0 or `failure_exit` (D7). A baseline gets this
+  platform's exclusion arguments (D5).
+- **close** removes every copy and always destroys the pod, reporting
+  both failures; **release** refuses while a pod mounts the layer.
+- **What an image must have**: `/bin/rm`, `/bin/cat` and, with
+  `discover`, `/usr/bin/find` in the first container; the data shell,
+  `psql` and `stat` (on the data environment's `PATH`) in the database
+  container, and a data role that may read `data_directory`.
+  Debian-based images such as `node:22` and `postgres:17` have them.
+- Everything read back from a pod (reports, discovery, sizes, output in
+  details) is hostile: bounded by the exec's limit, read by `junit` and
+  `readback`, escaped and cut to its last 4,096 bytes in details.
+
+**Tests.** On fake pods (`src/fake.rs`, unit tests because the health
+wait needs a clock seam that exists only under `cfg(test)`), the adapter
+passes all 17 clauses of `contract::replica`, and the edge cases above
+have a test each: the shim command and proxy variables, no broker
+without egress, a `Verify` pod without one, the origin of every pull,
+setup order, a failed seed, the data prefix, the sizing bound at exactly
+F and one byte under, health at 0, 500, 1,000 and 1,500 ms and none
+after, a report at `report_bytes` and one byte over, the exclusions of
+each platform, discovery output and overlaps. Review run 1 added: an
+exempted image refused at `prepare` with nothing created, `open` after
+the store forgot every image, `open` refusing other root filesystems
+or an exemption, a data directory off `/tmp` measured on its own file
+system, a directory the workspace carried left out of the seal, a
+failed `open` and a failed Prepare-pod destroy leaving no layer behind,
+and a health try capped at 10 s under a longer `health_ms`; each was
+checked by a hand-applied mutant that the test kills.
+
+**Measured in a pod** (part 3, x86_64 dev host, 2026-12-04): the fixture
+project `crates/boneli-acceptance/fixtures/replica-node` (Node's test
+runner, the npm package `ms` 2.1.3 by its lockfile, PostgreSQL 17, a seed
+step; configuration 3,273 B) ran end to end through the real
+`boneli-egress` and the static shim, twice: prepare (`npm ci` through the
+egress, discovery, seal) 0.9 s and 2.3 s, with 1 connection to
+`registry.npmjs.org:443`, 0 refused and 6,750-6,751 B down; open (PostgreSQL's
+`initdb` and start, health, setup, seed, snapshot, sizing) 1.7 s and
+2.7 s; two copies 0.2-0.5 s; the baseline (6 cases: 5 passed, 1 skipped;
+report about 1.3 KB) 0.3-0.8 s; single tests 0.2-0.7 s each; close 0.2-0.5 s.
+The two image pulls before it took 98 s and 165 s, which is Docker
+Hub's, not the adapter's. CI runs the same test on x86_64 and arm64.
+After review run 1 (the second pull at `open`, the discovery listing
+before the steps, the data directory's file system in the sizing rule) a
+third run on the same host passed with the same results: prepare 0.8 s
+(1 connection, 0 refused, 6,751 B), open 1.6 s, copies 0.1 s, baseline
+0.2 s and green, the two hidden shapes not green, pulls 45.3 s and
+27.5 s, 81.8 s in all; the fixture's data directory (its `PGDATA`) is
+`/tmp/pgdata`.
+
 ## Consequences
 
 - The core gains a port and a contract; the format lives in one adapter,
@@ -480,8 +673,10 @@ replica and adjusts what its measurements contradict.
   processing instructions, unknown elements). A test runner whose reporter
   emits those cannot be used until the reader learns them, by a change to
   this ADR.
-- **Negative:** the layout of real reports is unverified until parts 3
-  and 4 (D6); a wrong guess shows as `Selection` on every single test.
+- **Negative:** vitest's report layout is unverified until part 4 (D6);
+  a wrong guess shows as `Selection` on every single test. Node's
+  layout was checked in part 3 and names no file, so a Node single test
+  whose file holds a glob character is `Selection` (D6).
 - **Negative:** the bounds marked estimated or chosen may be wrong for a
   repository nobody read yet; each refusal names the key and the bound.
 - **Negative:** no failure is tolerated, so a flaky test fails the
@@ -498,6 +693,15 @@ replica and adjusts what its measurements contradict.
 - **Negative:** a configuration that lists suites with a shorter suffix
   first must be reordered; one whose suites share a suffix must be split
   differently.
+- **Negative:** an image an operator exemption lets in cannot be used in
+  a replica until #14 carries the exemption through the port (D9).
+- **Negative:** an install that writes into a `discover` directory the
+  repository already carries is not sealed there, and no configuration
+  can seal it, so such a repository's runs are red, never green (D9).
+- **Negative:** every `open` pulls its images again: warm that is no
+  request for an operator's configuration and one manifest request per
+  image for an agent's (ADR-032 S6), and an image trimmed since `prepare`
+  is fetched again, which costs the registry's time (D9).
 
 ## Alternatives considered
 
@@ -544,13 +748,17 @@ both legs, and:
 
 1. part 3's fixture (Node's `junit` reporter) and part 4's Cal.diy run
    (vitest's `junit` reporter) confirm or correct `junit::case_file` (D6);
+   *part 3*: Node's corrected it: no `file` and `classname="test"`, a
+   rule of its own in `case_file` and in the single-test check (D6);
 2. part 3's fixture runs Node's two measured shapes of D7 (a test that
    throws after its passing subtest, an exception after the tests) in a
    pod, and neither is green; part 4 runs the Cal.diy baseline on x86_64
    and arm64, and every exclusion its configuration carries names the
    runs that showed the test cannot pass on that architecture (none if
-   none fails);
+   none fails); *part 3*: both Node shapes ran in a pod, the first
+   `NoReport` ("disagree"), the second not green with a failed case (D7);
 3. the numbers of D8 that the runs measure (egress hosts, configuration
    size, cases, report size, command times and outputs) are entered with
    their measured values, and a bound the measurement contradicts is
-   changed here first.
+   changed here first; *part 3*: the fixture's values are in D9 and
+   contradict no bound of D8.

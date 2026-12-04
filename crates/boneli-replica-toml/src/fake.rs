@@ -1,0 +1,707 @@
+//! A scripted pod for the pod adapter's tests (#13, part 3): the `Sandbox`
+//! port as a model that runs a handful of fake programs, an image store
+//! that records its pulls, a data adapter that names its databases as
+//! `boneli-data-postgres` does, and a clock the health wait sleeps on.
+//!
+//! The fake programs act by their arguments, so a configuration says what
+//! each command does:
+//!
+//! - `/fake/runner`: a test runner. `--exit=<n>` is its exit code;
+//!   `--pass=<n>`, `--fail=<n>`, `--skip=<n>` the cases of a baseline
+//!   report in `--file=<f>` (default `a.test.js`); `--report=<path>`
+//!   writes the report there (none without it); `--bytes=<n>` pads the
+//!   report to exactly that size. `--single <file> <pattern>` writes one
+//!   case of that file and the pattern's name, with `--outcome=` `pass`,
+//!   `fail` or `skip`; the name `absent` writes no case.
+//! - `/fake/step`: exits with `--exit=<n>` and says so on stderr.
+//! - `/fake/health`: fails until the pod's health tries pass
+//!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
+//! - `/fake/postgres`: a service; it is only started.
+//! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`]). `find`
+//!   prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod
+//!   and [`Knobs::discovery`] after.
+//!
+//! The image store keeps the root filesystems it handed out until a test
+//! makes it forget them, and the sandbox, given the store, refuses to
+//! create a pod on a root filesystem the store does not hold.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use boneli_app::{
+    CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
+    ImageError, ImageExemption, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled, Refusals,
+    RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+    SnapshotId, SnapshotSource, TestCase,
+};
+use boneli_domain::RunId;
+
+use crate::junit::write_vitest_shape;
+use crate::pod::{CAT, FIND, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
+use crate::template::name_from_pattern;
+
+/// The shim's path in the fake pods.
+pub(crate) const SHIM: &str = "/run/boneli/shim";
+
+/// The shell of the fake data adapter.
+pub(crate) const SHELL: &str = "/bin/sh";
+
+/// A clock that moves only when the adapter sleeps.
+#[derive(Debug, Default)]
+pub(crate) struct FakeTimer {
+    now: Mutex<u64>,
+}
+
+impl FakeTimer {
+    pub(crate) fn now(&self) -> u64 {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Timer for Arc<FakeTimer> {
+    fn now_ms(&self) -> u64 {
+        FakeTimer::now(self)
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.saturating_add(ms);
+    }
+}
+
+/// One call the fake sandbox saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    Create(SandboxSpec),
+    Exec {
+        pod: String,
+        command: Command,
+        limits: Limits,
+    },
+    Start {
+        pod: String,
+        command: Command,
+    },
+    Seal {
+        pod: String,
+        paths: Vec<RelativePath>,
+    },
+    Release(String),
+    Destroy(String),
+}
+
+#[derive(Debug)]
+struct FakePod {
+    spec: SandboxSpec,
+    files: BTreeMap<String, Vec<u8>>,
+    health_tries: u64,
+    /// A `/fake/step` ran in the pod.
+    stepped: bool,
+}
+
+/// What the fake sandbox does, set by a test.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Knobs {
+    /// What `find` prints after a `/fake/step` ran in the pod.
+    pub(crate) discovery: Vec<u8>,
+    /// What `find` prints before any `/fake/step` ran in the pod: what
+    /// the workspace carries.
+    pub(crate) discovery_before: Vec<u8>,
+    /// Health tries that fail before one passes.
+    pub(crate) health_ok_after: u64,
+    /// A failed health try times out rather than exiting 1.
+    pub(crate) health_times_out: bool,
+    /// What the size query prints.
+    pub(crate) sizes: Vec<u8>,
+    /// What `stat -f` prints.
+    pub(crate) stat: Vec<u8>,
+    /// What `stat -f` prints for one path, in place of `stat`.
+    pub(crate) stat_at: Vec<(String, Vec<u8>)>,
+    /// `create` fails.
+    pub(crate) create_fails: bool,
+    /// `destroy` fails (and still removes the pod).
+    pub(crate) destroy_fails: bool,
+    /// `seal` fails with this detail.
+    pub(crate) seal_fails: Option<String>,
+    /// `rm` exits 1.
+    pub(crate) rm_fails: bool,
+    /// `CREATE DATABASE` exits 1.
+    pub(crate) create_database_fails: bool,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    next: u64,
+    creates: u64,
+    pods: BTreeMap<String, FakePod>,
+    layers: BTreeSet<String>,
+    calls: Vec<Call>,
+    /// The fake clock's time at each health try.
+    health_times: Vec<u64>,
+    knobs: Knobs,
+}
+
+/// The `Sandbox` port as a scripted model.
+#[derive(Debug, Default)]
+pub(crate) struct FakeSandbox {
+    inner: Mutex<Inner>,
+    clock: Option<Arc<FakeTimer>>,
+    images: Option<Arc<FakeImages>>,
+}
+
+/// A stdout of 600 MB free, and a snapshot of 7.5 MB with a
+/// `max_wal_size` of 128 MiB in the data directory `/tmp/pgdata`.
+pub(crate) const ROOMY_STAT: &[u8] = b"153600 4096\n";
+pub(crate) const SMALL_SIZES: &[u8] = b"7532403|134217728|/tmp/pgdata\n";
+
+fn result(code: i32, stdout: Vec<u8>, stderr: &str) -> ExecResult {
+    ExecResult {
+        status: ExitStatus::Code(code),
+        stdout,
+        stderr: stderr.as_bytes().to_vec(),
+        refusals: Refusals::none(),
+    }
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().find_map(|a| a.strip_prefix(name))
+}
+
+fn number(args: &[String], name: &str) -> usize {
+    flag(args, name).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    TestCase {
+        file: String::from(file),
+        name: String::from(name),
+        outcome,
+    }
+}
+
+impl FakeSandbox {
+    pub(crate) fn new(knobs: Knobs, clock: Option<Arc<FakeTimer>>) -> FakeSandbox {
+        FakeSandbox {
+            inner: Mutex::new(Inner {
+                knobs,
+                ..Inner::default()
+            }),
+            clock,
+            images: None,
+        }
+    }
+
+    /// A sandbox that creates pods only on root filesystems `images` holds.
+    pub(crate) fn with_images(mut self, images: Arc<FakeImages>) -> FakeSandbox {
+        self.images = Some(images);
+        self
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn creates(&self) -> u64 {
+        self.inner().creates
+    }
+
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        self.inner().calls.clone()
+    }
+
+    pub(crate) fn live_pods(&self) -> usize {
+        self.inner().pods.len()
+    }
+
+    pub(crate) fn live_layers(&self) -> usize {
+        self.inner().layers.len()
+    }
+
+    pub(crate) fn health_times(&self) -> Vec<u64> {
+        self.inner().health_times.clone()
+    }
+
+    pub(crate) fn set(&self, change: impl FnOnce(&mut Knobs)) {
+        change(&mut self.inner().knobs);
+    }
+
+    /// Every exec, as program and arguments.
+    pub(crate) fn execs(&self) -> Vec<Command> {
+        self.calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Exec { command, .. } => Some(command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn runner(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
+        let file = flag(args, "--file=").unwrap_or("a.test.js");
+        let mut cases = Vec::new();
+        if let Some(at) = args.iter().position(|a| a == "--single") {
+            let (Some(test_file), Some(pattern)) = (args.get(at + 1), args.get(at + 2)) else {
+                return result(2, Vec::new(), "--single needs a file and a pattern");
+            };
+            let name = name_from_pattern(pattern).unwrap_or_default();
+            let outcome = match flag(args, "--outcome=") {
+                Some("fail") => CaseOutcome::Failed,
+                Some("skip") => CaseOutcome::Skipped,
+                _ => CaseOutcome::Passed,
+            };
+            if name != "absent" {
+                cases.push(case(test_file, &name, outcome));
+            }
+        } else {
+            for k in 0..number(args, "--pass=") {
+                cases.push(case(file, &format!("passes {k}"), CaseOutcome::Passed));
+            }
+            for k in 0..number(args, "--fail=") {
+                cases.push(case(file, &format!("fails {k}"), CaseOutcome::Failed));
+            }
+            for k in 0..number(args, "--skip=") {
+                cases.push(case(file, &format!("skips {k}"), CaseOutcome::Skipped));
+            }
+        }
+        if let Some(path) = flag(args, "--report=") {
+            let mut report = write_vitest_shape(&cases).into_bytes();
+            let bytes = number(args, "--bytes=");
+            if bytes > 0 {
+                // Pad with whitespace after the root, which the reader
+                // takes.
+                report.resize(bytes, b' ');
+            }
+            pod.files.insert(String::from(path), report);
+        }
+        result(code, Vec::new(), "")
+    }
+
+    fn run(
+        &self,
+        inner: &mut Inner,
+        id: &str,
+        program: &str,
+        args: &[String],
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        if program == SHIM {
+            let Some(at) = args.iter().position(|a| a == "--") else {
+                return Ok(result(125, Vec::new(), "shim: no --"));
+            };
+            let Some(inner_program) = args.get(at + 1) else {
+                return Ok(result(125, Vec::new(), "shim: no program"));
+            };
+            let rest = args.get(at + 2..).unwrap_or_default().to_vec();
+            return self.run(inner, id, &inner_program.clone(), &rest, limits);
+        }
+        let knobs = inner.knobs.clone();
+        let health_times = &mut inner.health_times;
+        let Some(pod) = inner.pods.get_mut(id) else {
+            return Err(SandboxError::UnknownSandbox);
+        };
+        let out = match program {
+            RM => {
+                if knobs.rm_fails {
+                    return Ok(result(1, Vec::new(), "rm: cannot remove: Is a directory"));
+                }
+                if let Some(path) = args.last() {
+                    pod.files.remove(path);
+                }
+                result(0, Vec::new(), "")
+            }
+            CAT => match args.last().and_then(|p| pod.files.get(p)) {
+                Some(bytes) => {
+                    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limits.output_bytes {
+                        return Err(SandboxError::Failed {
+                            detail: String::from("the output passed its limit"),
+                        });
+                    }
+                    result(0, bytes.clone(), "")
+                }
+                None => result(1, Vec::new(), "cat: No such file or directory"),
+            },
+            FIND if pod.stepped => result(0, knobs.discovery.clone(), ""),
+            FIND => result(0, knobs.discovery_before.clone(), ""),
+            SHELL if args.first().map(String::as_str) == Some("-c") => {
+                let script = args.get(1).map(String::as_str).unwrap_or_default();
+                if script == PSQL_SCRIPT {
+                    let sql = args.get(4).map(String::as_str).unwrap_or_default();
+                    if sql.starts_with("CREATE DATABASE") {
+                        if knobs.create_database_fails {
+                            result(1, Vec::new(), "ERROR: permission denied to create database")
+                        } else {
+                            result(0, Vec::new(), "")
+                        }
+                    } else if sql.starts_with("DROP DATABASE") {
+                        result(0, Vec::new(), "")
+                    } else if sql.starts_with("SELECT pg_database_size") {
+                        result(0, knobs.sizes.clone(), "")
+                    } else {
+                        result(3, Vec::new(), "unknown SQL")
+                    }
+                } else if script == STAT_SCRIPT {
+                    let at = args.get(3).map(String::as_str);
+                    let stat = knobs
+                        .stat_at
+                        .iter()
+                        .find(|(path, _)| Some(path.as_str()) == at)
+                        .map_or(&knobs.stat, |(_, stat)| stat);
+                    result(0, stat.clone(), "")
+                } else {
+                    result(2, Vec::new(), "unknown script")
+                }
+            }
+            "/fake/runner" => Self::runner(pod, args),
+            "/fake/step" => {
+                pod.stepped = true;
+                let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
+                result(code, Vec::new(), &format!("step said {code}\n"))
+            }
+            "/fake/health" => {
+                if let Some(clock) = &self.clock {
+                    health_times.push(clock.now());
+                }
+                pod.health_tries += 1;
+                if pod.health_tries > knobs.health_ok_after {
+                    result(0, b"accepting connections\n".to_vec(), "")
+                } else if knobs.health_times_out {
+                    ExecResult {
+                        status: ExitStatus::TimedOut,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        refusals: Refusals::none(),
+                    }
+                } else {
+                    result(1, b"no response\n".to_vec(), "")
+                }
+            }
+            _ => result(127, Vec::new(), "not found"),
+        };
+        Ok(out)
+    }
+}
+
+impl Sandbox for FakeSandbox {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        let mut inner = self.inner();
+        inner.calls.push(Call::Create(spec.clone()));
+        inner.creates += 1;
+        if let Err(problem) = spec.check() {
+            return Err(SandboxError::Failed {
+                detail: problem.to_string(),
+            });
+        }
+        if inner.knobs.create_fails {
+            return Err(SandboxError::Failed {
+                detail: String::from("the cgroup could not be created"),
+            });
+        }
+        if let Some(images) = &self.images
+            && let Some(gone) = spec.containers.iter().find(|c| !images.holds(&c.rootfs))
+        {
+            return Err(SandboxError::Failed {
+                detail: format!("unknown root filesystem {}", gone.rootfs.as_str()),
+            });
+        }
+        if let Some(missing) = spec
+            .dependencies
+            .iter()
+            .find(|l| !inner.layers.contains(l.as_str()))
+        {
+            return Err(SandboxError::Failed {
+                detail: format!("unknown layer {}", missing.as_str()),
+            });
+        }
+        inner.next += 1;
+        let id = format!("fake-{}", inner.next);
+        inner.pods.insert(
+            id.clone(),
+            FakePod {
+                spec: spec.clone(),
+                files: BTreeMap::new(),
+                health_tries: 0,
+                stepped: false,
+            },
+        );
+        Ok(SandboxId::new(id))
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let mut inner = self.inner();
+        inner.calls.push(Call::Exec {
+            pod: String::from(id.as_str()),
+            command: command.clone(),
+            limits: *limits,
+        });
+        if let Some(pod) = inner.pods.get(id.as_str())
+            && !pod
+                .spec
+                .containers
+                .iter()
+                .any(|c| c.name == command.container)
+        {
+            return Err(SandboxError::Failed {
+                detail: format!("no container {}", command.container.as_str()),
+            });
+        }
+        let out = self.run(
+            &mut inner,
+            id.as_str(),
+            &command.program,
+            &command.args,
+            limits,
+        )?;
+        for stream in [&out.stdout, &out.stderr] {
+            if u64::try_from(stream.len()).unwrap_or(u64::MAX) > limits.output_bytes {
+                return Err(SandboxError::Failed {
+                    detail: String::from("the output passed its limit"),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        let mut inner = self.inner();
+        inner.calls.push(Call::Start {
+            pod: String::from(id.as_str()),
+            command: command.clone(),
+        });
+        if inner.pods.contains_key(id.as_str()) {
+            Ok(())
+        } else {
+            Err(SandboxError::UnknownSandbox)
+        }
+    }
+
+    fn service_refusals(&self, _id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        Ok(Vec::new())
+    }
+
+    fn copy_out(&self, _id: &SandboxId, _path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        Err(SandboxError::NotFound)
+    }
+
+    fn export(&self, _id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        Err(SandboxError::Failed {
+            detail: String::from("not in the fake"),
+        })
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        let mut inner = self.inner();
+        inner.calls.push(Call::Seal {
+            pod: String::from(id.as_str()),
+            paths: paths.to_vec(),
+        });
+        if let Some(detail) = inner.knobs.seal_fails.clone() {
+            return Err(SandboxError::Failed { detail });
+        }
+        let Some(pod) = inner.pods.get(id.as_str()) else {
+            return Err(SandboxError::UnknownSandbox);
+        };
+        if pod.spec.phase != Phase::Prepare || paths.is_empty() {
+            return Err(SandboxError::Failed {
+                detail: String::from("only a Prepare pod seals, and at least one path"),
+            });
+        }
+        inner.next += 1;
+        let layer = format!("layer-{}", inner.next);
+        inner.layers.insert(layer.clone());
+        Ok(LayerRef::new(layer))
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        let mut inner = self.inner();
+        inner
+            .calls
+            .push(Call::Release(String::from(layer.as_str())));
+        if inner
+            .pods
+            .values()
+            .any(|p| p.spec.dependencies.contains(layer))
+        {
+            return Err(SandboxError::Failed {
+                detail: String::from("a live sandbox mounts the layer"),
+            });
+        }
+        if inner.layers.remove(layer.as_str()) {
+            Ok(())
+        } else {
+            Err(SandboxError::Failed {
+                detail: String::from("unknown layer"),
+            })
+        }
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        let mut inner = self.inner();
+        inner.calls.push(Call::Destroy(String::from(id.as_str())));
+        if inner.pods.remove(id.as_str()).is_none() {
+            return Err(SandboxError::UnknownSandbox);
+        }
+        if inner.knobs.destroy_fails {
+            return Err(SandboxError::Failed {
+                detail: String::from("the cgroup did not empty"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An image store that records every pull and keeps the root
+/// filesystems it handed out until a test makes it forget them.
+#[derive(Debug, Default)]
+pub(crate) struct FakeImages {
+    inner: Mutex<ImagesInner>,
+    fails: bool,
+}
+
+#[derive(Debug, Default)]
+struct ImagesInner {
+    pulls: Vec<ImageRef>,
+    /// The root filesystems the store holds.
+    held: BTreeSet<String>,
+    /// Repositories an operator exemption lets in.
+    exempt: BTreeSet<String>,
+    /// Pulls hand out another root filesystem than before.
+    moved: bool,
+}
+
+impl FakeImages {
+    pub(crate) fn failing() -> FakeImages {
+        FakeImages {
+            inner: Mutex::new(ImagesInner::default()),
+            fails: true,
+        }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, ImagesInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn pulls(&self) -> Vec<ImageRef> {
+        self.inner().pulls.clone()
+    }
+
+    /// Whether the store holds the root filesystem.
+    pub(crate) fn holds(&self, rootfs: &RootfsRef) -> bool {
+        self.inner().held.contains(rootfs.as_str())
+    }
+
+    /// Evicts every root filesystem, as a trim does.
+    pub(crate) fn forget_all(&self) {
+        self.inner().held.clear();
+    }
+
+    /// From now on a pull of the same reference hands out another root
+    /// filesystem.
+    pub(crate) fn move_images(&self) {
+        self.inner().moved = true;
+    }
+
+    /// From now on the repository `name` is let in by an exemption.
+    pub(crate) fn exempt(&self, name: &str) {
+        self.inner().exempt.insert(String::from(name));
+    }
+}
+
+impl ImageStore for FakeImages {
+    fn pull(&self, image: &ImageRef) -> Result<Pulled, ImageError> {
+        let mut inner = self.inner();
+        inner.pulls.push(image.clone());
+        if self.fails {
+            return Err(ImageError::NotFound);
+        }
+        let rootfs = if inner.moved {
+            format!("rootfs:{}:moved", image.name)
+        } else {
+            format!("rootfs:{}", image.name)
+        };
+        inner.held.insert(rootfs.clone());
+        let exemption = inner.exempt.contains(&image.name).then(|| ImageExemption {
+            registry: String::from("docker.io"),
+            scope: String::from("library/"),
+        });
+        Ok(Pulled {
+            rootfs: RootfsRef::new(rootfs),
+            exemption,
+        })
+    }
+}
+
+/// What the fake data adapters of one test share.
+#[derive(Debug, Default)]
+pub(crate) struct DataLog {
+    pub(crate) loads: Vec<(SandboxId, String)>,
+    pub(crate) copies: Vec<(String, RunId)>,
+    pub(crate) removed: Vec<String>,
+    pub(crate) next: u64,
+    pub(crate) load_fails: bool,
+    pub(crate) remove_fails: bool,
+    pub(crate) copy_name: Option<String>,
+    pub(crate) snapshot_name: Option<String>,
+}
+
+/// A data adapter that names its snapshot `<prefix>_s<n>` and its copies
+/// `<prefix>_c<n>`, as `boneli-data-postgres` does.
+#[derive(Debug)]
+pub(crate) struct FakeData {
+    pub(crate) prefix: String,
+    pub(crate) log: Arc<Mutex<DataLog>>,
+}
+
+impl FakeData {
+    fn log(&self) -> std::sync::MutexGuard<'_, DataLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl DataSnapshot for FakeData {
+    fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
+        let mut log = self.log();
+        log.loads
+            .push((sandbox.clone(), String::from(source.as_str())));
+        if log.load_fails {
+            return Err(DataError::Failed {
+                detail: String::from("restore failed"),
+            });
+        }
+        log.next += 1;
+        let name = log
+            .snapshot_name
+            .clone()
+            .unwrap_or_else(|| format!("{}_s{}", self.prefix, log.next));
+        Ok(SnapshotId::new(name))
+    }
+
+    fn copy(&self, snapshot: &SnapshotId, run: &RunId) -> Result<DatabaseCopy, DataError> {
+        let mut log = self.log();
+        log.next += 1;
+        let name = log
+            .copy_name
+            .clone()
+            .unwrap_or_else(|| format!("{}_c{}", self.prefix, log.next));
+        log.copies
+            .push((String::from(snapshot.as_str()), run.clone()));
+        Ok(DatabaseCopy::new(name))
+    }
+
+    fn remove_copy(&self, copy: &DatabaseCopy) -> Result<(), DataError> {
+        let mut log = self.log();
+        log.removed.push(String::from(copy.as_str()));
+        if log.remove_fails {
+            return Err(DataError::Failed {
+                detail: String::from("the copy is in use"),
+            });
+        }
+        Ok(())
+    }
+}

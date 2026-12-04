@@ -11,14 +11,18 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the application and two support crates, all members
-# (ADR-058). No external edge: tools/architecture.toml and deny.toml stay
-# as they are.
+# Adapter crate: the domain, the application and two support crates, all
+# members (ADR-058). No external edge: tools/architecture.toml and deny.toml
+# stay as they are.
 [dependencies]
-# The `Replica` port's types (`ReplicaConfig`, `ReplicaError`, `TestCase`,
-# `TestReport`), `PodLimits::check`, `Limits`, `ContainerName`,
-# `RelativePath` and `overlapping_paths`, so the loader and the sandbox
-# cannot disagree on a pod, a name or a path.
+# `RunId`, which `Replica::run_data` and `test` take and the pod adapter
+# keys a run's data copy by; it never turns it into a name (ADR-048, D5).
+boneli-domain.workspace = true
+# The `Replica` port this crate adapts and its types, the `ImageStore`,
+# `Sandbox` and `DataSnapshot` ports the pod adapter runs on (ADR-058, D9),
+# and `PodLimits::check`, `Limits`, `ContainerName`, `RelativePath` and
+# `overlapping_paths`, so the loader and the sandbox cannot disagree on a
+# pod, a name or a path.
 boneli-app.workspace = true
 # The strict TOML subset parser of ADR-011, with limits for untrusted
 # input: the configuration may come from an agent (#14).

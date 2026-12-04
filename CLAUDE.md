@@ -489,21 +489,32 @@ no request outside a tool result, and a session the fake drives to the
 context window ends without compaction, so no file is re-read outside a
 tool result; T7, T8 and T9 also run on a strict arm of the fake that
 refuses `system`-role messages);
-`--skip real_claude` leaves them out of a run without the binary. It
-needs the network and a
+`--skip real_claude` leaves them out of a run without the binary. Its
+`replica::node_fixture_end_to_end`
+runs the pod adapter of `boneli-replica-toml` on the fixture project
+`fixtures/replica-node` (ADR-058, D9): `npm ci` of one package through
+the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
+--release --locked -p boneli-egress`; it fails, naming the variable, when
+it is unset) and the static shim, then an offline `Verify` pod with
+PostgreSQL, a database copy per run and Node's `junit` reporter; it
+prints every step's wall time, the egress records and the pod's Node
+version. It needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
-`crates/boneli-data-postgres/**` or `crates/boneli-agent-claude-code/**`,
-so a change to either adapter needs no run by hand; run it by hand
+`crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or
+`crates/boneli-replica-toml/**`, so a change to these adapters needs no
+run by hand; run it by hand
 before a change to the sandbox adapter or to the image store's leases
 merges.
 
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+cargo build --release --locked -p boneli-egress
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
   BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 ```
 

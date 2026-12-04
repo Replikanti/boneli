@@ -13,8 +13,9 @@ workspace = true
 
 # Test-only composition root (ADR-014, D12): nothing depends on it, and it
 # is the one place that wires boneli-git-cli and boneli-forge-github
-# together, boneli-oci with boneli-sandbox-linux (ADR-042), and
-# boneli-data-postgres with both (ADR-048). The edges
+# together, boneli-oci with boneli-sandbox-linux (ADR-042),
+# boneli-data-postgres with both (ADR-048), and boneli-replica-toml with
+# all three (ADR-058). The edges
 # are regular dependencies, not dev-dependencies, so the architecture check
 # sees them and holds the crate to the root rules.
 [dependencies]
@@ -44,6 +45,10 @@ boneli-data-postgres.workspace = true
 # The Claude Code agent adapter in such pods, with a fake `claude` sealed
 # as its binary layer (ADR-053, D6). An adapter, no new external edge.
 boneli-agent-claude-code.workspace = true
+# The replica configuration's pod adapter over all three in such pods,
+# with the fixture project under `fixtures/replica-node/` (ADR-058, D9).
+# An adapter, no new external edge.
+boneli-replica-toml.workspace = true
 # The delegated cgroup parent of the pod (ADR-007, D8) and the empty
 # workspace's magic line (ADR-010, D2). Support crates.
 boneli-sys.workspace = true
