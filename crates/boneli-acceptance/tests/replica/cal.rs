@@ -689,6 +689,13 @@ pub(super) fn cal_diy() {
             println!("replica acceptance: report of {of}: {} B", s.stdout);
         }
     }
+    for (environment, glob) in &exclusions {
+        let alone = timed(&format!("the excluded {glob} on its own"), || {
+            excluded_alone(&pods, &pod, environment, glob)
+        });
+        println!("replica acceptance: the excluded {glob} on its own: {alone}");
+    }
+
     // vitest's junit layout (ADR-058, D6): the file relative to the root
     // in `classname`, no `file` attribute, describe blocks joined by ` > `.
     let xml = exec(
@@ -712,13 +719,6 @@ pub(super) fn cal_diy() {
             .filter(|c| c.outcome == CaseOutcome::Passed)
             .count() as u64;
         assert!(passed >= suite.min_passed, "{}: {passed}", suite.name);
-    }
-
-    for (environment, glob) in &exclusions {
-        let alone = timed(&format!("the excluded {glob} on its own"), || {
-            excluded_alone(&pods, &pod, environment, glob)
-        });
-        println!("replica acceptance: the excluded {glob} on its own: {alone}");
     }
 
     // Data per run: a row r1 writes is absent from r2's copy, which is
