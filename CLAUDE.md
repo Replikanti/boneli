@@ -470,7 +470,18 @@ Its `agent::` tests run `boneli-agent-claude-code` in
 credential. They need `BONELI_SHIM_BINARY` (as the shim's host tests;
 they fail, naming it, when it is unset), and `binary_layer_prepare_cost`
 needs more than 6 GB of available memory and prints what sealing a
-binary of the real size costs. It needs the network and a
+binary of the real size costs. Its `agent::real` tests run the
+pinned Claude Code binary, named by `BONELI_CLAUDE_CODE_BINARY` (the
+file from `Pin::url`, checked against the pin when it is sealed; they
+fail, naming the variable, when it is unset), in such pods with no
+model call: claude talks to a fake Messages API the test serves on the
+broker socket, with a synthetic token, and each test prints every
+request it saw. They show the read-only configuration of ADR-053 D5
+(the layer refuses every write from an exec and a service, a whole
+scripted session runs on it, planted instruction sources take no
+effect, messages sent to its cross-session socket reach no request);
+`--skip real_claude` leaves them out of a run without the binary. It
+needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**` or `crates/boneli-agent-claude-code/**`,
@@ -483,6 +494,7 @@ cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 ```
 

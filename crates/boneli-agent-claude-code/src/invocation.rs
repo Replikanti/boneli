@@ -1,20 +1,24 @@
-//! The commands a job runs in its pod: the writers that put the four
-//! input files under `/tmp/boneli`, before any service starts, and the
-//! claude exec under the shim (ADR-053, D2 to D5).
+//! The commands a job runs in its pod: the writers that put the two input
+//! files under `/tmp/boneli`, before any service starts, and the claude
+//! exec under the shim (ADR-053, D2 to D5).
 //!
-//! Argv carries the playbook's task, constant flags and the constant JSON
-//! schemas, nothing else: the ticket, which the reporter controls, and the
-//! system text go into files, and the token goes into the claude exec's
-//! environment only. A file is written by `/bin/sh` from one environment
-//! variable `C` per chunk, because argv is world-readable in
+//! Argv carries the playbook's task and system text, constant flags and
+//! the constant JSON schemas, nothing else: the ticket, which the reporter
+//! controls, goes into the request file, and the token goes into the
+//! claude exec's environment only. A file is written by `/bin/sh` from one
+//! environment variable `C` per chunk, because argv is world-readable in
 //! `/proc/<pid>/cmdline` and the environment only to the same uid.
+//!
+//! Claude Code's configuration directory, its `HOME` and the file
+//! `CLAUDE_ENV_FILE` names lie on the sealed binary layer
+//! ([`crate::binary_tree`]), read-only in the pod (ADR-053, D5).
 //!
 //! The base environment is split ([`split_base_environment`]): the claude
 //! process gets the adapter's own names and `PATH` under the `PATH` rule;
 //! every other entry is a workload variable, written to
-//! [`WORKLOAD_ENV_PATH`], which Claude Code runs before each Bash command
-//! in that command's shell (`CLAUDE_ENV_FILE`), so it never enters the
-//! claude process (ADR-053, D5).
+//! [`WORKLOAD_ENV_PATH`], which the constant [`ENV_INDIRECTION`] sources
+//! before each Bash command in that command's shell (`CLAUDE_ENV_FILE`),
+//! so it never enters the claude process (ADR-053, D5).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,27 +29,48 @@ use boneli_domain::values::is_blank;
 use crate::credential::{Access, CREDENTIAL_MARKER, Redactor, TOKEN_VARIABLE, access_environment};
 use crate::output::{ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
 
-/// The playbook's system text, passed with `--append-system-prompt-file`.
-pub const SYSTEM_PATH: &str = "/tmp/boneli/system.md";
 /// The job's request, `request_json` (`crate::request`).
 pub const REQUEST_PATH: &str = "/tmp/boneli/request.json";
-/// Claude Code's `HOME`.
-pub const HOME_DIR: &str = "/tmp/boneli/home";
-/// Claude Code's `CLAUDE_CONFIG_DIR`, which holds the user settings file.
-pub const CONFIG_DIR: &str = "/tmp/boneli/config";
-/// The user settings file, [`USER_SETTINGS_JSON`].
-pub const SETTINGS_PATH: &str = "/tmp/boneli/config/settings.json";
-/// The workload variables, [`workload_env_file`]: `CLAUDE_ENV_FILE` of the
-/// claude exec. On the pod's `/tmp` tmpfs, outside the workspace, so it is
-/// never exported or diffed.
+/// Claude Code's own `HOME`: a directory of the sealed binary layer,
+/// read-only in the pod, holding only an empty anchor file.
+pub const HOME_DIR: &str = "/workspace/.boneli-claude-code/home";
+/// Claude Code's `CLAUDE_CONFIG_DIR`, on the sealed binary layer: the
+/// user settings file [`USER_SETTINGS_JSON`] and `.claude.json`
+/// ([`CLAUDE_JSON`]), read-only in the pod.
+pub const CONFIG_DIR: &str = "/workspace/.boneli-claude-code/config";
+/// The file `CLAUDE_ENV_FILE` names, on the sealed binary layer:
+/// [`ENV_INDIRECTION`]. Claude Code reads it in its own process (ADR-053,
+/// D5), so it is a constant nothing in the pod can write.
+pub const ENV_INDIRECTION_PATH: &str = "/workspace/.boneli-claude-code/workload-env.sh";
+/// The two lines of shell [`ENV_INDIRECTION_PATH`] holds after its comment.
+/// The first unsets the token in the shell of each Bash command, so the
+/// command and what it starts do not inherit it (claude's own environment
+/// keeps it, readable by the same uid through `/proc`: D3). The second
+/// sources [`WORKLOAD_ENV_PATH`] in that shell, and
+/// a missing or unreadable file ends that command with 125 rather than
+/// running it without the workload. Claude Code joins the file to the
+/// command with a newline, so a failed `.` alone would not stop it.
+pub const ENV_INDIRECTION: &str = "# boneli workload environment\nunset CLAUDE_CODE_OAUTH_TOKEN\n. /tmp/boneli/workload.env || exit 125\n";
+/// The `.claude.json` of the configuration directory: an empty object, so
+/// claude finds the file and does not try to create it.
+pub const CLAUDE_JSON: &str = "{}";
+/// The `HOME` of the commands the agent runs, set by the workload file's
+/// first line: on the pod's `/tmp`, writable, so the caches of `npm`,
+/// `pip` and `git` work. Claude's own `HOME` is [`HOME_DIR`].
+pub const COMMANDS_HOME: &str = "/tmp/boneli/home";
+/// The workload variables, [`workload_env_file`], sourced through
+/// [`ENV_INDIRECTION`]. On the pod's `/tmp` tmpfs, outside the workspace,
+/// so it is never exported or diffed; only the shell of the agent's
+/// commands reads it.
 pub const WORKLOAD_ENV_PATH: &str = "/tmp/boneli/workload.env";
 /// The shell Claude Code's Bash tool runs commands in, `CLAUDE_CODE_SHELL`:
 /// bash, so zsh's start files never run. Where the image has no working
 /// `/bin/bash`, Claude Code falls back to its own detection.
 pub const WORKLOAD_SHELL: &str = "/bin/bash";
-/// The first line of [`WORKLOAD_ENV_PATH`], so the file exists and is not
-/// empty also without a workload variable.
-pub const WORKLOAD_HEADER: &str = "# boneli workload environment\n";
+/// The first line of [`WORKLOAD_ENV_PATH`]: the commands' `HOME`,
+/// [`COMMANDS_HOME`]. `HOME` is an owned name, so no workload entry can
+/// set it, and the file is never empty.
+pub const WORKLOAD_HEADER: &str = "export HOME='/tmp/boneli/home'\n";
 
 /// The pod locations the workload can write (ADR-050, D5; ADR-042, D4):
 /// no `PATH` entry of the claude process may lie at or beneath one, or a
@@ -58,12 +83,16 @@ pub const WRITABLE_MOUNTS: [&str; 4] = ["/workspace", "/tmp", "/dev/shm", "/dev"
 /// `/workspace`, `/proc/<pid>/root/tmp` is `/tmp`.
 pub const KERNEL_MOUNTS: [&str; 2] = ["/proc", "/sys"];
 
-/// The user settings file, constant: it sets the built-in `AGENTS.md`
+/// The user settings file, constant. `crossSessionInbound` `refuse`: the
+/// pinned build listens on a Unix socket under `/tmp` for messages from
+/// other sessions, unauthenticated, and any process of the pod's uid can
+/// reach it; refused, no message sent there reaches the model (ADR-053,
+/// D5, "Shut in part 3"). The plugin option sets the built-in `AGENTS.md`
 /// reader to read `CLAUDE.md` files only, which
-/// `CLAUDE_CODE_DISABLE_CLAUDE_MDS` turns off in turn. That plugin option
-/// is read only from user, `--settings` or managed settings, never from a
-/// project's (ADR-053, D5).
-pub const USER_SETTINGS_JSON: &str = r#"{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}"#;
+/// `CLAUDE_CODE_DISABLE_CLAUDE_MDS` turns off in turn; it is read only
+/// from user, `--settings` or managed settings, never from a project's
+/// (ADR-053, D5).
+pub const USER_SETTINGS_JSON: &str = r#"{"crossSessionInbound":"refuse","pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}"#;
 
 /// The broker the shim forwards the proxy port to: the egress proxy,
 /// `boneli-egress --allow api.anthropic.com:443` (ADR-006; ADR-050, D6).
@@ -84,8 +113,10 @@ pub const MIN_PROXY_PORT: u16 = 61_000;
 /// character boundary, so it may be up to 3 bytes shorter.
 pub const MAX_CHUNK_BYTES: usize = 131_069;
 
-/// The longest task, in bytes: it is one argv string, and with its NUL it
-/// must fit `MAX_ARG_STRLEN`, 131,072.
+/// The longest task, and the longest system text, in bytes: each is one
+/// argv string, and with its NUL it must fit `MAX_ARG_STRLEN`, 131,072. A
+/// format rule, not a measured size: no private playbook exists yet to
+/// measure against.
 pub const MAX_TASK_BYTES: usize = 131_071;
 
 /// The longest base environment entry, `NAME=value`, in bytes: with its
@@ -122,15 +153,17 @@ pub fn workload_entry_cost(name: &str, value: &str) -> usize {
 /// directories only.
 pub const WRITER_PATH: &str = "/usr/bin:/bin";
 
-/// The job's first writer: makes `/tmp/boneli` and its two directories
-/// with a plain `mkdir`, which fails when anything exists at
-/// `/tmp/boneli`, so a directory it made is the writer's own, mode 0700;
-/// then creates the file named by `$1` under `set -C` (noclobber), mode
-/// 0600, holding `$C`. Nothing in the script comes from the text or the
-/// path. The writers alone do not keep every planted path out (see
-/// [`WRITER_CREATE`]); the guarantee is the order: no process of the
-/// pod's uid runs before or between them (ADR-053, D2).
-const WRITER_FIRST: &str = r#"set -eC; umask 077; mkdir /tmp/boneli /tmp/boneli/home /tmp/boneli/config; printf %s "$C" > "$1""#;
+/// The job's first writer: makes `/tmp/boneli` and the commands' `HOME`
+/// in it ([`COMMANDS_HOME`]) with a plain `mkdir`, which fails when
+/// anything exists at `/tmp/boneli`, a symlink included, so a directory it
+/// made is the writer's own, mode 0700; then creates the file named by
+/// `$1` under `set -C` (noclobber), mode 0600, holding `$C`. Nothing in
+/// the script comes from the text or the path. The writers alone do not
+/// keep every planted path out (see [`WRITER_CREATE`]); the guarantee is
+/// the order: no process of the pod's uid runs before or between them
+/// (ADR-053, D2).
+const WRITER_FIRST: &str =
+    r#"set -eC; umask 077; mkdir /tmp/boneli /tmp/boneli/home; printf %s "$C" > "$1""#;
 
 /// The first chunk of every other file, under `set -C`: an existing
 /// regular file at `$1` (also through a symlink), a dangling symlink
@@ -222,7 +255,8 @@ pub struct Playbook {
     pub id: String,
     /// Its version, the same form as the id.
     pub version: String,
-    /// The text appended to Claude Code's system prompt, from a file.
+    /// The text appended to Claude Code's system prompt, in argv with
+    /// `--append-system-prompt`.
     pub system: String,
     /// The task, the one prompt in argv.
     pub task: String,
@@ -289,6 +323,18 @@ pub enum PlaybookProblem {
         /// The job.
         job: JobKind,
     },
+    /// A system text over [`MAX_TASK_BYTES`]: it is one argv string too.
+    SystemTooLong {
+        /// The job.
+        job: JobKind,
+        /// Its length in bytes.
+        length: usize,
+    },
+    /// A system text that starts with `-`, which would parse as an option.
+    SystemStartsWithDash {
+        /// The job.
+        job: JobKind,
+    },
     /// A text that holds `[playbook ` or `[credential]`: redaction would
     /// make such a text again from model output after it was replaced.
     HoldsMarker {
@@ -333,6 +379,16 @@ impl fmt::Display for PlaybookProblem {
             PlaybookProblem::TaskStartsWithDash { job } => write!(
                 f,
                 "the {} playbook's task starts with '-' and would parse as an option",
+                job.as_str()
+            ),
+            PlaybookProblem::SystemTooLong { job, length } => write!(
+                f,
+                "the {} playbook's system text is {length} bytes, over {MAX_TASK_BYTES}",
+                job.as_str()
+            ),
+            PlaybookProblem::SystemStartsWithDash { job } => write!(
+                f,
+                "the {} playbook's system text starts with '-' and would parse as an option",
                 job.as_str()
             ),
             PlaybookProblem::HoldsMarker { job, field } => write!(
@@ -404,9 +460,10 @@ impl Playbooks {
 /// marker `[playbook <id> <version>]`; system text and task neither blank
 /// nor holding a NUL, a redaction marker (`[playbook ` or `[credential]`)
 /// or fewer bytes than their own marker, so that redaction never makes a
-/// line longer; the task at most [`MAX_TASK_BYTES`] and not starting with
-/// `-`. A task that starts with a space and then `-` is text, not an
-/// option, and passes.
+/// line longer; the task and the system text, each one argv string, at
+/// most [`MAX_TASK_BYTES`] and not starting with `-`. A text that starts
+/// with a space and then `-`, or with a dash that is not ASCII (U+2010,
+/// U+2212), is text, not an option, and passes.
 pub fn check_playbook(job: JobKind, playbook: &Playbook) -> Result<(), PlaybookProblem> {
     for (field, name) in [
         (PlaybookField::Id, &playbook.id),
@@ -443,6 +500,15 @@ pub fn check_playbook(job: JobKind, playbook: &Playbook) -> Result<(), PlaybookP
     }
     if playbook.task.starts_with('-') {
         return Err(PlaybookProblem::TaskStartsWithDash { job });
+    }
+    if playbook.system.len() > MAX_TASK_BYTES {
+        return Err(PlaybookProblem::SystemTooLong {
+            job,
+            length: playbook.system.len(),
+        });
+    }
+    if playbook.system.starts_with('-') {
+        return Err(PlaybookProblem::SystemStartsWithDash { job });
     }
     let marker = playbook_marker(&playbook.id, &playbook.version).len();
     for (field, text) in [
@@ -919,21 +985,28 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
         ("DISABLE_UPDATES", "1"),
         ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
         ("CLAUDE_CODE_DISABLE_ARTIFACT", "1"),
-        // D5: all state on the pod's /tmp tmpfs.
+        // D5: configuration and HOME on the sealed layer, read-only;
+        // temporary files on the pod's /tmp tmpfs.
         ("HOME", HOME_DIR),
         ("CLAUDE_CONFIG_DIR", CONFIG_DIR),
         ("CLAUDE_CODE_TMPDIR", "/tmp"),
         ("TMPDIR", "/tmp"),
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
         ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
-        // D5: no memory file of the repository is loaded on its own.
+        ("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING", "1"),
+        // D5: no memory file of the repository is loaded on its own, no
+        // workflow runs, no git status snapshot enters the context.
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
-        // D3: the token stays out of Bash's subprocesses.
-        ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"),
-        // D5: the workload variables reach the Bash commands through this
-        // file, run in each command's own shell, never claude's; bash, so
-        // zsh's start files never run.
-        ("CLAUDE_ENV_FILE", WORKLOAD_ENV_PATH),
+        ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
+        ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+        // D3: no CLAUDE_CODE_SUBPROCESS_ENV_SCRUB. The pinned build refuses
+        // to start with it unless bubblewrap is installed, and bubblewrap
+        // would need the namespaces the sandbox refuses (T5).
+        // D5: the workload variables reach the Bash commands through the
+        // constant this names, which sources the workload file in each
+        // command's own shell, never claude's; bash, so zsh's start files
+        // never run.
+        ("CLAUDE_ENV_FILE", ENV_INDIRECTION_PATH),
         ("CLAUDE_CODE_SHELL", WORKLOAD_SHELL),
     ]
     .into_iter()
@@ -1068,22 +1141,27 @@ impl Invocation {
     }
 
     /// The claude exec of `job` under the shim:
-    /// `<shim> --forward egress=<port> -- <claude> -p <task> <flags>`.
+    /// `<shim> --forward egress=<port> -- <claude> -p <task>
+    /// --append-system-prompt <system> <flags>`.
     ///
-    /// The task follows `-p` at once: `--tools` and `--allowedTools` take
-    /// a variadic list, which would swallow a prompt placed after them, so
-    /// they come last. Its environment is `PATH`, the credential and the
-    /// adapter's own names, nothing else of the base environment (ADR-053,
-    /// D5).
+    /// The task follows `-p` at once and the system text follows it:
+    /// `--tools` and `--allowedTools` take a variadic list, which would
+    /// swallow a prompt placed after them, so they come last. Its
+    /// environment is `PATH`, the credential and the adapter's own names,
+    /// nothing else of the base environment (ADR-053, D5).
     pub(crate) fn claude_command(&self, job: JobKind) -> Command {
         let tools = job.tools().as_str();
+        let playbook = self.playbooks.get(job);
         let mut args: Vec<String> = [
             "--forward",
             &format!("{EGRESS_BROKER}={}", self.proxy_port),
             "--",
             &self.claude_path,
             "-p",
-            &self.playbooks.get(job).task,
+            &playbook.task,
+            // D2: the system text in argv, memory only; never a file.
+            "--append-system-prompt",
+            &playbook.system,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -1095,8 +1173,10 @@ impl Invocation {
             "user",
             "--strict-mcp-config",
             "--disable-slash-commands",
-            "--append-system-prompt-file",
-            SYSTEM_PATH,
+            // D5: CLAUDE.md, skills, installed plugins, hooks, MCP servers,
+            // commands, agents, output styles and workflows off in one flag;
+            // the scripted session of T5 ran the same with and without it.
+            "--safe-mode",
             "--model",
             &self.model,
             "--max-turns",
@@ -1126,12 +1206,11 @@ impl Invocation {
         }
     }
 
-    /// The writers of `job`'s four files, in order: the user settings
-    /// file, the system text, the request and the workload variables.
-    pub(crate) fn setup_commands(&self, job: JobKind, request_json: &str) -> Vec<Command> {
+    /// The writers of a job's two files, in order: the request and the
+    /// workload variables. Everything else claude reads is on the sealed
+    /// layer or in argv (ADR-053, D2 and D5).
+    pub(crate) fn setup_commands(&self, request_json: &str) -> Vec<Command> {
         let files = [
-            (SETTINGS_PATH, USER_SETTINGS_JSON),
-            (SYSTEM_PATH, self.playbooks.get(job).system.as_str()),
             (REQUEST_PATH, request_json),
             (WORKLOAD_ENV_PATH, self.workload_file.as_str()),
         ];
@@ -1288,6 +1367,111 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(MAX_TASK_BYTES + 1, 131_072);
+    }
+
+    fn with_system(system: &str) -> Result<Playbooks, PlaybookProblem> {
+        let mut fix = playbook("f");
+        fix.system = system.to_owned();
+        Playbooks::new(playbook("t"), playbook("r"), playbook("c"), fix)
+    }
+
+    #[test]
+    fn system_text_bound_is_inclusive() {
+        assert!(with_system(&"a".repeat(131_071)).is_ok());
+        assert_eq!(
+            with_system(&"a".repeat(131_072)),
+            Err(PlaybookProblem::SystemTooLong {
+                job: JobKind::Fix,
+                length: 131_072
+            })
+        );
+        // Bytes, not characters: a 3-byte character ending at byte
+        // 131,071 passes, one ending at byte 131,072 does not.
+        let mut at = "a".repeat(131_068);
+        at.push('\u{20AC}');
+        assert_eq!(at.len(), 131_071);
+        assert!(with_system(&at).is_ok());
+        let mut over = "a".repeat(131_069);
+        over.push('\u{20AC}');
+        assert_eq!(
+            with_system(&over),
+            Err(PlaybookProblem::SystemTooLong {
+                job: JobKind::Fix,
+                length: 131_072
+            })
+        );
+        // Blank stays blank, whatever the bound.
+        for blank in ["", "   "] {
+            assert_eq!(
+                with_system(blank),
+                Err(PlaybookProblem::Blank {
+                    job: JobKind::Fix,
+                    field: PlaybookField::System
+                })
+            );
+        }
+        let text = PlaybookProblem::SystemTooLong {
+            job: JobKind::Fix,
+            length: 131_072,
+        }
+        .to_string();
+        assert!(text.contains("system text is 131072 bytes"), "{text}");
+    }
+
+    #[test]
+    fn system_text_starting_with_dash_is_refused() {
+        for system in [
+            "-",
+            "--append-system-prompt more text here",
+            "-p some placeholder text",
+        ] {
+            assert_eq!(
+                with_system(system),
+                Err(PlaybookProblem::SystemStartsWithDash { job: JobKind::Fix }),
+                "{system}"
+            );
+        }
+        // Not an ASCII dash, or a space first: text, not an option.
+        for system in [
+            "\u{2010}hyphen first, a placeholder system text",
+            "\u{2212}minus first, a placeholder system text",
+            " -p is text, not an option, a placeholder",
+        ] {
+            assert!(with_system(system).is_ok(), "{system}");
+        }
+    }
+
+    #[test]
+    fn claude_command_passes_the_system_text_after_the_task() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        for job in JobKind::ALL {
+            let command = invocation.claude_command(job);
+            let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            let playbook = set.get(job);
+            assert_eq!(
+                args[4..8],
+                [
+                    "-p",
+                    playbook.task.as_str(),
+                    "--append-system-prompt",
+                    playbook.system.as_str()
+                ]
+            );
+            let tools = args.iter().position(|a| *a == "--tools").expect("--tools");
+            assert!(7 < tools, "{job:?}");
+            // The text is one argument, exactly once, and in no
+            // environment value.
+            assert_eq!(args.iter().filter(|a| **a == playbook.system).count(), 1);
+            assert!(
+                command
+                    .environment
+                    .iter()
+                    .all(|(_, v)| !v.contains(&playbook.system))
+            );
+        }
     }
 
     #[test]
@@ -1926,15 +2110,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn empty_workload_still_writes_the_file() {
-        assert_eq!(workload_env_file(&[]), WORKLOAD_HEADER);
-        assert!(!WORKLOAD_HEADER.trim().is_empty());
+    fn workload_file_sets_the_commands_home_first() {
+        // An empty workload is the HOME line alone, and valid.
+        assert_eq!(workload_env_file(&[]), "export HOME='/tmp/boneli/home'\n");
+        assert_eq!(WORKLOAD_HEADER, format!("export HOME='{COMMANDS_HOME}'\n"));
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let setup = invocation.setup_commands(JobKind::Triage, "{}");
-        assert_eq!(written(&setup, WORKLOAD_ENV_PATH), WORKLOAD_HEADER);
+        let setup = invocation.setup_commands("{}");
+        assert_eq!(
+            written(&setup, WORKLOAD_ENV_PATH),
+            "export HOME='/tmp/boneli/home'\n"
+        );
+        // With entries, the HOME line still comes first and once.
+        let file = workload_env_file(&[pair("LANG", "C"), pair("NODE_ENV", "test")]);
+        assert_eq!(
+            file,
+            "export HOME='/tmp/boneli/home'\nexport LANG='C'\nexport NODE_ENV='test'\n"
+        );
+        assert_eq!(file.matches("HOME=").count(), 1);
+        // The commands' HOME is not claude's, which is on the layer, and
+        // the first writer makes it.
+        assert_ne!(COMMANDS_HOME, HOME_DIR);
+        assert!(WRITER_FIRST.contains("mkdir /tmp/boneli /tmp/boneli/home;"));
+        // HOME is owned: no workload entry can set it a second time.
+        assert_eq!(
+            split(&[pair("PATH", "/bin"), pair("HOME", "/workspace")]),
+            Err(EnvironmentProblem::Owned {
+                name: "HOME".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -1982,7 +2188,7 @@ pub(crate) mod tests {
         let mut env = base();
         env.extend(hostile_values());
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let setup = invocation.setup_commands(JobKind::Fix, "{}");
+        let setup = invocation.setup_commands("{}");
         assert!(!holds_part_of(&written(&setup, WORKLOAD_ENV_PATH), &value));
     }
 
@@ -2015,10 +2221,7 @@ pub(crate) mod tests {
         let set = playbooks();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         let claude = invocation.claude_command(JobKind::Fix);
-        let file = written(
-            &invocation.setup_commands(JobKind::Fix, "{}"),
-            WORKLOAD_ENV_PATH,
-        );
+        let file = written(&invocation.setup_commands("{}"), WORKLOAD_ENV_PATH);
         let read = read_workload_file(&file);
         for name in names {
             assert!(
@@ -2064,55 +2267,99 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claude_environment_names_the_workload_file() {
+    fn claude_environment_names_the_layer() {
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
             let command = invocation.claude_command(job);
-            assert_eq!(
-                variable(&command, "CLAUDE_ENV_FILE"),
-                Some(WORKLOAD_ENV_PATH)
-            );
+            // Configuration, HOME and the env script: all on the sealed
+            // layer, under the binary's own directory.
+            for (name, path) in [
+                ("CLAUDE_CONFIG_DIR", "/workspace/.boneli-claude-code/config"),
+                ("HOME", "/workspace/.boneli-claude-code/home"),
+                (
+                    "CLAUDE_ENV_FILE",
+                    "/workspace/.boneli-claude-code/workload-env.sh",
+                ),
+            ] {
+                assert_eq!(variable(&command, name), Some(path), "{name}");
+            }
             assert_eq!(variable(&command, "CLAUDE_CODE_SHELL"), Some("/bin/bash"));
+            // No name of the claude exec points into /tmp/boneli, which
+            // the pod's uid can write; temporary files go to /tmp.
+            for (name, value) in &command.environment {
+                assert!(!value.contains("/tmp/boneli"), "{name}={value}");
+            }
         }
+        // The indirection unsets the token, then names the workload file,
+        // which stays on /tmp.
+        assert!(ENV_INDIRECTION.contains(&format!(
+            "\nunset {TOKEN_VARIABLE}\n. {WORKLOAD_ENV_PATH} || exit 125\n"
+        )));
         assert!(WORKLOAD_ENV_PATH.starts_with("/tmp/boneli/"));
     }
 
     #[test]
-    fn setup_writes_four_files_in_order() {
+    fn owned_environment_fits_the_reserve() {
+        // Each entry as the kernel counts it: `NAME=value`, its NUL and an
+        // 8-byte pointer, at the longest proxy port (ADR-053, D5).
+        let cost = |entries: &[(String, String)]| -> usize {
+            entries.iter().map(|(n, v)| workload_entry_cost(n, v)).sum()
+        };
+        let owned = cost(&fixed_environment(65_535));
+        // `--safe-mode` sets CLAUDE_CODE_SAFE_MODE=1 in claude's own
+        // environment, which its commands inherit.
+        let with_safe_mode = owned + workload_entry_cost("CLAUDE_CODE_SAFE_MODE", "1");
+        // 904 and 936 with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (43 bytes),
+        // which the pinned build does not start with (D3, T5).
+        assert_eq!((owned, with_safe_mode), (861, 893));
+        assert!(with_safe_mode < 2_048);
+    }
+
+    #[test]
+    fn setup_writes_the_request_then_the_workload() {
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let mut env = base();
         env.push(pair("NODE_ENV", "test"));
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let setup = invocation.setup_commands(JobKind::Triage, "{\"r\":1}");
+        let setup = invocation.setup_commands("{\"r\":1}");
         let order: Vec<&str> = setup
             .iter()
             .map(|c| c.args.last().map(String::as_str).unwrap_or(""))
             .collect();
+        assert_eq!(order, [REQUEST_PATH, WORKLOAD_ENV_PATH]);
         assert_eq!(
             order,
-            [SETTINGS_PATH, SYSTEM_PATH, REQUEST_PATH, WORKLOAD_ENV_PATH]
+            ["/tmp/boneli/request.json", "/tmp/boneli/workload.env"]
         );
         assert_eq!(
             written(&setup, WORKLOAD_ENV_PATH),
             format!("{WORKLOAD_HEADER}export NODE_ENV='test'\n")
         );
-        // A workload file of several chunks follows the others whole.
+        // No playbook text is written anywhere: it is in argv only.
+        for job in JobKind::ALL {
+            for command in &setup {
+                let text = variable(command, "C").expect("C");
+                assert!(!text.contains(&set.get(job).system), "{job:?}");
+                assert!(!text.contains(&set.get(job).task), "{job:?}");
+            }
+        }
+        // A workload file of several chunks follows the request whole.
         let mut env = base();
         env.extend(hostile_values());
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let setup = invocation.setup_commands(JobKind::Fix, "{}");
+        let setup = invocation.setup_commands("{}");
         let first_workload = setup
             .iter()
             .position(|c| c.args.last().map(String::as_str) == Some(WORKLOAD_ENV_PATH))
             .expect("a workload writer");
-        assert_eq!(first_workload, 3);
+        assert_eq!(first_workload, 1);
         let workload_writers = chunks(&workload_env_file(&hostile_values())).len();
         assert!(workload_writers >= 2, "{workload_writers}");
-        assert_eq!(setup.len(), 3 + workload_writers);
+        assert_eq!(setup.len(), 1 + workload_writers);
         assert_eq!(
             read_workload_file(&written(&setup, WORKLOAD_ENV_PATH)),
             hostile_values()
@@ -2180,7 +2427,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         let request = format!("{{\"x\":\"{}\"}}", "r".repeat(200_000));
-        let setup = invocation.setup_commands(JobKind::Fix, &request);
+        let setup = invocation.setup_commands(&request);
         let file_of = |c: &Command| c.args.last().cloned().expect("a path");
 
         // Nothing planted: every writer succeeds, the directories are
@@ -2190,12 +2437,20 @@ pub(crate) mod tests {
             assert_eq!(run_writer(&root.0, writer), 0, "{}", file_of(writer));
         }
         let dir = root.0.join("boneli");
-        for d in ["", "home", "config"] {
+        let listed: BTreeSet<String> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        assert_eq!(
+            listed,
+            ["home", "request.json", "workload.env"]
+                .map(str::to_owned)
+                .into()
+        );
+        for d in ["", "home"] {
             assert_eq!(mode(&dir.join(d)), 0o700, "{d}");
         }
         for (path, text) in [
-            (SETTINGS_PATH, USER_SETTINGS_JSON.to_owned()),
-            (SYSTEM_PATH, set.get(JobKind::Fix).system.clone()),
             (REQUEST_PATH, request.clone()),
             (WORKLOAD_ENV_PATH, workload_env_file(&[])),
         ] {
@@ -2204,29 +2459,36 @@ pub(crate) mod tests {
             assert_eq!(fs::read_to_string(&on_disk).expect("read"), text, "{path}");
         }
 
-        // A directory already at /tmp/boneli: the first writer fails and
-        // writes no file.
+        // A directory, or a symlink to one, already at /tmp/boneli: the
+        // first writer fails and writes no file (its `mkdir` still makes
+        // the later operand through the link).
         let root = Private::new("writers");
         fs::create_dir(root.0.join("boneli")).expect("plant");
         assert_ne!(run_writer(&root.0, &setup[0]), 0);
-        assert!(!root.0.join("boneli/config/settings.json").exists());
+        assert!(!root.0.join("boneli/request.json").exists());
+        let root = Private::new("writers");
+        fs::create_dir(root.0.join("elsewhere")).expect("plant");
+        std::os::unix::fs::symlink(root.0.join("elsewhere"), root.0.join("boneli")).expect("plant");
+        assert_ne!(run_writer(&root.0, &setup[0]), 0);
+        assert!(root.0.join("elsewhere/home").is_dir());
+        assert!(!root.0.join("elsewhere/request.json").exists());
 
         // A file, a symlink to a regular file, a dangling symlink or a
-        // directory at the system text's path, planted after the first
+        // directory at the workload file's path, planted after the first
         // writer: its writer fails and nothing changes. (A symlink to a
         // FIFO or a device would be opened: noclobber refuses only regular
         // files, and the order of the writers is what keeps such a plant
         // out, ADR-053, D2.)
-        let system = setup
+        let workload = setup
             .iter()
-            .position(|c| file_of(c) == SYSTEM_PATH)
-            .expect("the system writer");
+            .position(|c| file_of(c) == WORKLOAD_ENV_PATH)
+            .expect("the workload writer");
         for plant in ["file", "symlink", "dangling", "directory"] {
             let root = Private::new("writers");
             assert_eq!(run_writer(&root.0, &setup[0]), 0);
             let target = root.0.join("target");
             fs::write(&target, "PLANTED\n").expect("target");
-            let at = root.0.join("boneli/system.md");
+            let at = root.0.join("boneli/workload.env");
             match plant {
                 "file" => fs::write(&at, "PLANTED\n").expect("plant"),
                 "symlink" => std::os::unix::fs::symlink(&target, &at).expect("plant"),
@@ -2235,7 +2497,7 @@ pub(crate) mod tests {
                 }
                 _ => fs::create_dir(&at).expect("plant"),
             }
-            assert_ne!(run_writer(&root.0, &setup[system]), 0, "{plant}");
+            assert_ne!(run_writer(&root.0, &setup[workload]), 0, "{plant}");
             assert_eq!(fs::read_to_string(&target).expect("target"), "PLANTED\n");
             assert!(!root.0.join("absent").exists(), "{plant}");
             if plant == "file" {
@@ -2305,8 +2567,14 @@ pub(crate) mod tests {
             );
             assert_eq!(after(&command, "--permission-mode"), Some("dontAsk"));
             assert_eq!(
-                after(&command, "--append-system-prompt-file"),
-                Some(SYSTEM_PATH)
+                after(&command, "--append-system-prompt"),
+                Some(set.get(job).system.as_str())
+            );
+            assert!(
+                !command
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("--append-system-prompt-file"))
             );
             assert_eq!(after(&command, "--model"), Some("haiku"));
             assert_eq!(after(&command, "--max-turns"), Some("10"));
@@ -2344,10 +2612,8 @@ pub(crate) mod tests {
             assert_eq!(variable(&command, "CLAUDE_CONFIG_DIR"), Some(CONFIG_DIR));
             assert_eq!(variable(&command, "TMPDIR"), Some("/tmp"));
             assert_eq!(variable(&command, "CLAUDE_CODE_TMPDIR"), Some("/tmp"));
-            assert_eq!(
-                variable(&command, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
-                Some("1")
-            );
+            // D3: the scrub is not set; claude does not start with it.
+            assert_eq!(variable(&command, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), None);
             assert_eq!(
                 variable(&command, "PATH"),
                 Some("/usr/local/bin:/usr/bin:/bin")
@@ -2372,6 +2638,10 @@ pub(crate) mod tests {
                     .args
                     .contains(&"--disable-slash-commands".to_owned())
             );
+            assert_eq!(
+                command.args.iter().filter(|a| *a == "--safe-mode").count(),
+                1
+            );
             assert!(!command.args.iter().any(|a| a.starts_with("--mcp-config")));
             assert!(!command.args.iter().any(|a| a.starts_with("--settings")));
             assert!(!command.args.iter().any(|a| a.starts_with("--add-dir")));
@@ -2379,24 +2649,31 @@ pub(crate) mod tests {
                 variable(&command, "CLAUDE_CODE_DISABLE_CLAUDE_MDS"),
                 Some("1")
             );
+            for name in [
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
+                "CLAUDE_CODE_DISABLE_WORKFLOWS",
+                "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            ] {
+                assert_eq!(variable(&command, name), Some("1"), "{name}");
+            }
+            // The settings file is the layer's, under the configuration
+            // directory Claude Code reads user settings from, and no
+            // writer writes it.
+            let tree = crate::layer::binary_tree(Vec::new());
+            let dir = variable(&command, "CLAUDE_CONFIG_DIR").expect("dir");
+            let settings = tree
+                .iter()
+                .find(|(p, _, _)| format!("/workspace/{p}") == format!("{dir}/settings.json"))
+                .expect("the settings file on the layer");
             assert_eq!(
-                variable(&command, "CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
-                Some("1")
+                settings.2,
+                br#"{"crossSessionInbound":"refuse","pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}"#
             );
-            let setup = invocation.setup_commands(job, "{}");
-            assert_eq!(
-                written(&setup, SETTINGS_PATH),
-                r#"{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}"#
-            );
-            // The settings file lies under the configuration directory
-            // Claude Code reads user settings from.
-            assert_eq!(
-                SETTINGS_PATH,
-                format!(
-                    "{}/settings.json",
-                    variable(&command, "CLAUDE_CONFIG_DIR").expect("dir")
-                )
-            );
+            for writer in invocation.setup_commands("{}") {
+                assert!(!writer.args.iter().any(|a| a.contains("settings")));
+                assert!(!writer.args.iter().any(|a| a.contains(dir)));
+            }
         }
         let parsed = boneli_json::parse(
             USER_SETTINGS_JSON.as_bytes(),
@@ -2416,26 +2693,13 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         let request = format!("{{\"x\":\"{}\"}}", "é".repeat(100_000));
-        let setup = invocation.setup_commands(JobKind::RootCause, &request);
+        let setup = invocation.setup_commands(&request);
         assert_eq!(written(&setup, REQUEST_PATH), request);
-        assert_eq!(
-            written(&setup, SYSTEM_PATH),
-            set.get(JobKind::RootCause).system
-        );
-        assert_eq!(setup.len(), 1 + 1 + 2 + 1);
+        assert_eq!(setup.len(), 2 + 1);
         // The job's first writer makes the directory, every file's first
         // chunk creates its file, later chunks append.
         let scripts: Vec<&str> = setup.iter().map(|c| c.args[1].as_str()).collect();
-        assert_eq!(
-            scripts,
-            [
-                WRITER_FIRST,
-                WRITER_CREATE,
-                WRITER_CREATE,
-                WRITER_APPEND,
-                WRITER_CREATE
-            ]
-        );
+        assert_eq!(scripts, [WRITER_FIRST, WRITER_APPEND, WRITER_CREATE]);
         for command in &setup {
             assert_eq!(command.program, "/bin/sh");
             assert_eq!(command.args[0], "-c");
@@ -2451,7 +2715,7 @@ pub(crate) mod tests {
             pair("BASH_ENV", "/workspace/x.sh"),
         ];
         let other = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        for command in other.setup_commands(JobKind::Fix, "{}") {
+        for command in other.setup_commands("{}") {
             assert_eq!(command.environment[0], pair("PATH", WRITER_PATH));
             assert_eq!(command.environment[1].0, "C");
             assert_eq!(command.environment.len(), 2);
@@ -2468,7 +2732,7 @@ pub(crate) mod tests {
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
             let claude = invocation.claude_command(job);
-            let mut commands = invocation.setup_commands(job, "{\"job\":1}");
+            let mut commands = invocation.setup_commands("{\"job\":1}");
             commands.push(claude);
             let mut holders = Vec::new();
             for (i, command) in commands.iter().enumerate() {
@@ -2517,7 +2781,7 @@ pub(crate) mod tests {
                 analysis: None,
             })
             .expect("request");
-            let mut commands = invocation.setup_commands(job, &request);
+            let mut commands = invocation.setup_commands(&request);
             assert_eq!(written(&commands, REQUEST_PATH), request);
             commands.push(invocation.claude_command(job));
             for command in &commands {

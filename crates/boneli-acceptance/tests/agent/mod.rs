@@ -24,8 +24,8 @@ use std::thread::JoinHandle;
 use boneli_agent_claude_code::{
     Access, BINARY_PROGRAM, BinaryLayer, BinarySpec, ClaudeCodeAgent, ClaudeCodeConfig,
     DEFAULT_PROXY_PORT, Environment, JobKind, JobLimits, JobRecord, MAX_ENTRY_BYTES,
-    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, TOKEN_VARIABLE, USER_SETTINGS_JSON,
-    WORKLOAD_ENV_PATH, prepare_binary, request_json, workload_entry_cost,
+    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, TOKEN_VARIABLE, WORKLOAD_ENV_PATH,
+    prepare_binary, request_json, workload_entry_cost,
 };
 use boneli_app::{
     Agent, BranchName, CheckoutId, CommitInfo, Evidence, EvidenceError, FixRequest, Git, GitError,
@@ -37,6 +37,9 @@ use boneli_https::{Sha256, fill_random};
 use boneli_sandbox_linux::SHIM_PATH;
 
 use super::*;
+
+mod fake_api;
+mod real;
 
 /// The variable that names the shim binary, as in the shim's own host
 /// tests (ADR-050, D8).
@@ -74,7 +77,7 @@ mode-testexec) printf 'checked\n' >>/workspace/notes.txt; chmod +x /workspace/te
 mode-service)
   i=0; while [ ! -e /tmp/svc/seen ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
   seen=$(base64 -w0 </tmp/svc/seen)
-  mine=$(for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum "$f"; done | base64 -w0)
+  mine=$(for f in /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum "$f"; done | base64 -w0)
   say "{\"type\":\"boneli_test_service\",\"seen\":\"$seen\",\"mine\":\"$mine\"}"
   result "$ready" ;;
 mode-bound)
@@ -85,7 +88,9 @@ mode-bound)
 mode-token) printf '%s\n' "$CLAUDE_CODE_OAUTH_TOKEN" >/workspace/leak.txt; result '' ;;
 mode-tokenname) : >"/workspace/leak-$CLAUDE_CODE_OAUTH_TOKEN.txt"; result '' ;;
 mode-request)
-  r=$(digest <"$request"); s=$(digest </tmp/boneli/system.md)
+  sys=; prev=
+  for a in "$@"; do [ "$prev" = --append-system-prompt ] && sys=$a; prev=$a; done
+  r=$(digest <"$request"); s=$(printf %s "$sys" | digest)
   say "{\"type\":\"boneli_test_files\",\"request\":\"$r\",\"system\":\"$s\"}"
   result "$ready" ;;
 mode-names)
@@ -94,7 +99,7 @@ mode-names)
   result "$ready" ;;
 mode-workload)
   file=$CLAUDE_ENV_FILE
-  names=$(sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$file")
+  names=$(sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' /tmp/boneli/workload.env)
   for shell in /bin/sh /bin/bash; do
     for n in $names; do
       h=$("$shell" -c '. "$1" && eval "test \"\${$2+set}\" = set" && eval "printf %s \"\${$2}\"" | sha256sum | cut -c1-64' sh "$file" "$n")
@@ -107,8 +112,8 @@ mode-workload)
   done
   v=$(/bin/bash -c 'printf %s "$BASH_VERSION"')
   say "{\"type\":\"boneli_test_bash\",\"version\":\"$v\"}"
-  st=$(stat -c '%a %u' "$file")
-  c=$(grep -cF "$CLAUDE_CODE_OAUTH_TOKEN" "$file" || true)
+  st=$(stat -c '%a %u' /tmp/boneli/workload.env)
+  c=$(grep -cF "$CLAUDE_CODE_OAUTH_TOKEN" /tmp/boneli/workload.env || true)
   say "{\"type\":\"boneli_test_workload_file\",\"stat\":\"$st\",\"token_lines\":\"$c\"}"
   result "$ready" ;;
 mode-proxy)
@@ -479,7 +484,16 @@ struct Rig {
 }
 
 impl Rig {
+    /// A rig with the fake `claude` sealed under a test pin.
     fn new(tag: &str) -> Rig {
+        let bytes = FAKE.as_bytes().to_vec();
+        let pin = test_pin(&bytes);
+        Rig::with_binary(tag, bytes, &pin, &[])
+    }
+
+    /// A rig with `bytes` sealed as the binary layer under `pin`, and
+    /// `files` (path, bytes) in the repository besides its own two.
+    fn with_binary(tag: &str, bytes: Vec<u8>, pin: &Pin, files: &[(&str, &[u8])]) -> Rig {
         let image = node_image();
         let scratch = Scratch::new(&format!("agent-{tag}"));
         let shim = scratch.path("shim");
@@ -500,13 +514,18 @@ impl Rig {
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
 
-        // The repository: two files, one commit.
+        // The repository: two files and `files`, one commit.
         let source = scratch.path("repo");
         fs::create_dir(&source).expect("mkdir repo");
         fixture_git(&source, &["init", "-q", "-b", "main", "."]);
         fs::write(source.join("notes.txt"), "one\n").expect("notes.txt");
         fs::create_dir(source.join("src")).expect("mkdir src");
         fs::write(source.join("src/a.js"), "module.exports = 1;\n").expect("a.js");
+        for (path, bytes) in files {
+            let at = source.join(path);
+            fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
+            fs::write(&at, bytes).expect("a repository file");
+        }
         fixture_git(&source, &["add", "-A"]);
         fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
         let base = CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha");
@@ -539,8 +558,6 @@ impl Rig {
             .encode();
         let test = cli.diff(&checkout, &with_test).expect("the test diff");
 
-        let bytes = FAKE.as_bytes().to_vec();
-        let pin = test_pin(&bytes);
         let binary = prepare_binary(
             &sandbox,
             &BinarySpec {
@@ -548,7 +565,7 @@ impl Rig {
                 user: AGENT_USER,
             },
             bytes,
-            &pin,
+            pin,
         )
         .unwrap_or_else(|e| panic!("prepare_binary: {e}"));
         let broker = StubBroker::new(&scratch);
@@ -575,6 +592,11 @@ impl Rig {
     /// The configuration of these tests, the image's environment plus
     /// `extra` as the base environment.
     fn config(&self, extra: &[(String, String)]) -> ClaudeCodeConfig {
+        self.config_on(&self.broker.path, extra)
+    }
+
+    /// [`Rig::config`] with the broker `egress` on `socket`.
+    fn config_on(&self, socket: &str, extra: &[(String, String)]) -> ClaudeCodeConfig {
         let mut base_environment = self.image.env.clone();
         base_environment.extend(extra.iter().cloned());
         let limits = Limits {
@@ -605,7 +627,7 @@ impl Rig {
                 base_environment,
             },
             binary: self.binary.clone(),
-            egress_socket: self.broker.path.clone(),
+            egress_socket: socket.to_owned(),
             proxy_port: DEFAULT_PROXY_PORT,
             shim_path: SHIM_PATH.to_owned(),
             model: "haiku".to_owned(),
@@ -701,9 +723,9 @@ fn fake_claude_runs_from_the_sealed_layer() {
     assert_eq!(field(&me[0], "program"), BINARY_PROGRAM);
 }
 
-/// `request.json` and `system.md` in the pod are the serializer's output
-/// and the playbook's text byte for byte, also for a ticket that argv
-/// would have to be careful with.
+/// `request.json` in the pod is the serializer's output byte for byte,
+/// also for a ticket that argv would have to be careful with, and the
+/// system text claude gets in argv is the playbook's.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn request_file_round_trips_in_the_pod() {
@@ -899,8 +921,10 @@ fn claude_environment_names_in_the_pod() {
         "TMPDIR",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+        "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
-        "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+        "CLAUDE_CODE_DISABLE_WORKFLOWS",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
         "CLAUDE_ENV_FILE",
         "CLAUDE_CODE_SHELL",
     ]
@@ -949,8 +973,10 @@ fn workload_file_round_trips_in_sh_and_bash() {
     let seen = lines_of(&transcript, "boneli_test_workload");
     // The image's own variables travel too.
     let mut all = rig.image.env.clone();
-    all.retain(|(n, _)| n != "PATH");
+    all.retain(|(n, _)| n != "PATH" && n != "HOME");
     all.extend(values.iter().cloned());
+    // And the commands' `HOME`, the file's first line (ADR-053, D5).
+    all.push(("HOME".to_owned(), "/tmp/boneli/home".to_owned()));
     for line in lines_of(&transcript, "boneli_test_workload_errors") {
         let errors = field(&line, "base64");
         assert!(
@@ -993,6 +1019,25 @@ fn workload_file_round_trips_in_sh_and_bash() {
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn workload_at_the_bound_still_runs_a_command() {
     let rig = Rig::new("bound");
+    let extra = bound_workload(&rig);
+    let total = MAX_WORKLOAD_BYTES;
+    let agent = rig.agent(&extra);
+    agent
+        .triage(&triage_request(&rig, "bound"))
+        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
+    let bound = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_bound");
+    println!(
+        "agent acceptance: {} workload variables, {total} bytes; the pod's stack limit is {} KiB",
+        extra.len(),
+        field(&bound[0], "stack")
+    );
+    assert_eq!(field(&bound[0], "rc"), "0");
+    assert_eq!(field(&bound[0], "seen"), extra.len().to_string());
+}
+
+/// Workload variables `B_<i>` that, with the image's own, make the
+/// workload exactly `MAX_WORKLOAD_BYTES`.
+fn bound_workload(rig: &Rig) -> Vec<(String, String)> {
     // The image's own variables count; `B_<i>` fill the rest exactly.
     let image: usize = rig
         .image
@@ -1017,21 +1062,10 @@ fn workload_at_the_bound_still_runs_a_command() {
             .map(|(n, v)| workload_entry_cost(n, v))
             .sum::<usize>();
     assert_eq!(total, MAX_WORKLOAD_BYTES);
-    let agent = rig.agent(&extra);
-    agent
-        .triage(&triage_request(&rig, "bound"))
-        .unwrap_or_else(|f| panic!("triage: {}", f.detail()));
-    let bound = lines_of(&rig.transcript(&agent.records()[0]), "boneli_test_bound");
-    println!(
-        "agent acceptance: {} workload variables, {total} bytes; the pod's stack limit is {} KiB",
-        extra.len(),
-        field(&bound[0], "stack")
-    );
-    assert_eq!(field(&bound[0], "rc"), "0");
-    assert_eq!(field(&bound[0], "seen"), extra.len().to_string());
+    extra
 }
 
-/// A service started by the job finds the four files complete: the
+/// A service started by the job finds the two files complete: the
 /// writers run before any service (ADR-053, D5).
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
@@ -1043,8 +1077,8 @@ fn service_finds_the_files_complete() {
         program: "/bin/sh".to_owned(),
         args: vec![
             "-c".to_owned(),
-            "mkdir -p /tmp/svc; for f in /tmp/boneli/config/settings.json /tmp/boneli/system.md \
-             /tmp/boneli/request.json /tmp/boneli/workload.env; do sha256sum \"$f\" 2>&1; done \
+            "mkdir -p /tmp/svc; for f in /tmp/boneli/request.json /tmp/boneli/workload.env; do \
+             sha256sum \"$f\" 2>&1; done \
              >/tmp/svc/seen.part; mv /tmp/svc/seen.part /tmp/svc/seen; exec sleep 600"
                 .to_owned(),
         ],
@@ -1062,11 +1096,9 @@ fn service_finds_the_files_complete() {
         String::from_utf8(base64_decode(text)).expect("UTF-8")
     };
     let (seen, mine) = (decode("seen"), decode("mine"));
-    assert_eq!(seen.lines().count(), 4, "{seen}");
+    assert_eq!(seen.lines().count(), 2, "{seen}");
+    assert!(!seen.contains("No such file"), "{seen}");
     assert_eq!(seen, mine);
-    let system = &rig.playbooks.get(JobKind::Triage).system;
-    assert!(seen.contains(&hex(&sha256(system.as_bytes()))), "{seen}");
-    assert!(seen.contains(&hex(&sha256(USER_SETTINGS_JSON.as_bytes()))));
 }
 
 /// The standard base64 alphabet, padded: the fake's `base64 -w0`.
@@ -1117,12 +1149,14 @@ fn fix_must_leave_the_test_unchanged_in_the_pod() {
 
 /// The pod's sandbox with one plant: before the first exec whose last
 /// argument is `target` (one of the adapter's own writers), it runs
-/// `plant` in the same pod; before `destroy`, it runs `check` and keeps its
-/// output.
+/// `plant` in the same pod and then starts `service` if there is one;
+/// before `destroy`, it runs `check` and keeps its output.
 struct Planting<'s> {
     inner: &'s LinuxSandbox,
     target: &'static str,
     plant: &'static str,
+    /// A service started right after the plant, if any.
+    service: Option<&'static str>,
     check: &'static str,
     planted: Mutex<bool>,
     checked: Mutex<Option<String>>,
@@ -1167,6 +1201,15 @@ impl Sandbox for Planting<'_> {
                 "plant: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            if let Some(script) = self.service {
+                let service = Command {
+                    container: command.container.clone(),
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), script.to_owned()],
+                    environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+                };
+                self.inner.start(id, &service).expect("the plant's service");
+            }
             *planted = true;
         }
         drop(planted);
@@ -1202,74 +1245,107 @@ impl Sandbox for Planting<'_> {
 }
 
 /// The adapter's own writers against paths planted in the pod first, under
-/// `node:22`'s `/bin/sh`, dash (ADR-053, D2): an existing `/tmp/boneli`,
-/// and at a file's path a regular file, a symlink to a regular file, a
-/// dangling symlink or a directory, each fail the writer, so the job
-/// fails before claude at cost 0, and the planted object stays as it
-/// was. A symlink to `/dev/null` is opened, as POSIX noclobber allows for
-/// a file that is not regular. (A FIFO takes the same path in dash's
-/// `redir.c`, but opening one for writing blocks until a reader comes, so
-/// the test plants the device.) In production nothing of the pod's uid
-/// runs before or between the writers, which is what keeps every such
-/// plant out.
+/// `node:22`'s `/bin/sh`, dash (ADR-053, D2). At `/tmp/boneli`: a
+/// directory, a symlink to a directory or a dangling one, a FIFO or a
+/// symlink to `/dev/null`; at the workload file's path: a regular file, a
+/// symlink to one, a dangling symlink or a directory. Each fails its
+/// writer, so the job fails before any service and before claude at cost
+/// 0, and the planted object stays as it was (a symlinked `/tmp/boneli`
+/// only gets the later `mkdir` operand through the link; no file is
+/// written). A symlink to `/dev/null` and a FIFO at the workload file's
+/// path are opened, as POSIX noclobber allows for a file that is not
+/// regular: the FIFO's reader, a service the plant starts, gets the
+/// workload text. In production nothing of the pod's uid runs before or
+/// between the writers, which is what keeps every such plant out.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn writers_refuse_planted_paths_in_the_pod() {
-    const SETTINGS: &str = "/tmp/boneli/config/settings.json";
-    const SYSTEM: &str = "/tmp/boneli/system.md";
+    const REQUEST: &str = "/tmp/boneli/request.json";
+    const WORKLOAD: &str = WORKLOAD_ENV_PATH;
     let rig = Rig::new("planted");
     // (case, the writer it precedes, plant, check, the check's output
     // after a refusal)
-    let refused: [(&str, &str, &str, &str, &str); 5] = [
+    let refused: [(&str, &str, &str, &str, &str); 9] = [
         (
             "existing /tmp/boneli",
-            SETTINGS,
+            REQUEST,
             "mkdir -m 755 /tmp/boneli && printf 'PLANTED\\n' >/tmp/boneli/marker",
             "stat -c %a /tmp/boneli; cat /tmp/boneli/marker; ls -A /tmp/boneli | tr '\\n' ' '; \
-             test -e /tmp/boneli/config/settings.json && echo written; true",
-            // The writer's `mkdir` still makes the operands after the
-            // first: two empty directories; no file is written.
-            "755\nPLANTED\nconfig home marker ",
+             test -e /tmp/boneli/request.json && echo written; true",
+            // The writer's `mkdir` still makes the operand after the
+            // first: an empty `home`; no file is written.
+            "755\nPLANTED\nhome marker ",
+        ),
+        (
+            "symlink to a directory at /tmp/boneli",
+            REQUEST,
+            "mkdir /tmp/elsewhere && ln -s /tmp/elsewhere /tmp/boneli",
+            "readlink /tmp/boneli; ls -A /tmp/elsewhere | tr '\\n' ' '; \
+             test -e /tmp/elsewhere/request.json && echo written; true",
+            // `mkdir` makes `home` through the link; nothing else.
+            "/tmp/elsewhere\nhome ",
+        ),
+        (
+            "dangling symlink at /tmp/boneli",
+            REQUEST,
+            "ln -s /tmp/absent /tmp/boneli",
+            "readlink /tmp/boneli; test -e /tmp/absent && echo created; true",
+            "/tmp/absent\n",
+        ),
+        (
+            "FIFO at /tmp/boneli",
+            REQUEST,
+            "mkfifo /tmp/boneli",
+            "test -p /tmp/boneli && echo fifo",
+            "fifo\n",
+        ),
+        (
+            "symlink to /dev/null at /tmp/boneli",
+            REQUEST,
+            "ln -s /dev/null /tmp/boneli",
+            "readlink /tmp/boneli",
+            "/dev/null\n",
         ),
         (
             "regular file",
-            SYSTEM,
-            "printf 'PLANTED\\n' >/tmp/boneli/system.md",
-            "cat /tmp/boneli/system.md",
+            WORKLOAD,
+            "printf 'PLANTED\\n' >/tmp/boneli/workload.env",
+            "cat /tmp/boneli/workload.env",
             "PLANTED\n",
         ),
         (
             "symlink to a regular file",
-            SYSTEM,
-            "printf 'PLANTED\\n' >/tmp/target && ln -s /tmp/target /tmp/boneli/system.md",
-            "readlink /tmp/boneli/system.md; cat /tmp/target",
+            WORKLOAD,
+            "printf 'PLANTED\\n' >/tmp/target && ln -s /tmp/target /tmp/boneli/workload.env",
+            "readlink /tmp/boneli/workload.env; cat /tmp/target",
             "/tmp/target\nPLANTED\n",
         ),
         (
             "dangling symlink",
-            SYSTEM,
-            "ln -s /tmp/absent /tmp/boneli/system.md",
-            "readlink /tmp/boneli/system.md; test -e /tmp/absent && echo created; true",
+            WORKLOAD,
+            "ln -s /tmp/absent /tmp/boneli/workload.env",
+            "readlink /tmp/boneli/workload.env; test -e /tmp/absent && echo created; true",
             "/tmp/absent\n",
         ),
         (
             "directory",
-            SYSTEM,
-            "mkdir /tmp/boneli/system.md",
-            "test -d /tmp/boneli/system.md && ls -A /tmp/boneli/system.md | wc -l",
+            WORKLOAD,
+            "mkdir /tmp/boneli/workload.env",
+            "test -d /tmp/boneli/workload.env && ls -A /tmp/boneli/workload.env | wc -l",
             "0\n",
         ),
     ];
-    let planting = |target, plant, check| Planting {
+    let planting = |target, plant, service, check| Planting {
         inner: &rig.sandbox,
         target,
         plant,
+        service,
         check,
         planted: Mutex::new(false),
         checked: Mutex::new(None),
     };
     for (case, target, plant, check, expected) in refused {
-        let sandbox = planting(target, plant, check);
+        let sandbox = planting(target, plant, None, check);
         let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
             .unwrap_or_else(|e| panic!("agent: {e}"));
         let failure = agent
@@ -1299,25 +1375,41 @@ fn writers_refuse_planted_paths_in_the_pod() {
             .clone();
         assert_eq!(checked.as_deref(), Some(expected), "{case}");
     }
-    // A symlink to /dev/null: noclobber opens it, the writer succeeds, the
-    // job runs on with an empty system text.
-    let sandbox = planting(
-        SYSTEM,
-        "ln -s /dev/null /tmp/boneli/system.md",
-        "readlink /tmp/boneli/system.md; wc -c </tmp/boneli/system.md",
-    );
-    let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
-        .unwrap_or_else(|e| panic!("agent: {e}"));
-    agent
-        .triage(&triage_request(&rig, "ready"))
-        .unwrap_or_else(|f| panic!("symlink to /dev/null: {}", f.detail()));
-    println!("agent acceptance: planted symlink to /dev/null: opened, the job ran");
-    let checked = sandbox
-        .checked
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert_eq!(checked.as_deref(), Some("/dev/null\n0\n"));
+    // Opened, not refused: a symlink to /dev/null takes the text and the
+    // job runs on; a FIFO hands it to its reader. The writer of a FIFO
+    // waits for the reader (or the reader for it); without the service it
+    // would wait until the exec's wall limit, and the test would fail.
+    let opened: [(&str, &str, Option<&'static str>, &str, &str); 2] = [
+        (
+            "symlink to /dev/null",
+            "ln -s /dev/null /tmp/boneli/workload.env",
+            None,
+            "readlink /tmp/boneli/workload.env; wc -c </tmp/boneli/workload.env",
+            "/dev/null\n0\n",
+        ),
+        (
+            "FIFO",
+            "mkfifo /tmp/boneli/workload.env",
+            Some("cat /tmp/boneli/workload.env >/tmp/fifo.out; exec sleep 600"),
+            "test -p /tmp/boneli/workload.env && echo fifo; head -n 1 /tmp/fifo.out",
+            "fifo\nexport HOME='/tmp/boneli/home'\n",
+        ),
+    ];
+    for (case, plant, service, check, expected) in opened {
+        let sandbox = planting(WORKLOAD, plant, service, check);
+        let agent = ClaudeCodeAgent::new(rig.config(&[]), &rig.git, &sandbox, &rig.evidence)
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+        agent
+            .triage(&triage_request(&rig, "ready"))
+            .unwrap_or_else(|f| panic!("{case}: {}", f.detail()));
+        println!("agent acceptance: planted {case} at the workload file: opened, the job ran");
+        let checked = sandbox
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(checked.as_deref(), Some(expected), "{case}");
+    }
 }
 
 /// The child process marker of `binary_layer_prepare_cost`, holding the

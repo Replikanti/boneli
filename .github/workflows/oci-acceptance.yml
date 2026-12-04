@@ -68,6 +68,14 @@ name: oci-acceptance
 # of node:22 into a store of their own (index and manifest), 23 Docker Hub
 # requests per architecture per run in all. `binary_layer_prepare_cost`
 # runs with them and prints what sealing a binary of the real size costs.
+# Part 3a of ADR-053 adds the pinned Claude Code binary in such pods with
+# no model call (T1 to T3, T5 to T7 of `agent::real`): the binary is
+# downloaded from Anthropic's release bucket at the version `pin.rs`
+# names, and `prepare_binary` refuses it unless its size and SHA-256 are
+# the pin's; claude talks only to a fake Messages API the test serves on
+# the broker socket, with a synthetic token. Their rig pulls node:22 once
+# more when no other agent rig holds it (index and manifest), so at most
+# 25 Docker Hub requests per architecture per run.
 # Not a required check. `pull_request` runs it for three paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
@@ -102,7 +110,10 @@ jobs:
   acceptance:
     name: acceptance (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # 45 before part 3a; its pod tests add the download, one more pull of
+    # node:22 (about 3 minutes measured on a dev host) and the seal of the
+    # 400 MB binary (about 1 minute), and run their sessions one at a time.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -112,9 +123,12 @@ jobs:
             # The target the shim is built for natively, as in ci.yml
             # (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
+            # The Claude Code build `node:22` (glibc) runs (ADR-053, D5).
+            claude: linux-x64
           - arch: arm64
             runner: ubuntu-24.04-arm
             musl: aarch64-unknown-linux-musl
+            claude: linux-arm64
     env:
       # As in ci.yml: the installed toolchain outranks any toolchain file
       # in the checkout (ADR-001).
@@ -136,6 +150,23 @@ jobs:
       # needs none: it runs inside the sandboxes.
       - name: Static shim
         run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+      # The pinned Claude Code binary for the agent's real-binary pod tests
+      # (ADR-053, D5): the version is read from pin.rs, the bytes are
+      # checked against the pin's size and SHA-256 by `prepare_binary`,
+      # which seals nothing else. Never run on the runner itself.
+      - name: Download the pinned Claude Code binary
+        env:
+          CLAUDE_PLATFORM: ${{ matrix.claude }}
+        run: |
+          version=$(sed -n 's/^pub const VERSION: &str = "\([0-9.]*\)";$/\1/p' crates/boneli-agent-claude-code/src/pin.rs)
+          test -n "$version"
+          dir="$RUNNER_TEMP/claude-code"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/claude" \
+            "https://downloads.claude.ai/claude-code-releases/$version/$CLAUDE_PLATFORM/claude"
+          ls -l "$dir/claude"
+          sha256sum "$dir/claude"
+          echo "BONELI_CLAUDE_CODE_BINARY=$dir/claude" >> "$GITHUB_ENV"
       # The same host preparation as the sandbox job of ci.yml: the
       # host-setup block from CLAUDE.md, extracted between its markers.
       - name: Prepare the runner host
@@ -166,13 +197,16 @@ jobs:
       # source forms and sessions on PostgreSQL in such pods; the load,
       # copy and remove timings are printed. ADR-053 (#12): the agent
       # adapter's pod tests on the static shim; the refusals of the fake
-      # claude and the prepare cost are printed. Also when a pull above
+      # claude and the prepare cost are printed, and the real-binary tests
+      # print every request the fake API saw, the CONNECT hosts, the EROFS
+      # paths and the plant results. Also when a pull above
       # failed.
       - name: Run node:22 and postgres:17 as one pod, the data and the agent tests
         if: ${{ !cancelled() }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times

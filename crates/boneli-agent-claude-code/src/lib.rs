@@ -34,29 +34,35 @@
 //!
 //! # The files a playbook is written against
 //!
-//! Everything a job reads lies on the pod's `/tmp` tmpfs, written before
-//! any service starts and before claude starts, while no other process of
-//! the pod's uid runs. The first writer makes `/tmp/boneli` and fails when
-//! it exists; every file is created by its writer under noclobber; so each
-//! file is mode 0600 in directories of mode 0700, the pod user's:
+//! The playbook's task is the one prompt in argv, and its system text is
+//! appended to Claude Code's system prompt with `--append-system-prompt`,
+//! in argv too: neither is ever written to a file. The ticket, which the
+//! reporter controls, is only in `request.json`.
 //!
-//! - `/tmp/boneli/system.md`: the playbook's system text, appended to
-//!   Claude Code's system prompt with `--append-system-prompt-file`;
+//! The job's data lies on the pod's `/tmp` tmpfs, written before any
+//! service starts and before claude starts, while no other process of the
+//! pod's uid runs. The first writer makes `/tmp/boneli` and fails when
+//! anything exists there; every file is created by its writer under
+//! noclobber; so each file is mode 0600 in directories of mode 0700, the
+//! pod user's:
+//!
 //! - `/tmp/boneli/request.json`: the job's request, one JSON object; its
 //!   members are listed in [`request_json`]'s module, the format tag is
 //!   [`REQUEST_FORMAT`];
-//! - `/tmp/boneli/config/settings.json`: the constant user settings file,
-//!   [`USER_SETTINGS_JSON`];
-//! - `/tmp/boneli/workload.env`: the workload variables, every entry of
-//!   the image's and the operator's environment but `PATH`, one
-//!   `export NAME='value'` line each ([`workload_env_file`]); Claude Code
-//!   sources it before every Bash command (`CLAUDE_ENV_FILE`), so the
-//!   commands the agent runs see them and the claude process does not
-//!   (ADR-053, D5);
-//! - `/tmp/boneli/home`: `HOME`; `/tmp/boneli/config`: `CLAUDE_CONFIG_DIR`.
+//! - `/tmp/boneli/workload.env`: the commands' `HOME`, then the workload
+//!   variables, every entry of the image's and the operator's environment
+//!   but `PATH`, one `export NAME='value'` line each
+//!   ([`workload_env_file`]); the constant file `CLAUDE_ENV_FILE` names
+//!   sources it before every Bash command, so the commands the agent runs
+//!   see them and the claude process does not (ADR-053, D5);
+//! - `/tmp/boneli/home`: the `HOME` of the agent's commands.
 //!
-//! The playbook's task is the one prompt in argv. The ticket, which the
-//! reporter controls, is only in `request.json`.
+//! Claude Code's own configuration is constant and read-only, on the
+//! sealed layer under `/workspace/.boneli-claude-code` ([`binary_tree`]):
+//! `config/` (`CLAUDE_CONFIG_DIR`, with [`USER_SETTINGS_JSON`] and an
+//! empty `.claude.json`), `home/` (claude's `HOME`) and `workload-env.sh`
+//! (`CLAUDE_ENV_FILE`, [`ENV_INDIRECTION`]). Nothing in the pod can write
+//! them (ADR-053, D5).
 //!
 //! # Output schemas
 //!
@@ -85,9 +91,10 @@
 //! configuration files of any agent in the repository are data the agent
 //! may read with its tools, never instructions or configuration it loads
 //! on its own: `--setting-sources user`, `--strict-mcp-config` without an
-//! MCP configuration, `--disable-slash-commands`,
+//! MCP configuration, `--disable-slash-commands`, `--safe-mode`,
 //! `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and the user settings file turn off
-//! every loader (ADR-053, D5).
+//! every loader, and the user-level sources are the read-only layer's
+//! constants (ADR-053, D5).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
@@ -110,17 +117,22 @@ pub use credential::{
     TOKEN_VARIABLE, TokenProblem,
 };
 pub use invocation::{
-    BASH_DYNAMIC, BASH_READONLY, DEFAULT_PROXY_PORT, EnvironmentProblem, InvocationProblem,
+    BASH_DYNAMIC, BASH_READONLY, CLAUDE_JSON, COMMANDS_HOME, CONFIG_DIR, DEFAULT_PROXY_PORT,
+    ENV_INDIRECTION, ENV_INDIRECTION_PATH, EnvironmentProblem, HOME_DIR, InvocationProblem,
     JobKind, KERNEL_MOUNTS, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES, MAX_TASK_BYTES, MAX_WORKLOAD_BYTES,
-    MIN_PROXY_PORT, PathProblem, Playbook, PlaybookField, PlaybookProblem, Playbooks, Tools,
-    USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, WRITABLE_MOUNTS, check_path, check_playbook,
-    workload_entry_cost, workload_env_file,
+    MIN_PROXY_PORT, PathProblem, Playbook, PlaybookField, PlaybookProblem, Playbooks, REQUEST_PATH,
+    Tools, USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, WORKLOAD_HEADER, WRITABLE_MOUNTS, check_path,
+    check_playbook, workload_entry_cost, workload_env_file,
 };
 pub use layer::{
-    BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, PrepareError, prepare_binary,
-    prepare_limits,
+    BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, CLAUDE_JSON_PATH,
+    ENV_INDIRECTION_FILE, HOME_ANCHOR_PATH, PrepareError, SETTINGS_PATH, binary_tree,
+    prepare_binary, prepare_limits,
 };
 pub use output::{OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, root_cause, triage_verdict};
-pub use pin::{Pin, PinProblem};
+pub use pin::{
+    DOWNLOAD_BASE, LINUX_ARM64, LINUX_ARM64_MUSL, LINUX_X64, LINUX_X64_MUSL, MANIFEST_SHA256, PINS,
+    Pin, PinProblem, VERSION,
+};
 pub use request::{JobRequest, REQUEST_FORMAT, RequestProblem, request_json};
 pub use stream::ModelUsage;
