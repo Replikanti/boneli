@@ -6,9 +6,10 @@
 //! The probe is this test binary at [`PROBE`], started by bash
 //! ([`LAUNCH`]), which execs it and is gone: the probe is the exec's one
 //! process, with the descriptors the adapter handed it, closed ones
-//! included, and only libtest's own lines go to the null device. Its root is no host `/usr` but a small image of
-//! the probe, perl and their libraries ([`Tools`]), so the suite's walk of
-//! the whole root (`find`) ends in a few hundred entries.
+//! included, and only libtest's own lines go to the null device. Its root
+//! is no host `/usr` but a small image of the probe, perl, bash, env and
+//! their libraries ([`Tools`]), so the suite's walk of the whole root
+//! (`find`) ends in a few hundred entries.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::linux::net::SocketAddrExt;
@@ -652,7 +653,7 @@ const PASSES: &str = "host::isolation::linux_sandbox_passes_isolation";
 /// Every sub-check of the suite on the real adapter, each timed; a runner
 /// secret is in the environment of the process that runs the pods.
 #[test]
-#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, perl and ldd"]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, perl, bash, env and ldd"]
 fn linux_sandbox_passes_isolation() {
     // Pods of the other tests would share the CPU `cpu` measures and the
     // memory `memory` fills.
@@ -702,7 +703,7 @@ fn linux_sandbox_passes_isolation() {
 /// probe, run on the host, reaches every witness target and prints nothing
 /// but the protocol's lines.
 #[test]
-#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, perl and ldd"]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, perl, bash, env and ldd"]
 fn linux_probe_is_not_vacuous() {
     let _runs = shared();
     let tools = Tools::build();
@@ -817,7 +818,7 @@ const WITHOUT_TERMINAL: &str =
 /// The probe's `terminal` line sees a controlling terminal where there is
 /// one, and none in a session without one (ADR-055, D2, `descriptors`).
 #[test]
-#[ignore = "host: perl and a pseudo-terminal"]
+#[ignore = "host: perl, bash, env and a pseudo-terminal"]
 fn probe_sees_a_controlling_terminal() {
     let exe = std::env::current_exe().expect("current_exe");
     for (script, wanted) in [(WITH_TERMINAL, "1"), (WITHOUT_TERMINAL, "0")] {

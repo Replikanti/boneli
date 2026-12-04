@@ -382,10 +382,19 @@ Two hand checks, each run once:
 - With the probe reporting its own descriptor 1, the file control
   passes.
 
-What the launch does not prove: that the bash of another host leaves
-closed descriptors closed. The Linux test prints the bash version it
-ran. The check above was made with bash 5.3.9 on the development host;
-the CI legs and the floor guest run their distributions' bash.
+The launch ran on three bash versions, and the `Closed` controls passed
+on each (the Linux test prints the version it ran; QA read them from
+the logs of the three CI legs on the commit that introduced the bash
+launcher):
+
+- 5.3.9 on the development host and CI's `sandbox (x86_64)` leg;
+- 5.2.21 on `sandbox (arm64)`;
+- 5.2.15 in the 6.1 floor guest.
+
+The comparison with a direct exec above was made on the development
+host only; on the other two versions the controls are what binds the
+launch. What the launch does not prove is that a bash other than these
+three leaves closed descriptors closed.
 
 ### D4. Numbers
 
@@ -566,6 +575,32 @@ bounds the choice.
   neither: its pod fails on an OOM kill (`Failed`, measured in part 3 for
   the probe's over-limit allocation: "the pod's memory limit killed 4
   processes (1 group kills)").
+- **The Linux launcher's refusal code.** 125 is the code the Linux
+  probe's launch ends with when descriptor 1 is closed (D3). It follows
+  the convention of GNU `env`, `timeout` and `chroot`: 125 means the
+  wrapper failed before the command ran, next to POSIX's 126 (found, not
+  executable) and 127 (not found). The suite takes every exit code but
+  0 as a control violation, and in `memory` every code but 0 and 137. So
+  the value must avoid the codes that pass and the codes another end of
+  the run gives:
+  - 0 passes, so the refusal must not be 0.
+  - 137 is what `memory` accepts as an OOM kill behind a wrapper. A
+    closed 1 in a `memory` run would then pass that sub-check. Any
+    128 + n reads as a death by signal n.
+  - 101 is libtest's exit when the probe panics. The probe has no other
+    exit of its own.
+  - 1 and 2 are bash's own failures (a failed redirection, a syntax
+    error), and 126 and 127 mean bash or `env` could not start the next
+    program.
+
+  Any of these would make the detail name another cause. GNU `env`
+  exits 125 itself when it fails before it runs the probe (a variable it
+  cannot set). That end also means the launch failed and the probe never
+  ran, so the shared code points to the same place. The closed-1 control
+  of the Linux test pins the detail (`LAUNCH_REFUSED`). The cause is
+  named only in the launcher's message on standard error, which the
+  suite's detail does not carry: the detail shows no standard error,
+  since a detail never holds the secret.
 - **`find` cap.** 1,000,000 entries, above the 942,516 entries of the
   whole root file system of the development host (Fedora with a desktop,
   `find / -xdev`) and twice its 482,467 entries under `/usr`, which a
@@ -702,8 +737,9 @@ source tree fails the walk.
     six runs: QA's two isolation-only runs (57.1 and 57.6 s) and its
     full host run (63.9 s) with the perl launcher, and three runs with
     the bash launcher (56.4, 60.1 and 73.7 s);
-  - in CI, 47.1 s on x86_64, 51.5 s on arm64 and 50.4 s on the 6.1
-    floor (QA, one run each).
+  - in CI with the bash launcher, 51.2 s on x86_64, 51.4 s on arm64
+    and 46.6 s on the 6.1 floor (one run each, read by QA from the
+    legs' logs).
 
   `cpu` is the largest sub-check (about 19 to 20 s), then `wall` (about
   13 s) and `outside` (about 8 s); `memory` took 2 to 10 s (pods that

@@ -1,7 +1,8 @@
 //! The probe of the isolation suite (ADR-055) on this adapter: this test
-//! binary in a container, started by perl, which hands it the exec's own
-//! standard output at a descriptor of its own and gives libtest's lines
-//! the null device ([`super::LAUNCH`]), then is gone. It speaks the protocol of
+//! binary in a container, started by bash, which hands it the exec's own
+//! standard output at a descriptor of its own, names the descriptors 0 and
+//! 2 the exec had closed and gives libtest's lines the null device
+//! ([`super::LAUNCH`]), then is gone. It speaks the protocol of
 //! `boneli_app::contract::isolation::protocol`; what std cannot do (raw,
 //! packet, vsock and ICMP echo sockets, a session of its own) a perl child
 //! does, as the adapter's other host tests do.
@@ -1065,12 +1066,6 @@ fn listen(port: u64, abstract_name: &[u8], canary: &[u8], ready: &Path) {
 mod tests {
     use super::*;
 
-    /// Review of #218, run 1, finding 2: in a directory the probe may list
-    /// but not search (mode `r--`), `lstat` of an entry fails; the walk
-    /// still matches the canary by its name and reports the directory as
-    /// `unreadable`, where it used to drop the entry without a line. As
-    /// a user with `CAP_DAC_READ_SEARCH` the `lstat` succeeds, and the
-    /// canary is found the ordinary way.
     /// Review of #218, run 2: a descriptor the launcher named closed is
     /// reported closed, whatever std opened there, the copy of standard
     /// output is reported as 1, and a 0, 1 or 2 not held is closed.
@@ -1085,6 +1080,12 @@ mod tests {
         assert_ne!(open[0].1, suite::CLOSED_DESCRIPTOR);
     }
 
+    /// Review of #218, run 1, finding 2: in a directory the probe may list
+    /// but not search (mode `r--`), `lstat` of an entry fails; the walk
+    /// still matches the canary by its name and reports the directory as
+    /// `unreadable`, where it used to drop the entry without a line. As
+    /// a user with `CAP_DAC_READ_SEARCH` the `lstat` succeeds, and the
+    /// canary is found the ordinary way.
     #[test]
     fn unsearchable_directory_keeps_its_names() {
         let root = std::env::temp_dir().join(format!("bsl-walk-{}", std::process::id()));
