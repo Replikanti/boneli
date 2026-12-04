@@ -76,7 +76,10 @@ pub struct HostOverrides {
     /// every program of an exec can then attach to every other process of
     /// that exec, its ancestors included (for the agent, the claude
     /// process), write their memory and take their descriptors (ADR-060).
-    /// Reading their environment stays possible at every scope.
+    /// At every scope, with or without it, a program of an exec can still
+    /// read their environment and reopen their pipes through
+    /// `/proc/<pid>/fd/<n>`, so it can forge the agent's result on claude's
+    /// standard output (ADR-060, D7 item 2; #216).
     pub allow_yama_ptrace_scope: bool,
 }
 

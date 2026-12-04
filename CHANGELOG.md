@@ -2056,7 +2056,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opened read-only, instead of an ended pipe: a descendant could reopen
   the pipe through `/proc/<pid>/fd/0` at every Yama scope and fill it
   after the reader had seen its end. New host test
-  `ancestor_memory_by_yama_scope`.
+  `ancestor_memory_by_yama_scope`. Still open at every scope (ADR-060 D7,
+  #216): any program of an exec can reopen claude's standard output pipe
+  for reading as well, take its result line and write a forged one, which
+  the runner accepts as claude's.
 - `boneli-sandbox-linux` (#190, ADR-049 D7): the fast commit check of the
   adapter root sees through overlayfs and ecryptfs. A root on either
   passed on its own type before, although a pod's `fsync` reaches the

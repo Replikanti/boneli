@@ -501,10 +501,13 @@ fn a_debugger_works_inside_one_exec() {
 
 /// The probe of ADR-060: the exec's program forks an "ancestor" (not PID 1
 /// of the exec, as claude under the shim is not), which holds a buffer of
-/// 16 `A` and both ends of a pipe and reads its standard input to the end;
-/// it forks a "descendant", which tries every access on it; then the
-/// ancestor prints its buffer, what came through its pipe and what one
-/// more read of its standard input returns. Errors print as `err:<errno>`.
+/// 16 `A`, both ends of a pipe, and both ends of a second pipe it has
+/// written `OUT-BY-ANCESTOR` into and that nobody reads (its output, as
+/// claude's standard output is to the runner), and reads its standard input
+/// to the end; it forks a "descendant", which tries every access on it;
+/// then the ancestor prints its buffer, what came through its first pipe
+/// and what one more read of its standard input returns. Errors print as
+/// `err:<errno>`.
 const YAMA_PROBE: &str = r#"
 $| = 1;
 my $arch = (POSIX::uname())[4];
@@ -519,12 +522,15 @@ my $buf = "A" x 16;
 my $addr = unpack("J", pack("p", $buf));
 pipe(my $r, my $w) or die "pipe: $!";
 my $wfd = fileno($w);
+pipe(my $or, my $ow) or die "pipe: $!";
+syswrite($ow, "OUT-BY-ANCESTOR") == 15 or die "write: $!";
+my $owfd = fileno($ow);
 my $t = $$;
 my $first = sysread(STDIN, my $s_first, 64);
 my $first_said = defined $first ? $first : "err:" . ($!+0);
 my $pid = fork() // die "fork: $!";
 if ($pid == 0) {
-  close($r); close($w);
+  close($r); close($w); close($or); close($ow);
   my @res;
   my $e = sub { "err:" . ($! + 0) };
   my $env;
@@ -534,6 +540,7 @@ if ($pid == 0) {
   push @res, "maps=" . ((open($m, '<', "/proc/$t/maps") && defined(scalar <$m>)) ? "read" : $e->());
   push @res, "cwd=" . (defined(readlink("/proc/$t/cwd")) ? "read" : $e->());
   if (open(my $f, '>', "/proc/$t/fd/$wfd")) { my $c = syswrite($f, "INJECTED"); push @res, "fd-reopen=" . ($c ? "written" : $e->()); close $f; } else { push @res, "fd-reopen=" . $e->(); }
+  if (open(my $f, '<', "/proc/$t/fd/$owfd")) { my $c = sysread($f, my $out, 64); push @res, "out-reopen-read=" . ($c ? $out : (defined $c ? "empty" : $e->())); close $f; } else { push @res, "out-reopen-read=" . $e->(); }
   if (sysopen(my $si, "/proc/$t/fd/0", POSIX::O_WRONLY())) { my $c = syswrite($si, "STDIN-INJECTED"); push @res, "stdin-reopen=" . ($c ? "written" : $e->()); close $si; } else { push @res, "stdin-reopen=" . $e->(); }
   my $k = syscall($n->{kcmp}, $$, $t, 1, 0, 0);
   push @res, "kcmp=" . ($k >= 0 ? "ok" : $e->());
@@ -574,11 +581,14 @@ printf "ancestor: buf=%s pipe=%s stdin-kind=%o stdin-first=%s stdin-after=%s\n",
 /// scope (ADR-060): at 0 or without Yama it attaches, reads and writes the
 /// ancestor's memory and takes its descriptors, since no seccomp row and no
 /// Landlock domain of the pod stands in the way; from 1 each of those
-/// fails. The every-scope assertions pin the ADR's known limits (the
-/// environment and a pipe of the ancestor reopened through
-/// `/proc/<pid>/fd/<n>`) and change with the PR that closes one of them,
-/// and its fixed one: the ancestor's standard input is the null device,
-/// so a write through the same reopen vanishes (D5).
+/// fails. The every-scope assertions pin the ADR's known limits (D7) and
+/// change with the PR that closes one of them: the environment, a pipe of
+/// the ancestor written through a `/proc/<pid>/fd/<n>` reopen, and the
+/// ancestor's output pipe read through the same reopen, which takes bytes
+/// the ancestor wrote before its reader sees them (the forgery of the
+/// agent's result that #216 removes). And its fixed one: the ancestor's
+/// standard input is the null device, so a write through the same reopen
+/// vanishes (D5).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn ancestor_memory_by_yama_scope() {
@@ -623,6 +633,7 @@ fn ancestor_memory_by_yama_scope() {
     for (key, want) in [
         ("environ", "read"),
         ("fd-reopen", "written"),
+        ("out-reopen-read", "OUT-BY-ANCESTOR"),
         ("pipe", "INJECTED"),
         ("stdin-reopen", "written"),
         ("stdin-kind", "20000"),

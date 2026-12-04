@@ -219,7 +219,13 @@ same reopen and write vanish.
 
 This supersedes, for input only, ADR-042 D8's "an exec gets pipes, its
 input one that is at its end, and a service an ended pipe and the
-container's own `/dev/null`". D8's rule that no host file is a `Stdio`
+container's own `/dev/null`". It also replaces the sentence of ADR-048's
+Context "An exec gets an ended pipe as its stdin (ADR-042 D2)"; an exec's
+stdin is now the null device. That ADR's conclusion still holds: the
+port has no input stream, so `psql < file` from the host stays
+impossible. ADR-048 is accepted and the sentence is in its Context, not
+in a known limit, so it is named here and not edited there
+(`docs/adr/README.md`). D8's rule that no host file is a `Stdio`
 stands: the null device is the container's, on its read-only mount
 (ADR-045 D7). ADR-050 D5's parenthetical "the adapter hands an exec three
 pipes" no longer holds; its rule below ABI 3 still admits the new input,
@@ -268,9 +274,12 @@ Host tests (`--ignored`, delegated scope):
   stay pipes.
 - `ancestor_memory_by_yama_scope`: the probe of the measurement in a pod,
   with the host's scope read by the test. At every scope: exit 0, no
-  refused call, `environ` read and the ancestor's pipe written through a
-  reopen (the known limits of D7, pinned; they change with the PR that
-  closes one), the reopen of fd 0 written but the ancestor's input a
+  refused call, `environ` read, the ancestor's pipe written through a
+  reopen, and its output pipe read through a reopen: `out-reopen-read`
+  returns the `OUT-BY-ANCESTOR` the ancestor wrote, which nobody else
+  reads. These pin the known limits of D7 items 1 and 2 and change with
+  the PR that closes one; #216 closes the last. The reopen of fd 0 is
+  written but the ancestor's input a
   character device that reads 0 bytes before and end of input after,
   `kill(pid, 0)` and `pidfd_open` ok. At 0 or without Yama: attached,
   read, written, taken, buffer `BBBBCAAAAAAAAAAA`. At 1 to 3: EPERM,
@@ -314,21 +323,48 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
    that is the token: the documented MVP exception (ARCHITECTURE
    "Isolation", ADR-053's known limit), which the gateway mode of #20
    removes.
-2. **The ancestor's pipes stay writable through a `/proc/<pid>/fd/<n>`
-   reopen** at every scope from 0 to 3. Standard input is closed by D5.
-   Standard output is not: claude's stdout pipe to the runner (`exec_in`
-   in `crates/boneli-sandbox-linux/src/pod.rs`) takes lines that the
-   adapter's stream parser reads as claude's. The boundary is the parser's
-   rules, read in code and not run: a second result message and any line
-   after the result are faults (`crates/boneli-agent-claude-code/src/stream.rs`,
-   `LineFault::SecondResult` and `AfterResult`), and a non-zero exit fails
-   the job (`crates/boneli-agent-claude-code/src/agent.rs`), so an injected
-   result gives a failed job, not an accepted one. Forged lines that are
-   not results are stored in the transcript as the agent's. A socket
-   cannot be reopened this way (ENXIO, measured on the development host);
-   the follow-up that the operator files after this PR decides the remedy.
-3. **Signals to the ancestor.** A stopped or killed claude fails the job
-   or reaches its wall limit (fail closed).
+2. **Any program of an exec can forge the agent's result, at every Yama
+   scope.** This is open; #216 is where it is to be closed. A descendant
+   reopens its ancestor's pipes through `/proc/<pid>/fd/<n>` for reading
+   as well as for writing. The reopen is a `PTRACE_MODE_READ` check, which
+   Yama does not handle. D5 closes standard input; the output pipes stay
+   open. Claude's standard output is a pipe to the runner (`exec_in` in
+   `crates/boneli-sandbox-linux/src/pod.rs`) that carries its stream-json
+   lines, the result among them. A program the agent runs can open that
+   pipe for reading and take claude's result line before the runner reads
+   it. It then stops claude with SIGSTOP (item 3), writes a result line of
+   its own and continues claude. The runner reads one result, the forged
+   one, and claude exits 0. The stream parser's faults for a second result
+   and for a line after the result (`LineFault::SecondResult` and
+   `AfterResult` in `crates/boneli-agent-claude-code/src/stream.rs`) never
+   fire, because the runner never saw the first one. So the parser's rules
+   are no boundary here. The forged result's structured output becomes
+   the triage verdict and the root cause
+   (`crates/boneli-agent-claude-code/src/agent.rs` reads both from it),
+   and its cost fields are what the job is charged. Claude's other pipes
+   (tool output, MCP stdio) can be read and written the same way. It is
+   not a regression: claude's standard output was a pipe before this ADR.
+   - **Measured at scope 0, the whole forgery.** The review of the PR for
+     #209 ran it in a real pod of the adapter on the development host
+     (Linux 7.3.6). A stand-in for claude started a tool that left four
+     readers behind, wrote 20 lines and its result, and exited 0. In 13 of
+     20 execs the runner got the forged result and not claude's, with exit
+     0 and no refused call; in 7 the readers lost the race. Outside a pod,
+     with a runner that polls and reads without blocking as `boneli-sys`'s
+     `collect` does, 28 of 30 were forged.
+   - **Measured at every scope the CI legs have, the primitive.** The
+     every-scope row `out-reopen-read` of `ancestor_memory_by_yama_scope`
+     (D6): a descendant reopens its ancestor's output pipe for reading
+     and reads the bytes the ancestor wrote. See D6 for what each leg
+     printed.
+   - **Inferred, not run:** the whole forgery at scopes 1 to 3 and on
+     6.1. Its two steps are the read reopen measured above and a stop and
+     continue (item 3). Neither involves a check Yama handles.
+   - A socket cannot be reopened this way (ENXIO, measured on the
+     development host). #216 decides the remedy.
+3. **Signals to the ancestor**, at every scope. A stop and a continue
+   are invisible to the runner, and item 2's forgery uses them. A killed
+   claude fails the job or reaches its wall limit.
 4. **Reads that give layout or identity, with no write:** `maps`, the
    `cwd` and `root` links, `kcmp`, `pidfd_open`.
 5. **`PR_SET_PTRACER`, not measured.** A process that names its own tracer
@@ -355,6 +391,9 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
   and boneli-sys's `src/anchor.rs` and `src/spawn.rs` tests that read
   their children's `/proc/<pid>/mem` and `/proc/<pid>/syscall`); 3 cannot
   be lowered before a reboot.
+- The agent's result stays forgeable by any program of its exec, at every
+  scope (D7 item 2). The check does not change that; #216 is where it is
+  to be closed.
 - Every exec and every service now reads its input from the null device.
   Node, perl, `sh` and `wc` were measured to read 0 bytes from it; the
   real claude binary first meets it in the live run of #12 part 3.
@@ -381,12 +420,24 @@ The PR's runs show all of the following:
 1. `preflight_matches_this_host` refusing exactly `supplementary-groups` on
    both sandbox legs and exactly `yama-ptrace-scope` on the floor.
 2. `ancestor_memory_by_yama_scope` passing its scope-1 branch on x86_64
-   and arm64 and its scope-0 branch on 6.1, with the input row reading end
-   of input on all three.
+   and arm64 and its scope-0 branch on 6.1. On all three, the input row
+   must read end of input and the `out-reopen-read` row the ancestor's
+   bytes (D7 item 2).
 3. `stdio_reaches_no_host_inode` passing with fd 0 the read-only null
    device for an exec and a service on all three.
 4. The shim's host tests passing on the floor (Landlock ABI 2) with the
    new input.
 5. The `oci-acceptance` run of the PR passing.
-6. A by-hand run of `boneli_acceptance_sandbox` with the static shim
-   passing.
+6. `boneli_acceptance_sandbox` with the static shim passing 19 of 19 on
+   both legs of `oci-acceptance` (x86_64 and arm64) at the PR's final
+   head. The `agent::` tests run the fake claude there with the new input.
+   A by-hand run on the development host does not count: it passed 18 of
+   19, every `agent::` test included. `postgres_data_registered_dump_at_size`
+   failed there twice on its wall bounds. The first run passed
+   `transfer_ms` (360 s) after chunk 5,014 of 10,924; the rerun timed out
+   at the restore's 60 s. In the rerun the fixture's own `pg_dump` on the
+   host, outside any pod, took 273 s. `heavy.slice`, which the host's
+   heavy runs share, had reached its 12 GB memory peak, and other flows'
+   builds were running in it. In the review's QA run it was throttled in
+   365k of 565k periods. Those bounds are a follow-up of their own, not
+   this ADR's.

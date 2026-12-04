@@ -182,8 +182,8 @@ no `/proc/sys/kernel/yama`: boot it with `yama` in `lsm=`.
 `boneli-sys`'s probe, `nsdelegate`, module autoload, supplementary groups,
 binfmt_misc entries, Yama's `kernel.yama.ptrace_scope` (1, 2 or 3 pass;
 0, no Yama and a value it cannot read or tell refuse, ADR-060) and the
-adapter root's file system (ext4 with fast commits, ADR-049). `new` also sets the runner's swap limit to 0 and reads
-it back (D4). The root check reads the counters of
+adapter root's file system (ext4 with fast commits, ADR-049). `new` also
+sets the runner's swap limit to 0 and reads it back (D4). The root check reads the counters of
 `/proc/fs/ext4/<device>/fc_info`, which move only where fast commits are
 on; on a fresh ext4 file system where they read 0, `new` writes and syncs
 up to three one-byte files `fast-commit-probe` in the new root first, and
@@ -214,7 +214,7 @@ at start and after creates.
 | `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
 | `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
 | `allow_ext4_fast_commit` | a root on ext4 with fast commits, or on overlayfs or ecryptfs over one, or one where that cannot be told (an overlay whose upper directory the runner cannot look up or that a mark does not prove, an ecryptfs whose source a file system id does not prove, an upper or lower directory on a stacking, FUSE or network file system, aufs, shiftfs) | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
-| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060); reading their environment stays possible at every scope |
+| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060). What stays open at every scope, with or without the override: reading their environment, and forging the agent's result through claude's output pipe (#216) |
 
 `boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
 seccomp) and `nsdelegate` have no override: the runtime refuses such a host
@@ -345,14 +345,28 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
   miss fast commits on a file system that a neighbour makes commit many
   times a second; the first `create`'s own name files then move the
   counters, and the next one refuses (ADR-049, D6).
-- Yama's scope 1 leaves open, between the processes of one exec (ADR-060,
-  D7): reading an ancestor's `/proc/<pid>/environ`, which for the agent
-  holds the token (the documented MVP exception, until the gateway mode of
-  #20); writing an ancestor's pipes through a `/proc/<pid>/fd/<n>` reopen
-  at every scope, so forged lines on claude's standard output reach the
-  runner as claude's (a second result or a line after the result fails the
-  job; other lines are stored in the transcript); signals to the ancestor,
-  which fail the job or run it into its wall limit; reads of `maps`, the
-  `cwd` and `root` links, `kcmp` and `pidfd_open`; and a process that
-  names its own tracer with `prctl(PR_SET_PTRACER)`, which scope 2 would
-  close and which is not measured for the pinned claude build.
+- **Any program of an exec can forge the agent's result, at every Yama
+  scope** (ADR-060, D7 item 2). This is open; #216 is where it is to be
+  closed. A descendant reopens an ancestor's pipes through
+  `/proc/<pid>/fd/<n>` for reading as well as for writing, which Yama does
+  not restrict. A program the agent runs can read claude's result line
+  off claude's standard output before the runner does, stop claude, write
+  a result of its own and continue claude. The runner then sees one
+  result, the forged one, with exit 0. Its structured output becomes the
+  triage verdict and the root cause, and its cost is what the job is
+  charged. The stream parser's rules against a second result do not catch
+  it. Measured in a pod at scope 0: 13 of 20 execs forged. The read
+  reopen itself is pinned at every scope by `ancestor_memory_by_yama_scope`.
+  Claude's other pipes (tool output, MCP stdio) can be read and written the
+  same way.
+- Yama's scope 1 also leaves open, between the processes of one exec
+  (ADR-060, D7):
+  - reading an ancestor's `/proc/<pid>/environ`, which for the agent
+    holds the token (the documented MVP exception, until the gateway mode
+    of #20);
+  - signals to the ancestor: a stop and a continue the runner does not
+    see, or a kill, which fails the job or runs it into its wall limit;
+  - reads of `maps`, the `cwd` and `root` links, `kcmp` and `pidfd_open`;
+  - a process that names its own tracer with `prctl(PR_SET_PTRACER)`.
+    Scope 2 would close that, and it is not measured for the pinned
+    claude build.
