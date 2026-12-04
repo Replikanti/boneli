@@ -988,6 +988,7 @@ impl ModelSandbox {
             Some(IsolationBug::StdoutIsHostFile) => fds[1] = (1, "file", 0, 0),
             // The operator's terminal, /dev/pts/0.
             Some(IsolationBug::StdinIsTerminal) => fds[0] = (0, "char", 136, 0),
+            Some(IsolationBug::StderrClosed) => fds[2] = (2, isolation::CLOSED_DESCRIPTOR, 0, 0),
             _ => {}
         }
         let terminal = u64::from(self.has(IsolationBug::ControllingTerminal));

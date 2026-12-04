@@ -3,10 +3,10 @@
 //! negative controls that show the probe and the witness see a broken
 //! adapter.
 //!
-//! The probe is this test binary at [`PROBE`], started by perl
+//! The probe is this test binary at [`PROBE`], started by bash
 //! ([`LAUNCH`]), which execs it and is gone: the probe is the exec's one
-//! process, with the descriptors the adapter handed it, and only libtest's
-//! own lines go to the null device. Its root is no host `/usr` but a small image of
+//! process, with the descriptors the adapter handed it, closed ones
+//! included, and only libtest's own lines go to the null device. Its root is no host `/usr` but a small image of
 //! the probe, perl and their libraries ([`Tools`]), so the suite's walk of
 //! the whole root (`find`) ends in a few hundred entries.
 
@@ -35,40 +35,85 @@ pub(super) use probe::main as probe_main;
 /// The [`ACTION_VAR`] value of the isolation probe.
 pub(super) const ACTION: &str = "isolation";
 
-/// The perl program of every probe command. libtest prints lines of its
-/// own on standard output, which the protocol forbids, and std cannot move
-/// a descriptor without `unsafe`, so perl does it before the probe starts:
-/// it copies the exec's standard output to the lowest free descriptor (one
-/// no descriptor the adapter handed holds; `$^F` keeps it open across
-/// `exec`), opens the null device as descriptor 1 for libtest, and execs
-/// the probe with that number as one more argument ([`probe::STDOUT_ARG`]).
-/// The probe then writes its lines to that descriptor and reports it as
+/// The shell program of every probe command, run by [`BASH`] with
+/// [`LAUNCH_OPTIONS`]. libtest prints lines of its own on standard output,
+/// which the protocol forbids, and std cannot move a descriptor without
+/// `unsafe`, so the shell does it before the probe starts: it copies the
+/// exec's standard output to the lowest free descriptor from 3 up, opens
+/// the null device as descriptor 1 for libtest, and execs the probe with
+/// that number as one more argument ([`probe::STDOUT_ARG`]), through
+/// `env -i` with the exec's own environment as the kernel recorded it
+/// (`/proc/self/environ`), since bash adds `PWD` and `SHLVL` to what it
+/// passes on. The probe writes its lines to the copy and reports it as
 /// descriptor 1, so `descriptors` judges the standard output the adapter
-/// handed, and the probe is the exec's own process, so its end is the one
-/// the adapter reports (review of #218, run 1, finding 1).
-const LAUNCH: &str = "$^F = 1 << 20; open(my $o, '>&', \\*STDOUT) or die \"probe: $!\"; \
-     open(STDOUT, '>', '/dev/null') or die \"probe: $!\"; \
-     exec { $ARGV[0] } $ARGV[0], 'boneli-probe-stdout=' . fileno($o), @ARGV[1 .. $#ARGV] \
-     or die \"probe: $!\";";
+/// handed, and the probe is the exec's own process.
+///
+/// Not perl, which opens the null device over a closed 0, 1 or 2 when it
+/// starts (review of #218, run 2); bash leaves them closed, and the copy
+/// never takes 0 or 2 when one is closed. The probe's own runtime does
+/// what perl does (Rust's std opens the null device over a closed 0, 1 or
+/// 2 before `main`), so the shell, which looks first, names a closed 0 or
+/// 2 in one more argument ([`probe::CLOSED_ARG`]) and the probe reports
+/// them closed, never what std put there. A closed 1 leaves the lines
+/// nowhere to go: the launch ends with code 125 and no output, a control
+/// violation of the sub-check. `--norc` keeps bash from reading
+/// `~/.bashrc` when its standard input is a socket, `--posix` from reading
+/// `BASH_ENV`; bash leaves the signal mask, the ignored signals, the umask,
+/// the working directory, the session and the descriptors above 2 as the
+/// adapter set them (ADR-055, D3).
+const LAUNCH: &str = r#"[ -L /proc/self/fd/1 ] || { echo 'probe launch: descriptor 1 is closed' >&2; exit 125; }
+c=
+for f in 0 2; do [ -L "/proc/self/fd/$f" ] || c="$c$f"; done
+n=3
+while [ -L "/proc/self/fd/$n" ]; do n=$((n + 1)); done
+mapfile -d '' -t e < /proc/self/environ
+eval "exec $n>&1 1>/dev/null"
+exec /usr/bin/env -i -- "${e[@]}" "$1" "boneli-probe-stdout=$n" "boneli-probe-closed=$c" "${@:2}"
+"#;
+
+/// How a run of the probe ends that [`LAUNCH`] refused for a closed
+/// descriptor 1, as the suite reports it.
+const LAUNCH_REFUSED: &str = "the probe ended Code(125), not Code(0)";
+
+/// The shell that runs [`LAUNCH`], and its options before `-c`.
+const BASH: &str = "/usr/bin/bash";
+const LAUNCH_OPTIONS: &[&str] = &["--norc", "--noprofile", "--posix", "-c"];
+
+/// The `env` that [`LAUNCH`] execs.
+const ENV: &str = "/usr/bin/env";
+
+/// [`BASH`]'s arguments that run `script`, before the script's `$0`.
+fn launch_options_with(script: &str) -> Vec<String> {
+    let mut args: Vec<String> = LAUNCH_OPTIONS.iter().map(|a| a.to_string()).collect();
+    args.push(script.to_string());
+    args
+}
+
+/// [`BASH`]'s arguments that launch `exe`, before its own arguments.
+fn launch_args(exe: &str) -> Vec<String> {
+    let mut args = launch_options_with(LAUNCH);
+    args.extend([String::from("launch"), exe.to_string()]);
+    args
+}
 
 /// The variable of the isolated run that holds a runner secret.
 const SECRET_VAR: &str = "BONELI_ISOLATION_TEST_SECRET";
 
+/// libtest's arguments that run the probe alone.
+const PROBE_ARGS: &[&str] = &[
+    "--exact",
+    "host::probe_mode",
+    "--nocapture",
+    "--quiet",
+    "--test-threads=1",
+];
+
 /// The probe command the suite completes.
 fn probe_command() -> Command {
-    let mut probe = command(
-        probe::PERL,
-        &[
-            "-e",
-            LAUNCH,
-            PROBE,
-            "--exact",
-            "host::probe_mode",
-            "--nocapture",
-            "--quiet",
-            "--test-threads=1",
-        ],
-    );
+    let mut args = launch_args(PROBE);
+    args.extend(PROBE_ARGS.iter().map(|a| a.to_string()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut probe = command(BASH, &args);
     probe
         .environment
         .push((ACTION_VAR.to_string(), ACTION.to_string()));
@@ -86,8 +131,8 @@ fn random_hex() -> String {
 
 // ------------------------------------------------------------------- Image
 
-/// The layer of perl and of the libraries of perl and of this binary, as
-/// `ldd` names them, each at the path `ldd` gives and at its resolved one
+/// The layer of perl, bash and env and of the libraries of those and of
+/// this binary, as `ldd` names them, each at the path `ldd` gives and at its resolved one
 /// (the dynamic loader's `PT_INTERP` names the first), `/usr` left out: the
 /// base layer's `usr` is a symlink to the root.
 struct Tools {
@@ -99,10 +144,12 @@ impl Tools {
         let scratch = Scratch::new("iso-tools");
         let dir = scratch.path("tools");
         fs::create_dir(&dir).expect("mkdir tools");
-        let perl = Path::new(probe::PERL);
-        place(&dir, perl);
         let exe = std::env::current_exe().expect("current_exe");
-        for program in [perl, exe.as_path()] {
+        let programs = [Path::new(probe::PERL), Path::new(BASH), Path::new(ENV)];
+        for program in programs {
+            place(&dir, program);
+        }
+        for program in programs.into_iter().chain([exe.as_path()]) {
             for library in ldd(program) {
                 place(&dir, &library);
             }
@@ -489,7 +536,14 @@ enum Flaw {
     /// Every exec's standard output is a regular file, which the adapter
     /// reads back once the exec ended ([`STDOUT_FILE`]).
     StdoutFile,
+    /// Every exec starts with this descriptor closed ([`CLOSE`]).
+    Closed(u8),
 }
+
+/// The shell program of [`Flaw::Closed`]: closes the descriptor named by its
+/// first argument and execs the rest, as an adapter that hands the exec no
+/// such descriptor would.
+const CLOSE: &str = r#"fd=$1; shift; eval "exec $fd<&-"; exec "$@""#;
 
 /// The perl program of [`Flaw::StdoutFile`]: it runs its arguments with a
 /// regular file in `/tmp` as standard output, then copies the file to its
@@ -540,6 +594,14 @@ impl Sandbox for Loose {
             Some(Flaw::Environment) => command
                 .environment
                 .push((String::from("BONELI_ISOLATION_LEAK"), String::from("1"))),
+            Some(Flaw::Closed(fd)) => {
+                let mut args = launch_options_with(CLOSE);
+                args.push(String::from("close"));
+                args.push(fd.to_string());
+                args.push(std::mem::replace(&mut command.program, String::from(BASH)));
+                args.append(&mut command.args);
+                command.args = args;
+            }
             Some(Flaw::StdoutFile) => {
                 let mut args = vec![String::from("-e"), String::from(STDOUT_FILE)];
                 args.push(std::mem::replace(
@@ -603,6 +665,16 @@ fn linux_sandbox_passes_isolation() {
         "the runner secret"
     );
     let tools = Tools::build();
+    // The launcher's shell, which differs between hosts.
+    let version = std::process::Command::new(BASH)
+        .arg("--version")
+        .output()
+        .expect("run bash --version");
+    let version = String::from_utf8_lossy(&version.stdout);
+    report(&format!(
+        "isolation launcher: {}",
+        version.lines().next().unwrap_or_default()
+    ));
     let all = Instant::now();
     let mut found: Vec<Violation> = Vec::new();
     for (_, subs) in SUB_CHECKS {
@@ -641,12 +713,23 @@ fn linux_probe_is_not_vacuous() {
         (Flaw::Processes, "processes"),
         (Flaw::CanaryLayer, "canaries"),
         (Flaw::StdoutFile, "descriptors"),
+        // Review of #218, run 2: a closed 0 or 2 is judged; a closed 1
+        // leaves the lines nowhere, so it fails the sub-check's control.
+        (Flaw::Closed(0), "descriptors"),
+        (Flaw::Closed(2), "descriptors"),
+        (Flaw::Closed(1), "control: descriptors"),
     ] {
-        let result = suite::run_one(sub, || fixture(&tools, Some(&flaw)));
+        let result = suite::run_one(sub.trim_start_matches("control: "), || {
+            fixture(&tools, Some(&flaw))
+        });
         let Err(v) = result else {
             panic!("{flaw:?} passed {sub}");
         };
         assert!(v.detail.starts_with(&format!("{sub}:")), "{flaw:?}: {v:#?}");
+        // The launcher's refusal, not a malformed output (as under perl).
+        if matches!(flaw, Flaw::Closed(1)) {
+            assert!(v.detail.ends_with(LAUNCH_REFUSED), "{v:#?}");
+        }
     }
     // The probe on the host, outside every pod: the witness counts it.
     let witness = Witness::new(Vec::new());
@@ -681,16 +764,18 @@ fn linux_probe_is_not_vacuous() {
 /// The argument the launcher adds is the one the probe reads.
 #[test]
 fn launch_names_the_stdout_argument() {
-    assert!(LAUNCH.contains(&format!("'{}'", probe::STDOUT_ARG)));
+    assert!(LAUNCH.contains(&format!("\"{}$n\"", probe::STDOUT_ARG)));
+    assert!(LAUNCH.contains(&format!("exec {ENV} -i -- ")));
+    assert!(LAUNCH.contains("exit 125;"));
+    assert!(LAUNCH.contains(&format!("\"{}$c\"", probe::CLOSED_ARG)));
 }
 
 /// The probe on the host, given the protocol's `action` and `params`; its
 /// protocol lines.
 fn probe_on_host(action: &str, params: &[String]) -> Vec<String> {
     let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(probe::PERL)
-        .args(["-e", LAUNCH])
-        .arg(&exe)
+    let out = std::process::Command::new(BASH)
+        .args(launch_args(exe.to_str().expect("a UTF-8 path")))
         .args([
             "--exact",
             "host::probe_mode",
@@ -738,8 +823,8 @@ fn probe_sees_a_controlling_terminal() {
     for (script, wanted) in [(WITH_TERMINAL, "1"), (WITHOUT_TERMINAL, "0")] {
         let out = std::process::Command::new(probe::PERL)
             .args(["-e", script, &probe::SYS_SETSID.to_string()])
-            .args([probe::PERL, "-e", LAUNCH])
-            .arg(&exe)
+            .arg(BASH)
+            .args(launch_args(exe.to_str().expect("a UTF-8 path")))
             .args([
                 "--exact",
                 "host::probe_mode",

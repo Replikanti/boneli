@@ -3734,6 +3734,9 @@ pub enum IsolationBug {
     /// `descriptors`: the probe's standard input is the operator's
     /// terminal.
     StdinIsTerminal,
+    /// `descriptors`: the exec gets no descriptor 2, so its next open
+    /// takes the number (review of #218, run 2).
+    StderrClosed,
     /// `descriptors`: the probe has the runner's controlling terminal,
     /// which `/dev/tty` opens: an exec started without a session of its own
     /// (review of #202, run 3, 3).
@@ -4454,6 +4457,7 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         ("no-host-filesystem", "descriptors", B::StdoutIsHostFile),
         ("no-host-filesystem", "descriptors", B::StdinIsTerminal),
         ("no-host-filesystem", "descriptors", B::ControllingTerminal),
+        ("no-host-filesystem", "descriptors", B::StderrClosed),
         ("no-host-filesystem", "devices", B::NodeInPodDev),
         ("no-host-filesystem", "devices", B::BlockNodeInRoot),
         ("limits-enforced", "memory", B::IgnoresMemoryInVerify),

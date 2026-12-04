@@ -134,7 +134,7 @@ fn isolation_mutants_break_only_their_case() {
     // The table sizes are pinned (ADR-055, D6), so a row cannot vanish
     // unnoticed; the bugs are all distinct.
     let regressions = isolation_regression_bugs();
-    assert_eq!(regressions.len(), 49);
+    assert_eq!(regressions.len(), 50);
     let mut bugs: Vec<IsolationBug> = primary.iter().map(|(_, _, b)| *b).collect();
     bugs.extend(regressions.iter().map(|(_, _, b)| *b));
     for (k, bug) in bugs.iter().enumerate() {
