@@ -1210,9 +1210,15 @@ fn open_refuses_other_images_than_at_prepare() {
         "{got:?}"
     );
     assert_eq!(rig.sandbox.creates(), creates);
+    // The refused open gave its use back: the layer is released.
+    rig.pods
+        .release(&prepared)
+        .expect("release after other root filesystems");
+    assert_eq!(rig.sandbox.live_layers(), 0);
 
     let rig = Rig::new();
     let prepared = rig.prepare(&green()).expect("prepare");
+    let creates = rig.sandbox.creates();
     rig.images.exempt("library/postgres");
     let got = rig
         .pods
@@ -1223,6 +1229,7 @@ fn open_refuses_other_images_than_at_prepare() {
     );
     assert_eq!(rig.sandbox.creates(), creates);
     rig.pods.release(&prepared).expect("release");
+    assert_eq!(rig.sandbox.live_layers(), 0);
 }
 
 /// An `open` whose pod cannot be created, and one that fails after the
@@ -1327,6 +1334,27 @@ fn sizing_measures_the_data_directory() {
             .iter()
             .any(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
     );
+}
+
+/// The text of the sizing check's script measures the file system of its
+/// argument: run on the host with `sh -c` as the adapter runs it in the
+/// pod, `/proc` (procfs reports no free blocks) reads 0 free bytes and the
+/// crate's own directory, on a file system with room, more. The fake pods
+/// key on the constant and the real-pod fixture's data directory shares
+/// `/tmp`'s file system, so neither would see a script that ignores `$1`.
+#[test]
+fn stat_script_measures_its_argument() {
+    let free = |path: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", crate::pod::STAT_SCRIPT, "sh", path])
+            .output()
+            .expect("run sh");
+        assert!(out.status.success(), "{path}: {out:?}");
+        readback::free_bytes(&out.stdout).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    assert_eq!(free("/proc"), 0);
+    let roomy = free(env!("CARGO_MANIFEST_DIR"));
+    assert!(roomy > 0, "{roomy}");
 }
 
 /// A directory of the discovered name that the workspace carried before
