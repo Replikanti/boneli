@@ -363,11 +363,17 @@ Node reads its file arguments as glob patterns (measured with 22.22.2:
 character (`* ? [ ] { } ( ) ! + @`, and `\`, which no `RelativePath`
 holds) could have run other files, and such a report is `Selection`.
 Otherwise the suite's single command named one file and Node ran nothing
-else, so every case came from it; the name must still match exactly. Two
-consequences of Node's layout fail closed: a case name with `"` comes
-back escaped twice (`&amp;quot;`), so its single test is `Selection`; and
-Node writes an error's text into XML comments, so an error that contains
-`--` makes the report unreadable (`NoReport` under a judged exit).
+else, so every case came from it; the name must still match exactly. One
+consequence of Node's layout fails closed: a case name with `"` comes
+back escaped twice (`&amp;quot;`), so its single test is `Selection`.
+Node also writes an error's text and its diagnostics into XML comments,
+and escapes every `--` in them as `&#45;&#45;` (checked with Node
+22.23.5, the pinned image's version, and 22.22.2: an error `late -- dash
+--- triple ending-` thrown after its test and a diagnostic with `--` and
+`----` gave valid comments), so such a report stays readable. The
+reader's refusal of `--` in a comment is kept for a reporter that does
+not escape; no runner measured here produces one, so that refusal is an
+untested fail-closed case (`NoReport` under a judged exit).
 
 ### D7. The green rule
 
@@ -515,37 +521,80 @@ platform and the pod user.
   configuration with egress needs the broker named `egress`, one without
   takes none; any other combination is `Config` before any pod. Every
   image is pulled with the configuration's origin and the root's
-  platform, unchanged (ADR-032). The `Prepare` pod holds the first
-  container only; each step runs as `<shim> --forward egress=<port> --
+  platform, unchanged (ADR-032). A pull that reports an operator
+  exemption ends the `prepare` with `Prepare` before any pod: ADR-032 S5
+  requires the first use case that pulls an agent's reference to record
+  the exemption, and the `Replica` port has nowhere to return one.
+  Carrying the exemption through the port is a requirement on the issue
+  that first needs exempted images under a replica, #14; until then an
+  exempted image cannot be used in a replica, and nothing runs
+  unrecorded. The `Prepare` pod holds the first container only; each step
+  runs as `<shim> --forward egress=<port> --
   <program> <args>` (ADR-050) with the step's environment followed by the
   runner's proxy variables (`HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
   `http_proxy`, `YARN_HTTPS_PROXY`, `YARN_HTTP_PROXY` =
   `http://127.0.0.1:<port>`, `NO_PROXY`/`no_proxy` = loopback; the loader
   refuses a configuration that sets them, D4). A step that does not exit
-  0 is `Prepare` with the end of its output. Then `find . -name <discover>
-  -prune -type d -print0` (the name escaped, so it never acts as a
-  pattern); its output is read strictly (NUL-separated, UTF-8, no line
+  0 is `Prepare` with the end of its output. The discovery is `find .
+  -name <discover> -prune -type d -print0` (the name escaped, so it never
+  acts as a pattern), run once before the first step and once after the
+  last; each output is read strictly (NUL-separated, UTF-8, no line
   breaks, a `RelativePath` that ends in the name, at most 1,024 entries,
-  D8), joined with the explicit paths and sorted; nothing to seal and
-  overlapping paths are `Prepare`, and the sandbox's seal caps (ADR-057)
-  bound the rest. Every failure destroys the pod.
+  D8). Only the directories of the second listing that the first did not
+  hold are sealed: dependency layers are what the steps created, and a
+  directory the workspace already carried (a repository that commits
+  `test/fixtures/node_modules`, for example) stays workspace content,
+  which the sandbox would refuse to seal or to mount over. The found
+  directories are joined with the explicit paths and sorted; nothing to
+  seal and overlapping paths are `Prepare`, and the sandbox's seal caps
+  (ADR-057) bound the rest. The limit of the rule: an install that writes
+  into a directory the repository already carries is not sealed there, so
+  those files are missing in every later pod and the run is red, never
+  green; listing that directory in `paths` does not help either, because
+  it holds tracked files, which the sandbox does not seal or mount over.
+  Every failure destroys the pod.
 - **open**: `Verify` takes no broker (contract), `Prepare` is refused.
-  The pod holds every container and the sealed layer, under
-  `[limits.run]`. Services start in order; each health command runs
-  every 500 ms from the start of the first try, each try bounded by
-  10 s or `health_ms` if shorter, the last at or before `health_ms`; a
-  try that times out is a failed try; with none passing it is
+  Every image is pulled again, the way `prepare` pulled it, before the
+  pod is created, and the store must hand out the root filesystems of
+  `prepare` (otherwise `Failed`, and no pod is created; a pull that now
+  reports an exemption likewise). Nothing keeps an image in the store
+  between `prepare` and `open`: other pulls can trim it (ADR-025), and
+  the `ImageStore` port offers `pull` and no lease (`OciImageStore`'s
+  leases are its own, and an adapter cannot depend on another adapter).
+  A pull is what the port has: a warm one makes no request for an
+  operator's reference (ADR-009 D8) and one manifest request for an
+  agent's (ADR-032 S6, which asks the registry again on purpose), an
+  evicted image is fetched again by the digest the configuration pins,
+  and the port's contract gives the same root filesystem for the same
+  reference. Holding a lease would need a port change for no gain the
+  pull does not give; what is left is the moment between this pull and
+  the create, which every caller of the port has, and a create that fails
+  there is `Failed` and the next `open` pulls again. The pod holds every
+  container and the sealed layer, under `[limits.run]`. Services start
+  in order; each health command runs every 500 ms from the start of the
+  first try, each try bounded by 10 s or `health_ms` if shorter, the last
+  at or before `health_ms`; a try that times out is a failed try; with none passing it is
   `Unhealthy` with the count of tries and the end of the last output.
   Setup steps run in order and the first failure stops them (`Setup`
   with the step). The data: `CREATE DATABASE "<seed>"` with the data
   shell's `psql`, the data steps with `{seed_url}`, `load` of
   `database:<seed>`, `DROP DATABASE "<seed>" WITH (FORCE)`, then
   ADR-048's sizing rule before any copy: the snapshot's
-  `pg_database_size` and `pg_size_bytes(max_wal_size)` from the server,
-  the free bytes of the database container's `/tmp` from `stat -f`
-  (blocks free to a user × block size), and free ≥ `max_live_copies` ×
-  size + `max_wal_size`, inclusive, overflow refused. Any failure is
-  `Data` and destroys the pod. A snapshot or copy handle that is not a
+  `pg_database_size`, `pg_size_bytes(max_wal_size)` and
+  `current_setting('data_directory')` from the server in one query (the
+  directory read strictly: absolute, at most 4,095 bytes, `PATH_MAX`
+  less its NUL, no control characters), the free bytes of the file system
+  that holds that directory from `stat -f -- <directory>` (blocks free to
+  a user × block size), and free ≥ `max_live_copies` × size +
+  `max_wal_size`, inclusive, overflow refused. The data directory, not
+  `/tmp`, is measured because the copies and the WAL are written there,
+  and nothing in the format ties it to `/tmp`: a server with its data
+  under `/dev/shm` would pass a check of `/tmp` and fail a later copy
+  with ENOSPC in the middle of a run. Reading the setting needs a role
+  that may read it (a superuser, or a member of `pg_read_all_settings`);
+  without one the read fails and the open is `Data`. Tablespaces and a
+  `pg_wal` moved off the data directory's file system are not measured.
+  Any failure is `Data` and destroys the pod. A snapshot or copy handle that is not a
   database name is refused before it reaches SQL or a URL.
 - **run_data and test**: a run's copy is made on its first use and kept
   per `RunId`; one past `max_live_copies` is `Data` before any copy. A
@@ -560,8 +609,8 @@ platform and the pod user.
 - **What an image must have**: `/bin/rm`, `/bin/cat` and, with
   `discover`, `/usr/bin/find` in the first container; the data shell,
   `psql` and `stat` (on the data environment's `PATH`) in the database
-  container. Debian-based images such as `node:22` and `postgres:17`
-  have them.
+  container, and a data role that may read `data_directory`.
+  Debian-based images such as `node:22` and `postgres:17` have them.
 - Everything read back from a pod (reports, discovery, sizes, output in
   details) is hostile: bounded by the exec's limit, read by `junit` and
   `readback`, escaped and cut to its last 4,096 bytes in details.
@@ -574,7 +623,14 @@ without egress, a `Verify` pod without one, the origin of every pull,
 setup order, a failed seed, the data prefix, the sizing bound at exactly
 F and one byte under, health at 0, 500, 1,000 and 1,500 ms and none
 after, a report at `report_bytes` and one byte over, the exclusions of
-each platform, discovery output and overlaps.
+each platform, discovery output and overlaps. Review run 1 added: an
+exempted image refused at `prepare` with nothing created, `open` after
+the store forgot every image, `open` refusing other root filesystems
+or an exemption, a data directory off `/tmp` measured on its own file
+system, a directory the workspace carried left out of the seal, a
+failed `open` and a failed Prepare-pod destroy leaving no layer behind,
+and a health try capped at 10 s under a longer `health_ms`; each was
+checked by a hand-applied mutant that the test kills.
 
 **Measured in a pod** (part 3, x86_64 dev host, 2026-12-04): the fixture
 project `crates/boneli-acceptance/fixtures/replica-node` (Node's test
@@ -588,6 +644,15 @@ egress, discovery, seal) 0.9 s and 2.3 s, with 1 connection to
 report about 1.3 KB) 0.3-0.8 s; single tests 0.2-0.7 s each; close 0.2-0.5 s.
 The two image pulls before it took 98 s and 165 s, which is Docker
 Hub's, not the adapter's. CI runs the same test on x86_64 and arm64.
+After review run 1 (the second pull at `open`, the discovery listing
+before the steps, the data directory's file system in the sizing rule) a
+third run on the same host passed with the same results: prepare 0.8 s
+(1 connection, 0 refused, 6,751 B), open 1.6 s, copies 0.1 s, baseline
+0.2 s and green, the two hidden shapes not green, pulls 45.3 s and
+27.5 s, 81.8 s in all; the fixture's data directory (its `PGDATA`) is
+`/tmp/pgdata`.
+
+## Consequences
 
 - The core gains a port and a contract; the format lives in one adapter,
   so a second format (or a second adapter over the same format) needs no
@@ -628,6 +693,15 @@ Hub's, not the adapter's. CI runs the same test on x86_64 and arm64.
 - **Negative:** a configuration that lists suites with a shorter suffix
   first must be reordered; one whose suites share a suffix must be split
   differently.
+- **Negative:** an image an operator exemption lets in cannot be used in
+  a replica until #14 carries the exemption through the port (D9).
+- **Negative:** an install that writes into a `discover` directory the
+  repository already carries is not sealed there, and no configuration
+  can seal it, so such a repository's runs are red, never green (D9).
+- **Negative:** every `open` pulls its images again: warm that is no
+  request for an operator's configuration and one manifest request per
+  image for an agent's (ADR-032 S6), and an image trimmed since `prepare`
+  is fetched again, which costs the registry's time (D9).
 
 ## Alternatives considered
 

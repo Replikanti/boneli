@@ -212,8 +212,10 @@ struct Rig {
 impl Rig {
     fn with(knobs: Knobs, images: FakeImages, platform: &str) -> Rig {
         let timer = Arc::new(FakeTimer::default());
-        let sandbox = Arc::new(FakeSandbox::new(knobs, Some(Arc::clone(&timer))));
         let images = Arc::new(images);
+        let sandbox = Arc::new(
+            FakeSandbox::new(knobs, Some(Arc::clone(&timer))).with_images(Arc::clone(&images)),
+        );
         let data = Arc::new(Mutex::new(DataLog::default()));
         let plans = Arc::new(Mutex::new(Vec::new()));
         let factory = {
@@ -377,8 +379,9 @@ fn pod_adapter_passes_the_contract() {
 
 /// Every prepare step runs as `shim --forward egress=<port> -- <program>
 /// <args>`, with the runner's proxy variables after the step's own, in the
-/// first container of a `Prepare` pod that has the egress broker; then the
-/// discovery, the seal of what it found, and the destroy.
+/// first container of a `Prepare` pod that has the egress broker, between
+/// two listings of the discovery; then the seal of what it found, and the
+/// destroy.
 #[test]
 fn prepare_steps_go_through_the_shim() {
     let rig = Rig::new();
@@ -394,7 +397,7 @@ fn prepare_steps_go_through_the_shim() {
     assert_eq!(spec.user, 999);
     let execs = rig.sandbox.execs();
     for (k, word) in ["install", "engines"].into_iter().enumerate() {
-        let c = &execs[k];
+        let c = &execs[k + 1];
         assert_eq!(c.program, SHIM);
         assert_eq!(
             c.args,
@@ -422,22 +425,25 @@ fn prepare_steps_go_through_the_shim() {
         }
     }
     assert_eq!(
-        execs[0].environment.first(),
+        execs[1].environment.first(),
         Some(&(String::from("HOME"), String::from("/tmp/home")))
     );
-    assert_eq!(execs[2].program, FIND);
-    assert_eq!(
-        execs[2].args,
-        [
-            ".",
-            "-name",
-            "node_modules",
-            "-prune",
-            "-type",
-            "d",
-            "-print0"
-        ]
-    );
+    for k in [0, 3] {
+        assert_eq!(execs[k].program, FIND);
+        assert_eq!(
+            execs[k].args,
+            [
+                ".",
+                "-name",
+                "node_modules",
+                "-prune",
+                "-type",
+                "d",
+                "-print0"
+            ]
+        );
+    }
+    assert_eq!(execs.len(), 4);
     assert!(
         calls.iter().any(|c| matches!(c, Call::Seal { paths, .. }
             if paths == &[RelativePath::parse("node_modules").expect("path")])),
@@ -477,7 +483,8 @@ fn prepare_without_egress_has_no_broker() {
     };
     assert!(spec.brokers.is_empty());
     let execs = rig.sandbox.execs();
-    assert_eq!(execs[0].program, "/fake/step");
+    assert_eq!(execs[0].program, FIND);
+    assert_eq!(execs[1].program, "/fake/step");
     assert!(
         execs.iter().all(|c| c.program != SHIM
             && !c
@@ -633,7 +640,7 @@ fn data_is_built_then_sized() {
         sql[2].starts_with("SELECT pg_database_size('rp_s1')"),
         "{sql:?}"
     );
-    assert_eq!(sql[3], "sh");
+    assert_eq!(sql[3], "/tmp/pgdata");
     let seed = rig
         .sandbox
         .execs()
@@ -1137,4 +1144,235 @@ fn parts_are_checked() {
         build("rp", SHIM, "linux/amd64", u32::MAX),
         Err(PartsProblem::User)
     );
+}
+
+// ------------------------------------------------------- review run 1
+
+/// An image an operator exemption let in ends the `prepare` with `Prepare`
+/// before any pod: ADR-032 S5 wants it on a record, and the `Replica`
+/// port has nowhere to return one (ADR-058, D9). The images after it are
+/// not pulled, and nothing is created or left behind.
+#[test]
+fn exempted_image_refused_at_prepare() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let mut config = green();
+    config.origin = ImageOrigin::Agent;
+    let got = rig.prepare(&config);
+    assert!(
+        matches!(&got, Err(ReplicaError::Prepare { detail })
+            if detail.contains("library/node@sha256:1111")
+                && detail.contains("docker.io/library/")
+                && detail.contains("exemption")),
+        "{got:?}"
+    );
+    assert_eq!(rig.images.pulls().len(), 1);
+    assert_eq!(rig.sandbox.creates(), 0);
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.sandbox.live_layers(), 0);
+}
+
+/// `open` pulls every image again, so an image the store evicted after
+/// `prepare` is back before the pod is created; with the store forgetting
+/// everything between the two the pod still opens.
+#[test]
+fn open_pulls_the_images_again() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    assert_eq!(rig.images.pulls().len(), 2);
+    rig.images.forget_all();
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("open after an eviction");
+    let pulls = rig.images.pulls();
+    assert_eq!(pulls.len(), 4);
+    assert_eq!(pulls[2..], pulls[..2]);
+    rig.pods.close(&pod).expect("close");
+    rig.pods.release(&prepared).expect("release");
+}
+
+/// A pull at `open` that hands out another root filesystem than at
+/// `prepare`, or reports an exemption, is `Failed` before any pod is
+/// created, and the prepared entry stays releasable.
+#[test]
+fn open_refuses_other_images_than_at_prepare() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let creates = rig.sandbox.creates();
+    rig.images.move_images();
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail })
+            if detail.contains("rootfs:library/node:moved")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates);
+
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    rig.images.exempt("library/postgres");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates);
+    rig.pods.release(&prepared).expect("release");
+}
+
+/// An `open` whose pod cannot be created, and one that fails after the
+/// pod exists, both give the layer back: `release` succeeds after them.
+#[test]
+fn failed_open_leaves_the_layer_releasable() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    rig.sandbox.set(|k| k.create_fails = true);
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("creating the pod")),
+        "{got:?}"
+    );
+    rig.pods
+        .release(&prepared)
+        .expect("release after a failed create");
+    assert_eq!(rig.sandbox.live_layers(), 0);
+
+    let rig = Rig::knobs(|k| k.health_ok_after = 100);
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(got, Err(ReplicaError::Unhealthy { .. })),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    rig.pods
+        .release(&prepared)
+        .expect("release after a failed open");
+    assert_eq!(rig.sandbox.live_layers(), 0);
+}
+
+/// A Prepare pod whose destroy fails after the seal gives the layer back:
+/// no layer is left.
+#[test]
+fn failed_prepare_destroy_releases_the_layer() {
+    let rig = Rig::knobs(|k| k.destroy_fails = true);
+    let got = rig.prepare(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail })
+            if detail.contains("destroying the Prepare pod")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.sandbox.live_layers(), 0);
+}
+
+/// A health try is bounded by 10 s also when `health_ms` is longer.
+#[test]
+fn health_try_capped_at_ten_seconds() {
+    let rig = Rig::new();
+    rig.open(&edited("health_ms = 1500", "health_ms = 30000"))
+        .expect("open");
+    let walls: Vec<u64> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } if command.program == "/fake/health" => Some(limits.wall_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walls, [10_000]);
+}
+
+/// The sizing rule measures the file system of the data directory the
+/// server reports, not `/tmp`: with the data on a small file system and
+/// `/tmp` roomy the pod is `Data`, and no pod is left.
+#[test]
+fn sizing_measures_the_data_directory() {
+    let rig = Rig::knobs(|k| {
+        k.sizes = b"7532403|134217728|/dev/shm/pgdata\n".to_vec();
+        k.stat_at = vec![(String::from("/dev/shm/pgdata"), b"16384 4096\n".to_vec())];
+    });
+    let got = rig.open(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Data { detail })
+            if detail.contains("/dev/shm/pgdata") && detail.contains("need 149282534")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    let stat = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
+        .expect("the free-space read");
+    assert_eq!(stat.args[2..], ["sh", "/dev/shm/pgdata"]);
+    // A data directory the reader refuses ends the open before `stat`.
+    let rig = Rig::knobs(|k| k.sizes = b"7532403|134217728|pgdata\n".to_vec());
+    assert!(matches!(rig.open(&green()), Err(ReplicaError::Data { .. })));
+    assert!(
+        !rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
+    );
+}
+
+/// A directory of the discovered name that the workspace carried before
+/// the first prepare step stays workspace content: only what the steps
+/// created is sealed.
+#[test]
+fn discovery_leaves_out_what_the_workspace_carried() {
+    let rig = Rig::knobs(|k| {
+        k.discovery_before = b"./test/fixtures/node_modules\0".to_vec();
+        k.discovery = b"./node_modules\0./test/fixtures/node_modules\0".to_vec();
+    });
+    rig.prepare(&green()).expect("prepare");
+    let seals: Vec<Vec<RelativePath>> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Seal { paths, .. } => Some(paths),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seals,
+        [vec![RelativePath::parse("node_modules").expect("path")]]
+    );
+    // Only carried directories: nothing to seal.
+    let rig = Rig::knobs(|k| {
+        k.discovery_before = b"./test/fixtures/node_modules\0".to_vec();
+        k.discovery = b"./test/fixtures/node_modules\0".to_vec();
+    });
+    let got = rig.prepare(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Prepare { detail }) if detail.contains("nothing to seal")),
+        "{got:?}"
+    );
+    // The first listing is read as strictly as the second.
+    let rig = Rig::knobs(|k| k.discovery_before = b"./a\nb/node_modules\0".to_vec());
+    assert!(matches!(
+        rig.prepare(&green()),
+        Err(ReplicaError::Prepare { .. })
+    ));
+    assert!(
+        !rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.program == SHIM || c.program == "/fake/step")
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
 }

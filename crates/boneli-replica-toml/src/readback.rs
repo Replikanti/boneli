@@ -1,6 +1,7 @@
 //! What the pod adapter reads back from a pod, other than the JUnit report
 //! (ADR-058, D9): the discovered dependency directories, the snapshot's
-//! size and the server's WAL bound, and the free bytes of `/tmp`.
+//! size, the server's WAL bound and data directory, and the free bytes of
+//! the data directory's file system.
 //!
 //! Every byte here comes from a command that ran in the pod, so it is
 //! hostile input on the host: each reader takes the exact shape its command
@@ -113,20 +114,41 @@ fn one_line<'a>(what: &str, output: &'a [u8]) -> Result<&'a str, String> {
     Ok(text)
 }
 
-/// The snapshot's size `S` and the server's `max_wal_size` `W` in bytes,
-/// as `psql -At` prints `SELECT pg_database_size(..),
-/// pg_size_bytes(current_setting('max_wal_size'))`: one line `S|W`.
-pub fn database_size(output: &[u8]) -> Result<(u64, u64), String> {
+/// The longest data directory taken: `PATH_MAX`, 4,096 bytes with its
+/// NUL, so 4,095 bytes of path.
+pub const MAX_DATA_DIRECTORY_BYTES: usize = 4_095;
+
+/// The snapshot's size `S` and the server's `max_wal_size` `W` in bytes and
+/// its data directory, as `psql -At` prints `SELECT pg_database_size(..),
+/// pg_size_bytes(current_setting('max_wal_size')),
+/// current_setting('data_directory')`: one line `S|W|D`. `D` is the rest
+/// of the line after the second `|` (a path may hold `|`); it must be
+/// absolute, at most [`MAX_DATA_DIRECTORY_BYTES`] long and free of control
+/// characters.
+pub fn database_size(output: &[u8]) -> Result<(u64, u64, String), String> {
     let line = one_line("the size query's output", output)?;
-    let Some((size, wal)) = line.split_once('|') else {
+    let mut parts = line.splitn(3, '|');
+    let (Some(size), Some(wal), Some(directory)) = (parts.next(), parts.next(), parts.next())
+    else {
         return Err(format!(
-            "the size query's output {:?} is not <size>|<max_wal_size>",
+            "the size query's output {:?} is not <size>|<max_wal_size>|<data_directory>",
             escape_for_detail(line)
         ));
     };
+    if !directory.starts_with('/')
+        || directory.len() > MAX_DATA_DIRECTORY_BYTES
+        || directory.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "the data directory {:?} is not an absolute path of at most \
+             {MAX_DATA_DIRECTORY_BYTES} bytes without control characters",
+            escape_for_detail(directory)
+        ));
+    }
     Ok((
         decimal("the snapshot's size", size)?,
         decimal("max_wal_size", wal)?,
+        String::from(directory),
     ))
 }
 
@@ -149,7 +171,8 @@ pub fn free_bytes(output: &[u8]) -> Result<u64, String> {
 }
 
 /// The sizing rule of ADR-048 at run time: the free bytes `free` of the
-/// database container's `/tmp` must hold `copies` copies of the snapshot of
+/// file system of the server's data directory must hold `copies` copies of
+/// the snapshot of
 /// `size` bytes and the WAL of `wal` bytes, `free >= copies × size + wal`
 /// (inclusive). A need past `u64` is refused.
 pub fn sizing(free: u64, size: u64, copies: u64, wal: u64) -> Result<(), String> {
@@ -163,8 +186,8 @@ pub fn sizing(free: u64, size: u64, copies: u64, wal: u64) -> Result<(), String>
         Ok(())
     } else {
         Err(format!(
-            "/tmp of the database container has {free} free bytes; {copies} live copies of the \
-             snapshot of {size} bytes and max_wal_size {wal} need {need} (ADR-048)"
+            "its file system has {free} free bytes; {copies} live copies of the snapshot of \
+             {size} bytes and max_wal_size {wal} need {need} (ADR-048)"
         ))
     }
 }
@@ -309,17 +332,32 @@ mod tests {
             );
         }
         assert_eq!(
-            database_size(b"7532403|134217728\n"),
-            Ok((7_532_403, 134_217_728))
+            database_size(b"7532403|134217728|/tmp/pgdata\n"),
+            Ok((7_532_403, 134_217_728, String::from("/tmp/pgdata")))
         );
+        // The data directory is the rest of the line, `|` included.
+        assert_eq!(
+            database_size(b"1|2|/a|b\n"),
+            Ok((1, 2, String::from("/a|b")))
+        );
+        let longest = format!("1|2|/{}\n", "d".repeat(MAX_DATA_DIRECTORY_BYTES - 1));
+        assert!(database_size(longest.as_bytes()).is_ok());
+        let longer = format!("1|2|/{}\n", "d".repeat(MAX_DATA_DIRECTORY_BYTES));
+        assert!(database_size(longer.as_bytes()).is_err());
         for bad in [
             &b""[..],
             b"7532403\n",
             b"7532403|\n",
-            b"|1\n",
-            b"1|2|3\n",
-            b"1|2\nNOTICE\n",
-            b"a|1\n",
+            b"7532403|134217728\n",
+            b"|1|/d\n",
+            b"1|2|\n",
+            b"1|2|d\n",
+            b"1|2|/d\tx\n",
+            b"1|2|/d\x7f\n",
+            b"1|2|/d\nNOTICE\n",
+            b"1|2|/d\r\n",
+            b"1|2|/d\xff\n",
+            b"a|1|/d\n",
         ] {
             assert!(
                 database_size(bad).is_err(),

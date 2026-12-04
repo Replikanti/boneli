@@ -1546,16 +1546,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The pod adapter of `boneli-replica-toml` (part 3 of #13, ADR-058 D9,
   still proposed): `ReplicaPods` implements `Replica` over `ImageStore`,
   `Sandbox` and `DataSnapshot`. Prepare pulls every image with the
-  configuration's origin, runs the steps in a `Prepare` pod of the first
-  container through the shim's forward to the `egress` broker with the
-  runner's proxy variables, finds the `discover` directories (at most
-  1,024) and seals them with the explicit paths. Open makes an `Agent` or
-  a broker-less `Verify` pod with the sealed layer, starts the services
+  configuration's origin and refuses one an operator exemption let in
+  (ADR-032 S5 wants it recorded; carrying it through the port is left to
+  #14), runs the steps in a `Prepare` pod of the first container through
+  the shim's forward to the `egress` broker with the runner's proxy
+  variables, finds the `discover` directories the steps created (a
+  listing before the first step leaves out those the workspace carried;
+  at most 1,024) and seals them with the explicit paths. Open pulls every
+  image again and requires the root filesystems of prepare (nothing keeps
+  them in the store in between), makes an `Agent` or a broker-less
+  `Verify` pod with the sealed layer, starts the services
   and polls each health command every 500 ms up to its `health_ms`, runs
   the setup steps, builds the seed database with the data steps, loads it
   as the snapshot, drops the seed and applies ADR-048's sizing rule
-  (free bytes of the database container's `/tmp` at least max copies ×
-  snapshot size + `max_wal_size`) before any copy; any failure destroys
+  (free bytes of the file system of the server's `data_directory` at
+  least max copies × snapshot size + `max_wal_size`) before any copy;
+  any failure destroys
   the pod. Every suite command runs after `rm -f` of the report path, and
   the report is read with `cat` under `report_bytes`. Close removes the
   copies and always destroys the pod. Node's built-in `junit` reporter

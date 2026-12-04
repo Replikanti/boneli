@@ -18,16 +18,22 @@
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
-//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`]).
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`]). `find`
+//!   prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod
+//!   and [`Knobs::discovery`] after.
+//!
+//! The image store keeps the root filesystems it handed out until a test
+//! makes it forget them, and the sandbox, given the store, refuses to
+//! create a pod on a root filesystem the store does not hold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::{
     CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
-    ImageError, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled, Refusals, RelativePath,
-    RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SnapshotId,
-    SnapshotSource, TestCase,
+    ImageError, ImageExemption, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled, Refusals,
+    RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+    SnapshotId, SnapshotSource, TestCase,
 };
 use boneli_domain::RunId;
 
@@ -90,13 +96,18 @@ struct FakePod {
     spec: SandboxSpec,
     files: BTreeMap<String, Vec<u8>>,
     health_tries: u64,
+    /// A `/fake/step` ran in the pod.
+    stepped: bool,
 }
 
 /// What the fake sandbox does, set by a test.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Knobs {
-    /// What `find` prints.
+    /// What `find` prints after a `/fake/step` ran in the pod.
     pub(crate) discovery: Vec<u8>,
+    /// What `find` prints before any `/fake/step` ran in the pod: what
+    /// the workspace carries.
+    pub(crate) discovery_before: Vec<u8>,
     /// Health tries that fail before one passes.
     pub(crate) health_ok_after: u64,
     /// A failed health try times out rather than exiting 1.
@@ -105,6 +116,10 @@ pub(crate) struct Knobs {
     pub(crate) sizes: Vec<u8>,
     /// What `stat -f` prints.
     pub(crate) stat: Vec<u8>,
+    /// What `stat -f` prints for one path, in place of `stat`.
+    pub(crate) stat_at: Vec<(String, Vec<u8>)>,
+    /// `create` fails.
+    pub(crate) create_fails: bool,
     /// `destroy` fails (and still removes the pod).
     pub(crate) destroy_fails: bool,
     /// `seal` fails with this detail.
@@ -132,12 +147,13 @@ struct Inner {
 pub(crate) struct FakeSandbox {
     inner: Mutex<Inner>,
     clock: Option<Arc<FakeTimer>>,
+    images: Option<Arc<FakeImages>>,
 }
 
-/// A stdout of 600 MB free on `/tmp` and a snapshot of 7.5 MB with the
-/// default `max_wal_size` of 1 GiB.
+/// A stdout of 600 MB free, and a snapshot of 7.5 MB with a
+/// `max_wal_size` of 128 MiB in the data directory `/tmp/pgdata`.
 pub(crate) const ROOMY_STAT: &[u8] = b"153600 4096\n";
-pub(crate) const SMALL_SIZES: &[u8] = b"7532403|134217728\n";
+pub(crate) const SMALL_SIZES: &[u8] = b"7532403|134217728|/tmp/pgdata\n";
 
 fn result(code: i32, stdout: Vec<u8>, stderr: &str) -> ExecResult {
     ExecResult {
@@ -172,7 +188,14 @@ impl FakeSandbox {
                 ..Inner::default()
             }),
             clock,
+            images: None,
         }
+    }
+
+    /// A sandbox that creates pods only on root filesystems `images` holds.
+    pub(crate) fn with_images(mut self, images: Arc<FakeImages>) -> FakeSandbox {
+        self.images = Some(images);
+        self
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -299,7 +322,8 @@ impl FakeSandbox {
                 }
                 None => result(1, Vec::new(), "cat: No such file or directory"),
             },
-            FIND => result(0, knobs.discovery.clone(), ""),
+            FIND if pod.stepped => result(0, knobs.discovery.clone(), ""),
+            FIND => result(0, knobs.discovery_before.clone(), ""),
             SHELL if args.first().map(String::as_str) == Some("-c") => {
                 let script = args.get(1).map(String::as_str).unwrap_or_default();
                 if script == PSQL_SCRIPT {
@@ -318,13 +342,20 @@ impl FakeSandbox {
                         result(3, Vec::new(), "unknown SQL")
                     }
                 } else if script == STAT_SCRIPT {
-                    result(0, knobs.stat.clone(), "")
+                    let at = args.get(3).map(String::as_str);
+                    let stat = knobs
+                        .stat_at
+                        .iter()
+                        .find(|(path, _)| Some(path.as_str()) == at)
+                        .map_or(&knobs.stat, |(_, stat)| stat);
+                    result(0, stat.clone(), "")
                 } else {
                     result(2, Vec::new(), "unknown script")
                 }
             }
             "/fake/runner" => Self::runner(pod, args),
             "/fake/step" => {
+                pod.stepped = true;
                 let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
                 result(code, Vec::new(), &format!("step said {code}\n"))
             }
@@ -362,6 +393,18 @@ impl Sandbox for FakeSandbox {
                 detail: problem.to_string(),
             });
         }
+        if inner.knobs.create_fails {
+            return Err(SandboxError::Failed {
+                detail: String::from("the cgroup could not be created"),
+            });
+        }
+        if let Some(images) = &self.images
+            && let Some(gone) = spec.containers.iter().find(|c| !images.holds(&c.rootfs))
+        {
+            return Err(SandboxError::Failed {
+                detail: format!("unknown root filesystem {}", gone.rootfs.as_str()),
+            });
+        }
         if let Some(missing) = spec
             .dependencies
             .iter()
@@ -379,6 +422,7 @@ impl Sandbox for FakeSandbox {
                 spec: spec.clone(),
                 files: BTreeMap::new(),
                 health_tries: 0,
+                stepped: false,
             },
         );
         Ok(SandboxId::new(id))
@@ -512,41 +556,83 @@ impl Sandbox for FakeSandbox {
     }
 }
 
-/// An image store that records every pull.
+/// An image store that records every pull and keeps the root
+/// filesystems it handed out until a test makes it forget them.
 #[derive(Debug, Default)]
 pub(crate) struct FakeImages {
-    pulls: Mutex<Vec<ImageRef>>,
+    inner: Mutex<ImagesInner>,
     fails: bool,
+}
+
+#[derive(Debug, Default)]
+struct ImagesInner {
+    pulls: Vec<ImageRef>,
+    /// The root filesystems the store holds.
+    held: BTreeSet<String>,
+    /// Repositories an operator exemption lets in.
+    exempt: BTreeSet<String>,
+    /// Pulls hand out another root filesystem than before.
+    moved: bool,
 }
 
 impl FakeImages {
     pub(crate) fn failing() -> FakeImages {
         FakeImages {
-            pulls: Mutex::new(Vec::new()),
+            inner: Mutex::new(ImagesInner::default()),
             fails: true,
         }
     }
 
+    fn inner(&self) -> std::sync::MutexGuard<'_, ImagesInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn pulls(&self) -> Vec<ImageRef> {
-        self.pulls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.inner().pulls.clone()
+    }
+
+    /// Whether the store holds the root filesystem.
+    pub(crate) fn holds(&self, rootfs: &RootfsRef) -> bool {
+        self.inner().held.contains(rootfs.as_str())
+    }
+
+    /// Evicts every root filesystem, as a trim does.
+    pub(crate) fn forget_all(&self) {
+        self.inner().held.clear();
+    }
+
+    /// From now on a pull of the same reference hands out another root
+    /// filesystem.
+    pub(crate) fn move_images(&self) {
+        self.inner().moved = true;
+    }
+
+    /// From now on the repository `name` is let in by an exemption.
+    pub(crate) fn exempt(&self, name: &str) {
+        self.inner().exempt.insert(String::from(name));
     }
 }
 
 impl ImageStore for FakeImages {
     fn pull(&self, image: &ImageRef) -> Result<Pulled, ImageError> {
-        self.pulls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(image.clone());
+        let mut inner = self.inner();
+        inner.pulls.push(image.clone());
         if self.fails {
             return Err(ImageError::NotFound);
         }
+        let rootfs = if inner.moved {
+            format!("rootfs:{}:moved", image.name)
+        } else {
+            format!("rootfs:{}", image.name)
+        };
+        inner.held.insert(rootfs.clone());
+        let exemption = inner.exempt.contains(&image.name).then(|| ImageExemption {
+            registry: String::from("docker.io"),
+            scope: String::from("library/"),
+        });
         Ok(Pulled {
-            rootfs: RootfsRef::new(format!("rootfs:{}", image.name)),
-            exemption: None,
+            rootfs: RootfsRef::new(rootfs),
+            exemption,
         })
     }
 }

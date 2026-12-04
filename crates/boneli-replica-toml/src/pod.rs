@@ -3,24 +3,28 @@
 //! `boneli-data-postgres` is built over `Sandbox`.
 //!
 //! - **prepare** loads the configuration (every refusal before any pod),
-//!   pulls every image with the configuration's origin, creates a
-//!   `Prepare` pod of the first container with the egress broker, runs the
-//!   steps through the shim (`<shim> --forward egress=<port> -- <program>`,
-//!   with the proxy variables pointing at the shim's port; ADR-050), finds
-//!   the `discover` directories, seals them with the explicit paths and
+//!   pulls every image with the configuration's origin (an image an
+//!   operator exemption let in is refused), creates a `Prepare` pod of the
+//!   first container with the egress broker, lists the `discover`
+//!   directories the workspace carries, runs the steps through the shim
+//!   (`<shim> --forward egress=<port> -- <program>`, with the proxy
+//!   variables pointing at the shim's port; ADR-050), finds the `discover`
+//!   directories the steps created, seals them with the explicit paths and
 //!   destroys the pod. A configuration without egress takes no broker and
 //!   runs its steps without the shim.
-//! - **open** creates an `Agent` or `Verify` pod of every container with
-//!   the sealed layer, starts the services and polls each health command,
-//!   runs the setup steps, builds the seed database with the data steps,
-//!   loads it as the snapshot through `DataSnapshot`, drops the seed and
-//!   applies ADR-048's sizing rule before any copy. Any failure destroys
-//!   the pod.
+//! - **open** pulls every image again and requires the root filesystems
+//!   of `prepare`, creates an `Agent` or `Verify` pod of every container
+//!   with the sealed layer, starts the services and polls each health
+//!   command, runs the setup steps, builds the seed database with the data
+//!   steps, loads it as the snapshot through `DataSnapshot`, drops the
+//!   seed and applies ADR-048's sizing rule to the file system of the
+//!   server's data directory before any copy. Any failure destroys the
+//!   pod.
 //! - **run_data** and **test** make the run's copy on its first use, at most
 //!   `max_live_copies` of them. Before every suite command the report path
 //!   is removed, and after it the report is read with `cat` under
 //!   `[tests] report_bytes` (ADR-058, D7): a suite is never judged on a
-//!   report it did not write.
+//!   report an earlier suite or run left.
 //! - **close** removes the copies and always destroys the pod.
 //!
 //! Everything read back from a pod (reports, discovery, sizes, command
@@ -41,9 +45,10 @@ use std::time::{Duration, Instant};
 
 use boneli_app::{
     Broker, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExecResult,
-    ExitStatus, ImageRef, ImageStore, LayerRef, Limits, Phase, PreparedId, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
+    ExitStatus, ImageRef, ImageStore, LayerRef, Limits, Phase, PreparedId, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail,
+    overlapping_paths,
 };
 use boneli_domain::RunId;
 
@@ -100,9 +105,9 @@ pub const TAIL_BYTES: usize = 4_096;
 /// `$1` is the database to connect to, `$2` the SQL.
 pub const PSQL_SCRIPT: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -d \"$1\" -c \"$2\"";
 
-/// The free space of the database container's `/tmp`: blocks free to an
-/// unprivileged user and the block size.
-pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' /tmp";
+/// The free space of the file system that holds `$1`, the server's data
+/// directory: blocks free to an unprivileged user and the block size.
+pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
 
 /// What the composition root builds the data adapter of one pod from.
 #[derive(Clone, PartialEq, Eq)]
@@ -496,6 +501,77 @@ where
 
     // ---------------------------------------------------------------- prepare
 
+    /// Pulls every image of the configuration with its origin and this
+    /// adapter's platform, unchanged (ADR-032). An image an operator
+    /// exemption let in is refused: ADR-032 S5 wants the exemption on a
+    /// record, and the `Replica` port has nowhere to return it (ADR-058,
+    /// D9).
+    fn pull_all(&self, config: &Config) -> Result<Vec<ContainerSpec>, String> {
+        let mut containers = Vec::new();
+        for c in &config.containers {
+            let image = ImageRef {
+                name: c.image.clone(),
+                digest: c.digest.clone(),
+                platform: self.platform.clone(),
+                origin: config.origin,
+            };
+            let pulled = self.images.pull(&image).map_err(|e| {
+                format!(
+                    "pulling {}@{} for {}: {e}",
+                    c.image, c.digest, self.platform
+                )
+            })?;
+            if let Some(exemption) = pulled.exemption {
+                return Err(format!(
+                    "{}@{} was let in by the agent exemption {:?}, which must be recorded \
+                     (ADR-032 S5), and this adapter cannot carry the record yet",
+                    c.image,
+                    c.digest,
+                    escape_for_detail(&format!("{}/{}", exemption.registry, exemption.scope))
+                ));
+            }
+            containers.push(ContainerSpec {
+                name: c.name.clone(),
+                rootfs: pulled.rootfs,
+            });
+        }
+        Ok(containers)
+    }
+
+    /// The directories named `name` in the workspace, outermost only.
+    fn discover(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        name: &str,
+    ) -> Result<Vec<RelativePath>, String> {
+        let args = vec![
+            String::from("."),
+            String::from("-name"),
+            readback::find_pattern(name),
+            String::from("-prune"),
+            String::from("-type"),
+            String::from("d"),
+            String::from("-print0"),
+        ];
+        let limits = Limits {
+            wall_ms: DISCOVER_WALL_MS,
+            output_bytes: DISCOVER_OUTPUT_BYTES,
+        };
+        let first = &config.containers[0].name;
+        let out = self
+            .exec(id, first, FIND, args, Vec::new(), limits)
+            .map_err(|e| format!("discovering {:?}: {e}", escape_for_detail(name)))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(format!(
+                "discovering {:?}: {}",
+                escape_for_detail(name),
+                ended(&out)
+            ));
+        }
+        readback::discovered(&out.stdout, name)
+    }
+
     /// One prepare step: under the shim with the proxy variables when the
     /// pod has the egress broker, else as it is.
     fn prepare_step(
@@ -552,6 +628,13 @@ where
         let prepare = |detail: String| ReplicaError::Prepare {
             detail: cap_detail(detail),
         };
+        // What the workspace carries before the steps stays workspace
+        // content: only directories the steps created are sealed (ADR-058,
+        // D9).
+        let carried = match &config.prepare.seal.discover {
+            Some(name) => self.discover(id, config, name).map_err(prepare)?,
+            None => Vec::new(),
+        };
         for (k, step) in config.prepare.steps.iter().enumerate() {
             let out = self
                 .prepare_step(id, config, step, broker)
@@ -560,33 +643,10 @@ where
                 return Err(prepare(format!("prepare.step[{k}]: {}", ended(&out))));
             }
         }
-        let first = &config.containers[0].name;
         let mut paths = config.prepare.seal.paths.clone();
         if let Some(name) = &config.prepare.seal.discover {
-            let args = vec![
-                String::from("."),
-                String::from("-name"),
-                readback::find_pattern(name),
-                String::from("-prune"),
-                String::from("-type"),
-                String::from("d"),
-                String::from("-print0"),
-            ];
-            let limits = Limits {
-                wall_ms: DISCOVER_WALL_MS,
-                output_bytes: DISCOVER_OUTPUT_BYTES,
-            };
-            let out = self
-                .exec(id, first, FIND, args, Vec::new(), limits)
-                .map_err(|e| prepare(format!("discovering {:?}: {e}", escape_for_detail(name))))?;
-            if out.status != ExitStatus::Code(0) {
-                return Err(prepare(format!(
-                    "discovering {:?}: {}",
-                    escape_for_detail(name),
-                    ended(&out)
-                )));
-            }
-            let found = readback::discovered(&out.stdout, name).map_err(prepare)?;
+            let mut found = self.discover(id, config, name).map_err(prepare)?;
+            found.retain(|p| carried.binary_search(p).is_err());
             paths.extend(found);
         }
         paths.sort();
@@ -851,26 +911,32 @@ where
             id,
             data,
             &adapter,
-            "reading the snapshot's size and max_wal_size",
+            "reading the snapshot's size, max_wal_size and data_directory",
             format!(
                 "SELECT pg_database_size('{name}'), \
-                 pg_size_bytes(current_setting('max_wal_size'))"
+                 pg_size_bytes(current_setting('max_wal_size')), \
+                 current_setting('data_directory')"
             ),
         )?;
-        let (size, wal) = readback::database_size(&sizes).map_err(data_error)?;
+        let (size, wal, directory) = readback::database_size(&sizes).map_err(data_error)?;
+        // The copies and the WAL land in the data directory, which need
+        // not be on `/tmp`: its own file system is measured.
+        let at = escape_for_detail(&directory);
         let stat = self.data_command(
             id,
             data,
             &adapter,
-            "reading the free space of /tmp",
+            &format!("reading the free space of the data directory {at:?}"),
             vec![
                 String::from("-c"),
                 String::from(STAT_SCRIPT),
                 String::from("sh"),
+                directory.clone(),
             ],
         )?;
         let free = readback::free_bytes(&stat).map_err(data_error)?;
-        readback::sizing(free, size, data.max_live_copies, wal).map_err(data_error)?;
+        readback::sizing(free, size, data.max_live_copies, wal)
+            .map_err(|e| data_error(format!("data directory {at:?}: {e}")))?;
         Ok(PodData {
             adapter,
             snapshot,
@@ -1151,28 +1217,11 @@ where
             }
             _ => {}
         }
-        let mut containers = Vec::new();
-        for c in &loaded.containers {
-            let image = ImageRef {
-                name: c.image.clone(),
-                digest: c.digest.clone(),
-                platform: self.platform.clone(),
-                origin: config.origin,
-            };
-            let pulled = self
-                .images
-                .pull(&image)
-                .map_err(|e| ReplicaError::Prepare {
-                    detail: cap_detail(format!(
-                        "pulling {}@{} for {}: {e}",
-                        c.image, c.digest, self.platform
-                    )),
-                })?;
-            containers.push(ContainerSpec {
-                name: c.name.clone(),
-                rootfs: pulled.rootfs,
-            });
-        }
+        let containers = self
+            .pull_all(&loaded)
+            .map_err(|detail| ReplicaError::Prepare {
+                detail: cap_detail(detail),
+            })?;
         let spec = SandboxSpec {
             phase: Phase::Prepare,
             containers: containers.iter().take(1).cloned().collect(),
@@ -1254,6 +1303,27 @@ where
                 p.open = p.open.saturating_sub(1);
             }
         };
+        // Nothing kept the images in the store since `prepare`, and the
+        // port offers no lease: they are pulled again (warm, no request
+        // for an operator's reference), and the store must give the same
+        // root filesystems (ADR-058, D9).
+        let pulled = match self.pull_all(&config) {
+            Ok(pulled) => pulled,
+            Err(detail) => {
+                unuse();
+                return Err(failed(format!("opening the pod: {detail}")));
+            }
+        };
+        if pulled != containers {
+            unuse();
+            let shown: Vec<&str> = pulled.iter().map(|c| c.rootfs.as_str()).collect();
+            let was: Vec<&str> = containers.iter().map(|c| c.rootfs.as_str()).collect();
+            return Err(failed(format!(
+                "the image store gave the root filesystems {:?}, not those of prepare {:?}",
+                escape_for_detail(&shown.join(" ")),
+                escape_for_detail(&was.join(" "))
+            )));
+        }
         let spec = SandboxSpec {
             phase,
             containers,
