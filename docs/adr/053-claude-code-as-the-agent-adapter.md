@@ -8,8 +8,9 @@ Claude Code in pods of ADR-042, started by the shim of ADR-050 and routed
 through the egress proxy of ADR-006. Three PRs: part 1 the pure core
 (credential, invocation, stream-json reader, cost, output and request
 file), part 2 the adapter with its pod tests, part 3 the real binary pin,
-the live run and the operator guide. This ADR is proposed in part 1 and
-accepted in part 3.
+the live run and the operator guide, in two PRs: 3a the read-only
+configuration, the pin and the no-model pod tests on it, 3b the live run
+and the guide. This ADR is proposed in part 1 and accepted in part 3b.
 
 ## Context
 
@@ -41,7 +42,10 @@ of the `Agent` port. What constrains it:
 
 Facts about Claude Code below were read in its official documentation
 (code.claude.com) on 2026-12-03; the ones the documentation does not
-settle are named as assumptions with the test that checks them.
+settle are named as assumptions with the test that checks them. Part 3
+adds facts read in the pinned binary (2.1.332), marked "read in the
+binary", each with the pod test on the pinned binary that checks what it
+implies.
 
 ## Decision
 
@@ -90,8 +94,12 @@ One process per job, one fresh pod per job, no `--resume` or
 
 ### D2. The prompt without stdin
 
-- The playbook's `system` text goes to `/tmp/boneli/system.md`, passed
-  with `--append-system-prompt-file`. The request goes to
+- The playbook's `system` text goes in argv with
+  `--append-system-prompt` (part 3; part 2 wrote it to
+  `/tmp/boneli/system.md` for `--append-system-prompt-file`). It is never
+  written to a file, in the pod or on the runner's disk, so
+  `docs/ARCHITECTURE.md`'s "keeps them in memory only" holds as written.
+  The request goes to
   `/tmp/boneli/request.json` as deterministic JSON (ADR-008): `format`
   `"boneli-agent-request 1"`, `job`, the ticket's `source`, `key`,
   `title` and `body`, `base`, `previous_questions`, `test_paths` and
@@ -99,11 +107,12 @@ One process per job, one fresh pod per job, no `--resume` or
   schemas are the interface the private playbooks are written against;
   the crate documentation states them.
 - **The writers** run first in the pod, before any service starts
-  (D10). The job's first writer is `/bin/sh -c 'set -eC; umask 077;
-  mkdir /tmp/boneli /tmp/boneli/home /tmp/boneli/config; printf %s "$C"
-  > "$1"' sh <file>`: a plain `mkdir` fails when anything exists at
+  (D10). Two files remain from part 3: the request, then the workload
+  file (D5). The first writer is `/bin/sh -c 'set -eC; umask 077;
+  mkdir /tmp/boneli /tmp/boneli/home; printf %s "$C" > "$1"' sh
+  /tmp/boneli/request.json`: a plain `mkdir` fails when anything exists at
   `/tmp/boneli`, a symlink included, so a directory it made is the
-  writer's own, mode 0700. Every other file's first chunk is `set -eC;
+  writer's own, mode 0700. The workload file's first chunk is `set -eC;
   umask 077; printf %s "$C" > "$1"`; later chunks append with `>>`.
   Noclobber (`set -C`) refuses what POSIX says it refuses: an existing
   regular file, also through a symlink, and a path where nothing exists
@@ -113,10 +122,16 @@ One process per job, one fresh pod per job, no `--resume` or
   alike). The pod test `writers_refuse_planted_paths_in_the_pod` shows
   each case under `node:22`'s `dash` with the adapter's own writers: an
   existing `/tmp/boneli` fails the first writer (its `mkdir` still makes
-  the two later operands inside it, and no file is written), a regular
-  file, a symlink to one, a dangling symlink and a directory at a file's
-  path fail its writer and stay as they were, and a symlink to
-  `/dev/null` is opened. So the writers alone do not keep a planted path out; **the
+  the later operand `home` inside it, and no file is written); so do a
+  symlink there to a directory (`home` is made through the link), a
+  dangling one (`No such file or directory`), a FIFO and a symlink to
+  `/dev/null` (`File exists`, then `Not a directory`: `mkdir` never opens
+  them, so nothing blocks). A regular file, a symlink to one, a dangling
+  symlink and a directory at the workload file's path fail its writer and
+  stay as they were. A symlink to `/dev/null` there is opened, and so is a
+  FIFO: the test's own reader, a service the plant starts, gets the
+  workload text (without a reader the writer would wait until the exec's
+  wall limit). So the writers alone do not keep a planted path out; **the
   guarantee rests on the order:** the pod's `/tmp` is a fresh tmpfs, and
   no process of the pod's uid runs before or between the writer execs
   (services start after them, claude after the services), so nothing
@@ -126,10 +141,11 @@ One process per job, one fresh pod per job, no `--resume` or
   environment variable `C`, and the constant `PATH=/usr/bin:/bin` so
   that `mkdir` is found; never the image's `PATH`, which could name a
   directory of the repository (`/workspace/...` or a relative
-  `node_modules/.bin`) and run a repository file with the system text in
-  its environment, and never the credential. Not argv, because argv is
-  world-readable in `/proc/<pid>/cmdline` and the environment only to the
-  same uid. Raw text, not base64: both payloads are UTF-8 without NUL
+  `node_modules/.bin`) and run a repository file with the request or the
+  workload values in its environment, and never the credential. Not argv,
+  because argv is world-readable in `/proc/<pid>/cmdline` and the
+  environment only to the same uid: the request and the workload values
+  never reach argv. Raw text, not base64: both payloads are UTF-8 without NUL
   (NUL is refused at configuration, and JSON escapes it), so the image
   needs no `base64`, only `/bin/sh` with a `printf` builtin and `mkdir`.
 - **Chunks.** At most 131,069 bytes: `C=` (2 bytes), the value and its
@@ -137,13 +153,27 @@ One process per job, one fresh pod per job, no `--resume` or
   ADR-048 D3), so 131,072 − 2 − 1. Cut on a UTF-8 character boundary, so a
   chunk may be up to 3 bytes shorter. One exec per chunk: a 1 MiB request
   is ⌈1,048,576 / 131,069⌉ = 9 execs.
-- **Argv** holds only the playbook's `task` as the positional prompt,
-  constant flags and the constant schemas. The task is refused at
-  configuration over 131,071 bytes (131,072 with its NUL), when blank,
-  with a NUL, or starting with `-` (it would parse as an option). The task
-  follows `-p` at once, because `--tools` and `--allowedTools` take a
-  variadic list that would swallow a prompt after them; they come last.
-  The ticket never reaches argv.
+- **Argv** holds the playbook's `task` and `system` texts, constant flags
+  and the constant schemas; both texts are refused at configuration over
+  131,071 bytes (131,072 with its NUL, `MAX_ARG_STRLEN`), blank, with a
+  NUL, or starting with `-` (it would parse as an option; U+2010 or a
+  space before the dash is a value). Argv of the shim and of claude is
+  readable through `/proc/<pid>/cmdline` by every user of the runner host
+  unless `/proc` is mounted with `hidepid`, under which the host
+  preflight needs Linux 6.17 or newer (ADR-042 D9); this is the "Limit"
+  of `docs/ARCHITECTURE.md` on the host, and why nothing secret goes
+  there. The request, the workload values and the credential never reach
+  argv. The texts are never written to a file. The task follows `-p` at
+  once and the system text follows the task, because `--tools` and
+  `--allowedTools` take a variadic list that would swallow a value after
+  them; they come last. No private playbook exists yet to measure, so
+  131,071 is a format rule (one argument), not a measured size. Both
+  texts at the bound with the root-cause schema cost 2 × (131,072 + 8) =
+  262,160 bytes of argv plus under 1,600 for the rest; with the claude
+  exec's environment (at most 141,312: `PATH` 131,072, the token 8,192,
+  the owned names under 2,048) that is under 405,100 bytes against the
+  2,097,152 (a quarter of the 8 MiB stack, D5) the kernel allows. The
+  ticket never reaches argv.
 - **Playbook names.** Id and version are `[A-Za-z0-9._-]{1,64}`: they
   appear in the redaction marker `[playbook <id> <version>]`.
 - **Playbook texts and the markers.** A system text or task that holds
@@ -206,21 +236,37 @@ One process per job, one fresh pod per job, no `--resume` or
   suffix of one (`1] and then ...`), which the configuration rule of D2
   does not refuse. Such a line alone does not fail the job; the transcript
   counts these lines, for part 2 to record.
-- **Defense in depth.** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips the
-  token from Bash's subprocesses. On Linux the scrub also puts Bash in a
-  new PID namespace, which the sandbox's seccomp policy refuses; whether
-  Claude Code then falls back or breaks Bash is an assumption the live
-  test checks. If Bash breaks, part 3 drops the variable and records the
-  measurement here.
-- **The scrub and the workload channel (D5).** The scrub removes
-  credentials from the environment a subprocess starts with; the
-  workload file's exports run inside the command's shell after that
-  start, so a credential-shaped workload variable such as `PGPASSWORD`
-  should still reach the command (assumption, checked by the live run).
-  **Decision rule:** if it does not, part 3 drops the scrub and records
-  why here. The token stays readable through `/proc` either way (the
-  known limit below), and a workload's test credentials are what its
-  tests need.
+- **The subprocess scrub (part 3, measured).** Parts 1 and 2 set
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` to strip the token from Bash's
+  subprocesses, with the rule that part 3 drops it if Bash breaks under
+  the sandbox. The pinned 2.1.332 does not start with it: in a `node:22`
+  pod it exits 1 before its first request with "Claude Code could not
+  start: bubblewrap is required for subprocess env scrubbing and
+  isolation", and bubblewrap needs the namespaces the sandbox's seccomp
+  policy refuses (ADR-007 D2). So the variable is gone, and the owned
+  environment is 43 bytes smaller (`NAME=value`, NUL, pointer).
+- **The token unset in the commands' shell instead (part 3, measured).**
+  The layer's constant indirection (D5) runs `unset
+  CLAUDE_CODE_OAUTH_TOKEN` in the shell of every Bash command before it
+  sources the workload file. T5 (`real_claude_runs_on_a_read_only_layer`)
+  shows on the pin, with no model call: a Bash command's shell and a
+  process it starts have no such variable; claude's own environment, the
+  shell's parent, still holds it (`/proc/$PPID/environ`, counted, not
+  printed); every request of the session, those after the command
+  included, carries the bearer credential; and the workload channel with
+  its `exit 125` is unchanged. The pinned build already leaves the token
+  out of its commands' environment by itself: with the line removed, the
+  same probe reads the same (test), and the binary builds a list of
+  names it drops from a child's environment that holds the token's name
+  (binary). The line keeps the commands' environment free of the token
+  for a pin that stops doing that; the unit test
+  `claude_environment_names_the_layer` pins it, since T5 cannot tell the
+  line from the build's own drop. What it gives is the commands'
+  environment only: the same uid still reads claude's own environment
+  through `/proc/<pid>/environ` (the known limit below, the documented
+  exception of `docs/ARCHITECTURE.md`), and a workload's credential-shaped
+  variable such as `PGPASSWORD` reaches the agent's commands, as D5's
+  channel intends: T5 reads it back from a Bash command.
 
 ### D4. Egress
 
@@ -255,18 +301,65 @@ One process per job, one fresh pod per job, no `--resume` or
   records the manifest's SHA-256; at runtime only size and SHA-256 are
   checked. ADR-029 does not apply (no OCI image, no Sigstore signature);
   runtime OpenPGP would need a new crate and is refused.
+  - **The pin (part 3): 2.1.332,** the `stable` channel on 2026-12-03
+    (`<base>/stable` answered `2.1.332`; `latest` was 2.1.336), base
+    `https://downloads.claude.ai/claude-code-releases`. Its
+    `manifest.json` has the SHA-256
+    `4b1e07e7935179dbfc6046e88739c9058897572a2e98e2679ddabe63ff37a570`
+    (commit `f2426755e0f17a3e021ff027d3c7af1ed42aedc2`, built
+    2026-11-24T21:00:12Z). The signature was checked with `gpg --batch
+    --verify manifest.json.sig manifest.json` in an empty keyring that
+    held only the key published at
+    `https://downloads.claude.ai/keys/claude-code.asc`: "Good signature
+    from Anthropic Claude Code Release Signing", primary key fingerprint
+    `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, made
+    2026-11-24 21:25:04 UTC (the PR that set the pin carries the commands
+    and their output). **What the check proves:** the manifest was
+    signed by the holder of the key with that fingerprint, so its pins
+    are that holder's. It does not prove who the holder is: the key was
+    fetched from `downloads.claude.ai`, the origin that also serves the
+    manifest and the binaries, and a key from there adds nothing against
+    that origin being compromised at pin time (it could serve a key, a
+    manifest and binaries that agree). **A second origin:** the vendor's
+    setup documentation, `https://code.claude.com/docs/en/setup`,
+    fetched 2026-12-04, prints the same fingerprint in its steps for
+    verifying a release manifest and in its apt and dnf instructions. It
+    is a second origin of the same vendor, not an independent party: it
+    rules out a compromise of the download origin alone, not of the
+    vendor. After the pin is set, the size and SHA-256 in `pin.rs` hold
+    whatever either origin serves later. The four `linux-*` entries are the pins:
+    `linux-x64` 402,325,736 bytes, `a2df1f41…d026`; `linux-arm64`
+    385,475,840, `50c305fc…acc0`; `linux-x64-musl` 386,855,640,
+    `81f46662…900f`; `linux-arm64-musl` 373,170,864, `122dd375…3246`
+    (in full in `pin.rs`). The downloaded `linux-x64` binary matched its
+    size and SHA-256 and printed `2.1.332 (Claude Code)`.
+  - **The manifest in the repository.** The signed bytes are checked in,
+    unchanged, as test data of `boneli-agent-claude-code`:
+    `tests/data/claude-code-2.1.332-manifest.json` (2,101 bytes, the
+    `manifest.json` above) and `tests/data/claude-code-2.1.332-manifest.json.sig`
+    (833 bytes, its detached signature, SHA-256 `503fc38c…c812`), both
+    downloaded from the release base above on 2026-12-03.
+    `release_pins_are_the_manifest_entries` hashes the manifest against
+    `MANIFEST_SHA256`, parses it with `boneli-json` and requires every
+    `linux-*` entry to be a pin with the same size and SHA-256, so a pin
+    that is not in the signed manifest, or a manifest that is not the
+    recorded one, fails the build's tests. The signature itself is still
+    checked by hand with `gpg` at the PR that sets a pin (above): the test
+    ties the pins to these bytes, not the bytes to the key.
 - **Delivery:** `prepare_binary` checks the pin, builds a workspace
-  holding one executable at `.boneli-claude-code/claude`, seals it as a
-  layer from a `Prepare` pod and destroys the pod; every agent pod mounts
+  holding the executable `.boneli-claude-code/claude` and, from part 3,
+  four constant files, seals it as a layer from a `Prepare` pod and destroys the pod; every agent pod mounts
   the layer read-only. The sealed bytes are the hashed bytes. Export skips
   mounts (ADR-042, D5), so the binary never enters a diff. A repository
   that holds `.boneli-claude-code` cannot be worked on: the mount would
   hide it, and `create` fails with the sandbox's detail.
   - **The prepare pod's limits** are derived from the binary's size, not
-    configured: the workspace is the size plus 1 MiB (page rounding and
-    the directory), 6 workspace inodes (the root, the directory and the
-    file, doubled for a host that labels files, ADR-042 D4: 3 sufficed
-    on the SELinux dev host), `/tmp` and `/dev/shm` one page each,
+    configured: the workspace is the size plus 1 MiB (page rounding, the
+    four small files of at most one page each, the directories' pages),
+    18 workspace inodes (9 nodes: the root, `.boneli-claude-code`, the
+    binary, `config` with its two files, `home` with its anchor, and
+    `workload-env.sh`; doubled for a host that labels files, ADR-042 D4,
+    as part 2 doubled its 3), `/tmp` and `/dev/shm` one page each,
     memory their sum, 3 tasks and the 10 ms CPU floor: the smallest a
     pod of one container accepts, because nothing runs in it. So
     `BinarySpec` holds only the root filesystem and the user.
@@ -286,11 +379,42 @@ One process per job, one fresh pod per job, no `--resume` or
     ms, `create` 4,685 ms (the copy of the workspace into the pod's
     tmpfs), `seal` 850 ms, `destroy` 41 ms. Once per runner start, this
     is acceptable; the CI legs print the same lines weekly.
-- **State,** all on the pod's `/tmp` tmpfs: `HOME=/tmp/boneli/home`,
-  `CLAUDE_CONFIG_DIR=/tmp/boneli/config`, `CLAUDE_CODE_TMPDIR=/tmp`,
-  `TMPDIR=/tmp`, `--no-session-persistence`,
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
-  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- **The binary layer's tree (part 3).** Every entry is a constant of the
+  code (`binary_tree`), mounted read-only at `/workspace/.boneli-claude-code`:
+
+  ```
+  .boneli-claude-code/claude                  the pinned binary
+  .boneli-claude-code/config/.claude.json     {}
+  .boneli-claude-code/config/settings.json    the user settings file (below)
+  .boneli-claude-code/home/.boneli            empty: the format holds no empty directory (ADR-042 D1)
+  .boneli-claude-code/workload-env.sh         "# boneli workload environment
+unset CLAUDE_CODE_OAUTH_TOKEN
+. /tmp/boneli/workload.env || exit 125
+"
+  ```
+
+  The layer's mount point is a direct child of `/workspace`, itself a
+  mount, so `rename(2)` and `rmdir(2)` of it fail with `EBUSY`, and no
+  process of an exec can mount (ADR-050 D5), so none can unmount it,
+  remount it read-write or mount over it (`layer_is_read_only_in_the_pod`
+  tries each, from an exec under the shim and from a service).
+- **State.** claude's own `HOME=/workspace/.boneli-claude-code/home` and
+  `CLAUDE_CONFIG_DIR=/workspace/.boneli-claude-code/config`, read-only
+  (part 3); the commands' `HOME=/tmp/boneli/home`, set by the workload
+  file's first line; `CLAUDE_CODE_TMPDIR=/tmp`, `TMPDIR=/tmp`,
+  `--no-session-persistence`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and, from part 3,
+  `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING=1`. The owned environment, `PATH` and the
+  token aside, is 980 bytes, 1,012 with the `CLAUDE_CODE_SAFE_MODE=1` that
+  `--safe-mode` sets in claude's environment: each entry counted as
+  `NAME=value`, its NUL and an 8-byte pointer, at proxy port 65,535 and
+  with the layer paths (`owned_environment_fits_the_reserve`). The six
+  names part 3 adds and the longer paths cost 315 bytes
+  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them,
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, B4, 51 and
+  `DISABLE_COMPACT=1`, B11, 26), the scrub
+  it drops 43 (D3); the total stays under the 2,048 reserve "The total"
+  counts.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
   `--allowedTools` the same list. `bypassPermissions` is refused as root.
 - **Environment ownership: an allowlist for the claude process, a
@@ -383,15 +507,27 @@ One process per job, one fresh pod per job, no `--resume` or
     image's included, and a command run after the file is sourced still
     starts and sees every one of them. Under a stack rlimit below 8 MiB
     the bound can be too high; the pod inherits the runner's rlimit.
+    From part 3 the bound rests on the constant indirection below. The
+    pinned claude inlines the text of the `CLAUDE_ENV_FILE` script into
+    each Bash command: script, command and its `pwd -P` record become the
+    one argument of `bash -c` (read in the binary). With the workload
+    file named there directly, as in part 2, a file over about 128 KiB
+    would make every Bash command fail with `E2BIG` (`MAX_ARG_STRLEN`),
+    which part 2's pod test, sourcing the file with a fake claude, could
+    not see. The inlined text is now the 98-character constant, the
+    exports run inside the shell, and the 2 MiB total applies as derived.
+    `real_claude_runs_on_a_read_only_layer` runs a real Bash command at
+    exactly the bound and finds every variable.
   - **The file.** `/tmp/boneli/workload.env` on the pod's `/tmp` tmpfs,
     outside the workspace, so never exported or diffed; created by the
-    writer execs of D2 after the other three files, before any service
+    writer execs of D2 after the request, before any service
     starts, mode 0600 because the writer creates it under umask 077 in a
     directory it made while nothing else of the pod's uid ran (D2), owned
     by the pod user, the uid
-    claude and its commands run as. The first line is `# boneli workload
-    environment`, so the file exists and is not empty with no workload
-    variable; then one line per entry in input order, `export
+    claude and its commands run as. The first line is `export
+    HOME='/tmp/boneli/home'`, the commands' `HOME` (an owned name, so no
+    entry sets it), which keeps the `npm`, `pip` and `git` caches of the
+    agent's commands on `/tmp`, so the file is never empty; then one line per entry in input order, `export
     NAME='...'`, each `'` written as `'\''`. Inside single quotes sh,
     bash and zsh take every byte literally, newlines included; values are
     UTF-8 without NUL. The rule refuses the names bash 5.2 protects or
@@ -402,16 +538,34 @@ One process per job, one fresh pod per job, no `--resume` or
     hostile values and the image's own variables back in `/bin/sh` and
     `/bin/bash` of `node:22`).
   - **The two names that own the channel:**
-    `CLAUDE_ENV_FILE=/tmp/boneli/workload.env` and
+    `CLAUDE_ENV_FILE=/workspace/.boneli-claude-code/workload-env.sh` and
     `CLAUDE_CODE_SHELL=/bin/bash`, so zsh's start files never run. If
     the image has no working `/bin/bash`, Claude Code falls back to
     detecting a shell (documented).
-  - **Fallback, decided in advance.** If the live run of part 3 finds a
-    workload variable missing in a Bash command, part 3 switches the
-    channel to an adapter-owned `BASH_ENV=/tmp/boneli/workload.env` and
-    runs again. If a workload name shows up in the claude process's own
-    environment, or neither channel works, the channel does not ship and
-    the question goes back to the operator.
+  - **Through a constant (part 3).** claude's own process reads the file
+    `CLAUDE_ENV_FILE` names, beyond handing it to the shell: it reads it
+    into its memory, inlines it into every Bash command (above), copies
+    its assignments into PowerShell commands (documented, hooks
+    reference) and scans it in its git-merge checks, where variable
+    names it finds become text for the model (read in the binary). By
+    the line of "Shut in part 3" below, such a file must be read-only. So
+    `CLAUDE_ENV_FILE` names the layer's constant `workload-env.sh`, whose
+    two command lines unset the token (D3) and source
+    `/tmp/boneli/workload.env` in each command's own shell; `|| exit 125`
+    makes a missing or unreadable file fail the
+    command visibly, since claude joins the script to the command with a
+    newline and a failed `.` alone would not stop it. The values stay on
+    `/tmp`, read by the commands' shell only.
+  - **Decided by T5 (`real_claude_runs_on_a_read_only_layer`), no model.**
+    Every `Session environment loaded from CLAUDE_ENV_FILE` line of the
+    debug log names the layer's file with 98 characters, the constant
+    trimmed; the probe of a workload variable finds it in `/workspace`,
+    after `cd src` and after a command appended a new value to the
+    workload file (the next command sees the new value, claude's process
+    still only the constant); `printenv HOME` gives `/tmp/boneli/home`;
+    after `rm /tmp/boneli/workload.env` the next command ends `Exit code
+    125` with the shell's own message. The `BASH_ENV` fallback of part 2
+    is not needed and not built.
   - **Who supplies the entries.** The adapter never derives an entry from
     the repository or from model output. The image reference can be one
     an agent chose or one copied from the repository under work, which
@@ -438,39 +592,441 @@ One process per job, one fresh pod per job, no `--resume` or
     and code of the same uid can read the token (D3's known limit). No
     environment rule protects against that; the gateway of #20 replaces
     the token in the pod by a dummy key, which removes this limit.
-  - **What remains of `/tmp/boneli`: a known limit of this part, open.**
-    The writers create every path before any service starts, so nothing
-    in the pod chose the files' first content. After them, a process of
-    the same uid that shares `/tmp` with claude, a service of the first
-    container before or during the run or a command the agent runs, can
-    still write anywhere under `/tmp/boneli`: the system text before
-    claude reads it, the request, the workload file, and the two
-    directories claude reads its own configuration from,
-    `CLAUDE_CONFIG_DIR=/tmp/boneli/config` and `HOME=/tmp/boneli/home`.
-    `--setting-sources user` keeps the user-level sources of the first on
-    (part 2's review). What claude reads there, and whether a switch this
-    adapter sets already covers it:
+  - **Shut in part 3: configuration and `HOME` read-only.** Part 2 left
+    every path under `/tmp/boneli` writable by any process of the pod's
+    uid after the writers, the two directories claude reads its own
+    configuration from included. Part 3 draws the line: what the claude
+    process itself reads, or places into the model's context as
+    instructions, is read-only or in memory; what only the commands'
+    shell or the model's tool results see is data. Configuration and
+    claude's `HOME` are the layer's (above), the system text is in argv
+    (D2), and the workload values reach claude only through the
+    constant. The table is the inventory part 3 worked from. Evidence:
+    "documented" (code.claude.com), "help" (the pin's `--help`), "binary"
+    (read in the pinned binary), "test" (a pod test on the pin). The
+    proving tests: T1 `real_claude_version_in_the_pod`, T2
+    `real_claude_loads_nothing_from_the_project`, T3
+    `layer_is_read_only_in_the_pod`, T5
+    `real_claude_runs_on_a_read_only_layer`, T6
+    `real_claude_ignores_a_planted_git`, T7
+    `real_claude_ignores_planted_user_sources`, T8
+    `real_claude_refuses_cross_session_messages`, T9
+    `real_claude_keeps_the_working_directory`, T10
+    `real_claude_does_not_compact` (`agent::real`; T1, T2
+    and T5 to T10 are checks of one test, `real_claude_in_the_pod`, which
+    seals the 400 MB binary once for all of them); T3, T7 try every write
+    from an exec and from a service, and every layer write fails with
+    `Read-only file system`.
 
-    | Under the writable directory | Covered by | Basis |
-    |---|---|---|
-    | `config/settings.json` (hooks, `env`, `apiKeyHelper`, permissions, every key) | nothing once rewritten; whether claude reads it again within a session is unknown | documented that user settings are read; re-reading is for the live run |
-    | `config/CLAUDE.md` | `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` | assumption; the live test plants one |
-    | `config/rules/**/*.md`, path-scoped ones included | not known to be covered | assumption; the live test plants one |
-    | `config/agents/` | no agent tool in `--tools` | assumption; the live test plants one |
-    | `config/output-styles/` and a selection of one | the selection would be a settings key, so as `settings.json` | assumption; the live test plants both |
-    | `config/skills/`, `config/commands/` | `--disable-slash-commands`; no `Skill` tool | documented for slash commands; skills an assumption |
-    | `config/.claude.json`: user MCP servers | `--strict-mcp-config` without `--mcp-config` | documented |
-    | `config/.claude.json`: its other keys | not known to be covered | assumption; the live test plants one |
-    | `home/.gitconfig` (`core.fsmonitor`, aliases, hooks path) for claude's own `git` runs | nothing | the same capability the allowlist keeps out as `GIT_CONFIG_PARAMETERS` |
+    | # | Path (under the configuration directory unless noted) | What a plant could do | Evidence | After part 3 | Proof |
+    |---|---|---|---|---|---|
+    | A1 | `settings.json`: hooks, `env`, `apiKeyHelper`, permissions, `enabledPlugins`, `outputStyle`, every key | code in claude's own context, its environment, credential and permissions; settings files are reloaded mid-session | documented | the constant file, read-only | T3, T7 |
+    | A2 | `CLAUDE.md` | instruction text | documented | read-only, absent; `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` stays | T3, T7 |
+    | A3 | `rules/**/*.md`, path-scoped ones included | instruction text, also mid-session | documented | read-only, absent | T3, T7 (plant, then a Read of a matching file) |
+    | A4 | `agents/*.md`, `agent-memory/` | subagents and their memory | documented | read-only, absent; no agent tool | T3, T7 |
+    | A5 | `output-styles/*.md` and a selection | replaces parts of the system prompt | documented | read-only, absent; the selection would be an A1 key | T3, T7 |
+    | A6 | `skills/*/SKILL.md`, `commands/*.md`, `workflows/*.js` | prompts and scripts the model can call | documented | read-only, absent; `--disable-slash-commands`, no `Skill` tool, `CLAUDE_CODE_DISABLE_WORKFLOWS=1`, `--safe-mode` | T3, T7 |
+    | A7 | `plugins/` (installed plugins, marketplaces, the install record) | every kind above through a plugin | documented | read-only, absent | T3, T7 |
+    | A8 | `.claude.json`: user MCP servers | tool servers | documented | `{}`, read-only; `--strict-mcp-config` stays | T3, T7 |
+    | A9 | `.claude.json`: other keys, the cached feature flags and their overrides included | claude's own behavior | binary | `{}`, read-only | T3, T7 |
+    | A10 | `remote-settings.json`, `policy-limits.json` | settings and limits caches, checked by signature | binary | read-only, absent | T3 |
+    | A11 | `.credentials.json` | a credential ranked below the token | documented | read-only, absent | T3 |
+    | A12 | `shell-snapshots/` | aliases, functions and options applied to every Bash command | documented | read-only; claude fails to create it and runs Bash without a snapshot | T5 |
+    | A13 | `session-env/` | scripts hooks leave there, run ahead of Bash commands | documented, binary | read-only; claude fails to create it and goes on | T5 |
+    | A14 | `projects/` (auto memory, per-session `tool-results/`) | memory text; a tool output swapped | documented | read-only; auto memory off; a large output stays in claude's own `/tmp` directory (B4) | T5 |
+    | A15 | `file-history/`, `backups/`, `debug/`, `plans/`, `tasks/`, `dev-mods/`, `sessions/` | state claude writes | documented | read-only; `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING=1`; claude fails to create `sessions/` and goes on | T5 |
+    | A16 | `hooks/`, `routines/`, `scheduled_tasks.json`, `launch.json`, `loop.md`, `daemon.json`, `cowork_plugins` | named in the binary's own list of files a sandboxed command may not write | binary | read-only, absent | T3 |
+    | A17 | `keybindings.json`, `themes/*.json` | interactive only | documented | read-only, absent | T3 |
+    | A18 | `HOME/.gitconfig`, `HOME/.config/git/config` | claude's own `git` runs (`core.fsmonitor`, aliases, hooks path) | documented (git) | claude's `HOME` read-only and empty | T3, T7 |
+    | A19 | `HOME/.bashrc` | sourced into the shell snapshot | documented | claude's `HOME` read-only and empty; the debug log reads "Shell config file not found" | T3, T5, T7 |
+    | A20 | `HOME/.profile`, `.zshrc`, `.envrc`, `.npmrc`, `.ripgreprc`, `.mcp.json`, `.claude.json` | the binary's own list of sensitive dotfiles | binary | claude's `HOME` read-only and empty | T3 |
+    | B1 | the system text, part 2's `/tmp/boneli/system.md` | instruction text | D2 | argv, no file | T5 (the same system field by flag and by file) |
+    | B2 | the file `CLAUDE_ENV_FILE` names, which claude's own process reads | model-facing text, every Bash command | documented, binary | the layer's constant; values on `/tmp`, read by the shell only | T5 |
+    | B3 | the request, `/tmp/boneli/request.json` | ticket and request data; claude never reads it | D2 | stays on `/tmp` as data: the ticket is untrusted text already, and every check uses the runner's copy | (data) |
+    | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory, a name the workload can choose, in a `system`-role message of every later request (below) | binary, test | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in claude's owned environment: every command starts in `/workspace`, no update message; the large output stays, data a tool result shows | T9 (adapter arm, control), T5 (the session with and without it; the 200 KB output came back cut to 30,000 bytes, no error) |
+    | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs; the repository state in the session-start git status | `core.fsmonitor` and hooks run by claude; branch, `user.name`, file names and commit messages before the model | documented (git), binary, test | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository; the snapshot arms (below) |
+    | B6 | managed settings `/etc/claude-code/` inside the image | every settings key | documented; the override variable is compiled out (binary) | unchanged: the image's root is read-only (ADR-042 D4), the image is the operator's choice (above) | |
+    | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight does not check Yama | **open, tracked by #209**: with `kernel.yama.ptrace_scope` ≥ 1 a descendant cannot attach to its ancestor; nothing is implemented here | |
+    | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
+    | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
+    | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
+    | B11 | compaction's re-read: after its summary claude reads again, with its own process, the newest files of its read-file state, read or written | the file's lines as the workload left them, before the model in a user message outside any tool result, framed as a Read claude called (below) | test, binary | `DISABLE_COMPACT=1` in claude's owned environment: no compaction of any kind; a session at the context window fails the job. **Decided by the operator at the ship review of part 3a** (below) | T10 (adapter arm, control) |
 
-    **Requirement recorded for part 3:** part 3 closes this window for
-    everything the pinned Claude Code reads from those two directories,
-    or records with the live run's evidence what remains. The mechanism
-    (read-only delivery on the sealed layer, switches proven by planted
-    files, or both) is set in part 3's plan and proven by the live test,
-    which plants one file of each kind above from a command the agent
-    runs. The request and the workload file differ per job and stay on
-    `/tmp`.
+    **B9, the messaging socket.** What the pinned build does by default:
+    at startup it listens on a Unix socket `/tmp/cc-socks/<pid>.sock` in a
+    mode-0700 directory of the pod's uid (test), on with no flag service
+    reachable (test; the build gates it on a cached feature value and
+    would bind late if a refresh turned it on, binary), and exports the
+    path to its Bash commands as `CLAUDE_CODE_MESSAGING_SOCKET` (test).
+    When `/tmp/cc-socks` is not a directory it binds under
+    `/tmp/cc-socks-<uid>` instead (test). It authenticates no peer: it
+    publishes an inbox key under `config/sessions/`, which the read-only
+    configuration refuses (`EROFS` in the debug log), and logs that
+    peers will send unauthenticated (test). A key would not stop a peer
+    of the same uid in any case: it lives in a file of that uid and in
+    the commands' `CLAUDE_CODE_MESSAGING_TOKEN` (binary), both readable by
+    every process of the uid. **Measured injection** (T8's control and
+    part 3's first probe): an agent's Bash command and a service of the
+    pod each connected and wrote one line of the form
+    `{"type":"user","message":{"role":"user","content":...}}`; claude
+    logged that it queued the message, and every later request carried
+    it as a message that begins "Another Claude session sent a message
+    while you were working:" followed by the sent text: model-facing
+    text from the workload, mid-session, against this section's line.
+    **The mechanism:** the setting `crossSessionInbound` (`accept`,
+    `hold` or `refuse`; binary, from its settings schema and its
+    messages) set to `refuse` in the constant user settings file. With
+    it (T8) every frame is accepted on the socket and read (16
+    connections logged), each of the seven user messages (the command's
+    six forms and the service's) is logged as a refused inbound peer
+    message, counted exactly, none is queued, no request holds any of
+    the markers, and the requests are one per turn, as in the session
+    without a peer. The build's messages say a repository's settings can
+    only tighten the value, never loosen it (binary); project settings
+    are off here anyway (`--setting-sources user`). **The frame kinds**
+    the handler names (binary): line types `auth`, `user` and `control`;
+    on `user` the fields `priority` (`next`, `now`), `from`, `msg_id`,
+    `uuid`, `session_id`, `file_attachments`, `from_plugin` and
+    `local_chain`; on `control` the actions `rename`,
+    `peer_message_status`, `notify_when_idle`, `peer_idle_notice`,
+    `yield_artifact_replies`, `unyield_artifact_replies` and
+    `artifact_replies_yielded`; any other type is logged as unhandled.
+    T8 sends 14 frames from an agent's command (a user message with
+    priority `next`, with `now`, claiming this session's own socket as
+    its sender, with a file attachment, with a plugin name, after an
+    `auth` line, each control action, and an unknown type) and one user
+    message from a service. Not formed: the correlated control frames
+    (`peer_message_status`, `peer_idle_notice` and the three artifact
+    actions) answer a send or a subscription this session made, and a
+    session with the adapter's tools makes none, so T8's are
+    uncorrelated and dropped before any setting is read (logged as such);
+    `yield_artifact_replies` is malformed, its schema was not derived;
+    `session_id` and `local_chain` are not sent (a frame whose
+    `session_id` differs is dropped first, binary). **The control:** a
+    second session on the same layer with `--settings
+    {"crossSessionInbound":"accept"}` (flag settings, which the adapter
+    never passes) delivers each of the six user forms of the command and
+    the service's message to a request, and logs seven queued messages;
+    T8 asserts every marker and the count. So
+    the check fails if a pin moves the socket (the sender follows the
+    exported variable and fails without it), changes the frame, or stops
+    reading the setting. It misses inbound kinds or channels a later pin
+    adds beyond what T8 sends, and the correlated frames; a pin whose flag
+    settings stop overriding user settings fails the control, a false
+    alarm rather than a miss. In the control, a message that arrived
+    after claude's result made it write a stream-json line after the
+    result message, which the adapter refuses (the job failed), so a late
+    message cannot pass unseen there either. **What remains:** the
+    listener and its parser stay reachable from the workload (any process
+    of the uid can connect and make claude parse frames), and the
+    guarantee is per pin: T8 proves it again for every new pin.
+
+    **B10, claude's attachments and the file-change note.** **Default
+    behaviour** (T7's control, the session without the switch): the model
+    edited `src/app.js` and wrote `own-edit.txt` with its tools, then a
+    service appended a line to the first and the agent's own command one
+    to the second. The next request carried, in a message of role
+    `system` in the message list, for each of the two files: "Note:
+    <path> changed on disk since you last read it. That's usually
+    deliberate, so take it as the current state rather than reverting
+    it; if the change looks wrong, say so rather than undoing it
+    yourself — otherwise no need to call it out. Here are the relevant
+    changes (shown with line numbers):", followed by the file's lines
+    with their numbers (here the whole file, two lines each, the
+    appended one included), then claude's own token and budget lines;
+    every later request repeats it. Files the session only read
+    (`notes.txt`, the request file, a file under `/tmp`), rewritten the
+    same way, got no note, and a file it never opened reached no request.
+    So a service of the repository that rewrites a file the agent edited
+    chooses lines that stand in the `system` role of every later request,
+    behind a sentence that tells the model to take them as deliberate:
+    text of the workload in the instruction role, which this section's
+    line does not allow. It is not the class of a tool result. **The
+    switch:** `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, an owned name of
+    claude's environment. In the binary the attachment collector, when
+    it is set (or `CLAUDE_CODE_SIMPLE`), returns only queued commands
+    and a few reminders and skips the changed-files producer; all three
+    places in the binary that build an `edited_text_file` attachment are
+    in that producer (binary).
+    Measured (T7's adapter arm, the same session with the adapter's
+    constants): no request holds a note or any rewritten line, in any
+    role. T5's scripted session gives the same tool results, the same
+    diff, the same 14 requests and the same end with and without it;
+    without it every request carried `USD budget` lines (with
+    `<total_tokens>`, in a `system`-role message from the second request
+    on), with it none.
+    **What else it turns off** (binary, from the collector's skipped
+    list and the switch's other readers): the changed-files note above;
+    nested memory files (a `CLAUDE.md` under a subdirectory, already
+    unwanted here); `@`-mentioned files and MCP resources; the todo,
+    plan-mode, auto-mode, skill-listing and skill-mention reminders;
+    diagnostics, LSP diagnostics and the IDE selection and opened-file
+    notes; MCP instruction, tool and deferred-tool deltas and the
+    deferred loading of tools; memory updates; the output-style
+    reminder; team and mailbox context; the total-tokens, USD-budget,
+    elapsed-time and silent-turn reminders; proactivity; the rows of
+    the built-in AGENTS.md plugin. An agent job needs none of them: the
+    adapter passes no MCP server, IDE, skill, todo or plan tool, its
+    task carries no `@` mention, memory and instruction files are off
+    already (A2, A14), and the budget and token reminders are text for
+    the model, not claude's limit (whether a model paces itself
+    differently without them is not measured). What it keeps (binary):
+    queued commands (the prompt and queued messages, B9's refusal
+    included), critical system reminders, the agent listing, the Bash
+    sandbox notice and the environment message (B4). **What remains:**
+    the guarantee is per pin; T7's adapter arm fails if a pin ignores
+    the switch or starts noting files that were only read (any planted
+    line in any request fails it), and the control fails if the plant
+    stops producing the note. The swap cases of the producer, all with
+    the switch off: the re-read is the Read tool itself, so a path
+    swapped for a symlink is followed, a file replaced by an image comes
+    back as an image, and a re-read the Read tool cuts at its token cap
+    gives no note (binary); none of them is measured.
+
+    **B4, the working directory.** **Default behaviour** (T9's control,
+    the session without the switch): after each Bash command claude reads
+    back the shell's working directory, and when it changed it puts
+    "# Environment update" with "Primary working directory: <path> (was
+    <old path>)" into a `system`-role message that every later request
+    repeats (it is claude's environment message, which B10's switch
+    keeps). A directory outside `/workspace` is not taken ("Shell cwd was
+    reset to /workspace" in the tool result). T9's plants: a service,
+    before claude starts, appends a `cd` line to the workload file, which
+    each command's shell sources (the file is writable by the pod's uid,
+    above), into a directory under `/workspace` it created with a marker
+    and a newline in its name; then the agent's command creates and
+    enters a directory named with another marker. Both names reached the
+    `system`-role update, the newline written as `&#10;` and the rest
+    verbatim: a name the workload chooses, up to the path length, in the
+    instruction role, through the workload file without any act of the
+    model or through a `cd` of the model. **The switch:**
+    `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, an owned name of
+    claude's environment. In the binary, the check after each command
+    puts the shell back into the project directory whenever the switch
+    is set, whatever the directory, and then returns without the reset
+    sentence (binary). Measured (T9's adapter arm): the markers reach a
+    request only inside the tool results of the commands that printed
+    them, no request holds an environment update, and no tool result
+    says the directory was put back: the model is told nothing, and the
+    next command's `pwd` shows where it starts. The workload file's own
+    `cd` still runs at the start of every command, so it shows in tool
+    results only. T5's session with and without the switch: the same
+    tool results except the probe after `cd src` (`/workspace` with it,
+    `/workspace/src` without), the same diff, the same 14 requests, the
+    same end. **The property playbooks are written against:** a `cd`
+    does not carry over from one Bash command to the next; every command
+    starts in `/workspace` (after the workload file's lines), so a
+    command that needs another directory changes into it itself
+    (`cd src && npm test`) or uses paths. **What remains:** per pin;
+    T9's adapter arm fails if a pin stops honouring the switch or reports
+    the directory anywhere outside a tool result, on the default fake
+    and on the strict one (below), and the control fails if the plant
+    stops reaching the update. The adapter arm's search covers every
+    string of every body except a tool result whose whole text is the
+    output a command printed, so a name claude adds to a tool result, as
+    it does with a system-role message on a server that refuses the
+    role, is found: the strict arm is refused once at its first request
+    (the environment message) and passes the same checks.
+
+    **B11, compaction.** **Default behaviour** (T10's control, the
+    session without the switch): the model reads `src/app.js`, edits it,
+    reads `notes.txt` and the request file, writes `own-edit.txt`; a
+    service then appends a line with its own marker to each of the four;
+    the fake answers the next request with the refusal the binary
+    matches, HTTP 400 `invalid_request_error` "prompt is too long:
+    250000 tokens > 200000 maximum". claude sends one summary request:
+    the same system field and tools, the opening rounds (the task, the
+    environment message, the read and the edit of `src/app.js`) and its
+    summary instruction ("Your task is to create a detailed summary of
+    the conversation so far", tools forbidden) appended to the last user
+    message. Then it sends the turn again with a new message list: a user
+    message "This session is being continued from a previous
+    conversation that ran out of context", with the tools used and the
+    summary text; a `system`-role date line; the later rounds verbatim;
+    and, appended to the last user message as text blocks, not as a
+    `tool_result`, two re-reads, each as `<system-reminder>Called the Read
+    tool with the following input: {"file_path":…}</system-reminder>`
+    and `<system-reminder>Result of calling the Read tool:` with the
+    file's numbered lines: `own-edit.txt`, which the model wrote, and
+    `src/app.js`, which it read and edited, each with the service's
+    line. The two files whose reads were among the kept rounds were not
+    re-read. Last comes the environment message again, in role `system`.
+    In the binary: up to the five newest entries of claude's read-file
+    state, read or written, at most 5,000 tokens each and 50,000
+    together, less those whose read is still in the kept messages; the
+    step builds the attachments of every compaction path (automatic at
+    the threshold, reactive after the refusal, partial) and has no
+    switch of its own (binary). So at any compaction the workload's
+    current text of a file the session touched reaches the model outside
+    a tool result, with claude's framing that it read it. **The switch:**
+    `DISABLE_COMPACT=1`, an owned name of claude's environment. In the
+    binary one gate reads it, and automatic, reactive, idle and
+    precomputed compaction and the manual `/compact` all check that gate;
+    no narrower switch exists, since the re-read is part of the step every
+    compaction runs (binary). Measured (T10's adapter arm): the refusal
+    ends the session; no summary request, no request after the refusal,
+    no marker in any request. **The consequence:** a session that reaches
+    the model's context window ends as a failed job. claude exits 1 with
+    a result `is_error: true`, `subtype: "success"`, `terminal_reason:
+    "prompt_too_long"`, `api_error_status: 400` and its cost; the adapter
+    fails the job ("exit status 1; transcript …: the result is success")
+    and charges the reported cost, as for any job whose result was read
+    under D9's rules and is not `error_during_execution` (D8; T10
+    measured 21 µUSD on the fake's usage). The session's work is lost,
+    and the run's retry rules decide what follows. **Decided by the
+    operator at the ship review of part 3a (2026-12-04):** compaction
+    stays off, as built. The alternative, compaction kept and the
+    re-read recorded as an accepted producer outside tool results, was
+    not taken. Part 3b records the peak input tokens of each live job
+    against the model's window (the result's
+    `modelUsage.contextWindow`, 1,000,000 for the fake's model), so the
+    cost of this decision is measured; if real jobs come near the
+    window, the decision goes back to the operator with those numbers.
+    **What remains:**
+    per pin; T10's adapter arm fails if a pin stops honouring the switch
+    (a summary request, a re-read, a marker anywhere), and the control
+    fails if the refusal stops driving compaction or the re-read stops
+    carrying the service's line.
+
+    **The session-start snapshot (B5).** The workspace holds a `.git`
+    with the base commit on `main` before any plant. T6's snapshot arms:
+    a service, before claude starts, creates a branch, commits a file,
+    sets `user.name` and the repository's description, writes an
+    untracked file, a directory, a `package.json` and a `README.md`,
+    each named or filled with its own marker. Without
+    `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS` (the control) the first
+    request carries claude's git status ("This is the git status at the
+    start of the conversation", in a user message): the branch, the git
+    user, the untracked name and the commit message, and so would the
+    real repository's last five commit messages; the other markers
+    reach no request. With the adapter's constants none of the eleven
+    markers reaches any request. In the binary the status is fetched
+    only when the switch is off (binary).
+
+    **What reaches the model outside a tool result** (with the adapter's
+    constants; every producer, its source, whether code of the
+    repository, a service before claude starts or a command during the
+    run, can choose any of it, and how that is known). The model's own
+    turns are its output and are not counted. Compaction is off (B11):
+    without the switch its summary is model output, but the re-read after
+    it puts the files' current text into a user message outside any tool
+    result (measured, T10's control), and the message that carries the
+    summary, a date line and the environment message come with it. Text claude adds to a tool result (a reset sentence, a reminder) is
+    part of that tool result. Eight producers remain:
+    1. The billing line of the system field (claude's version and entry
+       point): no (test: T6's snapshot arm prints the whole field).
+    2. claude's own system prompt (the identity line, "Harness", the
+       model list, "Context management"): the binary's text; parts are
+       chosen by its feature values, which come from the read-only `{}`
+       state (A9): no (test, binary).
+    3. The playbook's system text (`--append-system-prompt`): the
+       runner's playbook (B1): no (D2, T5).
+    4. The tool definitions: the binary's, for the tools `--tools` names;
+       no MCP tool (A8): no (binary; no marker of any check in any
+       request).
+    5. The task, the first user message: the playbook's task in argv; the
+       ticket stays in the request file, which the model reads with a
+       tool (B3): no (D2).
+    6. claude's environment message, of role `system` (folded into a user
+       message on a server that refuses the role): the working directory
+       (`/workspace`, fixed by B4's switch), whether it is a git
+       repository, platform, shell name, the runner host's kernel
+       version, two fixed advisories, the model's name and the runner
+       host's date. Repository code can only turn "Is a git repository"
+       between `true` and `false`, by removing or creating `.git`: a
+       value, not text (test: T6, T9). And it can make claude's
+       `isWorktree` true, by turning the workspace into a linked worktree
+       of a repository elsewhere (a `.git` file naming a gitdir whose
+       back-link names the workspace): the message then carries claude's
+       two fixed worktree sentences ("This is a git worktree — an
+       isolated copy of the repository. …" and the advice on the shared
+       stash). Fixed text; the workload chooses only whether it appears,
+       and the other repository's path, named with a marker, reaches no
+       request (test: T6's worktree arm; without the back-link the
+       sentences do not appear). The renderer has further fields
+       (a version-control name from claude's own detection, extra working
+       directories, a scratchpad directory, notes on `gh`, zsh, a proxy
+       and runner start notes); none appears in a measured request, and
+       their sources are claude's detection, its flags and its own
+       environment, not the workspace's text (binary).
+    7. The environment update, of role `system`: the fields of 6 that
+       changed; with B4's switch the directory never does (T9, T5), the
+       git line could only give `false (was true)` and the worktree
+       sentences could only come or go (claude's fixed "no longer a git
+       worktree" line): no text (test, binary).
+    8. The attachments B10's switch keeps (binary): queued commands (the
+       prompt; cross-session messages are refused, B9, T8); critical
+       system reminders (claude's notes on connector downloads and
+       connector tool files: fixed text, and the adapter has no
+       connector); the model identity line (the model setting); output
+       style and language instructions (settings, the constant file, A1,
+       A5); proactivity (a fixed tool list); first-week notes (claude's
+       own state, read-only, A9); the agent listing (only with the agent
+       tool, which the adapter does not pass, A4); the Bash sandbox
+       notice (only for tools under claude's own sandbox). None of them
+       but 6 appears in a measured request: no.
+
+    Closed by a constant or the read-only layer: the session-start git
+    status (B5, T6), memory and instruction files, project settings,
+    skills, output styles and the repository's MCP servers (A1 to A8,
+    `--setting-sources user`, T2, T7), the file-change note and the
+    other attachments (B10, T7), mid-session messages through the socket
+    (B9, T8), hook output (A1: no hook in the constant file), the
+    working directory (B4, T9) and compaction with its re-read (B11,
+    T10). So no producer outside tool results
+    carries text the repository chooses; the git line and the presence of
+    the worktree sentences in 6 and 7 are the values it can turn. The guarantee is per pin: each check runs
+    again on every new pin, and a producer a later pin adds is found
+    only if it carries a marker one of T2 and T5 to T10 plants.
+
+    **The fake and the role** (part 3's no-model checks). The fake
+    Messages API answers a request with a `system`-role message like
+    any other. The pinned build carries a fallback for a server that
+    refuses one: an HTTP 400 whose error message is the class token
+    `capability_rejected: mid_conv_system`, which the binary documents
+    for a gateway, makes it log "server rejected role:"system" — falling
+    back to a body with no {role:"system"} turn" and retry the request
+    without such turns for the rest of the conversation. The strict arm
+    of the fake answers that way. Measured on it: T7's control is
+    refused once at its first request and then gets one request per
+    turn with no `system`-role message, and the note then arrives in a
+    user message, appended to the last tool result inside
+    `<system-reminder>` tags; the same two files are noted. T8's
+    refusing arm on it logs the same seven refusals, queues nothing and
+    no request holds a marker, with one request more than turns (the
+    refused one). **Role-agnostic** results: every marker search (T7's
+    plants and rewrites, T8's markers) runs over the whole bytes of
+    every request body, refused ones included, so it holds whatever
+    role a text arrives in. **Against this fake only:** the role in
+    which claude's own messages and the note arrive, and one request
+    per turn; the real API may refuse the role, then the first request
+    is retried. Part 3b's live run records both.
+
+    **Ladder (part 3's plan): step 1.** The whole scripted session of T5
+    ends with a `result` success, every tool result without error, the
+    channel's probes as expected and exit 0, on the read-only layer, so
+    no writable path was added. What the pinned 2.1.332 tried to write
+    and could not (the `EROFS` paths of its debug log, per check): in
+    every session that runs a Bash command (T2, T5, T6, T7 and both arms
+    of T8) `config/.claude.json.lock` and `config/.claude.json.tmp.*` (it
+    saves its own state, "continuing without persisting"),
+    `config/sessions` (the session registry and the messaging key),
+    `config/shell-snapshots` and `config/session-env`; T5's scripted
+    session, with and without `--safe-mode`, adds `config/projects` (the
+    copy of its 200 KB output, "Keeping it"); T5's system-file session,
+    which runs no command, names only the first three. Each is logged and
+    skipped. T5 checks that every `EROFS` path lies under the
+    layer's configuration directory or `HOME`.
+    **`--safe-mode`:** the same scripted session with and without it gave
+    the same tool results, byte for byte, the same diff and exit 0, so
+    the adapter sets it. **Requests:** one per model turn, no side
+    request (T5 asserts as many requests as scripted turns: 14, its 13
+    tool turns and the final text turn), and no `CONNECT`: with
+    `ANTHROPIC_BASE_URL` on loopback the session needs no other host.
+    The OAuth token goes in an `authorization` header to the fake API over
+    plain HTTP (every request's header hashes to `Bearer <token>`), so the
+    API-key fallback of part 3's plan is not needed.
+
   - **Decided at the ship review of part 1 (2026-12-03).** The denylist's
     known limit closes in part 2 by inverting the rule, as stated above.
     The channel measurements (the probes of the live run) are part 3's.
@@ -502,12 +1058,13 @@ Repository files are not hidden from the workspace, because the diff is
 computed against that tree. For Claude Code the switches are
 `--setting-sources user` (no `project` or `local` source),
 `--strict-mcp-config` without `--mcp-config`, `--disable-slash-commands`,
-`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, and a constant user settings file
-`/tmp/boneli/config/settings.json`:
-`{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}`,
-which sets the built-in `AGENTS.md` reader to `CLAUDE.md` files only (an
-option read from user, `--settings` or managed settings, never from a
-project's). This adapter's instance of the rule:
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `--safe-mode` (part 3), and a constant
+user settings file `/workspace/.boneli-claude-code/config/settings.json` on
+the read-only binary layer (part 3; part 2 wrote it to `/tmp`):
+`{"crossSessionInbound":"refuse","pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}`,
+which refuses messages from other sessions (D5, B9) and sets the
+built-in `AGENTS.md` reader to `CLAUDE.md` files only (an option read
+from user, `--settings` or managed settings, never from a project's). This adapter's instance of the rule:
 
 | Kind (from the repository) | Turned off by | Basis |
 |---|---|---|
@@ -640,7 +1197,8 @@ ignored.
   with the test applied; a test that does not apply fails before any pod,
   cost 0), the request file, `create` (the environment's containers,
   limits and layers plus the binary's, the broker `egress` on the egress
-  socket), the writers (D2), the services as given, the claude exec
+  socket), the two writers (D2: the request, then the workload file),
+  the services as given, the claude exec
   under the shim, the export (code-writing jobs), `destroy`, the scans,
   the transcript into the `Evidence` port, the result. The writers come
   before the services so that no process of the pod's uid runs while
@@ -675,8 +1233,9 @@ ignored.
 - **A whole playbook text in what leaves the pod fails the job.** The
   export (paths and contents), the diff, the questions, the analysis and
   the citations are scanned for every playbook text of the
-  configuration, whole and as it is: a command of the agent can copy
-  `/tmp/boneli/system.md` into the workspace, and the model can quote
+  configuration, whole and as it is: a command of the agent can copy the
+  system text from claude's `/proc/<pid>/cmdline` into the workspace
+  (part 2: from `/tmp/boneli/system.md`), and the model can quote
   it, and a fix PR or a question on the ticket is more public than the
   evidence store, from which D3 already withholds them. A hit fails the
   job; the detail says which output held a playbook text, never the
@@ -758,18 +1317,76 @@ for them.
   Code copies these values into its environment" (documented), which is
   what the allowlist forbids.
 - **`BASH_ENV` as the channel.** Not a Claude Code feature, so how it
-  interacts with claude's shell start is not documented. Kept as the
-  fallback of D5.
+  interacts with claude's shell start is not documented. It was part 2's
+  fallback; T5 showed the constant indirection works (D5), so it is not
+  built.
+- **A per-run layer for the system texts and the workload file** (part
+  3's first plan). Refused: it puts playbook text on the runner's disk,
+  against `docs/ARCHITECTURE.md` ("keeps them in memory only"), costs one
+  prepare per run, and under `CLAUDE_ENV_FILE` the whole workload file
+  would still be inlined into one argument (D5, "The total").
+- **The workload file itself as a read-only `CLAUDE_ENV_FILE` target**
+  (on a layer or not). Refused: the same inlining limit, and the values
+  differ per job.
+- **Managed settings at `/etc/claude-code/`.** Refused: a layer at an
+  absolute path outside the workspace is a `Sandbox` port change; the
+  pinned build compiles the `CLAUDE_CODE_MANAGED_SETTINGS_PATH` override
+  out (its resolver is an empty stub, read in the binary), and the hidden
+  `--managed-settings` flag checks that its source is attested by the
+  host. Managed settings inside the image stay the image choice D5
+  records.
+- **`--restricted`.** Refused: it also confines the file tools and lets
+  only a person or a permission handler approve writes to settings, git
+  and tool-configuration files; under `dontAsk` that could refuse a
+  correct fix to a package manifest or test configuration.
+- **`--bare`.** Refused: it does not read the OAuth token.
+- **Per-file switches only.** Refused: they cannot cover a loader the
+  table lacks, and settings files are reloaded mid-session (documented);
+  the read-only layer covers any loader under those directories.
+- **Files at `/tmp/cc-socks` and `/tmp/cc-socks-<uid>`, made by a
+  writer** (B9). Measured: claude then logs that cross-session messaging
+  is off and binds no socket. Refused: a service of the same uid, the
+  files' owner in the sticky `/tmp`, can remove them before claude
+  starts, and it costs a third writer.
+- **`--messaging-socket-path` at a path that cannot be bound** (B9).
+  Refused: measured, claude exits 1 when the directory is not mode 0700
+  or the bind fails, so it cannot turn the socket off.
+- **The shim's Landlock domain without `MAKE_SOCK` beneath `/tmp` for
+  the claude exec** (B9). Refused: a `boneli-shim` change, and the agent's
+  commands inherit the domain, so they could no longer create Unix
+  sockets in `/tmp` either. Not measured.
+- **`chmod` or `chattr` on files under `/tmp`.** Refused: the same uid
+  can change the mode back, and `chattr +i` needs `CAP_LINUX_IMMUTABLE`.
+- **A sealed `memfd` handed in by the shim** for the system text. Kept as
+  the option if argv were refused: memory only and not in argv, but a
+  `boneli-shim` and `boneli-sys` change and an ADR-050 amendment, and
+  whether Landlock lets the reopen through `/proc/self/fd` pass is
+  unknown.
 - **A file named in the request that the playbook tells the agent to
   source.** Refused: it leans on the playbook and on the model to do it.
 
 ## Accept when
 
-The live run of part 3 passes and its measurements are recorded here: the
-egress hosts, the refusals, the largest line's value count, the scrub
-outcome (D3: whether `PGPASSWORD` reached a Bash command, and whether
-Bash works under the scrub), the workload channel's probes (D5: both
+The no-model pod tests of part 3a pass in `oci-acceptance` on both
+architectures, and their printed lines are read in the CI logs: T5
+(`real_claude_runs_on_a_read_only_layer`: ladder step 1, the `EROFS`
+paths, the channel's debug lines, the bound and the removed-file case,
+`--safe-mode` against none, the system field by flag and by file) and T7
+(`real_claude_ignores_planted_user_sources`: every layer plant
+`Read-only file system`, no marker in a request), T6's snapshot arms and
+T9 (`real_claude_keeps_the_working_directory`: no directory name outside
+a tool result, on both fakes, the control's update) and T10
+(`real_claude_does_not_compact`: no compaction and no marker, the
+control's re-read); the ladder's outcome is
+recorded in D5. The live run of part 3b passes and its measurements are
+recorded here: the egress hosts next to T5's `CONNECT` hosts, the
+refusals, the largest line's value count, the scrub outcome (D3, settled
+by T5 without a model; the live run confirms `PGPASSWORD` in a Bash
+command), the workload channel's probes (D5: both
 planted variables in a Bash command, in the working directory and after
 `cd src`, and the claude process's own names exactly the owned names,
-the token's and `PATH`) and the instruction-source plants (D5), together
+the token's and `PATH`) and the instruction-source plants (D5), the role
+in which claude's own messages arrive and the number of requests per
+turn against the real API (D5, "The fake and the role"), the peak
+input tokens of each job against the model's window (D5, B11), together
 with the prepare cost part 2 measured (D5).

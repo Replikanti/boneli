@@ -3,7 +3,7 @@
 //!
 //! Each job runs in a fresh `Agent` pod, in this order: the workspace from
 //! the `Git` port (the base, or the base with the reproduction test
-//! applied), `create`, the services, the writers of the four files, the
+//! applied), `create`, the writers of the two files, the services, the
 //! claude exec under the shim, the export (code-writing jobs), `destroy`
 //! (always; its error joins the detail), the scans for the token, the
 //! transcript into the `Evidence` port, and the result. Every failure after
@@ -365,7 +365,7 @@ impl<'a> ClaudeCodeAgent<'a> {
     /// own checks, keeps a planted path out (ADR-053, D2).
     fn in_pod(&self, id: &SandboxId, kind: JobKind, request: &str) -> InPod {
         let limits = self.config.job_limits.get(kind);
-        for writer in self.invocation.setup_commands(kind, request) {
+        for writer in self.invocation.setup_commands(request) {
             let file = writer.args.last().cloned().unwrap_or_default();
             match self.sandbox.exec(id, &writer, &limits) {
                 Ok(out) if out.status == ExitStatus::Code(0) => {}
@@ -892,6 +892,9 @@ mod tests {
     struct Pods {
         inner: MemorySandbox,
         fail_destroy: bool,
+        /// The claude exec fails with a sandbox error that echoes its
+        /// argv, as an error naming the command would.
+        echo_argv: bool,
         drop_on_export: Vec<TreePath>,
         specs: Mutex<Vec<SandboxSpec>>,
         created: Mutex<Vec<SandboxId>>,
@@ -911,6 +914,11 @@ mod tests {
             command: &Command,
             limits: &Limits,
         ) -> Result<ExecResult, SandboxError> {
+            if self.echo_argv && command.program == "/run/boneli/shim" {
+                return Err(SandboxError::Failed {
+                    detail: format!("cannot run {:?}", command.args),
+                });
+            }
             self.inner.exec(id, command, limits)
         }
         fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
@@ -1188,7 +1196,7 @@ mod tests {
             ends: Vec::new(),
         };
         for kind in JobKind::ALL {
-            for command in probe.invocation.setup_commands(kind, "{}") {
+            for command in probe.invocation.setup_commands("{}") {
                 let result = ExecResult {
                     status: writer,
                     stdout: Vec::new(),
@@ -1250,6 +1258,7 @@ mod tests {
             sandbox: Pods {
                 inner,
                 fail_destroy: false,
+                echo_argv: false,
                 drop_on_export: Vec::new(),
                 specs: Mutex::new(Vec::new()),
                 created: Mutex::new(Vec::new()),
@@ -1493,6 +1502,45 @@ mod tests {
         );
         assert_eq!(failure.cost_micro_usd(), 0);
         assert!(lock(&world.sandbox.created).is_empty());
+        // Look-alikes of the layer's name are ordinary repository files:
+        // claude is given the layer's paths as exact ASCII constants.
+        for look_alike in [
+            ".boneli-claude-c\u{043E}de/config/settings.json",
+            ".boneli-claude-code\u{200D}/config/settings.json",
+        ] {
+            let mut tree = super::tests::files();
+            tree.insert(tree_path(look_alike), b"{}".to_vec());
+            let world = world_with(succeeding, |_| {}, ExitStatus::Code(0), tree);
+            let report = triage(&world.agent()).expect(look_alike);
+            assert_eq!(report.verdict, TriageVerdict::Ready);
+            let specs = lock(&world.sandbox.specs);
+            let started = boneli_memory::unpack_tree(specs[0].workspace.as_bytes()).expect("tree");
+            assert!(started.contains_key(&tree_path(look_alike)));
+        }
+    }
+
+    #[test]
+    fn failure_detail_redacts_the_system_text() {
+        // A sandbox error that echoes the claude exec's argv, which holds
+        // the system text and the task: the detail carries their markers.
+        let mut world = scripted(succeeding);
+        world.sandbox.echo_argv = true;
+        let agent = world.agent();
+        let failure = triage(&agent).expect_err("the exec failed");
+        let triage_playbook = world.config.playbooks.triage();
+        let detail = failure.detail();
+        assert!(detail.contains("--append-system-prompt"), "{detail}");
+        assert!(!detail.contains(&triage_playbook.system), "{detail}");
+        assert!(!detail.contains(&triage_playbook.task), "{detail}");
+        assert!(detail.contains("[playbook t 1]"), "{detail}");
+        assert_eq!(failure.cost_micro_usd(), CAP);
+        // Error output that echoes the system text: the same.
+        let system = triage_playbook.system.clone();
+        let sandbox = rescripted_stderr(&world, format!("usage: {system}\n").into_bytes());
+        let world = World { sandbox, ..world };
+        let failure = triage(&world.agent()).expect_err("exit 1");
+        assert!(!failure.detail().contains(&system), "{failure:?}");
+        assert!(failure.detail().contains("[playbook t 1]"), "{failure:?}");
     }
 
     #[test]
@@ -1545,7 +1593,7 @@ mod tests {
         assert!(
             failure
                 .detail()
-                .starts_with("writing /tmp/boneli/config/settings.json failed: exit status 2"),
+                .starts_with("writing /tmp/boneli/request.json failed: exit status 2"),
             "{failure:?}"
         );
         assert_eq!(failure.cost_micro_usd(), 0);
@@ -2031,7 +2079,7 @@ mod tests {
         assert!(
             failure
                 .detail()
-                .contains("writing /tmp/boneli/config/settings.json failed")
+                .contains("writing /tmp/boneli/request.json failed")
         );
         assert_eq!(failure.cost_micro_usd(), 0);
         assert!(world.commands().iter().all(|c| *c != service));

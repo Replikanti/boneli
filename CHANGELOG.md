@@ -1458,6 +1458,58 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `oci-acceptance` runs with the static shim, also on pull requests that
   touch `crates/boneli-agent-claude-code/**`.
 
+- `boneli-agent-claude-code`, part 3a of #12 (ADR-053, still proposed):
+  claude's configuration directory and `HOME` are read-only. The binary
+  layer grows to a constant tree under `/workspace/.boneli-claude-code`
+  (the binary, `config/.claude.json` `{}`, `config/settings.json`, an
+  empty `home/.boneli` and `workload-env.sh`), `PREPARE_INODES` 6 → 18;
+  `CLAUDE_CONFIG_DIR` and claude's `HOME` name the layer, the commands'
+  `HOME` stays `/tmp/boneli/home` as the workload file's first line, and
+  `CLAUDE_ENV_FILE` names the layer's constant, which sources
+  `/tmp/boneli/workload.env` in each command's shell (`|| exit 125`).
+  The system text goes in argv with `--append-system-prompt` under the
+  task's rules (at most 131,071 bytes, no leading `-`), so no playbook
+  text is written to any file; two writers remain, the request and the
+  workload file. New owned names `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`,
+  `CLAUDE_CODE_DISABLE_WORKFLOWS`, `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
+  and `CLAUDE_CODE_DISABLE_ATTACHMENTS` (claude's own attachments, among
+  them a file-change note that put lines of a file the workload rewrote
+  into a `system`-role message), `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
+  (every Bash command starts in `/workspace`, a `cd` does not carry over;
+  a changed directory, a name the workload can choose, went into a
+  `system`-role message), `DISABLE_COMPACT` (no compaction: after its
+  summary claude re-read the files the session read or wrote last into a
+  user message outside any tool result; a session at the context window
+  now ends as a failed job, charged its reported cost, an operator
+  decision at the ship review), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
+  pinned build does not start with it without bubblewrap), and the
+  constant unsets the token in each command's shell instead. The
+  constant settings refuse messages from other sessions
+  (`crossSessionInbound` `refuse`): the pinned build listens on an
+  unauthenticated Unix socket under `/tmp`, and a message any process of
+  the pod's uid sent there reached the model's requests. The real pin:
+  Claude Code 2.1.332, four platforms, manifest signature checked by hand;
+  the signed manifest is checked in as test data and a unit test ties
+  every pin to it (`pin.rs`, ADR-053 D5). Tests: pod tests on the pinned binary with no
+  model call, against a fake Messages API the test serves on the broker
+  socket (`agent::real`: version, project instruction sources, the
+  read-only layer, a whole scripted session, a planted `.git` and
+  repository state reaching no request with the git switch and the
+  session-start git status without it, planted user sources, rewritten files reaching no request with the attachment
+  switch and the file-change note without it (ADR-053 D5 B10), the same
+  on a strict arm of the fake that refuses `system`-role messages, every
+  message kind sent to the messaging socket against
+  a control that lets them through, directory names chosen by a service
+  and by a command reaching no request outside a tool result with the
+  working-directory switch, on the default and the strict fake, and a
+  `system`-role update without it, a linked-worktree plant adding only
+  claude's fixed worktree sentences, a session driven to the context
+  window by the API's refusal ending without compaction with the switch
+  and compacting with the files' rewritten lines re-read without it), the
+  writers against planted
+  symlinks and FIFOs at `/tmp/boneli` and at the workload file;
+  `oci-acceptance` downloads the pinned binary for both architectures.
+
 - `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
   `registered:<name>` loads a dump the operator registered in
   `PostgresConfig::dumps` (name, absolute host path, exact size up to
