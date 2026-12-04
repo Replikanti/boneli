@@ -999,6 +999,11 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
         ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
         ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+        // D5 (B10): no attachments claude adds on its own between turns,
+        // above all the file-change note, which put the lines of a file the
+        // model wrote or edited, as the workload left them, into a
+        // system-role message of every later request.
+        ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
         // D3: no CLAUDE_CODE_SUBPROCESS_ENV_SCRUB. The pinned build refuses
         // to start with it unless bubblewrap is installed, and bubblewrap
         // would need the namespaces the sandbox refuses (T5).
@@ -2316,9 +2321,10 @@ pub(crate) mod tests {
         // `--safe-mode` sets CLAUDE_CODE_SAFE_MODE=1 in claude's own
         // environment, which its commands inherit.
         let with_safe_mode = owned + workload_entry_cost("CLAUDE_CODE_SAFE_MODE", "1");
-        // 904 and 936 with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (43 bytes),
-        // which the pinned build does not start with (D3, T5).
-        assert_eq!((owned, with_safe_mode), (861, 893));
+        // 946 and 978 with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (43 bytes),
+        // which the pinned build does not start with (D3, T5);
+        // CLAUDE_CODE_DISABLE_ATTACHMENTS=1 (D5, B10) is 42.
+        assert_eq!((owned, with_safe_mode), (903, 935));
         assert!(with_safe_mode < 2_048);
     }
 
@@ -2658,6 +2664,7 @@ pub(crate) mod tests {
                 "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
                 "CLAUDE_CODE_DISABLE_WORKFLOWS",
                 "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS",
             ] {
                 assert_eq!(variable(&command, name), Some("1"), "{name}");
             }

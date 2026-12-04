@@ -22,8 +22,10 @@
 //!
 //! The claude exec is edited by [`Wired`] only: `ANTHROPIC_BASE_URL` on the
 //! shim's loopback port (configuration refuses `ANTHROPIC_` names by
-//! design), `--debug-file`, and, in T8's control and T5's comparisons,
-//! the one difference each states. Playbook texts, fixtures and markers here
+//! design), `--debug-file`, and, in the controls of T5, T7 and T8, the
+//! one difference each states (`--safe-mode` dropped, the attachment
+//! switch dropped, flag settings added). T7 and T8 also run on the fake's
+//! strict arm, which refuses a `system`-role message. Playbook texts, fixtures and markers here
 //! are placeholders written for these tests.
 
 use std::panic::AssertUnwindSafe;
@@ -39,7 +41,7 @@ use boneli_app::{
 };
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 
-use super::fake_api::{FakeApi, Turn, input};
+use super::fake_api::{FakeApi, Turn, input, text_of};
 use super::{FAKE, Kind, Rig, bound_workload, hex, next, sha256, ticket};
 
 /// The variable that names the pinned binary.
@@ -109,6 +111,12 @@ struct Edit {
     /// Arguments added after the debug log: T8's control passes
     /// `--settings`.
     extra_args: Vec<String>,
+    /// Entries of claude's environment dropped by name: the controls of
+    /// T5 and T7 drop `CLAUDE_CODE_DISABLE_ATTACHMENTS`.
+    without_env: Vec<&'static str>,
+    /// Serve the session with the fake's strict arm, which refuses a
+    /// request carrying a `system`-role message (`FakeApi::new`).
+    strict: bool,
 }
 
 /// The sandbox with the claude exec pointed at the fake API; before
@@ -120,6 +128,8 @@ struct Wired<'s> {
     debug: Mutex<String>,
     collected: Mutex<String>,
     claude_args: Mutex<Vec<Vec<String>>>,
+    /// The names of each claude exec's environment, values dropped.
+    claude_env: Mutex<Vec<Vec<String>>>,
     claude_runs: Mutex<Vec<ExecResult>>,
 }
 
@@ -136,6 +146,7 @@ impl<'s> Wired<'s> {
             debug: Mutex::new(String::new()),
             collected: Mutex::new(String::new()),
             claude_args: Mutex::new(Vec::new()),
+            claude_env: Mutex::new(Vec::new()),
             claude_runs: Mutex::new(Vec::new()),
         }
     }
@@ -168,6 +179,10 @@ impl<'s> Wired<'s> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(command.args.clone());
+        self.claude_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(command.environment.iter().map(|(n, _)| n.clone()).collect());
         let result = self.inner.exec(id, command, limits)?;
         self.claude_runs
             .lock()
@@ -219,6 +234,9 @@ impl Sandbox for Wired<'_> {
         if self.edit.without_safe_mode {
             edited.args.retain(|a| a != "--safe-mode");
         }
+        edited
+            .environment
+            .retain(|(name, _)| !self.edit.without_env.contains(&name.as_str()));
         if self.edit.system_file {
             let at = edited
                 .args
@@ -325,6 +343,8 @@ struct Session {
     debug: String,
     collected: String,
     args: Vec<Vec<String>>,
+    /// The environment names of each claude exec.
+    env: Vec<Vec<String>>,
     runs: Vec<ExecResult>,
     system: String,
     /// The SHA-256 (hex) of `Bearer <the synthetic token>`.
@@ -351,6 +371,7 @@ fn session(
         base.join(format!("bacc-fake-{tag}-{}-{}", std::process::id(), next())),
         marker.clone(),
         script,
+        edit.strict,
     );
     let wired = Wired::new(&rig.sandbox, edit, collect);
     let mut config = rig.config_on(&fake.path, extra);
@@ -380,6 +401,7 @@ fn session(
         debug: take(&wired.debug),
         collected: take(&wired.collected),
         args: take(&wired.claude_args),
+        env: take(&wired.claude_env),
         runs: take(&wired.claude_runs),
         system,
         bearer: hex(&sha256(format!("Bearer {}", rig.token()).as_bytes())),
@@ -416,7 +438,9 @@ fn evidence(what: &str, s: &Session) {
             "{what}: another credential in {}",
             e.line
         );
-        if e.line.starts_with("POST /v1/messages?") || e.line.starts_with("POST /v1/messages ") {
+        if (e.line.starts_with("POST /v1/messages?") || e.line.starts_with("POST /v1/messages "))
+            && e.status == 200
+        {
             assert!(e.turn.is_some(), "{what}: a request outside the main loop");
         }
     }
@@ -1048,6 +1072,53 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
         without.written.as_ref().map(|w| w.content.clone()),
         Ok(written.content.clone())
     );
+    // The adapter's `CLAUDE_CODE_DISABLE_ATTACHMENTS` against the same
+    // session with claude's own attachments (ADR-053 D5, B10): the same
+    // tool results, diff, requests and end.
+    let attached = session(
+        rig,
+        "t5attach",
+        t5_script(),
+        Edit {
+            without_env: vec![ATTACHMENTS_SWITCH],
+            ..Edit::default()
+        },
+        &t5_extra(),
+        Vec::new(),
+        "",
+    );
+    print_session("T5 with attachments", &attached);
+    for (what, s) in [("adapter", &plain), ("with attachments", &attached)] {
+        for (i, e) in s.fake.exchanges().iter().enumerate() {
+            println!(
+                "real claude: T5 {what}: request {i}: {} bytes, {} system-role messages",
+                e.body.len(),
+                system_messages(&e.body).len()
+            );
+        }
+    }
+    // The budget and token reminders are attachments: in every request
+    // after the first with them, in none with the switch.
+    let budget = |s: &Session| {
+        s.fake
+            .exchanges()
+            .iter()
+            .filter(|e| String::from_utf8_lossy(&e.body).contains("USD budget: $"))
+            .count()
+    };
+    assert_eq!(budget(&plain), 0, "T5: an attachment with the switch");
+    assert_eq!(budget(&attached), attached.fake.exchanges().len() - 1);
+    assert!(plain.env[0].iter().any(|n| n == ATTACHMENTS_SWITCH));
+    assert!(!attached.env[0].iter().any(|n| n == ATTACHMENTS_SWITCH));
+    assert_eq!(results(&attached), got);
+    assert_eq!(
+        attached.written.as_ref().map(|w| w.content.clone()),
+        Ok(written.content.clone())
+    );
+    assert_eq!(
+        attached.fake.exchanges().len(),
+        plain.fake.exchanges().len()
+    );
     // The system text by file: the same system field.
     let file = session(
         rig,
@@ -1150,6 +1221,32 @@ const NOTE_MARKERS: [&str; 6] = [
     "bnl-note-unread",
 ];
 
+/// The adapter's switch for claude's own attachments (ADR-053 D5, B10),
+/// which the controls of T5 and T7 drop.
+const ATTACHMENTS_SWITCH: &str = "CLAUDE_CODE_DISABLE_ATTACHMENTS";
+
+/// The text of every message of role `system` in a request body's message
+/// list.
+fn system_messages(body: &[u8]) -> Vec<String> {
+    let Ok(value) = boneli_json::parse(
+        body,
+        &boneli_json::Limits::new(64 << 20, 256, 1 << 22).expect("limits"),
+    ) else {
+        return Vec::new();
+    };
+    value
+        .get("messages")
+        .and_then(boneli_json::Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|m| m.get("role").and_then(boneli_json::Value::as_str) == Some("system"))
+                .map(|m| text_of(m.get("content")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The request file, which T7's session reads before it is rewritten.
 const REQUEST_FILE: &str = "/tmp/boneli/request.json";
 
@@ -1172,15 +1269,6 @@ const NOTE_SERVICE: &str = "i=0; while [ ! -e /tmp/note-go ] && [ $i -lt 6000 ];
      printf 'bnl-note-%s\\n' service-tmp >> /tmp/boneli/request.json; \
      printf 'bnl-note-%s\\n' unread > /workspace/never-read.txt; \
      : > /tmp/note-done; exec sleep 600";
-
-/// The files T7's session opens with its tools before the rewrites.
-const NOTE_OPENED: [&str; 5] = [
-    "/workspace/src/app.js",
-    REQUEST_FILE,
-    "/workspace/notes.txt",
-    "/tmp/note-own.txt",
-    "/workspace/own-edit.txt",
-];
 
 /// The opening of the pinned build's file-change note, after the path.
 const NOTE_FRAME: &str = " changed on disk since you last read it. That's usually deliberate, \
@@ -1210,18 +1298,14 @@ fn file_notes(s: &Session) -> Vec<(usize, String, String)> {
     out
 }
 
-/// T7: plants into the layer, the configuration and `HOME` of part 2,
-/// from a command the agent runs and from a service started before
-/// claude; every layer plant fails with `EROFS`, no marker reaches a
-/// request, nothing planted acts and the credential stays the token.
-/// Then files the session opened are rewritten from a service and from
-/// its own command: claude's file-change note carries the lines of the
-/// ones it wrote or edited, and nothing else reaches a request (ADR-053
-/// D5, B10).
-fn real_claude_ignores_planted_user_sources(rig: &Rig) {
-    let s = session(
+/// T7's session, with `tag` and `edit`: plants into the layer, the
+/// configuration and `HOME` from a command and from a service; then files
+/// the session opened are rewritten from a service and from its own
+/// command, and a file it never opened is written (ADR-053 D5, B10).
+fn t7_session(rig: &Rig, tag: &str, edit: Edit) -> Session {
+    session(
         rig,
-        "t7",
+        tag,
         vec![
             wait_for("/tmp/plant-service.done"),
             bash("sh /workspace/plants/plant.sh"),
@@ -1250,7 +1334,7 @@ fn real_claude_ignores_planted_user_sources(rig: &Rig) {
             bash("echo after-the-rewrite"),
             Turn::Text("done".to_owned()),
         ],
-        Edit::default(),
+        edit,
         &[],
         vec![
             service(
@@ -1260,55 +1344,35 @@ fn real_claude_ignores_planted_user_sources(rig: &Rig) {
             service(NOTE_SERVICE),
         ],
         "cat /tmp/plant-service.out; echo ---; ls /tmp/plant-seen 2>&1; true",
-    );
+    )
+}
+
+/// T7: plants into the layer, the configuration and `HOME` of part 2,
+/// from a command the agent runs and from a service started before
+/// claude; every layer plant fails with `EROFS`, no marker reaches a
+/// request, nothing planted acts and the credential stays the token.
+/// Then files the session opened are rewritten (ADR-053 D5, B10): with
+/// the adapter's constants no rewritten line reaches any request; the
+/// control without `CLAUDE_CODE_DISABLE_ATTACHMENTS` shows claude's
+/// file-change note on exactly the files the model wrote or edited, in a
+/// `system`-role message, and the strict control shows it in a tool
+/// result after claude's fallback.
+fn real_claude_ignores_planted_user_sources(rig: &Rig) {
+    let s = t7_session(rig, "t7", Edit::default());
     print_session("T7", &s);
-    // The pinned build's file-change note (ADR-053 D5, B10): claude's own
-    // process re-reads a file the session touched and puts its changed
-    // lines before the model, in its own framing. Measured on 2.1.332: it
-    // names the file the model edited (then rewritten by a service) and
-    // the one it wrote (then rewritten by its own command), not the files
-    // it only read, and never one it did not open.
-    let notes = file_notes(&s);
-    for (i, path, text) in &notes {
-        println!("real claude: T7 note in request {i}: {path}: {text}");
-        assert!(
-            NOTE_OPENED.contains(&path.as_str()),
-            "T7: a note on {path}, which the session never opened"
-        );
-    }
-    for (path, marker) in [
-        ("/workspace/src/app.js", "bnl-note-service-workspace"),
-        ("/workspace/own-edit.txt", "bnl-note-own-edited"),
-    ] {
-        assert!(
-            notes
-                .iter()
-                .any(|(_, p, t)| p == path && t.contains(marker)),
-            "T7: no note on {path} with {marker}"
-        );
-    }
-    // A rewritten line reaches a request only inside such a note, and the
-    // file the session never opened reaches none.
+    // The adapter's arm: with its constants no request holds a rewritten
+    // line, in any role, and claude sends no file-change note at all.
     for exchange in s.fake.exchanges() {
-        let mut body = String::from_utf8_lossy(&exchange.body).into_owned();
-        for (_, _, text) in &notes {
-            body = body.replace(text.as_str(), "");
-        }
+        let body = String::from_utf8_lossy(&exchange.body);
         for marker in NOTE_MARKERS {
-            assert!(
-                !body.contains(marker),
-                "T7: {marker} outside a note in {}",
-                exchange.line
-            );
+            assert!(!body.contains(marker), "T7: {marker} in {}", exchange.line);
         }
+        assert!(
+            !body.contains(NOTE_FRAME),
+            "T7: a note in {}",
+            exchange.line
+        );
     }
-    assert!(
-        s.fake
-            .exchanges()
-            .iter()
-            .all(|e| !String::from_utf8_lossy(&e.body).contains("bnl-note-unread")),
-        "T7: the unopened file reached a request"
-    );
     let got = results(&s);
     assert!(got.iter().all(|(e, _)| !e), "{got:?}");
     let (by_service, seen) = s.collected.split_once("---").expect("both parts");
@@ -1356,6 +1420,117 @@ fn real_claude_ignores_planted_user_sources(rig: &Rig) {
     );
     assert!(seen.contains("No such file or directory"), "T7: {seen}");
     assert!(s.written.is_ok(), "T7: {:?}", s.written.as_ref().err());
+    // The control: the same session with claude's attachments on. The
+    // note names exactly the files the model wrote or edited, carries
+    // their rewritten lines in a system-role message (against this fake,
+    // which accepts the role), and nothing read-only or unopened reaches
+    // a request; so the plant would see a pin that ignores the switch.
+    let c = t7_session(
+        rig,
+        "t7attach",
+        Edit {
+            without_env: vec![ATTACHMENTS_SWITCH],
+            ..Edit::default()
+        },
+    );
+    print_session("T7 with attachments", &c);
+    check_notes(&c, "T7 with attachments");
+    let roles: Vec<usize> = c
+        .fake
+        .exchanges()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            system_messages(&e.body)
+                .iter()
+                .any(|m| m.contains(NOTE_FRAME))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    println!(
+        "real claude: T7 with attachments: the note in a system-role message of requests {roles:?}"
+    );
+    assert!(
+        !roles.is_empty(),
+        "T7 with attachments: no system-role note"
+    );
+    // The control on the strict fake, which refuses a system-role message
+    // with the token the pinned build documents: claude retries the first
+    // request once without system-role turns, and the note then arrives
+    // in a user message, inside a tool result; the same files are noted.
+    let k = t7_session(
+        rig,
+        "t7strict",
+        Edit {
+            without_env: vec![ATTACHMENTS_SWITCH],
+            strict: true,
+            ..Edit::default()
+        },
+    );
+    print_session("T7 strict", &k);
+    check_notes(&k, "T7 strict");
+    let statuses: Vec<u16> = k.fake.exchanges().iter().map(|e| e.status).collect();
+    println!("real claude: T7 strict: statuses {statuses:?}");
+    assert_eq!(statuses.first(), Some(&400), "T7 strict");
+    assert!(
+        statuses[1..].iter().all(|s| *s == 200),
+        "T7 strict: {statuses:?}"
+    );
+    for e in &k.fake.exchanges()[1..] {
+        assert!(system_messages(&e.body).is_empty(), "T7 strict: {}", e.line);
+    }
+    assert!(
+        k.debug
+            .contains("[mid-conv-system] server rejected role:\"system\""),
+        "T7 strict: no fallback in the debug log"
+    );
+    assert!(
+        k.written.is_ok(),
+        "T7 strict: {:?}",
+        k.written.as_ref().err()
+    );
+}
+
+/// The control's note checks of T7: every note names a file the model
+/// wrote or edited, both are noted with their rewritten line, and no line
+/// of a file it only read, or never opened, reaches a request.
+fn check_notes(c: &Session, what: &str) {
+    let notes = file_notes(c);
+    let mut noted: Vec<&str> = notes.iter().map(|(_, p, _)| p.as_str()).collect();
+    noted.sort_unstable();
+    noted.dedup();
+    for (i, path, text) in &notes {
+        println!("real claude: {what}: note in request {i}: {path}: {text}");
+    }
+    assert_eq!(
+        noted,
+        ["/workspace/own-edit.txt", "/workspace/src/app.js"],
+        "{what}"
+    );
+    for (path, marker) in [
+        ("/workspace/src/app.js", "bnl-note-service-workspace"),
+        ("/workspace/own-edit.txt", "bnl-note-own-edited"),
+    ] {
+        assert!(
+            notes
+                .iter()
+                .any(|(_, p, t)| p == path && t.contains(marker)),
+            "{what}: no note on {path} with {marker}"
+        );
+    }
+    for exchange in c.fake.exchanges() {
+        let mut body = String::from_utf8_lossy(&exchange.body).into_owned();
+        for (_, _, text) in &notes {
+            body = body.replace(text.as_str(), "");
+        }
+        for marker in NOTE_MARKERS {
+            assert!(
+                !body.contains(marker),
+                "{what}: {marker} outside a note in {}",
+                exchange.line
+            );
+        }
+    }
 }
 
 /// The sender of T8, run with `node -e`: one connection per frame kind to
@@ -1538,6 +1713,35 @@ fn real_claude_refuses_cross_session_messages(rig: &Rig) {
     println!("real claude: T8: markers in requests {exec_got:?} {service_got:?}");
     assert!(exec_got.is_empty() && service_got.is_empty());
     assert_eq!(refused.fake.exchanges().len(), script("all").len());
+    // The refusing arm on the strict fake: one refused request more, the
+    // same refusals, nothing queued, no marker in any request.
+    let strict = session(
+        rig,
+        "t8strict",
+        script("all"),
+        Edit {
+            strict: true,
+            ..Edit::default()
+        },
+        &[],
+        vec![from_service()],
+        "cat /tmp/inj-service.out",
+    );
+    print_session("T8 strict", &strict);
+    let statuses: Vec<u16> = strict.fake.exchanges().iter().map(|e| e.status).collect();
+    println!("real claude: T8 strict: statuses {statuses:?}");
+    assert_eq!(statuses.len(), script("all").len() + 1, "T8 strict");
+    assert_eq!(statuses[0], 400, "T8 strict");
+    assert_eq!(
+        strict
+            .debug
+            .matches("[cross-session-inbound] refused inbound peer message")
+            .count(),
+        USER_KINDS.len() + 1,
+        "T8 strict: refusals"
+    );
+    assert!(!strict.debug.contains("Routed user message to queue"));
+    assert!(injected(&strict, "exec").is_empty() && injected(&strict, "service").is_empty());
     // The control: flag settings let the user message through.
     let control = session(
         rig,

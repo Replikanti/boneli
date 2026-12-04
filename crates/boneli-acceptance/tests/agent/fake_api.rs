@@ -9,7 +9,12 @@
 //! documented streaming events; a request that does not carry the test's
 //! system marker (a side request, such as a title) gets one short text
 //! turn. `POST /v1/messages/count_tokens` gets a count, every `CONNECT`
-//! `403`, everything else `404`. Every exchange is kept: the request line,
+//! `403`, everything else `404`. The strict arm answers a
+//! `POST /v1/messages` that carries a message of role `system` with
+//! `400` and the error message `capability_rejected: mid_conv_system`,
+//! the class token the pinned build documents for a gateway that refuses
+//! such a message and matches to fall back to requests without one (read
+//! in the binary); the default arm accepts it. Every exchange is kept: the request line,
 //! the header names, a SHA-256 of the credential header's value (never
 //! the value) and the body. std only, plus boneli-json and boneli-https's
 //! SHA-256: no new crate.
@@ -81,8 +86,9 @@ fn body_limits() -> boneli_json::Limits {
 
 impl FakeApi {
     /// A fake in `dir` (created, removed on drop) that answers main-loop
-    /// requests, those whose body holds `marker`, with `script`.
-    pub fn new(dir: PathBuf, marker: String, script: Vec<Turn>) -> FakeApi {
+    /// requests, those whose body holds `marker`, with `script`; `strict`
+    /// refuses a request with a `system`-role message.
+    pub fn new(dir: PathBuf, marker: String, script: Vec<Turn>, strict: bool) -> FakeApi {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).expect("the fake's directory");
         let socket = dir.join("egress.sock");
@@ -102,7 +108,9 @@ impl FakeApi {
                             let state = Arc::clone(&state);
                             let script = Arc::clone(&script);
                             let marker = Arc::clone(&marker);
-                            std::thread::spawn(move || serve(stream, &state, &script, &marker));
+                            std::thread::spawn(move || {
+                                serve(stream, &state, &script, &marker, strict)
+                            });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -302,7 +310,7 @@ fn read_request(reader: &mut BufReader<UnixStream>) -> Result<Option<Request>, S
 }
 
 /// Serves one connection until it closes or asks to.
-fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str) {
+fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str, strict: bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
@@ -322,7 +330,7 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
             .headers
             .iter()
             .any(|(n, v)| n == "connection" && v.eq_ignore_ascii_case("close"));
-        let (status, content_type, body, turn) = answer(&request, script, marker);
+        let (status, content_type, body, turn) = answer(&request, script, marker, strict);
         let credential = request
             .headers
             .iter()
@@ -338,6 +346,7 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
         });
         let reason = match status {
             200 => "OK",
+            400 => "Bad Request",
             403 => "Forbidden",
             _ => "Not Found",
         };
@@ -367,6 +376,7 @@ fn answer(
     request: &Request,
     script: &[Turn],
     marker: &str,
+    strict: bool,
 ) -> (u16, &'static str, Vec<u8>, Option<usize>) {
     let mut parts = request.line.split(' ');
     let method = parts.next().unwrap_or("");
@@ -400,6 +410,21 @@ fn answer(
             None,
         );
     };
+    let system_message = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|m| {
+            m.iter()
+                .any(|x| x.get("role").and_then(Value::as_str) == Some("system"))
+        });
+    if strict && system_message {
+        return (
+            400,
+            "application/json",
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"capability_rejected: mid_conv_system"}}"#.to_vec(),
+            None,
+        );
+    }
     let model = body
         .get("model")
         .and_then(Value::as_str)

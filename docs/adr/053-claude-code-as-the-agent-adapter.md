@@ -405,12 +405,13 @@ unset CLAUDE_CODE_OAUTH_TOKEN
   `--no-session-persistence`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and, from part 3,
   `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING=1`. The owned environment, `PATH` and the
-  token aside, is 861 bytes, 893 with the `CLAUDE_CODE_SAFE_MODE=1` that
+  token aside, is 903 bytes, 935 with the `CLAUDE_CODE_SAFE_MODE=1` that
   `--safe-mode` sets in claude's environment: each entry counted as
   `NAME=value`, its NUL and an 8-byte pointer, at proxy port 65,535 and
-  with the layer paths (`owned_environment_fits_the_reserve`). The three
-  names part 3 adds and the longer paths cost 196 bytes, the scrub it
-  drops 43 (D3); the total stays under the 2,048 reserve "The total"
+  with the layer paths (`owned_environment_fits_the_reserve`). The four
+  names part 3 adds and the longer paths cost 238 bytes
+  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them), the scrub
+  it drops 43 (D3); the total stays under the 2,048 reserve "The total"
   counts.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
   `--allowedTools` the same list. `bypassPermissions` is refused as root.
@@ -638,13 +639,13 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B1 | the system text, part 2's `/tmp/boneli/system.md` | instruction text | D2 | argv, no file | T5 (the same system field by flag and by file) |
     | B2 | the file `CLAUDE_ENV_FILE` names, which claude's own process reads | model-facing text, every Bash command | documented, binary | the layer's constant; values on `/tmp`, read by the shell only | T5 |
     | B3 | the request, `/tmp/boneli/request.json` | ticket and request data; claude never reads it | D2 | stays on `/tmp` as data: the ticket is untrusted text already, and every check uses the runner's copy | (data) |
-    | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output | binary, test | stays; data, what the commands' shell and the tool results see | T5 (the 200 KB output came back cut to 30,000 bytes, no error) |
+    | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory in a `system`-role message (below) | binary, test | the large output stays, data a tool result shows; **the working directory is open** (below) | T5 (the 200 KB output came back cut to 30,000 bytes, no error; `cd src` gave the `system`-role update) |
     | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs | `core.fsmonitor` and hooks run by claude | documented (git) | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository |
     | B6 | managed settings `/etc/claude-code/` inside the image | every settings key | documented; the override variable is compiled out (binary) | unchanged: the image's root is read-only (ADR-042 D4), the image is the operator's choice (above) | |
     | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight does not check Yama | **open, tracked by #209**: with `kernel.yama.ptrace_scope` ≥ 1 a descendant cannot attach to its ancestor; nothing is implemented here | |
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
-    | B10 | the file-change note (`edited_text_file`): a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines before the model mid-session, without a tool call, in claude's own framing | test, binary | stays; data: content of a file the workload owns or can write, the same class as a tool result, not an instruction source of the adapter | T7 |
+    | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
 
     **B9, the messaging socket.** What the pinned build does by default:
     at startup it listens on a Unix socket `/tmp/cc-socks/<pid>.sock` in a
@@ -715,29 +716,110 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     of the uid can connect and make claude parse frames), and the
     guarantee is per pin: T8 proves it again for every new pin.
 
-    **B10, the file-change note.** Measured in T7 on the pin, under
-    `-p`: the model edited `src/app.js` and wrote `own-edit.txt` with its
-    tools, then a service appended a line to the first and the agent's
-    own command one to the second. The next request carried, in one
-    message of role `system` in the message list, for each of the two
-    files: "Note: <path> changed on disk since you last read it. That's
-    usually deliberate, so take it as the current state rather than
-    reverting it; if the change looks wrong, say so rather than undoing
-    it yourself — otherwise no need to call it out. Here are the relevant
+    **B10, claude's attachments and the file-change note.** **Default
+    behaviour** (T7's control, the session without the switch): the model
+    edited `src/app.js` and wrote `own-edit.txt` with its tools, then a
+    service appended a line to the first and the agent's own command one
+    to the second. The next request carried, in a message of role
+    `system` in the message list, for each of the two files: "Note:
+    <path> changed on disk since you last read it. That's usually
+    deliberate, so take it as the current state rather than reverting
+    it; if the change looks wrong, say so rather than undoing it
+    yourself — otherwise no need to call it out. Here are the relevant
     changes (shown with line numbers):", followed by the file's lines
-    with their numbers (here the whole file, two lines each, the appended
-    one included), then claude's own token and budget lines; every later
-    request repeats it. Files the session only read (`notes.txt`, the
-    request file `/tmp/boneli/request.json`, a file under `/tmp`),
-    rewritten the same way, got no note, and a file it never opened,
-    written by the service, reached no request. The class: content of
-    files the workload owns or can write, delivered by claude itself in
-    front of the model. It is data of the repository and of the ticket,
-    the same class as a tool result, not an instruction source of the
-    adapter; the framing sentence is claude's own. T7 asserts what was
-    measured: both notes appear with their appended line, every note
-    names a file the session opened, an appended line reaches a request
-    only inside a note, and the never-opened file's line reaches none.
+    with their numbers (here the whole file, two lines each, the
+    appended one included), then claude's own token and budget lines;
+    every later request repeats it. Files the session only read
+    (`notes.txt`, the request file, a file under `/tmp`), rewritten the
+    same way, got no note, and a file it never opened reached no request.
+    So a service of the repository that rewrites a file the agent edited
+    chooses lines that stand in the `system` role of every later request,
+    behind a sentence that tells the model to take them as deliberate:
+    text of the workload in the instruction role, which this section's
+    line does not allow. It is not the class of a tool result. **The
+    switch:** `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, an owned name of
+    claude's environment. In the binary the attachment collector, when
+    it is set (or `CLAUDE_CODE_SIMPLE`), returns only queued commands
+    and a few reminders and skips the changed-files producer; all three
+    places in the binary that build an `edited_text_file` attachment are
+    in that producer (binary).
+    Measured (T7's adapter arm, the same session with the adapter's
+    constants): no request holds a note or any rewritten line, in any
+    role. T5's scripted session gives the same tool results, the same
+    diff, the same 14 requests and the same end with and without it;
+    without it every request after the first carried `<total_tokens>`
+    and `USD budget` lines in a `system`-role message, with it none.
+    **What else it turns off** (binary, from the collector's skipped
+    list and the switch's other readers): the changed-files note above;
+    nested memory files (a `CLAUDE.md` under a subdirectory, already
+    unwanted here); `@`-mentioned files and MCP resources; the todo,
+    plan-mode, auto-mode, skill-listing and skill-mention reminders;
+    diagnostics, LSP diagnostics and the IDE selection and opened-file
+    notes; MCP instruction, tool and deferred-tool deltas and the
+    deferred loading of tools; memory updates; the output-style
+    reminder; team and mailbox context; the total-tokens, USD-budget,
+    elapsed-time and silent-turn reminders; proactivity; the rows of
+    the built-in AGENTS.md plugin. An agent job needs none of them: the
+    adapter passes no MCP server, IDE, skill, todo or plan tool, its
+    task carries no `@` mention, memory and instruction files are off
+    already (A2, A14), and the budget and token reminders are text for
+    the model, not claude's limit (whether a model paces itself
+    differently without them is not measured). What it keeps (binary):
+    queued commands (the prompt and queued messages, B9's refusal
+    included), critical system reminders, the agent listing, the Bash
+    sandbox notice and the environment message (B4). **What remains:**
+    the guarantee is per pin; T7's adapter arm fails if a pin ignores
+    the switch or starts noting files that were only read (any planted
+    line in any request fails it), and the control fails if the plant
+    stops producing the note. The swap cases of the producer, all with
+    the switch off: the re-read is the Read tool itself, so a path
+    swapped for a symlink is followed, a file replaced by an image comes
+    back as an image, and a re-read the Read tool cuts at its token cap
+    gives no note (binary); none of them is measured.
+
+    **B4, the working directory: open.** After each Bash command claude
+    reads back the shell's working directory, and when it changed it
+    puts "# Environment update" with "Primary working directory: <path>
+    (was <old path>)" into a `system`-role message (T5: the model's
+    `cd src`, with the switch of B10 set; it is claude's environment
+    message, which the switch keeps). A directory outside `/workspace`
+    is not taken ("Shell cwd was reset to /workspace" in the tool
+    result). Measured once in part 3a's second review round with a
+    probe that is not kept as a test: a service appended a `cd` line to
+    the workload file, which each command's shell sources (the file is
+    writable by the pod's uid, above), naming a directory under
+    `/workspace` it had created with a name of its choice; from the
+    next request on, the `system`-role message carried that name, with
+    its newline written as `&#10;` and the rest verbatim. So the name of
+    a directory the workload chooses, up to the path length, reaches the
+    instruction role, through the workload file without any act of the
+    model, or through a `cd` of the model into a directory of the
+    repository. Part 3a does not close it; a candidate is a constant
+    that keeps every command in the project directory, unmeasured, and
+    the choice is open.
+
+    **The fake and the role** (part 3's no-model checks). The fake
+    Messages API answers a request with a `system`-role message like
+    any other. The pinned build carries a fallback for a server that
+    refuses one: an HTTP 400 whose error message is the class token
+    `capability_rejected: mid_conv_system`, which the binary documents
+    for a gateway, makes it log "server rejected role:"system" — falling
+    back to a body with no {role:"system"} turn" and retry the request
+    without such turns for the rest of the conversation. The strict arm
+    of the fake answers that way. Measured on it: T7's control is
+    refused once at its first request and then gets one request per
+    turn with no `system`-role message, and the note then arrives in a
+    user message, appended to the last tool result inside
+    `<system-reminder>` tags; the same two files are noted. T8's
+    refusing arm on it logs the same seven refusals, queues nothing and
+    no request holds a marker, with one request more than turns (the
+    refused one). **Role-agnostic** results: every marker search (T7's
+    plants and rewrites, T8's markers) runs over the whole bytes of
+    every request body, refused ones included, so it holds whatever
+    role a text arrives in. **Against this fake only:** the role in
+    which claude's own messages and the note arrive, and one request
+    per turn; the real API may refuse the role, then the first request
+    is retried. Part 3b's live run records both.
 
     **Ladder (part 3's plan): step 1.** The whole scripted session of T5
     ends with a `result` success, every tool result without error, the
@@ -1118,5 +1200,7 @@ by T5 without a model; the live run confirms `PGPASSWORD` in a Bash
 command), the workload channel's probes (D5: both
 planted variables in a Bash command, in the working directory and after
 `cd src`, and the claude process's own names exactly the owned names,
-the token's and `PATH`) and the instruction-source plants (D5), together
+the token's and `PATH`) and the instruction-source plants (D5), the role
+in which claude's own messages arrive and the number of requests per
+turn against the real API (D5, "The fake and the role"), together
 with the prepare cost part 2 measured (D5).

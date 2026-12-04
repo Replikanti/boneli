@@ -925,6 +925,7 @@ fn claude_environment_names_in_the_pod() {
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
         "CLAUDE_CODE_DISABLE_WORKFLOWS",
         "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS",
         "CLAUDE_ENV_FILE",
         "CLAUDE_CODE_SHELL",
     ]

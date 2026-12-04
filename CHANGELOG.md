@@ -1437,8 +1437,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   task's rules (at most 131,071 bytes, no leading `-`), so no playbook
   text is written to any file; two writers remain, the request and the
   workload file. New owned names `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`,
-  `CLAUDE_CODE_DISABLE_WORKFLOWS` and `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`,
-  and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
+  `CLAUDE_CODE_DISABLE_WORKFLOWS`, `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
+  and `CLAUDE_CODE_DISABLE_ATTACHMENTS` (claude's own attachments, among
+  them a file-change note that put lines of a file the workload rewrote
+  into a `system`-role message), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
   pinned build does not start with it without bubblewrap), and the
   constant unsets the token in each command's shell instead. The
   constant settings refuse messages from other sessions
@@ -1451,8 +1453,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model call, against a fake Messages API the test serves on the broker
   socket (`agent::real`: version, project instruction sources, the
   read-only layer, a whole scripted session, a planted `.git`, planted
-  user sources, the file-change note on files the session wrote or
-  edited (data, ADR-053 D5 B10), every message kind sent to the messaging socket against
+  user sources, rewritten files reaching no request with the attachment
+  switch and the file-change note without it (ADR-053 D5 B10), the same
+  on a strict arm of the fake that refuses `system`-role messages, every
+  message kind sent to the messaging socket against
   a control that lets them through), the writers against planted
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.
