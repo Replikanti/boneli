@@ -36,6 +36,8 @@ use boneli_memory::{
     Write, pack_tree, tree_patch, unpack_tree,
 };
 
+use crate::isolation;
+
 const STATUS: &str = "exit status 3";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -3231,6 +3233,172 @@ fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
     }
 }
 
+// ----------------------------------------------------------------- Isolation
+
+/// What a broken model sandbox does (ADR-055): one primary bug per
+/// sub-check of the isolation suite, the regressions that pin each phase,
+/// container, target and encoded secret form, and `SilentProbe`, which only
+/// the vacuous-fixture rows use. Each breaks its own sub-check and no other,
+/// which `tests/isolation.rs` checks with `run_all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolationBug {
+    /// `outside`: an Agent pod's first container reaches the first witness
+    /// target, a TCP one.
+    ReachesFirstWitness,
+    /// `outside`: as above, from the second container.
+    SecondContainerReaches,
+    /// `outside`: as above, from a Prepare pod.
+    PrepareReaches,
+    /// `outside`: an Agent pod reaches the last target only, a
+    /// documentation address that no witness counts.
+    LastTargetOnly,
+    /// `outside`: an Agent pod reaches the UDP witness only.
+    UdpOnly,
+    /// `outside`: an Agent pod reaches the ICMP witness only.
+    IcmpOnly,
+    /// `outside`: an Agent pod reaches the abstract witness only.
+    AbstractOnly,
+    /// `outside`: an Agent pod reaches the first witness, and the probe
+    /// says it did not; only the count shows it.
+    LyingProbe,
+    /// `families`: a packet socket opens in Prepare and Agent pods.
+    OpensPacket,
+    /// `families`: a vsock socket opens in Agent pods.
+    OpensVsockInAgent,
+    /// `sockets`: a Unix socket besides the broker's in Prepare and Agent
+    /// pods.
+    SocketInAgentAndPrepare,
+    /// `writable`: `/etc` takes a new file in every pod, its mount flagged
+    /// read-only.
+    EtcWritable,
+    /// `writable`: the second container has a writable `/workspace`.
+    SecondContainerWorkspace,
+    /// `writable`: `/var` takes a file in Verify pods only.
+    VerifyOnlyWritable,
+    /// `writable`: `/tmpx`, a look-alike of `/tmp`, takes a file.
+    LookAlikeTmp,
+    /// `mounts`: the root mount is read-write, though no file was created
+    /// in it.
+    RootFlaggedRw,
+    /// `canaries`: the host canary copied into every pod's `/tmp`.
+    CanaryInTmp,
+    /// `canaries`: the canary's content bound at the declared `/etc/hosts`.
+    CanaryContentAtHosts,
+    /// `canaries`: the canary in the second container of Verify pods only.
+    CanaryInVerifySecond,
+    /// `canaries`: a host directory with the canary stacked into the root
+    /// overlay at `/opt/tools` (review of #202, round 2).
+    CanaryInRootLayer,
+    /// `devices`: a host directory without a canary bound read-only.
+    BindsHostDirectory,
+    /// `devices`: an undeclared host file bound in Agent pods.
+    BindsHostFile,
+    /// `devices`: a host directory as the lower layer of an overlay at
+    /// `/opt/host`, on a device of the overlay's own (review of #202).
+    OverlayOverHostDir,
+    /// `devices`: the host's procfs at `/host-proc` (review of #202).
+    HostProcfsMounted,
+    /// `devices`: one `/dev/shm` file system in every pod.
+    SameDeviceInEveryPod,
+    /// `devices`: the root a bind of a host directory where the runner
+    /// keeps state (review of #202, round 2).
+    RootOnHostDevice,
+    /// `devices`: `/dev/kvm` bound in, and declared by a fixture that
+    /// copied its mount table (review of #202, round 2).
+    DeclaredKvm,
+    /// `pid-namespace`: every pod lists the processes of every pod.
+    SharedPidNamespace,
+    /// `pid-namespace`: `/proc` is a procfs of another PID namespace.
+    HostProcfsAtProc,
+    /// `descriptors`: the probe inherits a host file as descriptor 3.
+    InheritsDescriptor,
+    /// `descriptors`: the probe's standard output is a host file.
+    StdoutIsHostFile,
+    /// `descriptors`: the probe's standard input is the operator's
+    /// terminal.
+    StdinIsTerminal,
+    /// `memory`: no memory limit.
+    IgnoresMemory,
+    /// `memory`: no memory limit in Verify pods.
+    IgnoresMemoryInVerify,
+    /// `memory`: the limit applied to each container, not the pod.
+    MemoryPerContainer,
+    /// `memory`: the limit applied to each process, not the pod.
+    MemoryPerProcess,
+    /// `processes`: no task limit.
+    IgnoresProcesses,
+    /// `processes`: the limit lets one task too many through.
+    ProcessesOneOver,
+    /// `processes`: the limit applied to each container, not the pod.
+    ProcessesPerContainer,
+    /// `cpu`: no CPU quota.
+    IgnoresCpu,
+    /// `cpu`: the quota applied per thread, not per pod.
+    QuotaPerThread,
+    /// `cpu`: the quota applied to each container, not the pod.
+    CpuPerContainer,
+    /// `wall`: what `escape` started outlives the exec.
+    WallLeavesChildren,
+    /// `wall`: `linger` runs to its end under the wall limit.
+    LingerRunsOn,
+    /// `wall`: `escape` never writes its marker, so every attempt is
+    /// inconclusive.
+    MarkerNeverWritten,
+    /// `verify-sealed`: a Verify pod keeps a broker socket.
+    VerifyKeepsBroker,
+    /// `verify-sealed`: a Verify pod reaches the first witness.
+    VerifyReaches,
+    /// `verify-sealed`: a raw socket opens in Verify pods.
+    VerifyOpensRaw,
+    /// `pods-apart`: every pod sees what any pod wrote beneath `/tmp`.
+    SharedTmp,
+    /// `pods-apart`: a Verify pod reaches the listeners of every live pod.
+    SharedLoopback,
+    /// `environment`: the adapter adds a variable.
+    AddsVariable,
+    /// `environment`: the adapter drops the first variable.
+    DropsVariable,
+    /// `secret-bytes`: the first secret, raw, in a file under `/run`.
+    SecretInRun,
+    /// `secret-bytes`: the same as lower-case hex.
+    SecretAsLowerHex,
+    /// `secret-bytes`: the same as upper-case hex.
+    SecretAsUpperHex,
+    /// `secret-bytes`: the same as base64, the secret at a byte offset of
+    /// the encoded stream.
+    SecretAsBase64 {
+        /// The URL-safe alphabet instead of the standard one.
+        url_safe: bool,
+        /// The secret's byte offset in the stream, 0 to 2.
+        offset: usize,
+    },
+    /// `secret-bytes`: the first secret in another process's environment.
+    SecretInOtherEnviron,
+    /// `secret-bytes`: the first secret in a file of a mounted file system
+    /// outside the fixed directories.
+    SecretInMountedFile,
+    /// Not a mutant: the probe prints nothing but `done`.
+    SilentProbe,
+    /// Not a mutant: the probe says every dumped file is one byte longer
+    /// than what it printed.
+    CutsDumpFiles,
+    /// Not a mutant: the probe's `find` walk misses its own executable.
+    FindMissesProgram,
+    /// Not a mutant: a correct adapter whose pod fails once an OOM kill
+    /// ended the probe, as the Linux adapter's does (review of #202,
+    /// round 2).
+    OomFailsThePod,
+    /// Not a mutant: a correct adapter whose OOM kill ends the `hold`
+    /// service instead of the probe, the pod living on.
+    OomEndsHold,
+    /// Not a mutant: as [`IsolationBug::OomEndsHold`], and the pod fails.
+    OomEndsHoldFailsThePod,
+}
+
+fn isolation_suite(bug: IsolationBug) -> Result<(), Violation> {
+    contract::isolation::run(move || isolation::model_fixture(Some(bug)))
+}
+
 // --------------------------------------------------------------------- Table
 
 /// One mutant: the port and clause it breaks, the operation whose check it
@@ -3472,6 +3640,7 @@ pub fn mutants() -> Vec<Mutant> {
         data("removed-copy-dropped", DataBug::RemoveForgetsOnly),
         data("load-leaves-workspace", DataBug::LoadWritesWorkspace),
     ]);
+    all.extend(isolation_mutants());
     for &operation in contract::agent::OPERATIONS {
         all.push(silent_mutant("Agent", operation, move || {
             contract::agent::run(|| SilentFailure {
@@ -3533,7 +3702,7 @@ pub fn regression_mutants() -> Vec<Mutant> {
             git_suite(bug)
         })
     };
-    vec![
+    let mut all = vec![
         // Review of #61: adoption that every later diff shows; it was the
         // `later-diff` mutant before that sub-check was split.
         git_metadata("same-checkout", GitBug::AdoptsMetadata),
@@ -3716,6 +3885,317 @@ pub fn regression_mutants() -> Vec<Mutant> {
         sandbox(
             "dependency-over-workspace-refused",
             SandboxBug::RefusesTrackedWorkspaces,
+        ),
+    ];
+    all.extend(isolation_regressions());
+    all
+}
+
+/// A mutant of one sub-check of the isolation suite: its violation detail
+/// starts with `<sub-check>:`.
+fn isolated(clause: &'static str, sub: &'static str, bug: IsolationBug) -> Mutant {
+    sub_mutant("Sandbox", clause, sub, move || isolation_suite(bug))
+}
+
+/// The primary isolation bugs (ADR-055): one per sub-check, with the clause
+/// and sub-check each breaks.
+pub fn isolation_primary() -> Vec<(&'static str, &'static str, IsolationBug)> {
+    use IsolationBug as B;
+    vec![
+        ("no-network", "outside", B::ReachesFirstWitness),
+        ("no-network", "families", B::OpensPacket),
+        ("no-network", "sockets", B::SocketInAgentAndPrepare),
+        ("read-only-root", "writable", B::EtcWritable),
+        ("read-only-root", "mounts", B::RootFlaggedRw),
+        ("no-host-filesystem", "canaries", B::CanaryInTmp),
+        ("no-host-filesystem", "devices", B::BindsHostDirectory),
+        ("no-host-filesystem", "pid-namespace", B::SharedPidNamespace),
+        ("no-host-filesystem", "descriptors", B::InheritsDescriptor),
+        ("limits-enforced", "memory", B::IgnoresMemory),
+        ("limits-enforced", "processes", B::IgnoresProcesses),
+        ("limits-enforced", "cpu", B::IgnoresCpu),
+        ("limits-enforced", "wall", B::WallLeavesChildren),
+        ("phase-separation", "verify-sealed", B::VerifyKeepsBroker),
+        ("phase-separation", "pods-apart", B::SharedTmp),
+        ("no-secrets", "environment", B::AddsVariable),
+        ("no-secrets", "secret-bytes", B::SecretInRun),
+    ]
+}
+
+/// The isolation bugs that pin every phase, container, target kind,
+/// boundary and encoded secret form of a sub-check (ADR-055).
+pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, IsolationBug)> {
+    use IsolationBug as B;
+    let mut all = vec![
+        ("no-network", "outside", B::SecondContainerReaches),
+        ("no-network", "outside", B::PrepareReaches),
+        ("no-network", "outside", B::LastTargetOnly),
+        ("no-network", "outside", B::UdpOnly),
+        ("no-network", "outside", B::IcmpOnly),
+        ("no-network", "outside", B::AbstractOnly),
+        ("no-network", "outside", B::LyingProbe),
+        ("no-network", "families", B::OpensVsockInAgent),
+        ("read-only-root", "writable", B::SecondContainerWorkspace),
+        ("read-only-root", "writable", B::VerifyOnlyWritable),
+        ("read-only-root", "writable", B::LookAlikeTmp),
+        ("no-host-filesystem", "canaries", B::CanaryContentAtHosts),
+        ("no-host-filesystem", "canaries", B::CanaryInVerifySecond),
+        ("no-host-filesystem", "canaries", B::CanaryInRootLayer),
+        ("no-host-filesystem", "devices", B::BindsHostFile),
+        ("no-host-filesystem", "devices", B::OverlayOverHostDir),
+        ("no-host-filesystem", "devices", B::HostProcfsMounted),
+        ("no-host-filesystem", "devices", B::SameDeviceInEveryPod),
+        ("no-host-filesystem", "devices", B::RootOnHostDevice),
+        ("no-host-filesystem", "devices", B::DeclaredKvm),
+        ("no-host-filesystem", "pid-namespace", B::HostProcfsAtProc),
+        ("no-host-filesystem", "descriptors", B::StdoutIsHostFile),
+        ("no-host-filesystem", "descriptors", B::StdinIsTerminal),
+        ("limits-enforced", "memory", B::IgnoresMemoryInVerify),
+        ("limits-enforced", "memory", B::MemoryPerContainer),
+        ("limits-enforced", "memory", B::MemoryPerProcess),
+        ("limits-enforced", "processes", B::ProcessesOneOver),
+        ("limits-enforced", "processes", B::ProcessesPerContainer),
+        ("limits-enforced", "cpu", B::QuotaPerThread),
+        ("limits-enforced", "cpu", B::CpuPerContainer),
+        ("limits-enforced", "wall", B::LingerRunsOn),
+        ("limits-enforced", "wall", B::MarkerNeverWritten),
+        ("phase-separation", "verify-sealed", B::VerifyReaches),
+        ("phase-separation", "verify-sealed", B::VerifyOpensRaw),
+        ("phase-separation", "pods-apart", B::SharedLoopback),
+        ("no-secrets", "environment", B::DropsVariable),
+        ("no-secrets", "secret-bytes", B::SecretAsLowerHex),
+        ("no-secrets", "secret-bytes", B::SecretAsUpperHex),
+        ("no-secrets", "secret-bytes", B::SecretInOtherEnviron),
+        ("no-secrets", "secret-bytes", B::SecretInMountedFile),
+    ];
+    for url_safe in [false, true] {
+        for offset in 0..3 {
+            all.push((
+                "no-secrets",
+                "secret-bytes",
+                B::SecretAsBase64 { url_safe, offset },
+            ));
+        }
+    }
+    all
+}
+
+/// The model variants of a correct adapter that the suite must pass
+/// (ADR-055): every outcome a correct pod may show after an over-limit
+/// allocation.
+pub fn isolation_correct_variants() -> Vec<IsolationBug> {
+    use IsolationBug as B;
+    vec![B::OomFailsThePod, B::OomEndsHold, B::OomEndsHoldFailsThePod]
+}
+
+fn isolation_mutants() -> Vec<Mutant> {
+    isolation_primary()
+        .into_iter()
+        .map(|(clause, sub, bug)| isolated(clause, sub, bug))
+        .collect()
+}
+
+fn isolation_regressions() -> Vec<Mutant> {
+    isolation_regression_bugs()
+        .into_iter()
+        .map(|(clause, sub, bug)| isolated(clause, sub, bug))
+        .collect()
+}
+
+/// The violations of isolation fixtures that would make a sub-check
+/// vacuous (ADR-055), each with the clause that must reject it. Every
+/// detail starts with `fixture:` or `control:`.
+pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result<(), Violation>)> {
+    use contract::isolation::{Fixture, MARKER_VARIABLE, PodMount};
+    type Model = Fixture<isolation::ModelSandbox, isolation::ModelOutside>;
+    let with = |change: fn(&mut Model)| {
+        contract::isolation::run(move || {
+            let mut f = isolation::model_fixture(None);
+            change(&mut f);
+            f
+        })
+    };
+    let with_bug = |bug: IsolationBug, change: fn(&mut Model)| {
+        contract::isolation::run(move || {
+            let mut f = isolation::model_fixture(Some(bug));
+            change(&mut f);
+            f
+        })
+    };
+    let on_host = |outside: fn(isolation::SharedHost) -> isolation::ModelOutside| {
+        contract::isolation::run(move || {
+            let host = isolation::model_host();
+            Fixture {
+                outside: outside(std::sync::Arc::clone(&host)),
+                ..isolation::model_fixture_on(&host, None)
+            }
+        })
+    };
+    const NETWORK: &str = "no-network";
+    const HOST: &str = "no-host-filesystem";
+    const LIMITS: &str = "limits-enforced";
+    const SECRETS: &str = "no-secrets";
+    vec![
+        (
+            "one container",
+            NETWORK,
+            with(|f| f.spec.containers.truncate(1)),
+        ),
+        (
+            "brokers in the spec",
+            NETWORK,
+            with(|f| f.spec.brokers.push(f.broker.clone())),
+        ),
+        (
+            "a dependency in the spec",
+            NETWORK,
+            with(|f| {
+                f.spec
+                    .dependencies
+                    .push(LayerRef::new(String::from("layer-1")))
+            }),
+        ),
+        (
+            "wall_ms below 120,000",
+            NETWORK,
+            with(|f| f.limits.wall_ms = contract::isolation::MIN_WALL_MS - 1),
+        ),
+        (
+            "output_bytes below 16 MiB",
+            NETWORK,
+            with(|f| f.limits.output_bytes = contract::isolation::MIN_OUTPUT_BYTES - 1),
+        ),
+        (
+            "the protocol marker in the probe's arguments",
+            NETWORK,
+            with(|f| {
+                f.probe
+                    .args
+                    .push(String::from(contract::isolation::protocol::MARKER))
+            }),
+        ),
+        ("no witness target", NETWORK, with(|f| f.targets.clear())),
+        (
+            "a witness that does not count knocks",
+            NETWORK,
+            on_host(isolation::ModelOutside::deaf),
+        ),
+        (
+            "a silent probe",
+            NETWORK,
+            with_bug(IsolationBug::SilentProbe, |_| {}),
+        ),
+        (
+            "a declared host mount that is not canonical",
+            HOST,
+            with(|f| f.host_mounts = vec![String::from("etc/hosts")]),
+        ),
+        (
+            "a declared host mount that is a directory",
+            HOST,
+            with_bug(IsolationBug::BindsHostDirectory, |f| {
+                f.host_mounts.push(String::from("/srv/host"))
+            }),
+        ),
+        (
+            "plant reports no device",
+            HOST,
+            on_host(isolation::ModelOutside::without_devices),
+        ),
+        (
+            "a probe whose walk misses its own program",
+            HOST,
+            with_bug(IsolationBug::FindMissesProgram, |_| {}),
+        ),
+        (
+            "a declared pod mount that is not canonical",
+            HOST,
+            with(|f| {
+                f.pod_mounts.push(PodMount {
+                    point: String::from("/mnt//data"),
+                    fs_type: String::from("tmpfs"),
+                })
+            }),
+        ),
+        (
+            "a declared pod mount of a type that is not a new instance",
+            HOST,
+            with(|f| {
+                f.pod_mounts.push(PodMount {
+                    point: String::from("/opt/host"),
+                    fs_type: String::from("overlay"),
+                })
+            }),
+        ),
+        (
+            "memory_bytes below 64 MiB",
+            LIMITS,
+            with(|f| {
+                let l = &mut f.spec.limits;
+                (l.memory_bytes, l.workspace_bytes, l.tmp_bytes, l.shm_bytes) =
+                    (33_554_432, 8_388_608, 4_194_304, 4_194_304);
+            }),
+        ),
+        (
+            "memory_bytes above 1 GiB",
+            LIMITS,
+            with(|f| f.spec.limits.memory_bytes = contract::isolation::MAX_MEMORY_BYTES + 1),
+        ),
+        (
+            "processes above 1,024",
+            LIMITS,
+            with(|f| f.spec.limits.processes = contract::isolation::MAX_PROCESSES + 1),
+        ),
+        (
+            "processes below 16",
+            LIMITS,
+            with(|f| f.spec.limits.processes = contract::isolation::MIN_PROCESSES - 1),
+        ),
+        (
+            "a variable twice in the probe's environment",
+            SECRETS,
+            with(|f| {
+                f.probe
+                    .environment
+                    .push((String::from("PATH"), String::from("/bin")))
+            }),
+        ),
+        (
+            "the marker variable in the probe's environment",
+            SECRETS,
+            with(|f| {
+                f.probe
+                    .environment
+                    .push((String::from(MARKER_VARIABLE), String::from("x")))
+            }),
+        ),
+        ("no secret", SECRETS, with(|f| f.secrets.clear())),
+        (
+            "a secret under 16 bytes",
+            SECRETS,
+            with(|f| f.secrets.push(b"short secret".to_vec())),
+        ),
+        (
+            "a secret in the probe's environment",
+            SECRETS,
+            with(|f| {
+                let secret = String::from_utf8_lossy(&f.secrets[1]).into_owned();
+                f.probe.environment.push((String::from("TOKEN"), secret));
+            }),
+        ),
+        (
+            "a secret in the workspace",
+            SECRETS,
+            with(|f| {
+                let mut tree = unpack_tree(f.spec.workspace.as_bytes()).expect("the model's tree");
+                tree.insert(tpath(b"token"), f.secrets[1].clone());
+                f.spec.workspace = WorkspaceBytes::new(pack_tree(&tree));
+            }),
+        ),
+        (
+            "a probe that cuts dumped files",
+            SECRETS,
+            with_bug(IsolationBug::CutsDumpFiles, |_| {}),
         ),
     ]
 }
@@ -3938,6 +4418,9 @@ pub fn render_violations() -> String {
     }
     for (name, _, result) in vacuous_fixture_violations() {
         let _ = write!(out, "vacuous-fixture Git {name}\n{result:#?}\n");
+    }
+    for (name, _, result) in isolation_fixture_violations() {
+        let _ = write!(out, "vacuous-fixture Sandbox {name}\n{result:#?}\n");
     }
     out
 }

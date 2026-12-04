@@ -37,11 +37,12 @@ fn every_clause_is_killed() {
 /// sub-check: `silent-failure-detail` per operation of its port,
 /// `tampered-refused` and `exemption-reported` per pull,
 /// `workspace-metadata-inert`,
-/// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check.
+/// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
+/// every clause of the isolation suite per sub-check (ADR-055).
 #[test]
 fn mutant_table_covers_every_clause() {
     type SubChecks = &'static [(&'static str, &'static [&'static str])];
-    let suites: [(&str, &[&str], SubChecks); 11] = [
+    let suites: [(&str, &[&str], SubChecks); 12] = [
         ("EventStore", contract::event_store::CLAUSES, &[]),
         ("Evidence", contract::evidence::CLAUSES, &[]),
         ("Clock", contract::clock::CLAUSES, &[]),
@@ -83,6 +84,12 @@ fn mutant_table_covers_every_clause() {
             ],
         ),
         ("DataSnapshot", contract::data::CLAUSES, &[]),
+        // The isolation suite (ADR-055): every clause has sub-checks.
+        (
+            "Sandbox",
+            contract::isolation::CLAUSES,
+            contract::isolation::SUB_CHECKS,
+        ),
     ];
     let mut wanted = BTreeSet::new();
     let mut clauses = 0;
