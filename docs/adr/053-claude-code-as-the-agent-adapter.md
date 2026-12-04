@@ -650,7 +650,7 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
     | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
-    | B11 | compaction's re-read: after its summary claude reads again, with its own process, the newest files of its read-file state, read or written | the file's lines as the workload left them, before the model in a user message outside any tool result, framed as a Read claude called (below) | test, binary | `DISABLE_COMPACT=1` in claude's owned environment: no compaction of any kind; a session at the context window fails the job. **The operator's decision at the ship review** (below) | T10 (adapter arm, control) |
+    | B11 | compaction's re-read: after its summary claude reads again, with its own process, the newest files of its read-file state, read or written | the file's lines as the workload left them, before the model in a user message outside any tool result, framed as a Read claude called (below) | test, binary | `DISABLE_COMPACT=1` in claude's owned environment: no compaction of any kind; a session at the context window fails the job. **Decided by the operator at the ship review of part 3a** (below) | T10 (adapter arm, control) |
 
     **B9, the messaging socket.** What the pinned build does by default:
     at startup it listens on a Unix socket `/tmp/cc-socks/<pid>.sock` in a
@@ -873,13 +873,16 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     and charges the reported cost, as for any job whose result was read
     under D9's rules and is not `error_during_execution` (D8; T10
     measured 21 µUSD on the fake's usage). The session's work is lost,
-    and the run's retry rules decide what follows. **The operator's
-    decision at the ship review:** compaction off, as built; or
-    compaction kept and the re-read recorded as an accepted producer
-    outside tool results. Part 3b records the peak input tokens of each
-    live job against the model's window (the result's
+    and the run's retry rules decide what follows. **Decided by the
+    operator at the ship review of part 3a (2026-12-04):** compaction
+    stays off, as built. The alternative, compaction kept and the
+    re-read recorded as an accepted producer outside tool results, was
+    not taken. Part 3b records the peak input tokens of each live job
+    against the model's window (the result's
     `modelUsage.contextWindow`, 1,000,000 for the fake's model), so the
-    decision rests on how near real jobs come to it. **What remains:**
+    cost of this decision is measured; if real jobs come near the
+    window, the decision goes back to the operator with those numbers.
+    **What remains:**
     per pin; T10's adapter arm fails if a pin stops honouring the switch
     (a summary request, a re-read, a marker anywhere), and the control
     fails if the refusal stops driving compaction or the re-read stops
