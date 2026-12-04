@@ -467,8 +467,10 @@ fn copy_in_out_of_space_fails() {
 }
 
 /// What the workload does to its standard descriptors reaches no inode of the
-/// host: an exec has pipes, a service an ended pipe and the container's own
-/// `/dev/null`, whose mount is read-only (ADR-045, D7).
+/// host: an exec has pipes for output and the container's `/dev/null` for
+/// input, a service that `/dev/null` for all three, whose mount is
+/// read-only (ADR-045, D7). The input is opened read-only, so a write to
+/// fd 0 fails with EBADF, as from a pipe's read end (ADR-060, D5).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn stdio_reaches_no_host_inode() {
@@ -484,8 +486,9 @@ fn stdio_reaches_no_host_inode() {
     let id = host.pod(&two());
     // For each descriptor: what it is, whether its times and its mode can be
     // changed through it and through its name in /proc, and whether it opens
-    // again for writing.
-    let script = "my %h = (0 => *STDIN, 1 => *STDOUT, 2 => *STDERR); my @said; \
+    // again for writing. Then the flags of fd 0 from fdinfo and what a write
+    // to it gives.
+    let script = "require POSIX; my %h = (0 => *STDIN, 1 => *STDOUT, 2 => *STDERR); my @said; \
         for my $n (0 .. 2) { my $p = \"/proc/self/fd/$n\"; my @s = stat($h{$n}); \
         push @said, sprintf('%d %o', $n, $s[2] & 0170000), \
         utime(undef, undef, $h{$n}) ? 'utime' : $!+0, \
@@ -493,8 +496,23 @@ fn stdio_reaches_no_host_inode() {
         utime(undef, undef, $p) ? 'utime' : $!+0, \
         chmod(0666, $p) ? 'chmod' : $!+0, \
         open(my $f, '+<', $p) ? 'open' : $!+0; } \
+        open(my $i, '<', '/proc/self/fdinfo/0') or die; \
+        my ($fl) = map { /^flags:\\s*([0-7]+)/ ? $1 : () } <$i>; \
+        push @said, \"flags:$fl\", defined(POSIX::write(0, 'x', 1)) ? 'wrote' : $!+0; \
         open(my $o, '>', '/tmp/said.new'); print $o \"@said\"; close $o; \
         rename '/tmp/said.new', '/tmp/said';";
+    // A character device whose every change is EROFS. Whose mode it is does
+    // not matter: the mount is asked first.
+    let device = "20000 30 30 30 30 open";
+    // fd 0: opened read-only (access mode 0 in the octal flags), and a write
+    // to it is EBADF.
+    let read_only = |said: &str, words: &[&str]| {
+        let flags = words[21].strip_prefix("flags:").expect("a flags word");
+        let flags = u32::from_str_radix(flags, 8).expect("octal flags");
+        assert_eq!(flags & 3, 0, "fd 0 is read-only: {said}");
+        assert_eq!(words[22], "9", "a write to fd 0: {said}");
+        assert_eq!(words.len(), 23, "{said}");
+    };
     for container in ["app", "db"] {
         let mut service = perl(&format!("{script} sleep 1000;"));
         service.container = name(container);
@@ -504,23 +522,27 @@ fn stdio_reaches_no_host_inode() {
             container,
             "until [ -e /tmp/said ]; do sleep 0.02; done; cat /tmp/said",
         );
-        // A pipe, then a character device whose every change is EROFS. Whose
-        // mode it is does not matter: the mount is asked first.
-        let device = "20000 30 30 30 30 open";
         let words: Vec<&str> = said.split(' ').collect();
-        assert_eq!(words[..2], ["0", "10000"], "{said}");
         assert_eq!(
-            words[7..].join(" "),
-            format!("1 {device} 2 {device}"),
+            words[..21].join(" "),
+            format!("0 {device} 1 {device} 2 {device}"),
             "{said}"
         );
+        read_only(&said, &words);
         host.sh_in(&id, container, "rm /tmp/said");
         let mut exec = perl(script);
         exec.container = name(container);
         assert_eq!(host.run(&id, &exec).status, ExitStatus::Code(0));
         let said = host.sh_in(&id, container, "cat /tmp/said");
-        let kinds: Vec<&str> = said.split(' ').skip(1).step_by(7).collect();
-        assert_eq!(kinds, ["10000"; 3], "pipes: {said}");
+        let words: Vec<&str> = said.split(' ').collect();
+        assert_eq!(words[..7].join(" "), format!("0 {device}"), "{said}");
+        let kinds: Vec<&str> = words[1..21].iter().copied().step_by(7).collect();
+        assert_eq!(
+            kinds,
+            ["20000", "10000", "10000"],
+            "pipes for output: {said}"
+        );
+        read_only(&said, &words);
     }
     assert_eq!(null(), before, "the host's /dev/null");
 }

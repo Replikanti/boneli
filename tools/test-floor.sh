@@ -327,7 +327,8 @@ host_tests_end_to_end() {
 
 # The `prepare` step runs the host-setup block as users run it, with step 4
 # (MODPROBE_INSTALL=1): the adapter's preflight then refuses nothing in the
-# guest, which floor.yml's empty expect-refused asserts.
+# guest but Yama's scope of the stock image (ADR-060), which floor.yml's
+# expect-refused asserts.
 prepare_runs_step_4() {
   mkdir -p "$tmp/prep"
   cp "$guest" "$tmp/prep/floor-guest.sh"
