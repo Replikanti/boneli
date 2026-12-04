@@ -99,7 +99,7 @@ in the format: the format refuses GitHub in prepare on purpose (D3).
   Selection, UnknownPrepared, UnknownPod, Failed}`, every detail not
   blank.
 
-`contract::replica` holds 15 clauses, each failed by a mutant in
+`contract::replica` holds 17 clauses, each failed by a mutant in
 `boneli-replay-check` (ADR-004): `check-agrees-with-prepare`,
 `egress-of-refused-is-config` (an error, never an empty list),
 `egress-is-declared-hosts` (exactly the declared hosts),
@@ -107,15 +107,20 @@ in the format: the format refuses GitHub in prepare on purpose (D3).
 `empty-selection-is-never-green`, `baseline-green-needs-min-passed`,
 `suite-below-min-passed-is-never-green` (a suite that exits 0 with no
 case, or with only skipped cases, next to suites that pass),
-`failed-baseline-is-never-green` and `failed-single-is-never-green` (a
-failed or errored case, whatever the configuration says),
-`missing-report-is-no-report` (a suite that writes no report, after an
-earlier suite and an earlier run wrote one at the same path),
-`open-refuses-prepare-phase`, `verify-pod-takes-no-broker`,
-`closed-pod-is-unknown`, `release-while-open-fails`. Over all ports the
-counts go from 86 clauses and 103 mutant cases to 101 and 118
+`failed-baseline-is-never-green` (a failed or errored case, whatever
+the configuration says), `nonzero-exit-is-never-green` (a baseline
+suite that exits non-zero with only passed cases),
+`failed-single-is-never-green` (a failed or errored case, whatever the
+configuration says), `skipped-single-is-never-green` (a single test
+whose case is skipped), `missing-report-is-no-report` (a suite that
+writes no report, after an earlier suite and an earlier run wrote one
+at the same path), `open-refuses-prepare-phase`,
+`verify-pod-takes-no-broker`, `closed-pod-is-unknown`,
+`release-while-open-fails`. Over all ports the counts go from 92
+clauses and 120 mutant cases to 109 and 137
 (`mutant_table_covers_every_clause` prints the totals; the counts before
-are the totals less this suite's 15). `MemoryReplica` in `boneli-memory`
+are the totals less this suite's 17, one mutant case per clause since
+no Replica clause has sub-checks). `MemoryReplica` in `boneli-memory`
 passes them with scripted reports.
 
 ### D2. The adapter crate and the format

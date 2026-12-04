@@ -1493,14 +1493,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`check`, `egress`, `prepare`, `open`, `run_data`, `test`, `sandbox`,
   `close`, `release`). No failed or errored case is ever tolerated: a
   baseline or a single test with one is never green. `contract::replica`
-  holds 17 clauses, each failed by a mutant in `boneli-replay-check`,
-  among them `egress` of a refused configuration as an error and of an
-  accepted one as exactly its hosts, `open` refusing a `Prepare` pod, a
-  suite that writes no report as `NoReport`, and, each never green, a
-  baseline suite with no case or only skipped ones, a failed case in a
-  baseline or a single test, a baseline suite that exits non-zero with
-  only passed cases, and a skipped single test; `MemoryReplica` in
-  `boneli-memory` serves scripted reports with one data copy per run.
+  holds 17 clauses, each failed by a mutant in `boneli-replay-check`:
+  `check-agrees-with-prepare`, `egress-of-refused-is-config`,
+  `egress-is-declared-hosts`, `run-data-is-per-run`,
+  `live-copies-are-bounded`, `empty-selection-is-never-green`,
+  `baseline-green-needs-min-passed`,
+  `suite-below-min-passed-is-never-green`,
+  `failed-baseline-is-never-green`, `nonzero-exit-is-never-green`,
+  `failed-single-is-never-green`, `skipped-single-is-never-green`,
+  `missing-report-is-no-report`, `open-refuses-prepare-phase`,
+  `verify-pod-takes-no-broker`, `closed-pod-is-unknown` and
+  `release-while-open-fails`. Among them `egress` of a refused
+  configuration is an error and of an accepted one exactly its hosts,
+  `open` refuses a `Prepare` pod, a suite that writes no report is
+  `NoReport`, and never green are a baseline suite with no case or only
+  skipped ones, a failed case in a baseline or a single test, a baseline
+  suite that exits non-zero with only passed cases, and a skipped single
+  test. Over all ports the contract counts are now 109 clauses and 137
+  mutant cases; `MemoryReplica` in `boneli-memory` serves scripted
+  reports with one data copy per run.
 - `boneli-replica-toml` (part 2 of #13, ADR-058 proposed), a new adapter
   crate with no external dependency: the replica configuration format
   (TOML in ADR-011's subset) and its loader, which refuses unknown keys,
