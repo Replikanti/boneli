@@ -747,8 +747,9 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     constants): no request holds a note or any rewritten line, in any
     role. T5's scripted session gives the same tool results, the same
     diff, the same 14 requests and the same end with and without it;
-    without it every request after the first carried `<total_tokens>`
-    and `USD budget` lines in a `system`-role message, with it none.
+    without it every request carried `USD budget` lines (with
+    `<total_tokens>`, in a `system`-role message from the second request
+    on), with it none.
     **What else it turns off** (binary, from the collector's skipped
     list and the switch's other readers): the changed-files note above;
     nested memory files (a `CLAUDE.md` under a subdirectory, already

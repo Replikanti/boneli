@@ -1098,7 +1098,7 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
         }
     }
     // The budget and token reminders are attachments: in every request
-    // after the first with them, in none with the switch.
+    // without the switch, in none with it.
     let budget = |s: &Session| {
         s.fake
             .exchanges()
@@ -1107,7 +1107,7 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
             .count()
     };
     assert_eq!(budget(&plain), 0, "T5: an attachment with the switch");
-    assert_eq!(budget(&attached), attached.fake.exchanges().len() - 1);
+    assert_eq!(budget(&attached), attached.fake.exchanges().len());
     assert!(plain.env[0].iter().any(|n| n == ATTACHMENTS_SWITCH));
     assert!(!attached.env[0].iter().any(|n| n == ATTACHMENTS_SWITCH));
     assert_eq!(results(&attached), got);
