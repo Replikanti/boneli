@@ -291,6 +291,18 @@ under the override, so the pod test takes its scope-0 branch on 6.1; the
 sandbox legs run its scope-1 branch on 7.0. No CI host has 2 or 3: those
 rows are the measurement's, outside a pod.
 
+What the row `out-reopen-read` of D7 item 2 printed, in ci.yml run
+47253568549 and floor.yml run 47253566950 (PR head 660691f): on
+`sandbox (x86_64)` and `sandbox (arm64)` (7.0.0-1020-azure, scope 1),
+`out-reopen-read=OUT-BY-ANCESTOR` next to `ptrace_attach=err:1` and
+`buf=AAAAAAAAAAAAAAAA`; in the `floor (6.1)` guest (6.1.0-56-amd64,
+scope 0), `out-reopen-read=OUT-BY-ANCESTOR` next to
+`ptrace_attach=attached` and `buf=BBBBCAAAAAAAAAAA`; on the development
+host (7.3.6, scope 0) the same as the floor. So the read reopen is
+measured at scopes 0 and 1 in a pod. At 2 and 3 it is inferred: Yama
+does not handle the `PTRACE_MODE_READ` check of the reopen, and the
+write reopen of the guest measurement passed at those scopes.
+
 Mutants, applied by hand on the development host (scope 0) and run against
 the named tests; all 18 failed them (M4 as two mutants, 2 and 3 apart):
 
@@ -352,14 +364,16 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
      0 and no refused call; in 7 the readers lost the race. Outside a pod,
      with a runner that polls and reads without blocking as `boneli-sys`'s
      `collect` does, 28 of 30 were forged.
-   - **Measured at every scope the CI legs have, the primitive.** The
-     every-scope row `out-reopen-read` of `ancestor_memory_by_yama_scope`
-     (D6): a descendant reopens its ancestor's output pipe for reading
-     and reads the bytes the ancestor wrote. See D6 for what each leg
-     printed.
-   - **Inferred, not run:** the whole forgery at scopes 1 to 3 and on
-     6.1. Its two steps are the read reopen measured above and a stop and
-     continue (item 3). Neither involves a check Yama handles.
+   - **Measured at scopes 0 and 1, the primitive.** The every-scope row
+     `out-reopen-read` of `ancestor_memory_by_yama_scope` (D6): a
+     descendant reopens its ancestor's output pipe for reading and reads
+     the bytes the ancestor wrote. It did so at scope 1 on both sandbox
+     legs (Linux 7.0) and at scope 0 in the floor guest (6.1) and on the
+     development host (D6 quotes the runs).
+   - **Inferred, not run:** the read reopen at scopes 2 and 3, and the
+     whole forgery at scopes 1 to 3 and on 6.1. The forgery's two steps
+     are the read reopen and a stop and continue (item 3). Neither
+     involves a check Yama handles.
    - A socket cannot be reopened this way (ENXIO, measured on the
      development host). #216 decides the remedy.
 3. **Signals to the ancestor**, at every scope. A stop and a continue
