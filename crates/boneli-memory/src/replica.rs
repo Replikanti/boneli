@@ -69,9 +69,11 @@ impl State {
 /// and `test` serves the script's suites. The baseline is `NoReport` when a
 /// suite writes no report; otherwise it is green when every suite exited 0
 /// with no failed or errored case and at least its own minimum of passed
-/// cases. A single test is `NoReport` when its suite writes no report, and
-/// green when it has cases and every one passed. No failure is ever
-/// tolerated (ADR-058, D7).
+/// cases. A single test is `NoReport` when its suite writes no report,
+/// exits with [`MEMORY_FAILURE_EXIT`] when a case failed or errored and 0
+/// otherwise, and is green when it has cases and every one passed: a
+/// skipped case exits 0 and is no pass. No failure is ever tolerated
+/// (ADR-058, D7).
 #[derive(Debug, Default)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
@@ -283,8 +285,11 @@ impl Replica for MemoryReplica {
                 if script.no_report.contains(&suite) {
                     return Err(no_report(&suite));
                 }
-                let green = cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
-                let status = ExitStatus::Code(if green { 0 } else { MEMORY_FAILURE_EXIT });
+                // A skipped case is no failure: the runner exits 0 for it,
+                // and it is still no pass.
+                let failed = cases.iter().any(is_failure);
+                let status = ExitStatus::Code(if failed { MEMORY_FAILURE_EXIT } else { 0 });
+                let green = !failed && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
                 Ok(TestReport {
                     runs: vec![SuiteRun {
                         suite,

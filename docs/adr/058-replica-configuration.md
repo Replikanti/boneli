@@ -237,6 +237,16 @@ baseline there: it is not run, so nothing about it is judged. A single
 test selected by name runs whatever the exclusion says, and a failure of
 it is a failure (D7).
 
+The arguments go at the end of the baseline. vitest 3.2.7 reads
+`--exclude` there, with and without a file filter before it; Node 22.22.2
+ignores `--test-skip-pattern` after a test file or glob (both measured in
+review run 3: after `t/a.test.js` the excluded test ran and failed the
+run, before it or with no file named it was left out). That fails
+closed, the test runs and keeps the baseline red on that architecture,
+never green; but it excludes nothing. A Node suite that needs an
+exclusion therefore names no files after its options in `baseline`; if
+part 3's fixture needs both, the placement is revisited there.
+
 What an author gives up, compared with the tolerated failures of the
 first draft (removed in review, D7 "Why no failure is tolerated"):
 
@@ -246,11 +256,25 @@ first draft (removed in review, D7 "Why no failure is tolerated"):
 - nothing notices that an excluded test would pass again (the first
   draft refused a stale entry); the exclusion stays until someone
   removes it;
-- the loader cannot tell what a runner's flag excludes, so there is no
-  bound on how many tests one glob keeps out. What bounds it is the
-  suite's own `min_passed` (D7): a suite that excludes too much falls
-  below it and is not green. For a configuration an agent wrote, judging
-  its exclusions is #14's, as its egress is.
+- the loader checks the shape of a configuration (keys, sizes, counts,
+  placeholders), not what a test runner's flags mean. It cannot tell what
+  an exclusion keeps out; a suite that keeps out so much that it falls
+  below its own `min_passed` (D7) is not green, but that bounds how few
+  passes are left, not what an argument does. A command or an exclusion
+  argument can change what the exit status means, and then no rule of
+  this ADR notices: measured in review run 3, `exclude_arm64 =
+  ["--dangerouslyIgnoreUnhandledErrors"]` makes vitest 3.2.7 exit 0 with
+  a clean report (both cases passed, `failures="0" errors="0"`) on a run
+  with an unhandled rejection, and the baseline is green; without the
+  flag the same run exits 1 and is `NoReport`. The same flag in
+  `baseline` does the same, so this is no new power for an operator. A
+  configuration is therefore trusted as far as its origin: the
+  operator's as far as the operator, an agent's no further than what the
+  loader checks. Constraining the commands and arguments of an
+  `Agent`-origin configuration (for example to the known exclusion forms
+  above, or by judging it on a run whose runner flags the operator
+  fixed) is a requirement on #14, as judging its egress is (D3); this ADR
+  does not do it.
 
 ### D6. The JUnit reader
 
@@ -283,7 +307,9 @@ it cannot read whole is an error, never a partial list.
   failures the reports hide (D7; neither vitest 3.2.7 nor Node 22.22.2
   counts them) and refused none of 12 real reports of the two, nested
   Node suites included. What keeps those failures from a green run is
-  the green rule of D7, not this check. `tests` is not read: a
+  the green rule of D7, not this check, and only under the runner's
+  default exit semantics: a flag in a command or an exclusion can change
+  them, and the loader cannot tell (D5). `tests` is not read: a
   difference there shows a case missing, not a failure, and how the
   reporters count nested suites in it is not measured yet.
 - A case's outcome: `<failure>` → Failed, else `<error>` → Errored, else
@@ -337,7 +363,10 @@ and name) turns a wrong assumption into `Selection`, not a false green.
   `describe.skipIf` whose variable is missing and for a name filter that
   matches nothing (`-t '^nomatch$'`), measured in review run 2 and again
   for this change; both are ordinary content of a configuration (a
-  forgotten variable, a filter in `baseline`).
+  forgotten variable, a filter in `baseline`). The loader refuses a
+  configuration with no suite or a minimum of 0, and `verdict::baseline`
+  does not rely on it: a baseline of no suite is never green, and a
+  minimum below 1 counts as 1.
 - **The report path, a rule for the pod adapter of part 3**: before every
   suite command, baseline and single alike, the adapter removes the file
   at `tests.junit` (a file that is not there is no error), and a report
@@ -354,7 +383,8 @@ and name) turns a wrong assumption into `Selection`, not a false green.
   suffix goes first. The report must hold at least one case and only
   cases of exactly that file and name (vitest's file filter is a
   substring match): otherwise `Selection`, never green.
-  Green only on exit 0 with every case passed.
+  Green only on exit 0 with every case passed: a skipped case exits 0
+  and is no pass (clause `skipped-single-is-never-green`).
 
 The report is only as trustworthy as the code that writes it. For a
 baseline that is the unmodified repository at its pinned commit; under
@@ -386,7 +416,9 @@ one architecture is excluded from the run instead (D5). Under this rule
 each of the three shapes is not green: exit 1 with a failed case is not
 green, and exit 1 without one is `NoReport` ("disagree");
 `measured_hidden_failures_are_never_green` holds the three report
-shapes.
+shapes, and the contract clause `nonzero-exit-is-never-green` holds an
+adapter to it. This rests on the exit status the runner sets by default;
+a runner flag in a command or an exclusion can change it (D5).
 
 ### D8. The numbers
 
@@ -450,8 +482,14 @@ replica and adjusts what its measurements contradict.
 - **Negative:** no failure is tolerated, so a flaky test fails the
   baseline in every run it fails, until a human (or #14) excludes it.
 - **Negative:** an excluded test is not run and not reported; nothing
-  notices when it would pass again, and only the suite's `min_passed`
-  bounds how much one exclusion keeps out (D5).
+  notices when it would pass again, and the suite's `min_passed` bounds
+  only how few passes are left, not what an argument does (D5).
+- **Negative:** the loader cannot judge what a runner's flags mean, and a
+  command or an exclusion argument can change what the exit status
+  means (measured: vitest's `--dangerouslyIgnoreUnhandledErrors` makes an
+  unhandled rejection green). A configuration is trusted as far as its
+  origin; constraining an agent's commands and arguments is a
+  requirement on #14 (D5).
 - **Negative:** a configuration that lists suites with a shorter suffix
   first must be reordered; one whose suites share a suffix must be split
   differently.

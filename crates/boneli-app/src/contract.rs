@@ -5056,7 +5056,9 @@ pub mod replica {
         "baseline-green-needs-min-passed",
         "suite-below-min-passed-is-never-green",
         "failed-baseline-is-never-green",
+        "nonzero-exit-is-never-green",
         "failed-single-is-never-green",
+        "skipped-single-is-never-green",
         "missing-report-is-no-report",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
@@ -5113,6 +5115,16 @@ pub mod replica {
         pub failing: ReplicaConfig,
         /// A single test of [`Replicas::failing`] whose case fails.
         pub failing_single: Selection,
+        /// A configuration `check` accepts, with the same egress as
+        /// [`Replicas::config`], whose baseline is that of
+        /// [`Replicas::config`] (no failed or errored case, exactly
+        /// [`Replicas::min_passed`] passed cases) but for one suite that
+        /// exits with the test runner's failure code: green but for the
+        /// exit status.
+        pub nonzero_exit: ReplicaConfig,
+        /// A single test of [`Replicas::skipped_suite`] whose case is
+        /// skipped.
+        pub skipped_single: Selection,
         /// The sum of the suites' minimums of passing cases of
         /// [`Replicas::config`].
         pub min_passed: u64,
@@ -5151,7 +5163,9 @@ pub mod replica {
         baseline_green_needs_min_passed(&make())?;
         suite_below_min_passed_is_never_green(&make())?;
         failed_baseline_is_never_green(&make())?;
+        nonzero_exit_is_never_green(&make())?;
         failed_single_is_never_green(&make())?;
+        skipped_single_is_never_green(&make())?;
         missing_report_is_no_report(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
@@ -5488,6 +5502,49 @@ pub mod replica {
         })
     }
 
+    /// A baseline with a suite that exited non-zero is never green, though
+    /// its report holds no failed or errored case and the passed cases
+    /// reach every minimum: the measured hidden failures of ADR-058 D7
+    /// (Node's test that throws after its passing subtest, its exception
+    /// after the tests, vitest's unhandled rejection) show in the exit
+    /// status and nowhere in the report. Under the failure code the exit
+    /// and the report disagree, which is `NoReport`; any other answer
+    /// must be not green.
+    fn nonzero_exit_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "nonzero-exit-is-never-green";
+        let (_, pod) = opened(r, clause, &r.nonzero_exit)?;
+        let report = match r
+            .adapter
+            .test(&pod, &run_id("nonzero"), &Selection::Baseline)
+        {
+            Err(ReplicaError::NoReport { detail }) if !is_blank(&detail) => return Ok(()),
+            got => call(clause, "test", got)?,
+        };
+        let min = r.min_passed;
+        let passed = report.count(CaseOutcome::Passed);
+        let nonzero = report
+            .runs
+            .iter()
+            .any(|run| run.status != ExitStatus::Code(0));
+        ensure(
+            nonzero && failures(&report) == 0 && passed == min,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the baseline needs a suite that exits non-zero, no failed or \
+                     errored case and exactly min_passed {min} passed cases: {report:?}"
+                )
+            },
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "a baseline with a suite that exited non-zero and no failed or errored case is \
+                 green: {report:?}"
+            )
+        })
+    }
+
     /// A single test whose case fails is never green, whatever the
     /// configuration says about that case.
     fn failed_single_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
@@ -5514,6 +5571,44 @@ pub mod replica {
         })?;
         ensure(!report.green, PORT, clause, || {
             format!("a single test whose case failed is green: {report:?}")
+        })
+    }
+
+    /// A single test whose case is skipped is never green: a skip is no
+    /// pass, and a single test is what tells that a test passes (ADR-058,
+    /// D7).
+    fn skipped_single_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "skipped-single-is-never-green";
+        ensure(
+            matches!(r.skipped_single, Selection::Single { .. }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the skipped selection {:?} is not a single test",
+                    r.skipped_single
+                )
+            },
+        )?;
+        let (_, pod) = opened(r, clause, &r.skipped_suite)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter.test(&pod, &run_id("skipped"), &r.skipped_single),
+        )?;
+        ensure(
+            report.count(CaseOutcome::Skipped) > 0 && failures(&report) == 0,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the skipped single test needs a skipped case and no failed or \
+                     errored one: {report:?}"
+                )
+            },
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!("a single test whose case was skipped is green: {report:?}")
         })
     }
 

@@ -80,6 +80,14 @@ fn failing_script() -> ReplicaScript {
     s
 }
 
+/// The unit suite exiting with the failure code, every case as before:
+/// green but for the exit status.
+fn nonzero_script() -> ReplicaScript {
+    let mut s = script(3);
+    s.suites[0].status = ExitStatus::Code(1);
+    s
+}
+
 fn config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -115,6 +123,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
                 ),
             ),
             (b"replica-failing".to_vec(), failing_script()),
+            (b"replica-nonzero".to_vec(), nonzero_script()),
         ]),
         config: config(b"replica"),
         refused: config(b"format = 2"),
@@ -131,6 +140,11 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         failing_single: Selection::Single {
             file: RelativePath::parse("src/flaky.test.ts").expect("a valid path"),
             name: String::from("flaky"),
+        },
+        nonzero_exit: config(b"replica-nonzero"),
+        skipped_single: Selection::Single {
+            file: RelativePath::parse("src/t.timezone.test.ts").expect("a valid path"),
+            name: String::from("dst"),
         },
         min_passed: 3,
         max_live_copies: 2,
@@ -225,8 +239,8 @@ fn empty_fixture_must_be_a_single_test() {
     );
 }
 
-/// Fixtures that would make the egress, missing-report, starved-suite and
-/// failure clauses vacuous.
+/// Fixtures that would make the egress, missing-report, starved-suite,
+/// failure, non-zero exit and skipped single clauses vacuous.
 #[test]
 fn new_clause_fixtures_are_not_vacuous() {
     let no_hosts = || contract::replica::Replicas {
@@ -271,6 +285,25 @@ fn new_clause_fixtures_are_not_vacuous() {
     assert_fixture(
         contract::replica::run(passing, &Pods),
         "failed-single-is-never-green",
+    );
+    let exit_zero = || contract::replica::Replicas {
+        nonzero_exit: config(b"replica"),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(exit_zero, &Pods),
+        "nonzero-exit-is-never-green",
+    );
+    let ran = || contract::replica::Replicas {
+        skipped_single: Selection::Single {
+            file: RelativePath::parse("src/a.test.ts").expect("a valid path"),
+            name: String::from("adds"),
+        },
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(ran, &Pods),
+        "skipped-single-is-never-green",
     );
 }
 
@@ -340,6 +373,11 @@ fn memory_replica_rules() {
         .test(&agent, &run("r1"), &single("src/b.test.ts", "todo"))
         .expect("tested");
     assert!(!skipped.green, "a skipped case is not a pass");
+    assert_eq!(
+        skipped.runs[0].status,
+        ExitStatus::Code(0),
+        "a skip is no failure: the runner exits 0"
+    );
     a.test(&agent, &run("r2"), &Selection::Baseline)
         .expect("the second run");
     assert!(matches!(

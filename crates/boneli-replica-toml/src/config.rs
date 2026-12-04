@@ -268,7 +268,10 @@ pub struct Suite {
     /// [`Arch::ALL`] order: the test runner's own flags that keep tests
     /// out of the run (vitest's `--exclude <glob>`, Node's
     /// `--test-skip-pattern`). Literal, no placeholders; empty when the
-    /// key is absent.
+    /// key is absent. Only their shape is checked: an argument can also
+    /// change what the runner's exit status means, which the loader cannot
+    /// tell (ADR-058, D5), and Node ignores `--test-skip-pattern` after a
+    /// test file.
     pub exclude: [Vec<Template>; 2],
     /// The command of one test, with `{test_file}` and
     /// `{test_name_pattern}` as whole arguments, each once; it or the

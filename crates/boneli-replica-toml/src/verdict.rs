@@ -120,7 +120,9 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
 /// test runner broke", and a suite that exited with it is never green. A
 /// suite that exited otherwise (another code, a signal, the wall limit) is
 /// never green either; its report is read if it can be. `outputs` must
-/// hold one output per suite of `tests`, in its order.
+/// hold one output per suite of `tests`, in its order. The loader refuses
+/// a configuration with no suite and a minimum of 0, but the verdict holds
+/// without it: no suite is never green, and a minimum below 1 counts as 1.
 pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, ReplicaError> {
     let names: Vec<&str> = outputs.iter().map(|o| o.suite.as_str()).collect();
     let wanted: Vec<&str> = tests.suites.iter().map(|s| s.name.as_str()).collect();
@@ -132,7 +134,7 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
             ),
         });
     }
-    let mut green = true;
+    let mut green = !tests.suites.is_empty();
     let mut runs = Vec::new();
     for (suite, out) in tests.suites.iter().zip(outputs) {
         let cases = match cases_of(tests, &out)? {
@@ -148,7 +150,7 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
             .count();
         green &= out.status == ExitStatus::Code(0)
             && !cases.iter().any(is_failure)
-            && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed;
+            && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed.max(1);
         runs.push(SuiteRun {
             suite: out.suite,
             status: out.status,

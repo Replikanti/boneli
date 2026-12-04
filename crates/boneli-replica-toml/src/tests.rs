@@ -1553,6 +1553,42 @@ fn suite_below_its_minimum_is_never_green() {
     assert!(!got.green);
 }
 
+/// The verdict does not lean on the loader: a `Tests` built by hand with
+/// no suite judges a baseline of no output, and that is not green
+/// (ADR-058, D7; review run 3 of #13, finding 4).
+#[test]
+fn baseline_of_no_suite_is_never_green() {
+    let mut tests = accepted(VALID).tests;
+    tests.suites.clear();
+    let got = baseline(&tests, Vec::new()).expect("judged");
+    assert!(got.runs.is_empty());
+    assert!(!got.green, "{got:?}");
+}
+
+/// A suite's minimum is at least 1 inside the verdict too: a `Tests`
+/// built by hand with `min_passed = 0` does not make a suite with no case
+/// or only skipped ones green (ADR-058, D7; review run 3 of #13, finding
+/// 4).
+#[test]
+fn zero_minimum_counts_as_one() {
+    let mut tests = tests_with_min(1);
+    tests.suites[0].min_passed = 0;
+    let skipped = [tc("src/a.test.ts", "skip", CaseOutcome::Skipped)];
+    let one = passing(1);
+    for (shape, cases, green) in [
+        ("no case", &[][..], false),
+        ("only skipped", &skipped[..], false),
+        ("one pass", &one[..], true),
+    ] {
+        let got = baseline(
+            &tests,
+            vec![output("unit", ExitStatus::Code(0), Some(cases))],
+        )
+        .expect("judged");
+        assert_eq!(got.green, green, "{shape}: {got:?}");
+    }
+}
+
 #[test]
 fn suite_min_passed_bounds() {
     for bad in ["0", "100001", "-1", "\"1\""] {

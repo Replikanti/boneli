@@ -1459,13 +1459,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`check`, `egress`, `prepare`, `open`, `run_data`, `test`, `sandbox`,
   `close`, `release`). No failed or errored case is ever tolerated: a
   baseline or a single test with one is never green. `contract::replica`
-  holds 15 clauses, each failed by a mutant in `boneli-replay-check`,
+  holds 17 clauses, each failed by a mutant in `boneli-replay-check`,
   among them `egress` of a refused configuration as an error and of an
   accepted one as exactly its hosts, `open` refusing a `Prepare` pod, a
-  suite that writes no report as `NoReport`, a baseline suite with no
-  case or only skipped ones, and a failed case in a baseline or a single
-  test, each never green; `MemoryReplica` in `boneli-memory` serves
-  scripted reports with one data copy per run.
+  suite that writes no report as `NoReport`, and, each never green, a
+  baseline suite with no case or only skipped ones, a failed case in a
+  baseline or a single test, a baseline suite that exits non-zero with
+  only passed cases, and a skipped single test; `MemoryReplica` in
+  `boneli-memory` serves scripted reports with one data copy per run.
 - `boneli-replica-toml` (part 2 of #13, ADR-058 proposed), a new adapter
   crate with no external dependency: the replica configuration format
   (TOML in ADR-011's subset) and its loader, which refuses unknown keys,
@@ -1481,15 +1482,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `min_passed` of at least 1 per suite; per-architecture exclusion
   arguments (`exclude_amd64`, `exclude_arm64`, the test runner's own
   flags) appended to a suite's baseline, so a test that cannot pass on
-  one architecture is not run there instead of tolerated. A strict,
+  one architecture is not run there instead of tolerated. The loader
+  checks a configuration's shape, not what a runner's flags mean: a
+  command or exclusion argument can change what the exit status means,
+  so a configuration is trusted as far as its origin, and constraining
+  an agent's commands and arguments is left to #14 (ADR-058, D5). A strict,
   bounded JUnit XML reader of its own (no DTD, no unknown elements, at
   most 100,000 cases, never a partial report, a suite counting more
   failures and errors than its cases hold refused as inconsistent), the
   escaped name pattern of a single test, and the green rule: every report
   read whole, every suite exits 0 with no failed or errored case and at
   least its own `min_passed` passed cases; `failure_exit` only tells
-  failed tests from a broken runner and is never green; a single test
-  only with exactly the selected cases, all passed. The pod adapter
+  failed tests from a broken runner and is never green; a baseline of no
+  suite is not green and a minimum below 1 counts as 1, also for a
+  `Tests` built without the loader; a single test only with exactly the
+  selected cases, all passed. The pod adapter
   follows in part 3.
 
 ### Changed

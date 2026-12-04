@@ -3264,8 +3264,13 @@ enum ReplicaBug {
     /// A baseline that is not green only because of failed cases under
     /// the failure code is green.
     ToleratesFailedBaseline,
+    /// A baseline with no failed or errored case and a suite that exited
+    /// non-zero is green: the exit-0 check dropped from the green rule.
+    IgnoresExitStatus,
     /// A single test whose case failed is green.
     ToleratesFailedSingle,
+    /// A single test counts a skipped case as a pass.
+    SkippedSinglePasses,
     /// `open` turns a `Prepare` pod into an `Agent` pod.
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
@@ -3407,6 +3412,36 @@ impl Replica for ReplicaMutant {
                     ..report
                 })
             }
+            (ReplicaBug::IgnoresExitStatus, Ok(report))
+                if *selection == Selection::Baseline
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| run.status != ExitStatus::Code(0))
+                    && !report
+                        .runs
+                        .iter()
+                        .any(|run| run.cases.iter().any(is_failure)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::SkippedSinglePasses, Ok(report))
+                if matches!(selection, Selection::Single { .. })
+                    && report.runs.iter().all(|run| {
+                        run.status == ExitStatus::Code(0)
+                            && run.cases.iter().all(|c| {
+                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
+                            })
+                    }) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
             (ReplicaBug::ToleratesFailedSingle, Ok(report))
                 if matches!(selection, Selection::Single { .. }) =>
             {
@@ -3526,6 +3561,14 @@ fn replica_failing_script() -> ReplicaScript {
     s
 }
 
+/// The unit suite exiting with the failure code, every case as before:
+/// green but for the exit status.
+fn replica_nonzero_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+    s
+}
+
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -3564,6 +3607,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     ),
                 ),
                 (b"replica-failing".to_vec(), replica_failing_script()),
+                (b"replica-nonzero".to_vec(), replica_nonzero_script()),
             ]),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
@@ -3586,6 +3630,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         failing_single: Selection::Single {
             file: path("src/flaky.test.ts"),
             name: String::from("flaky"),
+        },
+        nonzero_exit: replica_config(b"replica-nonzero"),
+        skipped_single: Selection::Single {
+            file: path("src/t.timezone.test.ts"),
+            name: String::from("dst"),
         },
         min_passed: 3,
         max_live_copies: 2,
@@ -3865,9 +3914,14 @@ pub fn mutants() -> Vec<Mutant> {
             "failed-baseline-is-never-green",
             ReplicaBug::ToleratesFailedBaseline,
         ),
+        replica("nonzero-exit-is-never-green", ReplicaBug::IgnoresExitStatus),
         replica(
             "failed-single-is-never-green",
             ReplicaBug::ToleratesFailedSingle,
+        ),
+        replica(
+            "skipped-single-is-never-green",
+            ReplicaBug::SkippedSinglePasses,
         ),
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),

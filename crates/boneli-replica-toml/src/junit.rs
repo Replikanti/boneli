@@ -33,10 +33,15 @@
 //!   the measured hidden failures (vitest 3.2.7 and Node 22.22.2 count
 //!   none of them) and refused none of 12 real reports. What keeps such a
 //!   failure from a green run is the exit status, which both runners set
-//!   to 1 for it, and the green rule, which takes only exit 0 and
-//!   tolerates no failure (ADR-058, D7). Its `tests` count is not read: a difference
-//!   there shows a case missing, not a failure, and the reporters' rules
-//!   for it (nested suites) are not measured yet.
+//!   to 1 for it by default, and the green rule, which takes only exit 0
+//!   and tolerates no failure (ADR-058, D7). A runner flag in a
+//!   configuration's command or exclusion arguments can change what the
+//!   exit status means (vitest's `--dangerouslyIgnoreUnhandledErrors`
+//!   exits 0 on an unhandled rejection), and no loader can tell; a
+//!   configuration is trusted as far as its origin (ADR-058, D5). Its
+//!   `tests` count is not read: a difference there shows a case missing,
+//!   not a failure, and the reporters' rules for it (nested suites) are
+//!   not measured yet.
 //!
 //! **What it refuses**: a document type declaration (so no entity can be
 //! defined or expanded), any other declaration, processing instructions
