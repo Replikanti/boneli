@@ -2341,16 +2341,16 @@
    "title": "Registered dumps: close the remaining file-system limits of ADR-056 D2",
    "epic": null,
    "order": 91,
-   "state": "pr-review",
-   "owner": "bae09120",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 212,
    "note": "PR #212 open",
-   "updated_at": "2026-12-03T23:00:14+00:00",
+   "updated_at": "2026-12-04T01:24:54+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2463,14 +2463,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T07:51:46+00:00",
-   "issue": 198,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-03T07:51:56+00:00",
    "issue": 198,
@@ -2862,6 +2854,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-04T01:24:54+00:00",
+   "issue": 207,
+   "from": "pr-review",
+   "to": "done",
+   "by": "bae09120",
+   "note": null
   }
  ],
  "open": [
@@ -2887,14 +2887,13 @@
   199,
   204,
   205,
-  207,
   208,
   209,
   210,
   216
  ],
  "xopen": [],
- "updated_at": "2026-12-04T01:12:37+00:00",
+ "updated_at": "2026-12-04T01:24:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
