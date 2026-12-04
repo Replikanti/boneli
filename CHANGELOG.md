@@ -1474,7 +1474,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CLAUDE_CODE_DISABLE_WORKFLOWS`, `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
   and `CLAUDE_CODE_DISABLE_ATTACHMENTS` (claude's own attachments, among
   them a file-change note that put lines of a file the workload rewrote
-  into a `system`-role message), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
+  into a `system`-role message), `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
+  (every Bash command starts in `/workspace`, a `cd` does not carry over;
+  a changed directory, a name the workload can choose, went into a
+  `system`-role message), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
   pinned build does not start with it without bubblewrap), and the
   constant unsets the token in each command's shell instead. The
   constant settings refuse messages from other sessions
@@ -1486,12 +1489,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every pin to it (`pin.rs`, ADR-053 D5). Tests: pod tests on the pinned binary with no
   model call, against a fake Messages API the test serves on the broker
   socket (`agent::real`: version, project instruction sources, the
-  read-only layer, a whole scripted session, a planted `.git`, planted
-  user sources, rewritten files reaching no request with the attachment
+  read-only layer, a whole scripted session, a planted `.git` and
+  repository state reaching no request with the git switch and the
+  session-start git status without it, planted user sources, rewritten files reaching no request with the attachment
   switch and the file-change note without it (ADR-053 D5 B10), the same
   on a strict arm of the fake that refuses `system`-role messages, every
   message kind sent to the messaging socket against
-  a control that lets them through), the writers against planted
+  a control that lets them through, directory names chosen by a service
+  and by a command reaching no request outside a tool result with the
+  working-directory switch and a `system`-role update without it), the
+  writers against planted
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.
 

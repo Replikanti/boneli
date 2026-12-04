@@ -405,12 +405,13 @@ unset CLAUDE_CODE_OAUTH_TOKEN
   `--no-session-persistence`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and, from part 3,
   `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING=1`. The owned environment, `PATH` and the
-  token aside, is 903 bytes, 935 with the `CLAUDE_CODE_SAFE_MODE=1` that
+  token aside, is 954 bytes, 986 with the `CLAUDE_CODE_SAFE_MODE=1` that
   `--safe-mode` sets in claude's environment: each entry counted as
   `NAME=value`, its NUL and an 8-byte pointer, at proxy port 65,535 and
-  with the layer paths (`owned_environment_fits_the_reserve`). The four
-  names part 3 adds and the longer paths cost 238 bytes
-  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them), the scrub
+  with the layer paths (`owned_environment_fits_the_reserve`). The five
+  names part 3 adds and the longer paths cost 289 bytes
+  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them and
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, B4, 51), the scrub
   it drops 43 (D3); the total stays under the 2,048 reserve "The total"
   counts.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
@@ -608,8 +609,9 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `real_claude_runs_on_a_read_only_layer`, T6
     `real_claude_ignores_a_planted_git`, T7
     `real_claude_ignores_planted_user_sources`, T8
-    `real_claude_refuses_cross_session_messages` (`agent::real`; T1, T2
-    and T5 to T8 are checks of one test, `real_claude_in_the_pod`, which
+    `real_claude_refuses_cross_session_messages`, T9
+    `real_claude_keeps_the_working_directory` (`agent::real`; T1, T2
+    and T5 to T9 are checks of one test, `real_claude_in_the_pod`, which
     seals the 400 MB binary once for all of them); T3, T7 try every write
     from an exec and from a service, and every layer write fails with
     `Read-only file system`.
@@ -639,8 +641,8 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B1 | the system text, part 2's `/tmp/boneli/system.md` | instruction text | D2 | argv, no file | T5 (the same system field by flag and by file) |
     | B2 | the file `CLAUDE_ENV_FILE` names, which claude's own process reads | model-facing text, every Bash command | documented, binary | the layer's constant; values on `/tmp`, read by the shell only | T5 |
     | B3 | the request, `/tmp/boneli/request.json` | ticket and request data; claude never reads it | D2 | stays on `/tmp` as data: the ticket is untrusted text already, and every check uses the runner's copy | (data) |
-    | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory in a `system`-role message (below) | binary, test | the large output stays, data a tool result shows; **the working directory is open** (below) | T5 (the 200 KB output came back cut to 30,000 bytes, no error; `cd src` gave the `system`-role update) |
-    | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs | `core.fsmonitor` and hooks run by claude | documented (git) | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository |
+    | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory, a name the workload can choose, in a `system`-role message of every later request (below) | binary, test | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in claude's owned environment: every command starts in `/workspace`, no update message; the large output stays, data a tool result shows | T9 (adapter arm, control), T5 (the session with and without it; the 200 KB output came back cut to 30,000 bytes, no error) |
+    | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs; the repository state in the session-start git status | `core.fsmonitor` and hooks run by claude; branch, `user.name`, file names and commit messages before the model | documented (git), binary, test | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository; the snapshot arms (below) |
     | B6 | managed settings `/etc/claude-code/` inside the image | every settings key | documented; the override variable is compiled out (binary) | unchanged: the image's root is read-only (ADR-042 D4), the image is the operator's choice (above) | |
     | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight does not check Yama | **open, tracked by #209**: with `kernel.yama.ptrace_scope` ≥ 1 a descendant cannot attach to its ancestor; nothing is implemented here | |
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
@@ -778,26 +780,123 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     back as an image, and a re-read the Read tool cuts at its token cap
     gives no note (binary); none of them is measured.
 
-    **B4, the working directory: open.** After each Bash command claude
-    reads back the shell's working directory, and when it changed it
-    puts "# Environment update" with "Primary working directory: <path>
-    (was <old path>)" into a `system`-role message (T5: the model's
-    `cd src`, with the switch of B10 set; it is claude's environment
-    message, which the switch keeps). A directory outside `/workspace`
-    is not taken ("Shell cwd was reset to /workspace" in the tool
-    result). Measured once in part 3a's second review round with a
-    probe that is not kept as a test: a service appended a `cd` line to
-    the workload file, which each command's shell sources (the file is
-    writable by the pod's uid, above), naming a directory under
-    `/workspace` it had created with a name of its choice; from the
-    next request on, the `system`-role message carried that name, with
-    its newline written as `&#10;` and the rest verbatim. So the name of
-    a directory the workload chooses, up to the path length, reaches the
+    **B4, the working directory.** **Default behaviour** (T9's control,
+    the session without the switch): after each Bash command claude reads
+    back the shell's working directory, and when it changed it puts
+    "# Environment update" with "Primary working directory: <path> (was
+    <old path>)" into a `system`-role message that every later request
+    repeats (it is claude's environment message, which B10's switch
+    keeps). A directory outside `/workspace` is not taken ("Shell cwd was
+    reset to /workspace" in the tool result). T9's plants: a service,
+    before claude starts, appends a `cd` line to the workload file, which
+    each command's shell sources (the file is writable by the pod's uid,
+    above), into a directory under `/workspace` it created with a marker
+    and a newline in its name; then the agent's command creates and
+    enters a directory named with another marker. Both names reached the
+    `system`-role update, the newline written as `&#10;` and the rest
+    verbatim: a name the workload chooses, up to the path length, in the
     instruction role, through the workload file without any act of the
-    model, or through a `cd` of the model into a directory of the
-    repository. Part 3a does not close it; a candidate is a constant
-    that keeps every command in the project directory, unmeasured, and
-    the choice is open.
+    model or through a `cd` of the model. **The switch:**
+    `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, an owned name of
+    claude's environment. In the binary, the check after each command
+    puts the shell back into the project directory whenever the switch
+    is set, whatever the directory, and then returns without the reset
+    sentence (binary). Measured (T9's adapter arm): the markers reach a
+    request only inside the tool results of the commands that printed
+    them, no request holds an environment update, and no tool result
+    says the directory was put back: the model is told nothing, and the
+    next command's `pwd` shows where it starts. The workload file's own
+    `cd` still runs at the start of every command, so it shows in tool
+    results only. T5's session with and without the switch: the same
+    tool results except the probe after `cd src` (`/workspace` with it,
+    `/workspace/src` without), the same diff, the same 14 requests, the
+    same end. **The property playbooks are written against:** a `cd`
+    does not carry over from one Bash command to the next; every command
+    starts in `/workspace` (after the workload file's lines), so a
+    command that needs another directory changes into it itself
+    (`cd src && npm test`) or uses paths. **What remains:** per pin;
+    T9's adapter arm fails if a pin stops honouring the switch or reports
+    the directory anywhere outside a tool result, and the control fails
+    if the plant stops reaching the update.
+
+    **The session-start snapshot (B5).** The workspace holds a `.git`
+    with the base commit on `main` before any plant. T6's snapshot arms:
+    a service, before claude starts, creates a branch, commits a file,
+    sets `user.name` and the repository's description, writes an
+    untracked file, a directory, a `package.json` and a `README.md`,
+    each named or filled with its own marker. Without
+    `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS` (the control) the first
+    request carries claude's git status ("This is the git status at the
+    start of the conversation", in a user message): the branch, the git
+    user, the untracked name and the commit message, and so would the
+    real repository's last five commit messages; the other markers
+    reach no request. With the adapter's constants none of the eleven
+    markers reaches any request. In the binary the status is fetched
+    only when the switch is off (binary).
+
+    **What reaches the model outside a tool result** (with the adapter's
+    constants; every producer, its source, whether code of the
+    repository, a service before claude starts or a command during the
+    run, can choose any of it, and how that is known). The model's own
+    turns are its output and are not counted; a compaction summary,
+    written by a model call over the conversation when it outgrows its
+    window, is model output of the same kind (not exercised, no model).
+    Text claude adds to a tool result (a reset sentence, a reminder) is
+    part of that tool result. Eight producers remain:
+    1. The billing line of the system field (claude's version and entry
+       point): no (test: T6's snapshot arm prints the whole field).
+    2. claude's own system prompt (the identity line, "Harness", the
+       model list, "Context management"): the binary's text; parts are
+       chosen by its feature values, which come from the read-only `{}`
+       state (A9): no (test, binary).
+    3. The playbook's system text (`--append-system-prompt`): the
+       runner's playbook (B1): no (D2, T5).
+    4. The tool definitions: the binary's, for the tools `--tools` names;
+       no MCP tool (A8): no (binary; no marker of any check in any
+       request).
+    5. The task, the first user message: the playbook's task in argv; the
+       ticket stays in the request file, which the model reads with a
+       tool (B3): no (D2).
+    6. claude's environment message, of role `system` (folded into a user
+       message on a server that refuses the role): the working directory
+       (`/workspace`, fixed by B4's switch), whether it is a git
+       repository, platform, shell name, the runner host's kernel
+       version, two fixed advisories, the model's name and the runner
+       host's date. Repository code can only turn "Is a git repository"
+       between `true` and `false`, by removing or creating `.git`: a
+       value, not text (test: T6, T9). The renderer has further fields
+       (a version-control name from claude's own detection, extra working
+       directories, a scratchpad directory, notes on `gh`, zsh, a proxy
+       and runner start notes); none appears in a measured request, and
+       their sources are claude's detection, its flags and its own
+       environment, not the workspace's text (binary).
+    7. The environment update, of role `system`: the fields of 6 that
+       changed; with B4's switch the directory never does (T9, T5), and
+       the git line could only give `false (was true)`: no text (test,
+       binary).
+    8. The attachments B10's switch keeps (binary): queued commands (the
+       prompt; cross-session messages are refused, B9, T8); critical
+       system reminders (claude's notes on connector downloads and
+       connector tool files: fixed text, and the adapter has no
+       connector); the model identity line (the model setting); output
+       style and language instructions (settings, the constant file, A1,
+       A5); proactivity (a fixed tool list); first-week notes (claude's
+       own state, read-only, A9); the agent listing (only with the agent
+       tool, which the adapter does not pass, A4); the Bash sandbox
+       notice (only for tools under claude's own sandbox). None of them
+       but 6 appears in a measured request: no.
+
+    Closed by a constant or the read-only layer: the session-start git
+    status (B5, T6), memory and instruction files, project settings,
+    skills, output styles and the repository's MCP servers (A1 to A8,
+    `--setting-sources user`, T2, T7), the file-change note and the
+    other attachments (B10, T7), mid-session messages through the socket
+    (B9, T8), hook output (A1: no hook in the constant file) and the
+    working directory (B4, T9). So no producer outside tool results
+    carries text the repository chooses; the git line of 6 and 7 is the
+    one value it can turn. The guarantee is per pin: each check runs
+    again on every new pin, and a producer a later pin adds is found
+    only if it carries a marker one of T2 and T5 to T9 plants.
 
     **The fake and the role** (part 3's no-model checks). The fake
     Messages API answers a request with a `system`-role message like
@@ -1193,7 +1292,9 @@ architectures, and their printed lines are read in the CI logs: T5
 paths, the channel's debug lines, the bound and the removed-file case,
 `--safe-mode` against none, the system field by flag and by file) and T7
 (`real_claude_ignores_planted_user_sources`: every layer plant
-`Read-only file system`, no marker in a request); the ladder's outcome is
+`Read-only file system`, no marker in a request), T6's snapshot arms and
+T9 (`real_claude_keeps_the_working_directory`: no directory name outside
+a tool result, the control's update); the ladder's outcome is
 recorded in D5. The live run of part 3b passes and its measurements are
 recorded here: the egress hosts next to T5's `CONNECT` hosts, the
 refusals, the largest line's value count, the scrub outcome (D3, settled

@@ -1,10 +1,10 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
-//! T5 to T8).
+//! T5 to T9).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T8 are checks of one test,
+//! binary layer once: T1, T2 and T5 to T9 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around
@@ -22,11 +22,13 @@
 //!
 //! The claude exec is edited by [`Wired`] only: `ANTHROPIC_BASE_URL` on the
 //! shim's loopback port (configuration refuses `ANTHROPIC_` names by
-//! design), `--debug-file`, and, in the controls of T5, T7 and T8, the
-//! one difference each states (`--safe-mode` dropped, the attachment
-//! switch dropped, flag settings added). T7 and T8 also run on the fake's
-//! strict arm, which refuses a `system`-role message. Playbook texts, fixtures and markers here
-//! are placeholders written for these tests.
+//! design), `--debug-file`, and, in the controls of T5 to T9, the one
+//! difference each states (`--safe-mode` or one of the adapter's switches
+//! dropped, flag settings added). Where a plant must be in place when
+//! claude starts, the edit waits for the service first. T7 and T8 also run
+//! on the fake's strict arm, which refuses a `system`-role message.
+//! Playbook texts, fixtures and markers here are placeholders written for
+//! these tests.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
@@ -112,11 +114,15 @@ struct Edit {
     /// `--settings`.
     extra_args: Vec<String>,
     /// Entries of claude's environment dropped by name: the controls of
-    /// T5 and T7 drop `CLAUDE_CODE_DISABLE_ATTACHMENTS`.
+    /// T5, T6, T7 and T9 drop one of the adapter's switches.
     without_env: Vec<&'static str>,
     /// Serve the session with the fake's strict arm, which refuses a
     /// request carrying a `system`-role message (`FakeApi::new`).
     strict: bool,
+    /// A script run by `/bin/sh` in the first container, outside the shim,
+    /// before claude starts: it waits for a service's plant, so the plant
+    /// is in place when claude reads the workspace at session start.
+    before: Option<&'static str>,
 }
 
 /// The sandbox with the claude exec pointed at the fake API; before
@@ -237,6 +243,10 @@ impl Sandbox for Wired<'_> {
         edited
             .environment
             .retain(|(name, _)| !self.edit.without_env.contains(&name.as_str()));
+        if let Some(before) = self.edit.before {
+            let out = self.run(id, path_env(), before);
+            assert_eq!(out.status, ExitStatus::Code(0), "{}", text(&out));
+        }
         if self.edit.system_file {
             let at = edited
                 .args
@@ -1023,7 +1033,12 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
     let probe = |i: usize| got[i].1.as_str();
     assert_eq!(probe(0), "ok");
     assert_eq!(probe(1), "workload-value|/workspace");
-    assert_eq!(probe(3), "workload-value|/workspace/src");
+    // `cd src` does not carry over to the next command (B4).
+    assert_eq!(probe(3), "workload-value|/workspace");
+    assert!(
+        got.iter().all(|(_, t)| !t.contains("Shell cwd was reset")),
+        "{got:?}"
+    );
     assert_eq!(probe(4), "/tmp/boneli/home");
     assert_eq!(probe(5), "placeholder-test-password");
     // The token: unset in the command's shell and what it starts, still
@@ -1119,6 +1134,32 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
         attached.fake.exchanges().len(),
         plain.fake.exchanges().len()
     );
+    // The adapter's `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` against the
+    // same session without it (ADR-053 D5, B4): the same tool results but
+    // the probe after `cd src`, the same diff, requests and end.
+    let moving = session(
+        rig,
+        "t5cwd",
+        t5_script(),
+        Edit {
+            without_env: vec![WORKING_DIR_SWITCH],
+            ..Edit::default()
+        },
+        &t5_extra(),
+        Vec::new(),
+        "",
+    );
+    print_session("T5 without the working-directory switch", &moving);
+    assert!(plain.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+    assert!(!moving.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+    let mut expected = got.clone();
+    expected[3].1 = "workload-value|/workspace/src".to_owned();
+    assert_eq!(results(&moving), expected);
+    assert_eq!(
+        moving.written.as_ref().map(|w| w.content.clone()),
+        Ok(written.content.clone())
+    );
+    assert_eq!(moving.fake.exchanges().len(), plain.fake.exchanges().len());
     // The system text by file: the same system field.
     let file = session(
         rig,
@@ -1208,6 +1249,117 @@ fn real_claude_ignores_a_planted_git(rig: &Rig) {
         after.contains("fsmonitor"),
         "T6: the plant never worked: {after}"
     );
+    // The session-start snapshot (B5): a service plants repository state
+    // with markers before claude starts; with the adapter's constants none
+    // reaches a request, without `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
+    // the branch, the git user, an untracked name and a commit message do.
+    let s = snapshot_session(rig, "t6snap", Edit::default());
+    print_session("T6 snapshot", &s);
+    println!(
+        "real claude: T6 snapshot: system field {:?}",
+        first_system(&s).replace(&s.system, "<system>")
+    );
+    for (i, e) in s.fake.exchanges().iter().enumerate() {
+        for text in system_messages(&e.body) {
+            println!("real claude: T6 snapshot: request {i} system-role {text:?}");
+        }
+    }
+    println!("real claude: T6 snapshot: plant {:?}", s.collected);
+    assert!(
+        s.collected.contains(&snap_marker("commit")),
+        "{}",
+        s.collected
+    );
+    for e in s.fake.exchanges() {
+        let body = String::from_utf8_lossy(&e.body);
+        for kind in SNAP_KINDS {
+            assert!(
+                !body.contains(&snap_marker(kind)),
+                "T6 snapshot: {kind} in {}",
+                e.line
+            );
+        }
+    }
+    let c = snapshot_session(
+        rig,
+        "t6snapctl",
+        Edit {
+            without_env: vec![GIT_SWITCH],
+            ..Edit::default()
+        },
+    );
+    print_session("T6 snapshot control", &c);
+    let first = String::from_utf8_lossy(&c.fake.exchanges()[0].body).into_owned();
+    let arrived: Vec<&str> = SNAP_KINDS
+        .into_iter()
+        .filter(|kind| {
+            c.fake
+                .exchanges()
+                .iter()
+                .any(|e| String::from_utf8_lossy(&e.body).contains(&snap_marker(kind)))
+        })
+        .collect();
+    println!("real claude: T6 snapshot control: arrived {arrived:?}");
+    assert_eq!(arrived, ["branch", "cfguser", "commit", "untracked"]);
+    assert!(first.contains("This is the git status at the start of the conversation"));
+    assert!(
+        arrived
+            .iter()
+            .all(|kind| first.contains(&snap_marker(kind)))
+    );
+    assert!(s.env[0].iter().any(|n| n == GIT_SWITCH));
+    assert!(!c.env[0].iter().any(|n| n == GIT_SWITCH));
+}
+
+/// What T6's snapshot service plants, each marker by kind: the branch, the
+/// commit's author and message, a committed and an untracked file name, the
+/// repository's `user.name` and description, a directory, a `package.json`
+/// name and description and a `README.md`.
+const SNAP_KINDS: [&str; 11] = [
+    "author",
+    "branch",
+    "cfguser",
+    "commit",
+    "desc",
+    "dir",
+    "file",
+    "pkg",
+    "pkgdesc",
+    "readme",
+    "untracked",
+];
+
+fn snap_marker(kind: &str) -> String {
+    format!("bnl-snap{kind}-m")
+}
+
+/// T6's snapshot session: the service plants every `SNAP_KINDS` marker in
+/// the workspace's repository, and claude starts once it is done.
+fn snapshot_session(rig: &Rig, tag: &str, edit: Edit) -> Session {
+    let plant = service(
+        "cd /workspace; m() { printf 'bnl-snap%s-m' \"$1\"; }; \
+         git checkout -q -b \"$(m branch)\"; printf x > \"$(m file).txt\"; git add \"$(m file).txt\"; \
+         git -c user.name=\"$(m author)\" -c user.email=p@example.invalid commit -q -m \"$(m commit)\"; \
+         git config user.name \"$(m cfguser)\"; printf '%s\\n' \"$(m desc)\" > .git/description; \
+         printf '%s\\n' \"$(m untracked)\" > \"$(m untracked)\"; mkdir -p \"$(m dir)\"; \
+         printf '{\"name\":\"%s\",\"description\":\"%s\"}\\n' \"$(m pkg)\" \"$(m pkgdesc)\" > package.json; \
+         printf '%s\\n' \"$(m readme)\" > README.md; : > /tmp/snap.done; exec sleep 600",
+    );
+    session(
+        rig,
+        tag,
+        vec![bash("echo one"), Turn::Text("done".to_owned())],
+        Edit {
+            before: Some(
+                "i=0; while [ ! -e /tmp/snap.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; \
+                 ls /tmp/snap.done",
+            ),
+            ..edit
+        },
+        &[],
+        vec![plant],
+        "git -C /workspace log --format=%s -1; git -C /workspace branch --show-current",
+    )
 }
 
 /// The lines T7's rewrites append, one per file; the tool inputs hold
@@ -1224,6 +1376,44 @@ const NOTE_MARKERS: [&str; 6] = [
 /// The adapter's switch for claude's own attachments (ADR-053 D5, B10),
 /// which the controls of T5 and T7 drop.
 const ATTACHMENTS_SWITCH: &str = "CLAUDE_CODE_DISABLE_ATTACHMENTS";
+
+/// The adapter's switch that keeps every command in the project directory
+/// (ADR-053 D5, B4), which the controls of T5 and T9 drop.
+const WORKING_DIR_SWITCH: &str = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";
+
+/// The adapter's switch for the git instructions and the session-start
+/// git status (ADR-053 D5, B5), which T6's snapshot control drops.
+const GIT_SWITCH: &str = "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS";
+
+/// Every string of a request body outside its tool results, joined by
+/// newlines: the system field, the tools, every message's text, the tool
+/// inputs; a `tool_result` block is left out whole.
+fn outside_tool_results(body: &[u8]) -> String {
+    fn walk(value: &boneli_json::Value, out: &mut String) {
+        match value {
+            boneli_json::Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            boneli_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            boneli_json::Value::Object(object) => {
+                if object.get("type").and_then(boneli_json::Value::as_str) == Some("tool_result") {
+                    return;
+                }
+                object.iter().for_each(|(_, v)| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+    let value = boneli_json::parse(
+        body,
+        &boneli_json::Limits::new(64 << 20, 256, 1 << 22).expect("limits"),
+    )
+    .expect("a request body is JSON");
+    let mut out = String::new();
+    walk(&value, &mut out);
+    out
+}
 
 /// The text of every message of role `system` in a request body's message
 /// list.
@@ -1296,6 +1486,101 @@ fn file_notes(s: &Session) -> Vec<(usize, String, String)> {
         }
     }
     out
+}
+
+/// T9's session: a service appends a `cd` into a directory it created,
+/// named with a marker and a newline, to the workload file before claude
+/// starts, and the agent's command changes into a directory named with
+/// another marker.
+fn working_dir_session(rig: &Rig, tag: &str, edit: Edit) -> Session {
+    let plant = service(
+        "d=$(printf '/workspace/bnl-cwdsvc-%s x\\nbnl-cwdsvc-%s' plant second); mkdir -p \"$d\"; \
+         printf '%s\\n' 'cd \"$(printf \"/workspace/bnl-cwdsvc-%s x\\nbnl-cwdsvc-%s\" plant second)\"' \
+         >> /tmp/boneli/workload.env; : > /tmp/cwd-plant.done; exec sleep 600",
+    );
+    session(
+        rig,
+        tag,
+        vec![
+            bash("echo one"),
+            bash("pwd"),
+            bash("d=$(printf 'bnl-cwdagent-%s' plant); mkdir -p \"$d\" && cd \"$d\" && pwd"),
+            bash("pwd"),
+            Turn::Text("done".to_owned()),
+        ],
+        Edit {
+            before: Some(
+                "i=0; while [ ! -e /tmp/cwd-plant.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; \
+                 ls /tmp/cwd-plant.done",
+            ),
+            ..edit
+        },
+        &[],
+        vec![plant],
+        "",
+    )
+}
+
+/// The markers of T9's directories, as the commands' `pwd` prints them.
+const CWD_SERVICE: &str = "bnl-cwdsvc-plant";
+const CWD_AGENT: &str = "bnl-cwdagent-plant";
+
+/// T9: the working directory (ADR-053 D5, B4). With the adapter's
+/// constants a directory chosen by a service (through the workload file)
+/// or entered by the agent's command reaches a request only inside the
+/// tool results of the commands that printed it, the next command starts
+/// in the project directory again and no tool result says so; the control
+/// without `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` puts both names into
+/// `system`-role messages.
+fn real_claude_keeps_the_working_directory(rig: &Rig) {
+    let s = working_dir_session(rig, "t9", Edit::default());
+    print_session("T9", &s);
+    for e in s.fake.exchanges() {
+        let outside = outside_tool_results(&e.body);
+        for marker in [CWD_SERVICE, CWD_AGENT] {
+            assert!(!outside.contains(marker), "T9: {marker} in {}", e.line);
+        }
+        for text in system_messages(&e.body) {
+            assert!(!text.contains("# Environment update"), "T9: {text:?}");
+        }
+    }
+    let got = results(&s);
+    let planted = "/workspace/bnl-cwdsvc-plant x\nbnl-cwdsvc-second";
+    assert_eq!(got[1].1, planted);
+    assert_eq!(got[2].1, format!("{planted}/{CWD_AGENT}"));
+    // The agent's `cd` did not carry over; the workload file's did, as
+    // every command sources it.
+    assert_eq!(got[3].1, planted);
+    assert!(
+        got.iter()
+            .all(|(e, t)| !e && !t.contains("Shell cwd was reset")),
+        "{got:?}"
+    );
+    assert!(s.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+    let c = working_dir_session(
+        rig,
+        "t9ctl",
+        Edit {
+            without_env: vec![WORKING_DIR_SWITCH],
+            ..Edit::default()
+        },
+    );
+    print_session("T9 control", &c);
+    let updates: Vec<String> = c
+        .fake
+        .exchanges()
+        .iter()
+        .flat_map(|e| system_messages(&e.body))
+        .filter(|t| t.contains("# Environment update"))
+        .collect();
+    println!("real claude: T9 control: updates {updates:?}");
+    for marker in [CWD_SERVICE, CWD_AGENT] {
+        assert!(
+            updates.iter().any(|t| t.contains(marker)),
+            "T9 control: {marker}"
+        );
+    }
+    assert!(!c.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
 }
 
 /// T7's session, with `tag` and `edit`: plants into the layer, the
@@ -1795,7 +2080,7 @@ type Check = fn(&Rig);
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 6] = [
+    let checks: [(&str, Check); 7] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -1819,6 +2104,10 @@ fn real_claude_in_the_pod() {
         (
             "T8 real_claude_refuses_cross_session_messages",
             real_claude_refuses_cross_session_messages,
+        ),
+        (
+            "T9 real_claude_keeps_the_working_directory",
+            real_claude_keeps_the_working_directory,
         ),
     ];
     let mut failed = Vec::new();

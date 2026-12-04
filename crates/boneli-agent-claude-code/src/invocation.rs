@@ -1004,6 +1004,11 @@ fn fixed_environment(proxy_port: u16) -> Vec<(String, String)> {
         // model wrote or edited, as the workload left them, into a
         // system-role message of every later request.
         ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+        // D5 (B4): every command starts in the project directory and claude
+        // puts the shell back there after it, without a word; otherwise a
+        // changed directory, whose name the workload can choose, went into
+        // a system-role message of every later request.
+        ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1"),
         // D3: no CLAUDE_CODE_SUBPROCESS_ENV_SCRUB. The pinned build refuses
         // to start with it unless bubblewrap is installed, and bubblewrap
         // would need the namespaces the sandbox refuses (T5).
@@ -2321,10 +2326,11 @@ pub(crate) mod tests {
         // `--safe-mode` sets CLAUDE_CODE_SAFE_MODE=1 in claude's own
         // environment, which its commands inherit.
         let with_safe_mode = owned + workload_entry_cost("CLAUDE_CODE_SAFE_MODE", "1");
-        // 946 and 978 with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (43 bytes),
+        // 997 and 1,029 with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (43 bytes),
         // which the pinned build does not start with (D3, T5);
-        // CLAUDE_CODE_DISABLE_ATTACHMENTS=1 (D5, B10) is 42.
-        assert_eq!((owned, with_safe_mode), (903, 935));
+        // CLAUDE_CODE_DISABLE_ATTACHMENTS=1 (D5, B10) is 42 and
+        // CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1 (D5, B4) 51.
+        assert_eq!((owned, with_safe_mode), (954, 986));
         assert!(with_safe_mode < 2_048);
     }
 
@@ -2665,6 +2671,7 @@ pub(crate) mod tests {
                 "CLAUDE_CODE_DISABLE_WORKFLOWS",
                 "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
                 "CLAUDE_CODE_DISABLE_ATTACHMENTS",
+                "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
             ] {
                 assert_eq!(variable(&command, name), Some("1"), "{name}");
             }
