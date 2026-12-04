@@ -382,6 +382,7 @@ fn node_fixture_end_to_end() {
                 allow_supplementary_groups: true,
                 allow_binfmt_interpreters: true,
                 allow_ext4_fast_commit: false,
+                allow_yama_ptrace_scope: true,
             },
             shim: Some(shim),
         })

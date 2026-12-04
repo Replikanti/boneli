@@ -449,8 +449,8 @@ The PR's runs show all of the following:
    19, every `agent::` test included. `postgres_data_registered_dump_at_size`
    failed there twice on its wall bounds. The first run passed
    `transfer_ms` (360 s) after chunk 5,014 of 10,924; the rerun timed out
-   at the restore's 60 s. In the rerun the fixture's own `pg_dump` on the
-   host, outside any pod, took 273 s. `heavy.slice`, which the host's
+   at the restore's 60 s. In the rerun the fixture's own `pg_dump`, run
+   in its `big-make` pod before the transfer, took 273 s. `heavy.slice`, which the host's
    heavy runs share, had reached its 12 GB memory peak, and other flows'
    builds were running in it. In the review's QA run it was throttled in
    365k of 565k periods. Those bounds are a follow-up of their own, not
