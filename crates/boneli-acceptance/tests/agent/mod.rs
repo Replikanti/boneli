@@ -927,6 +927,7 @@ fn claude_environment_names_in_the_pod() {
         "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
         "CLAUDE_CODE_DISABLE_ATTACHMENTS",
         "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+        "DISABLE_COMPACT",
         "CLAUDE_ENV_FILE",
         "CLAUDE_CODE_SHELL",
     ]

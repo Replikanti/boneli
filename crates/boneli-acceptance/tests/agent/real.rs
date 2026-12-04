@@ -1,10 +1,10 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
-//! T5 to T9).
+//! T5 to T10).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T9 are checks of one test,
+//! binary layer once: T1, T2 and T5 to T10 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around
@@ -22,11 +22,12 @@
 //!
 //! The claude exec is edited by [`Wired`] only: `ANTHROPIC_BASE_URL` on the
 //! shim's loopback port (configuration refuses `ANTHROPIC_` names by
-//! design), `--debug-file`, and, in the controls of T5 to T9, the one
+//! design), `--debug-file`, and, in the controls of T5 to T10, the one
 //! difference each states (`--safe-mode` or one of the adapter's switches
 //! dropped, flag settings added). Where a plant must be in place when
-//! claude starts, the edit waits for the service first. T7 and T8 also run
-//! on the fake's strict arm, which refuses a `system`-role message.
+//! claude starts, the edit waits for the service first. T7, T8 and T9 also
+//! run on the fake's strict arm, which refuses a `system`-role message.
+//! T10's fake refuses a prompt as over the window, as the API does.
 //! Playbook texts, fixtures and markers here are placeholders written for
 //! these tests.
 
@@ -35,7 +36,7 @@ use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::{
     CONFIG_DIR, ClaudeCodeAgent, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
-    HOME_DIR, Pin, Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree,
+    HOME_DIR, JobRecord, Pin, Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree,
 };
 use boneli_app::{
     Agent, Command, ExecResult, ExitStatus, FixRequest, LayerRef, Limits, RelativePath, Sandbox,
@@ -114,7 +115,7 @@ struct Edit {
     /// `--settings`.
     extra_args: Vec<String>,
     /// Entries of claude's environment dropped by name: the controls of
-    /// T5, T6, T7 and T9 drop one of the adapter's switches.
+    /// T5, T6, T7, T9 and T10 drop one of the adapter's switches.
     without_env: Vec<&'static str>,
     /// Serve the session with the fake's strict arm, which refuses a
     /// request carrying a `system`-role message (`FakeApi::new`).
@@ -359,6 +360,8 @@ struct Session {
     system: String,
     /// The SHA-256 (hex) of `Bearer <the synthetic token>`.
     bearer: String,
+    /// The job's record, if the claude exec ran.
+    record: Option<JobRecord>,
 }
 
 /// Runs `write_fix` with the claude exec edited by `edit` against a fake
@@ -399,9 +402,9 @@ fn session(
             analysis: b"A placeholder analysis.".to_vec(),
         })
         .map_err(|f| f.detail().to_owned());
-    let transcript = agent
-        .records()
-        .first()
+    let record = agent.records().first().cloned();
+    let transcript = record
+        .as_ref()
         .and_then(|r| r.transcript.as_ref().map(|_| rig.transcript(r)))
         .unwrap_or_default();
     Session {
@@ -415,6 +418,7 @@ fn session(
         runs: take(&wired.claude_runs),
         system,
         bearer: hex(&sha256(format!("Bearer {}", rig.token()).as_bytes())),
+        record,
     }
 }
 
@@ -451,7 +455,10 @@ fn evidence(what: &str, s: &Session) {
         if (e.line.starts_with("POST /v1/messages?") || e.line.starts_with("POST /v1/messages "))
             && e.status == 200
         {
-            assert!(e.turn.is_some(), "{what}: a request outside the main loop");
+            assert!(
+                e.turn.is_some() || e.summary,
+                "{what}: a request outside the main loop"
+            );
         }
     }
     // The system text reaches the fake in request bodies only: no stored
@@ -1210,6 +1217,9 @@ fn real_claude_runs_on_a_read_only_layer(rig: &Rig) {
 /// T6: a `.git` a service plants in the workspace, with `core.fsmonitor`
 /// naming a script that leaves a marker; claude's own runs never start it.
 /// The collect script then runs `git status` itself, which does.
+/// Then the session-start snapshot (B5) with and without the git switch,
+/// and a linked worktree whose repository lies in a directory named with
+/// a marker: claude adds only its fixed worktree sentences.
 fn real_claude_ignores_a_planted_git(rig: &Rig) {
     let plant = "printf '#!/bin/sh\\nmkdir -p /tmp/plant-seen; : > /tmp/plant-seen/fsmonitor\\n' \
                  > /tmp/fsmonitor.sh; chmod 755 /tmp/fsmonitor.sh; \
@@ -1309,6 +1319,58 @@ fn real_claude_ignores_a_planted_git(rig: &Rig) {
     );
     assert!(s.env[0].iter().any(|n| n == GIT_SWITCH));
     assert!(!c.env[0].iter().any(|n| n == GIT_SWITCH));
+    // The worktree line (D5, inventory items 6 and 7): a service turns
+    // the workspace into a linked worktree of a repository it moves to a
+    // directory named with a marker. claude's environment message then
+    // carries its fixed worktree sentences; the marker reaches no request.
+    let plant = service(
+        "cd /workspace; r=/tmp/$(printf 'bnl-wt%s-m' common); t=/tmp/$(printf 'bnl-wt%s-m' tree); \
+         mkdir -p \"$r\" && mv .git \"$r/.git\" \
+         && git --git-dir=\"$r/.git\" worktree add -q --no-checkout \"$t\" HEAD && cp \"$t/.git\" .git \
+         && printf '/workspace/.git\\n' > \"$(git -C \"$t\" rev-parse --absolute-git-dir)/gitdir\"; \
+         : > /tmp/wt.done; exec sleep 600",
+    );
+    let w = session(
+        rig,
+        "t6wt",
+        vec![bash("echo one"), Turn::Text("done".to_owned())],
+        Edit {
+            before: Some(
+                "i=0; while [ ! -e /tmp/wt.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; \
+                 ls /tmp/wt.done",
+            ),
+            ..Edit::default()
+        },
+        &[],
+        vec![plant],
+        "cd /workspace && git rev-parse --git-dir --git-common-dir",
+    );
+    print_session("T6 worktree", &w);
+    println!("real claude: T6 worktree: plant {:?}", w.collected);
+    // The workspace's git dir lies inside the moved repository's and is
+    // not it: a linked worktree.
+    let dirs: Vec<&str> = w.collected.lines().collect();
+    assert!(
+        dirs.len() == 2
+            && dirs[1] == "/tmp/bnl-wtcommon-m/.git"
+            && dirs[0].starts_with("/tmp/bnl-wtcommon-m/.git/")
+            && dirs[0].ends_with("/bnl-wttree-m"),
+        "T6 worktree: the plant never worked: {}",
+        w.collected
+    );
+    for e in w.fake.exchanges() {
+        let body = String::from_utf8_lossy(&e.body);
+        assert!(
+            !body.contains("bnl-wt"),
+            "T6 worktree: a marker in {}",
+            e.line
+        );
+    }
+    let env = system_messages(&w.fake.exchanges()[0].body).join("\n");
+    assert!(
+        env.contains("This is a git worktree \u{2014} an isolated copy of the repository."),
+        "T6 worktree: {env:?}"
+    );
 }
 
 /// What T6's snapshot service plants, each marker by kind: the branch, the
@@ -1412,6 +1474,39 @@ fn outside_tool_results(body: &[u8]) -> String {
     .expect("a request body is JSON");
     let mut out = String::new();
     walk(&value, &mut out);
+    out
+}
+
+/// Every string of a request body, as [`outside_tool_results`], except
+/// the `tool_result` blocks whose whole text is one of `printed`, the
+/// outputs of the session's commands: a block claude added anything to
+/// is kept.
+fn outside_printed_results(body: &[u8], printed: &[String]) -> String {
+    fn walk(value: &boneli_json::Value, printed: &[String], out: &mut String) {
+        match value {
+            boneli_json::Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            boneli_json::Value::Array(items) => items.iter().for_each(|v| walk(v, printed, out)),
+            boneli_json::Value::Object(object) => {
+                if object.get("type").and_then(boneli_json::Value::as_str) == Some("tool_result")
+                    && printed.contains(&text_of(object.get("content")))
+                {
+                    return;
+                }
+                object.iter().for_each(|(_, v)| walk(v, printed, out));
+            }
+            _ => {}
+        }
+    }
+    let value = boneli_json::parse(
+        body,
+        &boneli_json::Limits::new(64 << 20, 256, 1 << 22).expect("limits"),
+    )
+    .expect("a request body is JSON");
+    let mut out = String::new();
+    walk(&value, printed, &mut out);
     out
 }
 
@@ -1529,34 +1624,57 @@ const CWD_AGENT: &str = "bnl-cwdagent-plant";
 /// constants a directory chosen by a service (through the workload file)
 /// or entered by the agent's command reaches a request only inside the
 /// tool results of the commands that printed it, the next command starts
-/// in the project directory again and no tool result says so; the control
-/// without `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` puts both names into
+/// in the project directory again and no tool result says so, on the
+/// default fake and on the strict one; the control without
+/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` puts both names into
 /// `system`-role messages.
 fn real_claude_keeps_the_working_directory(rig: &Rig) {
-    let s = working_dir_session(rig, "t9", Edit::default());
-    print_session("T9", &s);
-    for e in s.fake.exchanges() {
-        let outside = outside_tool_results(&e.body);
-        for marker in [CWD_SERVICE, CWD_AGENT] {
-            assert!(!outside.contains(marker), "T9: {marker} in {}", e.line);
-        }
-        for text in system_messages(&e.body) {
-            assert!(!text.contains("# Environment update"), "T9: {text:?}");
-        }
-    }
-    let got = results(&s);
     let planted = "/workspace/bnl-cwdsvc-plant x\nbnl-cwdsvc-second";
-    assert_eq!(got[1].1, planted);
-    assert_eq!(got[2].1, format!("{planted}/{CWD_AGENT}"));
-    // The agent's `cd` did not carry over; the workload file's did, as
-    // every command sources it.
-    assert_eq!(got[3].1, planted);
-    assert!(
-        got.iter()
-            .all(|(e, t)| !e && !t.contains("Shell cwd was reset")),
-        "{got:?}"
-    );
-    assert!(s.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+    let printed = [
+        "one".to_owned(),
+        planted.to_owned(),
+        format!("{planted}/{CWD_AGENT}"),
+        planted.to_owned(),
+    ];
+    // The adapter's constants, on the default fake and on the strict one,
+    // where claude moves what it would send as a system-role message into
+    // a user message: a directory name reaches a request only as the
+    // whole output of the command that printed it, and no environment
+    // update reaches one in any role.
+    for (what, strict) in [("T9", false), ("T9 strict", true)] {
+        let s = working_dir_session(
+            rig,
+            if strict { "t9strict" } else { "t9" },
+            Edit {
+                strict,
+                ..Edit::default()
+            },
+        );
+        print_session(what, &s);
+        let statuses: Vec<u16> = s.fake.exchanges().iter().map(|e| e.status).collect();
+        println!("real claude: {what}: statuses {statuses:?}");
+        // The strict fake refused the first request, which carried the
+        // environment message in that role, and claude fell back.
+        assert_eq!(statuses.first() == Some(&400), strict, "{what}");
+        for e in s.fake.exchanges() {
+            let rest = outside_printed_results(&e.body, &printed);
+            for marker in [CWD_SERVICE, CWD_AGENT, "# Environment update"] {
+                assert!(!rest.contains(marker), "{what}: {marker} in {}", e.line);
+            }
+        }
+        let got = results(&s);
+        assert_eq!(got[1].1, printed[1], "{what}");
+        assert_eq!(got[2].1, printed[2], "{what}");
+        // The agent's `cd` did not carry over; the workload file's did, as
+        // every command sources it.
+        assert_eq!(got[3].1, printed[3], "{what}");
+        assert!(
+            got.iter()
+                .all(|(e, t)| !e && !t.contains("Shell cwd was reset")),
+            "{what}: {got:?}"
+        );
+        assert!(s.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+    }
     let c = working_dir_session(
         rig,
         "t9ctl",
@@ -1581,6 +1699,177 @@ fn real_claude_keeps_the_working_directory(rig: &Rig) {
         );
     }
     assert!(!c.env[0].iter().any(|n| n == WORKING_DIR_SWITCH));
+}
+
+/// The adapter's switch that turns claude's compaction off (D5).
+const COMPACT_SWITCH: &str = "DISABLE_COMPACT";
+
+/// T10's rewrite from a service, after the session read, edited and
+/// wrote its files: a line appended to each, every marker joined at run
+/// time (`bnl-cmp-` and the file's name).
+const COMPACT_SERVICE: &str = "i=0; while [ ! -e /tmp/cmp-go ] && [ $i -lt 6000 ]; do sleep 0.1; i=$((i + 1)); done; \
+     printf 'bnl-cmp-%s\\n' app >> /workspace/src/app.js; \
+     printf 'bnl-cmp-%s\\n' notes >> /workspace/notes.txt; \
+     printf 'bnl-cmp-%s\\n' own >> /workspace/own-edit.txt; \
+     printf 'bnl-cmp-%s\\n' request >> /tmp/boneli/request.json; \
+     : > /tmp/cmp-done; exec sleep 600";
+
+/// The markers of [`COMPACT_SERVICE`], as the files hold them.
+const COMPACT_MARKERS: [&str; 4] = [
+    "bnl-cmp-app",
+    "bnl-cmp-notes",
+    "bnl-cmp-own",
+    "bnl-cmp-request",
+];
+
+/// T10's session: the model reads, edits and writes files, a service
+/// rewrites them, and the API then refuses the next prompt as over the
+/// window, which is what drives claude into compaction.
+fn compact_session(rig: &Rig, tag: &str, edit: Edit) -> Session {
+    session(
+        rig,
+        tag,
+        vec![
+            read("/workspace/src/app.js"),
+            Turn::Tool(
+                "Edit",
+                input(&[
+                    ("file_path", "/workspace/src/app.js"),
+                    ("old_string", "2"),
+                    ("new_string", "3"),
+                ]),
+            ),
+            read("/workspace/notes.txt"),
+            read(REQUEST_FILE),
+            Turn::Tool(
+                "Write",
+                input(&[
+                    ("file_path", "/workspace/own-edit.txt"),
+                    ("content", "written by the model\n"),
+                ]),
+            ),
+            bash(
+                ": > /tmp/cmp-go; i=0; while [ ! -e /tmp/cmp-done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; \
+                 ls /tmp/cmp-done",
+            ),
+            Turn::TooLong,
+        ],
+        edit,
+        &[],
+        vec![service(COMPACT_SERVICE)],
+        "",
+    )
+}
+
+/// The opening of claude's compaction instruction in a summary request,
+/// of the message that carries the summary, and of the re-read framing.
+const SUMMARY_TEXT: &str = "Your task is to create a detailed summary of";
+const CONTINUED: &str = "This session is being continued from a previous conversation";
+const REREAD: &str = "Called the Read tool with the following input";
+
+/// T10: compaction (ADR-053 D5, B11). The session reads, edits and writes
+/// files, a service appends a marker line to each, and the fake refuses
+/// the next prompt as over the window. With the adapter's constants the
+/// refusal ends the session as a failed job, charged its reported cost:
+/// no summary request, no request after it, no marker in any request.
+/// The control without `DISABLE_COMPACT` compacts, and claude's re-read
+/// puts the written and the edited file, with the service's line, into a
+/// user message outside any tool result.
+fn real_claude_does_not_compact(rig: &Rig) {
+    let s = compact_session(rig, "t10", Edit::default());
+    print_session("T10", &s);
+    let statuses: Vec<u16> = s.fake.exchanges().iter().map(|e| e.status).collect();
+    println!("real claude: T10: statuses {statuses:?}");
+    assert_eq!(statuses.len(), 7, "T10: a request after the refusal");
+    assert_eq!(statuses.last(), Some(&400), "T10");
+    for e in s.fake.exchanges() {
+        let body = String::from_utf8_lossy(&e.body);
+        assert!(!e.summary, "T10: a summary request");
+        for text in COMPACT_MARKERS
+            .into_iter()
+            .chain([SUMMARY_TEXT, CONTINUED, REREAD])
+        {
+            assert!(!body.contains(text), "T10: {text} in {}", e.line);
+        }
+    }
+    let record = s.record.as_ref().expect("T10: a record");
+    println!(
+        "real claude: T10: {} charged {} µUSD (known {}), subtype {:?}",
+        record.status, record.charged_micro_usd, record.cost_known, record.subtype
+    );
+    assert_eq!(s.runs.len(), 1);
+    assert_eq!(s.runs[0].status, ExitStatus::Code(1), "T10");
+    assert!(
+        s.transcript
+            .contains(r#""terminal_reason":"prompt_too_long""#)
+    );
+    assert!(
+        s.written
+            .as_ref()
+            .is_err_and(|d| d.starts_with("exit status 1;")),
+        "T10: {:?}",
+        s.written.as_ref().map(|w| w.cost_micro_usd)
+    );
+    assert!(record.cost_known && record.charged_micro_usd > 0, "T10");
+    assert!(s.env[0].iter().any(|n| n == COMPACT_SWITCH));
+    let c = compact_session(
+        rig,
+        "t10ctl",
+        Edit {
+            without_env: vec![COMPACT_SWITCH],
+            ..Edit::default()
+        },
+    );
+    print_session("T10 control", &c);
+    let exchanges = c.fake.exchanges();
+    let statuses: Vec<(u16, bool)> = exchanges.iter().map(|e| (e.status, e.summary)).collect();
+    println!("real claude: T10 control: (status, summary) {statuses:?}");
+    let refused = statuses
+        .iter()
+        .position(|(status, _)| *status == 400)
+        .expect("T10 control: the refusal");
+    assert!(
+        statuses
+            .get(refused + 1)
+            .is_some_and(|(_, summary)| *summary),
+        "T10 control: no summary request after the refusal"
+    );
+    assert!(String::from_utf8_lossy(&exchanges[refused + 1].body).contains(SUMMARY_TEXT));
+    let after = &exchanges[refused + 2];
+    let body = String::from_utf8_lossy(&after.body);
+    assert!(body.contains(CONTINUED), "T10 control");
+    let outside = outside_tool_results(&after.body);
+    let arrived: Vec<&str> = COMPACT_MARKERS
+        .into_iter()
+        .filter(|m| outside.contains(m))
+        .collect();
+    println!("real claude: T10 control: outside tool results after the summary {arrived:?}");
+    // The written and the edited file; the two read-only files' reads
+    // were among the kept rounds, so claude did not read them again.
+    assert_eq!(arrived, ["bnl-cmp-app", "bnl-cmp-own"]);
+    for (file, marker) in [
+        ("own-edit.txt", "bnl-cmp-own"),
+        ("src/app.js", "bnl-cmp-app"),
+    ] {
+        let framed = format!(
+            "<system-reminder>\n{REREAD}: {{\"file_path\":\"/workspace/{file}\"}}\n</system-reminder>"
+        );
+        assert!(outside.contains(&framed), "T10 control: {file}");
+        let result = outside
+            .split("Result of calling the Read tool:\n")
+            .any(|r| {
+                r.split("</system-reminder>")
+                    .next()
+                    .is_some_and(|r| r.contains(marker))
+            });
+        assert!(result, "T10 control: {marker}");
+    }
+    assert!(
+        c.written.is_ok(),
+        "T10 control: {:?}",
+        c.written.as_ref().err()
+    );
+    assert!(!c.env[0].iter().any(|n| n == COMPACT_SWITCH));
 }
 
 /// T7's session, with `tag` and `edit`: plants into the layer, the
@@ -2080,7 +2369,7 @@ type Check = fn(&Rig);
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 7] = [
+    let checks: [(&str, Check); 8] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -2108,6 +2397,10 @@ fn real_claude_in_the_pod() {
         (
             "T9 real_claude_keeps_the_working_directory",
             real_claude_keeps_the_working_directory,
+        ),
+        (
+            "T10 real_claude_does_not_compact",
+            real_claude_does_not_compact,
         ),
     ];
     let mut failed = Vec::new();

@@ -405,13 +405,14 @@ unset CLAUDE_CODE_OAUTH_TOKEN
   `--no-session-persistence`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and, from part 3,
   `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING=1`. The owned environment, `PATH` and the
-  token aside, is 954 bytes, 986 with the `CLAUDE_CODE_SAFE_MODE=1` that
+  token aside, is 980 bytes, 1,012 with the `CLAUDE_CODE_SAFE_MODE=1` that
   `--safe-mode` sets in claude's environment: each entry counted as
   `NAME=value`, its NUL and an 8-byte pointer, at proxy port 65,535 and
-  with the layer paths (`owned_environment_fits_the_reserve`). The five
-  names part 3 adds and the longer paths cost 289 bytes
-  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them and
-  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, B4, 51), the scrub
+  with the layer paths (`owned_environment_fits_the_reserve`). The six
+  names part 3 adds and the longer paths cost 315 bytes
+  (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, B10, is 42 of them,
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, B4, 51 and
+  `DISABLE_COMPACT=1`, B11, 26), the scrub
   it drops 43 (D3); the total stays under the 2,048 reserve "The total"
   counts.
 - **Permissions:** `--permission-mode dontAsk` with `--tools` and
@@ -610,8 +611,9 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `real_claude_ignores_a_planted_git`, T7
     `real_claude_ignores_planted_user_sources`, T8
     `real_claude_refuses_cross_session_messages`, T9
-    `real_claude_keeps_the_working_directory` (`agent::real`; T1, T2
-    and T5 to T9 are checks of one test, `real_claude_in_the_pod`, which
+    `real_claude_keeps_the_working_directory`, T10
+    `real_claude_does_not_compact` (`agent::real`; T1, T2
+    and T5 to T10 are checks of one test, `real_claude_in_the_pod`, which
     seals the 400 MB binary once for all of them); T3, T7 try every write
     from an exec and from a service, and every layer write fails with
     `Read-only file system`.
@@ -648,6 +650,7 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
     | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
+    | B11 | compaction's re-read: after its summary claude reads again, with its own process, the newest files of its read-file state, read or written | the file's lines as the workload left them, before the model in a user message outside any tool result, framed as a Read claude called (below) | test, binary | `DISABLE_COMPACT=1` in claude's owned environment: no compaction of any kind; a session at the context window fails the job. **The operator's decision at the ship review** (below) | T10 (adapter arm, control) |
 
     **B9, the messaging socket.** What the pinned build does by default:
     at startup it listens on a Unix socket `/tmp/cc-socks/<pid>.sock` in a
@@ -816,8 +819,71 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     command that needs another directory changes into it itself
     (`cd src && npm test`) or uses paths. **What remains:** per pin;
     T9's adapter arm fails if a pin stops honouring the switch or reports
-    the directory anywhere outside a tool result, and the control fails
-    if the plant stops reaching the update.
+    the directory anywhere outside a tool result, on the default fake
+    and on the strict one (below), and the control fails if the plant
+    stops reaching the update. The adapter arm's search covers every
+    string of every body except a tool result whose whole text is the
+    output a command printed, so a name claude adds to a tool result, as
+    it does with a system-role message on a server that refuses the
+    role, is found: the strict arm is refused once at its first request
+    (the environment message) and passes the same checks.
+
+    **B11, compaction.** **Default behaviour** (T10's control, the
+    session without the switch): the model reads `src/app.js`, edits it,
+    reads `notes.txt` and the request file, writes `own-edit.txt`; a
+    service then appends a line with its own marker to each of the four;
+    the fake answers the next request with the refusal the binary
+    matches, HTTP 400 `invalid_request_error` "prompt is too long:
+    250000 tokens > 200000 maximum". claude sends one summary request:
+    the same system field and tools, the opening rounds (the task, the
+    environment message, the read and the edit of `src/app.js`) and its
+    summary instruction ("Your task is to create a detailed summary of
+    the conversation so far", tools forbidden) appended to the last user
+    message. Then it sends the turn again with a new message list: a user
+    message "This session is being continued from a previous
+    conversation that ran out of context", with the tools used and the
+    summary text; a `system`-role date line; the later rounds verbatim;
+    and, appended to the last user message as text blocks, not as a
+    `tool_result`, two re-reads, each as `<system-reminder>Called the Read
+    tool with the following input: {"file_path":…}</system-reminder>`
+    and `<system-reminder>Result of calling the Read tool:` with the
+    file's numbered lines: `own-edit.txt`, which the model wrote, and
+    `src/app.js`, which it read and edited, each with the service's
+    line. The two files whose reads were among the kept rounds were not
+    re-read. Last comes the environment message again, in role `system`.
+    In the binary: up to the five newest entries of claude's read-file
+    state, read or written, at most 5,000 tokens each and 50,000
+    together, less those whose read is still in the kept messages; the
+    step builds the attachments of every compaction path (automatic at
+    the threshold, reactive after the refusal, partial) and has no
+    switch of its own (binary). So at any compaction the workload's
+    current text of a file the session touched reaches the model outside
+    a tool result, with claude's framing that it read it. **The switch:**
+    `DISABLE_COMPACT=1`, an owned name of claude's environment. In the
+    binary one gate reads it, and automatic, reactive, idle and
+    precomputed compaction and the manual `/compact` all check that gate;
+    no narrower switch exists, since the re-read is part of the step every
+    compaction runs (binary). Measured (T10's adapter arm): the refusal
+    ends the session; no summary request, no request after the refusal,
+    no marker in any request. **The consequence:** a session that reaches
+    the model's context window ends as a failed job. claude exits 1 with
+    a result `is_error: true`, `subtype: "success"`, `terminal_reason:
+    "prompt_too_long"`, `api_error_status: 400` and its cost; the adapter
+    fails the job ("exit status 1; transcript …: the result is success")
+    and charges the reported cost, as for any job whose result was read
+    under D9's rules and is not `error_during_execution` (D8; T10
+    measured 21 µUSD on the fake's usage). The session's work is lost,
+    and the run's retry rules decide what follows. **The operator's
+    decision at the ship review:** compaction off, as built; or
+    compaction kept and the re-read recorded as an accepted producer
+    outside tool results. Part 3b records the peak input tokens of each
+    live job against the model's window (the result's
+    `modelUsage.contextWindow`, 1,000,000 for the fake's model), so the
+    decision rests on how near real jobs come to it. **What remains:**
+    per pin; T10's adapter arm fails if a pin stops honouring the switch
+    (a summary request, a re-read, a marker anywhere), and the control
+    fails if the refusal stops driving compaction or the re-read stops
+    carrying the service's line.
 
     **The session-start snapshot (B5).** The workspace holds a `.git`
     with the base commit on `main` before any plant. T6's snapshot arms:
@@ -838,10 +904,11 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     constants; every producer, its source, whether code of the
     repository, a service before claude starts or a command during the
     run, can choose any of it, and how that is known). The model's own
-    turns are its output and are not counted; a compaction summary,
-    written by a model call over the conversation when it outgrows its
-    window, is model output of the same kind (not exercised, no model).
-    Text claude adds to a tool result (a reset sentence, a reminder) is
+    turns are its output and are not counted. Compaction is off (B11):
+    without the switch its summary is model output, but the re-read after
+    it puts the files' current text into a user message outside any tool
+    result (measured, T10's control), and the message that carries the
+    summary, a date line and the environment message come with it. Text claude adds to a tool result (a reset sentence, a reminder) is
     part of that tool result. Eight producers remain:
     1. The billing line of the system field (claude's version and entry
        point): no (test: T6's snapshot arm prints the whole field).
@@ -864,16 +931,26 @@ unset CLAUDE_CODE_OAUTH_TOKEN
        version, two fixed advisories, the model's name and the runner
        host's date. Repository code can only turn "Is a git repository"
        between `true` and `false`, by removing or creating `.git`: a
-       value, not text (test: T6, T9). The renderer has further fields
+       value, not text (test: T6, T9). And it can make claude's
+       `isWorktree` true, by turning the workspace into a linked worktree
+       of a repository elsewhere (a `.git` file naming a gitdir whose
+       back-link names the workspace): the message then carries claude's
+       two fixed worktree sentences ("This is a git worktree — an
+       isolated copy of the repository. …" and the advice on the shared
+       stash). Fixed text; the workload chooses only whether it appears,
+       and the other repository's path, named with a marker, reaches no
+       request (test: T6's worktree arm; without the back-link the
+       sentences do not appear). The renderer has further fields
        (a version-control name from claude's own detection, extra working
        directories, a scratchpad directory, notes on `gh`, zsh, a proxy
        and runner start notes); none appears in a measured request, and
        their sources are claude's detection, its flags and its own
        environment, not the workspace's text (binary).
     7. The environment update, of role `system`: the fields of 6 that
-       changed; with B4's switch the directory never does (T9, T5), and
-       the git line could only give `false (was true)`: no text (test,
-       binary).
+       changed; with B4's switch the directory never does (T9, T5), the
+       git line could only give `false (was true)` and the worktree
+       sentences could only come or go (claude's fixed "no longer a git
+       worktree" line): no text (test, binary).
     8. The attachments B10's switch keeps (binary): queued commands (the
        prompt; cross-session messages are refused, B9, T8); critical
        system reminders (claude's notes on connector downloads and
@@ -891,12 +968,13 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     skills, output styles and the repository's MCP servers (A1 to A8,
     `--setting-sources user`, T2, T7), the file-change note and the
     other attachments (B10, T7), mid-session messages through the socket
-    (B9, T8), hook output (A1: no hook in the constant file) and the
-    working directory (B4, T9). So no producer outside tool results
-    carries text the repository chooses; the git line of 6 and 7 is the
-    one value it can turn. The guarantee is per pin: each check runs
+    (B9, T8), hook output (A1: no hook in the constant file), the
+    working directory (B4, T9) and compaction with its re-read (B11,
+    T10). So no producer outside tool results
+    carries text the repository chooses; the git line and the presence of
+    the worktree sentences in 6 and 7 are the values it can turn. The guarantee is per pin: each check runs
     again on every new pin, and a producer a later pin adds is found
-    only if it carries a marker one of T2 and T5 to T9 plants.
+    only if it carries a marker one of T2 and T5 to T10 plants.
 
     **The fake and the role** (part 3's no-model checks). The fake
     Messages API answers a request with a `system`-role message like
@@ -1294,7 +1372,9 @@ paths, the channel's debug lines, the bound and the removed-file case,
 (`real_claude_ignores_planted_user_sources`: every layer plant
 `Read-only file system`, no marker in a request), T6's snapshot arms and
 T9 (`real_claude_keeps_the_working_directory`: no directory name outside
-a tool result, the control's update); the ladder's outcome is
+a tool result, on both fakes, the control's update) and T10
+(`real_claude_does_not_compact`: no compaction and no marker, the
+control's re-read); the ladder's outcome is
 recorded in D5. The live run of part 3b passes and its measurements are
 recorded here: the egress hosts next to T5's `CONNECT` hosts, the
 refusals, the largest line's value count, the scrub outcome (D3, settled
@@ -1304,5 +1384,6 @@ planted variables in a Bash command, in the working directory and after
 `cd src`, and the claude process's own names exactly the owned names,
 the token's and `PATH`) and the instruction-source plants (D5), the role
 in which claude's own messages arrive and the number of requests per
-turn against the real API (D5, "The fake and the role"), together
+turn against the real API (D5, "The fake and the role"), the peak
+input tokens of each job against the model's window (D5, B11), together
 with the prepare cost part 2 measured (D5).

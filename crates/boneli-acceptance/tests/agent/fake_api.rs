@@ -8,7 +8,10 @@
 //! `POST /v1/messages` is answered from a script, turn by turn, with the
 //! documented streaming events; a request that does not carry the test's
 //! system marker (a side request, such as a title) gets one short text
-//! turn. `POST /v1/messages/count_tokens` gets a count, every `CONNECT`
+//! turn. A scripted turn can be the API's refusal of a prompt over the
+//! window, which drives claude into compaction; a compaction's summary
+//! request, recognized by the build's own instruction, gets a summary.
+//! `POST /v1/messages/count_tokens` gets a count, every `CONNECT`
 //! `403`, everything else `404`. The strict arm answers a
 //! `POST /v1/messages` that carries a message of role `system` with
 //! `400` and the error message `capability_rejected: mid_conv_system`,
@@ -36,6 +39,11 @@ pub enum Turn {
     Tool(&'static str, Value),
     /// A text block and `end_turn`.
     Text(String),
+    /// The API's refusal of a prompt over the model's window: `400` with
+    /// the message the pinned build matches (`prompt is too long: <n>
+    /// tokens > <m> maximum`, read in the binary). Answered once; every
+    /// main-loop request after it gets a `done` text turn.
+    TooLong,
 }
 
 /// A request the fake answered.
@@ -55,6 +63,9 @@ pub struct Exchange {
     /// For `POST /v1/messages`: whether it was a main-loop turn (it held
     /// the marker), and which.
     pub turn: Option<usize>,
+    /// Whether it was a compaction's summary request (it held the pinned
+    /// build's summary instruction), answered with a summary block.
+    pub summary: bool,
 }
 
 #[derive(Default)]
@@ -62,6 +73,8 @@ struct State {
     exchanges: Vec<Exchange>,
     /// Connections that ended before a whole request was read.
     broken: Vec<String>,
+    /// Whether a [`Turn::TooLong`] was answered.
+    refused: bool,
 }
 
 /// The fake, listening on a Unix socket the pod's broker `egress` names.
@@ -330,7 +343,8 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
             .headers
             .iter()
             .any(|(n, v)| n == "connection" && v.eq_ignore_ascii_case("close"));
-        let (status, content_type, body, turn) = answer(&request, script, marker, strict);
+        let (status, content_type, body, turn, summary) =
+            answer(&request, state, script, marker, strict);
         let credential = request
             .headers
             .iter()
@@ -343,6 +357,7 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
             body: request.body,
             status,
             turn,
+            summary,
         });
         let reason = match status {
             200 => "OK",
@@ -371,19 +386,25 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
     }
 }
 
-/// The answer to one request: status, content type, body and the turn.
+/// The opening of the pinned build's instruction in a compaction's
+/// summary request (read in the binary).
+const SUMMARY_INSTRUCTION: &str = "Your task is to create a detailed summary of";
+
+/// The answer to one request: status, content type, body, the turn and
+/// whether it was a summary request.
 fn answer(
     request: &Request,
+    state: &Mutex<State>,
     script: &[Turn],
     marker: &str,
     strict: bool,
-) -> (u16, &'static str, Vec<u8>, Option<usize>) {
+) -> (u16, &'static str, Vec<u8>, Option<usize>, bool) {
     let mut parts = request.line.split(' ');
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
     if method == "CONNECT" {
-        return (403, "text/plain", Vec::new(), None);
+        return (403, "text/plain", Vec::new(), None, false);
     }
     if method == "POST" && path == "/v1/messages/count_tokens" {
         return (
@@ -391,6 +412,7 @@ fn answer(
             "application/json",
             br#"{"input_tokens":10}"#.to_vec(),
             None,
+            false,
         );
     }
     if method != "POST" || path != "/v1/messages" {
@@ -400,6 +422,7 @@ fn answer(
             br#"{"type":"error","error":{"type":"not_found_error","message":"not served by the fake"}}"#
                 .to_vec(),
             None,
+            false,
         );
     }
     let Ok(body) = boneli_json::parse(&request.body, &body_limits()) else {
@@ -408,6 +431,7 @@ fn answer(
             "application/json",
             br#"{"type":"error","error":{"type":"invalid_request_error","message":"the fake could not parse the body"}}"#.to_vec(),
             None,
+            false,
         );
     };
     let system_message = body
@@ -423,6 +447,7 @@ fn answer(
             "application/json",
             br#"{"type":"error","error":{"type":"invalid_request_error","message":"capability_rejected: mid_conv_system"}}"#.to_vec(),
             None,
+            false,
         );
     }
     let model = body
@@ -431,8 +456,15 @@ fn answer(
         .unwrap_or("claude-fake")
         .to_owned();
     let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
-    let main = String::from_utf8_lossy(&request.body).contains(marker);
-    let (turn, scripted) = if main {
+    let text = String::from_utf8_lossy(&request.body);
+    let summary = text.contains(SUMMARY_INSTRUCTION);
+    let main = !summary && text.contains(marker);
+    let (turn, scripted) = if summary {
+        (
+            None,
+            Turn::Text("<summary>A placeholder summary.</summary>".to_owned()),
+        )
+    } else if main {
         let assistants = body
             .get("messages")
             .and_then(Value::as_array)
@@ -445,6 +477,21 @@ fn answer(
             .get(assistants)
             .cloned()
             .unwrap_or_else(|| Turn::Text("done".to_owned()));
+        let mut state = lock(state);
+        let scripted = match scripted {
+            _ if state.refused => Turn::Text("done".to_owned()),
+            Turn::TooLong => {
+                state.refused = true;
+                return (
+                    400,
+                    "application/json",
+                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#.to_vec(),
+                    Some(assistants),
+                    false,
+                );
+            }
+            other => other,
+        };
         (Some(assistants), scripted)
     } else {
         (None, Turn::Text("ok".to_owned()))
@@ -456,6 +503,7 @@ fn answer(
             "text/event-stream",
             events(&id, &model, &scripted),
             turn,
+            summary,
         )
     } else {
         (
@@ -463,6 +511,7 @@ fn answer(
             "application/json",
             message(&id, &model, &scripted),
             turn,
+            summary,
         )
     }
 }
@@ -492,7 +541,7 @@ fn usage(output: u64) -> Value {
 fn stop_reason(turn: &Turn) -> &'static str {
     match turn {
         Turn::Tool(..) => "tool_use",
-        Turn::Text(_) => "end_turn",
+        Turn::Text(_) | Turn::TooLong => "end_turn",
     }
 }
 
@@ -509,6 +558,7 @@ fn block(id: &str, turn: &Turn) -> Value {
             ("type", "text".into()),
             ("text", text.as_str().into()),
         ]),
+        Turn::TooLong => unreachable!("a refusal has no block"),
     }
 }
 
@@ -573,6 +623,7 @@ fn events(id: &str, model: &str, turn: &Turn) -> Vec<u8> {
                 ("text", text.as_str().into()),
             ]),
         ),
+        Turn::TooLong => unreachable!("a refusal has no events"),
     };
     event(
         "content_block_start",

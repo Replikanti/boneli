@@ -1477,7 +1477,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   into a `system`-role message), `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
   (every Bash command starts in `/workspace`, a `cd` does not carry over;
   a changed directory, a name the workload can choose, went into a
-  `system`-role message), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
+  `system`-role message), `DISABLE_COMPACT` (no compaction: after its
+  summary claude re-read the files the session read or wrote last into a
+  user message outside any tool result; a session at the context window
+  now ends as a failed job, charged its reported cost, an operator
+  decision at the ship review), and `--safe-mode`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is dropped (the
   pinned build does not start with it without bubblewrap), and the
   constant unsets the token in each command's shell instead. The
   constant settings refuse messages from other sessions
@@ -1497,7 +1501,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   message kind sent to the messaging socket against
   a control that lets them through, directory names chosen by a service
   and by a command reaching no request outside a tool result with the
-  working-directory switch and a `system`-role update without it), the
+  working-directory switch, on the default and the strict fake, and a
+  `system`-role update without it, a linked-worktree plant adding only
+  claude's fixed worktree sentences, a session driven to the context
+  window by the API's refusal ending without compaction with the switch
+  and compacting with the files' rewritten lines re-read without it), the
   writers against planted
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.

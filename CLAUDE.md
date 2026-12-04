@@ -485,8 +485,10 @@ effect, a file the session wrote or edited and that the workload
 rewrote reaches no request (claude's file-change note is off), messages
 sent to its cross-session socket reach no request, repository state a
 service planted and directory names a service or a command chose reach
-no request outside a tool result; T7 and T8 also run on a strict arm
-of the fake that refuses `system`-role messages);
+no request outside a tool result, and a session the fake drives to the
+context window ends without compaction, so no file is re-read outside a
+tool result; T7, T8 and T9 also run on a strict arm of the fake that
+refuses `system`-role messages);
 `--skip real_claude` leaves them out of a run without the binary. It
 needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
