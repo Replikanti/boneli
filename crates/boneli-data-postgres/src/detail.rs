@@ -6,6 +6,8 @@
 //! blank. A `Command` is never formatted: it holds `PGPASSWORD`.
 
 use std::fmt::Write as _;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use boneli_app::{DataError, ExecResult, ExitStatus, Limits, SandboxError, cap_detail};
 
@@ -47,6 +49,63 @@ pub(crate) fn not_registered(name: &str) -> String {
 /// The transport passed its bound before the next exec (ADR-056, D3).
 pub(crate) fn transfer_passed(name: &str, transfer_ms: u64, done: u64, total: u64) -> String {
     format!("transfer of \"{name}\" passed transfer_ms {transfer_ms} after chunk {done} of {total}")
+}
+
+/// The reader thread gave no answer to the open, its mount check and path
+/// checks included, within the load's `transfer_ms` (ADR-059, D1).
+pub(crate) fn open_no_answer(name: &str, transfer_ms: u64) -> String {
+    format!(
+        "{}: no answer from the host within transfer_ms {transfer_ms}: a lookup or a read on \
+         the way to the dump hangs; the reader is left behind (ADR-059, D1)",
+        open_step(name)
+    )
+}
+
+/// The reader thread gave no answer to a chunk read, the last one's end
+/// check included, within what was left of `transfer_ms`.
+pub(crate) fn chunk_no_answer(step: &str, left_ms: u64, transfer_ms: u64) -> String {
+    format!(
+        "{step}: no answer from the host within the {left_ms} ms left of transfer_ms \
+         {transfer_ms}: a read of the registered dump hangs; the reader is left behind \
+         (ADR-059, D1)"
+    )
+}
+
+/// The reader thread ended without answering `step`.
+pub(crate) fn reader_vanished(step: &str) -> String {
+    format!("{step}: the reader of the registered dump ended without an answer (ADR-059, D1)")
+}
+
+/// An earlier reader of the same path was abandoned and has not ended
+/// (ADR-059, D2).
+pub(crate) fn earlier_abandoned(name: &str, path: &Path) -> String {
+    format!(
+        "{}: an earlier read of {} got no answer within transfer_ms and has not returned; \
+         loads of this file wait until it does (ADR-059, D2)",
+        open_step(name),
+        path.as_os_str().as_bytes().escape_ascii()
+    )
+}
+
+/// An earlier reader of the same path, whose load ended normally, was
+/// still closing the file at the deadline (ADR-059, D2).
+pub(crate) fn earlier_running(name: &str, path: &Path, transfer_ms: u64) -> String {
+    format!(
+        "{}: an earlier reader of {} had not ended within transfer_ms {transfer_ms}; loads of \
+         this file wait until it does (ADR-059, D2)",
+        open_step(name),
+        path.as_os_str().as_bytes().escape_ascii()
+    )
+}
+
+/// The runner's mountinfo cannot be read or parsed, which no override
+/// covers (ADR-059, D4).
+pub(crate) fn mountinfo_unjudged(name: &str, problem: &str) -> String {
+    format!(
+        "check the host for the registered dump \"{name}\": the runner's mountinfo cannot be \
+         judged: {problem}. The override allow_dump_in_argv does not cover this: without the \
+         mountinfo the mount check cannot run (ADR-059, D4)"
+    )
 }
 
 /// A transport step killed at a wall time its bound cut.

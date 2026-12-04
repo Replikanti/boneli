@@ -17,6 +17,11 @@
 //! the open file must be the inode checked, of exactly the registered
 //! size, on a file system that is not refused by its `f_type`. At most
 //! one chunk is held in memory.
+//!
+//! Every one of these steps, and every read, runs on a [`Reader`] thread,
+//! and the load waits for each answer with a deadline from the dump's
+//! `transfer_ms` (ADR-059, D1): a lookup or a read that hangs on a file
+//! system the list misses fails the load instead of blocking it.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -24,6 +29,9 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use boneli_sys::fs::{Met, Open};
 
@@ -190,6 +198,11 @@ impl<R: Read> Chunks<R> {
         Ok(Some(chunk))
     }
 
+    /// Whether every registered byte has been read.
+    pub(crate) fn is_read(&self) -> bool {
+        self.left == 0
+    }
+
     /// After the last chunk: one more read must find the end, or the file
     /// grew while it was carried.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
@@ -207,6 +220,222 @@ impl<R: Read> Chunks<R> {
                 Err(e) => return Err(format!("reading the registered dump: {e}")),
             }
         }
+    }
+}
+
+/// Whether a reader thread has ended: set by the thread's first local on
+/// its drop, after the file is closed, so `done` means the thread no
+/// longer touches the host file (ADR-059, D2). Any number of loads can
+/// wait on it.
+#[derive(Default)]
+pub(crate) struct Ended {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Ended {
+    pub(crate) fn is_done(&self) -> bool {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the thread has ended, or until `deadline` (`None`: no
+    /// bound); whether it has.
+    pub(crate) fn wait(&self, deadline: Option<Instant>) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = match deadline {
+                None => self
+                    .changed
+                    .wait(done)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    self.changed
+                        .wait_timeout(done, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        true
+    }
+}
+
+/// Sets [`Ended`] when it drops: the reader thread's first local, so it
+/// drops last, also when the thread panics.
+struct EndsOnDrop(Arc<Ended>);
+
+impl Drop for EndsOnDrop {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// One chunk from the reader; the last one carries the end check
+/// ([`Chunks::finish`]), run at once after it was read.
+pub(crate) struct Piece {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) end: Option<Result<(), String>>,
+}
+
+/// Why a wait on the reader gave no chunk.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The reader answered with this problem (a refused file, a short
+    /// read, an I/O error).
+    Problem(String),
+    /// No answer within the wait: the thread is still in a lookup or a
+    /// read, and the reader is abandoned.
+    NoAnswer,
+    /// The thread ended without an answer (it panicked).
+    Vanished,
+}
+
+/// The thread that does every host-side step of one registered load
+/// (ADR-059, D1): the open with its checks, each chunk read and the end
+/// check, so a lookup or read that hangs on any file system blocks only
+/// it, and the load waits for each answer with a deadline. It reads only
+/// on request, so at most one chunk is in the runner's memory (ADR-056,
+/// D2). Not generic: it holds only its channels and its [`Ended`].
+pub(crate) struct Reader {
+    opened: Receiver<Result<(), String>>,
+    requests: SyncSender<()>,
+    chunks: Receiver<Result<Piece, String>>,
+    ended: Arc<Ended>,
+    /// Whether one of its waits got no answer in time.
+    abandoned: bool,
+}
+
+/// The reader thread's name, as `ps -L`, `top -H` and
+/// `/proc/<pid>/task/*/comm` show it: Linux keeps 15 bytes of a thread
+/// name, so it has at most 15 (ADR-059, D1).
+pub(crate) const READER_THREAD: &str = "boneli-dumpread";
+
+impl Reader {
+    /// Starts the thread [`READER_THREAD`], which runs `open` first and
+    /// answers its result. A thread that cannot start fails the load
+    /// before any exec.
+    pub(crate) fn spawn<R, F>(open: F) -> Result<Reader, String>
+    where
+        R: Read + Send + 'static,
+        F: FnOnce() -> Result<Chunks<R>, String> + Send + 'static,
+    {
+        let ended = Arc::new(Ended::default());
+        // Capacity 1: the thread's one answer at a time never blocks it,
+        // and neither does the load's one request at a time.
+        let (opened_tx, opened) = sync_channel(1);
+        let (requests, requests_rx) = sync_channel(1);
+        let (chunks_tx, chunks) = sync_channel(1);
+        let mark = Arc::clone(&ended);
+        std::thread::Builder::new()
+            .name(String::from(READER_THREAD))
+            .spawn(move || {
+                let _ended = EndsOnDrop(mark);
+                serve(open, &opened_tx, &requests_rx, &chunks_tx);
+            })
+            .map_err(|e| format!("the reader thread did not start: {e}"))?;
+        Ok(Reader {
+            opened,
+            requests,
+            chunks,
+            ended,
+            abandoned: false,
+        })
+    }
+
+    /// The open's answer, waited for until `deadline` (`None`: no bound).
+    pub(crate) fn wait_open(&mut self, deadline: Option<Instant>) -> Result<(), Failure> {
+        let answer = match deadline {
+            None => self
+                .opened
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            Some(deadline) => self
+                .opened
+                .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+        };
+        self.answered(answer)
+    }
+
+    /// The next chunk, waited for at most `wait`.
+    pub(crate) fn next_chunk(&mut self, wait: Duration) -> Result<Piece, Failure> {
+        if self.requests.try_send(()).is_err() {
+            return Err(Failure::Vanished);
+        }
+        let answer = self.chunks.recv_timeout(wait);
+        self.answered(answer)
+    }
+
+    fn answered<T>(
+        &mut self,
+        answer: Result<Result<T, String>, RecvTimeoutError>,
+    ) -> Result<T, Failure> {
+        match answer {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(problem)) => Err(Failure::Problem(problem)),
+            Err(RecvTimeoutError::Timeout) => {
+                self.abandoned = true;
+                Err(Failure::NoAnswer)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(Failure::Vanished),
+        }
+    }
+
+    /// The thread's end marker, for the loads after this one.
+    pub(crate) fn ended(&self) -> Arc<Ended> {
+        Arc::clone(&self.ended)
+    }
+
+    /// Whether one of its waits timed out.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandoned
+    }
+}
+
+/// The reader thread's work: the open, then one chunk per request; the
+/// last chunk with the end check. Before its last answer, and when the
+/// load is gone (a request channel or an answer channel closed), the file
+/// is dropped first.
+fn serve<R: Read, F: FnOnce() -> Result<Chunks<R>, String>>(
+    open: F,
+    opened: &SyncSender<Result<(), String>>,
+    requests: &Receiver<()>,
+    answers: &SyncSender<Result<Piece, String>>,
+) {
+    let mut chunks = match open() {
+        Ok(chunks) => chunks,
+        Err(problem) => {
+            let _ = opened.send(Err(problem));
+            return;
+        }
+    };
+    if opened.send(Ok(())).is_err() {
+        return;
+    }
+    while requests.recv().is_ok() {
+        let answer = match chunks.next_chunk() {
+            Ok(Some(bytes)) if !chunks.is_read() => {
+                if answers.send(Ok(Piece { bytes, end: None })).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ok(Some(bytes)) => {
+                let end = chunks.finish();
+                Ok(Piece {
+                    bytes,
+                    end: Some(end),
+                })
+            }
+            Ok(None) => Err(String::from("the registered dump has no more bytes")),
+            Err(problem) => Err(problem),
+        };
+        drop(chunks);
+        let _ = answers.send(answer);
+        return;
     }
 }
 
@@ -337,12 +566,149 @@ mod tests {
         file_system_type(file)
     }
 
+    /// A mountinfo with a local `/`, which covers every test path
+    /// (ADR-059, D3).
+    fn root() -> Vec<Mount> {
+        vec![Mount {
+            point: b"/".to_vec(),
+            fs_type: b"ext4".to_vec(),
+            super_options: b"rw".to_vec(),
+        }]
+    }
+
+    /// A reader that counts the bytes it returned.
+    struct Counting(Cursor<Vec<u8>>, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    /// The reader thread's name is whole in the kernel's 15 bytes, so the
+    /// thread the operator guide names is the one `ps -L` shows.
+    #[test]
+    fn reader_thread_name_is_kept_whole() {
+        assert!(READER_THREAD.len() <= 15, "{READER_THREAD}");
+        let (seen, comm) = std::sync::mpsc::channel();
+        let mut reader = Reader::spawn(move || {
+            let _ = seen.send(std::fs::read_to_string("/proc/thread-self/comm"));
+            Ok(Chunks::new(Cursor::new(Vec::new()), 0))
+        })
+        .expect("spawns");
+        let bound = Duration::from_secs(60);
+        reader
+            .wait_open(Instant::now().checked_add(bound))
+            .expect("opens");
+        let comm = comm.recv_timeout(bound).expect("answers").expect("comm");
+        assert_eq!(comm.trim_end_matches('\n'), READER_THREAD);
+    }
+
+    /// The reader thread reads one chunk per request and none ahead
+    /// (ADR-056 D2's "at most one chunk in memory", ADR-059 D1): after the
+    /// first chunk came, the count stays at one chunk while nothing more
+    /// is asked; the last chunk carries the end check, and the thread ends
+    /// after it.
+    #[test]
+    fn reader_reads_only_on_request() {
+        let bytes = pattern(CHUNK_BYTES * 2 + 7);
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Counting(Cursor::new(bytes.clone()), Arc::clone(&count));
+        let len = bytes.len() as u64;
+        let mut reader = Reader::spawn(move || Ok(Chunks::new(counted, len))).expect("spawns");
+        let ended = reader.ended();
+        let bound = Duration::from_secs(60);
+        reader
+            .wait_open(Instant::now().checked_add(bound))
+            .expect("opens");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let first = reader.next_chunk(bound).expect("chunk 1");
+        assert_eq!(first.bytes, bytes[..CHUNK_BYTES]);
+        assert!(first.end.is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            CHUNK_BYTES,
+            "read ahead"
+        );
+        let second = reader.next_chunk(bound).expect("chunk 2");
+        assert!(second.end.is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            CHUNK_BYTES * 2,
+            "read ahead"
+        );
+        let last = reader.next_chunk(bound).expect("chunk 3");
+        assert_eq!(last.bytes, bytes[CHUNK_BYTES * 2..]);
+        assert_eq!(last.end, Some(Ok(())));
+        assert!(ended.wait(Instant::now().checked_add(bound)), "ended");
+        assert!(!reader.abandoned());
+        assert_eq!(reader.next_chunk(bound).err(), Some(Failure::Vanished));
+    }
+
+    /// The thread's answers: an open problem, a timeout that abandons the
+    /// reader, a panic that is told apart from both, and a dropped reader
+    /// whose thread ends.
+    #[test]
+    fn reader_failures_are_told_apart() {
+        let bound = Duration::from_secs(60);
+        let mut refused =
+            Reader::spawn(|| Err::<Chunks<Cursor<Vec<u8>>>, _>(String::from("no such file")))
+                .expect("spawns");
+        assert_eq!(
+            refused.wait_open(Instant::now().checked_add(bound)),
+            Err(Failure::Problem(String::from("no such file")))
+        );
+        assert!(!refused.abandoned());
+
+        let (pipe, writer) = std::io::pipe().expect("pipe");
+        let mut hung = Reader::spawn(move || Ok(Chunks::new(pipe, 10))).expect("spawns");
+        let ended = hung.ended();
+        hung.wait_open(Instant::now().checked_add(bound))
+            .expect("opens");
+        let started = Instant::now();
+        assert_eq!(
+            hung.next_chunk(Duration::from_millis(200)).err(),
+            Some(Failure::NoAnswer)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(hung.abandoned());
+        assert!(!ended.is_done());
+        drop(hung);
+        drop(writer);
+        assert!(ended.wait(Instant::now().checked_add(bound)), "ended");
+
+        let mut panicked =
+            Reader::spawn(|| -> Result<Chunks<Cursor<Vec<u8>>>, String> { panic!("reader") })
+                .expect("spawns");
+        assert_eq!(
+            panicked.wait_open(Instant::now().checked_add(bound)),
+            Err(Failure::Vanished)
+        );
+        assert!(panicked.ended().wait(Instant::now().checked_add(bound)));
+
+        let (pipe, writer) = std::io::pipe().expect("pipe");
+        let mut idle = Reader::spawn(move || Ok(Chunks::new(pipe, 10))).expect("spawns");
+        let ended = idle.ended();
+        idle.wait_open(None).expect("opens");
+        drop(idle);
+        assert!(
+            ended.wait(Instant::now().checked_add(bound)),
+            "a dropped reader ends"
+        );
+        drop(writer);
+    }
+
     #[test]
     fn open_reads_a_regular_file() {
         let dir = scratch("open");
         let file = dir.join("dump");
         fs::write(&file, pattern(5)).expect("write");
-        let got = streamed(open(&dump(file, 5), &[]).expect("opens"));
+        let got = streamed(open(&dump(file, 5), &root()).expect("opens"));
         assert_eq!(got, [pattern(5)]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -359,12 +725,12 @@ mod tests {
             fs::rename(dir.join("dump"), dir.join("real")).expect("rename");
             std::os::unix::fs::symlink("real", dir.join("dump")).expect("symlink");
         };
-        let e = open_with(&dump(file.clone(), 5), &[], real_type, swap)
+        let e = open_with(&dump(file.clone(), 5), &root(), real_type, swap)
             .err()
             .expect("refused");
         assert!(e.contains("became a symlink after its check"), "{e}");
         // The same swap before the checks fails the canonical path.
-        let e = open(&dump(file, 5), &[]).err().expect("refused");
+        let e = open(&dump(file, 5), &root()).err().expect("refused");
         assert!(e.contains("is not its own canonical path"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -386,7 +752,7 @@ mod tests {
             fs::rename(dir.join("dumps"), dir.join("old")).expect("rename");
             std::os::unix::fs::symlink("other", dir.join("dumps")).expect("symlink");
         };
-        let e = open_with(&dump(file, 5), &[], real_type, swap)
+        let e = open_with(&dump(file, 5), &root(), real_type, swap)
             .err()
             .expect("refused");
         assert!(e.contains("changed between its check and its open"), "{e}");
@@ -410,7 +776,9 @@ mod tests {
         chmod(&file, 0o600);
         for mode in [0o770, 0o707, 0o775] {
             chmod(&dir, mode);
-            let e = open(&dump(file.clone(), 5), &[]).err().expect("refused");
+            let e = open(&dump(file.clone(), 5), &root())
+                .err()
+                .expect("refused");
             assert!(
                 e.contains(&format!(
                     "the directory {} breaks the ancestor rule",
@@ -420,18 +788,20 @@ mod tests {
             );
         }
         chmod(&dir, 0o1777);
-        open(&dump(file.clone(), 5), &[]).expect("a sticky directory passes");
+        open(&dump(file.clone(), 5), &root()).expect("a sticky directory passes");
         chmod(&dir, 0o700);
         for mode in [0o620, 0o602, 0o666] {
             chmod(&file, mode);
-            let e = open(&dump(file.clone(), 5), &[]).err().expect("refused");
+            let e = open(&dump(file.clone(), 5), &root())
+                .err()
+                .expect("refused");
             assert!(
                 e.contains("must not be writable by group or others"),
                 "{mode:o}: {e}"
             );
         }
         chmod(&file, 0o644);
-        open(&dump(file, 5), &[]).expect("0644 passes");
+        open(&dump(file, 5), &root()).expect("0644 passes");
         assert_eq!(owner_problem(0, 0o100644, 1000), None);
         assert_eq!(owner_problem(1000, 0o100600, 1000), None);
         assert_eq!(
@@ -460,8 +830,11 @@ mod tests {
             (0x6573_5546, "FUSE"),
             (0x0102_1997, "9p"),
             (0x00c3_6400, "Ceph"),
+            (0x0bd0_0bd0, "Lustre"),
+            (0x4750_4653, "GPFS"),
+            (0x2003_0528, "OrangeFS"),
         ] {
-            let e = open_with(&dump(file.clone(), 5), &[], |_| Ok(magic), || {})
+            let e = open_with(&dump(file.clone(), 5), &root(), |_| Ok(magic), || {})
                 .err()
                 .expect("refused");
             assert!(
@@ -471,20 +844,20 @@ mod tests {
         }
         let e = open_with(
             &dump(file.clone(), 5),
-            &[],
+            &root(),
             |_| Err(String::from("fstatfs failed")),
             || {},
         )
         .err()
         .expect("refused");
         assert!(e.contains("fstatfs failed"), "{e}");
-        open_with(&dump(file.clone(), 5), &[], |_| Ok(0xef53), || {}).expect("ext4 passes");
+        open_with(&dump(file.clone(), 5), &root(), |_| Ok(0xef53), || {}).expect("ext4 passes");
         // Named by mountinfo: refused before the path is looked at, so a
         // missing file still reads as the mount.
         let mounts = [Mount {
             point: dir.as_os_str().as_bytes().to_vec(),
-            fs_type: String::from("nfs4"),
-            super_options: String::from("rw"),
+            fs_type: b"nfs4".to_vec(),
+            super_options: b"rw".to_vec(),
         }];
         let e = open(&dump(dir.join("absent"), 5), &mounts)
             .err()
@@ -495,13 +868,13 @@ mod tests {
         // dump sits on does.
         let on = |fs_type: &str| Mount {
             point: dir.as_os_str().as_bytes().to_vec(),
-            fs_type: String::from(fs_type),
-            super_options: String::from("rw"),
+            fs_type: fs_type.as_bytes().to_vec(),
+            super_options: b"rw".to_vec(),
         };
         let root = Mount {
             point: b"/".to_vec(),
-            fs_type: String::from("overlay"),
-            super_options: String::from("ro"),
+            fs_type: b"overlay".to_vec(),
+            super_options: b"ro".to_vec(),
         };
         open_with(
             &dump(file.clone(), 5),
@@ -514,6 +887,12 @@ mod tests {
             .err()
             .expect("refused");
         assert!(e.contains("is overlayfs, a stacking file system"), "{e}");
+        // No mount covers the path: nothing to judge, refused (ADR-059, D3).
+        let e = open(&dump(file, 5), &[]).err().expect("refused");
+        assert!(
+            e.contains("no mount in the runner's mountinfo covers"),
+            "{e}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

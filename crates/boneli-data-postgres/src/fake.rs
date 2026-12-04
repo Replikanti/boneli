@@ -135,7 +135,7 @@ struct Pod {
 }
 
 /// A hook run before an append (tests that change the host file while it
-/// is carried).
+/// is carried) or before a remove.
 type Hook = Box<dyn FnMut() + Send>;
 
 /// A fake pod with one sandbox, [`POD`], whose container `db` runs a
@@ -150,6 +150,8 @@ pub(crate) struct FakePod {
     /// How many appends ran, and the hook to run before append `k`.
     appends: AtomicUsize,
     hook: Mutex<Option<(usize, Hook)>>,
+    /// The hook to run once, before the next remove of a file.
+    remove_hook: Mutex<Option<Hook>>,
 }
 
 /// The wall-time kill a [`Outcome::Committed`] or [`Outcome::Running`]
@@ -213,6 +215,7 @@ impl FakePod {
             step_ms: AtomicU64::new(0),
             copy_outs: AtomicUsize::new(0),
             appends: AtomicUsize::new(0),
+            remove_hook: Mutex::new(None),
             hook: Mutex::new(None),
         }
     }
@@ -232,6 +235,15 @@ impl FakePod {
     /// Runs `hook` before the `k`-th append (from 1) reaches the pod.
     pub(crate) fn before_append(&self, k: usize, hook: impl FnMut() + Send + 'static) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some((k, Box::new(hook)));
+    }
+
+    /// Runs `hook` once, before the next remove of a file reaches the pod
+    /// (tests that act while a failed load cleans up).
+    pub(crate) fn before_remove(&self, hook: impl FnMut() + Send + 'static) {
+        *self
+            .remove_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
     /// How many `copy_out` calls ran.
@@ -736,6 +748,16 @@ impl Sandbox for FakePod {
             if let Some((at, run)) = hook.as_mut()
                 && *at == k
             {
+                run();
+            }
+        }
+        if script == REMOVE {
+            let hook = self
+                .remove_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(mut run) = hook {
                 run();
             }
         }

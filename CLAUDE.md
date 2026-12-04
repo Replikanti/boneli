@@ -87,7 +87,9 @@ harness. Rust workspace, hexagonal architecture. Public repository
    runtime). Every port has an in-memory adapter in `boneli-memory` and a
    contract suite in `boneli_app::contract` that the real adapters reuse;
    every clause has a mutant in `boneli-replay-check` that fails it
-   (ADR-004).
+   (ADR-004). A `Sandbox` adapter also passes the isolation suite
+   `boneli_app::contract::isolation`, whose every sub-check has a mutant
+   that fails it and no other (ADR-055).
 8. **File locks only through `boneli_private_dir::lock`** (ADR-030), rule
    `file-lock`: its `FileLock` and `HandOff` hold the release rule (unlock
    before close, only the owner unlocks, owner = pid + pid namespace).
