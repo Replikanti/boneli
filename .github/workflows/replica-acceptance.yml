@@ -1,0 +1,119 @@
+name: replica-acceptance
+
+# The acceptance of ADR-058 and ADR-057 (#13, part 4): Cal.diy at the
+# commit `replicas/cal-diy.toml` pins, through that configuration, on both
+# architectures (`replica::cal_diy` in the `boneli_acceptance_sandbox`
+# target). The test fetches the repository from GitHub with
+# boneli-git-cli, pulls node:22 and postgres:17 by the pinned index digests
+# (index and manifest of each, 4 Docker Hub requests per architecture per
+# run), runs `yarn install` and a Prisma engine command in a Prepare pod
+# whose only way out is boneli-egress with the configuration's allowlist
+# (registry.yarnpkg.com and binaries.prisma.sh, port 443), seals every
+# `node_modules` the install made, and runs Cal.diy's vitest suites
+# (timezone, integration, unit) in an offline Verify pod with PostgreSQL,
+# a template database and a copy per run. It prints the wall time and
+# output size of every command, the egress records, the sealed nodes and
+# bytes, the cases per suite, `memory.peak` and `df`; those numbers are
+# what ADR-058 D8 and ADR-057 record.
+#
+# Not a required check: a registry or GitHub outage must not hold an
+# unrelated PR. Weekly, an hour after oci-acceptance, because the pins
+# drift outside this repository (a registry that drops a version, a
+# Prisma engine URL, a runner image whose kernel or memory changes) and
+# must show up within the week. `pull_request` runs it for the paths that
+# change what it runs: the shipped configurations, the adapter crate, and
+# this file (GitHub dispatches `workflow_dispatch` only for workflows
+# already on the default branch, so the PR that adds or edits this file
+# runs it before merge).
+#
+# A pull request from a fork runs `pull_request`, never
+# `pull_request_target`: the job gets the default token with `contents:
+# read` and no secret (this workflow names none), and the repository asks
+# for approval before a workflow of an outside contributor runs. What such
+# a PR can make the job do is what any PR's code can do in ci.yml: run its
+# own code and its own configuration on a GitHub-hosted runner, with the
+# network and with root through the host-setup block's `sudo`, for at most
+# `timeout-minutes`, and read the repository. It cannot write to the
+# repository, read a secret or reach anything but the runner it was given.
+on:
+  schedule:
+    # Mondays 06:17 UTC, one hour after oci-acceptance.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/replica-acceptance.yml
+      - replicas/**
+      - crates/boneli-replica-toml/**
+
+concurrency:
+  group: replica-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cal-diy:
+    name: cal-diy (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # About 3 times the slowest measured leg (ADR-058, D8).
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            musl: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            musl: aarch64-unknown-linux-musl
+    env:
+      # As in ci.yml: the installed toolchain outranks any toolchain file
+      # in the checkout (ADR-001).
+      RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.musl }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      # The shim as it ships, static for musl (ADR-050, D8): every prepare
+      # step runs under it.
+      - name: Static shim
+        run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+      # The egress proxy of the Prepare pod (ADR-006), native: it runs on
+      # the host.
+      - name: Egress proxy
+        run: cargo build --release --locked -p boneli-egress
+      # The host-setup block from CLAUDE.md, extracted between its markers,
+      # as in ci.yml and oci-acceptance.yml.
+      - name: Prepare the runner host
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$RUNNER_TEMP/host-setup.sh"
+          if [ ! -s "$RUNNER_TEMP/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
+      - name: The runner
+        run: |
+          uname -a
+          nproc
+          free -b
+          df -h "$GITHUB_WORKSPACE" /tmp
+      - name: Cal.diy through replicas/cal-diy.toml
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture --exact replica::cal_diy

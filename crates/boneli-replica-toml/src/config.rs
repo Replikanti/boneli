@@ -1340,3 +1340,54 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         tests,
     })
 }
+
+#[cfg(test)]
+mod shipped {
+    use std::path::Path;
+
+    use boneli_app::{ImageOrigin, ReplicaConfig};
+
+    use super::{LoadPolicy, MAX_CONFIG_BYTES, load};
+
+    /// Every configuration shipped in the repository's `replicas/`
+    /// directory loads as the operator's, with no network and no pod (#13,
+    /// part 4): a change to the format that a shipped file no longer meets
+    /// fails here, in every `cargo test`, not first in the weekly pod run.
+    #[test]
+    fn every_shipped_replica_parses() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|entry| entry.expect("an entry").file_name())
+            .map(|name| name.into_string().expect("a UTF-8 name"))
+            .filter(|name| name.ends_with(".toml"))
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "no configuration in replicas/");
+        for name in &names {
+            let bytes = std::fs::read(dir.join(name)).expect("read it");
+            assert!(
+                bytes.len() <= MAX_CONFIG_BYTES,
+                "{name}: {} bytes",
+                bytes.len()
+            );
+            let config = load(
+                &ReplicaConfig {
+                    bytes,
+                    origin: ImageOrigin::Operator,
+                },
+                &LoadPolicy::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                Some(config.name.as_str()),
+                name.strip_suffix(".toml"),
+                "a configuration's file is named after it"
+            );
+            assert!(
+                config.repository.is_some(),
+                "{name}: a shipped configuration pins its repository and commit"
+            );
+        }
+    }
+}
