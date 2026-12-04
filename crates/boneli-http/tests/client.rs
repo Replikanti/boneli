@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use boneli_http::{
-    Connection, Error, Headers, IdleCheck, Method, RequestBody, RequestHead, Target,
+    Connection, EARLY_INPUT, Error, Headers, IdleCheck, Method, RequestBody, RequestHead, Target,
 };
 use common::{MemStream, Pieces, limits, pieces, wide};
 
@@ -487,6 +487,150 @@ fn client_over_memstream_serves_one_request() {
     let sent = written.borrow().len();
     assert!(conn.request(&get("/"), RequestBody::None).is_err());
     assert_eq!(written.borrow().len(), sent);
+}
+
+/// `Replies` whose peer can be made to send input while the connection is
+/// idle, by setting `noisy`.
+struct Noisy {
+    replies: Replies,
+    noisy: Rc<Cell<bool>>,
+}
+
+impl Read for Noisy {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.replies.read(buf)
+    }
+}
+
+impl Write for Noisy {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.replies.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.replies.flush()
+    }
+}
+
+impl IdleCheck for Noisy {
+    fn is_idle(&mut self) -> io::Result<Option<bool>> {
+        if self.noisy.get() {
+            return Ok(Some(false));
+        }
+        self.replies.is_idle()
+    }
+}
+
+/// A connection over `Noisy`, the handle that makes its peer noisy and
+/// everything written to it.
+type NoisyParts = (Connection<Noisy>, Rc<Cell<bool>>, Rc<RefCell<Vec<u8>>>);
+
+/// A [`NoisyParts`] whose peer answers request N with `responses[N]`.
+fn noisy(responses: &[&[u8]]) -> NoisyParts {
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let flag = Rc::new(Cell::new(false));
+    let stream = Noisy {
+        replies: Replies {
+            queue: responses.iter().map(|r| r.to_vec()).collect(),
+            current: pieces(b"", 1),
+            output: Rc::clone(&output),
+        },
+        noisy: Rc::clone(&flag),
+    };
+    (
+        Connection::new(stream, "example.test", wide()).expect("connection"),
+        flag,
+        output,
+    )
+}
+
+/// The one error `request` returns before it writes anything (#220): input
+/// or the end of the stream before the request, on a new connection and on
+/// a used one. Callers may repeat the request on a new connection because
+/// nothing was written, so the test pins the empty output with the
+/// predicate, and the text that callers and logs have always seen.
+#[test]
+fn early_input_error_is_identifiable() {
+    let today = "malformed message: bytes or the end of the stream arrived before the request";
+
+    // Before the first request.
+    let (mut conn, flag, written) = noisy(&[EMPTY_OK]);
+    flag.set(true);
+    let err = fetch(&mut conn, &get("/")).expect_err("input before the first request");
+    assert!(err.is_early_input(), "{err:?}");
+    assert_eq!(err.to_string(), today);
+    assert_eq!(err.to_string(), format!("malformed message: {EARLY_INPUT}"));
+    assert!(written.borrow().is_empty(), "the request was written");
+    assert!(!conn.is_reusable());
+
+    // Before the second request on a used connection.
+    let (mut conn, flag, written) = noisy(&[EMPTY_OK, EMPTY_OK]);
+    assert_eq!(fetch(&mut conn, &get("/")).expect("first").0, 200);
+    let sent = written.borrow().len();
+    assert!(sent > 0);
+    flag.set(true);
+    let err = fetch(&mut conn, &get("/")).expect_err("input while idle");
+    assert!(err.is_early_input(), "{err:?}");
+    assert_eq!(err.to_string(), today);
+    assert_eq!(
+        written.borrow().len(),
+        sent,
+        "the second request was written"
+    );
+
+    // The same over a real socket, input and the end of the stream alike.
+    let (mut conn, mut server) = unix_pair();
+    server.write_all(b"H").expect("unsolicited");
+    let err = fetch(&mut conn, &get("/")).expect_err("a byte");
+    assert!(err.is_early_input(), "{err:?}");
+    assert!(!pending(&mut server), "the request was sent");
+    let (mut conn, mut server) = unix_pair();
+    server
+        .shutdown(std::net::Shutdown::Write)
+        .expect("peer closes");
+    let err = fetch(&mut conn, &get("/")).expect_err("the end of the stream");
+    assert!(err.is_early_input(), "{err:?}");
+    assert!(!pending(&mut server), "the request was sent");
+}
+
+/// Every other error, the other `Malformed` ones included, is not the early
+/// input: they come after the request was written, or are the caller's.
+#[test]
+fn other_errors_are_not_early_input() {
+    // A response head that does not parse: `Malformed`, after the write.
+    let (mut conn, written) = connection(b"NOT HTTP AT ALL\r\n\r\n");
+    let err = fetch(&mut conn, &get("/")).expect_err("garbage head");
+    assert!(matches!(err, Error::Malformed(_)), "{err:?}");
+    assert!(!err.is_early_input(), "{err:?}");
+    assert!(!written.borrow().is_empty());
+
+    // The stream ends before a response.
+    let (mut conn, _) = connection(b"");
+    let err = fetch(&mut conn, &get("/")).expect_err("no response");
+    assert!(matches!(err, Error::UnexpectedEof), "{err:?}");
+    assert!(!err.is_early_input());
+
+    // A stream that cannot tell, on its second request.
+    let (mut conn, _) = connection(EMPTY_OK);
+    fetch(&mut conn, &get("/")).expect("first");
+    let err = fetch(&mut conn, &get("/")).expect_err("second over MemStream");
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert!(!err.is_early_input());
+
+    for err in [
+        Error::Malformed("other"),
+        Error::Malformed("lost error"),
+        Error::Timeout,
+        Error::UnexpectedEof,
+        Error::Io(io::Error::other(EARLY_INPUT)),
+        Error::Status(500),
+        Error::InvalidInput(EARLY_INPUT),
+        Error::HeadTooLarge,
+        Error::BodyTooLarge,
+    ] {
+        assert!(!err.is_early_input(), "{err:?}");
+    }
+    assert!(Error::Malformed(EARLY_INPUT).is_early_input());
 }
 
 #[test]
