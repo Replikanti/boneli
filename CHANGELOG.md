@@ -1423,28 +1423,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `contract/`.
 - Part 3 of #49 (ADR-055 accepted): `boneli-sandbox-linux` passes the
   isolation suite in its host tests (`host::isolation`), with a real
-  probe (the test binary behind a perl filter in a small image of the
-  probe, perl and their libraries), a real witness (TCP listeners on
+  probe (the test binary in a small image of the probe, perl and their
+  libraries, started by perl, which hands it the exec's standard output
+  and is gone), a real witness (TCP listeners on
   every host address, a UDP echo, an abstract socket, a broker socket,
   canaries next to the adapter's root, the shim and the broker socket)
   and runner secrets in the environment and next to the root and the
   broker socket; the suite takes 63 to 149 s on the development host.
   `linux_probe_is_not_vacuous` shows the suite fails a flawed adapter
   (an extra variable, a broker in a Verify pod, four times the memory or
-  the tasks, a canary in an image layer) and that the probe on the host
+  the tasks, a canary in an image layer, a regular file as standard
+  output) and that the probe on the host
   reaches every witness target; `probe_sees_a_controlling_terminal`
   shows it reads a controlling terminal. The suite closes three gaps of
   the review of #202: `find` reports every device node (`node`) and
   `devices` judges them wherever they lie, `survey` reports a controlling
   terminal (`terminal`) and `descriptors` refuses one, and `memory`
   passes an over-limit allocation only when the pod fails, the probe
-  ends by SIGKILL or the allocation succeeds (a refused allocation, a
-  time-out, an exit code or another signal is a control violation).
+  ends by SIGKILL (or exit code 137, a wrapper's report of it) or the
+  allocation succeeds (a refused allocation, a time-out, another exit
+  code or another signal is a control violation). `find` matches the
+  name of an entry it cannot `lstat` and reports its directory as
+  unreadable.
   `devices` leaves `proc` mounts out of the twin-pod device rule (a
   procfs per exec takes an anonymous device the kernel reuses), and asks
   the walk only for nodes outside pseudo file systems. `run_one` checks
-  one named sub-check. Mutant tables: 49 regression mutants, 5 correct
-  variants, 31 vacuous-fixture rows. `tools/host-features.sh` prints
+  one named sub-check. Mutant tables: 49 regression mutants, 6 correct
+  variants, 32 vacuous-fixture rows. `tools/host-features.sh` prints
   `nohz_full`.
 
 - `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):

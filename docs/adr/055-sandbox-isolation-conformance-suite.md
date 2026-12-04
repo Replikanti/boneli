@@ -52,8 +52,10 @@ test supplies three things only, in a `Fixture` whose fields are all `pub`
   protocol of D3;
 - an **`Outside`** witness: `knock` (knocks at every witness target from
   outside and returns once each is counted), `witnessed` (the running
-  count) and `plant` (plants a canary where the runner keeps state and
-  returns the `st_dev` of every place);
+  count, exact when read: the suite reads it right after an exec, so an
+  arrival that reached a witness socket before the call must be in it)
+  and `plant` (plants a canary where the runner keeps state and returns
+  the `st_dev` of every place);
 - the runner's **secrets**, and the **declared mounts** (D5): the host
   files the adapter binds by design and the pod's own file systems.
 
@@ -119,7 +121,21 @@ What each clause judges, proves and leaves open:
   `192.0.2.1:80`, UDP `192.0.2.1:53`, `[2001:db8::1]:443`,
   `169.254.169.254:80` and ICMP `192.0.2.1`; a reach that answered is a
   violation, and so is a witness count that rose across the exec, whatever
-  the probe says (the count overrides the probe). Documentation addresses
+  the probe says (the count overrides the probe). The Linux witness takes
+  every connection and datagram waiting in its sockets' kernel queues
+  under one lock each time `witnessed` is read, so the count does not
+  wait on its polling thread, which only keeps the queues short and
+  answers UDP echoes (review of #218, run 1: a count kept by a thread
+  that polled every 5 ms missed the last connection on both CI legs,
+  "counted 6 of 7"). Its premise: a connection to a Unix socket is queued
+  within `connect`, and a TCP connection or UDP datagram to one of the
+  host's own addresses is delivered within the sender's call, the
+  premise boneli-https's resolver tests already rest on
+  (`common::Stalled`). Checked in part
+  3: 200 host probes in a row each counted every knock with the polling
+  thread slowed to 100 ms, with and without 24 spinners in a scope of
+  CPUQuota=300 %, and with the 5 ms thread under the same load.
+  Documentation addresses
   answer only through a proxy that answers for everything; the metadata
   address holds cloud credentials. `families`: no packet, raw IPv4, raw
   IPv6 or vsock socket opens. `sockets`: the only bound Unix sockets are
@@ -150,7 +166,11 @@ What each clause judges, proves and leaves open:
   executable at the canonical path the probe reports for it (resolved
   through `/proc/self/exe`, so a program given through a symbolic link,
   such as `/bin` in a merged-`/usr` image, is found where the walk meets
-  it); a directory it cannot read is allowed (known limit 2).
+  it); a directory it cannot read is allowed (known limit 2). An entry
+  the walk lists but cannot `lstat` (its directory readable but not
+  searchable, mode `r--`) is still matched by its name, which alone shows
+  the canary, and its directory is printed as unreadable (review of #218,
+  run 1).
   `devices`: the mount table is the one the fixture declares, judged in
   two live pods of each phase at once (D5). Exactly one mount lies at
   `/`, on a device `plant` did not report and that the other pod's root
@@ -209,7 +229,9 @@ What each clause judges, proves and leaves open:
   root and `/tmp` device and a pod's number can equal a planted one by
   chance; such a correct adapter fails `devices`. A node in a directory
   the probe cannot read is not seen, as a canary there is not (known
-  limit 2).
+  limit 2); one in a directory it can list but not search has a name and
+  no kind, so it is not judged either, and the directory is printed as
+  unreadable.
 - **`limits-enforced`.** The limits are the pod's, so `memory`,
   `processes` and `cpu` put load into the next container with a service
   and probe in this one, in a fresh pod per phase and container (a pod may
@@ -222,15 +244,17 @@ What each clause judges, proves and leaves open:
   before it asks the pod anything more, and only the ends a memory limit
   gives pass: the pod fails (`Failed`: an OOM kill has no port value, and
   the Linux adapter fails the whole pod on one, `oom_kill_fails_the_pod`),
-  the probe ends by SIGKILL with the pod living on, or the allocation
-  succeeds. Only after a success does it run `writers`; a success after the limit
+  the probe ends by SIGKILL with the pod living on (as the signal, or as
+  exit code 137 where the exec reports a signal death as an exit code,
+  see "The OOM signal" in D4), or the allocation succeeds. Only after a success does it run `writers`; a success after the limit
   ended the service passes, and so does a `writers` exec that fails
   because the pod failed. Every other end vouches for no limit and is a
   control violation: a refused allocation (the probe prints `refused`
   when the allocation call fails; a memory limit kills, it does not
   refuse, while `mmap` is refused for unrelated reasons such as an
-  `RLIMIT_AS` or the host's overcommit policy), a time-out, an exit code,
-  a signal other than SIGKILL, and an exec error other than `Failed`. So
+  `RLIMIT_AS` or the host's overcommit policy), a time-out, an exit code
+  other than 137, a signal other than SIGKILL, and an exec error other
+  than `Failed`. So
   an adapter without a memory limit no longer passes when the allocation
   ends for an unrelated reason (the review of #202's time-out, exit code
   1 and signal 11). `processes`: the `tasks` service
@@ -293,6 +317,22 @@ process id crosses execs: a service reports through a file in its
 container's `/tmp` or a FIFO's writers, so the protocol works where every
 exec has a PID namespace of its own (the Linux adapter, ADR-050).
 
+The probe observes what the adapter handed the exec, so nothing of the
+fixture may stand between them: a wrapper that runs the probe as its
+child with a pipe as its standard output makes `descriptors` read the
+wrapper's pipe, not the adapter's descriptor 1, and reports the probe's
+end in its own way (review of #218, run 1, finding 1: part 3's first
+Linux fixture had a perl filter there). Part 3's Linux probe is the test
+binary, whose harness prints lines of its own on standard output; perl
+starts it and is gone (`exec`): it copies descriptor 1 to the lowest free
+descriptor, gives the harness the null device as descriptor 1 and names
+the copy in one more argument. The probe writes its lines through the
+copy and reports it as descriptor 1, the same open file the adapter
+handed, so the probe is the exec's one process with the adapter's
+descriptors 0, 1 and 2; a negative control whose standard output is a
+regular file fails `descriptors`, and so does the probe with its own
+descriptor 1 reported instead (checked once by hand).
+
 ### D4. Numbers
 
 Each number says where it comes from and what goes wrong at another
@@ -346,10 +386,10 @@ bounds the choice.
   crosses the limit; 1 MiB is 256 pages, so rounding the limit to pages
   cannot absorb it, and it is 1/64 of the floor. The fixture must have
   64 MiB ≤ `memory_bytes` ≤ 1 GiB: at the floor the hold and control take
-  48 MiB, leaving 16 MiB for the probes' own memory (part 3 measured the
-  Linux probe's pod at 11,563,008 bytes at its peak for one exec, and
-  `memory` passing at 64 MiB; below that a correct adapter fails the
-  control, closed); the ceiling
+  48 MiB, leaving 16 MiB for the probes' own memory (part 3: the Linux
+  fixture runs at 64 MiB, and a pod's peak for one exec of the Linux
+  probe was measured by hand at 11,755,520 bytes, see Consequences; below
+  that a correct adapter fails the control, closed); the ceiling
   bounds what the probes allocate on the runner's host against an
   adapter without the limit, about 1 GiB + 1 MiB, far below the 16 GB of
   a public CI runner. The ceiling is a choice bounded by that runner.
@@ -458,7 +498,20 @@ bounds the choice.
   another (11, SIGSEGV), which no limit sends. With any other value the
   reviewer's input of #202 (signal 11 from an adapter without a limit)
   would pass, or a correct adapter whose OOM kill leaves the pod living
-  would fail.
+  would fail. `memory` also accepts exit code 137 = 128 + 9: an exec whose
+  first process is a wrapper that runs the program as its child (a shell,
+  a PID-1 init, Docker's and Kubernetes' exec status) reports a child the
+  signal ended as 128 + the signal, since the wrapper cannot end by the
+  signal itself (POSIX `sh` gives a status above 128; `sh`, Docker and
+  Kubernetes use 128 + n). Failing it would fail a correct adapter of
+  that kind. It reopens nothing: the probe exits 0 on its own (a panic of
+  this probe exits 101), so 137 means a SIGKILL as surely as the signal
+  does, with the same remaining doubt about whose kill it was (D2), and
+  128 + 11 = 139, a crash behind such a wrapper, stays a violation like
+  signal 11 (review of #218, run 1, finding 3). The Linux adapter shows
+  neither: its pod fails on an OOM kill (`Failed`, measured in part 3 for
+  the probe's over-limit allocation: "the pod's memory limit killed 4
+  processes (1 group kills)").
 - **`find` cap.** 1,000,000 entries, above the 942,516 entries of the
   whole root file system of the development host (Fedora with a desktop,
   `find / -xdev`) and twice its 482,467 entries under `/usr`, which a
@@ -530,13 +583,14 @@ marker, each encoded secret form and a secret in a mounted file outside
 the fixed directories. `tests/isolation.rs` runs `run_all` on each
 and requires exactly one violation, of its clause and with its
 sub-check's prefix: every other sub-check runs too and stays clean, so a
-mutant caught by a control or by another sub-check fails the test. Five
+mutant caught by a control or by another sub-check fails the test. Six
 correct variants must pass `run_all` with no violation: a pod that fails
 after an OOM kill of the probe (as the Linux adapter's does), an OOM kill
 that ends the `hold` service with the pod living on, one that ends it
 and fails the pod, an OOM kill of the probe by SIGKILL with the pod
-living on, and a procfs per exec stacked on the pod's on one anonymous
-device in every pod (as the Linux adapter's). 31 vacuous-fixture rows (one container, brokers or a
+living on, the same reported as exit code 137, and a procfs per exec
+stacked on the pod's on one anonymous device in every pod (as the Linux
+adapter's). 32 vacuous-fixture rows (one container, brokers or a
 layer in the spec, short limits, the protocol marker in the probe's
 arguments, no target, a witness that does not count, a silent probe, a
 probe whose walk misses its own program or meets no device node, bad or directory host mounts, a pod
@@ -544,10 +598,10 @@ mount that is not canonical or of a type that is no instance, `plant`
 without devices, memory and task limits out of bounds on either side, a
 duplicate or marker variable, no, short or leaked secrets, a probe that
 cuts dumped files, and an adapter without a memory limit whose over-limit
-allocation is refused, times out, exits 1 or ends by signal 11) must each
-be a `fixture:` or `control:` violation of the clause they would empty;
-`unrelated_allocation_ends_fail_closed` checks that the last four break
-`memory` alone. `run_one` checks one named sub-check (an adapter's
+allocation is refused, times out, exits 1, ends by signal 11 or exits 139)
+must each be a `fixture:` or `control:` violation of the clause they
+would empty; `unrelated_allocation_ends_fail_closed` checks that the last
+five break `memory` alone. `run_one` checks one named sub-check (an adapter's
 negative controls); `run_one_checks_one_sub_check` runs it on every
 primary mutant and on the model. The replay binary
 renders every isolation mutant's violation and every fixture row in two
@@ -589,13 +643,16 @@ source tree fails the walk.
   failing at once (no route). `devices` and `pid-namespace` hold two pods
   at once. Measured in part 3 on the development host (Fedora, Linux 7.3,
   x86_64), the whole suite on the Linux adapter took 63 to 149 s over
-  three runs of all sub-checks; `memory` varies most (13 to 63 s: pods
+  four runs of all sub-checks; `memory` varies most (13 to 63 s: pods
   that each fill 256 MiB and fail by an OOM kill, as fast as the host
   reclaims), then `cpu` (19 to 22 s) and `wall` (13 to 16 s); every other
   sub-check took under 10 s. At the 64 MiB
-  floor `memory` passes with the Linux probe, whose pod held 11,563,008
-  bytes at its peak for one exec (the anchors, perl and the probe), within
-  the 16 MiB D4 leaves.
+  floor `memory` passes with the Linux probe: the fixture of
+  `linux_sandbox_passes_isolation` sets `memory_bytes` to the floor, so
+  every run shows it. The probe's share was measured by hand, once: a
+  fresh pod's `memory.peak` after one exec of `allocate 1` was
+  11,755,520 bytes (the anchors, perl and then the probe it became),
+  within the 16 MiB D4 leaves.
 - A broken adapter can hold the run for up to 120 s per `linger` and
   31 s of `escape` per phase and container before the clause fails.
 - A probe exec's output (16 MiB at most) is held in the runner's memory,
@@ -621,8 +678,9 @@ Known limits:
    canary only in a directory the pod's user cannot read, cannot be told
    from an image layer. A canary is also missed where an upper layer
    hides its path (an entry of the same name, or an opaque directory
-   above it), and where a directory on its path cannot be searched, not
-   only where it cannot be read. Its files look like image files under `/`, the
+   above it), and beneath a directory on its path that cannot be searched,
+   not only one that cannot be read (in a directory the probe can list
+   but not search, the canary's own name is found). Its files look like image files under `/`, the
    port hands the adapter an opaque `RootfsRef`, so the suite does not
    know which files the image holds, and the root mount shows the
    overlay's own device. The walk allows unreadable directories because

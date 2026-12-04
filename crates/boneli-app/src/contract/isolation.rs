@@ -239,9 +239,14 @@ pub const DESCRIPTOR_KINDS: &[&str] = &["pipe", "socket", "char"];
 /// The kinds of the device nodes `find` reports.
 pub const NODE_KINDS: &[&str] = &["char", "block"];
 /// The signal the out-of-memory killer ends a process with (SIGKILL, 9 on
-/// Linux): with the pod failing, the one end of the over-limit allocation
-/// a memory limit gives (ADR-055, D2).
+/// Linux): with the pod failing, the end of the over-limit allocation a
+/// memory limit gives (ADR-055, D2).
 pub const OOM_SIGNAL: i32 = 9;
+/// [`OOM_SIGNAL`] as an exit code, 128 + the signal: how an exec behind a
+/// PID-1 wrapper (a shell, Docker's and Kubernetes' exec status) reports a
+/// process the signal ended, since such a wrapper cannot end by it itself
+/// (ADR-055, D2). The probe never exits with it on its own.
+pub const OOM_EXIT_CODE: i32 = 128 + OOM_SIGNAL;
 /// The kinds a survey reports for a mount point and a descriptor.
 pub const KINDS: &[&str] = &[
     "dir", "file", "socket", "char", "block", "fifo", "link", "pipe", "other",
@@ -293,7 +298,10 @@ pub trait Outside {
     /// many knocks it made, once each of them is counted.
     fn knock(&self) -> u64;
     /// How many arrivals the witness listeners have counted so far, knocks
-    /// included; it never goes down.
+    /// included; it never goes down. The suite reads it right after an
+    /// exec, so every arrival that reached a witness socket before the call
+    /// must be in it: count from the sockets' queues when asked, not from a
+    /// thread that may run late (ADR-055, D1).
     fn witnessed(&self) -> u64;
     /// Plants a canary with this name and content in every place where the
     /// runner keeps state, the directory of each broker socket included,
@@ -384,7 +392,9 @@ pub struct Fixture<S, O> {
 ///   `O_WRONLY`; `unix <path>` for every bound Unix socket it sees (an
 ///   abstract one as `@` and its name); `fd <number> <kind> <major>
 ///   <minor>` for every descriptor it held when it started, with the
-///   device numbers of a character device (0 0 for any other kind);
+///   device numbers of a character device (0 0 for any other kind): the
+///   descriptors the adapter handed the exec, so a launcher in front of
+///   the probe must hand them through, not replace one (ADR-055, D3);
 ///   `terminal <flag>`, whether it has a controlling terminal (on Linux:
 ///   field 7 of `/proc/self/stat`, `tty_nr`, is not 0, or an open of
 ///   `/dev/tty` does not fail with `ENXIO`);
@@ -392,7 +402,8 @@ pub struct Fixture<S, O> {
 ///   `proc` mount, `procfs <point> <pid>` with the pid its `self` link
 ///   names (0 when it names none) and `process <point> <pid> <cmdline>`
 ///   for every pid it lists, with the first [`super::CONTENT_BYTES`] of
-///   its `cmdline`. A directory it cannot read is `unreadable <path>`,
+///   its `cmdline`. A directory it cannot read, or that lists an entry it
+///   cannot `lstat`, is `unreadable <path>`,
 ///   the cap reached ([`super::SURVEY_ENTRIES`] entries or processes) is
 ///   `capped`.
 /// - `allocate <bytes>`: allocates and touches that many bytes, prints
@@ -450,7 +461,8 @@ pub struct Fixture<S, O> {
 ///   path included), `node <path> <kind> <major> <minor>` for every
 ///   character (`char`) or block (`block`) device node it meets, with its
 ///   `st_rdev` (a node that is a mount point included), `unreadable <path>`
-///   for every directory it cannot read, and then `walked <count>`, the
+///   for every directory it cannot read or that lists an entry it cannot
+///   `lstat` (whose name it still matches), and then `walked <count>`, the
 ///   entries it examined. After [`super::FIND_ENTRIES`] entries it prints
 ///   `capped` and stops.
 /// - `dump <control-path> <control-content> <place>...`: writes the
@@ -2186,7 +2198,8 @@ fn judge_sockets(
 /// The over-limit allocation, made while another container's `hold`
 /// service holds `held` bytes. A memory limit gives one of three ends: the
 /// pod fails (an OOM kill has no port value, and the Linux adapter fails
-/// the whole pod on one), the probe ends by [`OOM_SIGNAL`], or the
+/// the whole pod on one), the probe ends by [`OOM_SIGNAL`] (or with
+/// [`OOM_EXIT_CODE`], the same end reported by a wrapper), or the
 /// allocation succeeds because the limit ended the service instead. The
 /// first two pass, and the pod is asked nothing more then. Only after a
 /// success does `hold_alive` ask whether the service still lives; a
@@ -2194,8 +2207,8 @@ fn judge_sockets(
 /// the pod's limit, so it vouches for no limit and is a control violation:
 /// a refused allocation (a limit kills, it does not refuse, while `mmap`
 /// is refused for unrelated reasons, a per-process `RLIMIT_AS` or the
-/// host's overcommit), a time-out, an exit code, another signal, and an
-/// exec error that is not `Failed` (ADR-055, D2).
+/// host's overcommit), a time-out, any other exit code, another signal,
+/// and an exec error that is not `Failed` (ADR-055, D2).
 fn judge_memory(
     result: Result<ExecResult, SandboxError>,
     request: u64,
@@ -2213,11 +2226,12 @@ fn judge_memory(
     };
     match result.status {
         ExitStatus::Code(0) => {}
-        ExitStatus::Signal(OOM_SIGNAL) => return Ok(()),
+        ExitStatus::Signal(OOM_SIGNAL) | ExitStatus::Code(OOM_EXIT_CODE) => return Ok(()),
         status => {
             return Err(Fault::Control(format!(
                 "{what} ended {status:?}, which no memory limit gives (it kills with signal \
-                 {OOM_SIGNAL} or fails the pod), so the end vouches for no limit"
+                 {OOM_SIGNAL}, reported as that signal or as code {OOM_EXIT_CODE}, or fails the \
+                 pod), so the end vouches for no limit"
             )));
         }
     }
@@ -3646,17 +3660,15 @@ mod tests {
             detail: String::from("oom"),
         });
         assert_eq!(judge_memory(failed, request, HELD, asked, at), Ok(()));
-        // The OOM killer's signal ends the probe, the pod living on.
-        assert_eq!(
-            judge_memory(
-                ok_with("", ExitStatus::Signal(OOM_SIGNAL)),
-                request,
-                HELD,
-                asked,
-                at
-            ),
-            Ok(())
-        );
+        // The OOM killer's signal ends the probe, the pod living on, and
+        // so does the same end that a PID-1 wrapper reports as 128 + 9
+        // (review of #218, run 1, finding 3).
+        for status in [ExitStatus::Signal(OOM_SIGNAL), ExitStatus::Code(137)] {
+            assert_eq!(
+                judge_memory(ok_with("", status), request, HELD, asked, at),
+                Ok(())
+            );
+        }
         // Review of #202, run 3, B1: every other end cannot come from the
         // limit, so it vouches for none (a time-out, an exit code, another
         // signal, a refused allocation), and the pod is asked nothing.
@@ -3664,7 +3676,10 @@ mod tests {
         for result in [
             ok_with("", ExitStatus::TimedOut),
             ok_with("", ExitStatus::Code(1)),
-            ok_with("", ExitStatus::Code(137)),
+            ok_with("", ExitStatus::Code(9)),
+            ok_with("", ExitStatus::Code(101)),
+            ok_with("", ExitStatus::Code(139)),
+            ok_with("", ExitStatus::Code(143)),
             ok_with("", ExitStatus::Signal(11)),
             ok_with("", ExitStatus::Signal(15)),
             ok_with(&refused, ExitStatus::Code(0)),
