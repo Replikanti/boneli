@@ -9,7 +9,8 @@
 //! workspace map per sandbox, [`MemoryGit`] holds fixed commits and has its
 //! own snapshot and diff formats ([`pack_tree`]), [`MemoryImageStore`] a
 //! fixed set of images, and [`MemoryDataSnapshot`] databases as lists of
-//! rows. Each adapter passes its port's contract suite in
+//! rows; [`MemoryReplica`] serves scripted test reports and keeps one copy
+//! of the data per run. Each adapter passes its port's contract suite in
 //! `boneli_app::contract` (`tests/contract.rs`; the `Evidence` suite in the
 //! unit tests of `src/evidence.rs`), and the mutant table of
 //! `boneli-replay-check` shows that every clause of those suites can fail.
@@ -27,6 +28,7 @@ mod evidence;
 mod forge;
 mod git;
 mod image;
+mod replica;
 mod sandbox;
 mod store;
 mod verifier;
@@ -42,6 +44,7 @@ pub use evidence::MemoryEvidence;
 pub use forge::{ForgeRequest, ForgeScript, MemoryForge};
 pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpack_tree};
 pub use image::MemoryImageStore;
+pub use replica::{MEMORY_FAILURE_EXIT, MemoryReplica, ReplicaScript};
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::MemoryEventStore;
 pub use verifier::{MemoryVerifier, VerifierRequest, VerifierScript};

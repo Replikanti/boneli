@@ -147,6 +147,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "git.rs: impl fmt::Display for GitError {",
     "image.rs: impl fmt::Display for ImageError {",
     "path.rs: impl fmt::Debug for TreePath {",
+    "replica.rs: impl fmt::Display for ReplicaError {",
     "sandbox.rs: impl fmt::Display for NameProblem {",
     "sandbox.rs: impl fmt::Debug for WorkspaceBytes {",
     "sandbox.rs: impl fmt::Display for LimitProblem {",
