@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "0cc9fde2",
-   "pr": 211,
+   "pr": 219,
    "note": "PRs 1-2 of 4 merged (#206 seal caps, #211 format and port); PR 3 (pod adapter) in progress",
-   "updated_at": "2026-12-04T03:11:42+00:00",
+   "updated_at": "2026-12-04T04:23:14+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2488,14 +2488,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T08:38:59+00:00",
-   "issue": 13,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "0cc9fde2",
-   "note": null
-  },
-  {
    "at": "2026-12-03T08:53:02+00:00",
    "issue": 182,
    "from": "implementing",
@@ -2886,6 +2878,14 @@
    "to": "implementing",
    "by": "0cc9fde2",
    "note": "PRs 1-2 of 4 merged (#206 seal caps, #211 format and port); PR 3 (pod adapter) in progress"
+  },
+  {
+   "at": "2026-12-04T04:23:14+00:00",
+   "issue": 13,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "0cc9fde2",
+   "note": null
   }
  ],
  "open": [
@@ -2918,7 +2918,7 @@
   217
  ],
  "xopen": [],
- "updated_at": "2026-12-04T03:11:42+00:00",
+ "updated_at": "2026-12-04T04:23:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
