@@ -246,6 +246,18 @@ systemd-run --user --scope -q -p Delegate=yes \
   `skipped:` and passes.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
   real adapter; its `wall-limit` runs a command of 20 s to its end.
+- `linux_sandbox_passes_isolation` is the isolation suite (ADR-055) on the
+  real adapter, each sub-check timed in its report lines (56 to 74 s in
+  all on the dev host at the 64 MiB floor, `cpu` the most). Its probe is
+  the test binary, started by `bash --norc --noprofile --posix` (which
+  hands it the exec's standard output, leaves a closed 0 or 2 closed and
+  names it, and is gone; never perl, which fills closed ones), in an
+  image of the probe, perl, bash, env and the libraries `ldd` lists for
+  them, so the run needs `ldd`, `/usr/bin/bash` and `/usr/bin/env` too.
+  The test prints the bash version it ran.
+  `linux_probe_is_not_vacuous` runs single sub-checks on flawed adapters
+  and the probe on the host; `probe_sees_a_controlling_terminal` needs a
+  pseudo-terminal (`/dev/ptmx`).
 - `adapter_timing_report` prints the times ADR-042 D8's hang bounds come
   from: 50 runs idle, and 3 at the CPU floor (`cpu_millis` 10) with 1 GiB
   of dirty heap in the runner. `BONELI_SANDBOX_LINUX_TIMING=full` runs the

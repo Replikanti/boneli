@@ -36,6 +36,7 @@ use crate::tree::Workspace;
 use crate::{HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError};
 
 mod contract;
+mod isolation;
 mod lifecycle;
 mod network;
 mod outcomes;
@@ -303,8 +304,10 @@ const ACTION_VAR: &str = "BONELI_SANDBOX_LINUX_PROBE";
 /// The probe mode of this binary; a no-op in a normal test run.
 #[test]
 fn probe_mode() {
-    if let Some(action) = std::env::var_os(ACTION_VAR) {
-        probe::main(&action.to_string_lossy());
+    match std::env::var_os(ACTION_VAR) {
+        Some(action) if action == isolation::ACTION => isolation::probe_main(),
+        Some(action) => probe::main(&action.to_string_lossy()),
+        None => {}
     }
 }
 
