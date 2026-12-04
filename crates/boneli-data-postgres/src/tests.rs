@@ -2,7 +2,9 @@
 //! failures (ADR-048, D7).
 
 use std::cell::Cell;
-use std::sync::{Arc, Barrier};
+use std::io::Read;
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use boneli_app::contract;
 use boneli_app::{
@@ -11,10 +13,11 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 
-use crate::adapter::PostgresData;
+use crate::adapter::{Opener, PostgresData};
 use crate::config::tests::config;
 use crate::config::{DumpFormat, Overridden, RegisteredDump};
 use crate::fake::{Call, FakePod, Outcome};
+use crate::host_file::Chunks;
 use crate::transport::{
     APPEND, CHUNK_BYTES, PREPARE, PSQL, REMOVE, RESTORE_DUMP, RESTORE_REGISTERED,
     RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL, SCRIPTS,
@@ -1403,20 +1406,26 @@ fn registered_file_changed_during_transport() {
     }
 }
 
-/// The transport bound on a fake clock of 10 ms per exec, 3 chunks and a
-/// configured wall time of 120,000 ms: with `transfer_ms` 30 the third
-/// append would start at the bound and never runs; with 40 the load
-/// completes. Every transport exec runs with the wall time left. An
-/// append killed at its cut wall time names `transfer_ms`.
+/// The transport bound on a fake clock of 3,000 ms per exec, 3 chunks and
+/// a configured wall time of 120,000 ms: with `transfer_ms` 9,000 the
+/// third append would start at the bound and never runs (inclusive: at
+/// elapsed == `transfer_ms` nothing more starts); with 12,000 the load
+/// completes, the end check riding on the read of chunk 3. Every
+/// transport exec runs with the wall time left. An append killed at its
+/// cut wall time names `transfer_ms`. Scaled by 300 from ADR-056's test:
+/// the fake milliseconds bound real waits for the reader thread now
+/// (ADR-059, D1), so the shortest wait a healthy read gets, the one for
+/// chunk 3, is 3,000 ms of real time; 10 ms waits would fail under CI
+/// load.
 #[test]
 fn transfer_deadline_bounds_the_transport() {
     let dir = HostDir::new("deadline");
     let bytes = rows_of(3);
     for (transfer_ms, walls, loads) in [
-        (30, vec![30, 20, 10], false),
-        (40, vec![40, 30, 20, 10], true),
+        (9_000, vec![9_000, 6_000, 3_000], false),
+        (12_000, vec![12_000, 9_000, 6_000, 3_000], true),
     ] {
-        let pod = Arc::new(FakePod::new().with_exec_ms(10));
+        let pod = Arc::new(FakePod::new().with_exec_ms(3_000));
         let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
         dump.transfer_ms = transfer_ms;
         let mut c = config();
@@ -1441,11 +1450,11 @@ fn transfer_deadline_bounds_the_transport() {
             assert_eq!(call.limits.wall_ms, 120_000, "{call:?}");
         }
         if loads {
-            result.expect("loads within 40 ms");
+            result.expect("loads within 12,000 ms");
         } else {
             let d = detail(result);
             assert_eq!(
-                d, "transfer of \"x\" passed transfer_ms 30 after chunk 2 of 3",
+                d, "transfer of \"x\" passed transfer_ms 9000 after chunk 2 of 3",
                 "{d}"
             );
             assert!(calls.iter().any(|c| c.script == REMOVE));
@@ -1453,9 +1462,9 @@ fn transfer_deadline_bounds_the_transport() {
         }
     }
     // An append killed at its cut wall time.
-    let pod = Arc::new(FakePod::new().with_exec_ms(10));
+    let pod = Arc::new(FakePod::new().with_exec_ms(3_000));
     let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
-    dump.transfer_ms = 40;
+    dump.transfer_ms = 12_000;
     let mut c = config();
     c.prefix = String::from("k");
     c.limits.wall_ms = 120_000;
@@ -1474,8 +1483,8 @@ fn transfer_deadline_bounds_the_transport() {
     let d = detail(data.load(&FakePod::id(), &src("registered:x")));
     assert!(
         d.starts_with(
-            "append chunk 2 of 3: timed out after 20 ms; the wall time was cut to what \
-                       was left of transfer_ms 40"
+            "append chunk 2 of 3: timed out after 6000 ms; the wall time was cut to what \
+                       was left of transfer_ms 12000"
         ),
         "{d}"
     );
@@ -1660,34 +1669,45 @@ fn registered_scripts_are_fixed() {
 }
 
 /// The mountinfo of a host whose procfs shows every process to every
-/// user, as the dev host's and the CI runners' do.
-const OPEN_PROC: &str =
-    "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n";
+/// user, as the dev host's and the CI runners' do, and whose `/` is a
+/// local file system.
+const OPEN_PROC: &[u8] =
+    b"56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n\
+1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
 
 /// A registered load crosses the host as exec arguments, so it is refused
 /// unless every procfs mount hides other users' processes (ADR-056, D8;
 /// #182 STOP 2): no hidepid, `hidepid=off`, no procfs mount and a
 /// mountinfo that does not parse all fail before any exec and before a
-/// name is issued, naming the override. `allow_dump_in_argv` lets each
-/// through and `overridden` reports it; a hidden host needs no override
-/// and reports nothing, also after an overridden load. Workspace and
-/// database sources are not gated.
+/// name is issued, naming the override. `allow_dump_in_argv` lets the
+/// first three through and `overridden` reports them; a mountinfo that
+/// does not parse refuses under the override too (ADR-059, D4). A hidden
+/// host needs no override and reports nothing, also after an overridden
+/// load. Workspace and database sources are not gated.
 #[test]
 fn registered_load_needs_hidden_processes() {
     let dir = HostDir::new("hidepid");
     let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
-    let off = OPEN_PROC.replace(" rw\n", " rw,hidepid=off\n");
-    let cases = [
-        ("no hidepid", OPEN_PROC, "/proc has no hidepid"),
-        ("hidepid=off", off.as_str(), "/proc has hidepid=off"),
+    let off = String::from_utf8(OPEN_PROC.to_vec())
+        .expect("ASCII")
+        .replacen(" rw\n", " rw,hidepid=off\n", 1);
+    let cases: [(&str, &[u8], &str, bool); 4] = [
+        ("no hidepid", OPEN_PROC, "/proc has no hidepid", true),
+        ("hidepid=off", off.as_bytes(), "/proc has hidepid=off", true),
         (
             "no procfs",
-            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
             "lists no procfs mount",
+            true,
         ),
-        ("malformed", "not a mountinfo line\n", "cannot be judged"),
+        (
+            "malformed",
+            b"not a mountinfo line\n",
+            "cannot be judged",
+            false,
+        ),
     ];
-    for (what, mountinfo, why) in cases {
+    for (what, mountinfo, why, overridable) in cases {
         let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
         let data = with_dumps(&pod, vec![dump.clone()]).with_mountinfo(Some(mountinfo));
         let d = detail(data.load(&FakePod::id(), &src("registered:x")));
@@ -1712,8 +1732,18 @@ fn registered_load_needs_hidden_processes() {
         let data = PostgresData::new(Arc::clone(&pod), c)
             .expect("a valid config")
             .with_mountinfo(Some(mountinfo));
-        data.load(&FakePod::id(), &src("registered:x"))
-            .expect("loads under the override");
+        let loaded = data.load(&FakePod::id(), &src("registered:x"));
+        if !overridable {
+            let d = detail(loaded);
+            assert!(
+                d.contains(why) && d.contains("does not cover"),
+                "{what}: {d}"
+            );
+            assert!(pod.calls().is_empty(), "{what}: {:?}", pod.calls());
+            assert!(data.overridden().is_empty(), "{what}");
+            continue;
+        }
+        loaded.expect("loads under the override");
         let reported = data.overridden();
         assert_eq!(reported.len(), 1, "{what}: {reported:?}");
         let Overridden::DumpInArgv { why: said } = &reported[0];
@@ -1741,11 +1771,11 @@ fn registered_load_needs_hidden_processes() {
     assert!(data.overridden().is_empty());
 }
 
-/// On this host, the gate reads the runner's real mountinfo and decides
-/// as the parser does on it.
+/// On this host, the gate reads the runner's real mountinfo, as bytes,
+/// and decides as the parser does on it.
 #[test]
 fn registered_gate_reads_the_real_host() {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let text = std::fs::read("/proc/self/mountinfo").expect("mountinfo");
     let mounts = crate::host::parse_mountinfo(&text).expect("this host's mountinfo parses");
     let exposed = crate::host::argv_exposure(&mounts);
     let dir = HostDir::new("realhost");
@@ -1761,5 +1791,650 @@ fn registered_gate_reads_the_real_host() {
             let d = detail(result);
             assert!(d.contains(&why), "{d}");
         }
+    }
+}
+
+// ------------------------------------------- the reader thread (ADR-059)
+
+/// The hang bound of every load in the tests below: a regression that
+/// blocks the load fails the test instead of hanging the suite.
+const HANG_BOUND: Duration = Duration::from_secs(60);
+
+/// Runs `f` on its own thread and returns its result, or fails once it
+/// has run for [`HANG_BOUND`].
+fn bounded<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(HANG_BOUND) {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{what}: still running after {HANG_BOUND:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: panicked"),
+    }
+}
+
+type Data = Arc<PostgresData<FakePod>>;
+
+/// A registered load of `name` on `data`, under [`bounded`], with how
+/// long it took.
+fn load_bounded(data: &Data, source: &str) -> (Result<SnapshotId, DataError>, Duration) {
+    let data = Arc::clone(data);
+    let source = String::from(source);
+    let what = source.clone();
+    bounded(&what, move || {
+        let started = Instant::now();
+        let result = data.load(&FakePod::id(), &src(&source));
+        (result, started.elapsed())
+    })
+}
+
+/// The real file of a registration, opened plainly: what a test opener
+/// does on the calls it does not hang.
+fn plain(dump: &RegisteredDump) -> Result<Chunks<Box<dyn Read + Send>>, String> {
+    let file = std::fs::File::open(&dump.path).map_err(|e| e.to_string())?;
+    Ok(Chunks::new(Box::new(file), dump.bytes))
+}
+
+/// The read end of a pipe whose write end the test holds: a read on it
+/// blocks in the kernel until the test drops the writer.
+fn hang() -> (std::io::PipeReader, std::io::PipeWriter) {
+    std::io::pipe().expect("pipe")
+}
+
+/// An adapter over `dumps` whose registered dumps open through `opener`.
+fn with_opener(pod: &Arc<FakePod>, dumps: Vec<RegisteredDump>, opener: Opener) -> Data {
+    Arc::new(with_dumps(pod, dumps).with_opener(opener))
+}
+
+/// An opener whose first call returns `prefix` and then the pipe, whose
+/// reads block; later calls open the file.
+fn hanging_after(prefix: Vec<u8>, pipe: std::io::PipeReader) -> Opener {
+    let pipe = Mutex::new(Some(pipe));
+    Arc::new(move |dump: &RegisteredDump| {
+        let taken = pipe.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match taken {
+            Some(pipe) => {
+                let reader: Box<dyn Read + Send> =
+                    Box::new(std::io::Cursor::new(prefix.clone()).chain(pipe));
+                Ok(Chunks::new(reader, dump.bytes))
+            }
+            None => plain(dump),
+        }
+    })
+}
+
+/// An opener whose first call for `name` blocks in a read of the pipe
+/// before any path step, as a lookup through a hung mount does; every
+/// other call opens the file.
+fn hanging_lookup(name: &'static str, pipe: std::io::PipeReader) -> Opener {
+    let pipe = Mutex::new(Some(pipe));
+    Arc::new(move |dump: &RegisteredDump| {
+        if dump.name == name {
+            let taken = pipe.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mut pipe) = taken {
+                let mut byte = [0u8; 1];
+                let _ = pipe.read(&mut byte);
+                return Err(String::from("released"));
+            }
+        }
+        plain(dump)
+    })
+}
+
+/// A fake pod whose execs take enough on the fake clock that `before` of
+/// them leave 250 ms of a `transfer_ms` of 30,000 for the read after
+/// them. The healthy steps cost no real time, so CPU load cannot use the
+/// bound up before the hang (a real clock with `transfer_ms` 250 did, in
+/// the loaded flake check), and the hung read waits 250 ms of real time.
+fn pod_leaving_250_ms(before: u64) -> Arc<FakePod> {
+    Arc::new(FakePod::new().with_exec_ms((30_000 - 250) / before))
+}
+
+/// A read that hangs fails the load within `transfer_ms`, naming the
+/// chunk and the time that was left (ADR-059, D1): at chunk 1 of 1 and at
+/// chunk 2 of 2. The file in the pod is removed, no database is made, and
+/// the hung read waited at least what was left.
+#[test]
+fn hung_read_fails_within_transfer_ms() {
+    let dir = HostDir::new("hungread");
+    for chunks in [1, 2] {
+        let bytes = rows_of(chunks);
+        let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
+        dump.transfer_ms = 30_000;
+        let (pipe, writer) = hang();
+        let prefix = bytes[..CHUNK_BYTES * (chunks - 1)].to_vec();
+        // The prepare and `chunks - 1` appends run before the hung read.
+        let pod = pod_leaving_250_ms(chunks as u64);
+        let data = Arc::new(
+            with_dumps(&pod, vec![dump])
+                .with_clock(pod.clock())
+                .with_opener(hanging_after(prefix, pipe)),
+        );
+        let (result, took) = load_bounded(&data, "registered:x");
+        let d = detail(result);
+        let step = format!("append chunk {chunks} of {chunks}");
+        assert!(
+            d.starts_with(&format!(
+                "{step}: no answer from the host within the 250 ms left of transfer_ms 30000"
+            )),
+            "{d}"
+        );
+        assert!(took >= Duration::from_millis(250), "{took:?}");
+        let calls = pod.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.script == APPEND).count(),
+            chunks - 1
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.script == REMOVE && c.args == ["/tmp/boneli-data/k_s1"])
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.statement().is_some_and(|s| s.starts_with("CREATE")))
+        );
+        assert!(pod.tmp_files().is_empty());
+        drop(writer);
+    }
+}
+
+/// A lookup that hangs, standing in for one through a stacking mount
+/// whose layer is on a hung server (gap 3) or a mount the list misses,
+/// fails the load at the open within `transfer_ms`, with nothing run in
+/// the pod and no name issued (ADR-059, D1).
+#[test]
+fn hung_lookup_fails_within_transfer_ms() {
+    let dir = HostDir::new("hunglookup");
+    let mut dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    dump.transfer_ms = 250;
+    let (pipe, writer) = hang();
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    let data = with_opener(&pod, vec![dump], hanging_lookup("x", pipe));
+    let (result, took) = load_bounded(&data, "registered:x");
+    let d = detail(result);
+    assert_eq!(
+        d,
+        "open the registered dump \"x\": no answer from the host within transfer_ms 250: a \
+         lookup or a read on the way to the dump hangs; the reader is left behind (ADR-059, D1)"
+    );
+    assert!(took >= Duration::from_millis(249), "{took:?}");
+    assert!(pod.calls().is_empty(), "{:?}", pod.calls());
+    let (snapshot, _) = load_bounded(&data, "database:seeded");
+    assert_eq!(snapshot.expect("a later load").as_str(), "k_s1");
+    drop(writer);
+}
+
+/// Every byte comes, then the end check's read hangs: the load fails at
+/// the last chunk's wait within `transfer_ms`, not with "grew past", and
+/// the last chunk is never appended.
+#[test]
+fn hung_end_check_fails_within_transfer_ms() {
+    let dir = HostDir::new("hungend");
+    let bytes = rows_of(2);
+    let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
+    dump.transfer_ms = 30_000;
+    let (pipe, writer) = hang();
+    // The prepare and append 1 run before the wait for chunk 2.
+    let pod = pod_leaving_250_ms(2);
+    let data = Arc::new(
+        with_dumps(&pod, vec![dump])
+            .with_clock(pod.clock())
+            .with_opener(hanging_after(bytes, pipe)),
+    );
+    let (result, took) = load_bounded(&data, "registered:x");
+    let d = detail(result);
+    assert!(
+        d.starts_with(
+            "append chunk 2 of 2: no answer from the host within the 250 ms left of \
+             transfer_ms 30000"
+        ),
+        "{d}"
+    );
+    assert!(!d.contains("grew past"), "{d}");
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert_eq!(pod.calls().iter().filter(|c| c.script == APPEND).count(), 1);
+    drop(writer);
+}
+
+/// A read waits only for what is left of `transfer_ms` (ADR-059, D1): the
+/// prepare takes 29,700 of 30,000 ms on the fake clock, so the hung read
+/// of chunk 1 waits about 300 ms of real time, not 30 s; at 29,999 ms,
+/// one below the bound, it still waits, for the 1 ms left.
+#[test]
+fn read_waits_only_the_time_left() {
+    let dir = HostDir::new("timeleft");
+    for (prepare_ms, left_ms) in [(29_700, 300), (29_999, 1)] {
+        let mut dump = dir.dump("x", &rows_of(1), DumpFormat::Custom);
+        dump.transfer_ms = 30_000;
+        let (pipe, writer) = hang();
+        let pod = Arc::new(FakePod::new().with_exec_ms(prepare_ms));
+        let data = Arc::new(
+            with_dumps(&pod, vec![dump])
+                .with_clock(pod.clock())
+                .with_opener(hanging_after(Vec::new(), pipe)),
+        );
+        let (result, took) = load_bounded(&data, "registered:x");
+        let d = detail(result);
+        assert!(
+            d.starts_with(&format!(
+                "append chunk 1 of 1: no answer from the host within the {left_ms} ms left \
+                 of transfer_ms 30000"
+            )),
+            "{d}"
+        );
+        assert!(took >= Duration::from_millis(left_ms), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        drop(writer);
+    }
+}
+
+/// Loads `source` until it does not fail with `refusal` in its detail,
+/// for up to [`HANG_BOUND`]: the earlier reader ends once the test
+/// released its pipe, a moment later. An open that got no answer within
+/// a short `transfer_ms` because the host was busy is tried again too:
+/// its reader is healthy and ends at once.
+fn load_once_ended(data: &Data, source: &str, refusal: &str) -> SnapshotId {
+    let started = Instant::now();
+    loop {
+        match load_bounded(data, source).0 {
+            Ok(snapshot) => return snapshot,
+            Err(DataError::Failed { detail })
+                if detail.contains(refusal) || detail.contains("no answer from the host") =>
+            {
+                assert!(started.elapsed() < HANG_BOUND, "{detail}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+}
+
+/// After a hung read (ADR-059, D2; #207 STOP 1): a later load of the same
+/// registered dump is refused at once while the abandoned reader has not
+/// ended, naming its path, with nothing run and no name issued; another
+/// registered dump and a `database:` source keep loading; once the read
+/// returns, the dump loads again.
+#[test]
+fn earlier_stuck_reader_refuses_registered_loads() {
+    let dir = HostDir::new("stuck");
+    let mut x = dir.dump("x", &seed(&["x"]), DumpFormat::Custom);
+    x.transfer_ms = 200;
+    let y = dir.dump("y", &seed(&["y"]), DumpFormat::Custom);
+    let path_x = x.path.clone();
+    let (pipe, writer) = hang();
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    // The fake clock: the transport of the 200 ms dump costs no real time.
+    let data = Arc::new(
+        with_dumps(&pod, vec![x, y])
+            .with_clock(pod.clock())
+            .with_opener(hanging_lookup("x", pipe)),
+    );
+    let (first, took) = load_bounded(&data, "registered:x");
+    assert!(detail(first).contains("no answer from the host within transfer_ms 200"));
+    assert!(took >= Duration::from_millis(199), "{took:?}");
+    let refusal = format!(
+        "open the registered dump \"x\": an earlier read of {} got no answer within \
+         transfer_ms and has not returned; loads of this file wait until it does (ADR-059, D2)",
+        path_x.display()
+    );
+    let (second, _) = load_bounded(&data, "registered:x");
+    assert_eq!(detail(second), refusal);
+    assert!(pod.calls().is_empty(), "{:?}", pod.calls());
+    let (other, _) = load_bounded(&data, "registered:y");
+    assert_eq!(other.expect("another dump loads").as_str(), "k_s1");
+    let (seeded, _) = load_bounded(&data, "database:seeded");
+    assert_eq!(seeded.expect("a database loads").as_str(), "k_s2");
+    let (third, _) = load_bounded(&data, "registered:x");
+    assert_eq!(detail(third), refusal);
+    drop(writer);
+    let snapshot = load_once_ended(&data, "registered:x", "an earlier read of");
+    assert_eq!(snapshot.as_str(), "k_s3");
+    assert_eq!(pod.rows("k_s3").expect("rows"), ["x"]);
+}
+
+/// Two names registered with one path string share the refusal: the key
+/// is the path, not the name (ADR-059, D2). A dump at another path loads.
+#[test]
+fn alias_names_share_the_refusal() {
+    let dir = HostDir::new("alias");
+    let mut a = dir.dump("a", &seed(&["a"]), DumpFormat::Custom);
+    a.transfer_ms = 200;
+    let b = RegisteredDump {
+        name: String::from("b"),
+        transfer_ms: 60_000,
+        ..a.clone()
+    };
+    let c = dir.dump("c", &seed(&["c"]), DumpFormat::Custom);
+    let (pipe, writer) = hang();
+    let pod = Arc::new(FakePod::new());
+    let data = with_opener(&pod, vec![a.clone(), b, c], hanging_lookup("a", pipe));
+    let (first, _) = load_bounded(&data, "registered:a");
+    assert!(detail(first).contains("no answer from the host within transfer_ms 200"));
+    let (alias, took) = load_bounded(&data, "registered:b");
+    let d = detail(alias);
+    assert!(
+        d.starts_with(&format!(
+            "open the registered dump \"b\": an earlier read of {} got no answer",
+            a.path.display()
+        )),
+        "{d}"
+    );
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert!(pod.calls().is_empty(), "{:?}", pod.calls());
+    let (other, _) = load_bounded(&data, "registered:c");
+    assert_eq!(other.expect("another path loads").as_str(), "k_s1");
+    drop(writer);
+    load_once_ended(&data, "registered:b", "an earlier read of");
+}
+
+/// The abandoned reader is listed the moment its wait gets no answer, not
+/// when its load returns (ADR-059, D2): a load of the same path that
+/// starts while the first load still removes its file in the pod is
+/// refused at once, and only one reader was ever started on that path.
+#[test]
+fn abandoned_reader_refuses_loads_during_its_cleanup() {
+    let dir = HostDir::new("cleanup");
+    let mut dump = dir.dump("x", &rows_of(1), DumpFormat::Custom);
+    dump.transfer_ms = 30_000;
+    // Every open of the file hangs in its first read; the test holds the
+    // writers and drops them at its end, so every reader ends.
+    let writers = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&writers);
+    let opener: Opener = Arc::new(move |dump: &RegisteredDump| {
+        let (pipe, writer) = hang();
+        held.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(writer);
+        Ok(Chunks::new(
+            Box::new(pipe) as Box<dyn Read + Send>,
+            dump.bytes,
+        ))
+    });
+    let started = || writers.lock().unwrap_or_else(PoisonError::into_inner).len();
+    // The prepare leaves 250 ms on the fake clock for the hung read.
+    let pod = pod_leaving_250_ms(1);
+    let data = Arc::new(
+        with_dumps(&pod, vec![dump])
+            .with_clock(pod.clock())
+            .with_opener(opener),
+    );
+    // The first load's remove of its file waits until the second load
+    // has returned.
+    let (cleaning, in_cleanup) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    pod.before_remove(move || {
+        let _ = cleaning.send(());
+        let _ = released.recv();
+    });
+    let first = {
+        let data = Arc::clone(&data);
+        std::thread::spawn(move || load_bounded(&data, "registered:x").0)
+    };
+    in_cleanup
+        .recv_timeout(HANG_BOUND)
+        .expect("the first load reaches its cleanup");
+    assert_eq!(started(), 1);
+    let (second, _) = load_bounded(&data, "registered:x");
+    let readers = started();
+    release.send(()).expect("the first load waits");
+    let first = first.join().expect("the first load returns");
+    assert_eq!(readers, 1, "readers started on the path");
+    assert!(detail(first).starts_with(
+        "append chunk 1 of 1: no answer from the host within the 250 ms left of \
+             transfer_ms 30000"
+    ));
+    let d = detail(second);
+    assert!(
+        d.contains("an earlier read of") && d.contains("got no answer within transfer_ms"),
+        "{d}"
+    );
+    writers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// A reader that ends a moment after its load returned is waited for,
+/// not refused (ADR-059, D2): 50 consecutive loads of a small dump through
+/// the real open all succeed; and 25 loads of a dump of two chunks that
+/// fail at the first append, whose readers, still holding the file for
+/// chunk 2, close it 50 ms after the load returned, each followed by a
+/// load of the same dump, which waits and succeeds. (A reader whose load
+/// took its last chunk has closed the file before that answer, so the
+/// window is after a load that ended early.)
+#[test]
+fn back_to_back_registered_loads_do_not_refuse() {
+    let dir = HostDir::new("backtoback");
+    let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    let pod = Arc::new(FakePod::new());
+    let data = Arc::new(with_dumps(&pod, vec![dump]));
+    for k in 1..=50 {
+        let (result, _) = load_bounded(&data, "registered:x");
+        assert_eq!(result.expect("loads").as_str(), format!("k_s{k}"));
+    }
+
+    /// A file whose close takes 50 ms.
+    struct SlowClose(std::fs::File);
+    impl Read for SlowClose {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let opener: Opener = Arc::new(|dump: &RegisteredDump| {
+        let file = std::fs::File::open(&dump.path).map_err(|e| e.to_string())?;
+        let reader: Box<dyn Read + Send> = Box::new(SlowClose(file));
+        Ok(Chunks::new(reader, dump.bytes))
+    });
+    let two = dir.dump("y", &rows_of(2), DumpFormat::Custom);
+    let pod = Arc::new(FakePod::new());
+    let data = with_opener(&pod, vec![two], opener);
+    for _ in 0..25 {
+        pod.fail(
+            |c| c.script == APPEND,
+            Outcome::Status(ExitStatus::Code(1), b"boom".to_vec()),
+            1,
+        );
+        let (failed, _) = load_bounded(&data, "registered:y");
+        let d = detail(failed);
+        assert!(d.starts_with("append chunk 1 of 2: exit code 1"), "{d}");
+        let (result, _) = load_bounded(&data, "registered:y");
+        result.expect("the next load waits for the closing reader");
+    }
+}
+
+/// Under `allow_dump_in_argv` the mount check still runs (ADR-059, D3 and
+/// D4): a mountinfo that does not parse, one with no mount covering the
+/// dump, an NFS mount at a directory whose name is not UTF-8 holding the
+/// dump (read from a file, as the runner's is) and a `fuse.\xff` mount
+/// above the dump each refuse, with nothing run and no name issued. The
+/// same host without the refused mount loads and reports the override.
+#[test]
+fn override_never_skips_the_mount_check() {
+    let dir = HostDir::new("override");
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut raw = dir.0.as_os_str().as_bytes().to_vec();
+    raw.extend_from_slice(b"/d\xff");
+    let holder = std::path::PathBuf::from(std::ffi::OsString::from_vec(raw.clone()));
+    std::fs::create_dir(&holder).expect("a directory not in UTF-8");
+    let bytes = seed(&["a"]);
+    let path = holder.join("x");
+    std::fs::write(&path, &bytes).expect("dump");
+    let dump = RegisteredDump {
+        name: String::from("x"),
+        path,
+        bytes: bytes.len() as u64,
+        sha256: hex(&bytes),
+        format: DumpFormat::Custom,
+        transfer_ms: 60_000,
+    };
+    // The mount point as the kernel prints it: blanks, tabs, newlines and
+    // backslashes escaped, every other byte raw.
+    let printed = |point: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for &b in point {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\\') {
+                out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+            } else {
+                out.push(b);
+            }
+        }
+        out
+    };
+    let with_line = |point: &[u8], fs_type: &[u8]| -> Vec<u8> {
+        let mut text = OPEN_PROC.to_vec();
+        text.extend_from_slice(b"90 1 0:80 / ");
+        text.extend_from_slice(&printed(point));
+        text.extend_from_slice(b" rw - ");
+        text.extend_from_slice(fs_type);
+        text.extend_from_slice(b" srv:/x rw\n");
+        text
+    };
+    let fixture = dir.0.join("mountinfo");
+    let only_proc: &[u8] =
+        b"56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n";
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        (
+            "malformed",
+            b"not a mountinfo line\n".to_vec(),
+            "the runner's mountinfo cannot be judged",
+        ),
+        (
+            "no covering mount",
+            only_proc.to_vec(),
+            "no mount in the runner's mountinfo covers",
+        ),
+        (
+            "NFS at a non-UTF-8 directory",
+            with_line(&raw, b"nfs4"),
+            "is NFS (nfs4)",
+        ),
+        (
+            "fuse.\\xff above the dump",
+            with_line(dir.0.as_os_str().as_bytes(), b"fuse.\xff"),
+            "is FUSE (fuse.\\xff)",
+        ),
+    ];
+    let overridden = |pod: &Arc<FakePod>| {
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.dumps = vec![dump.clone()];
+        c.allow_dump_in_argv = true;
+        PostgresData::new(Arc::clone(pod), c)
+            .expect("a valid config")
+            .with_mountinfo_file(fixture.clone())
+    };
+    for (what, text, why) in cases {
+        std::fs::write(&fixture, &text).expect("fixture");
+        let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+        let data = overridden(&pod);
+        let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+        assert!(d.contains(why), "{what}: {d}");
+        assert!(pod.calls().is_empty(), "{what}: {:?}", pod.calls());
+        let snapshot = data
+            .load(&FakePod::id(), &src("database:seeded"))
+            .expect("a later load");
+        assert_eq!(snapshot.as_str(), "k_s1", "{what}: a name was issued");
+    }
+    std::fs::write(&fixture, OPEN_PROC).expect("fixture");
+    let pod = Arc::new(FakePod::new());
+    let data = overridden(&pod);
+    data.load(&FakePod::id(), &src("registered:x"))
+        .expect("loads under the override");
+    let reported = data.overridden();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].to_string().contains("/proc has no hidepid"));
+}
+
+/// The runner's mountinfo is read as bytes (ADR-059, D3): a mount point
+/// with a raw `0xff` elsewhere on the host, which any user can make
+/// through `fusermount3`, does not stop a registered load on a hidden
+/// host.
+#[test]
+fn registered_load_reads_raw_mountinfo_bytes() {
+    let dir = HostDir::new("rawbytes");
+    let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    let fixture = dir.0.join("mountinfo");
+    let mut text = crate::adapter::HIDDEN_PROC.to_vec();
+    text.extend_from_slice(b"95 1 0:90 / /media/u/\xff\\040x rw - fuse.sshfs src rw\n");
+    std::fs::write(&fixture, &text).expect("fixture");
+    let pod = Arc::new(FakePod::new());
+    let data = with_dumps(&pod, vec![dump]).with_mountinfo_file(fixture);
+    data.load(&FakePod::id(), &src("registered:x"))
+        .expect("loads");
+    assert!(data.overridden().is_empty());
+}
+
+/// `transfer_ms` at `u64::MAX` overflows no deadline: the waits have no
+/// bound, which is what the operator set, and the load succeeds.
+#[test]
+fn huge_transfer_ms_does_not_overflow() {
+    let dir = HostDir::new("huge");
+    let mut dump = dir.dump("x", &rows_of(2), DumpFormat::Custom);
+    dump.transfer_ms = u64::MAX;
+    let pod = Arc::new(FakePod::new());
+    let data = Arc::new(with_dumps(&pod, vec![dump]));
+    let (result, _) = load_bounded(&data, "registered:x");
+    result.expect("loads");
+}
+
+/// A reader thread that panics fails the load with its own detail, and
+/// the panic never reaches the caller; nothing runs, no name is issued.
+#[test]
+fn reader_panic_fails_the_load() {
+    let dir = HostDir::new("panic");
+    let dump = dir.dump("x", &seed(&["a"]), DumpFormat::Custom);
+    let pod = Arc::new(FakePod::new().with_database("seeded", &["s"]));
+    let opener: Opener = Arc::new(|_: &RegisteredDump| panic!("the opener panics"));
+    let data = with_opener(&pod, vec![dump], opener);
+    let (result, _) = load_bounded(&data, "registered:x");
+    assert_eq!(
+        detail(result),
+        "open the registered dump \"x\": the reader of the registered dump ended without an \
+         answer (ADR-059, D1)"
+    );
+    assert!(pod.calls().is_empty(), "{:?}", pod.calls());
+    let (snapshot, _) = load_bounded(&data, "database:seeded");
+    assert_eq!(snapshot.expect("a later load").as_str(), "k_s1");
+}
+
+/// Two registered loads at once on one adapter each have their own
+/// reader and both succeed, of two dumps and of the same dump.
+#[test]
+fn parallel_registered_loads() {
+    let dir = HostDir::new("parallel");
+    let x = dir.dump("x", &rows_of(3), DumpFormat::Custom);
+    let y = dir.dump("y", &rows_of(2), DumpFormat::DirectoryTar);
+    for (first, second) in [
+        ("registered:x", "registered:y"),
+        ("registered:x", "registered:x"),
+    ] {
+        let pod = Arc::new(FakePod::new());
+        let data = Arc::new(with_dumps(&pod, vec![x.clone(), y.clone()]));
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = [first, second]
+            .into_iter()
+            .map(|source| {
+                let (data, barrier) = (Arc::clone(&data), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_bounded(&data, source).0
+                })
+            })
+            .collect();
+        let names: std::collections::BTreeSet<String> = handles
+            .into_iter()
+            .map(|h| String::from(h.join().expect("joined").expect("both load").as_str()))
+            .collect();
+        assert_eq!(names.len(), 2, "{first} {second}");
     }
 }

@@ -52,7 +52,11 @@ pub struct RegisteredDump {
     pub format: DumpFormat,
     /// The bound on its transport into the pod, in milliseconds: the
     /// prepare and every append start within it, each cut to what is left
-    /// (ADR-056, D3). The restore runs under [`PostgresConfig::limits`].
+    /// (ADR-056, D3). It also bounds the host's side (ADR-059, D1 and D2):
+    /// the open, its checks and the wait for earlier readers of the same
+    /// path get at most `transfer_ms` from the load's start, and each
+    /// chunk read at most what is left of the transport's bound. The
+    /// restore runs under [`PostgresConfig::limits`].
     pub transfer_ms: u64,
 }
 
@@ -87,7 +91,10 @@ pub struct PostgresConfig {
     /// exec arguments, and a load is refused unless every procfs mount the
     /// runner sees hides other users' processes (`hidepid`). Off by
     /// default; what it lets through is reported by
-    /// [`PostgresData::overridden`](crate::PostgresData::overridden).
+    /// [`PostgresData::overridden`](crate::PostgresData::overridden). It
+    /// covers `hidepid` only: a mountinfo that cannot be read or parsed,
+    /// or that has no mount covering the dump, refuses the load anyway
+    /// (ADR-059, D4).
     pub allow_dump_in_argv: bool,
 }
 

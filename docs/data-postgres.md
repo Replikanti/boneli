@@ -45,18 +45,28 @@ whose bytes differ fails the load with both digests in the detail.
 
 ## Where a dump may sit
 
-A load opens the file only if (ADR-056 D2):
+A load opens the file only if (ADR-056 D2, ADR-059):
 
-- it lies on a local file system: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda,
-  FUSE (sshfs, virtiofs, GlusterFS, ...), OCFS2 and GFS2 are refused at
-  the dump and on every mount above it, because a lookup or read there
-  can wait on a server or a daemon without end, and nothing bounds a
-  read on the host; overlayfs and eCryptfs are refused where the dump
-  sits, but not above it (an overlay at `/` on ostree or composefs hosts
-  is fine for a dump on the local file system at `/var`). Other cluster
-  and network file systems (Lustre, GPFS, BeeGFS, OrangeFS) and a local
-  file system on a loop device backed by a network file are not
-  detected: do not put a dump there;
+- it lies on a local file system, because a lookup or read on a network
+  file system can wait on a server or a daemon without end:
+  - refused at the dump and on every mount above it, by the type the
+    runner's mountinfo shows: NFS, SMB/CIFS, 9p, Ceph, AFS, Coda, FUSE
+    (sshfs, virtiofs, GlusterFS, every `fuse.<subtype>` and
+    `fuseblk.<subtype>`, ...), OCFS2, GFS2, Lustre, BeeGFS, OrangeFS and
+    the shared folders of VirtualBox;
+  - refused only where the dump itself sits, by the type of the opened
+    file, because their mountinfo names are not known for sure: GPFS,
+    ACFS, IBRIX, PanFS, StorNext and the shared folders of VMware and
+    Parallels. A lookup through one of them above the dump is not
+    refused; the bounded wait below covers its hang;
+  - overlayfs, eCryptfs and aufs are refused where the dump sits, but not
+    above it (an overlay at `/` on ostree or composefs hosts is fine for
+    a dump on the local file system at `/var`);
+- the runner's `/proc/self/mountinfo` can be read and parsed and has a
+  mount that covers the dump's path. This holds also under
+  `allow_dump_in_argv`, which covers only the `hidepid` check below:
+  without the mountinfo the mount check cannot run, so the load is
+  refused;
 - every directory above it is owned by root or the runner's user and not
   writable by its group or others, unless sticky (`/tmp`), as for the
   shim: whoever could rename one could put another file in the dump's
@@ -66,6 +76,28 @@ A load opens the file only if (ADR-056 D2):
 
 So keep dumps in a directory such as `/srv/boneli/dumps` (`chmod 700`,
 owned by the runner's user) on a local disk, at mode 0600.
+
+**A hang anywhere else is bounded by `transfer_ms`** (ADR-059). The list
+above is a fast path; it cannot see a local file system on a loop, NBD,
+iSCSI or NVMe-oF device whose storage is on the network, a stacking
+mount above the dump whose layer is, or a network file system it does
+not name. So every host step of a load (the mount check, the path
+checks, the open, each chunk read and the end check) runs on a thread of
+its own, `boneli-dumpread`, and the load waits at most `transfer_ms`
+for the open and at most what is left of it for each chunk. A load that
+gets no answer in time fails with `no answer from the host within ...`.
+
+What a hung read leaves behind: its thread, blocked in the kernel, with
+one open file descriptor and at most one chunk (98,301 bytes) of memory,
+until the read returns or the runner exits. Until then every later load
+of the same registered path is refused at once (`an earlier read of
+<path> got no answer within transfer_ms and has not returned`); other
+registered dumps and every other source keep loading. To clear it, fix
+the mount (the read then returns and the next load of that file works)
+or restart the runner. The stuck threads of one runner are at most the
+number of distinct registered paths plus the loads in flight when a
+file system hung, so the composition root keeps one `PostgresData` for
+all registered loads of a process.
 
 ## Hiding the dump from other users
 
@@ -112,8 +144,10 @@ user from that rule or accept that the audit log holds the dump.
 To load on a host that does not hide processes, set
 `PostgresConfig::allow_dump_in_argv`. The adapter then loads, and
 `PostgresData::overridden()` reports what it let through
-(`allow_dump_in_argv: ...`) for your log. This is a stop-gap until the
-sandbox can pass an input to a command (#13).
+(`allow_dump_in_argv: ...`) for your log. The override covers this
+check only: a mountinfo that cannot be read or parsed, or that has no
+mount covering the dump, refuses the load anyway (ADR-059). This is a
+stop-gap until the sandbox can pass an input to a command (#13).
 
 ## Sizing
 

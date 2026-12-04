@@ -2,9 +2,10 @@
 //! (ADR-048, D5; ADR-052; ADR-056).
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus, Limits, Sandbox,
@@ -15,7 +16,7 @@ use boneli_domain::RunId;
 use crate::config::{ConfigProblem, DumpFormat, Overridden, PostgresConfig, RegisteredDump};
 use crate::detail::{self, failed, from_exec, from_sandbox};
 use crate::host::{self, Mount};
-use crate::host_file::{self, Chunks};
+use crate::host_file::{self, Ended, Failure, Reader};
 use crate::source::{self, DbName, DbOid, DumpName, Source};
 use crate::sql;
 use crate::transport::{
@@ -23,13 +24,81 @@ use crate::transport::{
     RESTORE_REGISTERED_DIRECTORY, RESTORE_SQL, SCRIPTS, chunks, encode, file_for,
 };
 
-/// A registered dump opened on the host for one load (ADR-056, D2).
-type Opened = (RegisteredDump, Chunks<File>);
+/// A registered dump opened on the host for one load (ADR-056, D2), with
+/// the reader thread that does every host step of it (ADR-059, D1). It
+/// leaves its reader in the adapter's list, so a later load of the same
+/// path knows whether this one has ended (D2): an abandoned reader the
+/// moment a wait for it gets no answer, before this load's cleanup runs,
+/// and any other reader that has not ended on drop, on every path.
+struct Opened {
+    dump: RegisteredDump,
+    reader: Reader,
+    listing: Listing,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let abandoned = self.reader.abandoned();
+        self.listing.list(&self.dump, &self.reader, abandoned);
+    }
+}
+
+/// The adapter's list of earlier readers, as one load holds it: it lists
+/// that load's reader at most once.
+struct Listing {
+    readers: Arc<Mutex<Vec<Earlier>>>,
+    listed: bool,
+}
+
+impl Listing {
+    /// Lists `reader` of `dump` unless it is listed already or has ended.
+    /// The lock is held for the push only, never across a wait.
+    fn list(&mut self, dump: &RegisteredDump, reader: &Reader, abandoned: bool) {
+        if self.listed {
+            return;
+        }
+        self.listed = true;
+        let ended = reader.ended();
+        if ended.is_done() {
+            return;
+        }
+        let earlier = Earlier {
+            path: dump.path.clone(),
+            ended,
+            abandoned,
+        };
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(earlier);
+    }
+}
+
+/// The reader of an earlier registered load whose thread may still run
+/// (ADR-059, D2): one that is closing its file after a load that ended,
+/// or one abandoned in a lookup or read that gave no answer in time.
+struct Earlier {
+    /// The registered path, the key: compared as bytes, never looked up.
+    path: PathBuf,
+    ended: Arc<Ended>,
+    abandoned: bool,
+}
 
 /// The mountinfo of a host whose one procfs mount hides other users'
-/// processes, where test builds start (ADR-056, D8).
+/// processes and whose `/` is a local file system, where test builds
+/// start (ADR-056, D8; ADR-059, D3).
 #[cfg(test)]
-pub(crate) const HIDDEN_PROC: &str = "56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw,hidepid=invisible\n";
+pub(crate) const HIDDEN_PROC: &[u8] = b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+56 48 0:27 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw,hidepid=invisible\n";
+
+/// What opens a registered dump in place of `host_file::open` (tests of
+/// the reader, ADR-059 D1): run on the reader thread.
+#[cfg(test)]
+pub(crate) type Opener = Arc<
+    dyn Fn(&RegisteredDump) -> Result<host_file::Chunks<Box<dyn std::io::Read + Send>>, String>
+        + Send
+        + Sync,
+>;
 
 /// A clock in milliseconds from an arbitrary start (tests).
 #[cfg(test)]
@@ -53,11 +122,19 @@ struct State {
     #[cfg(test)]
     clock: Option<TestClock>,
     /// The mountinfo the host checks read in place of the runner's
-    /// (tests); `None` reads the real one. Test builds start with
-    /// [`HIDDEN_PROC`](crate::adapter::HIDDEN_PROC), a host whose procfs
-    /// hides other users' processes (ADR-056, D8).
+    /// (tests); `None` reads `mountinfo_file`, else the real one. Test
+    /// builds start with [`HIDDEN_PROC`](crate::adapter::HIDDEN_PROC), a
+    /// host whose procfs hides other users' processes (ADR-056, D8).
     #[cfg(test)]
-    mountinfo: Option<String>,
+    mountinfo: Option<Vec<u8>>,
+    /// A file read in place of the runner's mountinfo, through
+    /// `host::read_mountinfo` (tests of ADR-059 D3).
+    #[cfg(test)]
+    mountinfo_file: Option<PathBuf>,
+    /// What opens a registered dump on the reader thread in place of
+    /// `host_file::open` (tests of ADR-059 D1).
+    #[cfg(test)]
+    opener: Option<Opener>,
 }
 
 impl State {
@@ -85,6 +162,9 @@ pub struct PostgresData<S: Sandbox + ?Sized> {
     /// What the last registered load let through under an override
     /// (ADR-056, D8).
     overridden: Mutex<Vec<Overridden>>,
+    /// The readers of earlier registered loads that may still run
+    /// (ADR-059, D2).
+    readers: Arc<Mutex<Vec<Earlier>>>,
 }
 
 /// Which handle a name is for.
@@ -113,10 +193,15 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
-                mountinfo: Some(String::from(HIDDEN_PROC)),
+                mountinfo: Some(HIDDEN_PROC.to_vec()),
+                #[cfg(test)]
+                mountinfo_file: None,
+                #[cfg(test)]
+                opener: None,
             }),
             epoch: Instant::now(),
             overridden: Mutex::new(Vec::new()),
+            readers: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -163,8 +248,27 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     /// The host checks read this mountinfo, or the runner's real one for
     /// `None` (tests of ADR-056 D8).
     #[cfg(test)]
-    pub(crate) fn with_mountinfo(self, text: Option<&str>) -> PostgresData<S> {
-        self.state().mountinfo = text.map(String::from);
+    pub(crate) fn with_mountinfo(self, text: Option<&[u8]>) -> PostgresData<S> {
+        self.state().mountinfo = text.map(<[u8]>::to_vec);
+        self
+    }
+
+    /// The host checks read this file as the mountinfo (tests of ADR-059
+    /// D3).
+    #[cfg(test)]
+    pub(crate) fn with_mountinfo_file(self, file: PathBuf) -> PostgresData<S> {
+        let mut state = self.state();
+        state.mountinfo = None;
+        state.mountinfo_file = Some(file);
+        drop(state);
+        self
+    }
+
+    /// Registered dumps are opened by `opener` on the reader thread
+    /// (tests of ADR-059 D1).
+    #[cfg(test)]
+    pub(crate) fn with_opener(self, opener: Opener) -> PostgresData<S> {
+        self.state().opener = Some(opener);
         self
     }
 
@@ -373,7 +477,9 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     /// The registration of `name` and its file, opened under the host-file
     /// rules (ADR-056, D1 and D2) once the host hides the dump from other
     /// users (D8). Nothing else is tried: an unknown name never falls back
-    /// to a workspace file.
+    /// to a workspace file. The open runs on a reader thread and is waited
+    /// for until `transfer_ms` from now (ADR-059, D1), after the earlier
+    /// readers of the same path (D2).
     fn open_registered(&self, name: &DumpName) -> Result<Opened, DataError> {
         let dump = self
             .config
@@ -382,36 +488,108 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .find(|d| d.name == name.as_str())
             .cloned()
             .ok_or_else(|| failed(detail::not_registered(name.as_str())))?;
-        let mounts = self.hidden_host(&dump.name)?;
-        let chunks = host_file::open(&dump, &mounts)
-            .map_err(|problem| failed(format!("{}: {problem}", detail::open_step(&dump.name))))?;
-        Ok((dump, chunks))
+        let mounts = self.host_mounts(&dump.name)?;
+        // `None` on overflow: no bound, which is what the operator set.
+        let deadline = Instant::now().checked_add(Duration::from_millis(dump.transfer_ms));
+        self.after_earlier(&dump, deadline)?;
+        let step = detail::open_step(&dump.name);
+        let reader = self
+            .spawn_reader(&dump, mounts)
+            .map_err(|problem| failed(format!("{step}: {problem}")))?;
+        let mut opened = Opened {
+            dump,
+            reader,
+            listing: Listing {
+                readers: Arc::clone(&self.readers),
+                listed: false,
+            },
+        };
+        let Opened {
+            dump,
+            reader,
+            listing,
+        } = &mut opened;
+        let answer = reader.wait_open(deadline);
+        answer.map_err(|failure| match failure {
+            Failure::Problem(problem) => failed(format!("{step}: {problem}")),
+            Failure::NoAnswer => {
+                listing.list(dump, reader, true);
+                failed(detail::open_no_answer(&dump.name, dump.transfer_ms))
+            }
+            Failure::Vanished => failed(detail::reader_vanished(&step)),
+        })?;
+        Ok(opened)
+    }
+
+    /// Waits for the earlier readers of this dump's path, the same bytes
+    /// (ADR-059, D2): one abandoned in a lookup or read that has not ended
+    /// refuses the load at once; one still closing its file after a load
+    /// that ended is waited for until `deadline`, and refuses the load,
+    /// now abandoned, if it has not ended by then. Readers of other paths
+    /// are not looked at, and nothing waits while the list is locked.
+    fn after_earlier(
+        &self,
+        dump: &RegisteredDump,
+        deadline: Option<Instant>,
+    ) -> Result<(), DataError> {
+        let key = dump.path.as_os_str().as_bytes();
+        let same: Vec<(Arc<Ended>, bool)> = {
+            let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+            readers.retain(|e| !e.ended.is_done());
+            readers
+                .iter()
+                .filter(|e| e.path.as_os_str().as_bytes() == key)
+                .map(|e| (Arc::clone(&e.ended), e.abandoned))
+                .collect()
+        };
+        if same.iter().any(|(_, abandoned)| *abandoned) {
+            return Err(failed(detail::earlier_abandoned(&dump.name, &dump.path)));
+        }
+        for (ended, _) in &same {
+            if !ended.wait(deadline) {
+                let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+                for earlier in readers.iter_mut() {
+                    if Arc::ptr_eq(&earlier.ended, ended) {
+                        earlier.abandoned = true;
+                    }
+                }
+                return Err(failed(detail::earlier_running(
+                    &dump.name,
+                    &dump.path,
+                    dump.transfer_ms,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The reader thread of one load, which opens `dump` under the
+    /// host-file rules with these mounts.
+    fn spawn_reader(&self, dump: &RegisteredDump, mounts: Vec<Mount>) -> Result<Reader, String> {
+        let dump = dump.clone();
+        #[cfg(test)]
+        if let Some(opener) = self.state().opener.clone() {
+            return Reader::spawn(move || opener(&dump));
+        }
+        Reader::spawn(move || host_file::open(&dump, &mounts))
     }
 
     /// The runner's mountinfo, once it shows that another local user cannot
     /// read a registered dump's chunks in `/proc/<pid>/cmdline` while they
     /// are carried, or under [`PostgresConfig::allow_dump_in_argv`], which
     /// [`Self::overridden`] then reports (ADR-056, D8). A mountinfo that
-    /// cannot be read or parsed shows nothing and is refused the same way.
-    fn hidden_host(&self, name: &str) -> Result<Vec<Mount>, DataError> {
-        let (mounts, exposure) = match self.mountinfo().and_then(|t| host::parse_mountinfo(&t)) {
-            Ok(mounts) => {
-                let exposure = host::argv_exposure(&mounts);
-                (mounts, exposure)
-            }
-            Err(problem) => (
-                Vec::new(),
-                Some(format!(
-                    "the runner's mountinfo cannot be judged: {problem}"
-                )),
-            ),
-        };
+    /// cannot be read or parsed refuses the load, under the override too:
+    /// the mount check needs it (ADR-059, D4).
+    fn host_mounts(&self, name: &str) -> Result<Vec<Mount>, DataError> {
+        let parsed = self.mountinfo().and_then(|t| host::parse_mountinfo(&t));
         let mut overridden = self
             .overridden
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         overridden.clear();
-        match exposure {
+        let mounts =
+            parsed.map_err(|problem| failed(detail::mountinfo_unjudged(name, &problem)))?;
+        match host::argv_exposure(&mounts) {
             None => Ok(mounts),
             Some(why) if self.config.allow_dump_in_argv => {
                 overridden.push(Overridden::DumpInArgv { why });
@@ -421,31 +599,41 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         }
     }
 
-    /// The runner's `/proc/self/mountinfo`, or the test's.
-    fn mountinfo(&self) -> Result<String, String> {
+    /// The runner's `/proc/self/mountinfo` as bytes, or the test's.
+    fn mountinfo(&self) -> Result<Vec<u8>, String> {
         #[cfg(test)]
-        if let Some(text) = self.state().mountinfo.clone() {
-            return Ok(text);
+        {
+            let (text, file) = {
+                let state = self.state();
+                (state.mountinfo.clone(), state.mountinfo_file.clone())
+            };
+            if let Some(text) = text {
+                return Ok(text);
+            }
+            if let Some(file) = file {
+                return host::read_mountinfo(&file);
+            }
         }
-        std::fs::read_to_string("/proc/self/mountinfo")
-            .map_err(|e| format!("/proc/self/mountinfo: {e}"))
+        host::read_mountinfo(Path::new("/proc/self/mountinfo"))
     }
 
     /// Carries a registered dump into the container's `file`: the prepare
-    /// and one append per chunk, read from the host file one at a time
-    /// (ADR-056, D2). Each exec starts only while less than `transfer_ms`
-    /// has passed since the prepare, and runs with the configured wall
-    /// time cut to what is left (D3). After the last chunk the file must
-    /// end.
-    fn transfer(
-        &self,
-        id: &SandboxId,
-        file: &str,
-        (dump, chunks): &mut Opened,
-    ) -> Result<(), DataError> {
+    /// and one append per chunk, read from the host file one at a time by
+    /// the reader thread (ADR-056, D2; ADR-059, D1). Each exec starts, and
+    /// each wait for a chunk begins, only while less than `transfer_ms`
+    /// has passed since the prepare; an exec runs with the configured wall
+    /// time cut to what is left (D3), and a wait lasts at most what is
+    /// left. The last chunk comes with the end check, so the file must
+    /// end there, reported after its append.
+    fn transfer(&self, id: &SandboxId, file: &str, opened: &mut Opened) -> Result<(), DataError> {
+        let Opened {
+            dump,
+            reader,
+            listing,
+        } = opened;
         let total = host_file::chunk_count(dump.bytes);
         let start = self.now_ms();
-        let left = |done: u64| -> Result<Limits, DataError> {
+        let left = |done: u64| -> Result<u64, DataError> {
             let elapsed = self.now_ms().saturating_sub(start);
             if elapsed >= dump.transfer_ms {
                 return Err(failed(detail::transfer_passed(
@@ -455,12 +643,13 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                     total,
                 )));
             }
-            Ok(Limits {
-                wall_ms: self.config.limits.wall_ms.min(dump.transfer_ms - elapsed),
-                output_bytes: self.config.limits.output_bytes,
-            })
+            Ok(dump.transfer_ms - elapsed)
         };
-        let limits = left(0)?;
+        let cut = |left: u64| Limits {
+            wall_ms: self.config.limits.wall_ms.min(left),
+            output_bytes: self.config.limits.output_bytes,
+        };
+        let limits = cut(left(0)?);
         let result = self.run_limited(
             id,
             PREPARE,
@@ -469,25 +658,42 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             &limits,
         );
         self.transfer_checked("prepare", result, &limits, dump)?;
+        let mut end = None;
         for k in 1..=total {
             let step = format!("append chunk {k} of {total}");
-            let chunk = chunks
-                .next_chunk()
-                .map_err(|problem| failed(format!("{step}: {problem}")))?
-                .ok_or_else(|| failed(format!("{step}: the registered dump has no more bytes")))?;
-            let limits = left(k - 1)?;
+            let wait = left(k - 1)?;
+            let piece = reader
+                .next_chunk(Duration::from_millis(wait))
+                .map_err(|failure| match failure {
+                    Failure::Problem(problem) => failed(format!("{step}: {problem}")),
+                    Failure::NoAnswer => {
+                        // Listed now, not when the load returns: a load of
+                        // the same path that starts while this one cleans
+                        // up is refused (D2).
+                        listing.list(dump, reader, true);
+                        failed(detail::chunk_no_answer(&step, wait, dump.transfer_ms))
+                    }
+                    Failure::Vanished => failed(detail::reader_vanished(&step)),
+                })?;
+            let limits = cut(left(k - 1)?);
             let result = self.run_limited(
                 id,
                 APPEND,
-                vec![String::from(file), encode(&chunk)],
+                vec![String::from(file), encode(&piece.bytes)],
                 String::from(NAME),
                 &limits,
             );
             self.transfer_checked(&step, result, &limits, dump)?;
+            end = piece.end;
         }
-        chunks
-            .finish()
-            .map_err(|problem| failed(format!("{}: {problem}", detail::open_step(&dump.name))))
+        let step = detail::open_step(&dump.name);
+        match end {
+            Some(Ok(())) => Ok(()),
+            Some(Err(problem)) => Err(failed(format!("{step}: {problem}"))),
+            None => Err(failed(format!(
+                "{step}: the reader gave no end check after the last chunk"
+            ))),
+        }
     }
 
     /// [`Self::checked`] for a transport step: a step killed at a wall time
@@ -561,7 +767,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 let file = file_for(name.as_str());
                 self.transfer(id, &file, opened)?;
                 self.create(id, name, oid, sql::create_empty(name, oid), made)?;
-                let dump = &opened.0;
+                let dump = &opened.dump;
                 let restore = match dump.format {
                     DumpFormat::Custom => RESTORE_REGISTERED,
                     DumpFormat::DirectoryTar => RESTORE_REGISTERED_DIRECTORY,
