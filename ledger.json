@@ -2484,25 +2484,33 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 220,
+   "title": "boneli-oci: retry a GET once when a fresh connection shows input before the request",
+   "epic": null,
+   "order": 97,
+   "state": "claimed",
+   "owner": "7fb4df5a",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-04T05:47:49+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T08:53:02+00:00",
-   "issue": 182,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #201 open"
-  },
-  {
-   "at": "2026-12-03T09:08:49+00:00",
-   "issue": 12,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-03T17:48:43+00:00",
    "issue": 49,
@@ -2886,6 +2894,22 @@
    "to": "pr-review",
    "by": "0cc9fde2",
    "note": null
+  },
+  {
+   "at": "2026-12-04T05:47:49+00:00",
+   "issue": 220,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-04T05:47:49+00:00",
+   "issue": 220,
+   "from": "ready",
+   "to": "claimed",
+   "by": "7fb4df5a",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2915,10 +2939,11 @@
   209,
   210,
   216,
-  217
+  217,
+  220
  ],
  "xopen": [],
- "updated_at": "2026-12-04T04:23:14+00:00",
+ "updated_at": "2026-12-04T05:47:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
