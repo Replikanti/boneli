@@ -1046,6 +1046,58 @@ fn single_test_refuses_foreign_cases() {
     }
 }
 
+/// vitest's name filter (`-t`) marks every other case of the file as
+/// skipped, and its `junit` reporter writes them (vitest 4.1.8, measured on
+/// Cal.diy in a pod, part 4 of #13): they are the report of a single test,
+/// not foreign cases. A neighbour that is not skipped ran, and a report
+/// of skipped neighbours only holds no case of the selection.
+#[test]
+fn single_test_takes_skipped_neighbours() {
+    let asked = tc("src/a.test.ts", "adds", CaseOutcome::Passed);
+    let neighbours = [
+        tc("src/a.test.ts", "subtracts", CaseOutcome::Skipped),
+        tc("src/a.test.ts", "dates > adds", CaseOutcome::Skipped),
+        tc("src/a.test.tsx", "renders", CaseOutcome::Skipped),
+    ];
+    let mut cases = vec![neighbours[0].clone(), asked.clone()];
+    cases.extend(neighbours[1..].iter().cloned());
+    let got = single_of(&cases, ExitStatus::Code(0)).expect("the selection with neighbours");
+    assert!(got.green, "{got:?}");
+    assert_eq!(got.runs[0].cases, cases, "the report is kept whole");
+    // The selected case skipped or failed is still not green.
+    for outcome in [CaseOutcome::Skipped, CaseOutcome::Failed] {
+        let mut cases = cases.clone();
+        cases[1].outcome = outcome;
+        let status = if outcome == CaseOutcome::Failed {
+            ExitStatus::Code(1)
+        } else {
+            ExitStatus::Code(0)
+        };
+        let got = single_of(&cases, status).expect("judged");
+        assert!(!got.green, "{outcome:?}: {got:?}");
+    }
+    // Skipped neighbours alone: no case of the selection.
+    let got = single_of(&neighbours, ExitStatus::Code(0));
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("only skipped")),
+        "{got:?}"
+    );
+    // A neighbour that ran, whatever its outcome, is refused.
+    for outcome in [
+        CaseOutcome::Passed,
+        CaseOutcome::Failed,
+        CaseOutcome::Errored,
+    ] {
+        let mut cases = cases.clone();
+        cases[0].outcome = outcome;
+        let got = single_of(&cases, ExitStatus::Code(0));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("not skipped")),
+            "{outcome:?}: {got:?}"
+        );
+    }
+}
+
 #[test]
 fn empty_selection_is_never_green() {
     for status in [ExitStatus::Code(0), ExitStatus::Code(1)] {

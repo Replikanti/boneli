@@ -31,7 +31,10 @@
 //!   consistency check of the report against itself, not a guard against
 //!   failures the report hides: in review run 2 of #13 it caught none of
 //!   the measured hidden failures (vitest 3.2.7 and Node 22.22.2 count
-//!   none of them) and refused none of 12 real reports. What keeps such a
+//!   none of them) and refused none of 12 real reports. Part 4 saw it
+//!   fire on a real one: vitest 4.1.8, with `--no-isolate` and unhandled
+//!   errors in the run, counted 2 cases of a suite in `failures` and wrote
+//!   no `<failure>` in either (exit 1). What keeps such a
 //!   failure from a green run is the exit status, which both runners set
 //!   to 1 for it by default, and the green rule, which takes only exit 0
 //!   and tolerates no failure (ADR-058, D7). A runner flag in a
@@ -58,7 +61,9 @@
 //! pinned `node:22` image, part 3 of #13; ADR-058, D6), so such a case's
 //! file is [`NO_FILE`], and the single-test rule of [`crate::verdict`]
 //! takes it as the selected file's only where that is sound. vitest's
-//! reporter is checked by part 4.
+//! reporter (4.1.8, measured on Cal.diy in part 4) writes the test file,
+//! relative to the project root, in `classname` and no `file`, so such a
+//! case's file is its `classname`.
 
 use std::fmt;
 
@@ -176,7 +181,8 @@ pub const NO_FILE: &str = "";
 
 /// The file of a case, from its attributes: `file` if present; else
 /// [`NO_FILE`] for Node's constant `classname` [`NODE_CLASSNAME`]; else
-/// `classname` (vitest's reporter, checked by part 4 of #13). A leading
+/// `classname` (vitest's reporter, measured with vitest 4.1.8 in part 4
+/// of #13). A leading
 /// [`WORKSPACE_PREFIX`] is removed once. The one place that knows the
 /// reporters' layout.
 pub fn case_file(file: Option<String>, classname: Option<String>) -> Option<String> {
@@ -1255,8 +1261,8 @@ mod tests {
 
     /// The shape vitest's `junit` reporter writes, as our own text: the
     /// XML declaration, `<testsuites>`, one `<testsuite>` per file and the
-    /// file in `classname`. Not checked against vitest's real output yet
-    /// (#13, parts 3 and 4).
+    /// file in `classname`, as measured with vitest 4.1.8 (part 4 of #13,
+    /// [`junit_vitest_measured`]).
     #[test]
     fn junit_vitest_shape() {
         let text = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n\
@@ -1284,6 +1290,52 @@ AssertionError: expected 28 to be 29\n\
                 tc(f, "dates > todo", CaseOutcome::Skipped),
             ])
         );
+    }
+
+    /// vitest 4.1.8's report in a pod (part 4 of #13, Cal.diy), cut to
+    /// test names and structure: `classname` relative to the project root,
+    /// no `file`, describe blocks joined by ` > ` in `name`, `<skipped/>`
+    /// for a case the run left out, `<system-out>` inside a case. The
+    /// second report is the inconsistent shape the same vitest wrote for a
+    /// suite under `--no-isolate` with unhandled errors in the run: two
+    /// cases counted in `failures`, neither holding a `<failure>`.
+    #[test]
+    fn junit_vitest_measured() {
+        let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n\
+<testsuites name=\"vitest tests\" tests=\"3\" failures=\"0\" errors=\"0\" time=\"0.77\">\n\
+    <testsuite name=\"packages/lib/slugify.test.ts\" timestamp=\"2026-12-04T07:17:45.111Z\" hostname=\"app\" tests=\"3\" failures=\"0\" errors=\"0\" skipped=\"1\" time=\"0.07\">\n\
+        <testcase classname=\"packages/lib/slugify.test.ts\" name=\"slugify &gt; should remove unicode\" time=\"0\">\n\
+            <skipped/>\n\
+        </testcase>\n\
+        <testcase classname=\"packages/lib/slugify.test.ts\" name=\"slugify &gt; nested &gt; keeps dashes\" time=\"0.002\">\n\
+            <system-out>\n\
+a line\n\
+            </system-out>\n\
+        </testcase>\n\
+        <testcase classname=\"packages/lib/slugify.test.ts\" name=\"top level\" time=\"0.001\">\n\
+        </testcase>\n\
+    </testsuite>\n\
+</testsuites>\n";
+        let f = "packages/lib/slugify.test.ts";
+        assert_eq!(
+            read_str(head),
+            Ok(vec![
+                tc(f, "slugify > should remove unicode", CaseOutcome::Skipped),
+                tc(f, "slugify > nested > keeps dashes", CaseOutcome::Passed),
+                tc(f, "top level", CaseOutcome::Passed),
+            ])
+        );
+        let inconsistent = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n\
+<testsuites name=\"vitest tests\" tests=\"2\" failures=\"2\" errors=\"0\" time=\"0.1\">\n\
+    <testsuite name=\"packages/app-store/office365calendar/lib/__tests__/CalendarService.test.ts\" timestamp=\"2026-12-04T07:29:24.918Z\" hostname=\"app\" tests=\"2\" failures=\"2\" errors=\"0\" skipped=\"0\" time=\"0.10\">\n\
+        <testcase classname=\"packages/app-store/office365calendar/lib/__tests__/CalendarService.test.ts\" name=\"Office365CalendarService &gt; getAvailabilityWithTitles returns the busy events with their titles\" time=\"0.09\">\n\
+        </testcase>\n\
+        <testcase classname=\"packages/app-store/office365calendar/lib/__tests__/CalendarService.test.ts\" name=\"Office365CalendarService &gt; getAvailability doesn&apos;t ask Microsoft for the titles\" time=\"0.01\">\n\
+        </testcase>\n\
+    </testsuite>\n\
+</testsuites>\n";
+        let err = read_str(inconsistent).expect_err("refused");
+        assert!(err.to_string().contains("outside every case"), "{err}");
     }
 
     /// The shape Node's built-in `junit` reporter writes, as our own text

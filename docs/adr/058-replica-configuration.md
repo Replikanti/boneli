@@ -239,7 +239,7 @@ appends to the suite's `baseline` for a run on that architecture
 They are the test runner's own flags that keep a test out of the run:
 vitest's `--exclude <glob>` (a file glob; checked against the `--help`
 text of vitest 3.2.7, and in a run an excluded file was absent from the
-report), Node's `--test-skip-pattern` (a name pattern, listed by `node
+report; the same with vitest 4.1.8 on Cal.diy in part 4, D10), Node's `--test-skip-pattern` (a name pattern, listed by `node
 --help` of Node 22.22.2). This is how a test that cannot pass on one
 architecture (Cal.diy's deasync, prebuilt for x64 only) leaves the
 baseline there: it is not run, so nothing about it is judged. A single
@@ -317,7 +317,11 @@ it cannot read whole is an error, never a partial list.
   itself and nothing more: in review run 2 it caught none of the measured
   failures the reports hide (D7; neither vitest 3.2.7 nor Node 22.22.2
   counts them) and refused none of 12 real reports of the two, nested
-  Node suites included. What keeps those failures from a green run is
+  Node suites included. In part 4 it fired once on a real report: vitest
+  4.1.8, run with `--no-isolate` and with unhandled errors in the run,
+  counted 2 cases of one suite in `failures` and wrote a `<failure>` in
+  neither (exit 1, so `NoReport`; the configuration no longer runs
+  without isolation, D10). What keeps those failures from a green run is
   the green rule of D7, not this check, and only under the runner's
   default exit semantics: a flag in a command or an exclusion can change
   them, and the loader cannot tell (D5). `tests` is not read: a
@@ -342,10 +346,19 @@ whitespace and comments; and the bounds of D8.
 `junit::case_file`: the `file` attribute if present; else no file (the
 empty string, `junit::NO_FILE`) for the `classname` `test`; else
 `classname`; with one leading `/workspace/` removed. The name is the
-`name` attribute as written. vitest's reporter is still unverified in a
-pod: part 4 runs it on Cal.diy and fixes `case_file` from what it sees
-(the local reports of D7 for vitest 3.2.7 put the test file, relative to
-the project, in `classname`).
+`name` attribute as written. vitest's reporter was checked in part 4, on
+Cal.diy in a pod of the pinned `node:22` image (vitest 4.1.8, every
+report of D10): one `<testsuite>` per file under `<testsuites>`, every
+case with the test file relative to the project root in `classname` and
+no `file` attribute, the describe blocks and the test's name joined by
+` > ` in `name`, `<skipped/>` for a skipped or filtered case. That
+confirms `case_file` as it was (the local reports of D7 for vitest 3.2.7
+had the same layout). vitest writes a line break of a test's name raw
+into the attribute, and XML reads it as a space; such a name in the report
+is not the name vitest matches `-t` against, and D4 refuses a line break
+in a selected name anyway, so a test whose name has one cannot be run as
+a single test (not green, never a pass; 28 of Cal.diy's 4,178 unit cases,
+D10).
 
 Node's built-in reporter was checked in part 3, in a pod of the pinned
 `node:22` image (Node 22.23.5) running the fixture's baseline (D9): every
@@ -415,11 +428,16 @@ untested fail-closed case (`NoReport` under a judged exit).
   an earlier one (`.timezone.test.ts` after `.test.ts`), naming both
   suites: the earlier suite would take every file of it, and its tests
   would run under another command and other variables. The longer
-  suffix goes first. The report must hold at least one case and only
-  cases of exactly that file and name (vitest's file filter is a
-  substring match): otherwise `Selection`, never green.
-  Green only on exit 0 with every case passed: a skipped case exits 0
-  and is no pass (clause `skipped-single-is-never-green`).
+  suffix goes first. The selected cases are those of exactly that file
+  and name; the report must hold at least one, and every other case in
+  it must be skipped (vitest's file filter is a substring match, so a
+  case of another file or name that ran is `Selection`, never green).
+  Skipped cases of other names are taken because vitest writes every
+  case of the selected file that `-t` left out as `<skipped/>` (measured
+  with vitest 4.1.8 in part 4, D10); the first rule, only the selected
+  file and name, made every vitest single test `Selection`.
+  Green only on exit 0 with every selected case passed: a skipped case
+  exits 0 and is no pass (clause `skipped-single-is-never-green`).
 
 The report is only as trustworthy as the code that writes it. For a
 baseline that is the unmodified repository at its pinned commit; under
@@ -673,10 +691,10 @@ third run on the same host passed with the same results: prepare 0.8 s
   processing instructions, unknown elements). A test runner whose reporter
   emits those cannot be used until the reader learns them, by a change to
   this ADR.
-- **Negative:** vitest's report layout is unverified until part 4 (D6);
-  a wrong guess shows as `Selection` on every single test. Node's
-  layout was checked in part 3 and names no file, so a Node single test
-  whose file holds a glob character is `Selection` (D6).
+- **Negative:** Node's report layout names no file, so a Node single test
+  whose file holds a glob character is `Selection` (D6). vitest's names
+  the file; a vitest test whose name holds a line break cannot be run as
+  a single test (D6).
 - **Negative:** the bounds marked estimated or chosen may be wrong for a
   repository nobody read yet; each refusal names the key and the bound.
 - **Negative:** no failure is tolerated, so a flaky test fails the

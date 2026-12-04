@@ -503,7 +503,15 @@ the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
 it is unset) and the static shim, then an offline `Verify` pod with
 PostgreSQL, a database copy per run and Node's `junit` reporter; it
 prints every step's wall time, the egress records and the pod's Node
-version. It needs the network and a
+version. Its `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
+(Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
+the baseline, three single tests and the data copies, and prints every
+command's time and output size, the egress records, the sealed nodes and
+bytes and `memory.peak`; it needs about 15 GB of memory and 10 GB of
+disk and takes about 20 minutes, so `oci-acceptance` skips it and the
+`replica-acceptance` workflow runs it on both architectures, weekly and
+on every PR that touches `replicas/**` or
+`crates/boneli-replica-toml/**`. It needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or
