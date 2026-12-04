@@ -1,0 +1,556 @@
+# ADR-058: Replica configurations: the `Replica` port, the format and the JUnit reader
+
+- Status: proposed
+- Date: 2026-12-03
+
+Part 2 of #13 (replica configurations). A repository becomes a replica
+through a configuration file: what to install with network access, what to
+seal, which services to start, how to build the data and how to run the
+tests. This ADR fixes the port the core sees, the file format and its
+rules, the reader for the test reports and the rule that calls a run
+green. The pod adapter that implements the port over the `ImageStore`,
+`Sandbox` and `DataSnapshot` ports is part 3; the first real configuration
+(Cal.diy) and the measured numbers are part 4, which accepts this ADR.
+
+## Context
+
+`docs/ARCHITECTURE.md` ("Environment and data") asks for a replica of the
+application with its services and data, built from a repository commit,
+in which a bug is reproduced and a fix verified. The pieces exist: images
+by digest (ADR-009, ADR-032), pods with services and sealed dependency
+layers (ADR-042, ADR-057), the shim and the egress proxy for the one phase
+that has network access (ADR-050, ADR-006), and databases with a template
+and one copy per run (ADR-048, ADR-052, ADR-056). What is missing is the
+description of one repository that ties them together, and something that
+reads what the tests say.
+
+Three things decide the shape:
+
+- **Who writes a configuration.** At first the operator, by hand. From
+  #14 on, an agent proposes one for a new repository. A configuration is
+  then hostile input: it names images, hosts the install may reach,
+  commands and limits. The loader must refuse everything it does not
+  understand, and the origin (`Operator` or `Agent`, ADR-032) travels with
+  the bytes.
+- **Who writes a test report.** The code under test, inside the pod. A
+  report is hostile input on the host: it can be huge, deep, truncated,
+  contradict the exit status or list cases nobody asked for. A report the
+  reader cannot read whole is never green.
+- **Who needs the replica.** #14's use cases (onboarding) and #17's
+  verifier both drive it. Adapters may not depend on adapters and the core
+  may not know the format, so the replica is a port in `boneli-app` with an
+  adapter that holds the format.
+
+The plan of #13 read three candidate repositories at their default
+branches on 2026-12-03 (no code was run). What each needs, and where the
+format carries it:
+
+| Need | Cal.diy | Twenty | Documenso | Format |
+| --- | --- | --- | --- | --- |
+| Containers | node + PostgreSQL (2) | node, PostgreSQL, Redis, ClickHouse (3-4) | node, PostgreSQL, Redis, Inbucket, Gotenberg (up to 5) | `[[container]]`, 1-8 |
+| Services | PostgreSQL | PostgreSQL, Redis (+ ClickHouse) | up to 4 | `[[service]]`, 0-8, health command + deadline |
+| Install egress | npm registry + `binaries.prisma.sh` | npm registry | npm registry; one binary from GitHub only | `[prepare] egress`, exact `host:443`, never GitHub |
+| Steps beyond install | Prisma engine command | nx builds, a JUnit reporter in a tools directory | — | `[[prepare.step]]`, sealed through `[prepare.seal]` |
+| Seed by a program | `prisma migrate deploy` + `prisma db seed` | `database:reset` | tsx seed | `[[data.step]]` with `{seed_url}` |
+| Per-run data | template + copy (ADR-048) | same | same | `[data] url` with `{database}`, `max_live_copies` |
+| Several suites, environment per suite | `timezone`, `integration`, `unit` | `NODE_OPTIONS` | one | `[[tests.suite]]`, 1-16, `environment` |
+| Per-architecture failures | deasync is prebuilt for x64 only | — | — | `exclude_amd64`, `exclude_arm64` on a suite (D5) |
+| JUnit | vitest's built-in `junit` reporter | an added reporter | vitest | `[tests] junit` path, reader of D6 |
+
+Documenso's GitHub-only binary is a decision for its own issue, not a gap
+in the format: the format refuses GitHub in prepare on purpose (D3).
+
+## Decision
+
+### D1. The `Replica` port
+
+`boneli_app::replica` (core, `no_std`):
+
+- `ReplicaConfig { bytes, origin }`: the file as it entered, opaque to the
+  core, with the origin of ADR-032.
+- `check(&ReplicaConfig)`: every rule of the format, no pod.
+- `egress(&ReplicaConfig) -> Result<Vec<String>, ReplicaError>`: the
+  prepare allowlist for the composition root's proxy. It returns a
+  `Result`, where #13's plan wrote a bare list: a configuration that does
+  not load must not look like one with an empty list, which means "no
+  broker" (fail closed).
+- `prepare(&cfg, &WorkspaceBytes, Option<Broker>) -> PreparedId`: install
+  with the egress broker, seal, destroy the pod.
+- `open(&PreparedId, Phase, &WorkspaceBytes, Vec<Broker>) -> ReplicaPodId`:
+  a pod with the sealed layers, the services healthy, the setup run and
+  the data template built. `Phase::Prepare` is refused with `Config` and
+  no pod is created (that phase belongs to `prepare`, the one with the
+  egress broker), and so is a `Verify` pod with any broker.
+- `run_data(&pod, &RunId) -> RunData`: the run's own copy of the data,
+  created on its first use and the same on every later one, refused past
+  `max_live_copies` live copies.
+- `test(&pod, &RunId, &Selection) -> TestReport`: the baseline (every
+  suite) or one test by file and full name. A suite command that writes
+  no report is `NoReport` under the judged exits (D7), never judged on a
+  report an earlier suite or run left at the same path.
+- `sandbox(&pod) -> SandboxId`, `close(&pod)`, `release(&PreparedId)`;
+  releasing a layer while a pod uses it fails.
+- `TestReport { runs: Vec<SuiteRun>, green }`, a `SuiteRun` per suite with
+  its exit status, its cases (`file`, `name`, `CaseOutcome::{Passed,
+  Failed, Errored, Skipped}`) and its sandbox refusals. A report with a
+  failed or errored case is never green (D7). Mapping `CaseOutcome` to
+  the domain's `TestStatus` is #17's job.
+- `ReplicaError::{Config, Prepare, Unhealthy, Setup, Data, NoReport,
+  Selection, UnknownPrepared, UnknownPod, Failed}`, every detail not
+  blank.
+
+`contract::replica` holds 17 clauses, each failed by a mutant in
+`boneli-replay-check` (ADR-004): `check-agrees-with-prepare`,
+`egress-of-refused-is-config` (an error, never an empty list),
+`egress-is-declared-hosts` (exactly the declared hosts),
+`run-data-is-per-run`, `live-copies-are-bounded`,
+`empty-selection-is-never-green`, `baseline-green-needs-min-passed`,
+`suite-below-min-passed-is-never-green` (a suite that exits 0 with no
+case, or with only skipped cases, next to suites that pass),
+`failed-baseline-is-never-green` (a failed or errored case, whatever
+the configuration says), `nonzero-exit-is-never-green` (a baseline
+suite that exits non-zero with only passed cases),
+`failed-single-is-never-green` (a failed or errored case, whatever the
+configuration says), `skipped-single-is-never-green` (a single test
+whose case is skipped), `missing-report-is-no-report` (a suite that
+writes no report, after an earlier suite and an earlier run wrote one
+at the same path), `open-refuses-prepare-phase`,
+`verify-pod-takes-no-broker`, `closed-pod-is-unknown`,
+`release-while-open-fails`. Over all ports the counts go from 92
+clauses and 120 mutant cases to 109 and 137
+(`mutant_table_covers_every_clause` prints the totals; the counts before
+are the totals less this suite's 17, one mutant case per clause since
+no Replica clause has sub-checks). `MemoryReplica` in `boneli-memory`
+passes them with scripted reports.
+
+### D2. The adapter crate and the format
+
+A new adapter crate, `boneli-replica-toml`, on `boneli-app`,
+`boneli-toml` (ADR-011) and `boneli-http`; no external crate,
+so `tools/architecture.toml` and `deny.toml` do not change. It holds the
+loader (`config`), the placeholders (`template`), the JUnit reader
+(`junit`) and the verdict (`verdict`); part 3 adds the pod adapter.
+
+The format is TOML in the subset of ADR-011, `format = 1` first. Every
+key is required unless marked optional, an unknown key is an error, a
+value of another type is an error, and nothing is defaulted, trimmed or
+repaired. Each refusal is `ReplicaError::Config` whose detail starts with
+the key's path (`container[1].digest: ...`). Names must be unique per
+kind (containers, services, suites, suffixes of a suite, egress entries in
+canonical form); TOML itself refuses a key twice in one table.
+
+- **Top level**: `format`, `name` (`[a-z0-9-]{1,63}`), optional
+  `[repository] url, commit` (an `https://` URL; 40 lowercase hex).
+- **`[[container]]`**: `name` (the `ContainerName` rule), `image` (a
+  repository name without a tag), `digest` (`sha256:` + 64 lowercase hex).
+  The first container holds the workspace.
+- **`[limits.prepare]`, `[limits.run]`**: every `PodLimits` field, checked
+  with `PodLimits::check` for 1 container (prepare) and every container
+  (run), plus `processes >= containers + 3` (ADR-050: one anchor per
+  container, the shim, and two for an exec while it starts).
+- **`[[service]]`** (optional): `name`, `container`, `start`, `health`,
+  `health_ms`, optional `environment`.
+- **`[prepare]`**: `egress` (D3), `egress_port`, `[[prepare.step]]` (in
+  the first container only: a `Prepare` pod has no other), `[prepare.seal]`
+  with `paths` (canonical relative, none beneath another) and optional
+  `discover` (one directory name). Nothing to seal is refused.
+- **`[[setup.step]]`** (optional): run offline in every opened pod.
+- **`[data]`** (optional): `container`, `environment`,
+  `maintenance_database`, `seed_database` (`[a-z_][a-z0-9_]{0,62}`, an
+  identifier that needs no quoting; the two differ), `url` with
+  `{database}`, `max_live_copies`, `[[data.step]]`.
+- **`[tests]`**: `junit` (an absolute canonical path under `/tmp`),
+  `report_bytes`, `failure_exit`, and `[[tests.suite]]` with `name`,
+  `suffixes`, `baseline`, optional `exclude_amd64` and `exclude_arm64`
+  (D5), `single`, `environment`, `wall_ms`, `output_bytes` and
+  `min_passed` (D7). `report_bytes` is a key of its own because a report is
+  read by a second exec (`cat`) whose output limit is the bound of the
+  reader; #13's plan named the 32 MiB of the first replica without a key.
+- **A step** is `container`, `run`, `wall_ms`, `output_bytes`,
+  `environment`: every command carries its own `Limits` (ADR-042 D2, the
+  values "chosen by #13").
+
+"Per bug" in the issue is the mechanism only: one database copy per run
+id from the template (ADR-048 D5). Data for one bug is case content and
+never in this repository.
+
+### D3. Prepare egress
+
+Each entry is parsed with `boneli_http::Target::parse_authority`, the
+egress proxy's own grammar (ADR-006 D2), so an entry the loader accepts is
+one the proxy reads as the same host and port; it is kept in that
+canonical, lower-case form. Then:
+
+- an IP literal is refused: prepare names hosts;
+- the port must be 443;
+- a name equal to or beneath `github.com`, `githubusercontent.com`,
+  `github.io`, `githubassets.com` or `ghcr.io` is refused, matched on
+  label boundaries (`notgithub.com` passes, `api.github.com` does not). A
+  dependency fetched from GitHub bypasses the registry's integrity pins,
+  and the repository's own host must not be reachable while an install
+  runs (#13 STOP 1, decision 3);
+- for an `Agent`-origin configuration every entry must be on the
+  operator's list (`LoadPolicy`), which is checked by the same rules.
+  Judging an agent's proposal beyond that is #14's.
+
+Non-ASCII look-alikes, blanks, wildcards, schemes and user parts fail the
+grammar before any list is consulted.
+
+### D4. Commands, placeholders and environment
+
+- **Programs** are absolute canonical paths without placeholders: a pod
+  resolves no `PATH` (ADR-042), and a placeholder in the program position
+  would let a test name choose what runs.
+- **Placeholders** are `{name}` in arguments and variable values, `{{` and
+  `}}` are literal braces, and a lone brace is an error. Each has its
+  places: none in prepare, setup and service commands; `{seed_url}` in
+  data steps; `{database}` in `[data] url` (required); `{junit}` and
+  `{database_url}` in a suite's commands and variables; `{test_file}` and
+  `{test_name_pattern}` in `single` only, each exactly once and as a whole
+  argument, so no value an agent chooses is spliced into another option.
+  `{database_url}` without `[data]` is refused. A suite's `baseline` and
+  its `single` must each carry `{junit}`, in an argument or in a value of
+  the suite's `environment` (vitest: `--outputFile.junit={junit}` with
+  `--reporter=junit`; Node: `--test-reporter-destination={junit}`, also
+  read from `NODE_OPTIONS`). This is a lint: it shows that the path is
+  handed to the command, not that the command writes a report there. The
+  guarantee that no suite is judged on what an earlier suite or run left
+  is the adapter's rule in D7 and the clause `missing-report-is-no-report`.
+- **The test name pattern** is `^` + the name + `$` with every one of
+  `\^$.|?*+()[]{}` escaped; an empty name or one with NUL, line feed or
+  carriage return is refused (`Selection`). A test file that starts with
+  `-` is refused, so it is never read as an option.
+- **Variables**: names `[A-Za-z_][A-Za-z0-9_]*`, values without NUL. The
+  proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`,
+  their Yarn and npm forms) belong to the runner, in any case: the prepare
+  steps get them from the adapter, and no configuration can point a tool
+  past the proxy or at another one.
+
+### D5. Exclusion per architecture
+
+A suite may carry `exclude_amd64` and `exclude_arm64`: 1 or more literal
+arguments (no placeholders, `{{` and `}}` for braces) that the loader
+appends to the suite's `baseline` for a run on that architecture
+(`Suite::baseline_on`), within the 64 arguments of one command (D8).
+They are the test runner's own flags that keep a test out of the run:
+vitest's `--exclude <glob>` (a file glob; checked against the `--help`
+text of vitest 3.2.7, and in a run an excluded file was absent from the
+report), Node's `--test-skip-pattern` (a name pattern, listed by `node
+--help` of Node 22.22.2). This is how a test that cannot pass on one
+architecture (Cal.diy's deasync, prebuilt for x64 only) leaves the
+baseline there: it is not run, so nothing about it is judged. A single
+test selected by name runs whatever the exclusion says, and a failure of
+it is a failure (D7).
+
+The arguments go at the end of the baseline. vitest 3.2.7 reads
+`--exclude` there, with and without a file filter before it; Node 22.22.2
+ignores `--test-skip-pattern` after a test file or glob (both measured in
+review run 3: after `t/a.test.js` the excluded test ran and failed the
+run, before it or with no file named it was left out). That fails
+closed, the test runs and keeps the baseline red on that architecture,
+never green; but it excludes nothing. A Node suite that needs an
+exclusion therefore names no files after its options in `baseline`; if
+part 3's fixture needs both, the placement is revisited there.
+
+What an author gives up, compared with the tolerated failures of the
+first draft (removed in review, D7 "Why no failure is tolerated"):
+
+- an excluded test is not run and its state is not reported; the report
+  need not show what was left out (vitest's `--exclude` leaves the file
+  out of it entirely), only the configuration says it;
+- nothing notices that an excluded test would pass again (the first
+  draft refused a stale entry); the exclusion stays until someone
+  removes it;
+- the loader checks the shape of a configuration (keys, sizes, counts,
+  placeholders), not what a test runner's flags mean. It cannot tell what
+  an exclusion keeps out; a suite that keeps out so much that it falls
+  below its own `min_passed` (D7) is not green, but that bounds how few
+  passes are left, not what an argument does. A command or an exclusion
+  argument can change what the exit status means, and then no rule of
+  this ADR notices: measured in review run 3, `exclude_arm64 =
+  ["--dangerouslyIgnoreUnhandledErrors"]` makes vitest 3.2.7 exit 0 with
+  a clean report (both cases passed, `failures="0" errors="0"`) on a run
+  with an unhandled rejection, and the baseline is green; without the
+  flag the same run exits 1 and is `NoReport`. The same flag in
+  `baseline` does the same, so this is no new power for an operator. A
+  configuration is therefore trusted as far as its origin: the
+  operator's as far as the operator, an agent's no further than what the
+  loader checks. Constraining the commands and arguments of an
+  `Agent`-origin configuration (for example to the known exclusion forms
+  above, or by judging it on a run whose runner flags the operator
+  fixed) is a requirement on #14, as judging its egress is (D3); this ADR
+  does not do it.
+
+### D6. The JUnit reader
+
+The adapter's own reader, `junit::read(bytes, max_bytes)`, with no new
+dependency (Alternatives). It reads a subset of XML 1.0 and fails at the
+first byte it does not accept; the error names the byte offset. A report
+it cannot read whole is an error, never a partial list.
+
+**Accepted**:
+
+- UTF-8 only, an optional byte-order mark, XML 1.0 characters only (raw or
+  as references);
+- an optional XML declaration first, `version="1.0"`, an optional
+  `encoding` of UTF-8 in any case and `standalone`;
+- comments, CDATA sections (inside the text elements below only), the five
+  predefined entities and decimal and hexadecimal character references;
+- one root, `<testsuites>` or `<testsuite>`; suites nest in suites; a
+  `<testcase>` stands in a suite or directly in `<testsuites>`;
+  `<properties>`/`<property>`, `<system-out>`/`<system-err>`; a
+  `<testcase>` holds `<failure>`, `<error>`, `<skipped>`, output and
+  properties. Unknown attributes are ignored, except a suite's counts:
+- `failures` and `errors` on `<testsuites>` or `<testsuite>`, where the
+  element carries either: decimal digits only (at most 20, the digits of
+  the largest `u64`), and their sum must not exceed the failed and errored
+  cases read beneath that element, or the report is refused; with exit 0
+  or `failure_exit` that is `NoReport` (D7). The two are compared as one
+  sum because a reporter may file an errored case under `failures`. A
+  smaller sum passes. This is a consistency check of the report against
+  itself and nothing more: in review run 2 it caught none of the measured
+  failures the reports hide (D7; neither vitest 3.2.7 nor Node 22.22.2
+  counts them) and refused none of 12 real reports of the two, nested
+  Node suites included. What keeps those failures from a green run is
+  the green rule of D7, not this check, and only under the runner's
+  default exit semantics: a flag in a command or an exclusion can change
+  them, and the loader cannot tell (D5). `tests` is not read: a
+  difference there shows a case missing, not a failure, and how the
+  reporters count nested suites in it is not measured yet.
+- A case's outcome: `<failure>` → Failed, else `<error>` → Errored, else
+  `<skipped>` → Skipped, else Passed. Duplicate cases (`test.each`) are
+  all kept and all counted.
+
+**Refused**: a document type declaration (so no entity is ever defined or
+expanded) and any other declaration; processing instructions other than
+the leading declaration; unknown elements (an element that could change a
+case's outcome is never skipped); text other than whitespace between
+structural elements; an attribute given twice or unquoted; `<` in an
+attribute value; `]]>` outside CDATA; `--` in a comment; references other
+than the five entities or outside XML's characters (`&#0;`, `&#xD800;`,
+`&#x110000;`); a reference longer than 10 bytes; a testcase without a
+name, or with neither `file` nor `classname`; anything after the root but
+whitespace and comments; and the bounds of D8.
+
+**Layout, not verified yet.** Where a case's file comes from is decided in
+one function, `junit::case_file`: the `file` attribute if present, else
+`classname`, with one leading `/workspace/` removed; the name is the
+`name` attribute as written. This is the assumed shape of vitest's `junit`
+reporter and of Node's built-in `junit` reporter, and **neither has been
+checked against real output in a pod**: part 3 runs Node's in the fixture
+pod and part 4 runs vitest on Cal.diy, and each fixes `case_file` from
+what it sees. The small local reports read for D7 point the same way
+for vitest 3.2.7 (`classname` is the test file, relative to the project)
+and against it for Node 22.22.2 (`classname="test"` and no `file`
+attribute), so Node needs a rule of its own in part 3. Until then the single-test check of D7 (exactly the requested file
+and name) turns a wrong assumption into `Selection`, not a false green.
+
+### D7. The green rule
+
+- **Baseline**: green only when every suite ran in the configured order,
+  every report was read whole, and every suite exited 0 with no failed or
+  errored case and at least its own `min_passed` passed cases. Skipped
+  cases count as nothing. No failed or errored case is ever tolerated.
+  - `failure_exit` only tells "tests failed" from "the test runner
+    broke": a suite that exits with it is never green. Its report must be
+    read whole (`NoReport` otherwise), and with no failed or errored case
+    in it the exit and the report contradict each other: `NoReport`
+    ("disagree"), never a pass.
+  - An exit 0 without a readable report is `NoReport`.
+  - Any other exit (another code, a signal, the wall limit) is never
+    green; its report is read if it can be, for the record.
+- **A suite below its minimum**: every suite has its own `min_passed`,
+  at least 1, and is green only at or above it. A suite with no case,
+  with every case skipped, or with one pass among hundreds of skips is
+  therefore not green, though the other suites pass. One total over all
+  suites (the first draft) would not notice a suite that stopped running:
+  vitest 3.2.7 writes every case as `<skipped/>` and exits 0 both for a
+  `describe.skipIf` whose variable is missing and for a name filter that
+  matches nothing (`-t '^nomatch$'`), measured in review run 2 and again
+  for this change; both are ordinary content of a configuration (a
+  forgotten variable, a filter in `baseline`). The loader refuses a
+  configuration with no suite or a minimum of 0, and `verdict::baseline`
+  does not rely on it: a baseline of no suite is never green, and a
+  minimum below 1 counts as 1.
+- **The report path, a rule for the pod adapter of part 3**: before every
+  suite command, baseline and single alike, the adapter removes the file
+  at `tests.junit` (a file that is not there is no error), and a report
+  that is missing after the command is `NoReport` under exit 0 or
+  `failure_exit`. A suite is never judged on a report an earlier suite or
+  run left. D4's `{junit}` rule is a lint on top; this rule and the
+  contract clause `missing-report-is-no-report` are the guarantee.
+- **Single test**: the first suite in file order with a suffix the file
+  ends with runs it; no such suite is `Selection`. The loader refuses a
+  configuration in which a suffix of a later suite ends with a suffix of
+  an earlier one (`.timezone.test.ts` after `.test.ts`), naming both
+  suites: the earlier suite would take every file of it, and its tests
+  would run under another command and other variables. The longer
+  suffix goes first. The report must hold at least one case and only
+  cases of exactly that file and name (vitest's file filter is a
+  substring match): otherwise `Selection`, never green.
+  Green only on exit 0 with every case passed: a skipped case exits 0
+  and is no pass (clause `skipped-single-is-never-green`).
+
+The report is only as trustworthy as the code that writes it. For a
+baseline that is the unmodified repository at its pinned commit; under
+#17 an agent's diff could change the reporter or the test runner's
+configuration, and #17's diff rules carry that.
+
+**Why no failure is tolerated.** The first draft let a baseline be green
+under `failure_exit` when every failed case was on a quarantine list.
+Review run 2 of this PR measured, on small test files with Node 22.22.2
+(`node --test --test-reporter=junit`) and vitest 3.2.7
+(`--reporter=junit`), three failures the report does not show as a
+failed case, each next to a failing listed test, each with exit 1:
+
+| Runner | Failure | What the report holds |
+| --- | --- | --- |
+| Node | a test that throws after its passing subtest | the test as `<testsuite failures="0" errors="0">` with only the passing subtest; the failure only in the comment `<!-- fail 2 -->` |
+| Node | an exception thrown by a timer after the tests | only an XML comment; every case passed but the listed one |
+| vitest | `Promise.reject` without a handler inside a test | that test as passed; the root counts `failures="1"`, the listed failure |
+
+Under the first draft's rule each was green, and the suite count check of
+D6 fired on none of them. The two Node shapes were reproduced for this
+change with the same Node version, and the vitest shape with vitest
+3.2.7 installed in a scratch directory; the reports matched the review's
+description. A runner's exit status cannot tell one failure from two,
+and its report did not in any of the three, so tolerating a failed case
+can never be made sound from what the adapter sees. The rule is
+therefore that no failure is tolerated, and a test that cannot pass on
+one architecture is excluded from the run instead (D5). Under this rule
+each of the three shapes is not green: exit 1 with a failed case is not
+green, and exit 1 without one is `NoReport` ("disagree");
+`measured_hidden_failures_are_never_green` holds the three report
+shapes, and the contract clause `nonzero-exit-is-never-green` holds an
+adapter to it. This rests on the exit status the runner sets by default;
+a runner flag in a command or an exclusion can change it (D5).
+
+### D8. The numbers
+
+Labels: **derived** follows from a rule or another number; **estimated**
+comes from #13's plan, which read the repositories but ran nothing;
+**chosen** is a judgement, with the reason. Part 4 measures the first
+replica and adjusts what its measurements contradict.
+
+| Bound (inclusive) | Value | Label | Derivation |
+| --- | --- | --- | --- |
+| Configuration size | 262,144 B | chosen | The test fixture, a complete two-container configuration, is 2,318 B (measured); Cal.diy's is estimated at ≈ 6 KB, so 256 KiB is ≈ 40 × that: room for the longest exclusion lists (D5: 16 suites × 2 architectures × at most 60 arguments = 1,920, ≈ 190 KB at ≈ 100 B a glob) while a hostile file stays small to parse. The first draft sized it for the largest legal quarantine list (2,000 entries of ≈ 100 B), which this replaces. |
+| TOML depth | 5 | derived | root (1) → `tests` (2) → `suite` array (3) → a suite (4) → its `environment` or an argument array (5); the deepest place the format has. |
+| Containers | 1-8 | chosen | 1.6 × the largest need read, Documenso's 5; every container costs `tmp_bytes + shm_bytes` of pod memory (ADR-042), so the memory rule bounds it again. |
+| Services | 0-8 | chosen | at most one service per container in every repository read; the same 8. |
+| Egress entries | 0-32 | chosen | Cal.diy needs 2 (estimated); 32 leaves room for registries with mirrors and artifact hosts without making the list a wildcard. |
+| Steps per phase | 1-32 (setup 1-32 if present) | chosen | Cal.diy needs 2 per phase (estimated); 16 × that. Each step also carries its own wall limit. |
+| Suites | 1-16 | chosen | Cal.diy has 3; ≈ 5 ×. |
+| Suffixes per suite | 1-16, ≤ 64 B, visible ASCII, no `/` | chosen | Cal.diy's `unit` suite has 6, its longest is `.integration-test.ts` (20 B). |
+| Arguments | 1-64 elements, ≤ 4,096 B each | chosen | Cal.diy's longest command has 7 elements (its single-test command, #13's plan); 4,096 is `PATH_MAX`, so any one path fits, and it is far under Linux's 128 KiB per-argument limit (`MAX_ARG_STRLEN`). 64 × 4,096 = 256 KiB of arguments plus 256 KiB of environment stays under the 2 MiB that Linux allows at the default 8 MiB stack limit. A suite's baseline with an architecture's exclusion arguments appended (D5) is one command and stays within the 64: with a baseline of 4 elements, 1 to 60 exclusion arguments. |
+| Environment | ≤ 64 variables; name ≤ 255 B; value ≤ 4,096 B | chosen | Cal.diy's largest table, the install step's, has 4 variables (#13's plan); values hold paths and URLs. |
+| Seal paths | ≤ 1,024 | derived | the same bound as part 3's discovery of `discover` directories, so explicit and discovered paths have one limit. |
+| `max_live_copies` | 1-8 | chosen | Cal.diy uses 2 (a run's copy and the acceptance's second run); the sizing rule of ADR-048 (F ≥ c × S + W) bounds it again at run time. |
+| `wall_ms`, `health_ms` | 1-14,400,000 (4 h) | chosen | 6 × Cal.diy's longest estimated command (the 40-minute unit baseline), and below the 6-hour job limit GitHub documents for its hosted runners (documented, not measured). |
+| `output_bytes`, `report_bytes` | 1-268,435,456 (256 MiB) | chosen | 16 × Cal.diy's largest estimated limit (16 MiB install output); the runner holds an exec's output in memory, so the bound is per command. Cal.diy's report limit is 32 MiB (estimated). |
+| `failure_exit` | 1-255 | derived | an exit code; 0 is success. |
+| `min_passed` (per suite) | 1-100,000 | derived | at most the reader's case bound below, since one suite's report must hold that many passed cases; at least 1, because 0 would make a suite with no case or only skipped ones green (D7). Per suite rather than one total: a total lets one suite carry another that ran nothing. |
+| Cases per report | 100,000 | estimated | ≈ 16 × the ≈ 6,000 cases estimated for Cal.diy. |
+| Element depth | 64 | chosen | JUnit nests suites a few levels; the reader is iterative, so the bound only caps its stack of open elements. |
+| Attributes per element | 64 | chosen | a testcase carries about 4-6 (estimated: `name`, `classname`, `time`, `file`). |
+| Reference length | 10 B | derived | the longest XML character reference body is `#x10FFFF` or `#1114111` (8 B); 10 admits two leading zeros. |
+| Suite count digits | ≤ 20 | derived | the digits of the largest `u64` (18,446,744,073,709,551,615); a longer count cannot be compared and is refused. |
+| Repository URL | ≤ 2,048 B | chosen | ample for a repository URL; the bound only keeps the value small. |
+| Pod processes | ≥ containers + 3 | derived | ADR-050. |
+| Egress port | 443 | derived | #13 STOP 1, decision 3. |
+
+## Consequences
+
+- The core gains a port and a contract; the format lives in one adapter,
+  so a second format (or a second adapter over the same format) needs no
+  core change.
+- A configuration an agent writes cannot reach GitHub, a host off the
+  operator's list, an IP address or a port other than 443 during install,
+  cannot override the proxy variables, cannot put a placeholder in the
+  program position, and cannot ask for a pod the sandbox would refuse.
+- A report that is truncated, too large, too deep, malformed, uses a DTD
+  or disagrees with the exit status never makes a run green; neither does
+  a failed or errored case, a selection that ran nothing, a baseline
+  suite below its own minimum (no case, only skipped ones), a selection
+  that ran something else, or a suite command that wrote no report. A
+  report whose suite counts more failures and errors than its cases hold
+  is refused as inconsistent; that check is not what keeps the measured
+  hidden failures out (D6, D7).
+- **Negative:** the reader refuses XML a looser reader would take (a DTD,
+  processing instructions, unknown elements). A test runner whose reporter
+  emits those cannot be used until the reader learns them, by a change to
+  this ADR.
+- **Negative:** the layout of real reports is unverified until parts 3
+  and 4 (D6); a wrong guess shows as `Selection` on every single test.
+- **Negative:** the bounds marked estimated or chosen may be wrong for a
+  repository nobody read yet; each refusal names the key and the bound.
+- **Negative:** no failure is tolerated, so a flaky test fails the
+  baseline in every run it fails, until a human (or #14) excludes it.
+- **Negative:** an excluded test is not run and not reported; nothing
+  notices when it would pass again, and the suite's `min_passed` bounds
+  only how few passes are left, not what an argument does (D5).
+- **Negative:** the loader cannot judge what a runner's flags mean, and a
+  command or an exclusion argument can change what the exit status
+  means (measured: vitest's `--dangerouslyIgnoreUnhandledErrors` makes an
+  unhandled rejection green). A configuration is trusted as far as its
+  origin; constraining an agent's commands and arguments is a
+  requirement on #14 (D5).
+- **Negative:** a configuration that lists suites with a shorter suffix
+  first must be reordered; one whose suites share a suffix must be split
+  differently.
+
+## Alternatives considered
+
+- **A harness in `boneli-acceptance` with no port.** Rejected: #14 and
+  #17 could not reach it, because adapters may not depend on adapters and
+  a root is a leaf.
+- **An external XML crate (`quick-xml`, `roxmltree`, `xml-rs`).** Each is
+  a new external edge (ADR-001) for about 700 lines of reader that the
+  adapter needs, and each reads more of XML than a report uses, which the
+  adapter would then have to refuse on top. The reader is Rust, std-only and in
+  the adapter, so it is fuzzed by its own tests (every prefix, byte
+  deletions and changes) and changes with the format.
+- **A JSON report instead of JUnit.** vitest and Node have JSON
+  reporters, but each has its own schema; JUnit is the one format both
+  write without an added package (Cal.diy) and the one an added reporter
+  most often targets (Twenty).
+- **Parsing the configuration in the core.** Rejected: the core may not
+  know a file format (ADR-011 keeps TOML in a support crate) and the
+  loader needs `boneli-http`'s grammar.
+- **Placeholders anywhere in an argument.** Rejected for the two values a
+  caller chooses (`{test_file}`, `{test_name_pattern}`): spliced into a
+  larger argument they could change an option's meaning. The values the
+  adapter chooses (`{junit}`, `{database_url}`, `{seed_url}`,
+  `{database}`) may follow a literal prefix, as `--outputFile.junit=` needs.
+- **Tolerated failures (quarantine) judged from the exit status and the
+  report.** The first draft. Rejected after review run 2 measured three
+  failures that both reporters hide next to a tolerated one (D7). A second
+  run of the suite without the listed tests, which must exit 0, would
+  close those shapes too, but it still needs the runner's exclusion flags
+  to leave the tests out, and it runs the suite twice; excluding them
+  from the one run is the same mechanism at half the time.
+- **Exclusion as a list of test names that the adapter turns into flags.**
+  Rejected: each runner spells exclusion differently (a file glob for
+  vitest, a name pattern for Node), so the adapter would need a
+  per-runner translation the format does not otherwise have; the
+  runner's own arguments say exactly what runs.
+- **A wildcard or suffix egress rule (`*.npmjs.org`).** Rejected, as for
+  ADR-035's redirect hosts: exact hosts only.
+
+## Accept when
+
+Part 4 of #13 reaches a green Cal.diy baseline in an offline Verify pod on
+both legs, and:
+
+1. part 3's fixture (Node's `junit` reporter) and part 4's Cal.diy run
+   (vitest's `junit` reporter) confirm or correct `junit::case_file` (D6);
+2. part 3's fixture runs Node's two measured shapes of D7 (a test that
+   throws after its passing subtest, an exception after the tests) in a
+   pod, and neither is green; part 4 runs the Cal.diy baseline on x86_64
+   and arm64, and every exclusion its configuration carries names the
+   runs that showed the test cannot pass on that architecture (none if
+   none fails);
+3. the numbers of D8 that the runs measure (egress hosts, configuration
+   size, cases, report size, command times and outputs) are entered with
+   their measured values, and a bound the measurement contradicts is
+   changed here first.

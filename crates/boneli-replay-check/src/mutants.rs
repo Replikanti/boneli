@@ -16,24 +16,27 @@ use std::sync::Mutex;
 
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Agent, BranchName, Broker, BrokerName, CheckoutId, Clock, Command as SandboxCommand,
-    CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, EventStore,
-    Evidence, EvidenceError, ExecResult, ExitStatus, FixRequest, Forge, ForgeRef, Git, GitError,
-    Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef,
-    Limits, Phase, PodLimits, PullRequest, Pulled, Refusal, Refusals, RelativePath, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunLog, RunStart, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
-    TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
+    Agent, BranchName, Broker, BrokerName, CaseOutcome, CheckoutId, Clock,
+    Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
+    DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FixRequest, Forge,
+    ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore,
+    JobFailure, LayerRef, Limits, Phase, PodLimits, PreparedId, PullRequest, Pulled, Refusal,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
+    SnapshotSource, StoreError, SuiteRun, TestCase, TestReport, TreePath, TriageReport,
+    TriageRequest, Verifier, WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
     Patch, RunEvent, RunId, TestStatus, Ticket, UnreadablePath,
 };
 use boneli_memory::{
-    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryDataSnapshot, MemoryEventStore,
-    MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryVerifier,
-    Program, Response, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE,
-    Write, pack_tree, tree_patch, unpack_tree,
+    AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryDataSnapshot,
+    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
+    MemorySandbox, MemoryVerifier, Program, ReplicaScript, Response, ScriptedFailure,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
+    unpack_tree,
 };
 
 use crate::isolation;
@@ -3233,6 +3236,420 @@ fn database(bug: DataBug) -> contract::data::Database<DataMutant> {
     }
 }
 
+// ------------------------------------------------------------------ Replica
+
+/// Which `Replica` clause the mutant breaks.
+#[derive(Clone, Copy, Debug)]
+enum ReplicaBug {
+    /// `prepare` skips the check, so it prepares a configuration `check`
+    /// refuses.
+    PrepareUnchecked,
+    /// `prepare` creates its pod before it checks, then refuses.
+    PodBeforeCheck,
+    /// `egress` of a refused configuration is an empty list.
+    EgressEmptyForRefused,
+    /// `egress` drops the last declared host.
+    EgressDropsHost,
+    /// Every run of every pod gets the first run's data.
+    SharedRunData,
+    /// `run_data` makes a copy for every run, past the bound.
+    UnboundedCopies,
+    /// A single test whose report holds no case is green.
+    EmptyIsGreen,
+    /// The baseline's verdict ignores its minimum of passing cases.
+    IgnoresMinPassed,
+    /// A suite that wrote no report is judged on a report left before it.
+    JudgesStaleReport,
+    /// A baseline that is not green only because a suite passed no case
+    /// is green.
+    GreenWithoutPass,
+    /// A baseline that is not green only because of failed cases under
+    /// the failure code is green.
+    ToleratesFailedBaseline,
+    /// A baseline with no failed or errored case and a suite that exited
+    /// non-zero is green: the exit-0 check dropped from the green rule.
+    IgnoresExitStatus,
+    /// A single test whose case failed is green.
+    ToleratesFailedSingle,
+    /// A single test counts a skipped case as a pass.
+    SkippedSinglePasses,
+    /// `open` turns a `Prepare` pod into an `Agent` pod.
+    PrepareAsAgent,
+    /// A `Verify` pod asked with a broker is opened with it.
+    VerifyKeepsBroker,
+    /// `close` does nothing.
+    CloseIgnored,
+    /// `release` drops a layer an open pod uses.
+    ReleasesOpen,
+}
+
+struct ReplicaMutant {
+    bug: ReplicaBug,
+    inner: MemoryReplica,
+    /// Pods the mutant created itself (`PodBeforeCheck`).
+    extra_pods: Mutex<u64>,
+    /// The first data any run got (`SharedRunData`).
+    first: Mutex<Option<RunData>>,
+}
+
+impl Replica for ReplicaMutant {
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.inner.check(config)
+    }
+
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        match (self.bug, self.inner.egress(config)) {
+            (ReplicaBug::EgressEmptyForRefused, Err(ReplicaError::Config { .. })) => Ok(Vec::new()),
+            (ReplicaBug::EgressDropsHost, Ok(mut hosts)) => {
+                hosts.pop();
+                Ok(hosts)
+            }
+            (_, got) => got,
+        }
+    }
+
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> Result<PreparedId, ReplicaError> {
+        match self.bug {
+            ReplicaBug::PrepareUnchecked if self.inner.check(config).is_err() => {
+                Ok(PreparedId::new(String::from("prepared-unchecked")))
+            }
+            ReplicaBug::PodBeforeCheck => {
+                let mut extra = Mutex::lock(&self.extra_pods).expect("not poisoned");
+                *extra += 1;
+                drop(extra);
+                self.inner.prepare(config, workspace, egress)
+            }
+            _ => self.inner.prepare(config, workspace, egress),
+        }
+    }
+
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        match (self.bug, phase) {
+            (ReplicaBug::VerifyKeepsBroker, Phase::Verify)
+            | (ReplicaBug::PrepareAsAgent, Phase::Prepare) => {
+                self.inner.open(prepared, Phase::Agent, workspace, brokers)
+            }
+            _ => self.inner.open(prepared, phase, workspace, brokers),
+        }
+    }
+
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        let got = self.inner.run_data(pod, run);
+        match (self.bug, got) {
+            (ReplicaBug::SharedRunData, Ok(data)) => Ok(Mutex::lock(&self.first)
+                .expect("not poisoned")
+                .get_or_insert(data)
+                .clone()),
+            (ReplicaBug::UnboundedCopies, Err(ReplicaError::Data { .. })) => Ok(RunData {
+                database_url: Some(format!("memory://unbounded/{}", run.as_str())),
+            }),
+            (_, got) => got,
+        }
+    }
+
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        let got = self.inner.test(pod, run, selection);
+        match (self.bug, got) {
+            (ReplicaBug::EmptyIsGreen, Err(ReplicaError::Selection { .. })) => Ok(TestReport {
+                runs: Vec::new(),
+                green: true,
+            }),
+            (ReplicaBug::IgnoresMinPassed, Ok(report)) => {
+                let green = report.runs.iter().all(|run| {
+                    run.status == ExitStatus::Code(0)
+                        && run.cases.iter().all(|c| {
+                            !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+                        })
+                });
+                Ok(TestReport { green, ..report })
+            }
+            (ReplicaBug::JudgesStaleReport, Err(ReplicaError::NoReport { .. })) => Ok(TestReport {
+                runs: Vec::new(),
+                green: true,
+            }),
+            (ReplicaBug::GreenWithoutPass, Ok(report))
+                if *selection == Selection::Baseline
+                    && report.runs.iter().all(|run| {
+                        run.status == ExitStatus::Code(0) && !run.cases.iter().any(is_failure)
+                    })
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| !run.cases.iter().any(|c| c.outcome == CaseOutcome::Passed)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::ToleratesFailedBaseline, Ok(report))
+                if *selection == Selection::Baseline
+                    && report.runs.iter().all(|run| {
+                        matches!(run.status, ExitStatus::Code(0 | MEMORY_FAILURE_EXIT))
+                            && run.cases.iter().any(|c| c.outcome == CaseOutcome::Passed)
+                    })
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| run.cases.iter().any(is_failure)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::IgnoresExitStatus, Ok(report))
+                if *selection == Selection::Baseline
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| run.status != ExitStatus::Code(0))
+                    && !report
+                        .runs
+                        .iter()
+                        .any(|run| run.cases.iter().any(is_failure)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::SkippedSinglePasses, Ok(report))
+                if matches!(selection, Selection::Single { .. })
+                    && report.runs.iter().all(|run| {
+                        run.status == ExitStatus::Code(0)
+                            && run.cases.iter().all(|c| {
+                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
+                            })
+                    }) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::ToleratesFailedSingle, Ok(report))
+                if matches!(selection, Selection::Single { .. }) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (_, got) => got,
+        }
+    }
+
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        match self.bug {
+            ReplicaBug::CloseIgnored => Ok(()),
+            _ => self.inner.close(pod),
+        }
+    }
+
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        match (self.bug, self.inner.release(prepared)) {
+            (ReplicaBug::ReleasesOpen, Err(ReplicaError::Failed { .. })) => Ok(()),
+            (_, got) => got,
+        }
+    }
+}
+
+/// The pods the adapter and the mutant itself created.
+struct ReplicaPods;
+
+impl contract::replica::Probe<ReplicaMutant> for ReplicaPods {
+    fn pods_created(&self, adapter: &ReplicaMutant) -> Result<u64, String> {
+        let extra = *Mutex::lock(&adapter.extra_pods).expect("not poisoned");
+        Ok(adapter.inner.pods_created() + extra)
+    }
+}
+
+fn is_failure(case: &TestCase) -> bool {
+    matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+}
+
+fn replica_case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    TestCase {
+        file: String::from(file),
+        name: String::from(name),
+        outcome,
+    }
+}
+
+fn replica_suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteRun {
+    SuiteRun {
+        suite: String::from(name),
+        status,
+        cases,
+        refusals: Refusals::none(),
+    }
+}
+
+/// A baseline of three passing cases and one skipped one, two live copies
+/// and two egress hosts.
+fn replica_script(min_passed: u64) -> ReplicaScript {
+    ReplicaScript {
+        min_passed: vec![min_passed],
+        max_live_copies: 2,
+        egress: vec![
+            String::from("registry.npmjs.org:443"),
+            String::from("binaries.prisma.sh:443"),
+        ],
+        suites: vec![replica_suite(
+            "unit",
+            ExitStatus::Code(0),
+            vec![
+                replica_case("src/a.test.ts", "adds", CaseOutcome::Passed),
+                replica_case("src/a.test.ts", "subtracts", CaseOutcome::Passed),
+                replica_case("src/b.test.ts", "b > nested", CaseOutcome::Passed),
+                replica_case("src/b.test.ts", "todo", CaseOutcome::Skipped),
+            ],
+        )],
+        no_report: Vec::new(),
+    }
+}
+
+/// The unit suite, then a second suite with a minimum of 1 that exits 0
+/// with `cases`.
+fn replica_second_suite(name: &str, cases: Vec<TestCase>) -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites
+        .push(replica_suite(name, ExitStatus::Code(0), cases));
+    s.min_passed.push(1);
+    s
+}
+
+/// The unit suite, then a suite that exits 0 and writes no report.
+fn replica_silent_script() -> ReplicaScript {
+    let mut s = replica_second_suite(
+        "silent",
+        vec![replica_case("src/s.test.ts", "quiet", CaseOutcome::Passed)],
+    );
+    s.no_report = vec![String::from("silent")];
+    s
+}
+
+/// The unit suite with one failure, exiting with the failure code: green
+/// but for the failure.
+fn replica_failing_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+    s.suites[0].cases.push(replica_case(
+        "src/flaky.test.ts",
+        "flaky",
+        CaseOutcome::Failed,
+    ));
+    s
+}
+
+/// The unit suite exiting with the failure code, every case as before:
+/// green but for the exit status.
+fn replica_nonzero_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+    s
+}
+
+fn replica_config(bytes: &[u8]) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: bytes.to_vec(),
+        origin: ImageOrigin::Operator,
+    }
+}
+
+fn replica_broker(name: &str) -> Broker {
+    Broker {
+        name: BrokerName::parse(name).expect("a valid name"),
+        socket: format!("/run/brokers/{name}.sock"),
+    }
+}
+
+fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
+    contract::replica::Replicas {
+        adapter: ReplicaMutant {
+            bug,
+            inner: MemoryReplica::new(vec![
+                (b"replica".to_vec(), replica_script(3)),
+                (b"replica-above".to_vec(), replica_script(4)),
+                (b"replica-silent".to_vec(), replica_silent_script()),
+                (
+                    b"replica-empty-suite".to_vec(),
+                    replica_second_suite("integration", Vec::new()),
+                ),
+                (
+                    b"replica-skipped-suite".to_vec(),
+                    replica_second_suite(
+                        "timezone",
+                        vec![replica_case(
+                            "src/t.timezone.test.ts",
+                            "dst",
+                            CaseOutcome::Skipped,
+                        )],
+                    ),
+                ),
+                (b"replica-failing".to_vec(), replica_failing_script()),
+                (b"replica-nonzero".to_vec(), replica_nonzero_script()),
+            ]),
+            extra_pods: Mutex::new(0),
+            first: Mutex::new(None),
+        },
+        config: replica_config(b"replica"),
+        refused: replica_config(b"format = 2"),
+        above: replica_config(b"replica-above"),
+        egress_hosts: vec![
+            String::from("registry.npmjs.org:443"),
+            String::from("binaries.prisma.sh:443"),
+        ],
+        silent: replica_config(b"replica-silent"),
+        silent_single: Selection::Single {
+            file: path("src/s.test.ts"),
+            name: String::from("quiet"),
+        },
+        empty_suite: replica_config(b"replica-empty-suite"),
+        skipped_suite: replica_config(b"replica-skipped-suite"),
+        failing: replica_config(b"replica-failing"),
+        failing_single: Selection::Single {
+            file: path("src/flaky.test.ts"),
+            name: String::from("flaky"),
+        },
+        nonzero_exit: replica_config(b"replica-nonzero"),
+        skipped_single: Selection::Single {
+            file: path("src/t.timezone.test.ts"),
+            name: String::from("dst"),
+        },
+        min_passed: 3,
+        max_live_copies: 2,
+        workspace: WorkspaceBytes::new(b"workspace".to_vec()),
+        egress: Some(replica_broker("egress")),
+        broker: replica_broker("sql"),
+        empty: Selection::Single {
+            file: path("src/c.test.ts"),
+            name: String::from("adds"),
+        },
+    }
+}
+
 // ----------------------------------------------------------------- Isolation
 
 /// What a broken model sandbox does (ADR-055): one primary bug per
@@ -3544,6 +3961,11 @@ pub fn mutants() -> Vec<Mutant> {
             contract::data::run(|| database(bug), &RowProbe)
         })
     };
+    let replica = |clause, bug| {
+        mutant("Replica", clause, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -3639,6 +4061,41 @@ pub fn mutants() -> Vec<Mutant> {
         data("unknown-snapshot", DataBug::CopiesUnknown),
         data("removed-copy-dropped", DataBug::RemoveForgetsOnly),
         data("load-leaves-workspace", DataBug::LoadWritesWorkspace),
+        replica("check-agrees-with-prepare", ReplicaBug::PrepareUnchecked),
+        replica(
+            "egress-of-refused-is-config",
+            ReplicaBug::EgressEmptyForRefused,
+        ),
+        replica("egress-is-declared-hosts", ReplicaBug::EgressDropsHost),
+        replica("run-data-is-per-run", ReplicaBug::SharedRunData),
+        replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
+        replica("empty-selection-is-never-green", ReplicaBug::EmptyIsGreen),
+        replica(
+            "baseline-green-needs-min-passed",
+            ReplicaBug::IgnoresMinPassed,
+        ),
+        replica(
+            "suite-below-min-passed-is-never-green",
+            ReplicaBug::GreenWithoutPass,
+        ),
+        replica(
+            "failed-baseline-is-never-green",
+            ReplicaBug::ToleratesFailedBaseline,
+        ),
+        replica("nonzero-exit-is-never-green", ReplicaBug::IgnoresExitStatus),
+        replica(
+            "failed-single-is-never-green",
+            ReplicaBug::ToleratesFailedSingle,
+        ),
+        replica(
+            "skipped-single-is-never-green",
+            ReplicaBug::SkippedSinglePasses,
+        ),
+        replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
+        replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
+        replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
+        replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),
+        replica("release-while-open-fails", ReplicaBug::ReleasesOpen),
     ]);
     all.extend(isolation_mutants());
     for &operation in contract::agent::OPERATIONS {
@@ -3886,6 +4343,11 @@ pub fn regression_mutants() -> Vec<Mutant> {
             "dependency-over-workspace-refused",
             SandboxBug::RefusesTrackedWorkspaces,
         ),
+        // The second site of `check-agrees-with-prepare` (#13): a `prepare`
+        // that creates its pod before it checks, then refuses.
+        mutant("Replica", "check-agrees-with-prepare", || {
+            contract::replica::run(|| replicas(ReplicaBug::PodBeforeCheck), &ReplicaPods)
+        }),
     ];
     all.extend(isolation_regressions());
     all

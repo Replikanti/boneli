@@ -1487,6 +1487,63 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli_sys::fs::file_system_type`: the `f_type` of an open file's file
   system by `fstatfs` (ADR-056, D2).
 
+- The `Replica` port (part 2 of #13, ADR-058 proposed): a repository as a
+  replica, prepared into sealed dependency layers, opened as a pod with
+  services, setup and per-run data, and tested through its JUnit reports
+  (`check`, `egress`, `prepare`, `open`, `run_data`, `test`, `sandbox`,
+  `close`, `release`). No failed or errored case is ever tolerated: a
+  baseline or a single test with one is never green. `contract::replica`
+  holds 17 clauses, each failed by a mutant in `boneli-replay-check`:
+  `check-agrees-with-prepare`, `egress-of-refused-is-config`,
+  `egress-is-declared-hosts`, `run-data-is-per-run`,
+  `live-copies-are-bounded`, `empty-selection-is-never-green`,
+  `baseline-green-needs-min-passed`,
+  `suite-below-min-passed-is-never-green`,
+  `failed-baseline-is-never-green`, `nonzero-exit-is-never-green`,
+  `failed-single-is-never-green`, `skipped-single-is-never-green`,
+  `missing-report-is-no-report`, `open-refuses-prepare-phase`,
+  `verify-pod-takes-no-broker`, `closed-pod-is-unknown` and
+  `release-while-open-fails`. Among them `egress` of a refused
+  configuration is an error and of an accepted one exactly its hosts,
+  `open` refuses a `Prepare` pod, a suite that writes no report is
+  `NoReport`, and never green are a baseline suite with no case or only
+  skipped ones, a failed case in a baseline or a single test, a baseline
+  suite that exits non-zero with only passed cases, and a skipped single
+  test. Over all ports the contract counts are now 109 clauses and 137
+  mutant cases; `MemoryReplica` in `boneli-memory` serves scripted
+  reports with one data copy per run.
+- `boneli-replica-toml` (part 2 of #13, ADR-058 proposed), a new adapter
+  crate with no external dependency: the replica configuration format
+  (TOML in ADR-011's subset) and its loader, which refuses unknown keys,
+  missing keys, duplicates and values outside bounded sizes and counts;
+  images by digest only; prepare egress as exact `host:443` names in the
+  egress proxy's grammar, never GitHub's domains, and for a configuration
+  an agent wrote only the operator's entries; pod limits through
+  `PodLimits::check` plus the shim's task (ADR-050); runner-owned proxy
+  variables; placeholders with fixed places and the test file and name as
+  whole arguments; `{junit}` required in every suite command or its
+  environment, as a lint (the adapter removes the report before every
+  command); no suite suffix that ends with an earlier suite's suffix; a
+  `min_passed` of at least 1 per suite; per-architecture exclusion
+  arguments (`exclude_amd64`, `exclude_arm64`, the test runner's own
+  flags) appended to a suite's baseline, so a test that cannot pass on
+  one architecture is not run there instead of tolerated. The loader
+  checks a configuration's shape, not what a runner's flags mean: a
+  command or exclusion argument can change what the exit status means,
+  so a configuration is trusted as far as its origin, and constraining
+  an agent's commands and arguments is left to #14 (ADR-058, D5). A strict,
+  bounded JUnit XML reader of its own (no DTD, no unknown elements, at
+  most 100,000 cases, never a partial report, a suite counting more
+  failures and errors than its cases hold refused as inconsistent), the
+  escaped name pattern of a single test, and the green rule: every report
+  read whole, every suite exits 0 with no failed or errored case and at
+  least its own `min_passed` passed cases; `failure_exit` only tells
+  failed tests from a broken runner and is never green; a baseline of no
+  suite is not green and a minimum below 1 counts as 1, also for a
+  `Tests` built without the loader; a single test only with exactly the
+  selected cases, all passed. The pod adapter
+  follows in part 3.
+
 ### Changed
 
 - `boneli-sandbox-linux` (part 1 of #13, ADR-057 proposed): `seal` walks
