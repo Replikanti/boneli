@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "1e688737",
    "pr": 214,
-   "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 plan approved 12-03 (amendment on the issue, follow-up #209); part 3a (read-only config, pin, no-model checks) in implementation; part 3b = live run, needs the operator's token",
-   "updated_at": "2026-12-04T00:09:47+00:00",
+   "note": "part 3a merged (PR #214, 1f5507e); part 3b (live run, guide, ADR accepted) in progress, carries the closing reference",
+   "updated_at": "2026-12-04T08:59:55+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2537,14 +2537,6 @@
  "log": [
   {
    "at": "2026-12-03T18:06:28+00:00",
-   "issue": 205,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-03T18:06:28+00:00",
    "issue": 204,
    "from": "ready",
    "to": "blocked",
@@ -2934,6 +2926,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-04T08:59:55+00:00",
+   "issue": 12,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "1e688737",
+   "note": "part 3a merged (PR #214, 1f5507e); part 3b (live run, guide, ADR accepted) in progress, carries the closing reference"
   }
  ],
  "open": [
@@ -2968,7 +2968,7 @@
   221
  ],
  "xopen": [],
- "updated_at": "2026-12-04T08:13:06+00:00",
+ "updated_at": "2026-12-04T08:59:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
