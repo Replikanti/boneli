@@ -1,0 +1,235 @@
+# Cal.diy, the MIT-licensed community edition of Cal.com
+# (github.com/calcom/cal.com redirects to it), as a replica (#13, ADR-058).
+# Written by hand from the repository's own files at the pinned commit:
+# its CI's unit and integration jobs, `vitest.config.mts`, the Prisma
+# package and the seed script. No file of the repository is copied here.
+# The commit is a baseline chosen when #13 was planned, not a bug's base.
+format = 1
+name = "cal-diy"
+
+[repository]
+url = "https://github.com/calcom/cal.diy"
+commit = "ae027bb70e694e2d2c44569f398d6cbcee0389b1"
+
+# The images the pod tests of `boneli-acceptance` pin: node:22 and
+# postgres:17 by index digest.
+[[container]]
+name = "app"
+image = "library/node"
+digest = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb"
+
+[[container]]
+name = "db"
+image = "library/postgres"
+digest = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac"
+
+# The Prepare pod (one container): the install's tree on the workspace's
+# tmpfs and Yarn's cache under /tmp.
+[limits.prepare]
+memory_bytes = 15032385536
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 6442450944
+workspace_inodes = 1000000
+tmp_bytes = 6442450944
+shm_bytes = 67108864
+
+# The run pods (two containers): the dependency layers are mounted, not
+# copied, so the workspace holds the checkout and the generated client.
+[limits.run]
+memory_bytes = 8589934592
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 1073741824
+workspace_inodes = 100000
+tmp_bytes = 1073741824
+shm_bytes = 67108864
+
+[[service]]
+name = "postgres"
+container = "db"
+start = ["/bin/sh", "-c", "/usr/lib/postgresql/17/bin/initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && exec /usr/lib/postgresql/17/bin/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB >/tmp/postgres.log 2>&1"]
+health = ["/usr/lib/postgresql/17/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+health_ms = 120000
+environment = { PGDATA = "/tmp/pgdata" }
+
+[prepare]
+egress = ["registry.yarnpkg.com:443", "binaries.prisma.sh:443"]
+egress_port = 61000
+
+# The committed Yarn release, the lockfile as is, and no install script:
+# `YARN_ENABLE_SCRIPTS` turns off the dependencies' scripts and
+# `--mode=skip-build` the repository's own `postinstall` too.
+# `hardlinks-local` as in Cal.diy's own CI: one copy of a package's files
+# per project, which keeps the tmpfs the install writes small.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/.yarn/releases/yarn-4.12.0.cjs", "install", "--immutable", "--mode=skip-build"]
+wall_ms = 1800000
+output_bytes = 16777216
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", YARN_ENABLE_SCRIPTS = "false", YARN_ENABLE_GLOBAL_CACHE = "false", YARN_CACHE_FOLDER = "/tmp/yarn-cache", YARN_ENABLE_TELEMETRY = "false", YARN_ENABLE_PROGRESS_BARS = "false", YARN_NM_MODE = "hardlinks-local", YARN_TASK_POOL_CONCURRENCY = "2", HUSKY = "0", CHECKPOINT_DISABLE = "1" }
+
+# A Prisma command that needs the schema engine, so the engines are
+# fetched now and sealed with `node_modules`.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "migrate", "diff", "--from-empty", "--to-schema-datamodel", "packages/prisma/schema.prisma", "--script"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
+
+# `@prisma/client`'s own install script, which the install skipped: it
+# writes the stub `node_modules/.prisma/client` that `@prisma/client`
+# loads (prismock, which the tests use, requires it), as the install in
+# Cal.diy's CI does with scripts on.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/@prisma/client/scripts/postinstall.js"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
+
+# Vite writes the bundled `vitest.config.mts` into `node_modules/.vite-temp`
+# and imports it from there; the sealed `node_modules` is read-only in a
+# run pod, so the name points into the workspace, where module resolution
+# still finds `node_modules`.
+[[prepare.step]]
+container = "app"
+run = ["/bin/ln", "-s", "../.vite-temp", "node_modules/.vite-temp"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[prepare.seal]
+paths = []
+discover = "node_modules"
+
+# Offline in every run pod.
+[[setup.step]]
+container = "app"
+run = ["/bin/mkdir", "-p", "/workspace/.vite-temp", "/tmp/home"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "generate", "--schema", "packages/prisma/schema.prisma"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
+
+# The builds the repository's `postinstall` runs through turbo
+# (`post-install` of each package), in dependency order: the platform
+# packages' `dist`, which their `package.json` names as entry point and
+# the tests import. In setup, not prepare, because they compile the
+# checkout's own sources.
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/typescript/bin/tsc", "--build", "--force", "packages/platform/constants/tsconfig.json"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/typescript/bin/tsc", "--build", "--force", "packages/platform/enums/tsconfig.json"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/typescript/bin/tsc", "--build", "--force", "packages/platform/types/tsconfig.json"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/typescript/bin/tsc", "--build", "--force", "packages/platform/utils/tsconfig.json"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[data]
+container = "db"
+environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
+maintenance_database = "postgres"
+seed_database = "cal_seed"
+url = "postgresql://postgres@127.0.0.1:5432/{database}"
+max_live_copies = 2
+
+[[data.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "migrate", "deploy", "--schema", "packages/prisma/schema.prisma"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1", DATABASE_URL = "{seed_url}", DATABASE_DIRECT_URL = "{seed_url}" }
+
+# The seed program `prisma db seed` runs (`seed-basic`), without Yarn.
+[[data.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/ts-node/dist/bin.js", "--transpile-only", "scripts/seed.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", DATABASE_URL = "{seed_url}", DATABASE_DIRECT_URL = "{seed_url}", TZ = "UTC" }
+
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 33554432
+failure_exit = 1
+
+# The suites of Cal.diy's own CI (unit job: `yarn test` and its timezone
+# run; integration job), without Playwright and without the
+# `apps/api/v2` jest suite. The longer suffix goes first (ADR-058, D7).
+# vitest through node, as `yarn test` runs it, with three changes:
+# - each test file in a fresh module graph (vitest's default) instead of
+#   the CI's `--no-isolate`: without isolation the files that share a
+#   worker leak mocks and torn-down DOM globals into each other, and which
+#   files share one depends on timing (two runs in a pod: 206 and 459
+#   failed cases; isolated, none);
+# - `--maxWorkers=4`, the pod's 4 CPUs (`cpu_millis`), not the host's;
+# - `--no-cache`: vitest's results cache lives in the sealed, read-only
+#   `node_modules`.
+# `min_passed`: 99 % of the passed cases measured (ADR-058, D10),
+# rounded down; a suite that loses more than 1 % of its passes is not
+# green.
+# A single test: vitest's `-t` matches the describe blocks and the name
+# joined by spaces, while its report joins them by ` > `, so the command
+# turns each ` > ` of the pattern into a space.
+[[tests.suite]]
+name = "timezone"
+suffixes = [".timezone.test.ts"]
+baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+wall_ms = 600000
+output_bytes = 8388608
+min_passed = 61
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "America/Los_Angeles", VITEST_MODE = "timezone" }
+
+[[tests.suite]]
+name = "integration"
+suffixes = [".integration-test.ts"]
+baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+wall_ms = 1200000
+output_bytes = 8388608
+min_passed = 112
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", VITEST_MODE = "integration", INTEGRATION_TESTS = "true", NODE_OPTIONS = "--max-old-space-size=4096", DATABASE_URL = "{database_url}", DATABASE_DIRECT_URL = "{database_url}" }
+
+[[tests.suite]]
+name = "unit"
+suffixes = [".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".test.js", ".spec.js"]
+baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+wall_ms = 2400000
+output_bytes = 8388608
+min_passed = 4086
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC" }
+# Excluded on arm64: `googlecalendar/lib/__tests__/CalendarService.test.ts`
+# (22 cases) holds a wall-clock benchmark that asserts native `Date` is
+# more than 5 times as fast as dayjs unless `CI` is set; on the arm64
+# runner it measured 3.72 (replica-acceptance run 47301699759, arm64 job).
+# The test prints the file run on its own in every run (ADR-058, D10).
+exclude_arm64 = ["--exclude", "packages/app-store/googlecalendar/lib/__tests__/CalendarService.test.ts"]

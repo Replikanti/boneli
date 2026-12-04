@@ -218,8 +218,10 @@ jobs:
       # print every request the fake API saw, the CONNECT hosts, the EROFS
       # paths and the plant results. ADR-058 (#13): the replica pod adapter
       # on the fixture project; the wall time of every step, the egress
-      # records and the Node version are printed. Also when a pull above
-      # failed.
+      # records and the Node version are printed. Cal.diy
+      # (`replica::cal_diy`, #13 part 4) is skipped here: it runs in
+      # replica-acceptance.yml, which has the time and memory for it. Also
+      # when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
         run: |
@@ -227,7 +229,8 @@ jobs:
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
-            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
+            --skip replica::cal_diy
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
