@@ -5039,9 +5039,9 @@ pub mod replica {
     use super::*;
     use crate::replica::{
         CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
-        TestReport,
+        TestCase, TestReport,
     };
-    use crate::sandbox::{Broker, Phase, WorkspaceBytes};
+    use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
     const PORT: &str = "Replica";
 
@@ -5054,8 +5054,10 @@ pub mod replica {
         "live-copies-are-bounded",
         "empty-selection-is-never-green",
         "baseline-green-needs-min-passed",
+        "suite-below-min-passed-is-never-green",
+        "failed-baseline-is-never-green",
+        "failed-single-is-never-green",
         "missing-report-is-no-report",
-        "quarantine-is-reported",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
         "closed-pod-is-unknown",
@@ -5075,12 +5077,13 @@ pub mod replica {
         /// The adapter.
         pub adapter: R,
         /// A configuration `check` accepts, with data, whose baseline is
-        /// green with exactly [`Replicas::min_passed`] passing cases.
+        /// green with every suite at exactly its own minimum of passing
+        /// cases, [`Replicas::min_passed`] over all suites.
         pub config: ReplicaConfig,
         /// A configuration `check` refuses.
         pub refused: ReplicaConfig,
-        /// [`Replicas::config`] with a minimum of passing cases one higher,
-        /// so its baseline, the same cases, is not green.
+        /// [`Replicas::config`] with one suite's minimum of passing cases
+        /// one higher, so its baseline, the same cases, is not green.
         pub above: ReplicaConfig,
         /// The prepare allowlist of [`Replicas::config`], exactly as
         /// `egress` returns it; not empty.
@@ -5094,11 +5097,24 @@ pub mod replica {
         /// runs.
         pub silent_single: Selection,
         /// A configuration `check` accepts, with the same egress as
-        /// [`Replicas::config`], whose baseline is green only because every
-        /// failed or errored case of it is quarantined on the runner's
-        /// architecture; it has at least one such case.
-        pub quarantined: ReplicaConfig,
-        /// The minimum of passing cases of [`Replicas::config`].
+        /// [`Replicas::config`], whose baseline exits 0 in every suite with
+        /// no failed or errored case, and whose suites but one reach their
+        /// minimum of passing cases; that one's report holds no case.
+        pub empty_suite: ReplicaConfig,
+        /// As [`Replicas::empty_suite`], but the one suite's report holds
+        /// only skipped cases.
+        pub skipped_suite: ReplicaConfig,
+        /// A configuration `check` accepts, with the same egress as
+        /// [`Replicas::config`], whose baseline has at least one failed or
+        /// errored case, every suite exiting 0 or with the test runner's
+        /// failure code and reaching its minimum of passing cases: green
+        /// but for the failure. Whatever else the configuration says, the
+        /// failure counts (ADR-058, D7).
+        pub failing: ReplicaConfig,
+        /// A single test of [`Replicas::failing`] whose case fails.
+        pub failing_single: Selection,
+        /// The sum of the suites' minimums of passing cases of
+        /// [`Replicas::config`].
         pub min_passed: u64,
         /// The bound of live copies of [`Replicas::config`], 1 to
         /// [`MAX_FIXTURE_COPIES`].
@@ -5133,8 +5149,10 @@ pub mod replica {
         live_copies_are_bounded(&make())?;
         empty_selection_is_never_green(&make())?;
         baseline_green_needs_min_passed(&make())?;
+        suite_below_min_passed_is_never_green(&make())?;
+        failed_baseline_is_never_green(&make())?;
+        failed_single_is_never_green(&make())?;
         missing_report_is_no_report(&make())?;
-        quarantine_is_reported(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
@@ -5360,8 +5378,9 @@ pub mod replica {
         )
     }
 
-    /// The baseline is green at exactly its minimum of passing cases and
-    /// not at one more: the bound is inclusive and it is read.
+    /// The baseline is green with every suite at exactly its minimum of
+    /// passing cases and not with one suite's minimum one higher: the
+    /// bound is inclusive, per suite, and it is read.
     fn baseline_green_needs_min_passed<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "baseline-green-needs-min-passed";
         let min = r.min_passed;
@@ -5395,6 +5414,106 @@ pub mod replica {
                 report.count(CaseOutcome::Passed),
                 min.saturating_add(1)
             )
+        })
+    }
+
+    fn failures(report: &TestReport) -> usize {
+        report
+            .runs
+            .iter()
+            .flat_map(|run| run.cases.iter())
+            .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
+            .count()
+    }
+
+    /// A baseline suite below its own minimum of passing cases is never
+    /// green, though it exited 0 and the other suites pass: every minimum
+    /// is at least 1, so a suite that ran nothing or skipped every case
+    /// (a forgotten variable behind `describe.skipIf`, a name filter in
+    /// the command) never switches itself off unnoticed (ADR-058, D7).
+    fn suite_below_min_passed_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "suite-below-min-passed-is-never-green";
+        let none: fn(&[TestCase]) -> bool = |cases| cases.is_empty();
+        let skipped: fn(&[TestCase]) -> bool =
+            |cases| !cases.is_empty() && cases.iter().all(|c| c.outcome == CaseOutcome::Skipped);
+        for (config, shape, what) in [
+            (&r.empty_suite, none, "no case"),
+            (&r.skipped_suite, skipped, "only skipped cases"),
+        ] {
+            let (_, pod) = opened(r, clause, config)?;
+            let report = call(
+                clause,
+                "test",
+                r.adapter
+                    .test(&pod, &run_id("starved"), &Selection::Baseline),
+            )?;
+            let starved = report
+                .runs
+                .iter()
+                .any(|run| run.status == ExitStatus::Code(0) && shape(&run.cases));
+            ensure(starved && failures(&report) == 0, PORT, clause, || {
+                format!(
+                    "fixture: the baseline needs a suite that exits 0 with {what} and no failed \
+                     or errored case anywhere: {report:?}"
+                )
+            })?;
+            ensure(!report.green, PORT, clause, || {
+                format!("a baseline with a suite of {what} is green: {report:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A baseline with a failed or errored case is never green, whatever
+    /// the configuration says: no failure is tolerated, because the exit
+    /// status and the report of the measured test runners hide other
+    /// failures behind a tolerated one (ADR-058, D7).
+    fn failed_baseline_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "failed-baseline-is-never-green";
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("failing"), &Selection::Baseline),
+        )?;
+        ensure(failures(&report) > 0, PORT, clause, || {
+            format!("fixture: the failing baseline has no failed or errored case: {report:?}")
+        })?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "a baseline with {} failed or errored cases is green: {report:?}",
+                failures(&report)
+            )
+        })
+    }
+
+    /// A single test whose case fails is never green, whatever the
+    /// configuration says about that case.
+    fn failed_single_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "failed-single-is-never-green";
+        ensure(
+            matches!(r.failing_single, Selection::Single { .. }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the failing selection {:?} is not a single test",
+                    r.failing_single
+                )
+            },
+        )?;
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter.test(&pod, &run_id("failing"), &r.failing_single),
+        )?;
+        ensure(failures(&report) > 0, PORT, clause, || {
+            format!("fixture: the failing single test has no failed or errored case: {report:?}")
+        })?;
+        ensure(!report.green, PORT, clause, || {
+            format!("a single test whose case failed is green: {report:?}")
         })
     }
 
@@ -5438,65 +5557,6 @@ pub mod replica {
             "a single test",
             r.adapter.test(&pod, &run, &r.silent_single),
         )
-    }
-
-    /// A baseline green only through quarantine says so: every run reports
-    /// how many of its failed or errored cases the quarantine excused, so a
-    /// caller can tell it from a clean baseline (ADR-058, D5). In a green
-    /// baseline every such case is quarantined, so the count is all of
-    /// them; a run never counts more than it has.
-    fn quarantine_is_reported<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
-        let clause = "quarantine-is-reported";
-        let bad = |run: &crate::replica::SuiteRun| {
-            let n = run
-                .cases
-                .iter()
-                .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
-                .count();
-            u64::try_from(n).unwrap_or(u64::MAX)
-        };
-        let (_, pod) = opened(r, clause, &r.quarantined)?;
-        let report = call(
-            clause,
-            "test",
-            r.adapter
-                .test(&pod, &run_id("quarantined"), &Selection::Baseline),
-        )?;
-        let failed = report.runs.iter().map(bad).fold(0u64, u64::saturating_add);
-        ensure(failed > 0, PORT, clause, || {
-            format!("fixture: the quarantined baseline has no failed or errored case: {report:?}")
-        })?;
-        ensure(report.green, PORT, clause, || {
-            format!("fixture: the quarantined baseline is not green: {report:?}")
-        })?;
-        for run in &report.runs {
-            ensure(run.quarantined == bad(run), PORT, clause, || {
-                format!(
-                    "suite {:?} of a baseline green through quarantine has {} failed or errored \
-                     cases and reports {} quarantined",
-                    run.suite,
-                    bad(run),
-                    run.quarantined
-                )
-            })?;
-        }
-        let (_, pod) = opened(r, clause, &r.config)?;
-        let report = call(
-            clause,
-            "test",
-            r.adapter.test(&pod, &run_id("clean"), &Selection::Baseline),
-        )?;
-        for run in &report.runs {
-            ensure(run.quarantined <= bad(run), PORT, clause, || {
-                format!(
-                    "suite {:?} reports {} quarantined of {} failed or errored cases",
-                    run.suite,
-                    run.quarantined,
-                    bad(run)
-                )
-            })?;
-        }
-        Ok(())
     }
 
     /// `open` makes `Agent` and `Verify` pods only: a `Prepare` pod, the

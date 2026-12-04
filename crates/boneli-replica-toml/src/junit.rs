@@ -27,12 +27,16 @@
 //!   element that could change a case's outcome is never skipped.
 //! - a suite's `failures` and `errors` counts, where it carries either:
 //!   their sum must not exceed the failed and errored cases read beneath
-//!   it. A larger sum says a failure or an error happened outside every
-//!   case the report holds (a hook, a teardown, an uncaught error), so the
-//!   report is not whole and is refused; a smaller one hides nothing and
-//!   passes. Its `tests` count is not read: a difference there shows a
-//!   case missing, not a failure, and the reporters' rules for it (nested
-//!   suites) are not measured yet.
+//!   it, or the report is refused; a smaller sum passes. This is a
+//!   consistency check of the report against itself, not a guard against
+//!   failures the report hides: in review run 2 of #13 it caught none of
+//!   the measured hidden failures (vitest 3.2.7 and Node 22.22.2 count
+//!   none of them) and refused none of 12 real reports. What keeps such a
+//!   failure from a green run is the exit status, which both runners set
+//!   to 1 for it, and the green rule, which takes only exit 0 and
+//!   tolerates no failure (ADR-058, D7). Its `tests` count is not read: a difference
+//!   there shows a case missing, not a failure, and the reporters' rules
+//!   for it (nested suites) are not measured yet.
 //!
 //! **What it refuses**: a document type declaration (so no entity can be
 //! defined or expanded), any other declaration, processing instructions

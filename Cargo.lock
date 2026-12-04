@@ -173,7 +173,6 @@ name = "boneli-replica-toml"
 version = "0.0.0"
 dependencies = [
  "boneli-app",
- "boneli-domain",
  "boneli-http",
  "boneli-toml",
 ]

@@ -10,7 +10,8 @@
 //!   allowlist in the egress proxy's own grammar (names on port 443 only,
 //!   never GitHub's, and for a configuration an agent wrote only the
 //!   operator's entries), pod limits through `PodLimits::check` plus the
-//!   shim's task (ADR-050), seal paths and the quarantine bound;
+//!   shim's task (ADR-050), seal paths, and each suite's minimum of
+//!   passing cases and its exclusion arguments per architecture;
 //! - [`template`]: placeholders in commands and variables, and the escaped
 //!   name pattern of a single test;
 //! - [`junit`]: a strict, bounded reader for the JUnit XML a suite writes

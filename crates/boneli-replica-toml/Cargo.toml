@@ -11,13 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the domain, the application and two support crates, all
-# members (ADR-058). No external edge: tools/architecture.toml and
-# deny.toml stay as they are.
+# Adapter crate: the application and two support crates, all members
+# (ADR-058). No external edge: tools/architecture.toml and deny.toml stay
+# as they are.
 [dependencies]
-# The blank rule (`values::is_blank`) for quarantine reasons, the same rule
-# the core applies to caller input.
-boneli-domain.workspace = true
 # The `Replica` port's types (`ReplicaConfig`, `ReplicaError`, `TestCase`,
 # `TestReport`), `PodLimits::check`, `Limits`, `ContainerName`,
 # `RelativePath` and `overlapping_paths`, so the loader and the sandbox

@@ -100,16 +100,16 @@ environment = { DATABASE_URL = "{seed_url}" }
 junit = "/tmp/junit.xml"
 report_bytes = 33554432
 failure_exit = 1
-min_passed = 100
-quarantine = [{ file = "src/flaky.test.ts", name = "flaky > sometimes", reason = "fails 1 run in 3", arch = "arm64" }]
 
 [[tests.suite]]
 name = "unit"
 suffixes = [".test.ts", ".test.tsx"]
 baseline = ["/workspace/node_modules/.bin/vitest", "run", "--reporter=junit", "--outputFile.junit={junit}"]
 single = ["/workspace/node_modules/.bin/vitest", "run", "{test_file}", "-t", "{test_name_pattern}", "--reporter=junit", "--outputFile.junit={junit}"]
+exclude_arm64 = ["--exclude", "src/flaky.test.ts"]
 wall_ms = 2400000
 output_bytes = 8388608
+min_passed = 100
 environment = { TZ = "UTC", DATABASE_URL = "{database_url}" }"#;
 
 /// A suite inserted before the last one.
@@ -120,6 +120,7 @@ baseline = ["/workspace/node_modules/.bin/vitest", "run", "--reporter=junit", "-
 single = ["/workspace/node_modules/.bin/vitest", "run", "{test_file}", "-t", "{test_name_pattern}", "--reporter=junit", "--outputFile.junit={junit}"]
 wall_ms = 600000
 output_bytes = 8388608
+min_passed = 2
 environment = { TZ = "America/Los_Angeles" }
 
 "#;
@@ -184,7 +185,9 @@ fn valid_fixture_loads() {
         c.tests.suites[0].single.program,
         "/workspace/node_modules/.bin/vitest"
     );
-    assert_eq!(c.tests.quarantine[0].arch, Some(Arch::Arm64));
+    assert!(c.tests.suites[0].exclude[0].is_empty());
+    assert_eq!(c.tests.suites[0].exclude[1].len(), 2);
+    assert_eq!(c.tests.suites[0].min_passed, 100);
     assert_eq!(
         crate::egress(&operator(VALID), &LoadPolicy::default()),
         Ok(vec![String::from("registry.npmjs.org:443")])
@@ -243,8 +246,21 @@ fn unknown_key_refused() {
         "tests.suite[0].timeout: unknown key",
     );
     refused_at(
-        &valid_with("arch = \"arm64\" }", "arch = \"arm64\", os = \"linux\" }"),
-        "tests.quarantine[0].os: unknown key",
+        &valid_with("exclude_arm64 =", "exclude_x86_64 ="),
+        "tests.suite[0].exclude_x86_64: unknown key",
+    );
+    // The total minimum and the quarantine of the first draft are gone:
+    // a configuration that still has them is refused, not half read.
+    refused_at(
+        &valid_with("failure_exit = 1", "failure_exit = 1\nmin_passed = 100"),
+        "tests.min_passed: unknown key",
+    );
+    refused_at(
+        &valid_with(
+            "failure_exit = 1",
+            "failure_exit = 1\nquarantine = [{ file = \"src/a.test.ts\", name = \"a\", reason = \"r\" }]",
+        ),
+        "tests.quarantine: unknown key",
     );
     refused_at(
         &valid_with("[limits.run]", "[limits.agent]\n\n[limits.run]"),
@@ -281,6 +297,10 @@ fn missing_keys_refused() {
         &valid_with("report_bytes = 33554432\n", ""),
         "tests.report_bytes: missing",
     );
+    refused_at(
+        &valid_with("min_passed = 100\n", ""),
+        "tests.suite[0].min_passed: missing",
+    );
     // Optional parts may be left out.
     let without_data = edit(
         &edit(
@@ -304,7 +324,11 @@ fn missing_keys_refused() {
             ..without_data.find("[tests]").expect("tests")],
         "",
     );
-    let bare = edit(&bare, "quarantine = [", "# no quarantine [");
+    let bare = edit(
+        &bare,
+        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n",
+        "",
+    );
     let bare = edit(
         &bare,
         "[repository]\nurl = \"https://example.com/acme/app\"\ncommit = \"0123456789abcdef0123456789abcdef01234567\"\n",
@@ -312,7 +336,7 @@ fn missing_keys_refused() {
     );
     let c = accepted(&bare);
     assert!(c.services.is_empty() && c.setup.is_empty() && c.repository.is_none());
-    assert!(c.tests.quarantine.is_empty());
+    assert!(c.tests.suites[0].exclude.iter().all(Vec::is_empty));
 }
 
 fn containers(n: usize) -> String {
@@ -427,13 +451,6 @@ fn duplicates_refused() {
             "suffixes = [\".test.ts\", \".test.ts\", ",
         ),
         "tests.suite[0].suffixes[1]",
-    );
-    refused_at(
-        &valid_with(
-            "quarantine = [{ file = \"src/flaky.test.ts\", name = \"flaky > sometimes\", reason = \"fails 1 run in 3\", arch = \"arm64\" }]",
-            "quarantine = [{ file = \"src/flaky.test.ts\", name = \"flaky > sometimes\", reason = \"a\" }, { file = \"src/flaky.test.ts\", name = \"flaky > sometimes\", reason = \"b\", arch = \"arm64\" }]",
-        ),
-        "tests.quarantine[1]",
     );
 }
 
@@ -931,13 +948,31 @@ fn suite_commands_must_carry_junit() {
         ),
         "tests.suite[0].baseline",
     );
-    // A variable of the suite tells both commands.
-    let by_env = valid_with(baseline_args, "\"run\"]");
-    let by_env = edit(&by_env, single_args, "\"-t\", \"{test_name_pattern}\"]");
+    // A variable of the suite tells both commands: Node's test runner
+    // reads its reporter options from `NODE_OPTIONS` (checked with Node
+    // 22.22.2: the report is written at the destination given there).
+    // The rule is a lint that the placeholder is there, not a proof that
+    // the command writes the report: what keeps a suite from being judged
+    // on an old report is the adapter's removal before every command
+    // (ADR-058, D7) and the contract clause `missing-report-is-no-report`.
+    let by_env = valid_with(
+        "baseline = [\"/workspace/node_modules/.bin/vitest\", \"run\", \"--reporter=junit\", \"--outputFile.junit={junit}\"]",
+        "baseline = [\"/usr/local/bin/node\", \"--test\"]",
+    );
+    let by_env = edit(
+        &by_env,
+        "single = [\"/workspace/node_modules/.bin/vitest\", \"run\", \"{test_file}\", \"-t\", \"{test_name_pattern}\", \"--reporter=junit\", \"--outputFile.junit={junit}\"]",
+        "single = [\"/usr/local/bin/node\", \"--test\", \"--test-name-pattern\", \"{test_name_pattern}\", \"{test_file}\"]",
+    );
+    let by_env = edit(
+        &by_env,
+        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]",
+        "exclude_arm64 = [\"--test-skip-pattern\", \"^flaky$\"]",
+    );
     let by_env = edit(
         &by_env,
         "TZ = \"UTC\",",
-        "TZ = \"UTC\", VITEST_JUNIT_OUTPUT = \"{junit}\",",
+        "TZ = \"UTC\", NODE_OPTIONS = \"--test-reporter=junit --test-reporter-destination={junit}\",",
     );
     accepted(&by_env);
 }
@@ -1049,7 +1084,7 @@ fn single_case_report() {
             .expect("judged")
             .green
     );
-    // A skipped case is no pass, and quarantine does not apply.
+    // A skipped case is no pass.
     let skipped = [tc("src/a.test.ts", "adds", CaseOutcome::Skipped)];
     assert!(
         !single_of(&skipped, ExitStatus::Code(0))
@@ -1070,7 +1105,7 @@ fn single_case_report() {
     ));
 }
 
-/// The fixture with another minimum of passing cases.
+/// The fixture with another minimum of passing cases for its one suite.
 fn tests_with_min(min: u64) -> crate::config::Tests {
     accepted(&valid_with(
         "min_passed = 100",
@@ -1085,7 +1120,6 @@ fn baseline_min_passed_inclusive() {
     let run = |n: usize| {
         baseline(
             &tests,
-            Arch::Amd64,
             vec![output("unit", ExitStatus::Code(0), Some(&passing(n)))],
         )
         .expect("judged")
@@ -1099,7 +1133,6 @@ fn baseline_min_passed_inclusive() {
     cases.push(tc("src/a.test.ts", "skip", CaseOutcome::Skipped));
     let got = baseline(
         &tests,
-        Arch::Amd64,
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     )
     .expect("judged");
@@ -1119,14 +1152,13 @@ fn exit_outside_the_rule_is_never_green() {
         ExitStatus::TimedOut,
     ] {
         for report in [Some(&cases[..]), None] {
-            let got = baseline(&tests, Arch::Amd64, vec![output("unit", status, report)])
-                .expect("judged");
+            let got = baseline(&tests, vec![output("unit", status, report)]).expect("judged");
             assert!(!got.green, "{status:?} {}", report.is_some());
         }
     }
     // A judged exit without a readable report is NoReport.
     for status in [ExitStatus::Code(0), ExitStatus::Code(1)] {
-        let got = baseline(&tests, Arch::Amd64, vec![output("unit", status, None)]);
+        let got = baseline(&tests, vec![output("unit", status, None)]);
         assert!(
             matches!(got, Err(ReplicaError::NoReport { .. })),
             "{status:?}"
@@ -1135,7 +1167,7 @@ fn exit_outside_the_rule_is_never_green() {
         if let Some(r) = cut.report.as_mut() {
             r.truncate(r.len() - 1);
         }
-        let got = baseline(&tests, Arch::Amd64, vec![cut]);
+        let got = baseline(&tests, vec![cut]);
         assert!(
             matches!(got, Err(ReplicaError::NoReport { .. })),
             "{status:?}"
@@ -1145,7 +1177,6 @@ fn exit_outside_the_rule_is_never_green() {
     let small = accepted(&valid_with("report_bytes = 33554432", "report_bytes = 10")).tests;
     let got = baseline(
         &small,
-        Arch::Amd64,
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     );
     assert!(
@@ -1158,83 +1189,126 @@ fn flaky(outcome: CaseOutcome) -> TestCase {
     tc("src/flaky.test.ts", "flaky > sometimes", outcome)
 }
 
+/// No failed or errored case is ever tolerated: under the failure code
+/// and under exit 0 alike, a baseline with one is not green, however far
+/// above its minimum it is (review run 2 of #13 part 2, finding N2).
 #[test]
-fn quarantined_failure_with_exit_1_is_green() {
+fn a_failed_case_is_never_green() {
     let tests = tests_with_min(100);
-    let mut cases = passing(100);
-    cases.push(flaky(CaseOutcome::Failed));
-    let got = baseline(
-        &tests,
-        Arch::Arm64,
-        vec![output("unit", ExitStatus::Code(1), Some(&cases))],
-    )
-    .expect("judged");
-    assert!(got.green);
-    assert_eq!(got.count(CaseOutcome::Failed), 1);
-    // The run says it is green through quarantine.
-    assert_eq!(got.runs[0].quarantined, 1);
-    // An errored quarantined case counts the same.
-    cases.pop();
-    cases.push(flaky(CaseOutcome::Errored));
-    assert!(
-        baseline(
-            &tests,
-            Arch::Arm64,
-            vec![output("unit", ExitStatus::Code(1), Some(&cases))]
-        )
-        .expect("judged")
-        .green
-    );
-    // One failure outside the quarantine is not green, and only the
-    // quarantined one is counted.
-    cases.push(tc("src/a.test.ts", "case 0", CaseOutcome::Failed));
-    let got = baseline(
-        &tests,
-        Arch::Arm64,
-        vec![output("unit", ExitStatus::Code(1), Some(&cases))],
-    )
-    .expect("judged");
-    assert!(!got.green);
-    assert_eq!(got.runs[0].quarantined, 1);
-    // A clean run counts none, and neither does a quarantined case that
-    // passed.
-    let mut clean = passing(100);
-    clean.push(flaky(CaseOutcome::Passed));
-    let got = baseline(
-        &tests,
-        Arch::Arm64,
-        vec![output("unit", ExitStatus::Code(0), Some(&clean))],
-    )
-    .expect("judged");
-    assert!(got.green);
-    assert_eq!(got.runs[0].quarantined, 0);
-    // On another architecture the entry does not apply, so nothing counts.
-    let mut other = passing(100);
-    other.push(flaky(CaseOutcome::Failed));
-    let got = baseline(
-        &tests,
-        Arch::Amd64,
-        vec![output("unit", ExitStatus::Code(1), Some(&other))],
-    )
-    .expect("judged");
-    assert!(!got.green);
-    assert_eq!(got.runs[0].quarantined, 0);
+    for outcome in [CaseOutcome::Failed, CaseOutcome::Errored] {
+        let mut cases = passing(1_000);
+        cases.push(flaky(outcome));
+        for status in [ExitStatus::Code(1), ExitStatus::Code(0)] {
+            let got = baseline(&tests, vec![output("unit", status, Some(&cases))]).expect("judged");
+            assert!(!got.green, "{outcome:?} {status:?}");
+            assert_eq!(got.count(outcome), 1);
+        }
+    }
 }
 
-/// Quarantine cannot hide a failure the report itself counts outside its
-/// cases: a suite whose `failures` and `errors` exceed its failed and
-/// errored cases is `NoReport`, not green (review of #13 part 2, finding
-/// 2). Whether vitest and Node count such failures is measured in parts 3
-/// and 4 (ADR-058, D7).
+/// Node 22.22.2's `junit` reporter for a run with a failing test and a
+/// test that throws after its passing subtest: the parent is written as
+/// a suite with `failures="0"`, its own failure only in a comment; the
+/// run exits with 1. Measured in review run 2 of #13 and again for this
+/// change; stack traces shortened.
+const NODE_PARENT_FAILS: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<testsuites>
+\t<testcase name=\"ok 0\" time=\"0.002167\" classname=\"test\"/>
+\t<testcase name=\"flaky\" time=\"0.000422\" classname=\"test\" failure=\"another failure\">
+\t\t<failure type=\"testCodeFailure\" message=\"another failure\">
+[Error [ERR_TEST_FAILURE]: another failure]
+\t\t</failure>
+\t</testcase>
+\t<testsuite name=\"parent\" time=\"0.000823\" disabled=\"0\" errors=\"0\" tests=\"1\" failures=\"0\" skipped=\"0\" hostname=\"pod\">
+\t\t<testcase name=\"child ok\" time=\"0.000226\" classname=\"test\"/>
+\t</testsuite>
+\t<!-- tests 4 -->
+\t<!-- suites 0 -->
+\t<!-- pass 2 -->
+\t<!-- fail 2 -->
+</testsuites>
+";
+
+/// The same reporter for a run with a failing test and an exception
+/// thrown by a timer after the tests: the exception is only a comment.
+/// Exit 1.
+const NODE_UNCAUGHT: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<testsuites>
+\t<testcase name=\"ok 0\" time=\"0.002295\" classname=\"test\"/>
+\t<testcase name=\"flaky\" time=\"0.000436\" classname=\"test\" failure=\"another failure\">
+\t\t<failure type=\"testCodeFailure\" message=\"another failure\">
+[Error [ERR_TEST_FAILURE]: another failure]
+\t\t</failure>
+\t</testcase>
+\t<testcase name=\"schedules\" time=\"0.000684\" classname=\"test\"/>
+\t<!-- Error: Test \"schedules\" generated asynchronous activity after the test ended. This activity created the error \"Error: uncaught after the tests\" and would have caused the test to fail, but instead triggered an uncaughtException event. -->
+\t<!-- tests 3 -->
+\t<!-- pass 2 -->
+\t<!-- fail 1 -->
+</testsuites>
+";
+
+/// The three shapes in which the measured reporters hide a failure behind
+/// another failing test (review run 2 of #13, finding N2: Node 22.22.2's
+/// failing parent of a passing subtest and its uncaught exception after
+/// the tests, vitest 3.2.7's unhandled rejection written as a passed
+/// case). Each exits 1, so none is green, and with the other failure
+/// gone each is the contradiction "disagree", never a pass.
 #[test]
-fn quarantine_does_not_hide_a_counted_failure_outside_the_cases() {
+fn measured_hidden_failures_are_never_green() {
+    let tests = tests_with_min(1);
+    let judge = |report: String| {
+        baseline(
+            &tests,
+            vec![SuiteOutput {
+                suite: String::from("unit"),
+                status: ExitStatus::Code(1),
+                report: Some(report.into_bytes()),
+                refusals: Refusals::none(),
+            }],
+        )
+    };
+    let mut leaks = passing(3);
+    leaks.push(tc("src/a.test.ts", "flaky", CaseOutcome::Failed));
+    leaks.push(tc("src/a.test.ts", "leaks", CaseOutcome::Passed));
+    for (shape, report) in [
+        ("node parent", String::from(NODE_PARENT_FAILS)),
+        ("node uncaught", String::from(NODE_UNCAUGHT)),
+        ("vitest rejection", write_vitest_shape(&leaks)),
+    ] {
+        let got = judge(report.clone()).expect("judged");
+        assert!(!got.green, "{shape}: {got:?}");
+        assert_eq!(got.count(CaseOutcome::Failed), 1, "{shape}");
+        // Without the other failing test the report holds no failure for
+        // the failure code: a contradiction.
+        let alone = if shape == "vitest rejection" {
+            leaks.retain(|c| c.name != "flaky");
+            write_vitest_shape(&leaks)
+        } else {
+            let start = report.find("\t<testcase name=\"flaky\"").expect("flaky");
+            let end = start + report[start..].find("</testcase>\n").expect("end") + 12;
+            format!("{}{}", &report[..start], &report[end..])
+        };
+        let got = judge(alone);
+        assert!(
+            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+            "{shape}: {got:?}"
+        );
+    }
+}
+
+/// The suite counts are a consistency check of the report: a suite that
+/// counts more failures and errors than its failed and errored cases is
+/// refused (`NoReport` under a judged exit, unread and not green under any
+/// other), a smaller count passes.
+#[test]
+fn suite_counts_above_the_cases_are_refused() {
     let tests = tests_with_min(100);
     let mut cases = passing(100);
     cases.push(flaky(CaseOutcome::Failed));
     let honest = write_vitest_shape(&cases);
     let got = baseline(
         &tests,
-        Arch::Arm64,
         vec![SuiteOutput {
             suite: String::from("unit"),
             status: ExitStatus::Code(1),
@@ -1243,14 +1317,13 @@ fn quarantine_does_not_hide_a_counted_failure_outside_the_cases() {
         }],
     )
     .expect("judged");
-    assert!(got.green && got.runs[0].quarantined == 1);
+    assert!(!got.green && got.count(CaseOutcome::Failed) == 1);
     // The root counts one error more than its cases hold.
     let more = honest.replacen("errors=\"0\"", "errors=\"1\"", 1);
     assert_ne!(more, honest);
     for status in [ExitStatus::Code(1), ExitStatus::Code(0)] {
         let got = baseline(
             &tests,
-            Arch::Arm64,
             vec![SuiteOutput {
                 suite: String::from("unit"),
                 status,
@@ -1266,7 +1339,6 @@ fn quarantine_does_not_hide_a_counted_failure_outside_the_cases() {
     // A signal leaves it unread and not green.
     let got = baseline(
         &tests,
-        Arch::Arm64,
         vec![SuiteOutput {
             suite: String::from("unit"),
             status: ExitStatus::Signal(9),
@@ -1279,149 +1351,103 @@ fn quarantine_does_not_hide_a_counted_failure_outside_the_cases() {
 }
 
 #[test]
-fn quarantine_per_arch() {
-    let tests = tests_with_min(100);
-    let mut cases = passing(100);
-    cases.push(flaky(CaseOutcome::Failed));
-    let on = |arch| {
-        baseline(
-            &tests,
-            arch,
-            vec![output("unit", ExitStatus::Code(1), Some(&cases))],
-        )
-        .expect("judged")
-        .green
-    };
-    assert!(on(Arch::Arm64));
-    assert!(!on(Arch::Amd64));
-    // An entry without `arch` applies on both.
-    let both = accepted(&valid_with(", arch = \"arm64\" }", " }")).tests;
-    for arch in [Arch::Amd64, Arch::Arm64] {
-        let got = baseline(
-            &both,
-            arch,
-            vec![output("unit", ExitStatus::Code(1), Some(&cases))],
-        )
-        .expect("judged");
-        assert!(got.green, "{arch:?}");
-    }
-    refused_at(
-        &valid_with("arch = \"arm64\"", "arch = \"aarch64\""),
-        "tests.quarantine[0].arch",
-    );
-}
-
-#[test]
 fn exit_status_and_report_disagree() {
     let tests = tests_with_min(50);
     let mut cases = passing(50);
     // Exit 1 with every case passed: a contradiction, never a pass.
     let got = baseline(
         &tests,
-        Arch::Amd64,
         vec![output("unit", ExitStatus::Code(1), Some(&cases))],
     );
     assert!(
         matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
         "{got:?}"
     );
-    // Exit 0 with a failure, even a quarantined one: not green.
+    // Exit 0 with a failure: not green.
     cases.push(tc("src/a.test.ts", "broken", CaseOutcome::Failed));
     let got = baseline(
         &tests,
-        Arch::Amd64,
-        vec![output("unit", ExitStatus::Code(0), Some(&cases))],
-    )
-    .expect("judged");
-    assert!(!got.green);
-    cases.pop();
-    cases.push(flaky(CaseOutcome::Failed));
-    let got = baseline(
-        &tests,
-        Arch::Arm64,
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     )
     .expect("judged");
     assert!(!got.green);
 }
 
-fn quarantine_entries(n: usize) -> String {
-    let entries: Vec<String> = (0..n)
-        .map(|k| format!("{{ file = \"src/q.test.ts\", name = \"case {k}\", reason = \"r\" }}"))
-        .collect();
-    format!("quarantine = [{}]", entries.join(", "))
-}
-
+/// The exclusion arguments of an architecture are appended to the
+/// baseline on that architecture only; they are literal, bounded with the
+/// baseline, and never reach the single-test command.
 #[test]
-fn quarantine_bound() {
-    let with = |n: usize| {
-        let text = valid_with("min_passed = 100", "min_passed = 5000");
-        edit(
-            &text,
-            "quarantine = [{ file = \"src/flaky.test.ts\", name = \"flaky > sometimes\", reason = \"fails 1 run in 3\", arch = \"arm64\" }]",
-            &quarantine_entries(n),
-        )
+fn exclusion_arguments_per_architecture() {
+    let c = accepted(VALID);
+    let suite = &c.tests.suites[0];
+    let values = crate::template::Values {
+        junit: Some(String::from("/tmp/junit.xml")),
+        ..crate::template::Values::default()
     };
-    assert_eq!(accepted(&with(100)).tests.quarantine.len(), 100);
-    let detail = refused_at(&with(101), "tests.quarantine");
-    assert!(detail.contains("5050"), "{detail}");
-    // With min_passed 100: 2 entries, not 3.
-    let small = |n: usize| {
-        edit(
-            VALID,
-            "quarantine = [{ file = \"src/flaky.test.ts\", name = \"flaky > sometimes\", reason = \"fails 1 run in 3\", arch = \"arm64\" }]",
-            &quarantine_entries(n),
-        )
+    let render = |arch| -> Vec<String> {
+        let argv = suite.baseline_on(arch);
+        assert_eq!(argv.program, suite.baseline.program);
+        argv.args
+            .iter()
+            .map(|a| a.render(&values).expect("rendered"))
+            .collect()
     };
-    accepted(&small(2));
-    refused_at(&small(3), "tests.quarantine");
-    for (from, to) in [
-        ("reason = \"fails 1 run in 3\"", "reason = \" \""),
-        ("name = \"flaky > sometimes\"", "name = \"\""),
-        ("name = \"flaky > sometimes\"", "name = \"a\\nb\""),
-        (
-            "file = \"src/flaky.test.ts\"",
-            "file = \"/src/flaky.test.ts\"",
-        ),
+    let plain = [
+        "run",
+        "--reporter=junit",
+        "--outputFile.junit=/tmp/junit.xml",
+    ];
+    assert_eq!(render(Arch::Amd64), plain);
+    let mut arm = plain.to_vec();
+    arm.extend(["--exclude", "src/flaky.test.ts"]);
+    assert_eq!(render(Arch::Arm64), arm);
+    assert!(
+        !suite
+            .single
+            .args
+            .iter()
+            .any(|a| a.literal().as_deref() == Some("--exclude"))
+    );
+    // Both architectures; a literal brace is written doubled, as anywhere.
+    let both = accepted(&valid_with(
+        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]",
+        "exclude_amd64 = [\"--exclude\", \"src/{{a,b}}.test.ts\"]\nexclude_arm64 = [\"--exclude\", \"src/c.test.ts\"]",
+    ));
+    let s = &both.tests.suites[0];
+    let last = |arch| {
+        s.baseline_on(arch)
+            .args
+            .last()
+            .and_then(crate::template::Template::literal)
+    };
+    assert_eq!(last(Arch::Amd64).as_deref(), Some("src/{a,b}.test.ts"));
+    assert_eq!(last(Arch::Arm64).as_deref(), Some("src/c.test.ts"));
+    // Refused: an empty list, a placeholder, a lone brace, a non-string,
+    // and more arguments than one command holds with the baseline's 4.
+    let at = "tests.suite[0].exclude_arm64";
+    for bad in [
+        "[]",
+        "[\"--exclude\", \"{junit}\"]",
+        "[\"{test_file}\"]",
+        "[\"src/{a,b}.test.ts\"]",
+        "[1]",
+        "\"--exclude\"",
     ] {
-        refused_at(&valid_with(from, to), "tests.quarantine[0]");
+        refused_at(
+            &valid_with("[\"--exclude\", \"src/flaky.test.ts\"]", bad),
+            at,
+        );
     }
-}
-
-#[test]
-fn stale_quarantine_entry_refused() {
-    let tests = tests_with_min(50);
-    let got = baseline(
-        &tests,
-        Arch::Arm64,
-        vec![output("unit", ExitStatus::Code(0), Some(&passing(50)))],
-    );
-    assert!(
-        matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains("stale")),
-        "{got:?}"
-    );
-    // An entry for the other architecture is not checked here.
-    assert!(
-        baseline(
-            &tests,
-            Arch::Amd64,
-            vec![output("unit", ExitStatus::Code(0), Some(&passing(50)))]
+    let many = |n: usize| {
+        let args: Vec<String> = (0..n).map(|k| format!("\"a{k}\"")).collect();
+        valid_with(
+            "[\"--exclude\", \"src/flaky.test.ts\"]",
+            &format!("[{}]", args.join(", ")),
         )
-        .expect("judged")
-        .green
-    );
-    // A quarantined case that passes now is still there, so not stale.
-    let mut cases = passing(50);
-    cases.push(flaky(CaseOutcome::Passed));
-    assert!(
-        baseline(
-            &tests,
-            Arch::Arm64,
-            vec![output("unit", ExitStatus::Code(0), Some(&cases))]
-        )
-        .expect("judged")
-        .green
-    );
+    };
+    assert_eq!(accepted(&many(60)).tests.suites[0].exclude[1].len(), 60);
+    let detail = refused_at(&many(61), at);
+    assert!(detail.contains("1 to 60"), "{detail}");
 }
 
 #[test]
@@ -1430,23 +1456,23 @@ fn baseline_needs_every_suite_in_order() {
     let cases = passing(100);
     let got = baseline(
         &config.tests,
-        Arch::Amd64,
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     );
     assert!(matches!(got, Err(ReplicaError::Failed { .. })), "{got:?}");
+    let zone = [
+        tc("src/a.timezone.test.ts", "dst", CaseOutcome::Passed),
+        tc("src/a.timezone.test.ts", "utc", CaseOutcome::Passed),
+    ];
     let got = baseline(
         &config.tests,
-        Arch::Amd64,
         vec![
             output("unit", ExitStatus::Code(0), Some(&cases)),
-            output("timezone", ExitStatus::Code(0), Some(&[])),
+            output("timezone", ExitStatus::Code(0), Some(&zone)),
         ],
     );
     assert!(matches!(got, Err(ReplicaError::Failed { .. })), "{got:?}");
-    let zone = [tc("src/a.timezone.test.ts", "dst", CaseOutcome::Passed)];
     let got = baseline(
         &config.tests,
-        Arch::Amd64,
         vec![
             output("timezone", ExitStatus::Code(0), Some(&zone)),
             output("unit", ExitStatus::Code(0), Some(&cases)),
@@ -1457,38 +1483,86 @@ fn baseline_needs_every_suite_in_order() {
     assert_eq!(got.runs.len(), 2);
 }
 
-/// A baseline suite that exits 0 with no case ran nothing: not green,
-/// though the other suites reach `min_passed` on their own (review of #13
-/// part 2, finding 4).
+/// Every suite is judged against its own minimum, at least 1: a suite
+/// with no case, with every case skipped (what vitest 3.2.7 writes, with
+/// exit 0, for `describe.skipIf` on a missing variable and for
+/// `-t '^nomatch$'` in the command; review run 2 of #13, finding N1) or
+/// with one pass among many skips under a minimum of 2 is not green,
+/// though the other suite passes far more than both minimums together.
 #[test]
-fn empty_suite_is_never_green() {
+fn suite_below_its_minimum_is_never_green() {
     let config = two_suites();
-    let cases = passing(100);
-    let zone = [tc("src/a.timezone.test.ts", "dst", CaseOutcome::Passed)];
-    for (name, timezone) in [("empty", &[][..]), ("one case", &zone[..])] {
+    assert_eq!(config.tests.suites[0].min_passed, 2);
+    let cases = passing(1_000);
+    let skipped = |n: usize| -> Vec<TestCase> {
+        (0..n)
+            .map(|k| {
+                tc(
+                    "src/a.timezone.test.ts",
+                    &format!("skip {k}"),
+                    CaseOutcome::Skipped,
+                )
+            })
+            .collect()
+    };
+    let with_passes = |p: usize| {
+        let mut zone = skipped(300);
+        for k in 0..p {
+            zone.push(tc(
+                "src/a.timezone.test.ts",
+                &format!("pass {k}"),
+                CaseOutcome::Passed,
+            ));
+        }
+        zone
+    };
+    for (shape, zone, green) in [
+        ("no case", Vec::new(), false),
+        ("all skipped", skipped(300), false),
+        ("one pass", with_passes(1), false),
+        ("two passes", with_passes(2), true),
+    ] {
         let got = baseline(
             &config.tests,
-            Arch::Amd64,
             vec![
-                output("timezone", ExitStatus::Code(0), Some(timezone)),
+                output("timezone", ExitStatus::Code(0), Some(&zone)),
                 output("unit", ExitStatus::Code(0), Some(&cases)),
             ],
         )
         .expect("judged");
-        assert_eq!(got.green, name == "one case", "{name}: {got:?}");
-        assert_eq!(
-            got.count(CaseOutcome::Passed),
-            100 + u64::from(name == "one case")
-        );
+        assert_eq!(got.green, green, "{shape}: {got:?}");
     }
+    // The other suite below its own minimum: not green, though the total
+    // is far above the sum of both.
+    let zone = with_passes(500);
+    let got = baseline(
+        &config.tests,
+        vec![
+            output("timezone", ExitStatus::Code(0), Some(&zone)),
+            output("unit", ExitStatus::Code(0), Some(&passing(99))),
+        ],
+    )
+    .expect("judged");
+    assert!(!got.green);
     // A single suite with no case is not green either.
     let got = baseline(
-        &tests_with_min(50),
-        Arch::Amd64,
+        &tests_with_min(1),
         vec![output("unit", ExitStatus::Code(0), Some(&[]))],
     )
     .expect("judged");
     assert!(!got.green);
+}
+
+#[test]
+fn suite_min_passed_bounds() {
+    for bad in ["0", "100001", "-1", "\"1\""] {
+        refused_at(
+            &valid_with("min_passed = 100", &format!("min_passed = {bad}")),
+            "tests.suite[0].min_passed",
+        );
+    }
+    assert_eq!(tests_with_min(1).suites[0].min_passed, 1);
+    assert_eq!(tests_with_min(100_000).suites[0].min_passed, 100_000);
 }
 
 fn limits_run(field: &str, value: &str) -> String {
@@ -1581,14 +1655,6 @@ fn limits_refuse_zero_negative_overflow() {
     refused_at(
         &valid_with("failure_exit = 1", "failure_exit = 256"),
         "tests.failure_exit",
-    );
-    refused_at(
-        &valid_with("min_passed = 100", "min_passed = 0"),
-        "tests.min_passed",
-    );
-    refused_at(
-        &valid_with("min_passed = 100", "min_passed = 100001"),
-        "tests.min_passed",
     );
 }
 

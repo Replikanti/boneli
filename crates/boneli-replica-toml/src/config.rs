@@ -16,7 +16,6 @@ use boneli_app::{
     ContainerName, ImageOrigin, Limits, PodLimits, RelativePath, ReplicaConfig, ReplicaError,
     overlapping_paths,
 };
-use boneli_domain::values::is_blank;
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
 
@@ -62,13 +61,9 @@ pub const MAX_WALL_MS: u64 = 14_400_000;
 /// The most output bytes of one command or one report, inclusive:
 /// 256 MiB.
 pub const MAX_OUTPUT_BYTES: u64 = 268_435_456;
-/// The most cases a baseline may require, inclusive: the reader's bound.
+/// The most passing cases a suite may require, inclusive: the reader's
+/// bound.
 pub const MAX_MIN_PASSED: u64 = 100_000;
-/// One quarantine entry per this many required passing cases: at most 2 %
-/// of the baseline is quarantined.
-pub const QUARANTINE_RATIO: u64 = 50;
-/// Bytes of a quarantine reason, inclusive.
-pub const MAX_REASON_BYTES: usize = 1_024;
 /// Bytes of a pinned repository URL, inclusive.
 pub const MAX_URL_BYTES: usize = 2_048;
 
@@ -111,11 +106,14 @@ pub enum Arch {
 }
 
 impl Arch {
-    fn parse(text: &str) -> Option<Arch> {
-        match text {
-            "amd64" => Some(Arch::Amd64),
-            "arm64" => Some(Arch::Arm64),
-            _ => None,
+    /// Both, in the order the format's keys name them.
+    pub const ALL: [Arch; 2] = [Arch::Amd64, Arch::Arm64];
+
+    /// The suite key of this architecture's exclusion arguments.
+    pub fn exclude_key(self) -> &'static str {
+        match self {
+            Arch::Amd64 => "exclude_amd64",
+            Arch::Arm64 => "exclude_arm64",
         }
     }
 }
@@ -253,26 +251,6 @@ pub struct Data {
     pub steps: Vec<Step>,
 }
 
-/// One quarantine entry: a case whose failure does not count.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Quarantine {
-    /// The case's file.
-    pub file: RelativePath,
-    /// The case's full name.
-    pub name: String,
-    /// Why, for the reader of the configuration.
-    pub reason: String,
-    /// The one architecture it applies to; every one when `None`.
-    pub arch: Option<Arch>,
-}
-
-impl Quarantine {
-    /// Whether the entry applies on `arch`.
-    pub fn applies_on(&self, arch: Arch) -> bool {
-        self.arch.is_none_or(|a| a == arch)
-    }
-}
-
 /// One `[[tests.suite]]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suite {
@@ -283,8 +261,15 @@ pub struct Suite {
     /// suffix of an earlier suite, so every suffix can take a file.
     pub suffixes: Vec<String>,
     /// The command of the baseline; it or the suite's environment carries
-    /// `{junit}`.
+    /// `{junit}`. [`Suite::baseline_on`] adds the architecture's
+    /// exclusion arguments.
     pub baseline: Argv,
+    /// Arguments appended to the baseline on amd64 and on arm64, in
+    /// [`Arch::ALL`] order: the test runner's own flags that keep tests
+    /// out of the run (vitest's `--exclude <glob>`, Node's
+    /// `--test-skip-pattern`). Literal, no placeholders; empty when the
+    /// key is absent.
+    pub exclude: [Vec<Template>; 2],
     /// The command of one test, with `{test_file}` and
     /// `{test_name_pattern}` as whole arguments, each once; it or the
     /// suite's environment carries `{junit}`.
@@ -293,6 +278,23 @@ pub struct Suite {
     pub environment: Environment,
     /// Its wall time and output.
     pub limits: Limits,
+    /// The fewest passed cases its baseline report must hold, at least 1.
+    pub min_passed: u64,
+}
+
+impl Suite {
+    /// The baseline command for a run on `arch`: [`Suite::baseline`] with
+    /// that architecture's exclusion arguments appended. An excluded test
+    /// is not run, so nothing about it is judged.
+    pub fn baseline_on(&self, arch: Arch) -> Argv {
+        let mut argv = self.baseline.clone();
+        let k = match arch {
+            Arch::Amd64 => 0,
+            Arch::Arm64 => 1,
+        };
+        argv.args.extend(self.exclude[k].iter().cloned());
+        argv
+    }
 }
 
 /// `[tests]`.
@@ -302,12 +304,9 @@ pub struct Tests {
     pub junit: String,
     /// The largest report the adapter reads, in bytes.
     pub report_bytes: u64,
-    /// The exit code the test runner uses for failed tests.
+    /// The exit code the test runner uses for failed tests: it tells
+    /// "tests failed" from "the runner broke", and is never green.
     pub failure_exit: i32,
-    /// The baseline's minimum of passing cases.
-    pub min_passed: u64,
-    /// Cases whose failure does not count in the baseline.
-    pub quarantine: Vec<Quarantine>,
     /// The suites, in order.
     pub suites: Vec<Suite>,
 }
@@ -997,57 +996,6 @@ fn data(value: &Value, containers: &[Container]) -> Res<Data> {
     })
 }
 
-fn quarantine(at: &str, value: &Value) -> Res<Quarantine> {
-    let k = Keys::new(
-        as_table(at, value)?,
-        at,
-        &["file", "name", "reason", "arch"],
-    )?;
-    let file_text = k.string("file")?;
-    let file = RelativePath::parse(file_text).map_err(|_| {
-        refuse(
-            &k.path("file"),
-            format!(
-                "{:?} is not a canonical relative path",
-                escape_for_detail(file_text)
-            ),
-        )
-    })?;
-    let name = k.string("name")?;
-    if name.is_empty() || name.contains(['\0', '\n', '\r']) || name.len() > MAX_ARG_BYTES {
-        return Err(refuse(
-            &k.path("name"),
-            "a case name is 1 to 4,096 bytes without NUL, line feed or carriage return",
-        ));
-    }
-    let reason = k.string("reason")?;
-    if is_blank(reason) || reason.len() > MAX_REASON_BYTES {
-        return Err(refuse(
-            &k.path("reason"),
-            "a reason is not blank and at most 1,024 bytes",
-        ));
-    }
-    let arch = match k.optional("arch") {
-        None => None,
-        Some(v) => {
-            let at = k.path("arch");
-            let text = as_string(&at, v)?;
-            Some(Arch::parse(text).ok_or_else(|| {
-                refuse(
-                    &at,
-                    format!("{:?} is not amd64 or arm64", escape_for_detail(text)),
-                )
-            })?)
-        }
-    };
-    Ok(Quarantine {
-        file,
-        name: String::from(name),
-        reason: String::from(reason),
-        arch,
-    })
-}
-
 fn suite(at: &str, value: &Value) -> Res<Suite> {
     let k = Keys::new(
         as_table(at, value)?,
@@ -1060,6 +1008,9 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
             "environment",
             "wall_ms",
             "output_bytes",
+            "min_passed",
+            "exclude_amd64",
+            "exclude_arm64",
         ],
     )?;
     let name = plain_name(&k.path("name"), k.string("name")?)?;
@@ -1088,6 +1039,33 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
         Place::Baseline,
     )?;
     let single = argv(&k.path("single"), k.required("single")?, Place::Single)?;
+    // Exclusion arguments are literal and appended to the baseline, so
+    // together they stay within one command's bound of arguments.
+    let room = MAX_ARGS.saturating_sub(1 + baseline.args.len());
+    let mut exclude: [Vec<Template>; 2] = [Vec::new(), Vec::new()];
+    for (slot, arch) in exclude.iter_mut().zip(Arch::ALL) {
+        let key = arch.exclude_key();
+        let Some(value) = k.optional(key) else {
+            continue;
+        };
+        let at = k.path(key);
+        let items = as_array(&at, value)?;
+        if !(1..=room).contains(&items.len()) {
+            return Err(refuse(
+                &at,
+                format!(
+                    "{} arguments, the format allows 1 to {room}: with the baseline's {} \
+                     elements at most {MAX_ARGS}",
+                    items.len(),
+                    baseline.args.len() + 1
+                ),
+            ));
+        }
+        for (n, item) in items.iter().enumerate() {
+            let at = format!("{at}[{n}]");
+            slot.push(template(&at, as_string(&at, item)?, Place::None)?);
+        }
+    }
     for slot in [Placeholder::TestFile, Placeholder::TestNamePattern] {
         let n = single
             .args
@@ -1131,9 +1109,11 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
         name,
         suffixes,
         baseline,
+        exclude,
         single,
         environment,
         limits: limits(&k)?,
+        min_passed: k.integer("min_passed", 1, MAX_MIN_PASSED)?,
     })
 }
 
@@ -1141,14 +1121,7 @@ fn tests(value: &Value) -> Res<Tests> {
     let k = Keys::new(
         as_table("tests", value)?,
         "tests",
-        &[
-            "junit",
-            "report_bytes",
-            "failure_exit",
-            "min_passed",
-            "quarantine",
-            "suite",
-        ],
+        &["junit", "report_bytes", "failure_exit", "suite"],
     )?;
     let junit = k.string("junit")?;
     if !junit
@@ -1167,38 +1140,6 @@ fn tests(value: &Value) -> Res<Tests> {
     let failure_exit = k.integer("failure_exit", 1, 255)?;
     let failure_exit =
         i32::try_from(failure_exit).map_err(|_| refuse(&k.path("failure_exit"), "too large"))?;
-    let min_passed = k.integer("min_passed", 1, MAX_MIN_PASSED)?;
-    let mut entries: Vec<Quarantine> = Vec::new();
-    if let Some(v) = k.optional("quarantine") {
-        let items = as_array(&k.path("quarantine"), v)?;
-        for (n, item) in items.iter().enumerate() {
-            let at = format!("tests.quarantine[{n}]");
-            let q = quarantine(&at, item)?;
-            let clash = entries.iter().any(|e| {
-                e.file == q.file
-                    && e.name == q.name
-                    && (e.arch.is_none() || q.arch.is_none() || e.arch == q.arch)
-            });
-            if clash {
-                return Err(refuse(
-                    &at,
-                    "the case is already quarantined on an architecture this entry covers",
-                ));
-            }
-            entries.push(q);
-        }
-        let n = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-        if n.saturating_mul(QUARANTINE_RATIO) > min_passed {
-            return Err(refuse(
-                &k.path("quarantine"),
-                format!(
-                    "{n} entries need min_passed of at least {}, it is {min_passed}: one \
-                     entry per {QUARANTINE_RATIO} required passing cases",
-                    n.saturating_mul(QUARANTINE_RATIO)
-                ),
-            ));
-        }
-    }
     let items = k.array("suite")?;
     count(&k.path("suite"), items.len(), 1, MAX_SUITES)?;
     let suites = items
@@ -1240,8 +1181,6 @@ fn tests(value: &Value) -> Res<Tests> {
         junit: String::from(junit),
         report_bytes,
         failure_exit,
-        min_passed,
-        quarantine: entries,
         suites,
     })
 }

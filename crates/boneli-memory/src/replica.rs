@@ -16,18 +16,16 @@ use crate::lock;
 /// baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaScript {
-    /// The baseline's minimum of passing cases.
-    pub min_passed: u64,
+    /// Each suite's minimum of passing cases, in the order of
+    /// [`ReplicaScript::suites`]; a suite without one is never green.
+    pub min_passed: Vec<u64>,
     /// The bound of live copies per pod; 0 for a replica without data.
     pub max_live_copies: u64,
     /// The egress allowlist; with none, `prepare` takes no broker.
     pub egress: Vec<String>,
     /// The baseline's suite runs, as their reports would hold them. A
-    /// single test is served from these cases. Their `quarantined` counts
-    /// are ignored: `test` computes them from [`ReplicaScript::quarantine`].
+    /// single test is served from these cases.
     pub suites: Vec<SuiteRun>,
-    /// The quarantined cases, by file and full name.
-    pub quarantine: Vec<(String, String)>,
     /// The suites whose command writes no report: a baseline over one of
     /// them, and a single test one of them runs, is `NoReport`.
     pub no_report: Vec<String>,
@@ -69,13 +67,11 @@ impl State {
 /// Nothing runs: `prepare` and `open` count the pods they would create,
 /// a run's data is a URL naming its own copy (`memory://pod-<n>/copy-<m>`),
 /// and `test` serves the script's suites. The baseline is `NoReport` when a
-/// suite writes no report; otherwise it is green when every suite has a
-/// case and either exited 0 with no failed or errored case or exited with
-/// [`MEMORY_FAILURE_EXIT`] with every such case quarantined, and at least
-/// `min_passed` cases passed. Every run reports how many of its failed or
-/// errored cases are quarantined. A single test is `NoReport` when its
-/// suite writes no report, and green when it has cases and every one
-/// passed; quarantine does not apply to it.
+/// suite writes no report; otherwise it is green when every suite exited 0
+/// with no failed or errored case and at least its own minimum of passed
+/// cases. A single test is `NoReport` when its suite writes no report, and
+/// green when it has cases and every one passed. No failure is ever
+/// tolerated (ADR-058, D7).
 #[derive(Debug, Default)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
@@ -252,36 +248,21 @@ impl Replica for MemoryReplica {
                 {
                     return Err(no_report(&silent.suite));
                 }
-                let quarantined = |case: &TestCase| {
-                    script
-                        .quarantine
-                        .iter()
-                        .any(|(file, name)| *file == case.file && *name == case.name)
-                };
-                let mut runs = script.suites.clone();
-                for run in &mut runs {
-                    let n = run
+                let green = script.suites.iter().enumerate().all(|(i, run)| {
+                    let passed = run
                         .cases
                         .iter()
-                        .filter(|c| is_failure(c) && quarantined(c))
+                        .filter(|c| c.outcome == CaseOutcome::Passed)
                         .count();
-                    run.quarantined = u64::try_from(n).unwrap_or(u64::MAX);
-                }
-                let report = TestReport { runs, green: false };
-                let ok = report.runs.iter().all(|run| {
-                    let failures: Vec<&TestCase> =
-                        run.cases.iter().filter(|c| is_failure(c)).collect();
-                    !run.cases.is_empty()
-                        && match run.status {
-                            ExitStatus::Code(0) => failures.is_empty(),
-                            ExitStatus::Code(MEMORY_FAILURE_EXIT) => {
-                                !failures.is_empty() && failures.iter().all(|c| quarantined(c))
-                            }
-                            _ => false,
-                        }
+                    let min = script.min_passed.get(i).copied().unwrap_or(u64::MAX);
+                    run.status == ExitStatus::Code(0)
+                        && !run.cases.iter().any(is_failure)
+                        && u64::try_from(passed).unwrap_or(u64::MAX) >= min
                 });
-                let green = ok && report.count(CaseOutcome::Passed) >= script.min_passed;
-                Ok(TestReport { green, ..report })
+                Ok(TestReport {
+                    runs: script.suites.clone(),
+                    green,
+                })
             }
             Selection::Single { file, name } => {
                 let found = script.suites.iter().find_map(|suite| {
@@ -303,13 +284,12 @@ impl Replica for MemoryReplica {
                     return Err(no_report(&suite));
                 }
                 let green = cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
-                let status = ExitStatus::Code(if green { 0 } else { 1 });
+                let status = ExitStatus::Code(if green { 0 } else { MEMORY_FAILURE_EXIT });
                 Ok(TestReport {
                     runs: vec![SuiteRun {
                         suite,
                         status,
                         cases,
-                        quarantined: 0,
                         refusals: Refusals::none(),
                     }],
                     green,

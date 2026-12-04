@@ -81,8 +81,9 @@ pub struct RunData {
 /// Which tests to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
-    /// Every suite of the configuration, judged against its minimum of
-    /// passing cases. A suite whose report holds no case is never green.
+    /// Every suite of the configuration, each judged against its own
+    /// minimum of passing cases, which is at least 1: a suite whose report
+    /// holds no case, or only skipped ones, is never green.
     Baseline,
     /// One test: the case `name` in the file `file`. The report must hold
     /// at least one case and only cases of exactly this file and name.
@@ -127,12 +128,6 @@ pub struct SuiteRun {
     pub status: ExitStatus,
     /// The report's cases, in report order; duplicates are kept.
     pub cases: Vec<TestCase>,
-    /// How many of [`SuiteRun::cases`] failed or errored and are
-    /// quarantined on the runner's architecture; always 0 for a single
-    /// test, where quarantine does not apply. A green baseline with a run
-    /// above 0 is green only through quarantine (ADR-058, D5), which a
-    /// caller can tell apart from a clean one.
-    pub quarantined: u64,
     /// The calls the sandbox refused the suite's command (ADR-042, D10).
     pub refusals: Refusals,
 }
@@ -142,8 +137,11 @@ pub struct SuiteRun {
 pub struct TestReport {
     /// One run per suite that ran, in configuration order.
     pub runs: Vec<SuiteRun>,
-    /// Whether the selection is green under the configuration's rule. A
-    /// selection without any case is never green.
+    /// Whether the selection is green (ADR-058, D7). A selection without
+    /// any case is never green, and neither is one with a failed or
+    /// errored case, whatever the configuration says: no failure is ever
+    /// tolerated, and a test a configuration keeps out of the baseline is
+    /// not run at all.
     pub green: bool,
 }
 
@@ -334,7 +332,6 @@ mod tests {
             suite: String::from("unit"),
             status: ExitStatus::Code(0),
             cases,
-            quarantined: 0,
             refusals: Refusals::none(),
         };
         let report = TestReport {

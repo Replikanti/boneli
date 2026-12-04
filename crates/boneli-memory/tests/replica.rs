@@ -22,7 +22,6 @@ fn suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteRun {
         suite: String::from(name),
         status,
         cases,
-        quarantined: 0,
         refusals: Refusals::none(),
     }
 }
@@ -43,36 +42,41 @@ fn suites() -> Vec<SuiteRun> {
 
 fn script(min_passed: u64) -> ReplicaScript {
     ReplicaScript {
-        min_passed,
+        min_passed: vec![min_passed],
         max_live_copies: 2,
         egress: vec![String::from("registry.npmjs.org:443")],
         suites: suites(),
-        quarantine: Vec::new(),
         no_report: Vec::new(),
     }
 }
 
+/// The unit suite, then a second suite with a minimum of 1 that exits 0
+/// with `cases`.
+fn second_suite(name: &str, cases: Vec<TestCase>) -> ReplicaScript {
+    let mut s = script(3);
+    s.suites.push(suite(name, ExitStatus::Code(0), cases));
+    s.min_passed.push(1);
+    s
+}
+
 /// The unit suite, then a suite that exits 0 and writes no report.
 fn silent_script() -> ReplicaScript {
-    let mut s = script(3);
-    s.suites.push(suite(
+    let mut s = second_suite(
         "silent",
-        ExitStatus::Code(0),
         vec![case("src/s.test.ts", "quiet", CaseOutcome::Passed)],
-    ));
+    );
     s.no_report = vec![String::from("silent")];
     s
 }
 
-/// The unit suite with one quarantined failure, exiting with the failure
-/// code.
-fn quarantined_script() -> ReplicaScript {
+/// The unit suite with one failure, exiting with the failure code: green
+/// but for the failure.
+fn failing_script() -> ReplicaScript {
     let mut s = script(3);
     s.suites[0].status = ExitStatus::Code(1);
     s.suites[0]
         .cases
         .push(case("src/flaky.test.ts", "flaky", CaseOutcome::Failed));
-    s.quarantine = vec![(String::from("src/flaky.test.ts"), String::from("flaky"))];
     s
 }
 
@@ -96,7 +100,21 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
             (b"replica".to_vec(), script(3)),
             (b"replica-above".to_vec(), script(4)),
             (b"replica-silent".to_vec(), silent_script()),
-            (b"replica-quarantined".to_vec(), quarantined_script()),
+            (
+                b"replica-empty-suite".to_vec(),
+                second_suite("integration", Vec::new()),
+            ),
+            (
+                b"replica-skipped-suite".to_vec(),
+                second_suite(
+                    "timezone",
+                    vec![
+                        case("src/t.timezone.test.ts", "dst", CaseOutcome::Skipped),
+                        case("src/t.timezone.test.ts", "utc", CaseOutcome::Skipped),
+                    ],
+                ),
+            ),
+            (b"replica-failing".to_vec(), failing_script()),
         ]),
         config: config(b"replica"),
         refused: config(b"format = 2"),
@@ -107,7 +125,13 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
             name: String::from("quiet"),
         },
-        quarantined: config(b"replica-quarantined"),
+        empty_suite: config(b"replica-empty-suite"),
+        skipped_suite: config(b"replica-skipped-suite"),
+        failing: config(b"replica-failing"),
+        failing_single: Selection::Single {
+            file: RelativePath::parse("src/flaky.test.ts").expect("a valid path"),
+            name: String::from("flaky"),
+        },
         min_passed: 3,
         max_live_copies: 2,
         workspace: WorkspaceBytes::new(b"workspace".to_vec()),
@@ -201,8 +225,8 @@ fn empty_fixture_must_be_a_single_test() {
     );
 }
 
-/// Fixtures that would make the egress, missing-report and quarantine
-/// clauses vacuous.
+/// Fixtures that would make the egress, missing-report, starved-suite and
+/// failure clauses vacuous.
 #[test]
 fn new_clause_fixtures_are_not_vacuous() {
     let no_hosts = || contract::replica::Replicas {
@@ -221,27 +245,52 @@ fn new_clause_fixtures_are_not_vacuous() {
         contract::replica::run(silent_baseline, &Pods),
         "missing-report-is-no-report",
     );
+    let fed = || contract::replica::Replicas {
+        skipped_suite: config(b"replica"),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(fed, &Pods),
+        "suite-below-min-passed-is-never-green",
+    );
     let clean = || contract::replica::Replicas {
-        quarantined: config(b"replica"),
+        failing: config(b"replica"),
         ..replicas()
     };
     assert_fixture(
         contract::replica::run(clean, &Pods),
-        "quarantine-is-reported",
+        "failed-baseline-is-never-green",
+    );
+    let passing = || contract::replica::Replicas {
+        failing_single: Selection::Single {
+            file: RelativePath::parse("src/a.test.ts").expect("a valid path"),
+            name: String::from("adds"),
+        },
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(passing, &Pods),
+        "failed-single-is-never-green",
     );
 }
 
-/// A baseline suite whose report holds no case is not green, though it
-/// exited 0 and the other suites reach `min_passed` (ADR-058, D7).
+/// One pass among many skipped cases does not carry a suite whose
+/// minimum is higher, though the other suites pass (ADR-058, D7).
 #[test]
-fn empty_suite_is_never_green() {
-    let mut s = script(3);
-    s.suites
-        .push(suite("integration", ExitStatus::Code(0), Vec::new()));
-    let a = MemoryReplica::new(vec![(b"empty".to_vec(), s)]);
+fn one_pass_among_skips_is_below_the_minimum() {
+    let mut s = second_suite(
+        "timezone",
+        vec![
+            case("src/t.timezone.test.ts", "dst", CaseOutcome::Passed),
+            case("src/t.timezone.test.ts", "utc", CaseOutcome::Skipped),
+            case("src/t.timezone.test.ts", "pst", CaseOutcome::Skipped),
+        ],
+    );
+    s.min_passed[1] = 2;
+    let a = MemoryReplica::new(vec![(b"thin".to_vec(), s)]);
     let ws = WorkspaceBytes::new(b"workspace".to_vec());
     let prepared = a
-        .prepare(&config(b"empty"), &ws, Some(broker("egress")))
+        .prepare(&config(b"thin"), &ws, Some(broker("egress")))
         .expect("prepared");
     let pod = a
         .open(&prepared, Phase::Verify, &ws, vec![])
@@ -249,7 +298,7 @@ fn empty_suite_is_never_green() {
     let report = a
         .test(&pod, &RunId::new(String::from("r")), &Selection::Baseline)
         .expect("tested");
-    assert_eq!(report.count(CaseOutcome::Passed), 3);
+    assert_eq!(report.count(CaseOutcome::Passed), 4);
     assert!(!report.green);
 }
 

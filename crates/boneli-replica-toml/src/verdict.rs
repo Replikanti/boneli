@@ -9,7 +9,7 @@ use boneli_app::{
     CaseOutcome, ExitStatus, Refusals, RelativePath, ReplicaError, SuiteRun, TestCase, TestReport,
 };
 
-use crate::config::{Arch, Suite, Tests};
+use crate::config::{Suite, Tests};
 use crate::junit;
 use crate::template::{Values, escape_for_detail, name_pattern};
 
@@ -113,22 +113,15 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
 }
 
 /// The baseline's report. Green only when every suite's report was read
-/// whole, every suite exited 0 with at least one case and no failed or
-/// errored case or exited with `failure_exit` with every failed or errored
-/// case quarantined on `arch`, and at least `min_passed` cases passed over
-/// all suites. A suite whose report holds no case is not green: one total
-/// `min_passed` over all suites would not notice a suite that ran nothing.
-/// A suite that exited otherwise (another code, a signal, the wall limit)
-/// is never green; its report is read if it can be. Every run carries the
-/// number of its failed or errored cases that are quarantined on `arch`.
-/// A quarantine entry for `arch` that matches no case of a whole run is
-/// stale: `Config`. `outputs` must hold one output per suite of `tests`,
-/// in its order.
-pub fn baseline(
-    tests: &Tests,
-    arch: Arch,
-    outputs: Vec<SuiteOutput>,
-) -> Result<TestReport, ReplicaError> {
+/// whole and every suite exited 0 with no failed or errored case and at
+/// least its own `min_passed` passed cases (at least 1, so a suite whose
+/// report holds no case or only skipped ones is never green). No failure
+/// is ever tolerated: `failure_exit` only tells "tests failed" from "the
+/// test runner broke", and a suite that exited with it is never green. A
+/// suite that exited otherwise (another code, a signal, the wall limit) is
+/// never green either; its report is read if it can be. `outputs` must
+/// hold one output per suite of `tests`, in its order.
+pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, ReplicaError> {
     let names: Vec<&str> = outputs.iter().map(|o| o.suite.as_str()).collect();
     let wanted: Vec<&str> = tests.suites.iter().map(|s| s.name.as_str()).collect();
     if names != wanted {
@@ -139,81 +132,38 @@ pub fn baseline(
             ),
         });
     }
-    let quarantined = |case: &TestCase| {
-        tests
-            .quarantine
-            .iter()
-            .any(|q| q.applies_on(arch) && q.file.as_str() == case.file && q.name == case.name)
-    };
     let mut green = true;
-    let mut whole = true;
     let mut runs = Vec::new();
-    for out in outputs {
+    for (suite, out) in tests.suites.iter().zip(outputs) {
         let cases = match cases_of(tests, &out)? {
             Some(cases) => {
                 agree(tests, &out, &cases)?;
                 cases
             }
-            None => {
-                whole = false;
-                Vec::new()
-            }
+            None => Vec::new(),
         };
-        let ok = match out.status {
-            ExitStatus::Code(0) => !cases.is_empty() && !cases.iter().any(is_failure),
-            ExitStatus::Code(c) if c == tests.failure_exit => {
-                cases.iter().filter(|c| is_failure(c)).all(quarantined)
-            }
-            _ => false,
-        };
-        green &= ok;
-        let excused = cases
+        let passed = cases
             .iter()
-            .filter(|c| is_failure(c) && quarantined(c))
+            .filter(|c| c.outcome == CaseOutcome::Passed)
             .count();
+        green &= out.status == ExitStatus::Code(0)
+            && !cases.iter().any(is_failure)
+            && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed;
         runs.push(SuiteRun {
             suite: out.suite,
             status: out.status,
             cases,
-            quarantined: u64::try_from(excused).unwrap_or(u64::MAX),
             refusals: out.refusals,
         });
     }
-    if whole {
-        let present = |file: &str, name: &str| {
-            runs.iter()
-                .flat_map(|r| r.cases.iter())
-                .any(|c| c.file == file && c.name == name)
-        };
-        if let Some((n, q)) = tests
-            .quarantine
-            .iter()
-            .enumerate()
-            .find(|(_, q)| q.applies_on(arch) && !present(q.file.as_str(), &q.name))
-        {
-            return Err(ReplicaError::Config {
-                detail: format!(
-                    "tests.quarantine[{n}]: stale, no case {:?} in {:?} ran",
-                    escape_for_detail(&q.name),
-                    q.file.as_str()
-                ),
-            });
-        }
-    }
-    let report = TestReport { runs, green: false };
-    let passed = report.count(CaseOutcome::Passed);
-    Ok(TestReport {
-        green: green && passed >= tests.min_passed,
-        ..report
-    })
+    Ok(TestReport { runs, green })
 }
 
 /// A single test's report. The report must hold at least one case and
 /// only cases of exactly `file` and `name` (a test runner's file filter
 /// may match more files than the one asked for); otherwise `Selection`,
 /// never green. Green only when the suite exited 0 and every case passed:
-/// a skipped case is no pass, and quarantine does not apply to a test
-/// selected by name.
+/// a skipped case is no pass, and a failed one is never tolerated.
 pub fn single(
     tests: &Tests,
     file: &RelativePath,
@@ -226,7 +176,6 @@ pub fn single(
                 suite: output.suite,
                 status: output.status,
                 cases: Vec::new(),
-                quarantined: 0,
                 refusals: output.refusals,
             }],
             green: false,
@@ -257,7 +206,6 @@ pub fn single(
             suite: output.suite,
             status: output.status,
             cases,
-            quarantined: 0,
             refusals: output.refusals,
         }],
         green,

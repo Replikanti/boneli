@@ -32,10 +32,11 @@ use boneli_domain::{
     Patch, RunEvent, RunId, TestStatus, Ticket, UnreadablePath,
 };
 use boneli_memory::{
-    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryDataSnapshot, MemoryEventStore,
-    MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox,
-    MemoryVerifier, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds, StepClock,
-    Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
+    AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryDataSnapshot,
+    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
+    MemorySandbox, MemoryVerifier, Program, ReplicaScript, Response, ScriptedFailure,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
+    unpack_tree,
 };
 
 const STATUS: &str = "exit status 3";
@@ -3257,8 +3258,14 @@ enum ReplicaBug {
     IgnoresMinPassed,
     /// A suite that wrote no report is judged on a report left before it.
     JudgesStaleReport,
-    /// Every run reports 0 quarantined cases.
-    HidesQuarantine,
+    /// A baseline that is not green only because a suite passed no case
+    /// is green.
+    GreenWithoutPass,
+    /// A baseline that is not green only because of failed cases under
+    /// the failure code is green.
+    ToleratesFailedBaseline,
+    /// A single test whose case failed is green.
+    ToleratesFailedSingle,
     /// `open` turns a `Prepare` pod into an `Agent` pod.
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
@@ -3369,11 +3376,44 @@ impl Replica for ReplicaMutant {
                 runs: Vec::new(),
                 green: true,
             }),
-            (ReplicaBug::HidesQuarantine, Ok(mut report)) => {
-                for run in &mut report.runs {
-                    run.quarantined = 0;
-                }
-                Ok(report)
+            (ReplicaBug::GreenWithoutPass, Ok(report))
+                if *selection == Selection::Baseline
+                    && report.runs.iter().all(|run| {
+                        run.status == ExitStatus::Code(0) && !run.cases.iter().any(is_failure)
+                    })
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| !run.cases.iter().any(|c| c.outcome == CaseOutcome::Passed)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::ToleratesFailedBaseline, Ok(report))
+                if *selection == Selection::Baseline
+                    && report.runs.iter().all(|run| {
+                        matches!(run.status, ExitStatus::Code(0 | MEMORY_FAILURE_EXIT))
+                            && run.cases.iter().any(|c| c.outcome == CaseOutcome::Passed)
+                    })
+                    && report
+                        .runs
+                        .iter()
+                        .any(|run| run.cases.iter().any(is_failure)) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::ToleratesFailedSingle, Ok(report))
+                if matches!(selection, Selection::Single { .. }) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
             }
             (_, got) => got,
         }
@@ -3408,6 +3448,10 @@ impl contract::replica::Probe<ReplicaMutant> for ReplicaPods {
     }
 }
 
+fn is_failure(case: &TestCase) -> bool {
+    matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+}
+
 fn replica_case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
     TestCase {
         file: String::from(file),
@@ -3421,7 +3465,6 @@ fn replica_suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteR
         suite: String::from(name),
         status,
         cases,
-        quarantined: 0,
         refusals: Refusals::none(),
     }
 }
@@ -3430,7 +3473,7 @@ fn replica_suite(name: &str, status: ExitStatus, cases: Vec<TestCase>) -> SuiteR
 /// and two egress hosts.
 fn replica_script(min_passed: u64) -> ReplicaScript {
     ReplicaScript {
-        min_passed,
+        min_passed: vec![min_passed],
         max_live_copies: 2,
         egress: vec![
             String::from("registry.npmjs.org:443"),
@@ -3446,34 +3489,40 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
                 replica_case("src/b.test.ts", "todo", CaseOutcome::Skipped),
             ],
         )],
-        quarantine: Vec::new(),
         no_report: Vec::new(),
     }
 }
 
+/// The unit suite, then a second suite with a minimum of 1 that exits 0
+/// with `cases`.
+fn replica_second_suite(name: &str, cases: Vec<TestCase>) -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites
+        .push(replica_suite(name, ExitStatus::Code(0), cases));
+    s.min_passed.push(1);
+    s
+}
+
 /// The unit suite, then a suite that exits 0 and writes no report.
 fn replica_silent_script() -> ReplicaScript {
-    let mut s = replica_script(3);
-    s.suites.push(replica_suite(
+    let mut s = replica_second_suite(
         "silent",
-        ExitStatus::Code(0),
         vec![replica_case("src/s.test.ts", "quiet", CaseOutcome::Passed)],
-    ));
+    );
     s.no_report = vec![String::from("silent")];
     s
 }
 
-/// The unit suite with one quarantined failure, exiting with the failure
-/// code.
-fn replica_quarantined_script() -> ReplicaScript {
+/// The unit suite with one failure, exiting with the failure code: green
+/// but for the failure.
+fn replica_failing_script() -> ReplicaScript {
     let mut s = replica_script(3);
-    s.suites[0].status = ExitStatus::Code(1);
+    s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
     s.suites[0].cases.push(replica_case(
         "src/flaky.test.ts",
         "flaky",
         CaseOutcome::Failed,
     ));
-    s.quarantine = vec![(String::from("src/flaky.test.ts"), String::from("flaky"))];
     s
 }
 
@@ -3500,9 +3549,21 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 (b"replica-above".to_vec(), replica_script(4)),
                 (b"replica-silent".to_vec(), replica_silent_script()),
                 (
-                    b"replica-quarantined".to_vec(),
-                    replica_quarantined_script(),
+                    b"replica-empty-suite".to_vec(),
+                    replica_second_suite("integration", Vec::new()),
                 ),
+                (
+                    b"replica-skipped-suite".to_vec(),
+                    replica_second_suite(
+                        "timezone",
+                        vec![replica_case(
+                            "src/t.timezone.test.ts",
+                            "dst",
+                            CaseOutcome::Skipped,
+                        )],
+                    ),
+                ),
+                (b"replica-failing".to_vec(), replica_failing_script()),
             ]),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
@@ -3519,7 +3580,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             file: path("src/s.test.ts"),
             name: String::from("quiet"),
         },
-        quarantined: replica_config(b"replica-quarantined"),
+        empty_suite: replica_config(b"replica-empty-suite"),
+        skipped_suite: replica_config(b"replica-skipped-suite"),
+        failing: replica_config(b"replica-failing"),
+        failing_single: Selection::Single {
+            file: path("src/flaky.test.ts"),
+            name: String::from("flaky"),
+        },
         min_passed: 3,
         max_live_copies: 2,
         workspace: WorkspaceBytes::new(b"workspace".to_vec()),
@@ -3790,8 +3857,19 @@ pub fn mutants() -> Vec<Mutant> {
             "baseline-green-needs-min-passed",
             ReplicaBug::IgnoresMinPassed,
         ),
+        replica(
+            "suite-below-min-passed-is-never-green",
+            ReplicaBug::GreenWithoutPass,
+        ),
+        replica(
+            "failed-baseline-is-never-green",
+            ReplicaBug::ToleratesFailedBaseline,
+        ),
+        replica(
+            "failed-single-is-never-green",
+            ReplicaBug::ToleratesFailedSingle,
+        ),
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
-        replica("quarantine-is-reported", ReplicaBug::HidesQuarantine),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
         replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),

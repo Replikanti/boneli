@@ -1457,14 +1457,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replica, prepared into sealed dependency layers, opened as a pod with
   services, setup and per-run data, and tested through its JUnit reports
   (`check`, `egress`, `prepare`, `open`, `run_data`, `test`, `sandbox`,
-  `close`, `release`); every suite run reports how many of its failed or
-  errored cases were quarantined, so a baseline green only through
-  quarantine is visible. `contract::replica` holds 13 clauses, each failed
-  by a mutant in `boneli-replay-check`, among them `egress` of a refused
-  configuration as an error and of an accepted one as exactly its hosts,
-  `open` refusing a `Prepare` pod, a suite that writes no report as
-  `NoReport` and the quarantine count; `MemoryReplica` in `boneli-memory`
-  serves scripted reports with one data copy per run.
+  `close`, `release`). No failed or errored case is ever tolerated: a
+  baseline or a single test with one is never green. `contract::replica`
+  holds 15 clauses, each failed by a mutant in `boneli-replay-check`,
+  among them `egress` of a refused configuration as an error and of an
+  accepted one as exactly its hosts, `open` refusing a `Prepare` pod, a
+  suite that writes no report as `NoReport`, a baseline suite with no
+  case or only skipped ones, and a failed case in a baseline or a single
+  test, each never green; `MemoryReplica` in `boneli-memory` serves
+  scripted reports with one data copy per run.
 - `boneli-replica-toml` (part 2 of #13, ADR-058 proposed), a new adapter
   crate with no external dependency: the replica configuration format
   (TOML in ADR-011's subset) and its loader, which refuses unknown keys,
@@ -1475,15 +1476,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PodLimits::check` plus the shim's task (ADR-050); runner-owned proxy
   variables; placeholders with fixed places and the test file and name as
   whole arguments; `{junit}` required in every suite command or its
-  environment; no suite suffix that ends with an earlier suite's suffix;
-  a quarantine of at most 2 % of `min_passed`. A strict, bounded JUnit XML
-  reader of its own (no DTD, no unknown elements, at most 100,000 cases,
-  never a partial report, a suite counting more failures and errors than
-  its cases hold refused), the escaped name pattern of a single test, and
-  the green rule: every report read whole, every suite with a case, exits
-  0 or the failure code with only quarantined failures, `min_passed`
-  reached; a single test only with exactly the selected cases. The pod
-  adapter follows in part 3.
+  environment, as a lint (the adapter removes the report before every
+  command); no suite suffix that ends with an earlier suite's suffix; a
+  `min_passed` of at least 1 per suite; per-architecture exclusion
+  arguments (`exclude_amd64`, `exclude_arm64`, the test runner's own
+  flags) appended to a suite's baseline, so a test that cannot pass on
+  one architecture is not run there instead of tolerated. A strict,
+  bounded JUnit XML reader of its own (no DTD, no unknown elements, at
+  most 100,000 cases, never a partial report, a suite counting more
+  failures and errors than its cases hold refused as inconsistent), the
+  escaped name pattern of a single test, and the green rule: every report
+  read whole, every suite exits 0 with no failed or errored case and at
+  least its own `min_passed` passed cases; `failure_exit` only tells
+  failed tests from a broken runner and is never green; a single test
+  only with exactly the selected cases, all passed. The pod adapter
+  follows in part 3.
 
 ### Changed
 
