@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: selection ADR, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "8e6785b9",
-   "pr": 202,
+   "pr": 218,
    "note": "",
-   "updated_at": "2026-12-04T01:39:59+00:00",
+   "updated_at": "2026-12-04T03:07:02+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2488,14 +2488,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T08:02:13+00:00",
-   "issue": 12,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "1e688737",
-   "note": "PR 1 of 3 merged (#197, b4aa2de); PR 2 next: adapter, pod tests, allowlist for the claude process environment (STOP 2 decision); follow-ups #196, #199"
-  },
-  {
    "at": "2026-12-03T08:02:49+00:00",
    "issue": 198,
    "from": "claimed",
@@ -2886,6 +2878,14 @@
    "to": "plan-review",
    "by": "92102a74",
    "note": null
+  },
+  {
+   "at": "2026-12-04T03:07:02+00:00",
+   "issue": 49,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "8e6785b9",
+   "note": null
   }
  ],
  "open": [
@@ -2918,7 +2918,7 @@
   217
  ],
  "xopen": [],
- "updated_at": "2026-12-04T03:02:04+00:00",
+ "updated_at": "2026-12-04T03:07:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
