@@ -227,12 +227,9 @@ wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4086
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC" }
-# Excluded on both architectures: `reschedule.test.ts` (18 cases) leaves
-# promises of `vi.waitFor` unawaited in its expectations, and they reject
-# after their test has ended ("No email sent to ..."), as 4 unhandled
-# errors that exit the whole suite 1 with every case passed. Seen in every
-# unit run of the dev host's pod that reached it (2 of 2, x86_64) and in
-# the file run on its own in every run of `replica-acceptance` on both
-# legs (the test prints it; ADR-058, D10).
-exclude_amd64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
-exclude_arm64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
+# Excluded on arm64: `googlecalendar/lib/__tests__/CalendarService.test.ts`
+# (22 cases) holds a wall-clock benchmark that asserts native `Date` is
+# more than 5 times as fast as dayjs unless `CI` is set; on the arm64
+# runner it measured 3.72 (replica-acceptance run 47301699759, arm64 job).
+# The test prints the file run on its own in every run (ADR-058, D10).
+exclude_arm64 = ["--exclude", "packages/app-store/googlecalendar/lib/__tests__/CalendarService.test.ts"]
