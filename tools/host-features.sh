@@ -80,7 +80,9 @@ echo "nproc: $(nproc)"
 # kernel before about 6.6 could stop.
 if [ -r /sys/devices/system/cpu/nohz_full ]; then
   nohz=$(cat /sys/devices/system/cpu/nohz_full)
-  echo "nohz_full: ${nohz:-none}"
+  # The 6.1 floor kernel prints "(null)" for an empty mask.
+  case $nohz in "" | "(null)") nohz=none ;; esac
+  echo "nohz_full: $nohz"
 else
   echo "nohz_full: absent"
 fi

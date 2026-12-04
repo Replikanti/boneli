@@ -371,9 +371,11 @@ impl ModelSandbox {
                 let end = match self.bug {
                     _ if charged <= limit => None,
                     Some(IsolationBug::OomKillsProbe) => Some(ExitStatus::Signal(9)),
+                    Some(IsolationBug::OomKillsWrappedProbe) => Some(ExitStatus::Code(137)),
                     Some(IsolationBug::AllocationTimesOut) => Some(ExitStatus::TimedOut),
                     Some(IsolationBug::AllocationExits) => Some(ExitStatus::Code(1)),
                     Some(IsolationBug::AllocationSegfaults) => Some(ExitStatus::Signal(11)),
+                    Some(IsolationBug::AllocationSegfaultsWrapped) => Some(ExitStatus::Code(139)),
                     Some(IsolationBug::AllocationRefused) => {
                         let mut stdout = encode("refused", &[]).into_bytes();
                         stdout.extend_from_slice(encode("done", &[]).as_bytes());

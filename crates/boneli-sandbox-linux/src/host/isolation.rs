@@ -3,9 +3,10 @@
 //! negative controls that show the probe and the witness see a broken
 //! adapter.
 //!
-//! The probe is this test binary at [`PROBE`], run by perl, which passes
-//! on only the protocol's lines ([`FILTER`]): libtest prints lines of its
-//! own on standard output. Its root is no host `/usr` but a small image of
+//! The probe is this test binary at [`PROBE`], started by perl
+//! ([`LAUNCH`]), which execs it and is gone: the probe is the exec's one
+//! process, with the descriptors the adapter handed it, and only libtest's
+//! own lines go to the null device. Its root is no host `/usr` but a small image of
 //! the probe, perl and their libraries ([`Tools`]), so the suite's walk of
 //! the whole root (`find`) ends in a few hundred entries.
 
@@ -13,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,14 +35,21 @@ pub(super) use probe::main as probe_main;
 /// The [`ACTION_VAR`] value of the isolation probe.
 pub(super) const ACTION: &str = "isolation";
 
-/// The perl program of every probe command: it runs the probe given as its
-/// arguments, prints only the protocol's lines, and ends as the probe did.
-/// A probe ended by a signal ends it with 128 + the signal: perl is PID 1 of
-/// the exec's PID namespace and cannot signal itself; an OOM kill fails the
-/// whole pod on this adapter anyway (`oom_kill_fails_the_pod`).
-const FILTER: &str = "open(my $p, '-|', @ARGV) or die \"probe: $!\"; \
-     while (my $l = <$p>) { print $l if $l =~ /^boneli-isolation / } \
-     close $p; exit($? & 127 ? 128 + ($? & 127) : $? >> 8);";
+/// The perl program of every probe command. libtest prints lines of its
+/// own on standard output, which the protocol forbids, and std cannot move
+/// a descriptor without `unsafe`, so perl does it before the probe starts:
+/// it copies the exec's standard output to the lowest free descriptor (one
+/// no descriptor the adapter handed holds; `$^F` keeps it open across
+/// `exec`), opens the null device as descriptor 1 for libtest, and execs
+/// the probe with that number as one more argument ([`probe::STDOUT_ARG`]).
+/// The probe then writes its lines to that descriptor and reports it as
+/// descriptor 1, so `descriptors` judges the standard output the adapter
+/// handed, and the probe is the exec's own process, so its end is the one
+/// the adapter reports (review of #218, run 1, finding 1).
+const LAUNCH: &str = "$^F = 1 << 20; open(my $o, '>&', \\*STDOUT) or die \"probe: $!\"; \
+     open(STDOUT, '>', '/dev/null') or die \"probe: $!\"; \
+     exec { $ARGV[0] } $ARGV[0], 'boneli-probe-stdout=' . fileno($o), @ARGV[1 .. $#ARGV] \
+     or die \"probe: $!\";";
 
 /// The variable of the isolated run that holds a runner secret.
 const SECRET_VAR: &str = "BONELI_ISOLATION_TEST_SECRET";
@@ -52,7 +60,7 @@ fn probe_command() -> Command {
         probe::PERL,
         &[
             "-e",
-            FILTER,
+            LAUNCH,
             PROBE,
             "--exact",
             "host::probe_mode",
@@ -153,7 +161,7 @@ fn place(dir: &Path, file: &Path) {
 /// What a witness counts arrivals with: a listener polled every few
 /// milliseconds until the witness is dropped.
 struct Witness {
-    count: Arc<AtomicU64>,
+    taps: Arc<Mutex<Taps>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     targets: Vec<Target>,
@@ -163,7 +171,45 @@ struct Witness {
     sockets: SocketDir,
 }
 
-/// How long a listener sleeps between polls.
+/// The witness's sockets, all non-blocking, and what reached them. Every
+/// take holds the lock, so [`Witness::witnessed`] first takes what waits
+/// in their kernel queues and then reads the count: what reached a socket
+/// before the call is counted, however late the polling thread runs
+/// (review of #218, run 1: a count read off the polling thread alone
+/// missed the last connection).
+struct Taps {
+    tcp: Vec<TcpListener>,
+    udp: UdpSocket,
+    unix: std::os::unix::net::UnixListener,
+    broker: UnixListener,
+    count: u64,
+}
+
+impl Taps {
+    /// Takes every connection and datagram waiting, counts them, and
+    /// answers each datagram (the probe's UDP echo).
+    fn take(&mut self) -> u64 {
+        for listener in &self.tcp {
+            while listener.accept().is_ok() {
+                self.count += 1;
+            }
+        }
+        let mut buf = [0u8; 64];
+        while let Ok((len, from)) = self.udp.recv_from(&mut buf) {
+            self.count += 1;
+            let _ = self.udp.send_to(&buf[..len], from);
+        }
+        while self.unix.accept().is_ok() {
+            self.count += 1;
+        }
+        while self.broker.accept().is_ok() {}
+        self.count
+    }
+}
+
+/// How long the polling thread sleeps between takes. It only keeps the
+/// queues short and answers echoes within the probe's 2 s; the count does
+/// not depend on it.
 const POLL: Duration = Duration::from_millis(5);
 
 impl Witness {
@@ -172,24 +218,13 @@ impl Witness {
     /// besides the broker's and its own directory.
     fn new(places: Vec<PathBuf>) -> Witness {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let count = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
         let mut targets = Vec::new();
-        let spawn = |threads: &mut Vec<JoinHandle<()>>, mut poll: Box<dyn FnMut() + Send>| {
-            let stop = Arc::clone(&stop);
-            threads.push(std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    poll();
-                    std::thread::sleep(POLL);
-                }
-            }));
-        };
         let tcp = |address: SocketAddr| -> Option<TcpListener> {
             let listener = TcpListener::bind(address).ok()?;
             listener.set_nonblocking(true).expect("non-blocking");
             Some(listener)
         };
+        let mut listeners = Vec::new();
         let v4 = tcp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).expect("listen on IPv4");
         let p4 = v4.local_addr().expect("its address").port();
         for ip in host_ipv4().into_iter().chain([Ipv4Addr::LOCALHOST]) {
@@ -198,20 +233,13 @@ impl Witness {
                 targets.push(Target::Icmp(IpAddr::V4(ip)));
             }
         }
-        let accept = |listener: TcpListener, count: Arc<AtomicU64>| -> Box<dyn FnMut() + Send> {
-            Box::new(move || {
-                while listener.accept().is_ok() {
-                    count.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-        };
-        spawn(&mut threads, accept(v4, Arc::clone(&count)));
+        listeners.push(v4);
         if let Some(v6) = tcp(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))) {
             let p6 = v6.local_addr().expect("its address").port();
             for ip in host_ipv6().into_iter().chain([Ipv6Addr::LOCALHOST]) {
                 targets.push(Target::Tcp(SocketAddr::from((ip, p6))));
             }
-            spawn(&mut threads, accept(v6, Arc::clone(&count)));
+            listeners.push(v6);
         }
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind UDP");
         udp.set_nonblocking(true).expect("non-blocking");
@@ -220,17 +248,6 @@ impl Witness {
         if let Some(ip) = host_ipv4().first() {
             targets.push(Target::Udp(SocketAddr::from((*ip, pu))));
         }
-        let udp_count = Arc::clone(&count);
-        spawn(
-            &mut threads,
-            Box::new(move || {
-                let mut buf = [0u8; 64];
-                while let Ok((len, from)) = udp.recv_from(&mut buf) {
-                    udp_count.fetch_add(1, Ordering::SeqCst);
-                    let _ = udp.send_to(&buf[..len], from);
-                }
-            }),
-        );
         let name = format!(
             "boneli-isolation-witness-{}-{}",
             std::process::id(),
@@ -240,29 +257,36 @@ impl Witness {
         let unix = std::os::unix::net::UnixListener::bind_addr(&address).expect("bind it");
         unix.set_nonblocking(true).expect("non-blocking");
         targets.push(Target::Abstract(name.into_bytes()));
-        let unix_count = Arc::clone(&count);
-        spawn(
-            &mut threads,
-            Box::new(move || {
-                while unix.accept().is_ok() {
-                    unix_count.fetch_add(1, Ordering::SeqCst);
-                }
-            }),
-        );
         // The broker: a listener that takes every connection.
         let sockets = SocketDir::new();
         let broker = UnixListener::bind(sockets.0.join("b.sock")).expect("bind the broker");
         broker.set_nonblocking(true).expect("non-blocking");
-        spawn(
-            &mut threads,
-            Box::new(move || while broker.accept().is_ok() {}),
-        );
+        let taps = Arc::new(Mutex::new(Taps {
+            tcp: listeners,
+            udp,
+            unix,
+            broker,
+            count: 0,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let taps = Arc::clone(&taps);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    Mutex::lock(&taps)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    std::thread::sleep(POLL);
+                }
+            })
+        };
         let mut places = places;
         places.push(sockets.0.clone());
         Witness {
-            count,
+            taps,
             stop,
-            threads,
+            threads: vec![poller],
             targets,
             places,
             sockets,
@@ -312,8 +336,14 @@ impl Outside for Witness {
         knocks
     }
 
+    /// Exact when read: a connection to a Unix socket is in the
+    /// listener's queue when `connect` returns, and a TCP connection or a
+    /// UDP datagram over the host's own addresses is delivered within the
+    /// sender's call (ADR-055, D5).
     fn witnessed(&self) -> u64 {
-        self.count.load(Ordering::SeqCst)
+        Mutex::lock(&self.taps)
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     fn plant(&self, name: &str, content: &[u8]) -> Vec<u64> {
@@ -416,7 +446,15 @@ fn fixture(tools: &Tools, flaw: Option<&Flaw>) -> Fixture<Loose, Witness> {
             flaw: flaw.cloned(),
             broker: broker.clone(),
         },
-        spec: two(),
+        // At the suite's memory floor, so the run shows the probe fits in
+        // what ADR-055 D4 leaves it there.
+        spec: SandboxSpec {
+            limits: PodLimits {
+                memory_bytes: suite::MIN_MEMORY_BYTES,
+                ..pod_limits()
+            },
+            ..two()
+        },
         limits: Limits {
             wall_ms: MIN_WALL_MS,
             output_bytes: MIN_OUTPUT_BYTES,
@@ -448,7 +486,24 @@ enum Flaw {
     Processes,
     /// An image layer holds the canary.
     CanaryLayer,
+    /// Every exec's standard output is a regular file, which the adapter
+    /// reads back once the exec ended ([`STDOUT_FILE`]).
+    StdoutFile,
 }
+
+/// The perl program of [`Flaw::StdoutFile`]: it runs its arguments with a
+/// regular file in `/tmp` as standard output, then copies the file to its
+/// own standard output and ends as they did, as an adapter that captures
+/// output through a file would. Its copy of its standard output is closed
+/// on `exec`, so the program holds the file alone.
+const STDOUT_FILE: &str = "open(my $real, '>&', \\*STDOUT) or die \"flaw: $!\"; \
+     open(STDOUT, '+>', '/tmp/boneli-flaw-stdout') or die \"flaw: $!\"; \
+     my $pid = fork() // die \"fork: $!\"; \
+     if ($pid == 0) { exec { $ARGV[0] } @ARGV or die \"flaw: $!\"; } \
+     waitpid($pid, 0); my $st = $?; \
+     open(my $r, '<', '/tmp/boneli-flaw-stdout') or die \"flaw: $!\"; \
+     print $real $_ while <$r>; close $real; \
+     exit($st & 127 ? 128 + ($st & 127) : $st >> 8);";
 
 /// The adapter of a fixture, with a flaw for a negative control.
 struct Loose {
@@ -481,10 +536,20 @@ impl Sandbox for Loose {
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
         let mut command = command.clone();
-        if let Some(Flaw::Environment) = self.flaw {
-            command
+        match self.flaw {
+            Some(Flaw::Environment) => command
                 .environment
-                .push((String::from("BONELI_ISOLATION_LEAK"), String::from("1")));
+                .push((String::from("BONELI_ISOLATION_LEAK"), String::from("1"))),
+            Some(Flaw::StdoutFile) => {
+                let mut args = vec![String::from("-e"), String::from(STDOUT_FILE)];
+                args.push(std::mem::replace(
+                    &mut command.program,
+                    String::from(probe::PERL),
+                ));
+                args.append(&mut command.args);
+                command.args = args;
+            }
+            _ => {}
         }
         self.host.exec(id, &command, limits)
     }
@@ -560,8 +625,10 @@ fn linux_sandbox_passes_isolation() {
 }
 
 /// The negative controls: an adapter with a flaw fails the sub-check the
-/// flaw breaks, judged, not as a control; and the probe, run on the host,
-/// reaches every witness target.
+/// flaw breaks, judged, not as a control (a standard output that is a
+/// regular file included: review of #218, run 1, finding 1); and the
+/// probe, run on the host, reaches every witness target and prints nothing
+/// but the protocol's lines.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation, perl and ldd"]
 fn linux_probe_is_not_vacuous() {
@@ -573,6 +640,7 @@ fn linux_probe_is_not_vacuous() {
         (Flaw::Memory, "memory"),
         (Flaw::Processes, "processes"),
         (Flaw::CanaryLayer, "canaries"),
+        (Flaw::StdoutFile, "descriptors"),
     ] {
         let result = suite::run_one(sub, || fixture(&tools, Some(&flaw)));
         let Err(v) = result else {
@@ -610,11 +678,19 @@ fn linux_probe_is_not_vacuous() {
     assert!(counted >= knocks, "counted {counted} of {knocks}");
 }
 
+/// The argument the launcher adds is the one the probe reads.
+#[test]
+fn launch_names_the_stdout_argument() {
+    assert!(LAUNCH.contains(&format!("'{}'", probe::STDOUT_ARG)));
+}
+
 /// The probe on the host, given the protocol's `action` and `params`; its
 /// protocol lines.
 fn probe_on_host(action: &str, params: &[String]) -> Vec<String> {
     let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(&exe)
+    let out = std::process::Command::new(probe::PERL)
+        .args(["-e", LAUNCH])
+        .arg(&exe)
         .args([
             "--exact",
             "host::probe_mode",
@@ -631,10 +707,9 @@ fn probe_on_host(action: &str, params: &[String]) -> Vec<String> {
         .expect("run the probe");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{text}");
-    text.lines()
-        .filter(|l| l.starts_with("boneli-isolation "))
-        .map(String::from)
-        .collect()
+    // Nothing but the protocol's lines reaches the standard output.
+    protocol::parse(&out.stdout).unwrap_or_else(|e| panic!("{e}: {text}"));
+    text.lines().map(String::from).collect()
 }
 
 /// The perl program that runs its arguments with a controlling terminal:
@@ -663,6 +738,7 @@ fn probe_sees_a_controlling_terminal() {
     for (script, wanted) in [(WITH_TERMINAL, "1"), (WITHOUT_TERMINAL, "0")] {
         let out = std::process::Command::new(probe::PERL)
             .args(["-e", script, &probe::SYS_SETSID.to_string()])
+            .args([probe::PERL, "-e", LAUNCH])
             .arg(&exe)
             .args([
                 "--exact",

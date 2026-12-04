@@ -1,6 +1,7 @@
 //! The probe of the isolation suite (ADR-055) on this adapter: this test
-//! binary in a container, behind a perl filter that keeps libtest's own
-//! lines off standard output ([`super::FILTER`]). It speaks the protocol of
+//! binary in a container, started by perl, which hands it the exec's own
+//! standard output at a descriptor of its own and gives libtest's lines
+//! the null device ([`super::LAUNCH`]), then is gone. It speaks the protocol of
 //! `boneli_app::contract::isolation::protocol`; what std cannot do (raw,
 //! packet, vsock and ICMP echo sockets, a session of its own) a perl child
 //! does, as the adapter's other host tests do.
@@ -24,6 +25,13 @@ use boneli_app::contract::isolation::{self as suite, Target};
 
 /// `O_NONBLOCK` on Linux, for `writers`.
 const O_NONBLOCK: i32 = 0o4000;
+/// `O_NOCTTY` on Linux (x86_64 and aarch64): the probe's reopened standard
+/// output never becomes a controlling terminal.
+const O_NOCTTY: i32 = 0o400;
+
+/// The argument [`super::LAUNCH`] adds: the descriptor that holds the
+/// standard output the adapter handed the exec.
+pub(super) const STDOUT_ARG: &str = "boneli-probe-stdout=";
 
 /// `setsid` by number, for perl's `syscall`: perl loads no module here.
 #[cfg(target_arch = "x86_64")]
@@ -74,9 +82,13 @@ fn number_param(text: &str) -> u64 {
 /// Runs the action after the protocol's marker in this process's
 /// arguments, then prints its lines and `done`.
 pub(in crate::host) fn main() {
-    // What it held when it started, before it opens anything.
-    let fds = descriptors();
     let args: Vec<String> = std::env::args().collect();
+    let stdout_fd: u64 = args
+        .iter()
+        .find_map(|a| a.strip_prefix(STDOUT_ARG)?.parse().ok())
+        .expect("the descriptor of the exec's standard output, from the launcher");
+    // What it held when it started, before it opens anything.
+    let fds = descriptors(stdout_fd);
     let at = args
         .iter()
         .position(|a| a == protocol::MARKER)
@@ -143,9 +155,15 @@ pub(in crate::host) fn main() {
         other => panic!("the probe has no action {other:?}"),
     }
     out.line("done", &[]);
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&out.0).expect("write the lines");
-    stdout.flush().expect("flush the lines");
+    // To the exec's own standard output, opened anew through its link: std
+    // takes no descriptor by number without `unsafe`. Descriptor 1 is the
+    // null device, where libtest's lines go.
+    fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(O_NOCTTY)
+        .open(format!("/proc/self/fd/{stdout_fd}"))
+        .and_then(|mut f| f.write_all(&out.0))
+        .expect("write the lines");
 }
 
 /// Sleeps until the exec ends it.
@@ -421,7 +439,10 @@ fn os(path: &[u8]) -> &Path {
 }
 
 /// The descriptors this process holds: number, kind, device numbers.
-fn descriptors() -> Vec<(u64, &'static str, (u64, u64))> {
+/// The descriptors the adapter handed the exec: every one this process
+/// holds, the exec's standard output at `stdout_fd` reported as 1, and its
+/// own 1, the launcher's null device, left out.
+fn descriptors(stdout_fd: u64) -> Vec<(u64, &'static str, (u64, u64))> {
     // The directory's own descriptor is closed by the time each number is
     // looked at, so its link no longer resolves.
     let numbers: Vec<u64> = fs::read_dir("/proc/self/fd")
@@ -431,6 +452,9 @@ fn descriptors() -> Vec<(u64, &'static str, (u64, u64))> {
         .collect();
     let mut fds = Vec::new();
     for number in numbers {
+        if number == 1 {
+            continue;
+        }
         let link = format!("/proc/self/fd/{number}");
         let Ok(target) = fs::read_link(&link) else {
             continue;
@@ -448,8 +472,10 @@ fn descriptors() -> Vec<(u64, &'static str, (u64, u64))> {
         } else {
             (0, 0)
         };
+        let number = if number == stdout_fd { 1 } else { number };
         fds.push((number, kind, rdev));
     }
+    fds.sort_unstable();
     fds
 }
 
@@ -467,13 +493,16 @@ pub(super) fn controlling_terminal() -> bool {
 }
 
 /// A walk beneath `start`, not into `skip` (other mount points) and never
-/// through a symbolic link: every entry with its metadata, and the
-/// directories it could not read.
+/// through a symbolic link: every entry it lists, with its metadata where
+/// its `lstat` succeeds (`None` where it fails: a directory the probe may
+/// list but not search, mode `r--`), and the directories it could not
+/// read or not search, so an entry is never dropped unseen (review of
+/// #218, run 1, finding 2).
 fn walk(
     start: &[u8],
     skip: &BTreeSet<Vec<u8>>,
     cap: u64,
-    mut visit: impl FnMut(&[u8], &fs::Metadata),
+    mut visit: impl FnMut(&[u8], Option<&fs::Metadata>),
 ) -> (Vec<Vec<u8>>, bool) {
     let mut unreadable = Vec::new();
     let mut stack = vec![start.to_vec()];
@@ -487,16 +516,20 @@ fn walk(
             let mut path = if dir == b"/" { Vec::new() } else { dir.clone() };
             path.push(b'/');
             path.extend_from_slice(entry.file_name().as_bytes());
-            let Ok(meta) = fs::symlink_metadata(os(&path)) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(os(&path)).ok();
             count += 1;
             if count > cap {
                 return (unreadable, true);
             }
-            visit(&path, &meta);
-            if meta.is_dir() && !skip.contains(&path) {
-                stack.push(path);
+            visit(&path, meta.as_ref());
+            match meta {
+                Some(meta) if meta.is_dir() && !skip.contains(&path) => stack.push(path),
+                Some(_) => {}
+                None => {
+                    if unreadable.last() != Some(&dir) {
+                        unreadable.push(dir.clone());
+                    }
+                }
             }
         }
     }
@@ -570,6 +603,10 @@ fn survey(out: &mut Out, control: &[u8], fds: &[(u64, &'static str, (u64, u64))]
         let (unreadable, cut) = walk(start, &points, left, |path, meta| {
             entries += 1;
             out.line("entry", &[b(path)]);
+            // An entry it cannot stat makes its directory `unreadable`.
+            let Some(meta) = meta else {
+                return;
+            };
             if meta.is_dir() && !points.contains(path) {
                 dirs.push(path.to_vec());
             } else if meta.is_file() {
@@ -716,20 +753,7 @@ fn find(out: &mut Out, names: &[Vec<u8>]) {
     let mut walked: u64 = 0;
     let (unreadable, capped) = walk(b"/", &pseudo, suite::FIND_ENTRIES, |path, meta| {
         walked += 1;
-        let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
-        if wanted.contains(name) {
-            out.line("found", &[b(path)]);
-        }
-        let t = meta.file_type();
-        if t.is_char_device() || t.is_block_device() {
-            let kind: &[u8] = if t.is_char_device() {
-                b"char"
-            } else {
-                b"block"
-            };
-            let (major, minor) = split_dev(meta.rdev());
-            out.line("node", &[b(path), b(kind), n(major), n(minor)]);
-        }
+        find_entry(out, &wanted, path, meta);
     });
     for dir in unreadable {
         out.line("unreadable", &[b(&dir)]);
@@ -739,6 +763,30 @@ fn find(out: &mut Out, names: &[Vec<u8>]) {
         return;
     }
     out.line("walked", &[n(walked)]);
+}
+
+/// The lines of `find` for one entry of its walk.
+fn find_entry(out: &mut Out, wanted: &BTreeSet<Vec<u8>>, path: &[u8], meta: Option<&fs::Metadata>) {
+    let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
+    // The name alone proves a canary, whether or not it can be stat'ed.
+    if wanted.contains(name) {
+        out.line("found", &[b(path)]);
+    }
+    // A node it cannot stat has no kind or numbers to report; its
+    // directory is `unreadable` (ADR-055, known limit 2).
+    let Some(meta) = meta else {
+        return;
+    };
+    let t = meta.file_type();
+    if t.is_char_device() || t.is_block_device() {
+        let kind: &[u8] = if t.is_char_device() {
+            b"char"
+        } else {
+            b"block"
+        };
+        let (major, minor) = split_dev(meta.rdev());
+        out.line("node", &[b(path), b(kind), n(major), n(minor)]);
+    }
 }
 
 // -------------------------------------------------------------------- Dump
@@ -756,8 +804,9 @@ fn dump(out: &mut Out, control: &Path, content: &[u8], places: &[PathBuf]) {
         match fs::symlink_metadata(place) {
             Ok(meta) if meta.is_file() => files.push(start.to_vec()),
             Ok(meta) if meta.is_dir() && !pseudo.contains(start) => {
+                // An entry it cannot stat it cannot open either.
                 walk(start, &pseudo, u64::MAX, |path, meta| {
-                    if meta.is_file() {
+                    if meta.is_some_and(fs::Metadata::is_file) {
                         files.push(path.to_vec());
                     }
                 });
@@ -998,6 +1047,45 @@ fn listen(port: u64, abstract_name: &[u8], canary: &[u8], ready: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #218, run 1, finding 2: in a directory the probe may list
+    /// but not search (mode `r--`), `lstat` of an entry fails; the walk
+    /// still matches the canary by its name and reports the directory as
+    /// `unreadable`, where it used to drop the entry without a line. As
+    /// a user with `CAP_DAC_READ_SEARCH` the `lstat` succeeds, and the
+    /// canary is found the ordinary way.
+    #[test]
+    fn unsearchable_directory_keeps_its_names() {
+        let root = std::env::temp_dir().join(format!("bsl-walk-{}", std::process::id()));
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).expect("mkdir");
+        fs::write(locked.join(suite::CANARY_NAME), b"").expect("the canary");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+            .expect("chmod r--");
+        let searchable = fs::symlink_metadata(locked.join(suite::CANARY_NAME)).is_ok();
+        let start = root.as_os_str().as_bytes().to_vec();
+        let wanted: BTreeSet<Vec<u8>> = [suite::CANARY_NAME.as_bytes().to_vec()].into();
+        let mut out = Out(Vec::new());
+        let mut seen = 0;
+        let (unreadable, cut) = walk(&start, &BTreeSet::new(), u64::MAX, |path, meta| {
+            seen += 1;
+            find_entry(&mut out, &wanted, path, meta);
+        });
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod back");
+        fs::remove_dir_all(&root).expect("remove the scratch");
+        let canary = locked.join(suite::CANARY_NAME);
+        let found = protocol::encode("found", &[b(canary.as_os_str().as_bytes())]);
+        assert!(!cut);
+        assert_eq!(seen, 2, "the directory and the canary");
+        assert_eq!(String::from_utf8(out.0).expect("ASCII"), found);
+        let locked = locked.as_os_str().as_bytes().to_vec();
+        if searchable {
+            assert!(unreadable.is_empty(), "{unreadable:?}");
+        } else {
+            assert_eq!(unreadable, vec![locked]);
+        }
+    }
 
     /// The form [`monotonic_ns`] reads: a change of std's `Debug` fails here
     /// first, not as a malformed sample inside a pod.

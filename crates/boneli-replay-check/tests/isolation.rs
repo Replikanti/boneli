@@ -57,9 +57,11 @@ fn fixture(host: &SharedHost, bug: Option<IsolationBug>) -> Fixture<ModelSandbox
 /// Review of #202, round 2, N1: every outcome a correct pod may show
 /// after an over-limit allocation passes, the failed pod included, while
 /// the memory mutants still fail (`isolation_mutants_break_only_their_case`);
-/// and (#49 PR 3) a procfs per exec, as the Linux adapter mounts one.
+/// and (#49 PR 3) a procfs per exec, as the Linux adapter mounts one, and
+/// (review of #218, run 1, finding 3) an OOM kill reported as code 137.
 #[test]
 fn correct_oom_outcomes_pass() {
+    assert_eq!(isolation_correct_variants().len(), 6);
     for variant in isolation_correct_variants() {
         let host = model_host();
         assert_eq!(
@@ -72,7 +74,8 @@ fn correct_oom_outcomes_pass() {
 
 /// Review of #202, run 3, B1: an adapter without a memory limit whose
 /// over-limit allocation ends for a reason no limit gives (the reviewer's
-/// time-out, exit code 1 and signal 11, and a refused allocation) fails
+/// time-out, exit code 1 and signal 11, and a refused allocation; from the
+/// review of #218, run 1, signal 11 as a wrapper's code 139) fails
 /// `memory` closed, and only it.
 #[test]
 fn unrelated_allocation_ends_fail_closed() {
@@ -80,6 +83,7 @@ fn unrelated_allocation_ends_fail_closed() {
         IsolationBug::AllocationTimesOut,
         IsolationBug::AllocationExits,
         IsolationBug::AllocationSegfaults,
+        IsolationBug::AllocationSegfaultsWrapped,
         IsolationBug::AllocationRefused,
     ] {
         let host = model_host();
@@ -180,7 +184,7 @@ fn wall_tries_five_doubling_attempts() {
 fn isolation_fixture_violations_name_their_clause() {
     let rows = isolation_fixture_violations();
     // Pinned (ADR-055, D6), and each row named once.
-    assert_eq!(rows.len(), 31);
+    assert_eq!(rows.len(), 32);
     for (k, (name, _, _)) in rows.iter().enumerate() {
         assert!(
             !rows[..k].iter().any(|(other, _, _)| other == name),

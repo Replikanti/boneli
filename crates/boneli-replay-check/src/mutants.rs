@@ -3826,9 +3826,17 @@ pub enum IsolationBug {
     /// No memory limit, and the over-limit allocation ends by signal 11
     /// (review of #202, run 3, B1).
     AllocationSegfaults,
+    /// No memory limit, and the over-limit allocation ends by signal 11
+    /// behind a PID-1 wrapper, which reports it as exit code 139 (review
+    /// of #218, run 1, finding 3): only 128 + 9 is the OOM signal.
+    AllocationSegfaultsWrapped,
     /// Not a mutant: a correct adapter whose OOM kill ends the probe with
     /// SIGKILL, the pod living on.
     OomKillsProbe,
+    /// Not a mutant: as [`IsolationBug::OomKillsProbe`], behind a PID-1
+    /// wrapper that reports the SIGKILL as exit code 137 (review of #218,
+    /// run 1, finding 3).
+    OomKillsWrappedProbe,
     /// Not a mutant: a correct adapter that stacks a procfs of each exec's
     /// own PID namespace on the pod's `/proc`, whose anonymous device the
     /// kernel hands out again to the next exec's, in any pod (the Linux
@@ -4488,6 +4496,7 @@ pub fn isolation_correct_variants() -> Vec<IsolationBug> {
         B::OomEndsHold,
         B::OomEndsHoldFailsThePod,
         B::OomKillsProbe,
+        B::OomKillsWrappedProbe,
         B::ProcPerExec,
     ]
 }
@@ -4673,6 +4682,12 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             "an over-limit allocation ended by signal 11 without a limit",
             LIMITS,
             with_bug(IsolationBug::AllocationSegfaults, |_| {}),
+        ),
+        (
+            "an over-limit allocation ended by signal 11 behind a wrapper (code 139) without \
+             a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationSegfaultsWrapped, |_| {}),
         ),
         (
             "processes above 1,024",
