@@ -1,0 +1,1440 @@
+//! [`ReplicaPods`]: the `Replica` port over the `ImageStore`, `Sandbox`
+//! and `DataSnapshot` ports (#13, part 3; ADR-058, D9), the way
+//! `boneli-data-postgres` is built over `Sandbox`.
+//!
+//! - **prepare** loads the configuration (every refusal before any pod),
+//!   pulls every image with the configuration's origin (an image an
+//!   operator exemption let in is refused), creates a `Prepare` pod of the
+//!   first container with the egress broker, lists the `discover`
+//!   directories the workspace carries, runs the steps through the shim
+//!   (`<shim> --forward egress=<port> -- <program>`, with the proxy
+//!   variables pointing at the shim's port; ADR-050), finds the `discover`
+//!   directories the steps created, seals them with the explicit paths and
+//!   destroys the pod. A configuration without egress takes no broker and
+//!   runs its steps without the shim.
+//! - **open** pulls every image again and requires the root filesystems
+//!   of `prepare`, creates an `Agent` or `Verify` pod of every container
+//!   with the sealed layer, starts the services and polls each health
+//!   command, runs the setup steps, builds the seed database with the data
+//!   steps, loads it as the snapshot through `DataSnapshot`, drops the
+//!   seed and applies ADR-048's sizing rule to the file system of the
+//!   server's data directory before any copy. Any failure destroys the
+//!   pod.
+//! - **run_data** and **test** make the run's copy on its first use, at most
+//!   `max_live_copies` of them. Before every suite command the report path
+//!   is removed, and after it the report is read with `cat` under
+//!   `[tests] report_bytes` (ADR-058, D7): a suite is never judged on a
+//!   report an earlier suite or run left.
+//! - **close** removes the copies and always destroys the pod.
+//!
+//! Everything read back from a pod (reports, discovery, sizes, command
+//! output in details) is hostile: bounded by the exec's output limit, read
+//! by the strict readers of [`crate::junit`] and [`crate::readback`], and
+//! escaped and cut in every detail.
+//!
+//! **What the first container must have**: `/bin/rm` and `/bin/cat` (the
+//! report path), and `/usr/bin/find` when the configuration discovers
+//! (ADR-058, D9). The database container must have the shell the data
+//! adapter is built with, and `psql` and `stat` on the data environment's
+//! `PATH`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use boneli_app::{
+    Broker, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExecResult,
+    ExitStatus, ImageRef, ImageStore, LayerRef, Limits, Phase, PreparedId, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail,
+    overlapping_paths,
+};
+use boneli_domain::RunId;
+
+use crate::config::{Arch, Argv, Config, Data, Environment, LoadPolicy, Step, Suite, load};
+use crate::readback;
+use crate::template::{Template, Values, escape_for_detail};
+use crate::verdict::{self, SuiteOutput};
+
+/// The broker the shim forwards the egress port to (ADR-050, D6): the
+/// composition root's egress proxy, started with [`Replica::egress`].
+pub const EGRESS_BROKER: &str = "egress";
+
+/// Removes the report path before a suite command (ADR-058, D7).
+pub const RM: &str = "/bin/rm";
+
+/// Reads the report back: the pod adapter cannot use `copy_out`, which
+/// reads only the workspace, and the report lies under `/tmp`.
+pub const CAT: &str = "/bin/cat";
+
+/// Finds the `discover` directories of a prepared workspace.
+pub const FIND: &str = "/usr/bin/find";
+
+/// The time between the starts of two health tries.
+pub const HEALTH_INTERVAL_MS: u64 = 500;
+
+/// The wall limit of one health try, or `health_ms` where that is shorter:
+/// `pg_isready` answers in milliseconds, and a try that hangs is a failed
+/// try, not the end of the wait (a hang bound, not a target).
+pub const HEALTH_TRY_WALL_MS: u64 = 10_000;
+
+/// The output limit of a health try and of the adapter's own small
+/// commands (`rm`, the size and free-space queries): each prints a line.
+pub const SMALL_OUTPUT_BYTES: u64 = 65_536;
+
+/// The wall limit of `rm` and `cat` on the report path: `cat` of the
+/// largest report the format allows, 256 MiB, takes about a second (a hang
+/// bound, not a target).
+pub const TOOL_WALL_MS: u64 = 120_000;
+
+/// The wall limit of the discovery: one `find` over the prepared
+/// workspace, whose node count the seal caps bound (ADR-057).
+pub const DISCOVER_WALL_MS: u64 = 600_000;
+
+/// The output limit of the discovery: 1,025 entries of a whole argument's
+/// 4,096 bytes plus `./` and the NUL, so that one entry past the bound of
+/// 1,024 still reaches the reader and is refused there by count.
+pub const DISCOVER_OUTPUT_BYTES: u64 = 1_025 * 4_099;
+
+/// How much of a command's output an error detail carries, from its end.
+pub const TAIL_BYTES: usize = 4_096;
+
+/// The script of the adapter's own SQL in the database container: psql
+/// with no start-up file, quiet, unaligned, stopping at the first error.
+/// `$1` is the database to connect to, `$2` the SQL.
+pub const PSQL_SCRIPT: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -d \"$1\" -c \"$2\"";
+
+/// The free space of the file system that holds `$1`, the server's data
+/// directory: blocks free to an unprivileged user and the block size.
+pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
+
+/// What the composition root builds the data adapter of one pod from.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DataPlan {
+    /// The container of the database server, `[data] container`.
+    pub container: ContainerName,
+    /// `[data] environment`, rendered with the seed database's URL. The
+    /// root adds the image's own (`PATH`).
+    pub environment: Vec<(String, String)>,
+    /// `[data] maintenance_database`.
+    pub maintenance_database: String,
+    /// The prefix of every database the data adapter makes: the adapter's
+    /// `data_prefix`; no seed database starts with it and `_`.
+    pub prefix: String,
+}
+
+impl fmt::Debug for DataPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.environment.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("DataPlan")
+            .field("container", &self.container)
+            .field("environment", &names)
+            .field("maintenance_database", &self.maintenance_database)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+/// The data adapter of one pod and how the replica runs its own commands
+/// on the same database: the same shell, environment and limits, so the
+/// two never disagree on how to reach the server.
+pub struct DataAdapter<D> {
+    /// The `DataSnapshot` adapter.
+    pub snapshots: D,
+    /// The absolute path of a POSIX shell in the database container.
+    pub shell: String,
+    /// The environment of every command in the database container.
+    pub environment: Vec<(String, String)>,
+    /// The limits of each of the replica's own database commands.
+    pub limits: Limits,
+}
+
+/// Builds a pod's data adapter from its plan.
+pub type DataFactory<D> = Box<dyn Fn(&DataPlan) -> Result<DataAdapter<D>, String>>;
+
+/// Everything the adapter is built from. No defaults: the composition root
+/// chooses them.
+pub struct Parts<I: ?Sized, S: ?Sized, D> {
+    /// The image store every image is pulled from.
+    pub images: Arc<I>,
+    /// The sandbox every pod runs in.
+    pub sandbox: Arc<S>,
+    /// Builds a pod's data adapter (the root builds `PostgresConfig` and
+    /// `PostgresData` there).
+    pub data: DataFactory<D>,
+    /// The prefix of every database the data adapters make,
+    /// `[a-z][a-z0-9_]{0,15}`.
+    pub data_prefix: String,
+    /// The shim inside the pod, `boneli_sandbox_linux::SHIM_PATH`: an
+    /// adapter cannot depend on another adapter.
+    pub shim_path: String,
+    /// The image platform, `linux/amd64` or `linux/arm64`; it picks the
+    /// exclusion arguments of a baseline (ADR-058, D5).
+    pub platform: String,
+    /// The user every process of every pod runs as: 0 or the image's user
+    /// (ADR-007, D1), one for the whole pod. PostgreSQL's `initdb` refuses
+    /// 0, so a replica with a database runs as the database image's user.
+    pub user: u32,
+    /// The loader's policy (ADR-058, D3).
+    pub policy: LoadPolicy,
+}
+
+/// Why [`Parts`] were refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartsProblem {
+    /// The data prefix is outside `[a-z][a-z0-9_]{0,15}`.
+    DataPrefix,
+    /// The shim path is not absolute or holds a NUL.
+    ShimPath,
+    /// The platform is neither `linux/amd64` nor `linux/arm64`.
+    Platform,
+    /// The user is 4,294,967,295, the "no change" value of `setresuid`.
+    User,
+}
+
+impl fmt::Display for PartsProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PartsProblem::DataPrefix => "the data prefix is outside [a-z][a-z0-9_]{0,15}",
+            PartsProblem::ShimPath => "the shim path is not absolute or holds a NUL",
+            PartsProblem::Platform => "the platform is neither linux/amd64 nor linux/arm64",
+            PartsProblem::User => "the user is 4294967295, which setresuid reads as no change",
+        })
+    }
+}
+
+impl std::error::Error for PartsProblem {}
+
+/// Time for the health wait, in milliseconds from an arbitrary start.
+pub(crate) trait Timer {
+    fn now_ms(&self) -> u64;
+    fn sleep_ms(&self, ms: u64);
+}
+
+struct RealTimer(Instant);
+
+impl Timer for RealTimer {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// A prepared repository.
+struct Prepared {
+    config: Config,
+    containers: Vec<ContainerSpec>,
+    layer: LayerRef,
+    /// Open pods that mount the layer.
+    open: u64,
+}
+
+/// A run's copy.
+struct RunCopy {
+    copy: DatabaseCopy,
+    url: String,
+}
+
+/// An open pod's data.
+struct PodData<D> {
+    adapter: DataAdapter<D>,
+    snapshot: SnapshotId,
+    url: Template,
+    max_live_copies: u64,
+    copies: BTreeMap<RunId, RunCopy>,
+}
+
+/// An open pod.
+struct Pod<D> {
+    prepared: String,
+    sandbox: SandboxId,
+    config: Config,
+    data: Option<PodData<D>>,
+}
+
+struct State<D> {
+    next: u64,
+    prepared: BTreeMap<String, Prepared>,
+    pods: BTreeMap<String, Arc<Mutex<Pod<D>>>>,
+}
+
+/// The `Replica` port on pods of the `Sandbox` port.
+pub struct ReplicaPods<I: ?Sized, S: ?Sized, D> {
+    images: Arc<I>,
+    sandbox: Arc<S>,
+    data: DataFactory<D>,
+    data_prefix: String,
+    shim_path: String,
+    platform: String,
+    arch: Arch,
+    user: u32,
+    policy: LoadPolicy,
+    timer: Box<dyn Timer>,
+    state: Mutex<State<D>>,
+}
+
+impl<I: ?Sized, S: ?Sized, D> fmt::Debug for ReplicaPods<I, S, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplicaPods")
+            .field("data_prefix", &self.data_prefix)
+            .field("shim_path", &self.shim_path)
+            .field("platform", &self.platform)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `[a-z][a-z0-9_]{0,15}`, the data adapter's prefix grammar (ADR-048).
+fn prefix_ok(prefix: &str) -> bool {
+    (1..=16).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .enumerate()
+            .all(|(k, b)| b.is_ascii_lowercase() || (k > 0 && (b.is_ascii_digit() || b == b'_')))
+}
+
+/// `[a-z_][a-z0-9_]{0,62}`: a database name that needs no quoting, as the
+/// loader's rule for `seed_database`.
+fn database_name_ok(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(k, b)| b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit()))
+}
+
+fn failed(detail: String) -> ReplicaError {
+    ReplicaError::Failed {
+        detail: cap_detail(detail),
+    }
+}
+
+/// How a command ended, with the end of its error output (or of its
+/// standard output, when it wrote no error) and what the sandbox refused
+/// it, escaped and cut.
+fn ended(result: &ExecResult) -> String {
+    let mut detail = format!("{:?}", result.status);
+    let (which, bytes) = if result.stderr.is_empty() {
+        ("stdout", &result.stdout)
+    } else {
+        ("stderr", &result.stderr)
+    };
+    if !bytes.is_empty() {
+        detail.push_str(&format!("; {which}: {}", readback::tail(bytes, TAIL_BYTES)));
+    }
+    let r = &result.refusals;
+    if !r.entries.is_empty() || !r.complete {
+        detail.push_str(&format!(
+            "; refused calls ({}):",
+            if r.complete { "complete" } else { "incomplete" }
+        ));
+        for e in r.entries.iter().take(16) {
+            detail.push_str(&format!(" {} {} x{};", e.row, e.syscall, e.count));
+        }
+    }
+    detail
+}
+
+fn render_all(templates: &[Template], values: &Values) -> Result<Vec<String>, ReplicaError> {
+    templates
+        .iter()
+        .map(|t| t.render(values))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| failed(format!("rendering a command: {e}")))
+}
+
+fn render_environment(
+    environment: &Environment,
+    values: &Values,
+) -> Result<Vec<(String, String)>, ReplicaError> {
+    environment
+        .0
+        .iter()
+        .map(|(k, v)| v.render(values).map(|v| (k.clone(), v)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| failed(format!("rendering an environment: {e}")))
+}
+
+/// The proxy variables of a prepare step (ADR-058, D4): every request to
+/// the shim's forwarder, loopback direct. No configuration can set them.
+fn proxy_environment(port: u16) -> Vec<(String, String)> {
+    let proxy = format!("http://127.0.0.1:{port}");
+    let loopback = String::from("127.0.0.1,localhost,::1");
+    vec![
+        (String::from("HTTPS_PROXY"), proxy.clone()),
+        (String::from("https_proxy"), proxy.clone()),
+        (String::from("HTTP_PROXY"), proxy.clone()),
+        (String::from("http_proxy"), proxy.clone()),
+        (String::from("YARN_HTTPS_PROXY"), proxy.clone()),
+        (String::from("YARN_HTTP_PROXY"), proxy),
+        (String::from("NO_PROXY"), loopback.clone()),
+        (String::from("no_proxy"), loopback),
+    ]
+}
+
+impl<I, S, D> ReplicaPods<I, S, D>
+where
+    I: ImageStore + ?Sized,
+    S: Sandbox + ?Sized,
+    D: DataSnapshot,
+{
+    /// An adapter from its parts, or why they are refused.
+    pub fn new(parts: Parts<I, S, D>) -> Result<ReplicaPods<I, S, D>, PartsProblem> {
+        if !prefix_ok(&parts.data_prefix) {
+            return Err(PartsProblem::DataPrefix);
+        }
+        if !parts.shim_path.starts_with('/') || parts.shim_path.contains('\0') {
+            return Err(PartsProblem::ShimPath);
+        }
+        let arch = match parts.platform.as_str() {
+            "linux/amd64" => Arch::Amd64,
+            "linux/arm64" | "linux/arm64/v8" => Arch::Arm64,
+            _ => return Err(PartsProblem::Platform),
+        };
+        if parts.user == u32::MAX {
+            return Err(PartsProblem::User);
+        }
+        Ok(ReplicaPods {
+            images: parts.images,
+            sandbox: parts.sandbox,
+            data: parts.data,
+            data_prefix: parts.data_prefix,
+            shim_path: parts.shim_path,
+            platform: parts.platform,
+            arch,
+            user: parts.user,
+            policy: parts.policy,
+            timer: Box::new(RealTimer(Instant::now())),
+            state: Mutex::new(State {
+                next: 1,
+                prepared: BTreeMap::new(),
+                pods: BTreeMap::new(),
+            }),
+        })
+    }
+
+    /// The sandbox port the pods run on (the composition root's checks).
+    pub fn sandbox_port(&self) -> &Arc<S> {
+        &self.sandbox
+    }
+
+    /// The image store (the composition root's checks).
+    pub fn image_store(&self) -> &Arc<I> {
+        &self.images
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timer(mut self, timer: Box<dyn Timer>) -> Self {
+        self.timer = timer;
+        self
+    }
+
+    /// The configuration under every rule of the format and this adapter's
+    /// own: no seed database starts with the data prefix and `_`, so the
+    /// seed is never taken for a database the data adapter made.
+    fn load(&self, config: &ReplicaConfig) -> Result<Config, ReplicaError> {
+        let loaded = load(config, &self.policy)?;
+        if let Some(data) = &loaded.data {
+            let reserved = format!("{}_", self.data_prefix);
+            if data.seed_database.starts_with(&reserved) {
+                return Err(ReplicaError::Config {
+                    detail: format!(
+                        "data.seed_database: {:?} starts with {reserved:?}, the prefix of the \
+                         databases the data adapter makes",
+                        escape_for_detail(&data.seed_database)
+                    ),
+                });
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State<D>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn issue(&self, kind: &str) -> String {
+        let mut state = self.state();
+        let n = state.next;
+        state.next = state.next.saturating_add(1);
+        format!("{kind}-{n}")
+    }
+
+    fn pod(&self, pod: &ReplicaPodId) -> Result<Arc<Mutex<Pod<D>>>, ReplicaError> {
+        self.state()
+            .pods
+            .get(pod.as_str())
+            .cloned()
+            .ok_or(ReplicaError::UnknownPod)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        container: &ContainerName,
+        program: &str,
+        args: Vec<String>,
+        environment: Vec<(String, String)>,
+        limits: Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let command = Command {
+            container: container.clone(),
+            program: String::from(program),
+            args,
+            environment,
+        };
+        self.sandbox.exec(id, &command, &limits)
+    }
+
+    /// Destroys a pod an operation failed in, and returns that failure,
+    /// with the destroy's own failure appended.
+    fn abandon(&self, id: &SandboxId, error: ReplicaError) -> ReplicaError {
+        match self.sandbox.destroy(id) {
+            Ok(()) => error,
+            Err(e) => failed(format!("{error}; destroying the pod failed too: {e}")),
+        }
+    }
+
+    // ---------------------------------------------------------------- prepare
+
+    /// Pulls every image of the configuration with its origin and this
+    /// adapter's platform, unchanged (ADR-032). An image an operator
+    /// exemption let in is refused: ADR-032 S5 wants the exemption on a
+    /// record, and the `Replica` port has nowhere to return it (ADR-058,
+    /// D9).
+    fn pull_all(&self, config: &Config) -> Result<Vec<ContainerSpec>, String> {
+        let mut containers = Vec::new();
+        for c in &config.containers {
+            let image = ImageRef {
+                name: c.image.clone(),
+                digest: c.digest.clone(),
+                platform: self.platform.clone(),
+                origin: config.origin,
+            };
+            let pulled = self.images.pull(&image).map_err(|e| {
+                format!(
+                    "pulling {}@{} for {}: {e}",
+                    c.image, c.digest, self.platform
+                )
+            })?;
+            if let Some(exemption) = pulled.exemption {
+                return Err(format!(
+                    "{}@{} was let in by the agent exemption {:?}, which must be recorded \
+                     (ADR-032 S5), and this adapter cannot carry the record yet",
+                    c.image,
+                    c.digest,
+                    escape_for_detail(&format!("{}/{}", exemption.registry, exemption.scope))
+                ));
+            }
+            containers.push(ContainerSpec {
+                name: c.name.clone(),
+                rootfs: pulled.rootfs,
+            });
+        }
+        Ok(containers)
+    }
+
+    /// The directories named `name` in the workspace, outermost only.
+    fn discover(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        name: &str,
+    ) -> Result<Vec<RelativePath>, String> {
+        let args = vec![
+            String::from("."),
+            String::from("-name"),
+            readback::find_pattern(name),
+            String::from("-prune"),
+            String::from("-type"),
+            String::from("d"),
+            String::from("-print0"),
+        ];
+        let limits = Limits {
+            wall_ms: DISCOVER_WALL_MS,
+            output_bytes: DISCOVER_OUTPUT_BYTES,
+        };
+        let first = &config.containers[0].name;
+        let out = self
+            .exec(id, first, FIND, args, Vec::new(), limits)
+            .map_err(|e| format!("discovering {:?}: {e}", escape_for_detail(name)))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(format!(
+                "discovering {:?}: {}",
+                escape_for_detail(name),
+                ended(&out)
+            ));
+        }
+        readback::discovered(&out.stdout, name)
+    }
+
+    /// One prepare step: under the shim with the proxy variables when the
+    /// pod has the egress broker, else as it is.
+    fn prepare_step(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        step: &Step,
+        broker: bool,
+    ) -> Result<ExecResult, String> {
+        let none = Values::default();
+        let args = render_all(&step.run.args, &none).map_err(|e| e.to_string())?;
+        let mut environment =
+            render_environment(&step.environment, &none).map_err(|e| e.to_string())?;
+        if !broker {
+            return self
+                .exec(
+                    id,
+                    &step.container,
+                    &step.run.program,
+                    args,
+                    environment,
+                    step.limits,
+                )
+                .map_err(|e| e.to_string());
+        }
+        let port = config.prepare.egress_port;
+        let mut shim = vec![
+            String::from("--forward"),
+            format!("{EGRESS_BROKER}={port}"),
+            String::from("--"),
+            step.run.program.clone(),
+        ];
+        shim.extend(args);
+        environment.extend(proxy_environment(port));
+        self.exec(
+            id,
+            &step.container,
+            &self.shim_path,
+            shim,
+            environment,
+            step.limits,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Runs the steps, discovers and seals; the pod is the caller's to
+    /// destroy.
+    fn prepare_in(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        broker: bool,
+    ) -> Result<LayerRef, ReplicaError> {
+        let prepare = |detail: String| ReplicaError::Prepare {
+            detail: cap_detail(detail),
+        };
+        // What the workspace carries before the steps stays workspace
+        // content: only directories the steps created are sealed (ADR-058,
+        // D9).
+        let carried = match &config.prepare.seal.discover {
+            Some(name) => self.discover(id, config, name).map_err(prepare)?,
+            None => Vec::new(),
+        };
+        for (k, step) in config.prepare.steps.iter().enumerate() {
+            let out = self
+                .prepare_step(id, config, step, broker)
+                .map_err(|e| prepare(format!("prepare.step[{k}]: {e}")))?;
+            if out.status != ExitStatus::Code(0) {
+                return Err(prepare(format!("prepare.step[{k}]: {}", ended(&out))));
+            }
+        }
+        let mut paths = config.prepare.seal.paths.clone();
+        if let Some(name) = &config.prepare.seal.discover {
+            let mut found = self.discover(id, config, name).map_err(prepare)?;
+            found.retain(|p| carried.binary_search(p).is_err());
+            paths.extend(found);
+        }
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return Err(prepare(String::from(
+                "nothing to seal: no path is configured and the discovery found none",
+            )));
+        }
+        if paths.len() > crate::config::MAX_SEAL_PATHS {
+            return Err(prepare(format!(
+                "{} paths to seal, at most {}",
+                paths.len(),
+                crate::config::MAX_SEAL_PATHS
+            )));
+        }
+        if let Some((a, b)) = overlapping_paths(&paths) {
+            return Err(prepare(format!(
+                "the seal paths {:?} and {:?} are equal or one lies beneath the other",
+                a.as_str(),
+                b.as_str()
+            )));
+        }
+        self.sandbox
+            .seal(id, &paths)
+            .map_err(|e| prepare(format!("sealing {} paths: {e}", paths.len())))
+    }
+
+    // ------------------------------------------------------------------- open
+
+    /// Starts the services and waits until each is healthy.
+    fn services(&self, id: &SandboxId, config: &Config) -> Result<(), ReplicaError> {
+        let none = Values::default();
+        for service in &config.services {
+            let command = Command {
+                container: service.container.clone(),
+                program: service.start.program.clone(),
+                args: render_all(&service.start.args, &none)?,
+                environment: render_environment(&service.environment, &none)?,
+            };
+            self.sandbox.start(id, &command).map_err(|e| {
+                failed(format!(
+                    "starting the service {:?}: {e}",
+                    escape_for_detail(&service.name)
+                ))
+            })?;
+        }
+        for service in &config.services {
+            self.health(id, service, &none)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a service's health command every [`HEALTH_INTERVAL_MS`] from the
+    /// start of the wait until one exits 0. A try is started while its
+    /// start lies at or before `health_ms` from the first; one that times
+    /// out or exits otherwise is a failed try. No try left is `Unhealthy`
+    /// with the count and the last try's end.
+    fn health(
+        &self,
+        id: &SandboxId,
+        service: &crate::config::Service,
+        none: &Values,
+    ) -> Result<(), ReplicaError> {
+        let args = render_all(&service.health.args, none)?;
+        let environment = render_environment(&service.environment, none)?;
+        let limits = Limits {
+            wall_ms: service.health_ms.clamp(1, HEALTH_TRY_WALL_MS),
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        let start = self.timer.now_ms();
+        let mut tries: u64 = 0;
+        loop {
+            let at = self.timer.now_ms();
+            tries += 1;
+            let out = self
+                .exec(
+                    id,
+                    &service.container,
+                    &service.health.program,
+                    args.clone(),
+                    environment.clone(),
+                    limits,
+                )
+                .map_err(|e| {
+                    failed(format!(
+                        "the health command of {:?}: {e}",
+                        escape_for_detail(&service.name)
+                    ))
+                })?;
+            if out.status == ExitStatus::Code(0) {
+                return Ok(());
+            }
+            // The next try starts an interval after this one started, or
+            // now if this one took longer.
+            let next = at
+                .saturating_add(HEALTH_INTERVAL_MS)
+                .max(self.timer.now_ms());
+            if next.saturating_sub(start) > service.health_ms {
+                return Err(ReplicaError::Unhealthy {
+                    service: service.name.clone(),
+                    detail: cap_detail(format!(
+                        "{tries} tries in {} ms, health_ms {}; the last: {}",
+                        self.timer.now_ms().saturating_sub(start),
+                        service.health_ms,
+                        ended(&out)
+                    )),
+                });
+            }
+            let now = self.timer.now_ms();
+            if next > now {
+                self.timer.sleep_ms(next - now);
+            }
+        }
+    }
+
+    /// Runs the setup steps in order; the first that fails ends it.
+    fn setup(&self, id: &SandboxId, config: &Config) -> Result<(), ReplicaError> {
+        let none = Values::default();
+        for (k, step) in config.setup.iter().enumerate() {
+            let out = self
+                .exec(
+                    id,
+                    &step.container,
+                    &step.run.program,
+                    render_all(&step.run.args, &none)?,
+                    render_environment(&step.environment, &none)?,
+                    step.limits,
+                )
+                .map_err(|e| ReplicaError::Setup {
+                    detail: cap_detail(format!("setup.step[{k}]: {e}")),
+                })?;
+            if out.status != ExitStatus::Code(0) {
+                return Err(ReplicaError::Setup {
+                    detail: cap_detail(format!("setup.step[{k}]: {}", ended(&out))),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// One of the replica's own commands in the database container.
+    fn data_command(
+        &self,
+        id: &SandboxId,
+        data: &Data,
+        adapter: &DataAdapter<D>,
+        what: &str,
+        args: Vec<String>,
+    ) -> Result<Vec<u8>, ReplicaError> {
+        let data_error = |detail: String| ReplicaError::Data {
+            detail: cap_detail(detail),
+        };
+        let limits = Limits {
+            wall_ms: adapter.limits.wall_ms,
+            output_bytes: adapter.limits.output_bytes.min(SMALL_OUTPUT_BYTES),
+        };
+        let out = self
+            .exec(
+                id,
+                &data.container,
+                &adapter.shell,
+                args,
+                adapter.environment.clone(),
+                limits,
+            )
+            .map_err(|e| data_error(format!("{what}: {e}")))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(data_error(format!("{what}: {}", ended(&out))));
+        }
+        Ok(out.stdout)
+    }
+
+    fn psql(
+        &self,
+        id: &SandboxId,
+        data: &Data,
+        adapter: &DataAdapter<D>,
+        what: &str,
+        sql: String,
+    ) -> Result<Vec<u8>, ReplicaError> {
+        let args = vec![
+            String::from("-c"),
+            String::from(PSQL_SCRIPT),
+            String::from("sh"),
+            data.maintenance_database.clone(),
+            sql,
+        ];
+        self.data_command(id, data, adapter, what, args)
+    }
+
+    /// Builds the seed database, loads it as the snapshot, drops it and
+    /// applies the sizing rule.
+    fn data(&self, id: &SandboxId, data: &Data) -> Result<PodData<D>, ReplicaError> {
+        let data_error = |detail: String| ReplicaError::Data {
+            detail: cap_detail(detail),
+        };
+        let seed = &data.seed_database;
+        let seed_url = data
+            .url
+            .render(&Values {
+                database: Some(seed.clone()),
+                ..Values::default()
+            })
+            .map_err(|e| failed(format!("rendering data.url: {e}")))?;
+        let seed_values = Values {
+            seed_url: Some(seed_url),
+            ..Values::default()
+        };
+        let plan = DataPlan {
+            container: data.container.clone(),
+            environment: render_environment(&data.environment, &seed_values)?,
+            maintenance_database: data.maintenance_database.clone(),
+            prefix: self.data_prefix.clone(),
+        };
+        let adapter =
+            (self.data)(&plan).map_err(|e| failed(format!("building the data adapter: {e}")))?;
+        // `seed` passed the loader's identifier rule, so the quotes are the
+        // only ones in the statement.
+        self.psql(
+            id,
+            data,
+            &adapter,
+            "creating the seed database",
+            format!("CREATE DATABASE \"{seed}\""),
+        )?;
+        for (k, step) in data.steps.iter().enumerate() {
+            let out = self
+                .exec(
+                    id,
+                    &step.container,
+                    &step.run.program,
+                    render_all(&step.run.args, &seed_values)?,
+                    render_environment(&step.environment, &seed_values)?,
+                    step.limits,
+                )
+                .map_err(|e| data_error(format!("data.step[{k}]: {e}")))?;
+            if out.status != ExitStatus::Code(0) {
+                return Err(data_error(format!("data.step[{k}]: {}", ended(&out))));
+            }
+        }
+        let snapshot = adapter
+            .snapshots
+            .load(id, &SnapshotSource::new(format!("database:{seed}")))
+            .map_err(|e| data_error(format!("loading the snapshot from {seed:?}: {e}")))?;
+        self.psql(
+            id,
+            data,
+            &adapter,
+            "dropping the seed database",
+            format!("DROP DATABASE \"{seed}\" WITH (FORCE)"),
+        )?;
+        // The sizing rule of ADR-048, before any copy.
+        let name = snapshot.as_str();
+        if !database_name_ok(name) {
+            return Err(data_error(format!(
+                "the snapshot {:?} is not a database name the sizing rule can read",
+                escape_for_detail(name)
+            )));
+        }
+        let sizes = self.psql(
+            id,
+            data,
+            &adapter,
+            "reading the snapshot's size, max_wal_size and data_directory",
+            format!(
+                "SELECT pg_database_size('{name}'), \
+                 pg_size_bytes(current_setting('max_wal_size')), \
+                 current_setting('data_directory')"
+            ),
+        )?;
+        let (size, wal, directory) = readback::database_size(&sizes).map_err(data_error)?;
+        // The copies and the WAL land in the data directory, which need
+        // not be on `/tmp`: its own file system is measured.
+        let at = escape_for_detail(&directory);
+        let stat = self.data_command(
+            id,
+            data,
+            &adapter,
+            &format!("reading the free space of the data directory {at:?}"),
+            vec![
+                String::from("-c"),
+                String::from(STAT_SCRIPT),
+                String::from("sh"),
+                directory.clone(),
+            ],
+        )?;
+        let free = readback::free_bytes(&stat).map_err(data_error)?;
+        readback::sizing(free, size, data.max_live_copies, wal)
+            .map_err(|e| data_error(format!("data directory {at:?}: {e}")))?;
+        Ok(PodData {
+            adapter,
+            snapshot,
+            url: data.url.clone(),
+            max_live_copies: data.max_live_copies,
+            copies: BTreeMap::new(),
+        })
+    }
+
+    /// Everything `open` does once the pod exists.
+    fn open_in(&self, id: &SandboxId, config: &Config) -> Result<Option<PodData<D>>, ReplicaError> {
+        self.services(id, config)?;
+        self.setup(id, config)?;
+        match &config.data {
+            Some(data) => self.data(id, data).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    // ------------------------------------------------------------------ tests
+
+    /// The run's copy, made on its first use.
+    fn copy_for(&self, pod: &mut Pod<D>, run: &RunId) -> Result<RunData, ReplicaError> {
+        let Some(data) = pod.data.as_mut() else {
+            return Ok(RunData { database_url: None });
+        };
+        if let Some(c) = data.copies.get(run) {
+            return Ok(RunData {
+                database_url: Some(c.url.clone()),
+            });
+        }
+        let live = u64::try_from(data.copies.len()).unwrap_or(u64::MAX);
+        if live >= data.max_live_copies {
+            return Err(ReplicaError::Data {
+                detail: format!(
+                    "the pod holds {live} live copies, max_live_copies {}: run {:?} gets none",
+                    data.max_live_copies,
+                    escape_for_detail(run.as_str())
+                ),
+            });
+        }
+        let copy = data
+            .adapter
+            .snapshots
+            .copy(&data.snapshot, run)
+            .map_err(|e| ReplicaError::Data {
+                detail: cap_detail(format!("copying the snapshot: {e}")),
+            })?;
+        if !database_name_ok(copy.as_str()) {
+            let detail = format!(
+                "the copy {:?} is not a database name a URL can carry",
+                escape_for_detail(copy.as_str())
+            );
+            let _ = data.adapter.snapshots.remove_copy(&copy);
+            return Err(ReplicaError::Data { detail });
+        }
+        let url = data
+            .url
+            .render(&Values {
+                database: Some(String::from(copy.as_str())),
+                ..Values::default()
+            })
+            .map_err(|e| failed(format!("rendering data.url: {e}")))?;
+        data.copies.insert(
+            run.clone(),
+            RunCopy {
+                copy,
+                url: url.clone(),
+            },
+        );
+        Ok(RunData {
+            database_url: Some(url),
+        })
+    }
+
+    /// Reads the report after a suite command: `Some` when `cat` read it
+    /// whole, `None` when there is none. A report past `report_bytes` fails
+    /// `cat`'s exec (ADR-042, D2), and under an exit status the verdict
+    /// judges that is `NoReport`; it is never cut.
+    fn read_report(
+        &self,
+        pod: &Pod<D>,
+        suite: &str,
+        status: ExitStatus,
+    ) -> Result<Option<Vec<u8>>, ReplicaError> {
+        let tests = &pod.config.tests;
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: tests.report_bytes,
+        };
+        let first = &pod.config.containers[0].name;
+        let judged =
+            status == ExitStatus::Code(0) || status == ExitStatus::Code(tests.failure_exit);
+        let args = vec![String::from("--"), tests.junit.clone()];
+        match self.exec(&pod.sandbox, first, CAT, args, Vec::new(), limits) {
+            Ok(out) if out.status == ExitStatus::Code(0) => {
+                if u64::try_from(out.stdout.len()).unwrap_or(u64::MAX) > tests.report_bytes {
+                    if judged {
+                        return Err(ReplicaError::NoReport {
+                            detail: format!(
+                                "suite {:?}: the report passed report_bytes {}",
+                                escape_for_detail(suite),
+                                tests.report_bytes
+                            ),
+                        });
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(out.stdout))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if judged => Err(ReplicaError::NoReport {
+                detail: cap_detail(format!(
+                    "suite {:?} exited with {status:?}: its report could not be read within \
+                     report_bytes {}: {e}",
+                    escape_for_detail(suite),
+                    tests.report_bytes
+                )),
+            }),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Runs one suite command: removes the report path, runs the command,
+    /// reads the report (ADR-058, D7).
+    fn run_suite(
+        &self,
+        pod: &Pod<D>,
+        suite: &Suite,
+        argv: &Argv,
+        values: &Values,
+    ) -> Result<SuiteOutput, ReplicaError> {
+        let tests = &pod.config.tests;
+        let first = &pod.config.containers[0].name;
+        let small = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        let rm = vec![String::from("-f"), String::from("--"), tests.junit.clone()];
+        let removed = self
+            .exec(&pod.sandbox, first, RM, rm, Vec::new(), small)
+            .map_err(|e| failed(format!("removing the report path {:?}: {e}", tests.junit)))?;
+        if removed.status != ExitStatus::Code(0) {
+            return Err(failed(format!(
+                "removing the report path {:?} before suite {:?}: {}",
+                tests.junit,
+                escape_for_detail(&suite.name),
+                ended(&removed)
+            )));
+        }
+        let out = self
+            .exec(
+                &pod.sandbox,
+                first,
+                &argv.program,
+                render_all(&argv.args, values)?,
+                render_environment(&suite.environment, values)?,
+                suite.limits,
+            )
+            .map_err(|e| {
+                failed(format!(
+                    "running suite {:?}: {e}",
+                    escape_for_detail(&suite.name)
+                ))
+            })?;
+        let report = self.read_report(pod, &suite.name, out.status)?;
+        Ok(SuiteOutput {
+            suite: suite.name.clone(),
+            status: out.status,
+            report,
+            refusals: out.refusals,
+        })
+    }
+
+    fn test_in(
+        &self,
+        pod: &mut Pod<D>,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        // Checked before the run's copy is made: a selection that cannot
+        // run takes no copy.
+        if let Selection::Single { file, name } = selection {
+            verdict::single_test(&pod.config.tests, file, name)?;
+        }
+        let database_url = self.copy_for(pod, run)?.database_url;
+        let tests = pod.config.tests.clone();
+        match selection {
+            Selection::Baseline => {
+                let mut outputs = Vec::new();
+                for suite in &tests.suites {
+                    let values = Values {
+                        junit: Some(tests.junit.clone()),
+                        database_url: database_url.clone(),
+                        ..Values::default()
+                    };
+                    let argv = suite.baseline_on(self.arch);
+                    outputs.push(self.run_suite(pod, suite, &argv, &values)?);
+                }
+                verdict::baseline(&tests, outputs)
+            }
+            Selection::Single { file, name } => {
+                let (suite, mut values) = verdict::single_test(&tests, file, name)?;
+                values.database_url = database_url;
+                let output = self.run_suite(pod, suite, &suite.single, &values)?;
+                verdict::single(&tests, file, name, output)
+            }
+        }
+    }
+
+    fn close_pod(&self, sandbox: &SandboxId, data: Option<PodData<D>>) -> Result<(), ReplicaError> {
+        let mut problems = Vec::new();
+        if let Some(data) = &data {
+            for (run, c) in &data.copies {
+                if let Err(e) = data.adapter.snapshots.remove_copy(&c.copy) {
+                    problems.push(format!(
+                        "removing the copy of run {:?}: {e}",
+                        escape_for_detail(run.as_str())
+                    ));
+                }
+            }
+        }
+        if let Err(e) = self.sandbox.destroy(sandbox) {
+            problems.push(format!("destroying the pod: {e}"));
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(failed(problems.join("; ")))
+        }
+    }
+}
+
+impl<I, S, D> Replica for ReplicaPods<I, S, D>
+where
+    I: ImageStore + ?Sized,
+    S: Sandbox + ?Sized,
+    D: DataSnapshot,
+{
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.load(config).map(|_| ())
+    }
+
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.load(config).map(|c| c.prepare.egress)
+    }
+
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> Result<PreparedId, ReplicaError> {
+        let loaded = self.load(config)?;
+        let wants = !loaded.prepare.egress.is_empty();
+        match (&egress, wants) {
+            (Some(_), false) => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "prepare.egress is empty, so the Prepare pod takes no broker",
+                    ),
+                });
+            }
+            (None, true) => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "prepare.egress names hosts, so the Prepare pod needs the egress broker",
+                    ),
+                });
+            }
+            (Some(b), true) if b.name.as_str() != EGRESS_BROKER => {
+                return Err(ReplicaError::Config {
+                    detail: format!(
+                        "the egress broker is named {:?}; the shim forwards to {EGRESS_BROKER:?}",
+                        b.name.as_str()
+                    ),
+                });
+            }
+            _ => {}
+        }
+        let containers = self
+            .pull_all(&loaded)
+            .map_err(|detail| ReplicaError::Prepare {
+                detail: cap_detail(detail),
+            })?;
+        let spec = SandboxSpec {
+            phase: Phase::Prepare,
+            containers: containers.iter().take(1).cloned().collect(),
+            workspace: workspace.clone(),
+            dependencies: Vec::new(),
+            brokers: egress.into_iter().collect(),
+            limits: loaded.prepare_limits,
+            user: self.user,
+        };
+        let broker = !spec.brokers.is_empty();
+        let id = self
+            .sandbox
+            .create(&spec)
+            .map_err(|e| ReplicaError::Prepare {
+                detail: cap_detail(format!("creating the Prepare pod: {e}")),
+            })?;
+        let layer = match self.prepare_in(&id, &loaded, broker) {
+            Ok(layer) => layer,
+            Err(e) => return Err(self.abandon(&id, e)),
+        };
+        if let Err(e) = self.sandbox.destroy(&id) {
+            let released = self.sandbox.release(&layer);
+            return Err(failed(format!(
+                "destroying the Prepare pod after the seal failed: {e}; releasing the layer: \
+                 {released:?}"
+            )));
+        }
+        let handle = self.issue("prepared");
+        self.state().prepared.insert(
+            handle.clone(),
+            Prepared {
+                config: loaded,
+                containers,
+                layer,
+                open: 0,
+            },
+        );
+        Ok(PreparedId::new(handle))
+    }
+
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        match phase {
+            Phase::Prepare => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "a Prepare pod comes from prepare, the one phase with the egress broker",
+                    ),
+                });
+            }
+            Phase::Verify if !brokers.is_empty() => {
+                return Err(ReplicaError::Config {
+                    detail: format!(
+                        "a Verify pod takes no broker, {} were given (ADR-042, D2)",
+                        brokers.len()
+                    ),
+                });
+            }
+            _ => {}
+        }
+        // The layer is counted as in use before the pod exists, so a
+        // release in between cannot take it.
+        let (config, containers, layer) = {
+            let mut state = self.state();
+            let p = state
+                .prepared
+                .get_mut(prepared.as_str())
+                .ok_or(ReplicaError::UnknownPrepared)?;
+            p.open += 1;
+            (p.config.clone(), p.containers.clone(), p.layer.clone())
+        };
+        let unuse = || {
+            if let Some(p) = self.state().prepared.get_mut(prepared.as_str()) {
+                p.open = p.open.saturating_sub(1);
+            }
+        };
+        // Nothing kept the images in the store since `prepare`, and the
+        // port offers no lease: they are pulled again (warm, no request
+        // for an operator's reference), and the store must give the same
+        // root filesystems (ADR-058, D9).
+        let pulled = match self.pull_all(&config) {
+            Ok(pulled) => pulled,
+            Err(detail) => {
+                unuse();
+                return Err(failed(format!("opening the pod: {detail}")));
+            }
+        };
+        if pulled != containers {
+            unuse();
+            let shown: Vec<&str> = pulled.iter().map(|c| c.rootfs.as_str()).collect();
+            let was: Vec<&str> = containers.iter().map(|c| c.rootfs.as_str()).collect();
+            return Err(failed(format!(
+                "the image store gave the root filesystems {:?}, not those of prepare {:?}",
+                escape_for_detail(&shown.join(" ")),
+                escape_for_detail(&was.join(" "))
+            )));
+        }
+        let spec = SandboxSpec {
+            phase,
+            containers,
+            workspace: workspace.clone(),
+            dependencies: vec![layer],
+            brokers,
+            limits: config.run_limits,
+            user: self.user,
+        };
+        let id = match self.sandbox.create(&spec) {
+            Ok(id) => id,
+            Err(e) => {
+                unuse();
+                return Err(failed(format!("creating the pod: {e}")));
+            }
+        };
+        let data = match self.open_in(&id, &config) {
+            Ok(data) => data,
+            Err(e) => {
+                unuse();
+                return Err(self.abandon(&id, e));
+            }
+        };
+        let handle = self.issue("pod");
+        self.state().pods.insert(
+            handle.clone(),
+            Arc::new(Mutex::new(Pod {
+                prepared: String::from(prepared.as_str()),
+                sandbox: id,
+                config,
+                data,
+            })),
+        );
+        Ok(ReplicaPodId::new(handle))
+    }
+
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        let pod = self.pod(pod)?;
+        let mut pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.copy_for(&mut pod, run)
+    }
+
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        let pod = self.pod(pod)?;
+        // One selection at a time per pod: every suite writes the same
+        // report path.
+        let mut pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.test_in(&mut pod, run, selection)
+    }
+
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        let pod = self.pod(pod)?;
+        let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(pod.sandbox.clone())
+    }
+
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        let entry = self
+            .state()
+            .pods
+            .remove(pod.as_str())
+            .ok_or(ReplicaError::UnknownPod)?;
+        // A test still running on the pod ends before it is closed.
+        let (prepared, sandbox, data) = {
+            let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                std::mem::take(&mut guard.prepared),
+                guard.sandbox.clone(),
+                guard.data.take(),
+            )
+        };
+        let result = self.close_pod(&sandbox, data);
+        if let Some(p) = self.state().prepared.get_mut(&prepared) {
+            p.open = p.open.saturating_sub(1);
+        }
+        result
+    }
+
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        // Taken out of the map while the sandbox releases it, so no `open`
+        // can mount it in between; put back if the release fails.
+        let entry = {
+            let mut state = self.state();
+            let p = state
+                .prepared
+                .get(prepared.as_str())
+                .ok_or(ReplicaError::UnknownPrepared)?;
+            if p.open > 0 {
+                return Err(failed(format!(
+                    "the prepared layer is in use by {} open pods",
+                    p.open
+                )));
+            }
+            state
+                .prepared
+                .remove(prepared.as_str())
+                .ok_or(ReplicaError::UnknownPrepared)?
+        };
+        match self.sandbox.release(&entry.layer) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.state()
+                    .prepared
+                    .insert(String::from(prepared.as_str()), entry);
+                Err(failed(format!("releasing the layer: {e}")))
+            }
+        }
+    }
+}

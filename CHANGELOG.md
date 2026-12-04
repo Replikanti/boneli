@@ -1543,6 +1543,39 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Tests` built without the loader; a single test only with exactly the
   selected cases, all passed. The pod adapter
   follows in part 3.
+- The pod adapter of `boneli-replica-toml` (part 3 of #13, ADR-058 D9,
+  still proposed): `ReplicaPods` implements `Replica` over `ImageStore`,
+  `Sandbox` and `DataSnapshot`. Prepare pulls every image with the
+  configuration's origin and refuses one an operator exemption let in
+  (ADR-032 S5 wants it recorded; carrying it through the port is left to
+  #14), runs the steps in a `Prepare` pod of the first container through
+  the shim's forward to the `egress` broker with the runner's proxy
+  variables, finds the `discover` directories the steps created (a
+  listing before the first step leaves out those the workspace carried;
+  at most 1,024) and seals them with the explicit paths. Open pulls every
+  image again and requires the root filesystems of prepare (nothing keeps
+  them in the store in between), makes an `Agent` or a broker-less
+  `Verify` pod with the sealed layer, starts the services
+  and polls each health command every 500 ms up to its `health_ms`, runs
+  the setup steps, builds the seed database with the data steps, loads it
+  as the snapshot, drops the seed and applies ADR-048's sizing rule
+  (free bytes of the file system of the server's `data_directory` at
+  least max copies × snapshot size + `max_wal_size`) before any copy;
+  any failure destroys
+  the pod. Every suite command runs after `rm -f` of the report path, and
+  the report is read with `cat` under `report_bytes`. Close removes the
+  copies and always destroys the pod. Node's built-in `junit` reporter
+  writes `classname="test"` and no `file` (measured in a pod, Node
+  22.23.5): `junit::case_file` gives such cases no file, and a single test
+  takes them as the selected file's only when that file has no glob
+  character, since Node reads file arguments as globs. The adapter passes
+  the 17 clauses of `contract::replica` on fake pods. `boneli-acceptance`
+  runs a fixture project (`fixtures/replica-node`: Node's test runner, one
+  npm package through the real `boneli-egress`, PostgreSQL, a seed step)
+  end to end in real pods (`replica::node_fixture_end_to_end`, in the
+  `oci-acceptance` workflow, which now also runs on PRs that touch
+  `crates/boneli-replica-toml/**` and builds the egress proxy for it,
+  `BONELI_EGRESS_BINARY`).
 
 ### Changed
 

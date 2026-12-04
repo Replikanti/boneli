@@ -68,7 +68,16 @@ name: oci-acceptance
 # of node:22 into a store of their own (index and manifest), 23 Docker Hub
 # requests per architecture per run in all. `binary_layer_prepare_cost`
 # runs with them and prints what sealing a binary of the real size costs.
-# Not a required check. `pull_request` runs it for three paths only. This
+# And of ADR-058 (#13, part 3): the pod adapter of boneli-replica-toml on
+# the fixture project `crates/boneli-acceptance/fixtures/replica-node`
+# (`replica::node_fixture_end_to_end`): prepare with `npm ci` of one
+# package through the real boneli-egress and the static shim, an offline
+# Verify pod with PostgreSQL, a copy per run and Node's junit reporter.
+# One more pull of node:22 and postgres:17 into a store of its own (index
+# and manifest of each), 27 Docker Hub requests per architecture per run in
+# all, and three `npm ci` runs against registry.npmjs.org, the one host
+# the egress lets through. It needs the egress binary, built below.
+# Not a required check. `pull_request` runs it for four paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
 # before merge. And `crates/boneli-data-postgres/**` (ADR-048, D8): the
@@ -77,6 +86,8 @@ name: oci-acceptance
 # Docker Hub, GHCR or TUF outage holds such a PR until a re-run is green.
 # The same holds for `crates/boneli-agent-claude-code/**` (ADR-053, D6):
 # its pod tests run the adapter through the real sandbox and shim.
+# And for `crates/boneli-replica-toml/**` (ADR-058, D9): the pod adapter's
+# real pods run only here.
 # Every other code path runs only weekly, so such an outage cannot block
 # it; a change elsewhere that breaks the data tests shows up at the next
 # weekly run.
@@ -90,6 +101,7 @@ on:
       - .github/workflows/oci-acceptance.yml
       - crates/boneli-data-postgres/**
       - crates/boneli-agent-claude-code/**
+      - crates/boneli-replica-toml/**
 
 concurrency:
   group: oci-acceptance-${{ github.ref }}
@@ -136,6 +148,10 @@ jobs:
       # needs none: it runs inside the sandboxes.
       - name: Static shim
         run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+      # The egress proxy of the replica test's prepare pod (ADR-006): it
+      # runs on the host, so the native build.
+      - name: Egress proxy
+        run: cargo build --release --locked -p boneli-egress
       # The same host preparation as the sandbox job of ci.yml: the
       # host-setup block from CLAUDE.md, extracted between its markers.
       - name: Prepare the runner host
@@ -166,13 +182,16 @@ jobs:
       # source forms and sessions on PostgreSQL in such pods; the load,
       # copy and remove timings are printed. ADR-053 (#12): the agent
       # adapter's pod tests on the static shim; the refusals of the fake
-      # claude and the prepare cost are printed. Also when a pull above
-      # failed.
-      - name: Run node:22 and postgres:17 as one pod, the data and the agent tests
+      # claude and the prepare cost are printed. ADR-058 (#13): the replica
+      # pod adapter on the fixture project; the wall time of every step, the
+      # egress records and the Node version are printed. Also when a pull
+      # above failed.
+      - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times

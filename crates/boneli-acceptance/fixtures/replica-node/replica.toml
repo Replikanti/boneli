@@ -1,0 +1,97 @@
+# The replica of the dependency-free fixture project (#13, part 3): Node's
+# own test runner with its junit reporter, one PostgreSQL service, a seed
+# step and one npm package fetched through the egress proxy. The test
+# `replica::node_fixture_end_to_end` pins the image digests below to the
+# ones the other pod tests pull.
+format = 1
+name = "replica-node-fixture"
+
+[[container]]
+name = "app"
+image = "library/node"
+digest = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb"
+
+[[container]]
+name = "db"
+image = "library/postgres"
+digest = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac"
+
+# 64 MiB + 2 x (768 + 64) MiB = 1,728 MiB of pod memory fits 2,048 MiB.
+[limits.prepare]
+memory_bytes = 2147483648
+processes = 256
+cpu_millis = 2000
+workspace_bytes = 67108864
+workspace_inodes = 10000
+tmp_bytes = 805306368
+shm_bytes = 67108864
+
+[limits.run]
+memory_bytes = 2147483648
+processes = 256
+cpu_millis = 2000
+workspace_bytes = 67108864
+workspace_inodes = 10000
+tmp_bytes = 805306368
+shm_bytes = 67108864
+
+[[service]]
+name = "postgres"
+container = "db"
+start = ["/bin/sh", "-c", "/usr/lib/postgresql/17/bin/initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && exec /usr/lib/postgresql/17/bin/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB >/tmp/postgres.log 2>&1"]
+health = ["/usr/lib/postgresql/17/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+health_ms = 120000
+environment = { PGDATA = "/tmp/pgdata" }
+
+[prepare]
+egress = ["registry.npmjs.org:443"]
+egress_port = 61000
+
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", "/tmp/npm-cache"]
+wall_ms = 600000
+output_bytes = 1048576
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NPM_CONFIG_UPDATE_NOTIFIER = "false" }
+
+[prepare.seal]
+paths = []
+discover = "node_modules"
+
+# The sealed package, offline in the run pod.
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "-e", "process.exit(require('ms')('2m') === 120000 ? 0 : 1)"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[data]
+container = "db"
+environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
+maintenance_database = "postgres"
+seed_database = "fixture_seed"
+url = "postgresql://postgres@127.0.0.1:5432/{database}"
+max_live_copies = 2
+
+[[data.step]]
+container = "db"
+run = ["/usr/lib/postgresql/17/bin/psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "{seed_url}", "-c", "CREATE TABLE fixture_rows (v text); INSERT INTO fixture_rows VALUES ('seeded')"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 1048576
+failure_exit = 1
+
+[[tests.suite]]
+name = "node"
+suffixes = [".test.js"]
+baseline = ["/usr/local/bin/node", "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "test/*.test.js"]
+single = ["/usr/local/bin/node", "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "--test-name-pattern", "{test_name_pattern}", "{test_file}"]
+wall_ms = 300000
+output_bytes = 1048576
+min_passed = 5
+environment = { DATABASE_URL = "{database_url}", PATH = "/usr/local/bin:/usr/bin:/bin" }
