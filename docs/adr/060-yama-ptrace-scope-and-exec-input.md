@@ -337,8 +337,8 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
    Scope 2 would close it. Part 3 of #12 gets a probe in its live run with
    the real pinned binary on a leg at scope 1: an attach to claude's pid
    from a command it runs, and from a process that double-forked away from
-   its tree, must both fail with EPERM (operator decision 2, the comment on
-   #12 that this PR posts).
+   its tree, must both fail with EPERM (operator decision 2:
+   https://github.com/Replikanti/boneli/issues/12#issuecomment-7396481257).
 6. **Its own descendants,** by design: a debugger in the workload.
 7. **A file bound over the sysctl path** by the host's administrator is not
    detected; a bind of `/dev/null` there, as container runtimes mask
