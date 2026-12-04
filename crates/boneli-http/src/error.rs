@@ -43,7 +43,23 @@ pub enum Error {
     Status(u16),
 }
 
+/// The detail of the `Error::Malformed` that `Connection::request` returns
+/// when the stream shows input or its end before a request (ADR-003, item
+/// 12). It is returned before anything is written; see
+/// [`Error::is_early_input`].
+pub const EARLY_INPUT: &str = "bytes or the end of the stream arrived before the request";
+
 impl Error {
+    /// Whether this is the error `Connection::request` returns when bytes
+    /// or the end of the stream arrived before the request. Nothing of the
+    /// request was written when it is returned, so the peer never saw it,
+    /// and a caller may make the same request again on a new connection.
+    /// Every other error, the other `Malformed` ones included, may come
+    /// after the request was written.
+    pub fn is_early_input(&self) -> bool {
+        matches!(self, Error::Malformed(detail) if *detail == EARLY_INPUT)
+    }
+
     /// The status the server answers with when its own reading of a request
     /// (head or body) fails with this error, or `None` when it closes
     /// without an answer. A handler's own errors are not mapped this way:
