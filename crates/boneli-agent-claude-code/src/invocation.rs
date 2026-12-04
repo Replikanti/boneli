@@ -2299,6 +2299,10 @@ pub(crate) mod tests {
             "\nunset {TOKEN_VARIABLE}\n. {WORKLOAD_ENV_PATH} || exit 125\n"
         )));
         assert!(WORKLOAD_ENV_PATH.starts_with("/tmp/boneli/"));
+        // ADR-053 D5 states the inlined text's length: the header, the
+        // unset line and the source line, 98 characters trimmed.
+        assert_eq!(ENV_INDIRECTION.lines().count(), 3);
+        assert_eq!(ENV_INDIRECTION.trim().len(), 98);
     }
 
     #[test]

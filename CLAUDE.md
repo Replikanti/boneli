@@ -479,7 +479,9 @@ broker socket, with a synthetic token, and each test prints every
 request it saw. They show the read-only configuration of ADR-053 D5
 (the layer refuses every write from an exec and a service, a whole
 scripted session runs on it, planted instruction sources take no
-effect, messages sent to its cross-session socket reach no request);
+effect, a file the session wrote or edited and that changed on disk
+reaches the model only as claude's file-change note, messages sent to
+its cross-session socket reach no request);
 `--skip real_claude` leaves them out of a run without the binary. It
 needs the network and a
 prepared host, as the host tests above, and runs in the `oci-acceptance`

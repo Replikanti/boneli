@@ -243,44 +243,62 @@ pub(crate) mod tests {
         assert!(printed.contains("0.0.0-test") && printed.contains(&hex(&pin.sha256)));
     }
 
+    /// The release's `manifest.json` as published, byte for byte, and its
+    /// detached signature next to it
+    /// (`tests/data/claude-code-2.1.332-manifest.json.sig`): the signature
+    /// is checked by hand with `gpg` at the PR that sets a pin (ADR-053,
+    /// D5), not here; this test ties the pins to the signed bytes.
+    const MANIFEST: &[u8] = include_bytes!("../tests/data/claude-code-2.1.332-manifest.json");
+
     #[test]
     fn release_pins_are_the_manifest_entries() {
-        // The manifest's linux entries, as published for 2.1.332.
-        let entries = [
-            (
-                "linux-x64",
-                402_325_736,
-                "a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
-            ),
-            (
-                "linux-arm64",
-                385_475_840,
-                "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0",
-            ),
-            (
-                "linux-x64-musl",
-                386_855_640,
-                "81f466623d672aed9504ad29b8bb2f240b24f3cc05c255054649250720a1900f",
-            ),
-            (
-                "linux-arm64-musl",
-                373_170_864,
-                "122dd3751257a9e769d8c08b19d16e45f3e86c43a09e18d7182fc01c81143246",
-            ),
-        ];
-        assert_eq!(PINS.len(), entries.len());
-        for (pin, (platform, size, digest)) in PINS.iter().zip(entries) {
-            assert_eq!(pin.version, "2.1.332");
-            assert_eq!(pin.platform, platform);
-            assert_eq!(pin.size, size);
-            assert_eq!(hex(&pin.sha256), digest);
-            assert_eq!(Pin::for_platform(platform), Some(*pin));
+        // The checked-in manifest is the one whose SHA-256 is recorded.
+        assert_eq!(hex(&sha256(MANIFEST)), MANIFEST_SHA256);
+        let manifest = boneli_json::parse(
+            MANIFEST,
+            &boneli_json::Limits::new(4_096, 8, 1_024).expect("limits"),
+        )
+        .expect("the manifest is JSON");
+        assert_eq!(
+            manifest.get("version").and_then(|v| v.as_str()),
+            Some(VERSION)
+        );
+        let platforms = manifest
+            .get("platforms")
+            .and_then(|p| p.as_object())
+            .expect("platforms");
+        // Every linux entry of the manifest is a pin, in the manifest's
+        // terms: the binary's name, its size and its SHA-256.
+        let linux: Vec<&str> = platforms
+            .keys()
+            .filter(|k| k.starts_with("linux-"))
+            .collect();
+        assert_eq!(linux.len(), PINS.len(), "{linux:?}");
+        for pin in &PINS {
+            assert_eq!(pin.version, VERSION);
+            let entry = platforms.get(pin.platform).expect("the pin's platform");
+            assert_eq!(entry.get("binary").and_then(|v| v.as_str()), Some("claude"));
+            assert_eq!(
+                entry
+                    .get("size")
+                    .and_then(|v| v.as_number())
+                    .and_then(|n| n.as_u64()),
+                Some(pin.size),
+                "{}",
+                pin.platform
+            );
+            assert_eq!(
+                entry.get("checksum").and_then(|v| v.as_str()),
+                Some(hex(&pin.sha256).as_str()),
+                "{}",
+                pin.platform
+            );
+            assert_eq!(Pin::for_platform(pin.platform), Some(*pin));
         }
         assert_eq!(Pin::for_platform("darwin-arm64"), None);
         assert_eq!(
             LINUX_X64.url(),
             "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude"
         );
-        assert_eq!(MANIFEST_SHA256.len(), 64);
     }
 }

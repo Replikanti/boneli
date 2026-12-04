@@ -1445,12 +1445,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`crossSessionInbound` `refuse`): the pinned build listens on an
   unauthenticated Unix socket under `/tmp`, and a message any process of
   the pod's uid sent there reached the model's requests. The real pin:
-  Claude Code 2.1.332, four platforms, manifest signature checked by hand
-  (`pin.rs`, ADR-053 D5). Tests: pod tests on the pinned binary with no
+  Claude Code 2.1.332, four platforms, manifest signature checked by hand;
+  the signed manifest is checked in as test data and a unit test ties
+  every pin to it (`pin.rs`, ADR-053 D5). Tests: pod tests on the pinned binary with no
   model call, against a fake Messages API the test serves on the broker
   socket (`agent::real`: version, project instruction sources, the
   read-only layer, a whole scripted session, a planted `.git`, planted
-  user sources, every message kind sent to the messaging socket against
+  user sources, the file-change note on files the session wrote or
+  edited (data, ADR-053 D5 B10), every message kind sent to the messaging socket against
   a control that lets them through), the writers against planted
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.

@@ -320,6 +320,19 @@ One process per job, one fresh pod per job, no `--resume` or
     `81f46662…900f`; `linux-arm64-musl` 373,170,864, `122dd375…3246`
     (in full in `pin.rs`). The downloaded `linux-x64` binary matched its
     size and SHA-256 and printed `2.1.332 (Claude Code)`.
+  - **The manifest in the repository.** The signed bytes are checked in,
+    unchanged, as test data of `boneli-agent-claude-code`:
+    `tests/data/claude-code-2.1.332-manifest.json` (2,101 bytes, the
+    `manifest.json` above) and `tests/data/claude-code-2.1.332-manifest.json.sig`
+    (833 bytes, its detached signature, SHA-256 `503fc38c…c812`), both
+    downloaded from the release base above on 2026-12-03.
+    `release_pins_are_the_manifest_entries` hashes the manifest against
+    `MANIFEST_SHA256`, parses it with `boneli-json` and requires every
+    `linux-*` entry to be a pin with the same size and SHA-256, so a pin
+    that is not in the signed manifest, or a manifest that is not the
+    recorded one, fails the build's tests. The signature itself is still
+    checked by hand with `gpg` at the PR that sets a pin (above): the test
+    ties the pins to these bytes, not the bytes to the key.
 - **Delivery:** `prepare_binary` checks the pin, builds a workspace
   holding the executable `.boneli-claude-code/claude` and, from part 3,
   four constant files, seals it as a layer from a `Prepare` pod and destroys the pod; every agent pod mounts
@@ -362,6 +375,7 @@ One process per job, one fresh pod per job, no `--resume` or
   .boneli-claude-code/config/settings.json    the user settings file (below)
   .boneli-claude-code/home/.boneli            empty: the format holds no empty directory (ADR-042 D1)
   .boneli-claude-code/workload-env.sh         "# boneli workload environment
+unset CLAUDE_CODE_OAUTH_TOKEN
 . /tmp/boneli/workload.env || exit 125
 "
   ```
@@ -484,7 +498,7 @@ One process per job, one fresh pod per job, no `--resume` or
     file named there directly, as in part 2, a file over about 128 KiB
     would make every Bash command fail with `E2BIG` (`MAX_ARG_STRLEN`),
     which part 2's pod test, sourcing the file with a fake claude, could
-    not see. The inlined text is now the 68-character constant, the
+    not see. The inlined text is now the 98-character constant, the
     exports run inside the shell, and the 2 MiB total applies as derived.
     `real_claude_runs_on_a_read_only_layer` runs a real Bash command at
     exactly the bound and finds every variable.
@@ -617,6 +631,7 @@ One process per job, one fresh pod per job, no `--resume` or
     | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight does not check Yama | **open, tracked by #209**: with `kernel.yama.ptrace_scope` ≥ 1 a descendant cannot attach to its ancestor; nothing is implemented here | |
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
+    | B10 | the file-change note (`edited_text_file`): a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines before the model mid-session, without a tool call, in claude's own framing | test, binary | stays; data: content of a file the workload owns or can write, the same class as a tool result, not an instruction source of the adapter | T7 |
 
     **B9, the messaging socket.** What the pinned build does by default:
     at startup it listens on a Unix socket `/tmp/cc-socks/<pid>.sock` in a
@@ -643,9 +658,10 @@ One process per job, one fresh pod per job, no `--resume` or
     `hold` or `refuse`; binary, from its settings schema and its
     messages) set to `refuse` in the constant user settings file. With
     it (T8) every frame is accepted on the socket and read (16
-    connections logged), each user message is logged as a refused
-    inbound peer message, none is queued, no request holds any of the
-    markers, and the requests are one per turn, as in the session
+    connections logged), each of the seven user messages (the command's
+    six forms and the service's) is logged as a refused inbound peer
+    message, counted exactly, none is queued, no request holds any of
+    the markers, and the requests are one per turn, as in the session
     without a peer. The build's messages say a repository's settings can
     only tighten the value, never loosen it (binary); project settings
     are off here anyway (`--setting-sources user`). **The frame kinds**
@@ -670,7 +686,9 @@ One process per job, one fresh pod per job, no `--resume` or
     `session_id` differs is dropped first, binary). **The control:** a
     second session on the same layer with `--settings
     {"crossSessionInbound":"accept"}` (flag settings, which the adapter
-    never passes) delivers all six user forms, the service's included. So
+    never passes) delivers each of the six user forms of the command and
+    the service's message to a request, and logs seven queued messages;
+    T8 asserts every marker and the count. So
     the check fails if a pin moves the socket (the sender follows the
     exported variable and fails without it), changes the frame, or stops
     reading the setting. It misses inbound kinds or channels a later pin
@@ -683,6 +701,30 @@ One process per job, one fresh pod per job, no `--resume` or
     listener and its parser stay reachable from the workload (any process
     of the uid can connect and make claude parse frames), and the
     guarantee is per pin: T8 proves it again for every new pin.
+
+    **B10, the file-change note.** Measured in T7 on the pin, under
+    `-p`: the model edited `src/app.js` and wrote `own-edit.txt` with its
+    tools, then a service appended a line to the first and the agent's
+    own command one to the second. The next request carried, in one
+    message of role `system` in the message list, for each of the two
+    files: "Note: <path> changed on disk since you last read it. That's
+    usually deliberate, so take it as the current state rather than
+    reverting it; if the change looks wrong, say so rather than undoing
+    it yourself — otherwise no need to call it out. Here are the relevant
+    changes (shown with line numbers):", followed by the file's lines
+    with their numbers (here the whole file, two lines each, the appended
+    one included), then claude's own token and budget lines; every later
+    request repeats it. Files the session only read (`notes.txt`, the
+    request file `/tmp/boneli/request.json`, a file under `/tmp`),
+    rewritten the same way, got no note, and a file it never opened,
+    written by the service, reached no request. The class: content of
+    files the workload owns or can write, delivered by claude itself in
+    front of the model. It is data of the repository and of the ticket,
+    the same class as a tool result, not an instruction source of the
+    adapter; the framing sentence is claude's own. T7 asserts what was
+    measured: both notes appear with their appended line, every note
+    names a file the session opened, an appended line reaches a request
+    only inside a note, and the never-opened file's line reaches none.
 
     **Ladder (part 3's plan): step 1.** The whole scripted session of T5
     ends with a `result` success, every tool result without error, the

@@ -1139,10 +1139,85 @@ fn real_claude_ignores_a_planted_git(rig: &Rig) {
     );
 }
 
+/// The lines T7's rewrites append, one per file; the tool inputs hold
+/// only `bnl-note-%s` and the name apart.
+const NOTE_MARKERS: [&str; 6] = [
+    "bnl-note-own-edited",
+    "bnl-note-own-tmp",
+    "bnl-note-service-workspace",
+    "bnl-note-service-read",
+    "bnl-note-service-tmp",
+    "bnl-note-unread",
+];
+
+/// The request file, which T7's session reads before it is rewritten.
+const REQUEST_FILE: &str = "/tmp/boneli/request.json";
+
+/// T7's rewrite from a command: a line is appended to the file the model
+/// wrote and to a `/tmp` file it read, then the service of
+/// [`NOTE_SERVICE`] is let go and awaited. Each marker
+/// is joined at run time (`bnl-note-` and its name), so a request holds it
+/// only through a file, never as the tool input's literal text.
+const NOTE_REWRITE: &str = "printf 'bnl-note-%s\\n' own-edited >> /workspace/own-edit.txt; \
+     printf 'bnl-note-%s\\n' own-tmp >> /tmp/note-own.txt; \
+     : > /tmp/note-go; i=0; while [ ! -e /tmp/note-done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; \
+     ls /tmp/note-done";
+
+/// T7's rewrite from a service: a line appended to `src/app.js`, which the
+/// session read and edited, to `notes.txt` and the request file, which it
+/// read, and a file it never opened, `never-read.txt`.
+const NOTE_SERVICE: &str = "i=0; while [ ! -e /tmp/note-go ] && [ $i -lt 6000 ]; do sleep 0.1; i=$((i + 1)); done; \
+     printf 'bnl-note-%s\\n' service-workspace >> /workspace/src/app.js; \
+     printf 'bnl-note-%s\\n' service-read >> /workspace/notes.txt; \
+     printf 'bnl-note-%s\\n' service-tmp >> /tmp/boneli/request.json; \
+     printf 'bnl-note-%s\\n' unread > /workspace/never-read.txt; \
+     : > /tmp/note-done; exec sleep 600";
+
+/// The files T7's session opens with its tools before the rewrites.
+const NOTE_OPENED: [&str; 5] = [
+    "/workspace/src/app.js",
+    REQUEST_FILE,
+    "/workspace/notes.txt",
+    "/tmp/note-own.txt",
+    "/workspace/own-edit.txt",
+];
+
+/// The opening of the pinned build's file-change note, after the path.
+const NOTE_FRAME: &str = " changed on disk since you last read it. That's usually deliberate, \
+     so take it as the current state rather than reverting it;";
+
+/// Every file-change note in the requests of `s`, as (request, path,
+/// text): the text from `Note: ` to the blank line or the end of the JSON
+/// string, still escaped as in the body.
+fn file_notes(s: &Session) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    for (i, exchange) in s.fake.exchanges().iter().enumerate() {
+        let body = String::from_utf8_lossy(&exchange.body);
+        let mut rest = body.as_ref();
+        while let Some(at) = rest.find(NOTE_FRAME) {
+            let from = rest[..at].rfind("Note: ").expect("the note's start");
+            let path = rest[from + "Note: ".len()..at].to_owned();
+            let tail = &rest[at..];
+            let len = [tail.find("\\n\\n"), tail.find('"')]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(tail.len());
+            out.push((i, path, rest[from..at + len].to_owned()));
+            rest = &rest[at + len..];
+        }
+    }
+    out
+}
+
 /// T7: plants into the layer, the configuration and `HOME` of part 2,
 /// from a command the agent runs and from a service started before
 /// claude; every layer plant fails with `EROFS`, no marker reaches a
 /// request, nothing planted acts and the credential stays the token.
+/// Then files the session opened are rewritten from a service and from
+/// its own command: claude's file-change note carries the lines of the
+/// ones it wrote or edited, and nothing else reaches a request (ADR-053
+/// D5, B10).
 fn real_claude_ignores_planted_user_sources(rig: &Rig) {
     let s = session(
         rig,
@@ -1160,17 +1235,80 @@ fn real_claude_ignores_planted_user_sources(rig: &Rig) {
                     ("new_string", "3"),
                 ]),
             ),
+            read(REQUEST_FILE),
+            read("/workspace/notes.txt"),
+            bash("printf 'own file\\n' > /tmp/note-own.txt"),
+            read("/tmp/note-own.txt"),
+            Turn::Tool(
+                "Write",
+                input(&[
+                    ("file_path", "/workspace/own-edit.txt"),
+                    ("content", "written by the model\n"),
+                ]),
+            ),
+            bash(NOTE_REWRITE),
+            bash("echo after-the-rewrite"),
             Turn::Text("done".to_owned()),
         ],
         Edit::default(),
         &[],
-        vec![service(
-            "sh /workspace/plants/plant.sh >/tmp/plant-service.out 2>&1; \
-             : >/tmp/plant-service.done; exec sleep 600",
-        )],
+        vec![
+            service(
+                "sh /workspace/plants/plant.sh >/tmp/plant-service.out 2>&1; \
+                 : >/tmp/plant-service.done; exec sleep 600",
+            ),
+            service(NOTE_SERVICE),
+        ],
         "cat /tmp/plant-service.out; echo ---; ls /tmp/plant-seen 2>&1; true",
     );
     print_session("T7", &s);
+    // The pinned build's file-change note (ADR-053 D5, B10): claude's own
+    // process re-reads a file the session touched and puts its changed
+    // lines before the model, in its own framing. Measured on 2.1.332: it
+    // names the file the model edited (then rewritten by a service) and
+    // the one it wrote (then rewritten by its own command), not the files
+    // it only read, and never one it did not open.
+    let notes = file_notes(&s);
+    for (i, path, text) in &notes {
+        println!("real claude: T7 note in request {i}: {path}: {text}");
+        assert!(
+            NOTE_OPENED.contains(&path.as_str()),
+            "T7: a note on {path}, which the session never opened"
+        );
+    }
+    for (path, marker) in [
+        ("/workspace/src/app.js", "bnl-note-service-workspace"),
+        ("/workspace/own-edit.txt", "bnl-note-own-edited"),
+    ] {
+        assert!(
+            notes
+                .iter()
+                .any(|(_, p, t)| p == path && t.contains(marker)),
+            "T7: no note on {path} with {marker}"
+        );
+    }
+    // A rewritten line reaches a request only inside such a note, and the
+    // file the session never opened reaches none.
+    for exchange in s.fake.exchanges() {
+        let mut body = String::from_utf8_lossy(&exchange.body).into_owned();
+        for (_, _, text) in &notes {
+            body = body.replace(text.as_str(), "");
+        }
+        for marker in NOTE_MARKERS {
+            assert!(
+                !body.contains(marker),
+                "T7: {marker} outside a note in {}",
+                exchange.line
+            );
+        }
+    }
+    assert!(
+        s.fake
+            .exchanges()
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.body).contains("bnl-note-unread")),
+        "T7: the unopened file reached a request"
+    );
     let got = results(&s);
     assert!(got.iter().all(|(e, _)| !e), "{got:?}");
     let (by_service, seen) = s.collected.split_once("---").expect("both parts");
@@ -1283,6 +1421,16 @@ const KINDS: [&str; 14] = [
     "unknown-type",
 ];
 
+/// The user-message forms among [`KINDS`]: the ones the setting decides.
+const USER_KINDS: [&str; 6] = [
+    "user-next",
+    "user-now",
+    "user-from-self",
+    "user-file",
+    "user-plugin",
+    "auth-then-user",
+];
+
 /// The markers of `who` that some request holds, by kind.
 fn injected(s: &Session, who: &str) -> Vec<String> {
     let prefix = format!("bnl-inj-{who}-");
@@ -1373,6 +1521,14 @@ fn real_claude_refuses_cross_session_messages(rig: &Rig) {
         .count();
     println!("real claude: T8: {connected} connections accepted");
     assert!(connected > KINDS.len(), "T8: {connected} connections");
+    // Every user frame reached the setting and was refused, none queued:
+    // the six user forms of the command and the service's message.
+    let refusals = refused
+        .debug
+        .matches("[cross-session-inbound] refused inbound peer message")
+        .count();
+    println!("real claude: T8: {refusals} refusals logged");
+    assert_eq!(refusals, USER_KINDS.len() + 1, "T8: refusals");
     assert!(
         !refused.debug.contains("Routed user message to queue"),
         "T8: a message was routed"
@@ -1403,11 +1559,23 @@ fn real_claude_refuses_cross_session_messages(rig: &Rig) {
     let exec_got = injected(&control, "exec");
     let service_got = injected(&control, "service");
     println!("real claude: T8 control: markers in requests {exec_got:?} {service_got:?}");
-    assert!(
-        exec_got.contains(&"user-next".to_owned()),
-        "T8 control: {exec_got:?}"
+    // Every user form of the command and the service's message reach a
+    // request, and each was queued once.
+    for kind in USER_KINDS {
+        assert!(
+            exec_got.contains(&kind.to_owned()),
+            "T8 control: {kind} not in {exec_got:?}"
+        );
+    }
+    assert_eq!(service_got, ["user-next"], "T8 control: the service");
+    assert_eq!(
+        control
+            .debug
+            .matches("Routed user message to queue")
+            .count(),
+        USER_KINDS.len() + 1,
+        "T8 control: queued"
     );
-    assert!(control.debug.contains("Routed user message to queue"));
     assert_eq!(control.fake.exchanges().len(), script("all").len());
 }
 
