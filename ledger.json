@@ -2508,17 +2508,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 221,
+   "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
+   "epic": null,
+   "order": 98,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-04T08:13:06+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T18:06:28+00:00",
-   "issue": 204,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-03T18:06:28+00:00",
    "issue": 205,
@@ -2910,6 +2926,14 @@
    "to": "implementing",
    "by": "7fb4df5a",
    "note": null
+  },
+  {
+   "at": "2026-12-04T08:13:06+00:00",
+   "issue": 221,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -2940,10 +2964,11 @@
   210,
   216,
   217,
-  220
+  220,
+  221
  ],
  "xopen": [],
- "updated_at": "2026-12-04T08:07:21+00:00",
+ "updated_at": "2026-12-04T08:13:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
