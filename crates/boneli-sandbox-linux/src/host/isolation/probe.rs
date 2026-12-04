@@ -32,6 +32,9 @@ const O_NOCTTY: i32 = 0o400;
 /// The argument [`super::LAUNCH`] adds: the descriptor that holds the
 /// standard output the adapter handed the exec.
 pub(super) const STDOUT_ARG: &str = "boneli-probe-stdout=";
+/// The argument [`super::LAUNCH`] adds: the digits of 0 and 2 where the
+/// exec had them closed, before Rust's std opened the null device there.
+pub(super) const CLOSED_ARG: &str = "boneli-probe-closed=";
 
 /// `setsid` by number, for perl's `syscall`: perl loads no module here.
 #[cfg(target_arch = "x86_64")]
@@ -87,8 +90,15 @@ pub(in crate::host) fn main() {
         .iter()
         .find_map(|a| a.strip_prefix(STDOUT_ARG)?.parse().ok())
         .expect("the descriptor of the exec's standard output, from the launcher");
+    let closed: Vec<u64> = args
+        .iter()
+        .find_map(|a| a.strip_prefix(CLOSED_ARG))
+        .expect("the closed descriptors, from the launcher")
+        .bytes()
+        .map(|d| u64::from(d - b'0'))
+        .collect();
     // What it held when it started, before it opens anything.
-    let fds = descriptors(stdout_fd);
+    let fds = descriptors(stdout_fd, &closed);
     let at = args
         .iter()
         .position(|a| a == protocol::MARKER)
@@ -440,9 +450,11 @@ fn os(path: &[u8]) -> &Path {
 
 /// The descriptors this process holds: number, kind, device numbers.
 /// The descriptors the adapter handed the exec: every one this process
-/// holds, the exec's standard output at `stdout_fd` reported as 1, and its
-/// own 1, the launcher's null device, left out.
-fn descriptors(stdout_fd: u64) -> Vec<(u64, &'static str, (u64, u64))> {
+/// holds, the exec's standard output at `stdout_fd` reported as 1, its own
+/// 1, the launcher's null device, left out, and the numbers in `closed`,
+/// which the exec had closed and std filled with the null device, reported
+/// `closed` (a closed 1 never gets here, [`super::LAUNCH`] refuses it).
+fn descriptors(stdout_fd: u64, closed: &[u64]) -> Vec<(u64, &'static str, (u64, u64))> {
     // The directory's own descriptor is closed by the time each number is
     // looked at, so its link no longer resolves.
     let numbers: Vec<u64> = fs::read_dir("/proc/self/fd")
@@ -452,7 +464,7 @@ fn descriptors(stdout_fd: u64) -> Vec<(u64, &'static str, (u64, u64))> {
         .collect();
     let mut fds = Vec::new();
     for number in numbers {
-        if number == 1 {
+        if number == 1 || closed.contains(&number) {
             continue;
         }
         let link = format!("/proc/self/fd/{number}");
@@ -474,6 +486,11 @@ fn descriptors(stdout_fd: u64) -> Vec<(u64, &'static str, (u64, u64))> {
         };
         let number = if number == stdout_fd { 1 } else { number };
         fds.push((number, kind, rdev));
+    }
+    for n in 0..3 {
+        if !fds.iter().any(|(number, _, _)| *number == n) {
+            fds.push((n, suite::CLOSED_DESCRIPTOR, (0, 0)));
+        }
     }
     fds.sort_unstable();
     fds
@@ -1054,6 +1071,20 @@ mod tests {
     /// `unreadable`, where it used to drop the entry without a line. As
     /// a user with `CAP_DAC_READ_SEARCH` the `lstat` succeeds, and the
     /// canary is found the ordinary way.
+    /// Review of #218, run 2: a descriptor the launcher named closed is
+    /// reported closed, whatever std opened there, the copy of standard
+    /// output is reported as 1, and a 0, 1 or 2 not held is closed.
+    #[test]
+    fn named_descriptors_are_reported_closed() {
+        let fds = descriptors(2, &[0]);
+        assert_eq!(fds[0], (0, suite::CLOSED_DESCRIPTOR, (0, 0)));
+        assert_eq!(fds[1].0, 1);
+        // The test's own 2 became the copy, so no 2 is left.
+        assert_eq!(fds[2], (2, suite::CLOSED_DESCRIPTOR, (0, 0)));
+        let open = descriptors(2, &[]);
+        assert_ne!(open[0].1, suite::CLOSED_DESCRIPTOR);
+    }
+
     #[test]
     fn unsearchable_directory_keeps_its_names() {
         let root = std::env::temp_dir().join(format!("bsl-walk-{}", std::process::id()));

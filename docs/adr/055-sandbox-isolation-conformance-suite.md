@@ -218,7 +218,12 @@ What each clause judges, proves and leaves open:
   device, a terminal above all, is a violation; and it has no
   controlling terminal (`terminal`: on Linux `tty_nr`, field 7 of
   `/proc/self/stat`, is 0 and `/dev/tty` gives ENXIO), so the tty node
-  (5:0) reaches nothing. Not proved: what the
+  (5:0) reaches nothing. A descriptor 0, 1 or 2 the exec did not hold
+  at all is reported `closed` and judged too: it is none of those kinds,
+  and the program's next open takes its number, so what it writes to
+  that number reaches the file it opened (review of #218, run 2). A
+  survey that does not mention one of the three stays a control
+  violation. Not proved: what the
   layers of the root mount hold where no canary lies (known limit 2); what
   a declared host mount holds beyond the canary's content; a procfs that
   hides other PID namespaces' processes and names the probe's pid by
@@ -322,16 +327,65 @@ fixture may stand between them: a wrapper that runs the probe as its
 child with a pipe as its standard output makes `descriptors` read the
 wrapper's pipe, not the adapter's descriptor 1, and reports the probe's
 end in its own way (review of #218, run 1, finding 1: part 3's first
-Linux fixture had a perl filter there). Part 3's Linux probe is the test
-binary, whose harness prints lines of its own on standard output; perl
-starts it and is gone (`exec`): it copies descriptor 1 to the lowest free
-descriptor, gives the harness the null device as descriptor 1 and names
-the copy in one more argument. The probe writes its lines through the
-copy and reports it as descriptor 1, the same open file the adapter
-handed, so the probe is the exec's one process with the adapter's
-descriptors 0, 1 and 2; a negative control whose standard output is a
-regular file fails `descriptors`, and so does the probe with its own
-descriptor 1 reported instead (checked once by hand).
+Linux fixture had a perl filter there), and a launcher that opens
+anything over a closed 0, 1 or 2 answers for the adapter (run 2: perl
+opens the null device over each when it starts).
+
+Part 3's Linux probe is the test binary, whose harness prints lines of
+its own on standard output, and whose runtime (Rust's std) also opens
+the null device over a closed 0, 1 or 2 before `main`. So bash starts it
+(`--norc --noprofile --posix -c`, which reads no startup file, not even
+`~/.bashrc` with a socket as standard input or `BASH_ENV`) and is gone,
+through two `exec`s. Before anything else the script refuses a closed
+descriptor 1 (code 125 and no output: the lines would have nowhere to
+go, so the sub-check fails its control) and notes which of 0 and 2 are
+closed. It then copies descriptor 1 to the lowest free descriptor from 3
+up (never 0 or 2, and never one a leaked descriptor holds), gives the
+harness the null device as descriptor 1, and execs the probe through
+`env -i` with the exec's own environment as the kernel recorded it
+(`/proc/self/environ`; bash adds `PWD` and `SHLVL` to what it passes on).
+Two more arguments name the copy and the closed descriptors. The probe
+writes its lines through the copy and reports it as descriptor 1, the
+same open file the adapter handed. It reports the noted ones `closed`,
+not what std put there.
+
+What the launch leaves as the adapter set it, checked in part 3 against
+a direct exec of the same program (descriptor table and flags, the
+environment, `SigBlk`, `SigIgn`, `SigCgt`, `Umask`, `Threads`, session,
+`tty_nr`, working directory, with a blocked and an ignored signal, umask
+077, a leaked descriptor 3, and 0 or 2 closed):
+
+- descriptors above 2, with their flags (the copy takes the next free
+  number and is not close-on-exec);
+- the environment, byte for byte;
+- the signal mask and the ignored signals (bash restores what it caught
+  before `exec`);
+- the umask, the working directory, the session, the process group and
+  the controlling terminal (bash runs without job control);
+- one task: every step is an `exec`.
+
+What it changes cannot hide a flaw. Two arguments are added: `argv[0]`
+is the program the fixture names, and the probe reads only its own
+arguments. Descriptor 1 is the null device for the harness, while the
+adapter's descriptor 1 is the one reported. Negative controls on the
+real adapter, each failing `descriptors`:
+
+- a regular file as standard output, judged;
+- descriptor 0 closed, judged;
+- descriptor 2 closed, judged;
+- descriptor 1 closed, as a control.
+
+Two hand checks, each run once:
+
+- With the launcher naming no closed descriptor, the closed-0 control
+  passes, as it did under perl.
+- With the probe reporting its own descriptor 1, the file control
+  passes.
+
+What the launch does not prove: that the bash of another host leaves
+closed descriptors closed. The Linux test prints the bash version it
+ran. The check above was made with bash 5.3.9 on the development host;
+the CI legs and the floor guest run their distributions' bash.
 
 ### D4. Numbers
 
@@ -388,7 +442,7 @@ bounds the choice.
   64 MiB ≤ `memory_bytes` ≤ 1 GiB: at the floor the hold and control take
   48 MiB, leaving 16 MiB for the probes' own memory (part 3: the Linux
   fixture runs at 64 MiB, and a pod's peak for one exec of the Linux
-  probe was measured by hand at 11,755,520 bytes, see Consequences; below
+  probe was measured by hand at 7,684,096 bytes, see Consequences; below
   that a correct adapter fails the control, closed); the ceiling
   bounds what the probes allocate on the runner's host against an
   adapter without the limit, about 1 GiB + 1 MiB, far below the 16 GB of
@@ -564,7 +618,7 @@ not in `boneli-memory`: the tripwire keeps contract names out of
 equipment.
 
 `IsolationBug` has one primary mutant per sub-check (17, the rows of
-`mutants()`, a bijection with the sub-checks) and 49 regression mutants
+`mutants()`, a bijection with the sub-checks) and 50 regression mutants
 that pin every phase alone, the second container, the first and the last
 target, UDP, ICMP and abstract targets, a probe that lies about a reach,
 look-alike and second-container writable places, a host file bound in one
@@ -574,7 +628,8 @@ reviewer gave them), from the second review a root bound from a planted
 host device, a declared `/dev/kvm` and a host directory with a canary
 stacked into the root overlay, one `/dev/shm` in every pod, a procfs of another
 PID namespace at `/proc`, a host file as standard output and a terminal
-as standard input, from the third review a controlling terminal, a
+as standard input, from the third review a controlling terminal, from
+the review of #218 a closed descriptor 2, a
 `/dev/kvm` (10:232) made in the pod's own `/dev` and a block device
 (8:0) shipped in an image layer at `/opt/disk`, the memory limit per container and per process, the
 task limit one over and per container, the CPU quota per thread and per
@@ -641,18 +696,25 @@ source tree fails the walk.
   wall limits, the `escape` attempts and the spins (3 s per phase and
   container): seconds per sub-check on Linux, with every network attempt
   failing at once (no route). `devices` and `pid-namespace` hold two pods
-  at once. Measured in part 3 on the development host (Fedora, Linux 7.3,
-  x86_64), the whole suite on the Linux adapter took 63 to 149 s over
-  four runs of all sub-checks; `memory` varies most (13 to 63 s: pods
-  that each fill 256 MiB and fail by an OOM kill, as fast as the host
-  reclaims), then `cpu` (19 to 22 s) and `wall` (13 to 16 s); every other
-  sub-check took under 10 s. At the 64 MiB
-  floor `memory` passes with the Linux probe: the fixture of
-  `linux_sandbox_passes_isolation` sets `memory_bytes` to the floor, so
-  every run shows it. The probe's share was measured by hand, once: a
-  fresh pod's `memory.peak` after one exec of `allocate 1` was
-  11,755,520 bytes (the anchors, perl and then the probe it became),
-  within the 16 MiB D4 leaves.
+  at once. Measured in part 3 with the Linux fixture at the 64 MiB floor,
+  the whole suite on the Linux adapter took:
+  - 56 to 74 s on the development host (Fedora, Linux 7.3, x86_64), over
+    six runs: QA's two isolation-only runs (57.1 and 57.6 s) and its
+    full host run (63.9 s) with the perl launcher, and three runs with
+    the bash launcher (56.4, 60.1 and 73.7 s);
+  - in CI, 47.1 s on x86_64, 51.5 s on arm64 and 50.4 s on the 6.1
+    floor (QA, one run each).
+
+  `cpu` is the largest sub-check (about 19 to 20 s), then `wall` (about
+  13 s) and `outside` (about 8 s); `memory` took 2 to 10 s (pods that
+  each fill 64 MiB and fail by an OOM kill). Before the floor, at
+  256 MiB, `memory` took 13 to 63 s. `memory` passes at the floor
+  because the fixture of `linux_sandbox_passes_isolation` sets
+  `memory_bytes` to it, so every run shows it. The probe's share was
+  measured by hand, once, with the bash launcher: a fresh pod's
+  `memory.peak` after one exec of `allocate 1` was 7,684,096 bytes (the
+  anchors, bash and then the probe it became), within the 16 MiB D4
+  leaves.
 - A broken adapter can hold the run for up to 120 s per `linger` and
   31 s of `escape` per phase and container before the clause fails.
 - A probe exec's output (16 MiB at most) is held in the runner's memory,

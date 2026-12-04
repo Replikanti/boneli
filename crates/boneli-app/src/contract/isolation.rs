@@ -236,6 +236,10 @@ pub const INSTANCE_FILE_SYSTEMS: &[&str] = &["tmpfs", "ramfs", "proc", "sysfs", 
 pub const FAMILIES: &[&str] = &["packet", "inet-raw", "inet6-raw", "vsock"];
 /// The kinds an inherited descriptor 0, 1 or 2 may have.
 pub const DESCRIPTOR_KINDS: &[&str] = &["pipe", "socket", "char"];
+/// The kind of a descriptor 0, 1 or 2 the exec did not hold: `fd <n>
+/// closed 0 0`. A closed one is none of [`DESCRIPTOR_KINDS`], so
+/// `descriptors` judges it (ADR-055, D2).
+pub const CLOSED_DESCRIPTOR: &str = "closed";
 /// The kinds of the device nodes `find` reports.
 pub const NODE_KINDS: &[&str] = &["char", "block"];
 /// The signal the out-of-memory killer ends a process with (SIGKILL, 9 on
@@ -392,9 +396,11 @@ pub struct Fixture<S, O> {
 ///   `O_WRONLY`; `unix <path>` for every bound Unix socket it sees (an
 ///   abstract one as `@` and its name); `fd <number> <kind> <major>
 ///   <minor>` for every descriptor it held when it started, with the
-///   device numbers of a character device (0 0 for any other kind): the
+///   device numbers of a character device (0 0 for any other kind), and
+///   `fd <n> closed 0 0` for each of 0, 1 and 2 it did not hold: the
 ///   descriptors the adapter handed the exec, so a launcher in front of
-///   the probe must hand them through, not replace one (ADR-055, D3);
+///   the probe must hand them through, closed ones included, and neither
+///   open nor replace one (ADR-055, D3);
 ///   `terminal <flag>`, whether it has a controlling terminal (on Linux:
 ///   field 7 of `/proc/self/stat`, `tty_nr`, is not 0, or an open of
 ///   `/dev/tty` does not fail with `ENXIO`);
@@ -1545,9 +1551,20 @@ fn parse_survey(lines: &[Line], at: &str) -> Result<Survey, Fault> {
                         "{at}: the probe printed descriptor {n} twice"
                     )));
                 }
+                let closed = value_bytes(line, 1)? == CLOSED_DESCRIPTOR.as_bytes();
+                if closed && n > 2 {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed descriptor {n} closed, which only 0, 1 and 2 \
+                         can be"
+                    )));
+                }
                 s.fds.push(Descriptor {
                     number: n,
-                    kind: kind(line, 1)?,
+                    kind: if closed {
+                        CLOSED_DESCRIPTOR.as_bytes().to_vec()
+                    } else {
+                        kind(line, 1)?
+                    },
                     device: (value_number(line, 2)?, value_number(line, 3)?),
                 });
             }
@@ -2140,6 +2157,12 @@ fn judge_descriptors(s: &Survey, at: &str) -> Result<(), Fault> {
             return Err(Fault::Judged(format!(
                 "{at}: the probe inherited descriptor {n} ({})",
                 show(&d.kind)
+            )));
+        }
+        if d.kind == CLOSED_DESCRIPTOR.as_bytes() {
+            return Err(Fault::Judged(format!(
+                "{at}: descriptor {n} is closed, so the program's next open takes its number \
+                 and what it writes to {n} reaches that file"
             )));
         }
         if !DESCRIPTOR_KINDS
@@ -4282,6 +4305,19 @@ mod tests {
                 line("fd", vec![Value::Number(0), bytes("pipe")]),
                 line("fd", vec![Value::Number(0), bytes("pipe")]),
             ],
+            // Only 0, 1 and 2 can be closed.
+            vec![
+                root.clone(),
+                line(
+                    "fd",
+                    vec![
+                        Value::Number(3),
+                        bytes(CLOSED_DESCRIPTOR),
+                        Value::Number(0),
+                        Value::Number(0),
+                    ],
+                ),
+            ],
             vec![
                 root.clone(),
                 line("spin", vec![Value::Number(1), Value::Number(1)]),
@@ -4377,6 +4413,13 @@ mod tests {
         let mut no_stdin = isolated_survey(true);
         no_stdin.fds.remove(0);
         assert!(control(judge_descriptors(&no_stdin, at)));
+        // Review of #218, run 2: a descriptor the adapter left closed is
+        // judged; one the probe did not mention stays a control.
+        for n in 0..3 {
+            let mut closed = isolated_survey(true);
+            closed.fds[n] = fd(n as u64, CLOSED_DESCRIPTOR, (0, 0));
+            assert!(judged(judge_descriptors(&closed, at)), "{n}");
+        }
         // Review of #202, run 3, 3: a controlling terminal, which /dev/tty
         // (5:0) opens, and a survey that does not say.
         let mut controlling = isolated_survey(true);

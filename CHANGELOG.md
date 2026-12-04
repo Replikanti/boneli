@@ -1423,17 +1423,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `contract/`.
 - Part 3 of #49 (ADR-055 accepted): `boneli-sandbox-linux` passes the
   isolation suite in its host tests (`host::isolation`), with a real
-  probe (the test binary in a small image of the probe, perl and their
-  libraries, started by perl, which hands it the exec's standard output
-  and is gone), a real witness (TCP listeners on
+  probe (the test binary in a small image of the probe, perl, bash, env
+  and their libraries, started by bash, which hands it the exec's
+  standard output, leaves a closed 0 or 2 closed and names it, refuses a
+  closed 1, and is gone; not perl, which opens the null device over a
+  closed 0, 1 or 2), a real witness (TCP listeners on
   every host address, a UDP echo, an abstract socket, a broker socket,
   canaries next to the adapter's root, the shim and the broker socket)
   and runner secrets in the environment and next to the root and the
-  broker socket; the suite takes 63 to 149 s on the development host.
+  broker socket; with the fixture at the 64 MiB floor the suite took 56
+  to 74 s on the development host (six runs) and 47 to 52 s on the CI
+  legs (one run each); `cpu` is the largest sub-check, at about 20 s.
   `linux_probe_is_not_vacuous` shows the suite fails a flawed adapter
   (an extra variable, a broker in a Verify pod, four times the memory or
   the tasks, a canary in an image layer, a regular file as standard
-  output) and that the probe on the host
+  output, descriptor 0, 1 or 2 closed) and that the probe on the host
   reaches every witness target; `probe_sees_a_controlling_terminal`
   shows it reads a controlling terminal. The suite closes three gaps of
   the review of #202: `find` reports every device node (`node`) and
@@ -1448,8 +1452,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `devices` leaves `proc` mounts out of the twin-pod device rule (a
   procfs per exec takes an anonymous device the kernel reuses), and asks
   the walk only for nodes outside pseudo file systems. `run_one` checks
-  one named sub-check. Mutant tables: 49 regression mutants, 6 correct
-  variants, 32 vacuous-fixture rows. `tools/host-features.sh` prints
+  one named sub-check. `descriptors` judges a descriptor 0, 1 or 2 the
+  exec did not hold (`fd <n> closed 0 0`). Mutant tables: 50 regression
+  mutants, 6 correct variants, 32 vacuous-fixture rows. `tools/host-features.sh` prints
   `nohz_full`.
 
 - `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
