@@ -150,16 +150,21 @@ magic (Lustre) is not refused; the operator guide asks for a local disk.
   checks, and so does a local file system on a loop device whose backing
   file is on NFS; a read there can wait without end when the server is
   lost (an allowlist of local types would fail closed instead, see
-  Rejected below);
+  Rejected below). ADR-059 closes this: every host step runs on a
+  reader thread whose answers the load waits for at most `transfer_ms`
+  (D1), and the list grows to 27 types (D5);
 - a stacking file system above the dump's own is walked through
   unjudged: its layers are not tied to it in mountinfo, and a layer on a
-  network mount could make a lookup wait;
+  network mount could make a lookup wait. ADR-059 D1 closes this: the
+  lookup runs on the reader thread, so such a wait is bounded;
 - the mountinfo is read as UTF-8 (`read_to_string`): a mount point with a
   non-UTF-8 name, which any local user can create through setuid
   `fusermount3`, makes every registered load fail with "the runner's
   mountinfo cannot be judged"; and under `allow_dump_in_argv` the
   unreadable mountinfo yields no mounts, so the mountinfo pre-check is
-  skipped and only the `fstatfs` check is left.
+  skipped and only the `fstatfs` check is left. ADR-059 D3 and D4 close
+  this: mountinfo is read as bytes, and the override no longer covers a
+  mountinfo that cannot be judged.
 Rejected: an allowlist of local types (ext4, xfs, btrfs, ...), which
 would refuse every local file system not listed (bcachefs, f2fs, ZFS,
 ...) and needs a change for each; a timer around the reads, which needs

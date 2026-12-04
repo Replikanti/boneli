@@ -11,6 +11,10 @@
 //! Suites that need a fresh adapter per clause take a constructor; suites
 //! for job ports also take adapter-supplied fixtures, because only the
 //! adapter's own test knows how to make a real process or forge fail.
+//!
+//! The `Sandbox` port has a second suite, [`isolation`]: what a pod must
+//! not be able to do, judged from a probe program that runs inside it
+//! (ADR-055).
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -25,6 +29,8 @@ use boneli_domain::{
 };
 
 use crate::job::JobFailure;
+
+pub mod isolation;
 
 /// A clause an adapter broke.
 #[derive(Clone, Debug, PartialEq, Eq)]

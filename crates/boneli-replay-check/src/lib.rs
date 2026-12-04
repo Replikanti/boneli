@@ -25,6 +25,7 @@
 use std::fmt::Write as _;
 
 pub mod app;
+pub mod isolation;
 pub mod mutants;
 
 use boneli_domain::patch_corpus::PatchCase;
