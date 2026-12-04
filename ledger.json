@@ -2433,25 +2433,36 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 216,
+   "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
+   "epic": null,
+   "order": 95,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-04T01:12:37+00:00",
+   "priority": "P1",
+   "size": "large",
+   "deps": [
+    209,
+    215
+   ],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T03:47:47+00:00",
-   "issue": 12,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1e688737",
-   "note": null
-  },
-  {
-   "at": "2026-12-03T07:51:41+00:00",
-   "issue": 190,
-   "from": "pr-review",
-   "to": "done",
-   "by": "b42a3107",
-   "note": null
-  },
   {
    "at": "2026-12-03T07:51:46+00:00",
    "issue": 198,
@@ -2835,6 +2846,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #215 open"
+  },
+  {
+   "at": "2026-12-04T01:12:37+00:00",
+   "issue": 216,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-04T01:12:37+00:00",
+   "issue": 216,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2863,10 +2890,11 @@
   207,
   208,
   209,
-  210
+  210,
+  216
  ],
  "xopen": [],
- "updated_at": "2026-12-04T00:41:14+00:00",
+ "updated_at": "2026-12-04T01:12:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
