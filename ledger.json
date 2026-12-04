@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "0cc9fde2",
    "pr": 211,
-   "note": "PR 1 of 4 merged (#206, seal caps); PR 2 (format, port, contract) in progress",
-   "updated_at": "2026-12-03T22:14:30+00:00",
+   "note": "PRs 1-2 of 4 merged (#206 seal caps, #211 format and port); PR 3 (pod adapter) in progress",
+   "updated_at": "2026-12-04T03:11:42+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2488,14 +2488,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T08:02:49+00:00",
-   "issue": 198,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "8e9f7e55",
-   "note": null
-  },
-  {
    "at": "2026-12-03T08:38:59+00:00",
    "issue": 13,
    "from": "claimed",
@@ -2886,6 +2878,14 @@
    "to": "pr-review",
    "by": "8e6785b9",
    "note": null
+  },
+  {
+   "at": "2026-12-04T03:11:42+00:00",
+   "issue": 13,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "0cc9fde2",
+   "note": "PRs 1-2 of 4 merged (#206 seal caps, #211 format and port); PR 3 (pod adapter) in progress"
   }
  ],
  "open": [
@@ -2918,7 +2918,7 @@
   217
  ],
  "xopen": [],
- "updated_at": "2026-12-04T03:07:02+00:00",
+ "updated_at": "2026-12-04T03:11:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
