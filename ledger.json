@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "1e688737",
-   "pr": 203,
+   "pr": 214,
    "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 plan approved 12-03 (amendment on the issue, follow-up #209); part 3a (read-only config, pin, no-model checks) in implementation; part 3b = live run, needs the operator's token",
-   "updated_at": "2026-12-03T21:46:19+00:00",
+   "updated_at": "2026-12-04T00:09:47+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2437,14 +2437,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T03:17:41+00:00",
-   "issue": 13,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "0cc9fde2",
-   "note": "scout RESCOPE: real size is large (replica format, three application environments, seeds and template databases); waits for the operator's decision on the split"
-  },
-  {
    "at": "2026-12-03T03:21:10+00:00",
    "issue": 182,
    "from": "claimed",
@@ -2835,6 +2827,14 @@
    "to": "implementing",
    "by": "2876aa8a",
    "note": null
+  },
+  {
+   "at": "2026-12-04T00:09:47+00:00",
+   "issue": 12,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "1e688737",
+   "note": null
   }
  ],
  "open": [
@@ -2866,7 +2866,7 @@
   210
  ],
  "xopen": [],
- "updated_at": "2026-12-03T23:14:13+00:00",
+ "updated_at": "2026-12-04T00:09:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -2876,7 +2876,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796320123,
+  "at": 1796342987,
   "private": false
  },
  "schema": 2,
