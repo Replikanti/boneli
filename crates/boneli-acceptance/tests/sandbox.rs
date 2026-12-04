@@ -8,6 +8,7 @@
 //! ```sh
 //! systemd-run --user --scope -q -p Delegate=yes env BONELI_SYS_TEST_CGROUP=self \
 //!   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+//!   BONELI_EGRESS_BINARY=target/release/boneli-egress \
 //!   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 //! ```
 //!
@@ -26,12 +27,18 @@
 //! in `node:22` pods on the static shim named by `BONELI_SHIM_BINARY`,
 //! with a fake `claude` sealed as the binary layer.
 //!
+//! The replica test (`replica`, #13, ADR-058 D9) runs the pod adapter of
+//! `boneli-replica-toml` on the fixture project `fixtures/replica-node`,
+//! with the real egress proxy named by `BONELI_EGRESS_BINARY`.
+//!
 //! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
 //! arm64: weekly, and on every pull request that touches
-//! `crates/boneli-data-postgres/**` or `crates/boneli-agent-claude-code/**`.
+//! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or
+//! `crates/boneli-replica-toml/**`.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
+mod replica;
 
 use std::fs;
 use std::io::Write as _;

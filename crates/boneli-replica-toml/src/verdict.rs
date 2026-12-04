@@ -67,6 +67,28 @@ pub fn single_test<'a>(
     Ok((suite, values))
 }
 
+/// The characters a test runner that reads its file arguments as glob
+/// patterns treats as such: Node 22's `node --test <pattern>` (measured
+/// with Node 22.22.2: `t/[x].test.js` ran `t/x.test.js`) reads `*`, `?`,
+/// `[`, `]`, `{`, `}`, the extended-glob `(`, `)`, `!`, `+`, `@`, and `\`
+/// as an escape.
+pub const GLOB_CHARACTERS: [char; 12] =
+    ['*', '?', '[', ']', '{', '}', '(', ')', '!', '+', '@', '\\'];
+
+/// Whether a case of a single test's report is of the selected file. A
+/// case whose report names its file must name exactly that file. A case
+/// whose report names none ([`junit::NO_FILE`], Node's reporter, ADR-058
+/// D6) is taken as the selected file's only when that file names exactly
+/// one path, with no [`GLOB_CHARACTERS`]: the suite's single command named
+/// that one file and the runner ran nothing else, so every case came from
+/// running it. Otherwise it is not, and the selection is refused.
+fn of_selected_file(case: &TestCase, file: &RelativePath) -> bool {
+    if case.file == junit::NO_FILE {
+        return !file.as_str().contains(GLOB_CHARACTERS);
+    }
+    case.file == file.as_str()
+}
+
 fn is_failure(case: &TestCase) -> bool {
     matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
 }
@@ -192,7 +214,7 @@ pub fn single(
     }
     if let Some(other) = cases
         .iter()
-        .find(|c| c.file != file.as_str() || c.name != name)
+        .find(|c| !of_selected_file(c, file) || c.name != name)
     {
         return Err(selection(format!(
             "the report holds the case {:?} in {:?}, which was not selected",
