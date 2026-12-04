@@ -67,6 +67,22 @@ struct Seen {
     status: String,
     stdout: usize,
     stderr: usize,
+    /// The pod's `memory.peak` after the command: its own cgroup's peak
+    /// so far, tmpfs pages included, the figure `memory_bytes` bounds.
+    pod_peak: u64,
+}
+
+/// The largest `memory.peak` of the pods' cgroups beside the test's own.
+fn pod_peak() -> u64 {
+    fs::read_dir(parent().path())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("boneli-"))
+        .filter_map(|e| fs::read_to_string(e.path().join("memory.peak")).ok())
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `script` under `/bin/sh -c` in the pod's first container, with `arg` as
@@ -256,6 +272,7 @@ impl Sandbox for Recorder {
                 status: format!("{:?}", out.status),
                 stdout: out.stdout.len(),
                 stderr: out.stderr.len(),
+                pod_peak: pod_peak(),
             },
             Err(e) => Seen {
                 what,
@@ -263,15 +280,18 @@ impl Sandbox for Recorder {
                 status: format!("error: {e}"),
                 stdout: 0,
                 stderr: 0,
+                pod_peak: pod_peak(),
             },
         };
         println!(
-            "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B (limits {} ms, {} B)",
+            "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod memory.peak \
+             {} B (limits {} ms, {} B)",
             seen.what,
             millis as f64 / 1_000.0,
             seen.status,
             seen.stdout,
             seen.stderr,
+            seen.pod_peak,
             limits.wall_ms,
             limits.output_bytes
         );
@@ -871,16 +891,18 @@ pub(super) fn cal_diy() {
         "replica acceptance: memory.peak of the delegated cgroup: {} B",
         peak.trim()
     );
-    let mut table: BTreeMap<String, (usize, u64, usize)> = BTreeMap::new();
+    let mut table: BTreeMap<String, (usize, u64, usize, u64)> = BTreeMap::new();
     for s in recorder.seen() {
         let e = table.entry(s.what).or_default();
         e.0 += 1;
         e.1 = e.1.max(s.millis);
         e.2 = e.2.max(s.stdout + s.stderr);
+        e.3 = e.3.max(s.pod_peak);
     }
-    for (what, (n, millis, out)) in &table {
+    for (what, (n, millis, out, peak)) in &table {
         println!(
-            "replica acceptance: command {what}: {n} run(s), slowest {:.1} s, largest output {out} B",
+            "replica acceptance: command {what}: {n} run(s), slowest {:.1} s, largest output \
+             {out} B, pod memory.peak after it {peak} B",
             *millis as f64 / 1_000.0
         );
     }
