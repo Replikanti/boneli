@@ -75,6 +75,15 @@ fi
 # memory.stat read scales with online CPUs, the memcg dirty limits
 # with memory, and the dirty intervals set the kernel's own flushes.
 echo "nproc: $(nproc)"
+# The CPU bound of the isolation suite (ADR-055, D4) assumes the
+# scheduler tick runs on the spinning CPUs, which a nohz_full CPU of a
+# kernel before about 6.6 could stop.
+if [ -r /sys/devices/system/cpu/nohz_full ]; then
+  nohz=$(cat /sys/devices/system/cpu/nohz_full)
+  echo "nohz_full: ${nohz:-none}"
+else
+  echo "nohz_full: absent"
+fi
 grep MemTotal /proc/meminfo
 echo "lockdown: $(cat /sys/kernel/security/lockdown 2>/dev/null || echo absent)"
 for k in dirty_ratio dirty_background_ratio dirty_bytes dirty_background_bytes \

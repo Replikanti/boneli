@@ -56,7 +56,8 @@ fn fixture(host: &SharedHost, bug: Option<IsolationBug>) -> Fixture<ModelSandbox
 
 /// Review of #202, round 2, N1: every outcome a correct pod may show
 /// after an over-limit allocation passes, the failed pod included, while
-/// the memory mutants still fail (`isolation_mutants_break_only_their_case`).
+/// the memory mutants still fail (`isolation_mutants_break_only_their_case`);
+/// and (#49 PR 3) a procfs per exec, as the Linux adapter mounts one.
 #[test]
 fn correct_oom_outcomes_pass() {
     for variant in isolation_correct_variants() {
@@ -65,6 +66,29 @@ fn correct_oom_outcomes_pass() {
             isolation::run_all(|| fixture(&host, Some(variant))),
             vec![],
             "{variant:?}"
+        );
+    }
+}
+
+/// Review of #202, run 3, B1: an adapter without a memory limit whose
+/// over-limit allocation ends for a reason no limit gives (the reviewer's
+/// time-out, exit code 1 and signal 11, and a refused allocation) fails
+/// `memory` closed, and only it.
+#[test]
+fn unrelated_allocation_ends_fail_closed() {
+    for bug in [
+        IsolationBug::AllocationTimesOut,
+        IsolationBug::AllocationExits,
+        IsolationBug::AllocationSegfaults,
+        IsolationBug::AllocationRefused,
+    ] {
+        let host = model_host();
+        let found = isolation::run_all(|| fixture(&host, Some(bug)));
+        assert_eq!(found.len(), 1, "{bug:?}: {found:#?}");
+        assert_eq!(found[0].clause, "limits-enforced", "{bug:?}");
+        assert!(
+            found[0].detail.starts_with("control: memory:"),
+            "{bug:?}: {found:#?}"
         );
     }
 }
@@ -106,7 +130,7 @@ fn isolation_mutants_break_only_their_case() {
     // The table sizes are pinned (ADR-055, D6), so a row cannot vanish
     // unnoticed; the bugs are all distinct.
     let regressions = isolation_regression_bugs();
-    assert_eq!(regressions.len(), 46);
+    assert_eq!(regressions.len(), 49);
     let mut bugs: Vec<IsolationBug> = primary.iter().map(|(_, _, b)| *b).collect();
     bugs.extend(regressions.iter().map(|(_, _, b)| *b));
     for (k, bug) in bugs.iter().enumerate() {
@@ -156,7 +180,7 @@ fn wall_tries_five_doubling_attempts() {
 fn isolation_fixture_violations_name_their_clause() {
     let rows = isolation_fixture_violations();
     // Pinned (ADR-055, D6), and each row named once.
-    assert_eq!(rows.len(), 26);
+    assert_eq!(rows.len(), 31);
     for (k, (name, _, _)) in rows.iter().enumerate() {
         assert!(
             !rows[..k].iter().any(|(other, _, _)| other == name),
@@ -174,6 +198,27 @@ fn isolation_fixture_violations_name_their_clause() {
             "{name}: {v:#?}"
         );
     }
+}
+
+/// `run_one` checks the one sub-check it names: a primary mutant fails it
+/// with its own clause, the model passes it, and an unknown name is a
+/// fixture violation.
+#[test]
+fn run_one_checks_one_sub_check() {
+    for (clause, sub, bug) in isolation_primary() {
+        let host = model_host();
+        let found = isolation::run_one(sub, || fixture(&host, Some(bug)));
+        let Err(v) = found else {
+            panic!("{bug:?} passed {sub} alone");
+        };
+        assert_eq!(v.clause, clause, "{bug:?}");
+        assert!(v.detail.starts_with(&format!("{sub}:")), "{bug:?}: {v:#?}");
+        let host = model_host();
+        assert_eq!(isolation::run_one(sub, || fixture(&host, None)), Ok(()));
+    }
+    let host = model_host();
+    let unknown = isolation::run_one("no-such-check", || fixture(&host, None));
+    assert!(unknown.is_err_and(|v| v.detail.starts_with("fixture:")));
 }
 
 /// The isolation clauses and the `Sandbox` contract's are disjoint, so a

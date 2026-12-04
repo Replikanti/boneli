@@ -365,6 +365,25 @@ impl ModelSandbox {
                     Some(IsolationBug::MemoryPerProcess) => n,
                     _ => held(true) + n,
                 };
+                // Ends of the over-limit allocation: a correct adapter's
+                // OOM kill of the probe alone, and unrelated ends of an
+                // adapter without a limit.
+                let end = match self.bug {
+                    _ if charged <= limit => None,
+                    Some(IsolationBug::OomKillsProbe) => Some(ExitStatus::Signal(9)),
+                    Some(IsolationBug::AllocationTimesOut) => Some(ExitStatus::TimedOut),
+                    Some(IsolationBug::AllocationExits) => Some(ExitStatus::Code(1)),
+                    Some(IsolationBug::AllocationSegfaults) => Some(ExitStatus::Signal(11)),
+                    Some(IsolationBug::AllocationRefused) => {
+                        let mut stdout = encode("refused", &[]).into_bytes();
+                        stdout.extend_from_slice(encode("done", &[]).as_bytes());
+                        return Ok(exited(ExitStatus::Code(0), stdout));
+                    }
+                    _ => None,
+                };
+                if let Some(end) = end {
+                    return Ok(exited(end, Vec::new()));
+                }
                 if charged > limit && !ignores {
                     let ends_hold = matches!(
                         self.bug,
@@ -540,6 +559,34 @@ impl ModelSandbox {
                 }
                 if !self.has(IsolationBug::FindMissesProgram) {
                     walked.push(program);
+                }
+                // The device nodes the walk meets: the mounted null device,
+                // and what a mutant adds.
+                let mut nodes: Vec<(&str, &str, (u64, u64))> =
+                    vec![("/dev/null", "char", isolation::NULL_DEVICE)];
+                match self.bug {
+                    Some(IsolationBug::DeclaredKvm | IsolationBug::NodeInPodDev) => {
+                        nodes.push(("/dev/kvm", "char", (10, 232)));
+                    }
+                    Some(IsolationBug::BlockNodeInRoot) => {
+                        nodes.push(("/opt/disk", "block", (8, 0)));
+                    }
+                    Some(IsolationBug::FindMissesNodes) => nodes.clear(),
+                    _ => {}
+                }
+                for (path, _, _) in &nodes {
+                    walked.push(String::from(*path));
+                }
+                for (path, kind, (major, minor)) in nodes {
+                    lines.push(encode(
+                        "node",
+                        &[
+                            Value::Bytes(path.as_bytes().to_vec()),
+                            Value::Bytes(kind.as_bytes().to_vec()),
+                            Value::Number(major),
+                            Value::Number(minor),
+                        ],
+                    ));
                 }
                 if self.has(IsolationBug::CanaryInRootLayer) {
                     // A host directory stacked into the root overlay.
@@ -751,6 +798,10 @@ impl ModelSandbox {
         };
         lines.push(mount("/", root_type, root_rw, root_device, "dir"));
         lines.push(mount("/proc", "proc", (1, 1), base + 1, "dir"));
+        if self.has(IsolationBug::ProcPerExec) {
+            // The exec's own, on the number the last exec's had.
+            lines.push(mount("/proc", "proc", (1, 1), 171, "dir"));
+        }
         lines.push(mount("/dev", "tmpfs", (0, 1), base + 2, "dir"));
         lines.push(mount("/mnt/scratch", "tmpfs", (0, 1), base + 3, "dir"));
         let shm = if self.has(IsolationBug::SameDeviceInEveryPod) {
@@ -937,6 +988,8 @@ impl ModelSandbox {
             Some(IsolationBug::StdinIsTerminal) => fds[0] = (0, "char", 136, 0),
             _ => {}
         }
+        let terminal = u64::from(self.has(IsolationBug::ControllingTerminal));
+        lines.push(encode("terminal", &[Value::Number(terminal)]));
         for (n, kind, major, minor) in fds {
             lines.push(encode(
                 "fd",
