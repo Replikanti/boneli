@@ -409,8 +409,12 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
   scope (D7 item 2). The check does not change that; #216 is where it is
   to be closed.
 - Every exec and every service now reads its input from the null device.
-  Node, perl, `sh` and `wc` were measured to read 0 bytes from it; the
-  real claude binary first meets it in the live run of #12 part 3.
+  Node, perl, `sh` and `wc` were measured to read 0 bytes from it. The
+  real pinned claude binary runs on it too: the `agent::real` tests that
+  part 3a of #12 added, `real_claude_in_the_pod` (its steps T1, T2 and
+  T5 to T10) and `layer_is_read_only_in_the_pod`, run claude in pods of
+  this adapter and passed on both legs of `oci-acceptance` at this PR's
+  head 321f095 (`boneli_acceptance_sandbox` 22 of 22 on each).
 
 ## Alternatives considered
 
