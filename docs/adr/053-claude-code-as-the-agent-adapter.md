@@ -314,7 +314,20 @@ One process per job, one fresh pod per job, no `--resume` or
     from Anthropic Claude Code Release Signing", primary key fingerprint
     `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, made
     2026-11-24 21:25:04 UTC (the PR that set the pin carries the commands
-    and their output). The four `linux-*` entries are the pins:
+    and their output). **What the check proves:** the manifest was
+    signed by the holder of the key with that fingerprint, so its pins
+    are that holder's. It does not prove who the holder is: the key was
+    fetched from `downloads.claude.ai`, the origin that also serves the
+    manifest and the binaries, and a key from there adds nothing against
+    that origin being compromised at pin time (it could serve a key, a
+    manifest and binaries that agree). **A second origin:** the vendor's
+    setup documentation, `https://code.claude.com/docs/en/setup`,
+    fetched 2026-12-04, prints the same fingerprint in its steps for
+    verifying a release manifest and in its apt and dnf instructions. It
+    is a second origin of the same vendor, not an independent party: it
+    rules out a compromise of the download origin alone, not of the
+    vendor. After the pin is set, the size and SHA-256 in `pin.rs` hold
+    whatever either origin serves later. The four `linux-*` entries are the pins:
     `linux-x64` 402,325,736 bytes, `a2df1f41…d026`; `linux-arm64`
     385,475,840, `50c305fc…acc0`; `linux-x64-musl` 386,855,640,
     `81f46662…900f`; `linux-arm64-musl` 373,170,864, `122dd375…3246`
@@ -730,18 +743,22 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     ends with a `result` success, every tool result without error, the
     channel's probes as expected and exit 0, on the read-only layer, so
     no writable path was added. What the pinned 2.1.332 tried to write
-    and could not (the `EROFS` paths of its debug log, the same in T2,
-    T5, T6 and T7): `config/.claude.json.lock` and
-    `config/.claude.json.tmp.*` (it saves its own state, "continuing
-    without persisting"), `config/sessions` (the session registry and the
-    messaging key), `config/shell-snapshots`, `config/session-env` and
-    `config/projects` (the large-output copy, "Keeping it"). Each is
-    logged and skipped. T5 checks that every `EROFS` path lies under the
+    and could not (the `EROFS` paths of its debug log, per check): in
+    every session that runs a Bash command (T2, T5, T6, T7 and both arms
+    of T8) `config/.claude.json.lock` and `config/.claude.json.tmp.*` (it
+    saves its own state, "continuing without persisting"),
+    `config/sessions` (the session registry and the messaging key),
+    `config/shell-snapshots` and `config/session-env`; T5's scripted
+    session, with and without `--safe-mode`, adds `config/projects` (the
+    copy of its 200 KB output, "Keeping it"); T5's system-file session,
+    which runs no command, names only the first three. Each is logged and
+    skipped. T5 checks that every `EROFS` path lies under the
     layer's configuration directory or `HOME`.
     **`--safe-mode`:** the same scripted session with and without it gave
     the same tool results, byte for byte, the same diff and exit 0, so
     the adapter sets it. **Requests:** one per model turn, no side
-    request (T5: 13 for 13 turns), and no `CONNECT`: with
+    request (T5 asserts as many requests as scripted turns: 14, its 13
+    tool turns and the final text turn), and no `CONNECT`: with
     `ANTHROPIC_BASE_URL` on loopback the session needs no other host.
     The OAuth token goes in an `authorization` header to the fake API over
     plain HTTP (every request's header hashes to `Bearer <token>`), so the

@@ -162,7 +162,7 @@ jobs:
           test -n "$version"
           dir="$RUNNER_TEMP/claude-code"
           mkdir -p "$dir"
-          curl -fsSL --retry 3 -o "$dir/claude" \
+          curl --proto =https --proto-redir =https -fsSL --retry 3 -o "$dir/claude" \
             "https://downloads.claude.ai/claude-code-releases/$version/$CLAUDE_PLATFORM/claude"
           ls -l "$dir/claude"
           sha256sum "$dir/claude"
