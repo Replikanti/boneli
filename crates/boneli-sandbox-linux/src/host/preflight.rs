@@ -12,18 +12,22 @@ use std::os::unix::fs::MetadataExt;
 /// comma-separated; unset or empty: none.
 const EXPECT_VAR: &str = "BONELI_SANDBOX_LINUX_EXPECT_REFUSED";
 
-const IDS: [&str; 6] = [
+const IDS: [&str; 7] = [
     "features",
     "nsdelegate",
     "module-autoload",
     "supplementary-groups",
     "binfmt-interpreter",
     "ext4-fast-commit",
+    "yama-ptrace-scope",
 ];
 
 /// The id of the root's check, which `root_file_system_matches_this_host`
 /// tests apart: it looks at an adapter root, not at the host alone.
 const ROOT_ID: &str = "ext4-fast-commit";
+
+/// Yama's scope in a [`FakeProc`] (ADR-060).
+const YAMA: &str = "proc/sys/kernel/yama/ptrace_scope";
 
 /// The ids `BONELI_SANDBOX_LINUX_EXPECT_REFUSED` names.
 fn expected_ids() -> BTreeSet<String> {
@@ -97,11 +101,13 @@ fn preflight_matches_this_host() {
 }
 
 /// A procfs and sysfs for the preflight: this host's status and mountinfo,
-/// modules disabled, no binfmt_misc, and the file system of the tests'
-/// scratch directories as ext4 without fast commits on a device of its own,
-/// with the probe seam (ADR-049). The host's own checks then decide nothing
-/// but `boneli-sys`'s probe, the root check decides the same on every host
-/// (`fake_proc_root_check_is_host_independent`), and a test changes one
+/// modules disabled, no binfmt_misc, Yama's scope at 1, and the file
+/// system of the tests' scratch directories as ext4 without fast commits on
+/// a device of its own, with the probe seam (ADR-049). The host's own
+/// checks then decide nothing but `boneli-sys`'s probe, the root and Yama
+/// checks decide the same on every host
+/// (`fake_proc_root_check_is_host_independent`,
+/// `fake_proc_yama_check_is_host_independent`), and a test changes one
 /// file.
 struct FakeProc(Scratch);
 
@@ -120,6 +126,7 @@ impl FakeProc {
         }
         let fake = FakeProc(scratch);
         fake.write("proc/sys/kernel/modules_disabled", "1\n");
+        fake.write(YAMA, "1\n");
         // Every scratch directory sits beside the test binary, on one file
         // system: the adapters' roots too.
         fake.ext4_at(&fake.0.path("."), (0, 0));
@@ -231,6 +238,101 @@ fn create_runs_the_preflight() {
     let id = host.pod(&spec());
     assert_eq!(host_gaps(&host), 0);
     host.adapter.destroy(&id).expect("destroy");
+
+    // Yama's scope lowered while the adapter lives: the next create reports
+    // the override, and once it is raised again nothing (ADR-060, D3).
+    fake.write(YAMA, "0\n");
+    let id = host.pod(&spec());
+    let said: Vec<String> = host
+        .adapter
+        .overridden()
+        .iter()
+        .map(|o| o.to_string())
+        .collect();
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("allow_yama_ptrace_scope: ")),
+        "{said:?}"
+    );
+    host.adapter.destroy(&id).expect("destroy");
+    fake.write(YAMA, "1\n");
+    let id = host.pod(&spec());
+    assert_eq!(host_gaps(&host), 0);
+    host.adapter.destroy(&id).expect("destroy");
+}
+
+/// `new` refuses a host whose Yama scope is 0, with the sysctl and the
+/// override named, and creates nothing; under the override it builds and
+/// reports exactly that gap (ADR-060).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn new_refuses_yama_scope_0() {
+    let _runs = shared();
+    let fake = FakeProc::new("preflight-yama");
+    fake.groups(false);
+    fake.write(YAMA, "0\n");
+    let scratch = Scratch::new("preflight-yama-root");
+    let with = |host: HostOverrides| {
+        LinuxSandbox::new_in(
+            LinuxSandboxConfig {
+                parent: parent(),
+                root: scratch.path("root"),
+                rootfs: Box::new(TestRootfs {
+                    images: BTreeMap::new(),
+                    leases: SharedLeases::default(),
+                }),
+                host,
+                shim: None,
+            },
+            Ok(own_cgroup()),
+            fake.sources(),
+        )
+    };
+    let refused = with(HostOverrides::default()).expect_err("refused");
+    assert!(
+        matches!(&refused, OpenError::Host(gaps)
+            if gaps.len() == 1 && gaps[0].id() == "yama-ptrace-scope"),
+        "{refused}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains("kernel.yama.ptrace_scope") && text.contains("allow_yama_ptrace_scope"),
+        "{text}"
+    );
+    assert!(!scratch.path("root").exists(), "nothing was created");
+    let adapter = with(HostOverrides {
+        allow_yama_ptrace_scope: true,
+        ..HostOverrides::default()
+    })
+    .expect("the override");
+    let said: Vec<String> = adapter.overridden().iter().map(|o| o.to_string()).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("allow_yama_ptrace_scope: "), "{said:?}");
+}
+
+/// The fixture decides the Yama check the same way on every host: the dev
+/// host and the floor guest read 0, the CI legs 1, and the fake procfs
+/// reads its own file, never the host's (the lesson of #179's review).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn fake_proc_yama_check_is_host_independent() {
+    let _runs = shared();
+    // The probe checks the delegation of this process's own cgroup, which
+    // the harness sets up.
+    drop(parent());
+    let fake = FakeProc::new("fake-proc-yama");
+    fake.groups(false);
+    let sources = fake.sources();
+    assert_eq!(
+        preflight::check(&sources, HostOverrides::default()),
+        Ok(vec![])
+    );
+    fake.write(YAMA, "0\n");
+    let refused = preflight::check(&sources, HostOverrides::default()).expect_err("refused");
+    assert_eq!(
+        ids(&refused),
+        BTreeSet::from([String::from("yama-ptrace-scope")])
+    );
 }
 
 /// `new` refuses a host the preflight refuses, names the override and

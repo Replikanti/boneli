@@ -16,6 +16,11 @@
 //!   user owns or anybody but its owner may write: a sandbox runs that host
 //!   file and can change it through `/proc/self/exe` (ADR-047, known
 //!   limits).
+//! - Yama's `kernel.yama.ptrace_scope` of at least 1: at 0, or without
+//!   Yama, a program in a pod can attach to the other processes of its
+//!   exec, its ancestors included, and write their memory; no seccomp row
+//!   stops that, since the census allows those calls for debuggers
+//!   (ADR-060).
 //!
 //! - The adapter root on ext4 with fast commits: on Linux 6.1 a pod's
 //!   `fsync` of a host file it read held every write to that file system
@@ -24,7 +29,7 @@
 //!   reaches (D7). Unlike the others it looks at the root, so it runs apart
 //!   from [`check`], in [`root_file_system`].
 //!
-//! The last four have an override each in
+//! Five of them have an override each in
 //! [`HostOverrides`](crate::HostOverrides), and what an override lets
 //! through is reported.
 
@@ -159,6 +164,13 @@ pub enum HostGap {
         /// The device and its counters, or what could not be read.
         why: String,
     },
+    /// `kernel.yama.ptrace_scope` is 0, or Yama is not there, or its value
+    /// cannot be told (ADR-060).
+    /// [`HostOverrides::allow_yama_ptrace_scope`].
+    YamaPtraceScope {
+        /// The value, or what could not be read.
+        why: String,
+    },
 }
 
 impl HostGap {
@@ -172,6 +184,7 @@ impl HostGap {
             HostGap::SupplementaryGroups { .. } => "supplementary-groups",
             HostGap::BinfmtInterpreter { .. } => "binfmt-interpreter",
             HostGap::Ext4FastCommit { .. } => "ext4-fast-commit",
+            HostGap::YamaPtraceScope { .. } => "yama-ptrace-scope",
         }
     }
 
@@ -187,6 +200,7 @@ impl HostGap {
             }
             HostGap::BinfmtInterpreter { .. } => Some("HostOverrides::allow_binfmt_interpreters"),
             HostGap::Ext4FastCommit { .. } => Some("HostOverrides::allow_ext4_fast_commit"),
+            HostGap::YamaPtraceScope { .. } => Some("HostOverrides::allow_yama_ptrace_scope"),
         }
     }
 
@@ -200,6 +214,7 @@ impl HostGap {
             HostGap::SupplementaryGroups { .. } => host.allow_supplementary_groups,
             HostGap::BinfmtInterpreter { .. } => host.allow_binfmt_interpreters,
             HostGap::Ext4FastCommit { .. } => host.allow_ext4_fast_commit,
+            HostGap::YamaPtraceScope { .. } => host.allow_yama_ptrace_scope,
         }
     }
 }
@@ -268,6 +283,17 @@ impl fmt::Display for HostGap {
                  `fast_commit` among the features where they are on), or accept it with the \
                  override HostOverrides::allow_ext4_fast_commit"
             ),
+            HostGap::YamaPtraceScope { why } => write!(
+                f,
+                "{why}. At a scope of 0, or without Yama, a program in a pod can attach to the \
+                 other processes of its exec, its ancestors included (for the agent, the claude \
+                 process), write their memory through ptrace, process_vm_writev or \
+                 /proc/<pid>/mem and take their descriptors with pidfd_getfd (ADR-060). Fix, as \
+                 root: `sysctl -w kernel.yama.ptrace_scope=1`, and the line \
+                 `kernel.yama.ptrace_scope = 1` in a file under /etc/sysctl.d whose name sorts \
+                 after every other file that sets the key; without Yama, boot with yama in \
+                 lsm=. Or accept it with the override HostOverrides::allow_yama_ptrace_scope"
+            ),
         }
     }
 }
@@ -287,6 +313,7 @@ pub(crate) fn check(
         modules(sources),
         groups(&sources.proc),
         binfmt(&sources.proc),
+        ptrace_scope(&sources.proc),
     ];
     gaps.extend(gaps_of.into_iter().filter_map(Result::err));
     let (overridden, refused): (Vec<HostGap>, Vec<HostGap>) =
@@ -1310,6 +1337,33 @@ fn entry_problem(text: &str, uid: u32) -> Option<String> {
             meta.permissions().mode() & 0o7777
         )),
         Ok(_) => None,
+    }
+}
+
+/// Yama's ptrace scope (ADR-060, D2): the kernel holds 0 to 3 and prints
+/// the value with a newline. 1, 2 and 3 pass; 0 refuses, and so does a
+/// kernel without Yama, which behaved exactly like 0 (measured). Anything
+/// else cannot come from the kernel and refuses as well: the value is
+/// neither trimmed nor parsed. Yama keeps one value for the whole host, so
+/// the file reads the same in every namespace.
+fn ptrace_scope(proc: &Path) -> Result<(), HostGap> {
+    let gap = |why: String| HostGap::YamaPtraceScope { why };
+    let file = proc.join("sys/kernel/yama/ptrace_scope");
+    match fs::read_to_string(&file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(gap(format!(
+            "{} does not exist: Yama is not built into this kernel or not enabled (the lsm= \
+             boot parameter or CONFIG_LSM must list yama)",
+            file.display()
+        ))),
+        Err(e) => Err(gap(format!("{} cannot be read: {e}", file.display()))),
+        Ok(text) => match text.strip_suffix('\n').unwrap_or(&text) {
+            "1" | "2" | "3" => Ok(()),
+            "0" => Err(gap(String::from("kernel.yama.ptrace_scope is 0"))),
+            other => Err(gap(format!(
+                "{} reads {other:?}, not 0, 1, 2 or 3, so the scope cannot be told",
+                file.display()
+            ))),
+        },
     }
 }
 

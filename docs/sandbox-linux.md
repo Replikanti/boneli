@@ -31,6 +31,7 @@ callers.
 | The runner in the host's user, PID and mount namespaces | the kernel's modprobe and binfmt_misc interpreters resolve there, so the module and binfmt checks read the host's files only there (ADR-042 D9) | `readlink /proc/self/ns/user /proc/self/ns/pid /proc/self/ns/mnt` as the runner: `user:[4026531837]`, `pid:[4026531836]`, and from Linux 6.17 `mnt:[4026531832]`; the `/` line of `/proc/self/mountinfo` equal to `/proc/1/mountinfo`'s |
 | No binfmt_misc entry with `F` whose interpreter the runner's user owns or others may write | a sandbox runs it and can change it (ADR-047) | `cat /proc/sys/fs/binfmt_misc/*` |
 | The adapter root not on ext4 with fast commits, nor on overlayfs or ecryptfs over such a file system; for an overlay root, its upper directory searchable by the runner's user | on Linux 6.1 a pod's `fsync` of a host file it read held every write to that file system for up to 11.6 s, and overlayfs and ecryptfs pass that `fsync` to the file system beneath (ADR-049, D7) | `findmnt -no FSTYPE,SOURCE,OPTIONS -T <root>` shows the root's type, and for overlay `upperdir=`, for ecryptfs the lower directory as its source; `dumpe2fs -h <device>` of that file system as root lists `fast_commit` among the features; the preflight reads `/proc/fs/ext4/<device>/fc_info` |
+| `kernel.yama.ptrace_scope` 1 or higher | at 0, or without Yama, a program in a pod can attach to the other processes of its exec, the agent's claude process included, and write their memory (ADR-060) | `cat /proc/sys/kernel/yama/ptrace_scope` |
 
 `boneli-sys`'s `Features::probe` tries the first five itself (ADR-007 D3).
 The host-setup block in `CLAUDE.md` prepares a test host; a production
@@ -149,12 +150,39 @@ interpreter that root owns with mode `0755`. A host whose binfmt_misc is
 not mounted cannot show its entries, which are kept in the kernel; mount it
 (`mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc`) or override.
 
+### Yama
+
+Inside a pod every process of an exec runs with the same uid in the same
+PID namespace, and the seccomp policy allows `ptrace`, `process_vm_readv`,
+`process_vm_writev` and `pidfd_getfd` for debuggers in the workload. At
+`kernel.yama.ptrace_scope` 0, or without Yama, a command an agent runs can
+therefore attach to its ancestors, the claude process among them, write
+their memory and take their descriptors; at 1 a process may attach only to
+its own descendants (measured, ADR-060). Set it as root:
+
+```sh
+sysctl -w kernel.yama.ptrace_scope=1
+echo 'kernel.yama.ptrace_scope = 1' > /etc/sysctl.d/99-boneli-yama.conf
+sysctl --system
+```
+
+The file must sort after every other file that sets the key; find those
+with `grep -r ptrace_scope /etc/sysctl.d /run/sysctl.d
+/usr/local/lib/sysctl.d /usr/lib/sysctl.d /etc/sysctl.conf`. Measured
+defaults: Fedora 44 has 0 (`/usr/lib/sysctl.d/10-default-yama-scope.conf`,
+package `elfutils-default-yama-scope`), the Debian 12 cloud image 0, the
+Ubuntu images of GitHub's runners 1. Scopes 2 and 3 pass the check too, but
+a debugger inside a pod then fails (it can no longer attach to its own
+child), and 3 cannot be lowered before a reboot. A kernel without Yama has
+no `/proc/sys/kernel/yama`: boot it with `yama` in `lsm=`.
+
 ## The preflight
 
 `LinuxSandbox::new` and every `create` check the host (ADR-042, D9):
 `boneli-sys`'s probe, `nsdelegate`, module autoload, supplementary groups,
-binfmt_misc entries and the adapter root's file system (ext4 with fast
-commits, ADR-049). `new` also sets the runner's swap limit to 0 and reads
+binfmt_misc entries, Yama's `kernel.yama.ptrace_scope` (1, 2 or 3 pass;
+0, no Yama and a value it cannot read or tell refuse, ADR-060) and the
+adapter root's file system (ext4 with fast commits, ADR-049). `new` also sets the runner's swap limit to 0 and reads
 it back (D4). The root check reads the counters of
 `/proc/fs/ext4/<device>/fc_info`, which move only where fast commits are
 on; on a fresh ext4 file system where they read 0, `new` writes and syncs
@@ -186,6 +214,7 @@ at start and after creates.
 | `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
 | `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
 | `allow_ext4_fast_commit` | a root on ext4 with fast commits, or on overlayfs or ecryptfs over one, or one where that cannot be told (an overlay whose upper directory the runner cannot look up or that a mark does not prove, an ecryptfs whose source a file system id does not prove, an upper or lower directory on a stacking, FUSE or network file system, aufs, shiftfs) | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
+| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060); reading their environment stays possible at every scope |
 
 `boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
 seccomp) and `nsdelegate` have no override: the runtime refuses such a host
@@ -233,7 +262,8 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most
-  pods the runner keeps at once.
+  pods the runner keeps at once. An exec's and a service's standard input
+  is the container's `/dev/null`, opened read-only (ADR-060, D5).
 - **Threads and CPU.** One statistics keeper per pod and one seccomp
   supervisor per service or running exec. The supervisor runs on the
   runner's CPU, not the pod's: a workload that spins on refused calls costs
@@ -315,3 +345,14 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
   miss fast commits on a file system that a neighbour makes commit many
   times a second; the first `create`'s own name files then move the
   counters, and the next one refuses (ADR-049, D6).
+- Yama's scope 1 leaves open, between the processes of one exec (ADR-060,
+  D7): reading an ancestor's `/proc/<pid>/environ`, which for the agent
+  holds the token (the documented MVP exception, until the gateway mode of
+  #20); writing an ancestor's pipes through a `/proc/<pid>/fd/<n>` reopen
+  at every scope, so forged lines on claude's standard output reach the
+  runner as claude's (a second result or a line after the result fails the
+  job; other lines are stored in the transcript); signals to the ancestor,
+  which fail the job or run it into its wall limit; reads of `maps`, the
+  `cwd` and `root` links, `kcmp` and `pidfd_open`; and a process that
+  names its own tracer with `prctl(PR_SET_PTRACER)`, which scope 2 would
+  close and which is not measured for the pinned claude build.

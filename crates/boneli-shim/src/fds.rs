@@ -9,7 +9,8 @@
 //! read-only. So below ABI 3 the shim refuses to start unless every
 //! descriptor it holds before it opens its own is a pipe, a socket or a
 //! character device, which `truncate` cannot change. The adapter hands an
-//! exec three pipes and nothing else (ADR-042, D3).
+//! exec the container's `/dev/null` for input and pipes for output, all
+//! of kinds this rule admits, and nothing else (ADR-042, D3; ADR-060, D5).
 
 use std::fmt;
 use std::fs::{self, FileType};

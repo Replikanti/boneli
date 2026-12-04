@@ -72,6 +72,12 @@ pub struct HostOverrides {
     /// file it read held every write to that file system for up to 11.6 s
     /// (ADR-049).
     pub allow_ext4_fast_commit: bool,
+    /// Run although `kernel.yama.ptrace_scope` is 0, or Yama is not there:
+    /// every program of an exec can then attach to every other process of
+    /// that exec, its ancestors included (for the agent, the claude
+    /// process), write their memory and take their descriptors (ADR-060).
+    /// Reading their environment stays possible at every scope.
+    pub allow_yama_ptrace_scope: bool,
 }
 
 /// What a [`LinuxSandbox`](crate::LinuxSandbox) is built from. No field has

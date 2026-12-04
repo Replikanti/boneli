@@ -347,7 +347,8 @@ jobs:
             # overrides (BONELI_SANDBOX_LINUX_EXPECT_REFUSED, ADR-042 D9):
             # the runner user has supplementary groups (adm, users, docker,
             # systemd-journal); the module check passes after step 4 of
-            # the host-setup block.
+            # the host-setup block. Yama's scope measured 1 on both legs
+            # (ADR-060), so yama-ptrace-scope passes.
             expect-refused: supplementary-groups
             # The target the shim is built for natively (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
