@@ -1875,6 +1875,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cleanup. The restores pipe their error output through `tail -c 65536`
   instead of a `.err` file in the pod, so a seed with a warning per row
   no longer grows a file on the pod's tmpfs, and still loads.
+- README: the status section says what is on `main` (the crates of the
+  runner, no release, the command-line program still open) instead of
+  "early design".
 
 ### Fixed
 
