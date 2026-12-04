@@ -442,9 +442,10 @@ The PR's runs show all of the following:
 4. The shim's host tests passing on the floor (Landlock ABI 2) with the
    new input.
 5. The `oci-acceptance` run of the PR passing.
-6. `boneli_acceptance_sandbox` with the static shim passing 19 of 19 on
-   both legs of `oci-acceptance` (x86_64 and arm64) at the PR's final
-   head. The `agent::` tests run the fake claude there with the new input.
+6. `boneli_acceptance_sandbox` with the static shim passing every test it
+   runs on both legs of `oci-acceptance` (x86_64 and arm64) at the PR's
+   final head: 19 of 19 before #219 added the replica test, 20 of 20 at
+   85099d0. The `agent::` tests run the fake claude there with the new input.
    A by-hand run on the development host does not count: it passed 18 of
    19, every `agent::` test included. `postgres_data_registered_dump_at_size`
    failed there twice on its wall bounds. The first run passed
