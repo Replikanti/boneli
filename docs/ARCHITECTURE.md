@@ -78,7 +78,7 @@ Target state: during the agent phase the only way out is through the gateway to 
 
 **Three phases, three sandboxes:**
 
-1. **Prepare:** egress socket with a registry allowlist, no LLM. Installs dependencies and builds into its own layer.
+1. **Prepare:** egress socket with the configuration's allowlist (registries and exact artifact hosts, never GitHub), no LLM. Installs dependencies and builds into its own layer.
 2. **Agent:** no network, only the gateway socket (in the MVP, the egress socket with an Anthropic-only allowlist). Dependencies are read-only.
 3. **Verify:** a clean sandbox with neither network nor gateway. It gets only the base SHA and the diff.
 
@@ -108,7 +108,7 @@ The MVP runs on a subscription; customers run on their own API key. We never pay
 
 **Switching without touching the domain:** the `Agent` port has two access configurations, `Subscription` and `ApiKey`. Neither the domain nor the use cases know the difference.
 
-**Egress proxy in the prepare phase** allows CONNECT only to registries (npm, PyPI), without MITM, and logs every connection. github.com is not on the allowlist. The allowlist holds exact `host:port` pairs; a name that is not on it is refused before it is resolved, and a name that resolves to any address that is not globally reachable (loopback, private, link-local and metadata space, among others) is refused too. Every connection goes to a write-ahead log, written before each effect, which the runner stores as evidence of the run (ADR-006).
+**Egress proxy in the prepare phase** allows CONNECT only to the hosts the replica configuration names, without MITM, and logs every connection: package registries (npm, PyPI) and exact artifact hosts that an operator's configuration names on port 443 (Cal.diy's install needs Prisma's engine host); a configuration an agent proposed may name only hosts on the operator's list. No GitHub host (github.com, githubusercontent.com, github.io, githubassets.com, ghcr.io and every name beneath them) is ever on it: the configuration's loader refuses them (#13 STOP 1, ADR-058 D3). The allowlist holds exact `host:port` pairs; a name that is not on it is refused before it is resolved, and a name that resolves to any address that is not globally reachable (loopback, private, link-local and metadata space, among others) is refused too. Every connection goes to a write-ahead log, written before each effect, which the runner stores as evidence of the run (ADR-006).
 
 ## Debugging line
 
@@ -342,7 +342,7 @@ The core does not depend on the stack. Only the env builder and case builder ada
 - **Seeds:** the basis of the data replica and of injecting data bugs.
 - **Replay:** signing in as a specific user according to the application's auth library.
 
-**Candidate repositories** for the env builder and set A: Cal.com, Twenty, Documenso. For each, verify the license, a compose-based dev setup, tests from the command line and an active issue tracker. n8n only after reading its fair-code license, which restricts commercial use.
+**Candidate repositories** for the env builder and set A: Cal.diy (the MIT-licensed edition that `calcom/cal.com` now redirects to; the first replica, `replicas/cal-diy.toml`, #13, ADR-058), Twenty, Documenso. For each, verify the license, a compose-based dev setup, tests from the command line and an active issue tracker. n8n only after reading its fair-code license, which restricts commercial use.
 
 **Second stack:** Python (Django) with Postgres, once onboarding on TypeScript works.
 

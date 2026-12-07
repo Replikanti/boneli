@@ -37,6 +37,8 @@ use boneli_replica_toml::{
 };
 use boneli_sandbox_linux::{HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH};
 
+mod cal;
+
 use super::{NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform};
 
 /// The variable that names the egress proxy's binary.
@@ -217,13 +219,13 @@ impl Drop for Egress {
 
 /// Closes the pods and releases the prepared layers it holds, whatever
 /// the test did.
-struct Held<'a> {
-    pods: &'a Pods,
+struct Held<'a, R: Replica> {
+    pods: &'a R,
     open: Vec<ReplicaPodId>,
     prepared: Vec<PreparedId>,
 }
 
-impl Drop for Held<'_> {
+impl<R: Replica> Drop for Held<'_, R> {
     fn drop(&mut self) {
         for pod in self.open.drain(..) {
             if let Err(e) = self.pods.close(&pod) {
@@ -271,7 +273,13 @@ fn shown(report: &TestReport) -> String {
 }
 
 /// One command in a container of an open pod.
-fn exec(pods: &Pods, pod: &ReplicaPodId, container: &str, program: &str, args: &[&str]) -> String {
+fn exec<S: Sandbox>(
+    pods: &ReplicaPods<OciImageStore, S, PostgresData<LinuxSandbox>>,
+    pod: &ReplicaPodId,
+    container: &str,
+    program: &str,
+    args: &[&str],
+) -> String {
     let id = pods.sandbox(pod).expect("the pod's sandbox");
     let out = pods
         .sandbox_port()
@@ -298,7 +306,12 @@ fn exec(pods: &Pods, pod: &ReplicaPodId, container: &str, program: &str, args: &
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn psql(pods: &Pods, pod: &ReplicaPodId, url: &str, sql: &str) -> String {
+fn psql<S: Sandbox>(
+    pods: &ReplicaPods<OciImageStore, S, PostgresData<LinuxSandbox>>,
+    pod: &ReplicaPodId,
+    url: &str,
+    sql: &str,
+) -> String {
     exec(
         pods,
         pod,
@@ -319,29 +332,8 @@ fn psql(pods: &Pods, pod: &ReplicaPodId, url: &str, sql: &str) -> String {
     )
 }
 
-/// The fixture's configuration loads, and its images are the ones every
-/// pod test here pulls: a test with no host, run by every `cargo test`.
-#[test]
-fn fixture_config_loads() {
-    let config = load(&operator(&fixture_config()), &LoadPolicy::default()).expect("loads");
-    let digests: Vec<&str> = config
-        .containers
-        .iter()
-        .map(|c| c.digest.as_str())
-        .collect();
-    assert_eq!(digests, [NODE, POSTGRES]);
-    assert_eq!(config.prepare.egress, ["registry.npmjs.org:443"]);
-    for files in ["hidden/throws.test.js", "hidden/late.test.js"] {
-        load(&with_baseline_files(files), &LoadPolicy::default()).expect("a hidden variant");
-    }
-    fixture_workspace();
-}
-
-#[test]
-#[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
-fn node_fixture_end_to_end() {
-    let total = Instant::now();
-    let scratch = Scratch::new("replica");
+/// The static shim, copied into the scratch directory with mode 0755.
+fn shim_copy(scratch: &Scratch) -> PathBuf {
     let shim = scratch.path("shim");
     fs::copy(
         named_binary(
@@ -353,12 +345,20 @@ fn node_fixture_end_to_end() {
     )
     .expect("copy the shim");
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod the shim");
+    shim
+}
 
-    // Docker Official Images carry no signature; the configuration is the
-    // operator's, so its pulls are `Operator` pulls (ADR-032).
+/// A store of the test's own. Docker Official Images carry no signature;
+/// the configurations are the operator's, so their pulls are `Operator`
+/// pulls (ADR-032).
+fn image_store(scratch: &Scratch) -> Arc<OciImageStore> {
     let mut store_config = StoreConfig::new(dial()).expect("config");
     store_config.signatures = SignaturePolicy::off();
-    let store = Arc::new(OciImageStore::open(&scratch.path("store"), store_config).expect("open"));
+    Arc::new(OciImageStore::open(&scratch.path("store"), store_config).expect("open"))
+}
+
+/// Pulls `node:22` and `postgres:17` by the pinned digests, timed.
+fn pull_images(store: &OciImageStore) {
     for (image, digest) in [("library/node", NODE), ("library/postgres", POSTGRES)] {
         timed(&format!("pull {image}"), || {
             store
@@ -371,11 +371,18 @@ fn node_fixture_end_to_end() {
                 .unwrap_or_else(|e| panic!("pull {image}: {e}"))
         });
     }
-    let sandbox = Arc::new(
+}
+
+fn linux_sandbox(
+    scratch: &Scratch,
+    store: &Arc<OciImageStore>,
+    shim: PathBuf,
+) -> Arc<LinuxSandbox> {
+    Arc::new(
         LinuxSandbox::new(LinuxSandboxConfig {
             parent: parent(),
             root: scratch.path("sandbox"),
-            rootfs: Box::new(OciRootfs(Arc::clone(&store))),
+            rootfs: Box::new(OciRootfs(Arc::clone(store))),
             host: HostOverrides {
                 allow_runner_swap: false,
                 allow_module_autoload: true,
@@ -387,12 +394,20 @@ fn node_fixture_end_to_end() {
             shim: Some(shim),
         })
         .unwrap_or_else(|e| panic!("new: {e}")),
-    );
-    // The data adapter of a pod: the database image's `Env` (PATH) next to
-    // the configuration's libpq variables.
+    )
+}
+
+/// The parts of a replica adapter over `sandbox`, its data adapters on the
+/// plain Linux sandbox: the database image's `Env` (PATH) next to the
+/// configuration's libpq variables.
+fn parts<S: Sandbox>(
+    sandbox: Arc<S>,
+    linux: &Arc<LinuxSandbox>,
+    store: &Arc<OciImageStore>,
+) -> Parts<OciImageStore, S, PostgresData<LinuxSandbox>> {
     let data = {
-        let sandbox = Arc::clone(&sandbox);
-        let store = Arc::clone(&store);
+        let sandbox = Arc::clone(linux);
+        let store = Arc::clone(store);
         Box::new(move |plan: &DataPlan| {
             let pulled = store
                 .pull(&ImageRef {
@@ -431,17 +446,47 @@ fn node_fixture_end_to_end() {
             })
         })
     };
-    let pods: Pods = ReplicaPods::new(Parts {
-        images: Arc::clone(&store),
-        sandbox: Arc::clone(&sandbox),
+    Parts {
+        images: Arc::clone(store),
+        sandbox,
         data,
         data_prefix: PREFIX.to_owned(),
         shim_path: SHIM_PATH.to_owned(),
         platform: platform().to_owned(),
         user: USER,
         policy: LoadPolicy::default(),
-    })
-    .expect("the parts");
+    }
+}
+
+/// The fixture's configuration loads, and its images are the ones every
+/// pod test here pulls: a test with no host, run by every `cargo test`.
+#[test]
+fn fixture_config_loads() {
+    let config = load(&operator(&fixture_config()), &LoadPolicy::default()).expect("loads");
+    let digests: Vec<&str> = config
+        .containers
+        .iter()
+        .map(|c| c.digest.as_str())
+        .collect();
+    assert_eq!(digests, [NODE, POSTGRES]);
+    assert_eq!(config.prepare.egress, ["registry.npmjs.org:443"]);
+    for files in ["hidden/throws.test.js", "hidden/late.test.js"] {
+        load(&with_baseline_files(files), &LoadPolicy::default()).expect("a hidden variant");
+    }
+    fixture_workspace();
+}
+
+#[test]
+#[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn node_fixture_end_to_end() {
+    let total = Instant::now();
+    let scratch = Scratch::new("replica");
+    let shim = shim_copy(&scratch);
+    let store = image_store(&scratch);
+    pull_images(&store);
+    let sandbox = linux_sandbox(&scratch, &store, shim);
+    let pods: Pods =
+        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -650,4 +695,15 @@ fn node_fixture_end_to_end() {
         "replica acceptance: total {:.1} s",
         total.elapsed().as_secs_f64()
     );
+}
+
+/// Cal.diy at its pinned commit through the shipped configuration
+/// `replicas/cal-diy.toml` (#13, part 4): the install through the egress,
+/// the seal, an offline Verify pod and its vitest suites (`cal.rs`). The
+/// `replica-acceptance` workflow runs it on both architectures; the
+/// `oci-acceptance` workflow skips it.
+#[test]
+#[ignore = "network: GitHub, Docker Hub, registry.yarnpkg.com and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation, about 10 GiB of memory; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn cal_diy() {
+    cal::cal_diy();
 }

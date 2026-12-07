@@ -1,6 +1,6 @@
 # ADR-057: Seal caps for dependency layers
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-03
 
 Part 1 of #13 (replica configurations). Amends ADR-042 D5 (the caps) and
@@ -38,6 +38,22 @@ directories at 0.054-0.105 per file, a ratio measured on 80 sampled
 tarballs per repository. Where a lockfile has one entry per resolution
 the result is a lower bound. Part 4 of #13 seals Cal.diy's tree for real
 and prints its node count and bytes; that measurement settles this ADR.
+
+**Measured** in part 4 (`replica::cal_diy` in the `replica-acceptance`
+workflow, ADR-058 D10; Cal.diy at commit `ae027bb7`, its `node_modules`
+after the install, Prisma's engines and its generated client stub):
+
+| Leg | Runs (attempts), 2026-12-04 to 2026-12-07 | Nodes (files and symlinks) | Bytes |
+| --- | --- | --- | --- |
+| x86_64 | 47301699759, 47305022663 (2), 47881533000 (2), 47897194391 (3) | 299,006 (269,260) | 3,278,224,334 |
+| arm64 | the same 8 runs | 299,004 (269,258) | 3,236,137,230 |
+| dev host, x86_64 | 1 (2026-12-04) | 298,995 | 3,278,197,500 |
+
+Every run of a leg sealed the same count. The estimate, ≈ 277,000, was
+7.4 % low, as a lower bound should be. Against the caps of D1: 29.9 % of
+the 1,000,000 nodes and 48.9 % of the 6,701,450,944 bytes a 6 GiB
+workspace allows; the bytes left for paths and link targets beyond the
+file data are not printed apart.
 
 Under the export's caps the seal of the first replica fails with
 `TooManyNodes { max: 200000 }`, so the cap blocks #13.
@@ -447,6 +463,8 @@ the code, not measured unless the line says so:
 Part 4 of #13 seals Cal.diy's dependency tree on both CI legs
 (`replica-acceptance`, x86_64 and arm64) and prints its node count and
 bytes, and both are under the caps of D1. The measured numbers replace
-the estimates in Context here. A count over 1,000,000, or bytes over the
+the estimates in Context here. *Part 4*: met, the measured table in
+Context (299,004-299,006 nodes, 3.24-3.28 GB, under 1,000,000 and
+6,701,450,944). A count over 1,000,000, or bytes over the
 budget, fails that seal closed with a detail that names the cap, and this
 ADR is revisited with the measured numbers before it is accepted.

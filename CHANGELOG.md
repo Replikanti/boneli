@@ -1686,9 +1686,47 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `oci-acceptance` workflow, which now also runs on PRs that touch
   `crates/boneli-replica-toml/**` and builds the egress proxy for it,
   `BONELI_EGRESS_BINARY`).
+- The first replica (part 4 of #13, ADR-058 and ADR-057):
+  `replicas/cal-diy.toml`, written by hand for Cal.diy (the MIT community
+  edition of Cal.com) at a pinned commit from the repository's own CI,
+  vitest and Prisma files; no file of Cal.diy is shipped. Prepare runs
+  Yarn 4's install with install scripts off through `boneli-egress`
+  (registry.yarnpkg.com and binaries.prisma.sh on 443, nothing else),
+  fetches the Prisma engines and writes `@prisma/client`'s stub; every
+  run pod generates the Prisma client and builds the platform packages
+  offline, migrates and seeds PostgreSQL, and runs the timezone,
+  integration and unit suites. Its single-test command turns each ` > `
+  of the pattern into `(?: | > )`, so a title that holds ` > ` itself is
+  selected too. `every_shipped_replica_parses` loads every
+  file under `replicas/` as an operator configuration.
+  `replica::cal_diy` in `boneli_acceptance_sandbox` runs it end to end
+  and prints the numbers ADR-058 D8 and ADR-057 record; the new
+  `replica-acceptance` workflow runs it on x86_64 and arm64, weekly, on
+  dispatch and on PRs that touch `replicas/**`,
+  `crates/boneli-replica-toml/**`, the test (`tests/replica/**` and
+  `tests/sandbox.rs` of `boneli-acceptance`) or the workflow (not a required
+  check); `oci-acceptance` skips it. Measured on the hosted runners: a
+  green baseline on both legs (4,146 unit cases passed on each), the
+  sealed tree 299,004-299,006 nodes and 3.24-3.28 GB (under 1,000,000
+  and 6.7 GB), egress to exactly the two hosts and nothing refused, the
+  run 6-10 minutes after the build, no exclusion on either leg (the unit
+  suite sets `CI` as Cal.diy's own CI does, which skips a wall-clock
+  benchmark that failed 2 of 3 full arm64 runs). A suite with exclusions
+  is run once more without them in every run, as their evidence.
+  ADR-057 and ADR-058 are accepted.
 
 ### Changed
 
+- `boneli-replica-toml` (part 4 of #13, ADR-058 D7): a single test now
+  takes skipped cases of other names next to the selected one. vitest
+  4.1.8 writes every case of the selected file that its `-t` filter
+  left out as `<skipped/>` (measured on Cal.diy), so the old rule (only
+  cases of exactly that file and name) made every vitest single test
+  `Selection`. A case of another name or file that is not skipped is
+  still `Selection`, a report with no case of the selected name too, and
+  green still needs every selected case passed. vitest's report layout,
+  measured with 4.1.8, confirms `junit::case_file`: the test file
+  relative to the project root in `classname`, no `file`.
 - `boneli-sandbox-linux` (part 1 of #13, ADR-057 proposed): `seal` walks
   with caps of its own, `Caps::for_seal`: 1,000,000 nodes, 2,000,000 names
   and `workspace_bytes + 259,000,000` bytes, so a dependency tree past the

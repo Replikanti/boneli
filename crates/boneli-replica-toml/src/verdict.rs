@@ -183,11 +183,16 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
     Ok(TestReport { runs, green })
 }
 
-/// A single test's report. The report must hold at least one case and
-/// only cases of exactly `file` and `name` (a test runner's file filter
-/// may match more files than the one asked for); otherwise `Selection`,
-/// never green. Green only when the suite exited 0 and every case passed:
-/// a skipped case is no pass, and a failed one is never tolerated.
+/// A single test's report. The report must hold at least one case of
+/// exactly `file` and `name`, and every other case must be skipped:
+/// vitest's name filter marks the cases it does not select as skipped and
+/// its `junit` reporter still writes them (measured on Cal.diy, part 4 of
+/// #13, ADR-058 D6), and a runner's file filter may match more files than
+/// the one asked for. A case of another file or name that is not skipped
+/// ran, and makes the report `Selection`, never green; so does a report
+/// with no case of the selection. Green only when the suite exited 0 and
+/// every selected case passed: a skipped case is no pass, and a failed
+/// one is never tolerated.
 pub fn single(
     tests: &Tests,
     file: &RelativePath,
@@ -212,19 +217,30 @@ pub fn single(
             file.as_str()
         )));
     }
+    let selected = |c: &TestCase| of_selected_file(c, file) && c.name == name;
     if let Some(other) = cases
         .iter()
-        .find(|c| !of_selected_file(c, file) || c.name != name)
+        .find(|c| !selected(c) && c.outcome != CaseOutcome::Skipped)
     {
         return Err(selection(format!(
-            "the report holds the case {:?} in {:?}, which was not selected",
+            "the report holds the case {:?} in {:?}, which was not selected and not skipped",
             escape_for_detail(&other.name),
             escape_for_detail(&other.file)
         )));
     }
+    if !cases.iter().any(selected) {
+        return Err(selection(format!(
+            "the report of {:?} in {:?} holds no case of it, only skipped ones",
+            escape_for_detail(name),
+            file.as_str()
+        )));
+    }
     agree(tests, &output, &cases)?;
     let green = output.status == ExitStatus::Code(0)
-        && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
+        && cases
+            .iter()
+            .filter(|c| selected(c))
+            .all(|c| c.outcome == CaseOutcome::Passed);
     Ok(TestReport {
         runs: vec![SuiteRun {
             suite: output.suite,
