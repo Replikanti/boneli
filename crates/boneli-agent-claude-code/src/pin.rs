@@ -5,12 +5,84 @@
 //! that sets or bumps a pin, and ADR-053 records the manifest's SHA-256.
 //! At run time only the size and the SHA-256 are checked
 //! ([`Pin::check`]), and [`prepare_binary`](crate::prepare_binary) seals
-//! exactly the bytes it checked. This part has the type only; part 3 adds
-//! the pinned release.
+//! exactly the bytes it checked. [`VERSION`] and the four platform pins
+//! are the release ADR-053 D5 records, with the manifest's SHA-256 and how
+//! its signature was checked.
 
 use std::fmt;
 
 use boneli_https::Sha256;
+
+/// The pinned release: the stable channel's version on 2026-12-03
+/// (`<DOWNLOAD_BASE>/stable` answered `2.1.332`).
+pub const VERSION: &str = "2.1.332";
+
+/// Where Claude Code's releases are published: the release's manifest is
+/// `<base>/<version>/manifest.json`, its detached signature
+/// `manifest.json.sig`, and a platform's binary `<base>/<version>/<platform>/claude`.
+pub const DOWNLOAD_BASE: &str = "https://downloads.claude.ai/claude-code-releases";
+
+/// The SHA-256 of the pinned release's `manifest.json`, whose signature by
+/// the key `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE` was checked by hand
+/// (ADR-053, D5). The four pins below are its `linux-*` entries.
+pub const MANIFEST_SHA256: &str =
+    "4b1e07e7935179dbfc6046e88739c9058897572a2e98e2679ddabe63ff37a570";
+
+/// `linux-x64` of [`VERSION`]: glibc, x86_64.
+pub const LINUX_X64: Pin = Pin {
+    version: VERSION,
+    platform: "linux-x64",
+    size: 402_325_736,
+    sha256: hex32("a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026"),
+};
+
+/// `linux-arm64` of [`VERSION`]: glibc, aarch64.
+pub const LINUX_ARM64: Pin = Pin {
+    version: VERSION,
+    platform: "linux-arm64",
+    size: 385_475_840,
+    sha256: hex32("50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0"),
+};
+
+/// `linux-x64-musl` of [`VERSION`]: musl, x86_64.
+pub const LINUX_X64_MUSL: Pin = Pin {
+    version: VERSION,
+    platform: "linux-x64-musl",
+    size: 386_855_640,
+    sha256: hex32("81f466623d672aed9504ad29b8bb2f240b24f3cc05c255054649250720a1900f"),
+};
+
+/// `linux-arm64-musl` of [`VERSION`]: musl, aarch64.
+pub const LINUX_ARM64_MUSL: Pin = Pin {
+    version: VERSION,
+    platform: "linux-arm64-musl",
+    size: 373_170_864,
+    sha256: hex32("122dd3751257a9e769d8c08b19d16e45f3e86c43a09e18d7182fc01c81143246"),
+};
+
+/// The four pins of [`VERSION`].
+pub const PINS: [Pin; 4] = [LINUX_X64, LINUX_ARM64, LINUX_X64_MUSL, LINUX_ARM64_MUSL];
+
+/// 64 lowercase hex digits as 32 bytes; anything else fails the build,
+/// since the pins are constants.
+const fn hex32(text: &str) -> [u8; 32] {
+    const fn digit(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => panic!("not a lowercase hex digit"),
+        }
+    }
+    let bytes = text.as_bytes();
+    assert!(bytes.len() == 64, "not 64 hex digits");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = digit(bytes[2 * i]) * 16 + digit(bytes[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
 
 /// One platform's build of one Claude Code release.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +140,16 @@ impl fmt::Display for PinProblem {
 }
 
 impl Pin {
+    /// Where this build is downloaded from: `<base>/<version>/<platform>/claude`.
+    pub fn url(&self) -> String {
+        format!("{DOWNLOAD_BASE}/{}/{}/claude", self.version, self.platform)
+    }
+
+    /// The pin of the platform the manifest names `platform`.
+    pub fn for_platform(platform: &str) -> Option<Pin> {
+        PINS.into_iter().find(|p| p.platform == platform)
+    }
+
     /// Whether `bytes` are the pinned binary: the size first, so a binary
     /// of another size is refused before a byte of it is hashed, then the
     /// SHA-256.
@@ -159,5 +241,64 @@ pub(crate) mod tests {
         );
         let printed = format!("{pin:?}");
         assert!(printed.contains("0.0.0-test") && printed.contains(&hex(&pin.sha256)));
+    }
+
+    /// The release's `manifest.json` as published, byte for byte, and its
+    /// detached signature next to it
+    /// (`tests/data/claude-code-2.1.332-manifest.json.sig`): the signature
+    /// is checked by hand with `gpg` at the PR that sets a pin (ADR-053,
+    /// D5), not here; this test ties the pins to the signed bytes.
+    const MANIFEST: &[u8] = include_bytes!("../tests/data/claude-code-2.1.332-manifest.json");
+
+    #[test]
+    fn release_pins_are_the_manifest_entries() {
+        // The checked-in manifest is the one whose SHA-256 is recorded.
+        assert_eq!(hex(&sha256(MANIFEST)), MANIFEST_SHA256);
+        let manifest = boneli_json::parse(
+            MANIFEST,
+            &boneli_json::Limits::new(4_096, 8, 1_024).expect("limits"),
+        )
+        .expect("the manifest is JSON");
+        assert_eq!(
+            manifest.get("version").and_then(|v| v.as_str()),
+            Some(VERSION)
+        );
+        let platforms = manifest
+            .get("platforms")
+            .and_then(|p| p.as_object())
+            .expect("platforms");
+        // Every linux entry of the manifest is a pin, in the manifest's
+        // terms: the binary's name, its size and its SHA-256.
+        let linux: Vec<&str> = platforms
+            .keys()
+            .filter(|k| k.starts_with("linux-"))
+            .collect();
+        assert_eq!(linux.len(), PINS.len(), "{linux:?}");
+        for pin in &PINS {
+            assert_eq!(pin.version, VERSION);
+            let entry = platforms.get(pin.platform).expect("the pin's platform");
+            assert_eq!(entry.get("binary").and_then(|v| v.as_str()), Some("claude"));
+            assert_eq!(
+                entry
+                    .get("size")
+                    .and_then(|v| v.as_number())
+                    .and_then(|n| n.as_u64()),
+                Some(pin.size),
+                "{}",
+                pin.platform
+            );
+            assert_eq!(
+                entry.get("checksum").and_then(|v| v.as_str()),
+                Some(hex(&pin.sha256).as_str()),
+                "{}",
+                pin.platform
+            );
+            assert_eq!(Pin::for_platform(pin.platform), Some(*pin));
+        }
+        assert_eq!(Pin::for_platform("darwin-arm64"), None);
+        assert_eq!(
+            LINUX_X64.url(),
+            "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude"
+        );
     }
 }

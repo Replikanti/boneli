@@ -1,13 +1,16 @@
 //! The Claude Code binary as a sealed layer (ADR-053, D5).
 //!
 //! [`prepare_binary`] checks the bytes against their [`Pin`], builds a
-//! workspace that holds them as one executable at [`BINARY_PATH`], creates
-//! a `Prepare` pod from it, seals [`BINARY_DIR`] and destroys the pod.
-//! Every agent pod mounts the layer read-only at
-//! `/workspace/.boneli-claude-code`, so the bytes that run are the bytes
-//! that were hashed, with no window between check and use, and the export
-//! skips the mount (ADR-042, D5), so the binary never enters a diff. #32
-//! calls it once per runner start.
+//! workspace that holds them as the executable at [`BINARY_PATH`] next to
+//! Claude Code's constant configuration ([`binary_tree`]), creates a
+//! `Prepare` pod from it, seals [`BINARY_DIR`] and destroys the pod. Every
+//! agent pod mounts the layer read-only at `/workspace/.boneli-claude-code`,
+//! so the bytes that run are the bytes that were hashed, with no window
+//! between check and use; the configuration directory, claude's `HOME`
+//! and the file `CLAUDE_ENV_FILE` names are on the same read-only mount, so
+//! nothing in the pod can write them; and the export skips the mount
+//! (ADR-042, D5), so none of it enters a diff. #32 calls it once per runner
+//! start.
 
 use std::fmt;
 
@@ -17,6 +20,7 @@ use boneli_app::{
 };
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, PathRule, Workspace};
 
+use crate::invocation::{CLAUDE_JSON, ENV_INDIRECTION, USER_SETTINGS_JSON};
 use crate::pin::{Pin, PinProblem};
 
 /// The workspace directory the layer seals; a repository that holds it
@@ -25,6 +29,44 @@ pub const BINARY_DIR: &str = ".boneli-claude-code";
 
 /// The binary's path in the workspace.
 pub const BINARY_PATH: &str = ".boneli-claude-code/claude";
+
+/// Claude Code's `.claude.json` in the workspace: [`CLAUDE_JSON`], so
+/// claude finds one and does not try to create it.
+pub const CLAUDE_JSON_PATH: &str = ".boneli-claude-code/config/.claude.json";
+
+/// The user settings file in the workspace: [`USER_SETTINGS_JSON`].
+pub const SETTINGS_PATH: &str = ".boneli-claude-code/config/settings.json";
+
+/// An empty file that makes claude's `HOME` a directory of the layer: the
+/// workspace format holds no empty directory (ADR-042, D1).
+pub const HOME_ANCHOR_PATH: &str = ".boneli-claude-code/home/.boneli";
+
+/// The file `CLAUDE_ENV_FILE` names, in the workspace: [`ENV_INDIRECTION`].
+pub const ENV_INDIRECTION_FILE: &str = ".boneli-claude-code/workload-env.sh";
+
+/// The sealed tree, in byte order of the paths: the binary, then the
+/// constants every agent pod reads from the layer (ADR-053, D5).
+pub fn binary_tree(binary: Vec<u8>) -> Vec<(&'static str, Kind, Vec<u8>)> {
+    vec![
+        (BINARY_PATH, Kind::Executable, binary),
+        (
+            CLAUDE_JSON_PATH,
+            Kind::File,
+            CLAUDE_JSON.as_bytes().to_vec(),
+        ),
+        (
+            SETTINGS_PATH,
+            Kind::File,
+            USER_SETTINGS_JSON.as_bytes().to_vec(),
+        ),
+        (HOME_ANCHOR_PATH, Kind::File, Vec::new()),
+        (
+            ENV_INDIRECTION_FILE,
+            Kind::File,
+            ENV_INDIRECTION.as_bytes().to_vec(),
+        ),
+    ]
+}
 
 /// The binary's absolute path in an agent pod: the workspace is
 /// `/workspace` in the first container (ADR-042, D4).
@@ -127,18 +169,22 @@ impl PathRule for TreeRule {
 }
 
 /// The room the workspace gets beyond the binary: 1 MiB for the page
-/// rounding of the file and the directory's own pages.
+/// rounding of the binary, the four small files of [`binary_tree`] (at
+/// most one 4,096-byte page each, their content is under 200 bytes) and
+/// the directories' own pages, 16 KiB and a few pages in all.
 pub const WORKSPACE_SLACK: u64 = 1 << 20;
 
 /// The smallest `/tmp` and `/dev/shm`: one page of 4,096 bytes, what the
 /// kernel rounds a tmpfs of 1 byte up to; nothing runs in the pod.
 pub const PREPARE_TMP_BYTES: u64 = 4_096;
 
-/// The prepare pod's inodes: the root, [`BINARY_DIR`] and the binary are
-/// 3, doubled because a host that labels files (SELinux) charges each
-/// label to the same budget, at most one inode's worth each (ADR-042, D4,
-/// "Known limit": 12 nodes needed 14 on the dev host).
-pub const PREPARE_INODES: u64 = 6;
+/// The prepare pod's inodes: the nodes of [`binary_tree`] are 9 (the
+/// root, [`BINARY_DIR`], the binary, `config` with its two files, `home`
+/// with its anchor, and the indirection file), doubled because a host
+/// that labels files (SELinux) charges each label to the same budget, at
+/// most one inode's worth each (ADR-042, D4, "Known limit": 12 nodes
+/// needed 14 on the dev host).
+pub const PREPARE_INODES: u64 = 18;
 
 /// The prepare pod's limits for a binary of `size` bytes: the workspace
 /// holds the binary ([`WORKSPACE_SLACK`] more), everything else is the
@@ -160,10 +206,11 @@ pub fn prepare_limits(size: u64) -> PodLimits {
 }
 
 /// Checks `bytes` against `pin`, then seals them as the layer every agent
-/// pod mounts: a `Prepare` pod from a workspace that holds them as one
-/// executable at [`BINARY_PATH`], sealed at [`BINARY_DIR`], destroyed
-/// whatever the seal did. The bytes are moved into the workspace, so the
-/// runner holds them twice at most: once as the file and once encoded.
+/// pod mounts: a `Prepare` pod from a workspace that holds them as the
+/// executable at [`BINARY_PATH`] and the constants of [`binary_tree`],
+/// sealed at [`BINARY_DIR`], destroyed whatever the seal did. The bytes are
+/// moved into the workspace, so the runner holds them twice at most: once
+/// as the file and once encoded.
 pub fn prepare_binary(
     sandbox: &dyn Sandbox,
     spec: &BinarySpec,
@@ -174,15 +221,18 @@ pub fn prepare_binary(
     let size = pin.size;
     // Constants, valid under their rules: a failure here is a bug, and it
     // fails before any pod exists.
-    let path = TreePath::parse(BINARY_PATH.as_bytes())
-        .map_err(|e| PrepareError::Workspace(format!("{e:?}")))?;
+    let mut entries = Vec::new();
+    for (path, kind, data) in binary_tree(bytes) {
+        let path = TreePath::parse(path.as_bytes())
+            .map_err(|e| PrepareError::Workspace(format!("{e:?}")))?;
+        entries.push((path, kind, data));
+    }
     let dir =
         RelativePath::parse(BINARY_DIR).map_err(|e| PrepareError::Workspace(format!("{e:?}")))?;
     let name =
         ContainerName::parse("prepare").map_err(|e| PrepareError::Workspace(format!("{e:?}")))?;
-    let workspace =
-        Workspace::<TreeRule>::from_sorted([(path, Kind::Executable, bytes)], DEFAULT_MAX_NODES)
-            .map_err(|e| PrepareError::Workspace(e.to_string()))?;
+    let workspace = Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES)
+        .map_err(|e| PrepareError::Workspace(e.to_string()))?;
     let encoded = workspace.encode();
     drop(workspace);
     let pod = SandboxSpec {
@@ -330,15 +380,97 @@ mod tests {
         assert_eq!(pod.phase, Phase::Prepare);
         assert_eq!(pod.user, 1000);
         assert!(pod.brokers.is_empty() && pod.dependencies.is_empty());
-        // The workspace is the one executable, byte for byte.
+        // The workspace is the binary tree, the executable byte for byte.
         let workspace = Workspace::<TreeRule>::decode(pod.workspace.as_bytes(), DEFAULT_MAX_NODES)
             .expect("decode");
         let entries: Vec<_> = workspace.iter().collect();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].0.as_bytes(), BINARY_PATH.as_bytes());
         assert_eq!(entries[0].1, Kind::Executable);
         assert_eq!(entries[0].2, &bytes[..]);
+        for ((path, kind, data), (want_path, want_kind, want_data)) in
+            entries.iter().zip(binary_tree(bytes.clone()))
+        {
+            assert_eq!(path.as_bytes(), want_path.as_bytes());
+            assert_eq!(*kind, want_kind);
+            assert_eq!(*data, &want_data[..]);
+        }
         assert_eq!(pod.limits, prepare_limits(bytes.len() as u64));
+    }
+
+    #[test]
+    fn binary_layer_tree_is_exact() {
+        let tree = binary_tree(b"BIN".to_vec());
+        let listed: Vec<(&str, Kind, &[u8])> = tree
+            .iter()
+            .map(|(p, k, d)| (*p, *k, d.as_slice()))
+            .collect();
+        let settings: &[u8] = br#"{"crossSessionInbound":"refuse","pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}"#;
+        let indirection: &[u8] =
+            b"# boneli workload environment\nunset CLAUDE_CODE_OAUTH_TOKEN\n. /tmp/boneli/workload.env || exit 125\n";
+        assert_eq!(
+            listed,
+            [
+                (".boneli-claude-code/claude", Kind::Executable, &b"BIN"[..]),
+                (".boneli-claude-code/config/.claude.json", Kind::File, b"{}"),
+                (
+                    ".boneli-claude-code/config/settings.json",
+                    Kind::File,
+                    settings
+                ),
+                (".boneli-claude-code/home/.boneli", Kind::File, b""),
+                (
+                    ".boneli-claude-code/workload-env.sh",
+                    Kind::File,
+                    indirection
+                ),
+            ]
+        );
+        // In byte order, as `from_sorted` takes them, and every path under
+        // the sealed directory.
+        let mut sorted = listed.clone();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        assert_eq!(sorted, listed);
+        for (path, _, _) in &listed {
+            assert!(path.starts_with(".boneli-claude-code/"), "{path}");
+        }
+        // The absolute paths claude is given are these, in the first
+        // container's workspace (ADR-042, D4).
+        use crate::invocation::{CONFIG_DIR, ENV_INDIRECTION_PATH, HOME_DIR};
+        assert_eq!(BINARY_PROGRAM, format!("/workspace/{BINARY_PATH}"));
+        assert_eq!(
+            format!("{CONFIG_DIR}/settings.json"),
+            format!("/workspace/{SETTINGS_PATH}")
+        );
+        assert_eq!(
+            format!("{CONFIG_DIR}/.claude.json"),
+            format!("/workspace/{CLAUDE_JSON_PATH}")
+        );
+        assert_eq!(
+            format!("{HOME_DIR}/.boneli"),
+            format!("/workspace/{HOME_ANCHOR_PATH}")
+        );
+        assert_eq!(
+            ENV_INDIRECTION_PATH,
+            format!("/workspace/{ENV_INDIRECTION_FILE}")
+        );
+    }
+
+    #[test]
+    fn prepare_limits_count_the_nodes() {
+        // The nodes of the tree: the root, every directory a path implies
+        // and every entry.
+        let mut nodes = std::collections::BTreeSet::new();
+        nodes.insert(String::new());
+        for (path, _, _) in binary_tree(Vec::new()) {
+            let parts: Vec<&str> = path.split('/').collect();
+            for end in 1..=parts.len() {
+                nodes.insert(parts[..end].join("/"));
+            }
+        }
+        assert_eq!(nodes.len(), 9);
+        assert_eq!(PREPARE_INODES, 2 * nodes.len() as u64);
+        assert_eq!(prepare_limits(1).workspace_inodes, 18);
     }
 
     #[test]

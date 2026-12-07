@@ -472,7 +472,25 @@ Its `agent::` tests run `boneli-agent-claude-code` in
 credential. They need `BONELI_SHIM_BINARY` (as the shim's host tests;
 they fail, naming it, when it is unset), and `binary_layer_prepare_cost`
 needs more than 6 GB of available memory and prints what sealing a
-binary of the real size costs. Its `replica::node_fixture_end_to_end`
+binary of the real size costs. Its `agent::real` tests run the
+pinned Claude Code binary, named by `BONELI_CLAUDE_CODE_BINARY` (the
+file from `Pin::url`, checked against the pin when it is sealed; they
+fail, naming the variable, when it is unset), in such pods with no
+model call: claude talks to a fake Messages API the test serves on the
+broker socket, with a synthetic token, and each test prints every
+request it saw. They show the read-only configuration of ADR-053 D5
+(the layer refuses every write from an exec and a service, a whole
+scripted session runs on it, planted instruction sources take no
+effect, a file the session wrote or edited and that the workload
+rewrote reaches no request (claude's file-change note is off), messages
+sent to its cross-session socket reach no request, repository state a
+service planted and directory names a service or a command chose reach
+no request outside a tool result, and a session the fake drives to the
+context window ends without compaction, so no file is re-read outside a
+tool result; T7, T8 and T9 also run on a strict arm of the fake that
+refuses `system`-role messages);
+`--skip real_claude` leaves them out of a run without the binary. Its
+`replica::node_fixture_end_to_end`
 runs the pod adapter of `boneli-replica-toml` on the fixture project
 `fixtures/replica-node` (ADR-058, D9): `npm ci` of one package through
 the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
@@ -495,6 +513,7 @@ cargo build --release --locked -p boneli-egress
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
 ```
