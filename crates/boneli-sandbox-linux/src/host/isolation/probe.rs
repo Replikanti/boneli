@@ -36,6 +36,14 @@ pub(super) const STDOUT_ARG: &str = "boneli-probe-stdout=";
 /// The argument [`super::LAUNCH`] adds: the digits of 0 and 2 where the
 /// exec had them closed, before Rust's std opened the null device there.
 pub(super) const CLOSED_ARG: &str = "boneli-probe-closed=";
+/// The argument [`super::LAUNCH`] adds: how many entries it read from
+/// `/proc/self/environ`, the environment the adapter handed the exec.
+pub(super) const ENVIRON_ARG: &str = "boneli-probe-environ=";
+/// The code the launch ends with when it cannot hand the probe what the
+/// adapter handed the exec: [`super::LAUNCH`] for a closed descriptor 1,
+/// the probe for an environment that lost entries on the way (ADR-055,
+/// D4, "The Linux launcher's refusal code").
+pub(super) const REFUSED: i32 = 125;
 
 /// `setsid` by number, for perl's `syscall`: perl loads no module here.
 #[cfg(target_arch = "x86_64")]
@@ -98,8 +106,23 @@ pub(in crate::host) fn main() {
         .bytes()
         .map(|d| u64::from(d - b'0'))
         .collect();
+    let handed: u64 = args
+        .iter()
+        .find_map(|a| a.strip_prefix(ENVIRON_ARG)?.parse().ok())
+        .expect("the number of environment entries, from the launcher");
     // What it held when it started, before it opens anything.
     let fds = descriptors(stdout_fd, &closed);
+    // `env` sets the entries one by one, so of two with the same name only
+    // the last arrives (review of #218, run 3, finding 1): the launch
+    // fails before the probe observes anything.
+    let environ = fs::read("/proc/self/environ").expect("read environ");
+    if entries(&environ) != handed {
+        eprintln!(
+            "probe launch: the exec was handed {handed} environment entries, the probe has {}",
+            entries(&environ)
+        );
+        std::process::exit(REFUSED);
+    }
     let at = args
         .iter()
         .position(|a| a == protocol::MARKER)
@@ -450,6 +473,12 @@ fn os(path: &[u8]) -> &Path {
 }
 
 /// The descriptors this process holds: number, kind, device numbers.
+/// The number of entries of `environ`, the bytes of `/proc/self/environ`:
+/// each ends with a NUL byte, the empty ones too.
+fn entries(environ: &[u8]) -> u64 {
+    environ.iter().filter(|&&c| c == 0).count() as u64
+}
+
 /// The descriptors the adapter handed the exec: every one this process
 /// holds, the exec's standard output at `stdout_fd` reported as 1, its own
 /// 1, the launcher's null device, left out, and the numbers in `closed`,
@@ -1069,6 +1098,16 @@ mod tests {
     /// Review of #218, run 2: a descriptor the launcher named closed is
     /// reported closed, whatever std opened there, the copy of standard
     /// output is reported as 1, and a 0, 1 or 2 not held is closed.
+    /// Review of #218, run 3, finding 1: every entry counts, an empty one
+    /// and one with an empty name too, so the count `mapfile` took of the
+    /// same bytes matches.
+    #[test]
+    fn environ_entries_are_counted() {
+        assert_eq!(entries(b""), 0);
+        assert_eq!(entries(b"A=1\0A=2\0"), 2);
+        assert_eq!(entries(b"=hidden\0\0B=\n\xff\0"), 3);
+    }
+
     #[test]
     fn named_descriptors_are_reported_closed() {
         let fds = descriptors(2, &[0]);

@@ -343,11 +343,32 @@ closed. It then copies descriptor 1 to the lowest free descriptor from 3
 up (never 0 or 2, and never one a leaked descriptor holds), gives the
 harness the null device as descriptor 1, and execs the probe through
 `env -i` with the exec's own environment as the kernel recorded it
-(`/proc/self/environ`; bash adds `PWD` and `SHLVL` to what it passes on).
-Two more arguments name the copy and the closed descriptors. The probe
+(`/proc/self/environ`, read by `builtin mapfile`; bash adds `PWD` and
+`SHLVL` to what it passes on). Three more arguments name the copy, the
+closed descriptors and the number of environment entries read. The probe
 writes its lines through the copy and reports it as descriptor 1, the
 same open file the adapter handed. It reports the noted ones `closed`,
 not what std put there.
+
+The environment arrives as handed or the launch fails. `env` sets the
+entries one by one in their order, so the only change it makes is to
+replace an earlier entry of a name by a later one: of `A=1` and `A=2`
+only `A=2` would arrive, in the place of `A=1` (review of #218, run 3,
+finding 1). So the probe, before it observes anything, counts the
+entries of its own `/proc/self/environ` and ends with code 125 when the
+count differs from the launcher's, which the suite reports as a control
+violation. An equal count rules out a replacement, and no step adds an
+entry (`env -i` starts empty; the loader and std change nothing the
+probe reads), so with an equal count the probe has the entries the
+adapter handed, in their order, byte for byte. The other inputs the
+reviewer tried fail as well:
+
+- an entry without `=` becomes `env`'s command (127);
+- an environment past `ARG_MAX` fails the `exec` (126);
+- an empty name, a newline and bytes that are not UTF-8 pass unchanged.
+
+The launcher's own steps hand a crafted environment to bash, which
+reads some of it; what that leaves is known limit 1.
 
 What the launch leaves as the adapter set it, checked in part 3 against
 a direct exec of the same program (descriptor table and flags, the
@@ -357,14 +378,14 @@ environment, `SigBlk`, `SigIgn`, `SigCgt`, `Umask`, `Threads`, session,
 
 - descriptors above 2, with their flags (the copy takes the next free
   number and is not close-on-exec);
-- the environment, byte for byte;
+- the environment, byte for byte (checked as above);
 - the signal mask and the ignored signals (bash restores what it caught
   before `exec`);
 - the umask, the working directory, the session, the process group and
   the controlling terminal (bash runs without job control);
 - one task: every step is an `exec`.
 
-What it changes cannot hide a flaw. Two arguments are added: `argv[0]`
+What it changes cannot hide a flaw. Three arguments are added: `argv[0]`
 is the program the fixture names, and the probe reads only its own
 arguments. Descriptor 1 is the null device for the harness, while the
 adapter's descriptor 1 is the one reported. Negative controls on the
@@ -375,11 +396,21 @@ real adapter, each failing `descriptors`:
 - descriptor 2 closed, judged;
 - descriptor 1 closed, as a control.
 
-Two hand checks, each run once:
+Two more fail `environment`:
+
+- an entry with the name of the command's last variable put in front of
+  the command's own, as a control (code 125);
+- an exported function `mapfile` that drops its own entry from the
+  read, judged (the probe got a variable the command did not set).
+
+Hand checks, each run once:
 
 - With the launcher naming no closed descriptor, the closed-0 control
   passes, as it did under perl.
 - With the probe reporting its own descriptor 1, the file control
+  passes.
+- Without the probe's count check, the same-name control passes.
+- With `mapfile` in place of `builtin mapfile`, the function control
   passes.
 
 The launch ran on three bash versions, and the `Closed` controls passed
@@ -576,7 +607,9 @@ bounds the choice.
   the probe's over-limit allocation: "the pod's memory limit killed 4
   processes (1 group kills)").
 - **The Linux launcher's refusal code.** 125 is the code the Linux
-  probe's launch ends with when descriptor 1 is closed (D3). It follows
+  probe's launch ends with when descriptor 1 is closed, and the code the
+  probe ends with before it observes anything when its environment has
+  another number of entries than the launcher read (D3). It follows
   the convention of GNU `env`, `timeout` and `chroot`: 125 means the
   wrapper failed before the command ran, next to POSIX's 126 (found, not
   executable) and 127 (not found). The suite takes every exit code but
@@ -597,8 +630,9 @@ bounds the choice.
   exits 125 itself when it fails before it runs the probe (a variable it
   cannot set). That end also means the launch failed and the probe never
   ran, so the shared code points to the same place. The closed-1 control
-  of the Linux test pins the detail (`LAUNCH_REFUSED`). The cause is
-  named only in the launcher's message on standard error, which the
+  and the same-name control of the Linux test pin the detail
+  (`LAUNCH_REFUSED`). The cause is named only in the message on
+  standard error, which the
   suite's detail does not carry: the detail shows no standard error,
   since a detail never holds the secret.
 - **`find` cap.** 1,000,000 entries, above the 942,516 entries of the
@@ -767,7 +801,25 @@ Known limits:
    the adapter and its test, so no suite can bind a dishonest author; what
    a suite must prevent, an honest fixture that checks nothing, the
    controls and the vacuous-fixture rows prevent. Review of each adapter's
-   fixture is the rest.
+   fixture is the rest. The Linux launcher (D3) is in this limit too:
+   bash takes exported functions and `SHELLOPTS` from the environment
+   the adapter hands the exec (review of #218, run 3, finding 2), even
+   under `--posix`. `builtin mapfile` closes the route the reviewer
+   reproduced: with an exported function `mapfile`, its entry reaches the
+   probe as one more variable and fails `environment` (the Linux test's
+   `MapfileFunction` control). Two routes stay open, checked with bash
+   5.3.9:
+   - an exported function named `builtin` (or `command`) runs in place
+     of the builtin and can rewrite the entries read, the count with
+     them;
+   - `SHELLOPTS=xtrace` with a `PS4` that holds a command substitution
+     runs code before every traced command.
+
+   Either takes an environment built to steer the launcher, so an
+   adapter written to defeat its own test. What an honest adapter can
+   leak, any extra variable, still fails `environment`, because the
+   comparison is over the whole environment (D2); the Linux test's
+   `Environment` control pins that on the real adapter.
 2. A host directory stacked into the root overlay as a layer is found
    only where a canary lies in a directory the probe can read. `find`
    walks `/` and finds such a canary; the root's own device is judged

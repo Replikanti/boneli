@@ -256,7 +256,9 @@ systemd-run --user --scope -q -p Delegate=yes \
   all on the dev host at the 64 MiB floor, `cpu` the most). Its probe is
   the test binary, started by `bash --norc --noprofile --posix` (which
   hands it the exec's standard output, leaves a closed 0 or 2 closed and
-  names it, and is gone; never perl, which fills closed ones), in an
+  names it, passes the number of environment entries it read, which the
+  probe compares with its own before anything else, and is gone; never
+  perl, which fills closed ones), in an
   image of the probe, perl, bash, env and the libraries `ldd` lists for
   them, so the run needs `ldd`, `/usr/bin/bash` and `/usr/bin/env` too.
   The test prints the bash version it ran.

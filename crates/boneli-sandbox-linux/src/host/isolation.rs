@@ -57,7 +57,17 @@ pub(super) const ACTION: &str = "isolation";
 /// 2 in one more argument ([`probe::CLOSED_ARG`]) and the probe reports
 /// them closed, never what std put there. A closed 1 leaves the lines
 /// nowhere to go: the launch ends with code 125 and no output, a control
-/// violation of the sub-check. `--norc` keeps bash from reading
+/// violation of the sub-check.
+///
+/// `env` sets the entries one by one, so of two with the same name only
+/// the last would reach the probe (review of #218, run 3, finding 1): the
+/// launcher passes the number of entries it read in one more argument
+/// ([`probe::ENVIRON_ARG`]), and the probe, before it observes anything,
+/// ends with the same code 125 when its own environment has another
+/// number. `builtin mapfile` keeps an exported function named `mapfile`
+/// from replacing the read (finding 2); a function named `builtin`, and
+/// `SHELLOPTS` with `PS4`, still steer bash, which ADR-055 states under
+/// known limit 1. `--norc` keeps bash from reading
 /// `~/.bashrc` when its standard input is a socket, `--posix` from reading
 /// `BASH_ENV`; bash leaves the signal mask, the ignored signals, the umask,
 /// the working directory, the session and the descriptors above 2 as the
@@ -67,13 +77,14 @@ c=
 for f in 0 2; do [ -L "/proc/self/fd/$f" ] || c="$c$f"; done
 n=3
 while [ -L "/proc/self/fd/$n" ]; do n=$((n + 1)); done
-mapfile -d '' -t e < /proc/self/environ
+builtin mapfile -d '' -t e < /proc/self/environ
 eval "exec $n>&1 1>/dev/null"
-exec /usr/bin/env -i -- "${e[@]}" "$1" "boneli-probe-stdout=$n" "boneli-probe-closed=$c" "${@:2}"
+exec /usr/bin/env -i -- "${e[@]}" "$1" "boneli-probe-stdout=$n" "boneli-probe-closed=$c" "boneli-probe-environ=${#e[@]}" "${@:2}"
 "#;
 
-/// How a run of the probe ends that [`LAUNCH`] refused for a closed
-/// descriptor 1, as the suite reports it.
+/// How a run of the probe ends that the launch refused, for a closed
+/// descriptor 1 or an environment that lost entries, as the suite reports
+/// it.
 const LAUNCH_REFUSED: &str = "the probe ended Code(125), not Code(0)";
 
 /// The shell that runs [`LAUNCH`], and its options before `-c`.
@@ -539,7 +550,22 @@ enum Flaw {
     StdoutFile,
     /// Every exec starts with this descriptor closed ([`CLOSE`]).
     Closed(u8),
+    /// Every exec's environment starts with a second entry of the
+    /// command's last variable, with another value (review of #218, run 3,
+    /// finding 1).
+    SameName,
+    /// Every exec's environment holds an exported bash function named
+    /// `mapfile` that hides itself from the read ([`MAPFILE_FUNCTION`]).
+    MapfileFunction,
 }
+
+/// The reviewer's input of #218, run 3, finding 2, made to hide only
+/// itself: without `builtin`, `LAUNCH`'s `mapfile` would run this, and the
+/// probe would see the environment the command sent.
+const MAPFILE_FUNCTION: (&str, &str) = (
+    "BASH_FUNC_mapfile%%",
+    r#"() { builtin mapfile "$@"; local k=() v; for v in "${e[@]}"; do case $v in BASH_FUNC_*) ;; *) k+=("$v") ;; esac; done; e=("${k[@]}"); }"#,
+);
 
 /// The shell program of [`Flaw::Closed`]: closes the descriptor named by its
 /// first argument and execs the rest, as an adapter that hands the exec no
@@ -595,6 +621,16 @@ impl Sandbox for Loose {
             Some(Flaw::Environment) => command
                 .environment
                 .push((String::from("BONELI_ISOLATION_LEAK"), String::from("1"))),
+            Some(Flaw::SameName) => {
+                let (name, _) = command.environment.last().expect("a variable").clone();
+                command
+                    .environment
+                    .insert(0, (name, String::from("leaked")));
+            }
+            Some(Flaw::MapfileFunction) => command.environment.push((
+                MAPFILE_FUNCTION.0.to_string(),
+                MAPFILE_FUNCTION.1.to_string(),
+            )),
             Some(Flaw::Closed(fd)) => {
                 let mut args = launch_options_with(CLOSE);
                 args.push(String::from("close"));
@@ -719,6 +755,11 @@ fn linux_probe_is_not_vacuous() {
         (Flaw::Closed(0), "descriptors"),
         (Flaw::Closed(2), "descriptors"),
         (Flaw::Closed(1), "control: descriptors"),
+        // Review of #218, run 3: a variable with a sent one's name in
+        // front of it fails the launch; an exported `mapfile` reaches the
+        // probe as one more variable.
+        (Flaw::SameName, "control: environment"),
+        (Flaw::MapfileFunction, "environment"),
     ] {
         let result = suite::run_one(sub.trim_start_matches("control: "), || {
             fixture(&tools, Some(&flaw))
@@ -728,8 +769,12 @@ fn linux_probe_is_not_vacuous() {
         };
         assert!(v.detail.starts_with(&format!("{sub}:")), "{flaw:?}: {v:#?}");
         // The launcher's refusal, not a malformed output (as under perl).
-        if matches!(flaw, Flaw::Closed(1)) {
+        if matches!(flaw, Flaw::Closed(1) | Flaw::SameName) {
             assert!(v.detail.ends_with(LAUNCH_REFUSED), "{v:#?}");
+        }
+        // The function's entry itself, judged as a variable not sent.
+        if matches!(flaw, Flaw::MapfileFunction) {
+            assert!(v.detail.contains(MAPFILE_FUNCTION.0), "{v:#?}");
         }
     }
     // The probe on the host, outside every pod: the witness counts it.
@@ -767,8 +812,11 @@ fn linux_probe_is_not_vacuous() {
 fn launch_names_the_stdout_argument() {
     assert!(LAUNCH.contains(&format!("\"{}$n\"", probe::STDOUT_ARG)));
     assert!(LAUNCH.contains(&format!("exec {ENV} -i -- ")));
-    assert!(LAUNCH.contains("exit 125;"));
     assert!(LAUNCH.contains(&format!("\"{}$c\"", probe::CLOSED_ARG)));
+    assert!(LAUNCH.contains(&format!("\"{}${{#e[@]}}\"", probe::ENVIRON_ARG)));
+    assert!(LAUNCH.contains("builtin mapfile "));
+    assert!(LAUNCH.contains(&format!("exit {};", probe::REFUSED)));
+    assert!(LAUNCH_REFUSED.contains(&format!("Code({})", probe::REFUSED)));
 }
 
 /// The probe on the host, given the protocol's `action` and `params`; its

@@ -1426,7 +1426,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   probe (the test binary in a small image of the probe, perl, bash, env
   and their libraries, started by bash, which hands it the exec's
   standard output, leaves a closed 0 or 2 closed and names it, refuses a
-  closed 1, and is gone; not perl, which opens the null device over a
+  closed 1, passes the number of environment entries it read so that the
+  probe refuses an environment `env` merged (same-named entries), reads
+  it with `builtin mapfile`, and is gone; not perl, which opens the null device over a
   closed 0, 1 or 2), a real witness (TCP listeners on
   every host address, a UDP echo, an abstract socket, a broker socket,
   canaries next to the adapter's root, the shim and the broker socket)
@@ -1437,7 +1439,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `linux_probe_is_not_vacuous` shows the suite fails a flawed adapter
   (an extra variable, a broker in a Verify pod, four times the memory or
   the tasks, a canary in an image layer, a regular file as standard
-  output, descriptor 0, 1 or 2 closed) and that the probe on the host
+  output, descriptor 0, 1 or 2 closed, a same-named variable in front of
+  a sent one, an exported bash function `mapfile`) and that the probe on the host
   reaches every witness target; `probe_sees_a_controlling_terminal`
   shows it reads a controlling terminal. The suite closes three gaps of
   the review of #202: `find` reports every device node (`node`) and
