@@ -1,6 +1,6 @@
 # ADR-058: Replica configurations: the `Replica` port, the format and the JUnit reader
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-03
 
 Part 2 of #13 (replica configurations). A repository becomes a replica
@@ -55,7 +55,7 @@ format carries it:
 | Seed by a program | `prisma migrate deploy` + `prisma db seed` | `database:reset` | tsx seed | `[[data.step]]` with `{seed_url}` |
 | Per-run data | template + copy (ADR-048) | same | same | `[data] url` with `{database}`, `max_live_copies` |
 | Several suites, environment per suite | `timezone`, `integration`, `unit` | `NODE_OPTIONS` | one | `[[tests.suite]]`, 1-16, `environment` |
-| Per-architecture failures | deasync is prebuilt for x64 only | — | — | `exclude_amd64`, `exclude_arm64` on a suite (D5) |
+| Per-architecture failures | deasync is prebuilt for x64 only (estimated; in part 4 no test failed for it on arm64, D10) | — | — | `exclude_amd64`, `exclude_arm64` on a suite (D5) |
 | JUnit | vitest's built-in `junit` reporter | an added reporter | vitest | `[tests] junit` path, reader of D6 |
 
 Documenso's GitHub-only binary is a decision for its own issue, not a gap
@@ -241,7 +241,8 @@ vitest's `--exclude <glob>` (a file glob; checked against the `--help`
 text of vitest 3.2.7, and in a run an excluded file was absent from the
 report; the same with vitest 4.1.8 on Cal.diy in part 4, D10), Node's `--test-skip-pattern` (a name pattern, listed by `node
 --help` of Node 22.22.2). This is how a test that cannot pass on one
-architecture (Cal.diy's deasync, prebuilt for x64 only) leaves the
+architecture (the plan expected one from Cal.diy's deasync, prebuilt for
+x64 only; part 4 found none, D10) leaves the
 baseline there: it is not run, so nothing about it is judged. A single
 test selected by name runs whatever the exclusion says, and a failure of
 it is a failure (D7).
@@ -486,28 +487,29 @@ is green.
 
 Labels: **derived** follows from a rule or another number; **estimated**
 comes from #13's plan, which read the repositories but ran nothing;
-**chosen** is a judgement, with the reason. Part 4 measures the first
-replica and adjusts what its measurements contradict.
+**chosen** is a judgement, with the reason; **measured** is from part 4's
+runs of Cal.diy (D10). Part 4 contradicted none of these bounds; where it
+measured a value the plan had estimated, the row says so.
 
 | Bound (inclusive) | Value | Label | Derivation |
 | --- | --- | --- | --- |
-| Configuration size | 262,144 B | chosen | The test fixture, a complete two-container configuration, is 2,318 B (measured); Cal.diy's is estimated at ≈ 6 KB, so 256 KiB is ≈ 40 × that: room for the longest exclusion lists (D5: 16 suites × 2 architectures × at most 60 arguments = 1,920, ≈ 190 KB at ≈ 100 B a glob) while a hostile file stays small to parse. The first draft sized it for the largest legal quarantine list (2,000 entries of ≈ 100 B), which this replaces. |
+| Configuration size | 262,144 B | chosen | The test fixture, a complete two-container configuration, is 2,318 B (measured); Cal.diy's is 12,315 B (measured, D10; ≈ 6 KB estimated), so 256 KiB is ≈ 21 × that: room for the longest exclusion lists (D5: 16 suites × 2 architectures × at most 60 arguments = 1,920, ≈ 190 KB at ≈ 100 B a glob) while a hostile file stays small to parse. The first draft sized it for the largest legal quarantine list (2,000 entries of ≈ 100 B), which this replaces. |
 | TOML depth | 5 | derived | root (1) → `tests` (2) → `suite` array (3) → a suite (4) → its `environment` or an argument array (5); the deepest place the format has. |
 | Containers | 1-8 | chosen | 1.6 × the largest need read, Documenso's 5; every container costs `tmp_bytes + shm_bytes` of pod memory (ADR-042), so the memory rule bounds it again. |
 | Services | 0-8 | chosen | at most one service per container in every repository read; the same 8. |
-| Egress entries | 0-32 | chosen | Cal.diy needs 2 (estimated); 32 leaves room for registries with mirrors and artifact hosts without making the list a wildcard. |
-| Steps per phase | 1-32 (setup 1-32 if present) | chosen | Cal.diy needs 2 per phase (estimated); 16 × that. Each step also carries its own wall limit. |
+| Egress entries | 0-32 | chosen | Cal.diy needs 2 (measured: its install reached exactly these two, D10); 32 leaves room for registries with mirrors and artifact hosts without making the list a wildcard. |
+| Steps per phase | 1-32 (setup 1-32 if present) | chosen | Cal.diy needs 4 prepare, 6 setup and 2 data steps (measured, D10; 2 per phase estimated); 5 × the largest. Each step also carries its own wall limit. |
 | Suites | 1-16 | chosen | Cal.diy has 3; ≈ 5 ×. |
 | Suffixes per suite | 1-16, ≤ 64 B, visible ASCII, no `/` | chosen | Cal.diy's `unit` suite has 6, its longest is `.integration-test.ts` (20 B). |
-| Arguments | 1-64 elements, ≤ 4,096 B each | chosen | Cal.diy's longest command has 7 elements (its single-test command, #13's plan); 4,096 is `PATH_MAX`, so any one path fits, and it is far under Linux's 128 KiB per-argument limit (`MAX_ARG_STRLEN`). 64 × 4,096 = 256 KiB of arguments plus 256 KiB of environment stays under the 2 MiB that Linux allows at the default 8 MiB stack limit. A suite's baseline with an architecture's exclusion arguments appended (D5) is one command and stays within the 64: with a baseline of 4 elements, 1 to 60 exclusion arguments. |
-| Environment | ≤ 64 variables; name ≤ 255 B; value ≤ 4,096 B | chosen | Cal.diy's largest table, the install step's, has 4 variables (#13's plan); values hold paths and URLs. |
+| Arguments | 1-64 elements, ≤ 4,096 B each | chosen | Cal.diy's longest command has 8 elements, its baseline (measured, D10; 7 estimated), and its longest argument is the single-test shell script, about 250 B; 4,096 is `PATH_MAX`, so any one path fits, and it is far under Linux's 128 KiB per-argument limit (`MAX_ARG_STRLEN`). 64 × 4,096 = 256 KiB of arguments plus 256 KiB of environment stays under the 2 MiB that Linux allows at the default 8 MiB stack limit. A suite's baseline with an architecture's exclusion arguments appended (D5) is one command and stays within the 64: with a baseline of 4 elements, 1 to 60 exclusion arguments. |
+| Environment | ≤ 64 variables; name ≤ 255 B; value ≤ 4,096 B | chosen | Cal.diy's largest table, the install step's, has 11 variables (measured, D10; 4 estimated); values hold paths and URLs. |
 | Seal paths | ≤ 1,024 | derived | the same bound as part 3's discovery of `discover` directories, so explicit and discovered paths have one limit. |
 | `max_live_copies` | 1-8 | chosen | Cal.diy uses 2 (a run's copy and the acceptance's second run); the sizing rule of ADR-048 (F ≥ c × S + W) bounds it again at run time. |
-| `wall_ms`, `health_ms` | 1-14,400,000 (4 h) | chosen | 6 × Cal.diy's longest estimated command (the 40-minute unit baseline), and below the 6-hour job limit GitHub documents for its hosted runners (documented, not measured). |
-| `output_bytes`, `report_bytes` | 1-268,435,456 (256 MiB) | chosen | 16 × Cal.diy's largest estimated limit (16 MiB install output); the runner holds an exec's output in memory, so the bound is per command. Cal.diy's report limit is 32 MiB (estimated). |
+| `wall_ms`, `health_ms` | 1-14,400,000 (4 h) | chosen | 6 × Cal.diy's longest configured limit (the unit baseline's 40 minutes; measured at most 243 s on the runners and 655 s on the dev host, D10), and below the 6-hour job limit GitHub documents for its hosted runners (documented, not measured). |
+| `output_bytes`, `report_bytes` | 1-268,435,456 (256 MiB) | chosen | 16 × Cal.diy's largest configured limit (16 MiB install output; measured at most 1,268,365 B of output, the stderr of a failing unit run on the dev host, D10); the runner holds an exec's output in memory, so the bound is per command. Cal.diy's report limit is 32 MiB, 6.5 × its largest measured report (5,160,736 B, D10). |
 | `failure_exit` | 1-255 | derived | an exit code; 0 is success. |
 | `min_passed` (per suite) | 1-100,000 | derived | at most the reader's case bound below, since one suite's report must hold that many passed cases; at least 1, because 0 would make a suite with no case or only skipped ones green (D7). Per suite rather than one total: a total lets one suite carry another that ran nothing. |
-| Cases per report | 100,000 | estimated | ≈ 16 × the ≈ 6,000 cases estimated for Cal.diy. |
+| Cases per report | 100,000 | chosen | ≈ 24 × Cal.diy's largest report, 4,196 cases (measured, D10; ≈ 6,000 estimated). |
 | Element depth | 64 | chosen | JUnit nests suites a few levels; the reader is iterative, so the bound only caps its stack of open elements. |
 | Attributes per element | 64 | chosen | a testcase carries about 4-6 (estimated: `name`, `classname`, `time`, `file`). |
 | Reference length | 10 B | derived | the longest XML character reference body is `#x10FFFF` or `#1114111` (8 B); 10 admits two leading zeros. |
@@ -670,6 +672,120 @@ third run on the same host passed with the same results: prepare 0.8 s
 27.5 s, 81.8 s in all; the fixture's data directory (its `PGDATA`) is
 `/tmp/pgdata`.
 
+### D10. The first replica: Cal.diy (part 4)
+
+`replicas/cal-diy.toml` is written by hand from Cal.diy's public
+repository at the pinned commit `ae027bb7` (committed 2026-11-13): its CI's
+unit and integration jobs, `vitest.config.mts`, the Prisma package and the
+seed script. No file of Cal.diy is shipped. `every_shipped_replica_parses`
+loads every file under `replicas/` as an operator configuration, and
+`replica::cal_diy` runs it end to end in the `replica-acceptance`
+workflow on x86_64 (`ubuntu-latest`) and arm64 (`ubuntu-24.04-arm`), 4
+CPUs and 16 GB each.
+
+**What it runs, and where it differs from Cal.diy's own CI** (each found
+in a run in a pod on the dev host, 2026-12-04):
+
+- **Install**: the committed Yarn 4.12.0 through `node`, `--immutable
+  --mode=skip-build` with `YARN_ENABLE_SCRIPTS=false`, so neither the
+  dependencies' install scripts nor the repository's own `postinstall`
+  (husky and a turbo `post-install` run, which exited 1 in the pod) run
+  while the network is open. `YARN_NM_MODE=hardlinks-local` as in Cal.diy's
+  CI and `YARN_TASK_POOL_CONCURRENCY=2`: with Yarn's defaults the first
+  run filled the workspace tmpfs (ENOSPC) and the second needed more than
+  12 GiB. Then a Prisma engine command (`migrate diff`), which fetches the
+  engines from `binaries.prisma.sh`, `@prisma/client`'s own install script
+  (it writes the stub `node_modules/.prisma/client` the tests import), and
+  a symlink `node_modules/.vite-temp -> ../.vite-temp`: Vite writes its
+  bundled config there and handles only `EACCES`, so the read-only sealed
+  layer's `EROFS` stopped every suite.
+- **Setup**, offline in every run pod: the Prisma client
+  (`prisma generate`) and `tsc --build` of the four platform packages
+  their turbo `post-install` builds, whose `dist` the tests import. Both compile the checkout's own sources,
+  so they are setup, not prepare; the export after setup has an empty
+  diff against the commit (every output is ignored by its `.gitignore`).
+- **Data**: `prisma migrate deploy` and the seed program `prisma db seed`
+  runs (`ts-node scripts/seed.ts`), without Yarn; the seed has 40 users.
+- **Suites**: timezone (`TZ=America/Los_Angeles`, `VITEST_MODE=timezone`),
+  integration (with `{database_url}`) and unit, through `node
+  vitest.mjs run`. Isolated, not with the CI's `--no-isolate`: without
+  isolation the files that share a worker leak mocks and torn-down DOM
+  globals into each other, and which files share one depends on timing
+  (459 failed cases and 154 unhandled errors in one run); isolated, the
+  unit suite passed 4,146 cases, Cal.diy's own CI count. `--maxWorkers=4`,
+  the pod's CPUs rather than the host's, and `--no-cache`, because the
+  cache lives in the sealed `node_modules`.
+- **Single test**: vitest's `-t` matches the describe blocks and the name
+  joined by spaces, its report joins them by ` > `, so the configured
+  command is a `/bin/sh -c` script that turns each ` > ` of the pattern
+  into a space before it runs vitest; `{test_file}` and
+  `{test_name_pattern}` stay whole arguments (D4).
+
+**Exclusions** (D5): none, on either leg. Two files looked like
+candidates and are not excluded, because the runs showed they can pass:
+
+- `googlecalendar/lib/__tests__/CalendarService.test.ts` (22 cases)
+  asserts, only when `CI` is unset, that native `Date` is more than 5
+  times as fast as dayjs. In the full unit run on the arm64 runner the
+  ratio measured 3.72 and failed the baseline (run 47301699759,
+  2026-12-04). Excluded on arm64 for the next runs, the file passed on
+  its own in each, and the whole suite run again without the exclusion
+  passed in run 47881533000 attempt 1 (4,146 cases) and failed in
+  attempt 2 at 4.29 (2026-12-07): 2 failures in 3 full runs, a
+  wall-clock flake under load, not a test that cannot pass on arm64. The unit suite sets
+  `CI=true`, as Cal.diy's own CI has it on the same runner class
+  (`ubuntu-latest`, where GitHub Actions sets it): the ratio is not
+  asserted, and Cal.diy's booking tests take its CI timeout of 5 s
+  instead of 20 s. On the dev host's slower pod (3 CPUs, the unit suite
+  in 573-655 s against 106-243 s on a runner) some of those cases took
+  5.3-5.6 s, so such a host fails them; the runners are the reference.
+- `bookings/.../reschedule.test.ts` (18 cases) failed on the dev host in
+  2 of 2 runs (unhandled rejections of unawaited `vi.waitFor` in a pod of
+  3 CPUs) and passed in every runner run.
+
+`replica::cal_diy` still runs a suite with exclusions once more without
+them after the baseline, and each excluded file on its own, and prints
+the outcome: the evidence an exclusion must name, run by run.
+
+**Measured** on the hosted runners (4 CPUs, 16 GB), at commit `a10fe9b`
+of this PR, the configuration as shipped but for `min_passed` (then
+4,082, now 4,104; every run passed 4,146) and comments, on 2026-12-07:
+
+| Measured (per leg, runs 47897194391 attempts 1-3) | x86_64 | arm64 |
+| --- | --- | --- |
+| Job wall time (build included) | 9 min 36 s, 9 min 40 s, 11 min 37 s | 8 min 48 s, 9 min 11 s, 6 min 37 s |
+| `replica::cal_diy` total | 538.2, 545.4, 622.9 s | 495.6, 510.4, 365.7 s |
+| Install (`yarn install`) | 129.2, 129.4, 165.0 s | 115.1, 115.0, 85.1 s |
+| Prepare pod `memory.peak` | 9.11-9.18 GB | 8.82-8.94 GB |
+| Egress | 3,557 connections: registry.yarnpkg.com:443 3,551, binaries.prisma.sh:443 6; refused 0; 751 MB down | the same counts; refused 0; 742 MB down |
+| Sealed (ADR-057) | 299,006 nodes, 3,278,224,334 B | 299,004 nodes, 3,236,137,230 B |
+| Baseline timezone / integration / unit | 5.4-6.9 / 13.2-16.6 / 193-243 s | 3.7-6.4 / 7.9-12.6 / 106-180 s |
+| Cases passed (of the report) | 62 of 64, 114 of 115, 4,146 of 4,196 | the same |
+| Excluded | 0 of 4,375 | 0 of 4,375 |
+| Unit pod `memory.peak` | 2.15-2.21 GB | 2.33-2.35 GB |
+| Largest report (unit) | 5,160,736 B | 5,160,735 B |
+| Delegated cgroup `memory.peak` | 13.65 GB | 13.35-13.50 GB |
+| Data copy per run | 0.2 s | 0.2 s |
+
+The earlier runs (47301699759, 47305022663 attempts 1-2, 47881533000
+attempts 1-2; 2026-12-04 to 2026-12-07) printed the same seal and egress
+counts on their leg; their case counts differ by their exclusions only.
+Every command's limit is at least 3.7 times its slowest measured run and
+6.6 times its largest output, on the runners and on the dev host.
+
+The vitest layout and the single rule are in D6 and D7. A name with a
+line break (28 of the 4,178 unit cases of a dev-host report) cannot be
+selected; the test runs one and checks that it is not green.
+
+**Limits** in the configuration, from these numbers: prepare pod 12 GiB of
+memory (1.4 × the pod's peak), 6 GiB workspace (1.8 × the 3.28 GB sealed),
+1,000,000 workspace inodes (3.3 × the sealed nodes) and 5 GiB of `/tmp`
+for Yarn's cache (the format requires the pod's memory to hold its memory
+file systems); run pods 8 GiB of memory (3.3 × the unit pod's
+peak). The command limits stay as configured (above). `min_passed` is 99 % of the
+passed count, the same on both legs (62, 114 and 4,146), rounded down:
+61, 112 and 4,104.
+
 ## Consequences
 
 - The core gains a port and a contract; the format lives in one adapter,
@@ -768,6 +884,9 @@ both legs, and:
    (vitest's `junit` reporter) confirm or correct `junit::case_file` (D6);
    *part 3*: Node's corrected it: no `file` and `classname="test"`, a
    rule of its own in `case_file` and in the single-test check (D6);
+   *part 4*: vitest 4.1.8 confirmed it (the file relative to the root in
+   `classname`, no `file`) and corrected the single-test check, which
+   now takes the skipped cases `-t` leaves in the report (D6, D7);
 2. part 3's fixture runs Node's two measured shapes of D7 (a test that
    throws after its passing subtest, an exception after the tests) in a
    pod, and neither is green; part 4 runs the Cal.diy baseline on x86_64
@@ -775,8 +894,12 @@ both legs, and:
    runs that showed the test cannot pass on that architecture (none if
    none fails); *part 3*: both Node shapes ran in a pod, the first
    `NoReport` ("disagree"), the second not green with a failed case (D7);
+   *part 4*: green on x86_64 and arm64 three times each (run
+   47897194391, D10), with no
+   exclusion on either leg (D10);
 3. the numbers of D8 that the runs measure (egress hosts, configuration
    size, cases, report size, command times and outputs) are entered with
    their measured values, and a bound the measurement contradicts is
    changed here first; *part 3*: the fixture's values are in D9 and
-   contradict no bound of D8.
+   contradict no bound of D8; *part 4*: Cal.diy's are in D8 and D10 and
+   contradict none either.

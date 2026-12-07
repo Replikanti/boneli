@@ -25,7 +25,7 @@ digest = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6a
 
 # The Prepare pod (one container): the install's tree on the workspace's
 # tmpfs and Yarn's cache under /tmp. Measured (ADR-058, D10): the pod's
-# memory.peak 8.78-9.06 GB, the sealed tree 3.24-3.28 GB in 299,004-
+# memory.peak 8.73-9.18 GB, the sealed tree 3.24-3.28 GB in 299,004-
 # 299,006 nodes, so 12 GiB of memory is 1.4 times the peak and stays
 # under the 16 GB of a hosted runner.
 [limits.prepare]
@@ -196,9 +196,9 @@ failure_exit = 1
 # - `--maxWorkers=4`, the pod's 4 CPUs (`cpu_millis`), not the host's;
 # - `--no-cache`: vitest's results cache lives in the sealed, read-only
 #   `node_modules`.
-# `min_passed`: 99 % of the passed cases measured (ADR-058, D10),
-# rounded down; a suite that loses more than 1 % of its passes is not
-# green.
+# `min_passed`: 99 % of the passed cases measured on both legs (62, 114,
+# 4,146; ADR-058, D10), rounded down; a suite that loses more than 1 %
+# of its passes is not green.
 # A single test: vitest's `-t` matches the describe blocks and the name
 # joined by spaces, while its report joins them by ` > `, so the command
 # turns each ` > ` of the pattern into a space.
@@ -229,7 +229,7 @@ baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", 
 single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 2400000
 output_bytes = 8388608
-min_passed = 4082
+min_passed = 4104
 # `CI` as Cal.diy's own CI has it (GitHub Actions sets it, on the same
 # 4-CPU ubuntu-latest runner): `googlecalendar/.../CalendarService.test.ts`
 # asserts a wall-clock ratio (native `Date` more than 5 times as fast as

@@ -1644,7 +1644,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `replica-acceptance` workflow runs it on x86_64 and arm64, weekly, on
   dispatch and on PRs that touch `replicas/**`,
   `crates/boneli-replica-toml/**` or the workflow (not a required
-  check); `oci-acceptance` skips it.
+  check); `oci-acceptance` skips it. Measured on the hosted runners: a
+  green baseline on both legs (4,146 unit cases passed on each), the
+  sealed tree 299,004-299,006 nodes and 3.24-3.28 GB (under 1,000,000
+  and 6.7 GB), egress to exactly the two hosts and nothing refused, the
+  run 6-10 minutes after the build, no exclusion on either leg (the unit
+  suite sets `CI` as Cal.diy's own CI does, which skips a wall-clock
+  benchmark that failed 2 of 3 full arm64 runs). A suite with exclusions
+  is run once more without them in every run, as their evidence.
+  ADR-057 and ADR-058 are accepted.
 
 ### Changed
 
