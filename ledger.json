@@ -2538,7 +2538,7 @@
    "title": "boneli-forge-github, boneli-tuf: retry once when a fresh connection shows input before the request",
    "epic": null,
    "order": 99,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "74a5725d",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2547,7 +2547,7 @@
    "parked": null,
    "pr": null,
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-07T20:42:09+00:00",
+   "updated_at": "2026-12-07T23:01:02+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2589,14 +2589,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T00:09:47+00:00",
-   "issue": 12,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-04T00:11:18+00:00",
    "issue": 209,
@@ -2988,6 +2980,14 @@
    "to": "claimed",
    "by": "292b0de9",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-07T23:01:02+00:00",
+   "issue": 224,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "74a5725d",
+   "note": null
   }
  ],
  "open": [
@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T22:58:03+00:00",
+ "updated_at": "2026-12-07T23:01:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
