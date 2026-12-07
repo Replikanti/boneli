@@ -2024,6 +2024,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-oci` (#220, ADR-061, amends ADR-009 D11): a registry request
+  whose new connection shows input or its end before the request is made
+  once more on another new connection instead of failing the pull with
+  "bytes or the end of the stream arrived before the request". Only a
+  `GET` without a body, only for that error, which `boneli-http` returns
+  before writing anything, and under the same deadline: at most two dials
+  per request, so at most 26 per blob fetch. Every other error, a failed
+  TLS or revocation check included, still ends the pull at once. A
+  second attempt that ends without a response says so at the end of its
+  error, so the refused first connection stays visible in a log.
+  `boneli-http` names the error with `EARLY_INPUT` and
+  `Error::is_early_input`.
 - `boneli-data-postgres` (#207, ADR-059, amends ADR-056 D2, D3
   and D8): a registered dump's host side is bounded. The open with its
   checks, every chunk read and the end check run on a reader thread per

@@ -1858,3 +1858,528 @@ fn api_redirect_counts_as_authorized() {
         "manifest 401 after an authorized redirect",
     );
 }
+
+// --- Input before the request (#220) --------------------------------------
+
+/// What a [`Scripted`] dial gives back.
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    /// The fake's own connection.
+    Pass,
+    /// A connection whose peer has already sent a byte.
+    Byte,
+    /// A connection whose peer has already closed.
+    Eof,
+    /// Sleeps this long inside the dial, then as `Byte`.
+    LateByte(Duration),
+    /// The dial fails.
+    Fail(fn() -> std::io::Error),
+}
+
+/// What a [`Scripted`] dial does for its host and the number of dials that
+/// host had before.
+type Script = dyn Fn(&str, usize) -> Act + Send + Sync;
+
+/// A `Dial` in front of a [`Fake`] that counts every dial itself and, by a
+/// script over the host and how many dials that host had before, hands
+/// out a connection whose peer already sent input (or closed) before
+/// `dial` returns, so the client's idle check sees it with no race. Such a
+/// connection reaches no handler, so it adds nothing to `fake.seen()`.
+struct Scripted {
+    fake: Fake,
+    script: Box<Script>,
+    dials: std::sync::Mutex<Vec<(String, Instant)>>,
+    peers: std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>,
+}
+
+impl Scripted {
+    fn new(fake: &Fake, script: impl Fn(&str, usize) -> Act + Send + Sync + 'static) -> Scripted {
+        Scripted {
+            fake: fake.clone(),
+            script: Box::new(script),
+            dials: std::sync::Mutex::default(),
+            peers: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Every dial so far, by host.
+    fn dials(&self) -> Vec<String> {
+        let dials = self.dials.lock().expect("dials");
+        dials.iter().map(|(h, _)| h.clone()).collect()
+    }
+
+    /// The deadline each dial to `host` was given, in order.
+    fn deadlines_to(&self, host: &str) -> Vec<Instant> {
+        let dials = self.dials.lock().expect("dials");
+        dials
+            .iter()
+            .filter(|(h, _)| h == host)
+            .map(|(_, d)| *d)
+            .collect()
+    }
+
+    /// The dials to `host` so far.
+    fn dials_to(&self, host: &str) -> usize {
+        self.dials().iter().filter(|h| *h == host).count()
+    }
+
+    fn early(&self, close: bool) -> std::io::Result<Box<dyn boneli_oci::Stream>> {
+        use std::io::Write;
+        let (client, mut server) = std::os::unix::net::UnixStream::pair()?;
+        if close {
+            drop(server);
+        } else {
+            server.write_all(b"H")?;
+            self.peers.lock().expect("peers").push(server);
+        }
+        Ok(Box::new(client))
+    }
+}
+
+impl boneli_oci::Dial for Scripted {
+    fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> std::io::Result<Box<dyn boneli_oci::Stream>> {
+        let before = {
+            let mut dials = self.dials.lock().expect("dials");
+            let before = dials.iter().filter(|(h, _)| h == host).count();
+            dials.push((host.to_owned(), deadline));
+            before
+        };
+        match (self.script)(host, before) {
+            Act::Pass => boneli_oci::Dial::dial(&self.fake, host, port, deadline),
+            Act::Byte => self.early(false),
+            Act::Eof => self.early(true),
+            Act::LateByte(sleep) => {
+                std::thread::sleep(sleep);
+                self.early(false)
+            }
+            Act::Fail(error) => Err(error()),
+        }
+    }
+}
+
+/// `get_blob` of `library/node` from Docker Hub over `dial`.
+fn get_blob_via(
+    dial: &dyn boneli_oci::Dial,
+    descriptor: &Descriptor,
+    dest: &Path,
+    timeouts: &Timeouts,
+) -> Result<(), PullError> {
+    let hub = Registry::docker_hub();
+    let limits = limits();
+    Client::new(&hub, dial, &limits, timeouts)
+        .get_blob(&repo("library/node"), descriptor, dest)
+        .map(|_| ())
+}
+
+/// What the fake saw, comparable: host, port, target and fields.
+type Log = Vec<(String, u16, String, Vec<(String, String)>)>;
+
+/// The fake's [`Log`].
+fn log(fake: &Fake) -> Log {
+    fake.seen()
+        .into_iter()
+        .map(|s| (s.host, s.port, s.target, s.headers))
+        .collect()
+}
+
+const CDN: &str = "production.cloudfront.docker.com";
+const API: &str = "registry-1.docker.io";
+const AUTH: &str = "auth.docker.io";
+const EARLY: &str = "arrived before the request";
+/// What the error of a second attempt ends with, and no other error has.
+const SECOND: &str =
+    "(second attempt; the first connection showed input or ended before the request)";
+const LAYER: &[u8] = b"the bytes of one layer";
+
+/// The blob fetch of `blob_hub(LAYER)` with every dial passed through: its
+/// dials (API 401, token, API redirect, CDN) and its request log.
+fn control() -> (Vec<String>, Log) {
+    let tmp = TempDir::new("early-control");
+    let (fake, d) = blob_hub(LAYER, |_| None);
+    let dial = Scripted::new(&fake, |_, _| Act::Pass);
+    get_blob_via(&dial, &d, &blobs(&tmp, &d), &timeouts()).expect("control fetch");
+    let dials = dial.dials();
+    assert_eq!(dials, [API, AUTH, API, CDN], "the control's dials");
+    (dials, log(&fake))
+}
+
+/// Input or the end of the stream on the first connection to the API, the
+/// token or the blob host: that request is made once more on a new
+/// connection, the blob is fetched and checked against its digest and is
+/// in the file once, and the fake's log is the control's: the refused
+/// connection carried no request. Fails on a client without the retry with
+/// the message of #220.
+#[test]
+fn early_input_on_a_new_connection_is_retried_once() {
+    let (control_dials, control_log) = control();
+    for host in [API, AUTH, CDN] {
+        for (input, act) in [("a byte", Act::Byte), ("the end of the stream", Act::Eof)] {
+            let what = format!("{input} on {host}");
+            let tmp = TempDir::new("early-once");
+            let (fake, d) = blob_hub(LAYER, |_| None);
+            let dial = Scripted::new(&fake, move |h, before| {
+                if h == host && before == 0 {
+                    act
+                } else {
+                    Act::Pass
+                }
+            });
+            let dest = blobs(&tmp, &d);
+            get_blob_via(&dial, &d, &dest, &timeouts()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(std::fs::read(&dest).expect("blob"), LAYER, "{what}");
+            assert_eq!(Digest::of(LAYER), d.digest, "{what}");
+            assert_eq!(entries(dest.parent().expect("dir")), [d.digest.hex()]);
+            assert_eq!(dial.dials().len(), control_dials.len() + 1, "{what}");
+            assert_eq!(
+                dial.dials_to(host),
+                control_dials.iter().filter(|h| *h == host).count() + 1,
+                "{what}"
+            );
+            assert_eq!(log(&fake), control_log, "{what}");
+            // The repeat runs under the request's own deadline, not a new
+            // one: both of its dials were given the same instant.
+            let deadlines = dial.deadlines_to(host);
+            assert_eq!(deadlines[0], deadlines[1], "{what}");
+        }
+    }
+}
+
+/// Input on both connections of one request: two dials to that host, no
+/// third, `Failed` naming the host, port and cause, and nothing in the
+/// blob directory.
+#[test]
+fn early_input_twice_fails_after_two_dials() {
+    for host in [API, AUTH, CDN] {
+        let tmp = TempDir::new("early-twice");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, before| {
+            if h == host && before < 3 {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
+        assert!(detail.contains(&format!("{host}:443")), "{host}: {detail}");
+        assert!(detail.contains(EARLY), "{host}: {detail}");
+        assert!(detail.ends_with(SECOND), "{host}: {detail}");
+        assert_eq!(dial.dials_to(host), 2, "{host}: {:?}", dial.dials());
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
+        assert!(
+            fake.seen().iter().all(|s| s.host != host),
+            "{host}: a refused connection carried a request"
+        );
+    }
+}
+
+/// A second attempt that fails in another way, here a refused dial, is
+/// returned with its own cause and with the note that it was the second:
+/// without the note nothing would show that the first connection was
+/// refused. Two dials to that host, nothing in the blob directory.
+#[test]
+fn a_failed_second_attempt_names_the_first() {
+    fn refused() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")
+    }
+    for host in [API, AUTH, CDN] {
+        let tmp = TempDir::new("early-then-refused");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, before| match (h == host, before) {
+            (true, 0) => Act::Byte,
+            (true, _) => Act::Fail(refused),
+            (false, _) => Act::Pass,
+        });
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
+        assert!(
+            detail.contains(&format!("{host}:443: connection refused")),
+            "{host}: {detail}"
+        );
+        assert!(detail.ends_with(SECOND), "{host}: {detail}");
+        assert!(!detail.contains(EARLY), "{host}: {detail}");
+        assert_eq!(dial.dials_to(host), 2, "{host}: {:?}", dial.dials());
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
+        assert!(
+            fake.seen().iter().all(|s| s.host != host),
+            "{host}: a refused connection carried a request"
+        );
+    }
+}
+
+/// The repeated request is the same request: the API's carries the token,
+/// the CDN's no `Authorization`, each exactly as the control run sent it
+/// on its first connection.
+#[test]
+fn retry_keeps_authorization_scoping() {
+    let (control_dials, control_log) = control();
+    let tmp = TempDir::new("early-auth");
+    let (fake, d) = blob_hub(LAYER, |_| None);
+    // The API's second dial is its authorized blob request.
+    let dial = Scripted::new(&fake, |h, before| match (h, before) {
+        (API, 1) | (CDN, 0) => Act::Byte,
+        _ => Act::Pass,
+    });
+    get_blob_via(&dial, &d, &blobs(&tmp, &d), &timeouts()).expect("fetch");
+    assert_eq!(dial.dials(), [API, AUTH, API, API, CDN, CDN]);
+    assert_eq!(dial.dials().len(), control_dials.len() + 2);
+    assert_eq!(log(&fake), control_log);
+    let seen = fake.seen();
+    let api = seen.iter().filter(|s| is_api(s)).nth(1).expect("API retry");
+    assert_eq!(
+        api.header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    let cdn = seen.iter().find(|s| s.host == CDN).expect("CDN retry");
+    assert_eq!(cdn.header("authorization"), None);
+}
+
+/// Input on the first connection after the deadline passed: no second
+/// dial, and the early input is the error.
+#[test]
+fn retry_past_the_deadline_dials_nothing() {
+    let io = Duration::from_secs(2);
+    let late = Duration::from_millis(300);
+    let timeouts = Timeouts::new(io, Duration::from_millis(200), u64::MAX).expect("timeouts");
+    let tmp = TempDir::new("early-late");
+    let (fake, d) = blob_hub(LAYER, |_| None);
+    let dial = Scripted::new(&fake, move |_, _| Act::LateByte(late));
+    let dest = blobs(&tmp, &d);
+    let start = Instant::now();
+    let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts), "late");
+    let elapsed = start.elapsed();
+    assert!(detail.contains(EARLY), "{detail}");
+    assert!(detail.contains(&format!("{API}:443")), "{detail}");
+    // It was a first attempt: early input alone does not make the note.
+    assert!(!detail.contains(SECOND), "{detail}");
+    assert_eq!(dial.dials(), [API]);
+    assert!(fake.seen().is_empty());
+    assert!(elapsed < late + io, "{elapsed:?}");
+    assert!(entries(dest.parent().expect("dir")).is_empty());
+}
+
+/// Every other failure keeps its error and adds no dial: a failed dial
+/// (refused, TLS, revoked), any status, a refused redirect, a response
+/// head that does not parse, a short body and a digest mismatch. And when
+/// such a response comes on a second attempt, its error is the first
+/// attempt's, letter for letter: the note is added only where the second
+/// attempt ended without a response (the head that does not parse).
+#[test]
+fn only_early_input_is_retried() {
+    fn refused() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")
+    }
+    fn tls() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer certificate")
+    }
+    fn revoked() -> std::io::Error {
+        std::io::Error::other(boneli_https::Error::Revoked {
+            url: "http://crl.example/ca.crl".to_owned(),
+        })
+    }
+    // A failed dial to each host: exactly one dial there.
+    for host in [API, AUTH, CDN] {
+        for (what, error, reason) in [
+            (
+                "refused",
+                refused as fn() -> std::io::Error,
+                "connection refused",
+            ),
+            ("TLS", tls, "invalid peer certificate"),
+            ("revoked", revoked, "the certificate is revoked"),
+        ] {
+            let what = format!("{what} on {host}");
+            let tmp = TempDir::new("early-dial");
+            let (fake, d) = blob_hub(LAYER, |_| None);
+            let dial = Scripted::new(&fake, move |h, _| {
+                if h == host {
+                    Act::Fail(error)
+                } else {
+                    Act::Pass
+                }
+            });
+            let dest = blobs(&tmp, &d);
+            let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), &what);
+            assert!(detail.contains(reason), "{what}: {detail}");
+            assert!(detail.contains(&format!("{host}:443")), "{what}: {detail}");
+            assert!(!detail.contains(EARLY), "{what}: {detail}");
+            assert!(!detail.contains(SECOND), "{what}: {detail}");
+            assert_eq!(dial.dials_to(host), 1, "{what}: {:?}", dial.dials());
+            assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+        }
+    }
+
+    // A response the client reads: the dials of today's client, one per
+    // request, and none twice.
+    let mut tampered = LAYER.to_vec();
+    tampered[0] ^= 1;
+    let short = LAYER[..LAYER.len() - 1].to_vec();
+    type Answer = Box<dyn Fn(&Seen) -> Option<Reply> + Send + Sync>;
+    let to_cdn = [API, AUTH, API, CDN].as_slice();
+    let api_only = [API, AUTH, API].as_slice();
+    // The last field: whether a second attempt that fails this way ended
+    // without a response, so that its error has the note.
+    let cases: Vec<(&str, Answer, &str, &[&str], bool)> = vec![
+        (
+            "404",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(404))),
+            "answered 404",
+            to_cdn,
+            false,
+        ),
+        (
+            "429",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(429))),
+            "answered 429",
+            to_cdn,
+            false,
+        ),
+        (
+            "500",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(500))),
+            "answered 500",
+            to_cdn,
+            false,
+        ),
+        (
+            "401 after the re-authentication",
+            Box::new(|s: &Seen| {
+                is_api(s).then(|| {
+                    Reply::http(
+                        401,
+                        &[("WWW-Authenticate", &challenge_for("library/node"))],
+                        b"",
+                    )
+                })
+            }),
+            "refused a fresh token",
+            api_only,
+            false,
+        ),
+        (
+            "redirect off the allowlist",
+            Box::new(|s: &Seen| {
+                (is_api(s) && authorized(s))
+                    .then(|| Reply::http(307, &[("Location", "https://evil.example/x")], b""))
+            }),
+            "not on the allowlist",
+            api_only,
+            false,
+        ),
+        (
+            "a head that does not parse",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::Raw(b"NOT HTTP\r\n\r\n".to_vec()))),
+            "malformed message",
+            to_cdn,
+            true,
+        ),
+        (
+            "the end of the stream instead of a response",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::Raw(Vec::new()))),
+            "unexpected end of stream",
+            to_cdn,
+            true,
+        ),
+        (
+            "a short body",
+            Box::new(move |s: &Seen| (s.host == CDN).then(|| Reply::http(200, &[], &short))),
+            "ended 1 bytes before",
+            to_cdn,
+            false,
+        ),
+        (
+            "a digest mismatch",
+            Box::new(move |s: &Seen| (s.host == CDN).then(|| Reply::http(200, &[], &tampered))),
+            "does not match its digest",
+            to_cdn,
+            false,
+        ),
+    ];
+    for (what, answer, reason, dialed, noted) in cases {
+        let answer = std::sync::Arc::new(answer);
+        let tmp = TempDir::new("early-answer");
+        let first = answer.clone();
+        let (fake, d) = blob_hub(LAYER, move |s: &Seen| first(s));
+        let dial = Scripted::new(&fake, |_, _| Act::Pass);
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), what);
+        assert!(detail.contains(reason), "{what}: {detail}");
+        assert!(!detail.contains(EARLY), "{what}: {detail}");
+        assert!(!detail.contains(SECOND), "{what}: {detail}");
+        assert_eq!(dial.dials(), dialed, "{what}");
+        assert_eq!(dial.dials().len(), fake.seen().len(), "{what}");
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+
+        // The same answer on a second attempt: the first connection of
+        // the request that gets it shows input, so the answer comes on the
+        // repeat. One more dial to that host, the same requests.
+        let what = format!("{what} on a second attempt");
+        let host = *dialed.last().expect("dials");
+        let nth = dialed.iter().filter(|h| **h == host).count() - 1;
+        let tmp = TempDir::new("early-answer-second");
+        let (fake, d) = blob_hub(LAYER, move |s: &Seen| answer(s));
+        let dial = Scripted::new(&fake, move |h, before| {
+            if h == host && before == nth {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        let second = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), &what);
+        let expected = if noted {
+            format!("{detail} {SECOND}")
+        } else {
+            detail.clone()
+        };
+        assert_eq!(second, expected, "{what}");
+        let mut dials = dialed.to_vec();
+        dials.push(host);
+        assert_eq!(dial.dials(), dials, "{what}");
+        assert_eq!(fake.seen().len(), dialed.len(), "{what}");
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+    }
+}
+
+/// The bound per blob fetch: when every request's first connection shows
+/// input, a fetch through the longest redirect chain makes two dials per
+/// request, and the requests themselves are the control's. 13 requests at
+/// most (the `401`, the token, the API's redirect and 10 more redirects,
+/// the 11th of which is refused), so 26 dials at most.
+#[test]
+fn early_input_on_every_request_doubles_the_dials() {
+    for hops in [10, 11] {
+        let tmp = TempDir::new("early-chain-control");
+        let (fake, d) = chained(hops);
+        let control = Scripted::new(&fake, |_, _| Act::Pass);
+        let control_got = get_blob_via(&control, &d, &blobs(&tmp, &d), &timeouts());
+        let control_log = log(&fake);
+
+        let tmp = TempDir::new("early-chain");
+        let (fake, d) = chained(hops);
+        // Each host's requests come one after another, so its even dials
+        // are first connections and its odd ones the repeats.
+        let dial = Scripted::new(&fake, |_, before| {
+            if before % 2 == 0 {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let got = get_blob_via(&dial, &d, &blobs(&tmp, &d), &timeouts());
+        assert_eq!(got.is_ok(), control_got.is_ok(), "{hops}: {got:?}");
+        assert_eq!(dial.dials().len(), 2 * control.dials().len(), "{hops}");
+        assert_eq!(log(&fake), control_log, "{hops}");
+        if hops == 11 {
+            assert_eq!(control.dials().len(), 13);
+            assert_eq!(dial.dials().len(), 26);
+            let detail = assert_failed(got, "11 redirects");
+            assert!(detail.contains("more than 10 redirects"), "{detail}");
+        }
+    }
+}

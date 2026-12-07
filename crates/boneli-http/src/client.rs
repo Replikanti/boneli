@@ -9,7 +9,7 @@
 use std::io::{self, Read, Write};
 
 use crate::body::{BodyReader, BodyState, BodyWriter};
-use crate::error::{Error, Result};
+use crate::error::{EARLY_INPUT, Error, Result};
 use crate::head::{
     Framing, Headers, RequestHead, ResponseHead, Target, authority_host, encode_fields, host_field,
     parse_response, response_framing,
@@ -110,6 +110,8 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
     /// report input (`IdleCheck::is_idle`), and on a connection used before
     /// it must report that it is idle; otherwise nothing is written, the
     /// connection is no longer reusable, and the caller opens a new one.
+    /// Input or the end of the stream there is the one error that
+    /// [`Error::is_early_input`] names: the peer never saw the request.
     pub fn request(
         &mut self,
         head: &RequestHead,
@@ -175,9 +177,7 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
             }
             Ok(Some(false)) => {
                 self.close = true;
-                return Err(Error::Malformed(
-                    "bytes or the end of the stream arrived before the request",
-                ));
+                return Err(Error::Malformed(EARLY_INPUT));
             }
             Err(e) => {
                 self.close = true;

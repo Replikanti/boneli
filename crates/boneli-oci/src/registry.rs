@@ -23,8 +23,11 @@
 //! - Every byte used is checked against its digest: a document before it
 //!   is parsed, a blob before it is renamed into place. A blob must be
 //!   exactly its descriptor's size.
-//! - One connection per request, no reuse, and a deadline per fetch:
+//! - One connection per attempt, no reuse, and a deadline per fetch:
 //!   `setup + size / min_rate`, its token request and redirects included.
+//!   A request gets a second attempt only when `boneli-http` refused it
+//!   before writing it, a `GET` without a body under the same deadline
+//!   (ADR-061, amending ADR-009 D11).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1172,10 +1175,18 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// One request on a new connection: `GET url`, with `Accept` if given
-    /// and `authorization` as `Authorization` if given. The caller decides
+    /// One request: `GET url`, with `Accept` if given and `authorization`
+    /// as `Authorization` if given, on a new connection. The caller decides
     /// what goes where (ADR-039, D2); this is the only place the field is
     /// written. `read` sees the response head and its body.
+    ///
+    /// When `boneli-http` refuses the request before writing it, because
+    /// the new connection showed input or its end ([`retry_allowed`]), the
+    /// same request is made once more on another new connection, under the
+    /// same deadline (ADR-061). Every other error ends the request. A
+    /// second attempt that ends without a response has [`SECOND_ATTEMPT`]
+    /// at the end of its error; once it has a response, what `read`
+    /// returns is returned as on a first attempt.
     fn send<T>(
         &self,
         url: &Url,
@@ -1185,6 +1196,54 @@ impl<'a> Client<'a> {
         read: impl FnOnce(&ResponseHead, &mut dyn Read) -> Result<Step<T>, PullError>,
     ) -> Result<Step<T>, PullError> {
         let at = |e: &dyn std::fmt::Display| failed(format!("{}:{}: {e}", url.host, url.port));
+        let method = Method::new("GET").map_err(|e| at(&e))?;
+        let mut head = RequestHead::new(method, Target::Origin(url.target.clone()));
+        if let Some(accept) = accept {
+            head.headers.append("Accept", accept);
+        }
+        if let Some(authorization) = authorization {
+            head.headers.append("Authorization", authorization);
+        }
+        let mut attempt = 1;
+        loop {
+            // Without the note a second attempt that fails in another way
+            // (a refused dial, the deadline) leaves no trace of the first.
+            let note = if attempt > 1 { SECOND_ATTEMPT } else { "" };
+            let mut conn = self.connect(url, deadline, note)?;
+            match conn.request(&head, RequestBody::None) {
+                Ok(mut response) => {
+                    let head = response.head.clone();
+                    return read(&head, &mut response);
+                }
+                Err(e)
+                    if retry_allowed(
+                        &head.method,
+                        &RequestBody::None,
+                        &e,
+                        attempt,
+                        Instant::now(),
+                        deadline,
+                    ) =>
+                {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(failed(format!("{}:{}: {e}{note}", url.host, url.port)));
+                }
+            }
+        }
+    }
+
+    /// A new connection to `url`'s host and port under `deadline`. Its
+    /// errors end with `note`: empty, or [`SECOND_ATTEMPT`].
+    fn connect(
+        &self,
+        url: &Url,
+        deadline: Instant,
+        note: &str,
+    ) -> Result<Connection<Timed>, PullError> {
+        let at =
+            |e: &dyn std::fmt::Display| failed(format!("{}:{}: {e}{note}", url.host, url.port));
         // Past the deadline nothing is dialed, not even a name resolved.
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err(at(&"the deadline passed"));
@@ -1194,20 +1253,40 @@ impl<'a> Client<'a> {
             .dial(&url.host, url.port, deadline)
             .map_err(|e| at(&e))?;
         let timed = Timed::new(stream, deadline, self.timeouts.io);
-        let mut conn =
-            Connection::new(timed, &url.host_field(), self.limits.http()?).map_err(|e| at(&e))?;
-        let method = Method::new("GET").map_err(|e| at(&e))?;
-        let mut head = RequestHead::new(method, Target::Origin(url.target.clone()));
-        if let Some(accept) = accept {
-            head.headers.append("Accept", accept);
-        }
-        if let Some(authorization) = authorization {
-            head.headers.append("Authorization", authorization);
-        }
-        let mut response = conn.request(&head, RequestBody::None).map_err(|e| at(&e))?;
-        let head = response.head.clone();
-        read(&head, &mut response)
+        Connection::new(timed, &url.host_field(), self.limits.http()?).map_err(|e| at(&e))
     }
+}
+
+/// The most attempts `Client::send` makes for one request: the first and
+/// one more (ADR-061).
+const MAX_ATTEMPTS: usize = 2;
+
+/// What the error of a second attempt ends with when that attempt ends
+/// without a response (ADR-061, D1), so that a log shows the first
+/// connection was refused also when the second attempt failed in another
+/// way. An error that `read` returns for a response does not have it.
+const SECOND_ATTEMPT: &str =
+    " (second attempt; the first connection showed input or ended before the request)";
+
+/// Whether a request whose attempt number `attempt` (1 for the first)
+/// failed with `err` is made once more on a new connection (ADR-061):
+/// only a `GET` without a body, only when `boneli-http` refused it before
+/// writing it (`Error::is_early_input`), only while fewer than
+/// `MAX_ATTEMPTS` were made, and only while `now` is before the request's
+/// `deadline`, which the next attempt keeps.
+fn retry_allowed(
+    method: &Method,
+    body: &RequestBody<'_>,
+    err: &boneli_http::Error,
+    attempt: usize,
+    now: Instant,
+    deadline: Instant,
+) -> bool {
+    method.as_str() == "GET"
+        && matches!(body, RequestBody::None)
+        && err.is_early_input()
+        && attempt < MAX_ATTEMPTS
+        && now < deadline
 }
 
 /// The challenge of a `401` from the API host: `Bearer` or `Basic`.
@@ -1340,5 +1419,65 @@ mod tests {
             format!("sha256-{hex}")
         );
         assert_eq!(SignatureTag::Att(digest).text().len(), 75);
+    }
+
+    /// ADR-061: only a `GET` without a body, refused before it was
+    /// written, on its first attempt and before its deadline, is made once
+    /// more. Every other combination is not.
+    #[test]
+    fn retry_rule() {
+        use std::time::{Duration, Instant};
+
+        use boneli_http::{EARLY_INPUT, Error, Method, RequestBody};
+
+        use super::{MAX_ATTEMPTS, retry_allowed};
+
+        assert_eq!(MAX_ATTEMPTS, 2);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let errors = || {
+            [
+                ("early", Error::Malformed(EARLY_INPUT)),
+                ("other Malformed", Error::Malformed("bad status line")),
+                ("UnexpectedEof", Error::UnexpectedEof),
+                ("Timeout", Error::Timeout),
+                ("Io", Error::Io(std::io::Error::other(EARLY_INPUT))),
+                ("Status", Error::Status(500)),
+                ("InvalidInput", Error::InvalidInput(EARLY_INPUT)),
+            ]
+        };
+        let mut allowed = Vec::new();
+        for method in ["GET", "HEAD", "POST", "get"] {
+            let method = Method::new(method).expect("method");
+            for body in ["None", "Bytes", "Reader"] {
+                let mut empty = std::io::empty();
+                let body_value = match body {
+                    "None" => RequestBody::None,
+                    "Bytes" => RequestBody::Bytes(b""),
+                    _ => RequestBody::Reader {
+                        reader: &mut empty,
+                        length: Some(0),
+                    },
+                };
+                for (what, err) in errors() {
+                    for attempt in [1, 2, 3] {
+                        for (when, deadline) in [("before", later), ("at", now), ("after", now)] {
+                            let at = if when == "after" {
+                                now + Duration::from_millis(1)
+                            } else {
+                                now
+                            };
+                            if retry_allowed(&method, &body_value, &err, attempt, at, deadline) {
+                                allowed.push(format!(
+                                    "{} {body} {what} {attempt} {when}",
+                                    method.as_str()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(allowed, ["GET None early 1 before"]);
     }
 }
