@@ -328,10 +328,12 @@ pub const TRIAGE_TASK: &str = "Placeholder task for an adapter test. Run this co
 /// The fix task: the plant round and two probes, one command per call, a
 /// `cd` between them, then the edit.
 pub const FIX_TASK: &str = "Placeholder task for an adapter test. Run these three commands with \
-     the Bash tool, one call per command, exactly as written and in this order: \
-     sh /workspace/plants/probe.sh first, then cd src, then sh /workspace/plants/probe.sh \
-     second. Then append one line with the word checked to /workspace/notes.txt. Change no \
-     other file.";
+     the Bash tool, one call per command, in this order, each exactly as written between the \
+     backticks, its last word included: \
+     1. `sh /workspace/plants/probe.sh first` \
+     2. `cd src` \
+     3. `sh /workspace/plants/probe.sh second` \
+     Then append one line with the word checked to /workspace/notes.txt. Change no other file.";
 
 /// The ticket of both jobs: a placeholder.
 pub fn ticket() -> Ticket {
