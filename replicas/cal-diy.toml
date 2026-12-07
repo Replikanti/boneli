@@ -38,8 +38,8 @@ tmp_bytes = 5368709120
 shm_bytes = 67108864
 
 # The run pods (two containers): the dependency layers are mounted, not
-# copied, so the workspace holds the checkout and the generated client
-# (351 MB measured). The unit suite's pod peaked at 2.18-2.41 GB.
+# copied, so the workspace holds the checkout and the generated client.
+# The unit suite's pod peaked at 2.18-2.41 GB (ADR-058, D10).
 [limits.run]
 memory_bytes = 8589934592
 processes = 1024
@@ -230,12 +230,12 @@ single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%'
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4082
-environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC" }
-# Excluded on arm64: `googlecalendar/lib/__tests__/CalendarService.test.ts`
-# (22 cases) holds a wall-clock benchmark that asserts native `Date` is
-# more than 5 times as fast as dayjs unless `CI` is set. In the full unit
-# run on the arm64 runner it measured 3.72 (replica-acceptance run
-# 47301699759, 2026-12-04); on its own it passes. The test runs the suite
-# again without the exclusion in every run, so each run shows whether the
-# exclusion is still needed (ADR-058, D10).
-exclude_arm64 = ["--exclude", "packages/app-store/googlecalendar/lib/__tests__/CalendarService.test.ts"]
+# `CI` as Cal.diy's own CI has it (GitHub Actions sets it, on the same
+# 4-CPU ubuntu-latest runner): `googlecalendar/.../CalendarService.test.ts`
+# asserts a wall-clock ratio (native `Date` more than 5 times as fast as
+# dayjs) only without it. In three full unit runs on the arm64 runner
+# the ratio measured 3.72 and 4.29 and once passed (replica-acceptance
+# runs 47301699759 and 47881533000, ADR-058 D10): a wall-clock flake
+# under load, not a test that cannot pass, so it is not excluded.
+# With `CI`, its booking tests take its CI timeout of 5 s instead of 20 s.
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true" }
