@@ -1568,6 +1568,45 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.
 
+- `boneli-agent-claude-code`, part 3b of #12, round 1 (ADR-053, still
+  proposed): the live run and the operator guide. `boneli-acceptance`
+  gets the target `boneli_acceptance_claude_code` (`tests/claude_code.rs`,
+  test `live_jobs_edit_and_store_transcripts`, ignored, in no workflow):
+  two jobs, triage and then the fix, on the pinned binary in `node:22`
+  pods through the static shim and the real `boneli-egress` with
+  `api.anthropic.com:443` as its only allowed host, against the real API
+  with the operator's subscription token (`haiku`, `--max-turns 10`,
+  1 USD, 600 s and 16 MiB per job, pods of 4 GiB). The four variables
+  `BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`, `BONELI_CLAUDE_CODE_BINARY`,
+  `BONELI_EGRESS_BINARY` and `BONELI_SHIM_BINARY` are required, every
+  missing one named; the token is read from a file (absolute, regular,
+  owned by the test's uid, mode 0600 or 0400, the same inode opened as
+  inspected, one trailing newline removed), never from the environment,
+  and nothing prints it; the file rules run in every `cargo test`
+  (`token_file::`). The run prints one block of measurements between two
+  marker lines (egress hosts, refusals and bytes; per job the record, the
+  stored transcript, `modelUsage` and the peak input tokens against the
+  context window, the debug log's `EROFS` paths, role fallback and
+  workload channel loads, the plant round, the probes of the workload
+  variables, `PGPASSWORD`, the token, the planted variables and claude's
+  own environment names, and the working directory after a `cd`), then
+  fails naming every assertion that did not hold. The jobs, texts,
+  probes and assertions live in `tests/support/live.rs` and run first on
+  the fake Messages API in a new no-model check, T11 of
+  `agent::real::real_claude_in_the_pod`, with two bounds measured on the
+  pin: at `--max-turns 10` a session that never ends makes 10 main-loop
+  requests and ends `error_max_turns`, and a request the API answers
+  `529` is sent 11 times in all, the pinned build's default of 10
+  retries (the adapter sets no `CLAUDE_CODE_MAX_RETRIES`), before the job
+  fails (the fake gains an overloaded arm). So a job makes at most
+  10 × 11 + 1 = 111 requests (the 1: a refused `system`-role message,
+  D5) and a pass of two jobs 222. The agent, replica and sandbox tests share their pod helpers,
+  plants and egress through `tests/support/` instead of copies;
+  `oci-acceptance` also runs on pull requests that touch
+  `crates/boneli-acceptance/**`. The host-setup AppArmor glob names
+  `boneli_acceptance_claude_code`. Operator guide:
+  `docs/agent-claude-code.md`.
+
 - `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
   `registered:<name>` loads a dump the operator registered in
   `PostgresConfig::dumps` (name, absolute host path, exact size up to

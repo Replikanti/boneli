@@ -60,3 +60,11 @@ boneli-workspace.workspace = true
 [[test]]
 name = "boneli_acceptance_sandbox"
 path = "tests/sandbox.rs"
+
+# The live run of the Claude Code adapter (ADR-053, part 3b): a target of
+# its own, so that the `--ignored` run of `boneli_acceptance_sandbox` in
+# `oci-acceptance` never calls the model, and named so that the host-setup
+# AppArmor glob can name its binary.
+[[test]]
+name = "boneli_acceptance_claude_code"
+path = "tests/claude_code.rs"
