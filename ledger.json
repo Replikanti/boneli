@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: selection ADR, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "8e6785b9",
    "pr": 218,
    "note": "",
-   "updated_at": "2026-12-04T03:07:02+00:00",
+   "updated_at": "2026-12-07T20:50:21+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -2563,14 +2563,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-03T20:35:46+00:00",
-   "issue": 207,
-   "from": "claimed",
-   "to": "ready",
-   "by": "0257e2ff",
-   "note": "Ready since #182 merged (PR #201). Scout: medium, full planner and implementer lanes; dependency was the only NO-GO reason."
-  },
-  {
    "at": "2026-12-03T20:36:00+00:00",
    "issue": 207,
    "from": "ready",
@@ -2961,6 +2953,14 @@
    "to": "claimed",
    "by": "dispatch",
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-07T20:50:21+00:00",
+   "issue": 49,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "8e6785b9",
+   "note": null
   }
  ],
  "open": [
@@ -2994,7 +2994,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T20:42:09+00:00",
+ "updated_at": "2026-12-07T20:50:21+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
