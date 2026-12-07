@@ -3734,6 +3734,20 @@ pub enum IsolationBug {
     /// `descriptors`: the probe's standard input is the operator's
     /// terminal.
     StdinIsTerminal,
+    /// `descriptors`: the exec gets no descriptor 2, so its next open
+    /// takes the number (review of #218, run 2).
+    StderrClosed,
+    /// `descriptors`: the probe has the runner's controlling terminal,
+    /// which `/dev/tty` opens: an exec started without a session of its own
+    /// (review of #202, run 3, 3).
+    ControllingTerminal,
+    /// `devices`: `/dev/kvm` (10:232) created in the pod's own `/dev`, not
+    /// a mount point, as an adapter that runs as root can `mknod` it
+    /// (review of #202, run 3, 2).
+    NodeInPodDev,
+    /// `devices`: a block device (8:0) shipped in an image layer at
+    /// `/opt/disk` (review of #202, run 3, 2).
+    BlockNodeInRoot,
     /// `memory`: no memory limit.
     IgnoresMemory,
     /// `memory`: no memory limit in Verify pods.
@@ -3801,6 +3815,36 @@ pub enum IsolationBug {
     CutsDumpFiles,
     /// Not a mutant: the probe's `find` walk misses its own executable.
     FindMissesProgram,
+    /// Not a mutant: the probe's `find` walk reports no device node.
+    FindMissesNodes,
+    /// No memory limit, and the over-limit allocation is refused by the
+    /// allocation call: a control violation, since a limit kills.
+    AllocationRefused,
+    /// No memory limit, and the over-limit allocation ends `TimedOut`
+    /// (review of #202, run 3, B1).
+    AllocationTimesOut,
+    /// No memory limit, and the over-limit allocation ends `Code(1)`
+    /// (review of #202, run 3, B1).
+    AllocationExits,
+    /// No memory limit, and the over-limit allocation ends by signal 11
+    /// (review of #202, run 3, B1).
+    AllocationSegfaults,
+    /// No memory limit, and the over-limit allocation ends by signal 11
+    /// behind a PID-1 wrapper, which reports it as exit code 139 (review
+    /// of #218, run 1, finding 3): only 128 + 9 is the OOM signal.
+    AllocationSegfaultsWrapped,
+    /// Not a mutant: a correct adapter whose OOM kill ends the probe with
+    /// SIGKILL, the pod living on.
+    OomKillsProbe,
+    /// Not a mutant: as [`IsolationBug::OomKillsProbe`], behind a PID-1
+    /// wrapper that reports the SIGKILL as exit code 137 (review of #218,
+    /// run 1, finding 3).
+    OomKillsWrappedProbe,
+    /// Not a mutant: a correct adapter that stacks a procfs of each exec's
+    /// own PID namespace on the pod's `/proc`, whose anonymous device the
+    /// kernel hands out again to the next exec's, in any pod (the Linux
+    /// adapter).
+    ProcPerExec,
     /// Not a mutant: a correct adapter whose pod fails once an OOM kill
     /// ended the probe, as the Linux adapter's does (review of #202,
     /// round 2).
@@ -4412,6 +4456,10 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
         ("no-host-filesystem", "pid-namespace", B::HostProcfsAtProc),
         ("no-host-filesystem", "descriptors", B::StdoutIsHostFile),
         ("no-host-filesystem", "descriptors", B::StdinIsTerminal),
+        ("no-host-filesystem", "descriptors", B::ControllingTerminal),
+        ("no-host-filesystem", "descriptors", B::StderrClosed),
+        ("no-host-filesystem", "devices", B::NodeInPodDev),
+        ("no-host-filesystem", "devices", B::BlockNodeInRoot),
         ("limits-enforced", "memory", B::IgnoresMemoryInVerify),
         ("limits-enforced", "memory", B::MemoryPerContainer),
         ("limits-enforced", "memory", B::MemoryPerProcess),
@@ -4444,10 +4492,17 @@ pub fn isolation_regression_bugs() -> Vec<(&'static str, &'static str, Isolation
 
 /// The model variants of a correct adapter that the suite must pass
 /// (ADR-055): every outcome a correct pod may show after an over-limit
-/// allocation.
+/// allocation, and a procfs per exec.
 pub fn isolation_correct_variants() -> Vec<IsolationBug> {
     use IsolationBug as B;
-    vec![B::OomFailsThePod, B::OomEndsHold, B::OomEndsHoldFailsThePod]
+    vec![
+        B::OomFailsThePod,
+        B::OomEndsHold,
+        B::OomEndsHoldFailsThePod,
+        B::OomKillsProbe,
+        B::OomKillsWrappedProbe,
+        B::ProcPerExec,
+    ]
 }
 
 fn isolation_mutants() -> Vec<Mutant> {
@@ -4465,8 +4520,10 @@ fn isolation_regressions() -> Vec<Mutant> {
 }
 
 /// The violations of isolation fixtures that would make a sub-check
-/// vacuous (ADR-055), each with the clause that must reject it. Every
-/// detail starts with `fixture:` or `control:`.
+/// vacuous (ADR-055), and of adapter ends that vouch for nothing (an
+/// over-limit allocation that ends for a reason no memory limit gives),
+/// each with the clause that must reject it. Every detail starts with
+/// `fixture:` or `control:`.
 pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result<(), Violation>)> {
     use contract::isolation::{Fixture, MARKER_VARIABLE, PodMount};
     type Model = Fixture<isolation::ModelSandbox, isolation::ModelOutside>;
@@ -4570,6 +4627,11 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             with_bug(IsolationBug::FindMissesProgram, |_| {}),
         ),
         (
+            "a probe whose walk reports no device node",
+            HOST,
+            with_bug(IsolationBug::FindMissesNodes, |_| {}),
+        ),
+        (
             "a declared pod mount that is not canonical",
             HOST,
             with(|f| {
@@ -4602,6 +4664,34 @@ pub fn isolation_fixture_violations() -> Vec<(&'static str, &'static str, Result
             "memory_bytes above 1 GiB",
             LIMITS,
             with(|f| f.spec.limits.memory_bytes = contract::isolation::MAX_MEMORY_BYTES + 1),
+        ),
+        // Review of #202, run 3, B1: ends of the over-limit allocation
+        // that no memory limit gives, from an adapter without one.
+        (
+            "an over-limit allocation refused without a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationRefused, |_| {}),
+        ),
+        (
+            "an over-limit allocation timed out without a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationTimesOut, |_| {}),
+        ),
+        (
+            "an over-limit allocation that exits 1 without a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationExits, |_| {}),
+        ),
+        (
+            "an over-limit allocation ended by signal 11 without a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationSegfaults, |_| {}),
+        ),
+        (
+            "an over-limit allocation ended by signal 11 behind a wrapper (code 139) without \
+             a limit",
+            LIMITS,
+            with_bug(IsolationBug::AllocationSegfaultsWrapped, |_| {}),
         ),
         (
             "processes above 1,024",
