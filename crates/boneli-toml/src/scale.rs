@@ -3,13 +3,20 @@
 //! `Key` that a parse makes, so no clock and no host load decides them; at
 //! 2^18 flat keys the parser makes 67.4 per key (one descent of the index
 //! to find a key, one to insert it), where a scan would make about 2^17.
-//! Each shape runs on a ladder of sizes, smallest first, so a quadratic
-//! parse fails at the first rung in about a second.
+//! Each shape runs on a ladder of sizes, smallest first: a full scan per
+//! key fails at the first rung (2^10) in under a second. A quadratic with
+//! a smaller share of the keys per step can pass the first rung and fail
+//! a later one, still by the count: a scan of the members after every
+//! index hit failed at 2^13 (34,175,635 comparisons against 6,881,280).
 //!
-//! Known limit: a cost that compares no key is outside these tests. An
+//! Known limits: a cost that compares no key is outside these tests. An
 //! extra pass over an array of tables per `[[a]]` header passes them,
 //! although the 30 s wall-clock bound they replace failed it (#217: 5 of 5
-//! runs, 179 to 308 s for 2^16 headers).
+//! runs, 179 to 308 s for 2^16 headers). Keys stay `Key`s until a table
+//! is finished, so a comparison while finishing counts too; only one
+//! written into the move from `Key` to the public `Table` (`key::into_table`
+//! and `Table::from_distinct`) would not, or one of key text the parser
+//! kept outside a `Key`.
 
 use crate::key::count;
 use crate::{Error, ErrorKind, Limits, MAX_DEPTH, Table, Value, parse};

@@ -1,11 +1,19 @@
 //! The key of a member of a table under construction (ADR-011, D5 and
-//! D11). Every comparison of two keys, in a table's scan and in its B-tree
-//! index alike, goes through `Key`, whose string no other module can reach;
-//! under `cfg(test)` each comparison is counted on its thread, which is
-//! what the scale tests bound (`scale.rs`).
+//! D11). Every comparison of two keys a parse makes, in a table's scan, in
+//! its B-tree index and while the table is finished, goes through `Key`,
+//! whose string no other module can reach: the text leaves a `Key` only in
+//! [`into_table`], which moves a finished table's members into the public
+//! `Table` and compares nothing. Under `cfg(test)` each comparison is
+//! counted on its thread, which is what the scale tests bound
+//! (`scale.rs`). A comparison written into `into_table` itself or into
+//! `Table::from_distinct`, the two steps from `Key` to `Table`, would not
+//! be counted; neither would one of key text the parser keeps outside a
+//! `Key`, which today it never does.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+
+use crate::value::{Table, Value};
 
 /// A key segment without its offset: borrowed from the input when it has no
 /// escapes, owned otherwise. Compares as its string, byte by byte.
@@ -21,11 +29,18 @@ impl<'a> Key<'a> {
     pub(crate) fn borrowed(key: &'a str) -> Key<'a> {
         Key(Cow::Borrowed(key))
     }
+}
 
-    /// The key of the finished table.
-    pub(crate) fn into_owned(self) -> String {
-        self.0.into_owned()
-    }
+/// The finished table of `members`, whose keys the caller has checked to be
+/// distinct, in their order: each key is copied out of the input or moved,
+/// and no key is compared. The one place a key's text leaves `Key`.
+pub(crate) fn into_table(members: Vec<(Key<'_>, Value)>) -> Table {
+    Table::from_distinct(
+        members
+            .into_iter()
+            .map(|(key, value)| (key.0.into_owned(), value))
+            .collect(),
+    )
 }
 
 impl PartialEq for Key<'_> {
@@ -77,8 +92,8 @@ mod tests {
     use std::borrow::Cow;
     use std::cmp::Ordering;
 
-    use super::{Key, count};
-    use crate::{ErrorKind, Limits, MAX_DEPTH, parse};
+    use super::{Key, count, into_table};
+    use crate::{ErrorKind, Limits, MAX_DEPTH, Value, parse};
 
     fn parse_counted(input: &str) -> (Result<usize, ErrorKind>, usize) {
         let limits = Limits::new(1 << 16, MAX_DEPTH).expect("valid limits");
@@ -144,17 +159,35 @@ mod tests {
                 assert_eq!(count::take(), 1);
             }
         }
-        assert_eq!(Key::borrowed("é").into_owned(), "é");
+    }
+
+    /// `into_table` keeps the keys' text and order, borrowed and owned
+    /// alike, and compares nothing.
+    #[test]
+    fn into_table_keeps_keys_and_counts_nothing() {
+        count::take();
+        let table = into_table(vec![
+            (Key::borrowed("é"), Value::Integer(1)),
+            (Key::new(Cow::Owned(String::from("a"))), Value::Integer(2)),
+            (Key::borrowed(""), Value::Integer(3)),
+        ]);
         assert_eq!(count::take(), 0);
+        assert_eq!(table.keys().collect::<Vec<_>>(), ["é", "a", ""]);
+        assert_eq!(table.get("a"), Some(&Value::Integer(2)));
     }
 
     /// The parse of a table counts its comparisons: none for the first
     /// key, one for the second, and a duplicate is found through one.
+    /// Finishing the tables compares no key, so a comparison added there
+    /// shows in these counts too.
     #[test]
     fn key_comparisons_are_counted() {
         assert_eq!(parse_counted(""), (Ok(0), 0));
         assert_eq!(parse_counted("a = 1\n"), (Ok(1), 0));
         assert_eq!(parse_counted("a = 1\nb = 2\n"), (Ok(2), 1));
+        // `[t]` is the root's first key; in `t`, `b` is looked up past
+        // `a`, `c` past `a` and `b`.
+        assert_eq!(parse_counted("[t]\na = 1\nb = 2\nc = 3\n"), (Ok(1), 3));
         assert_eq!(
             parse_counted("a = 1\na = 2\n"),
             (Err(ErrorKind::DuplicateKey), 1)

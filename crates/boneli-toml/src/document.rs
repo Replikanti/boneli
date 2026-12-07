@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::ErrorKind;
-use crate::key::Key;
+use crate::key::{self, Key};
 use crate::value::{Table, Value};
 
 /// An error kind and the byte offset it applies to.
@@ -48,8 +48,9 @@ pub(crate) enum Node<'a> {
 
 /// A table under construction: members in creation order, and, once it
 /// has more than `SMALL` members, an index from key to member for
-/// O(log m) lookups (ADR-011, D11). Every key comparison, in the scan and
-/// in the index, goes through `Key`; that is what the scale tests count.
+/// O(log m) lookups (ADR-011, D11). Every key comparison, in the scan, in
+/// the index and in `finish`, goes through `Key`; that is what the scale
+/// tests count.
 pub(crate) struct Builder<'a> {
     origin: Origin,
     nodes: Vec<(Key<'a>, Node<'a>)>,
@@ -138,15 +139,16 @@ impl<'a> Builder<'a> {
     /// The finished table: every key is copied out of the input or moved,
     /// and the members keep their order. It recurses through
     /// `Node::finish` once per level, with a plain loop so that a level
-    /// costs two frames (ADR-011, D6).
+    /// costs two frames (ADR-011, D6). The keys stay `Key`s until
+    /// `into_table`, so a comparison here is counted as in the scan.
     pub(crate) fn finish(self) -> Table {
         let Builder { nodes, index, .. } = self;
         drop(index);
         let mut members = Vec::with_capacity(nodes.len());
         for (key, node) in nodes {
-            members.push((key.into_owned(), node.finish()));
+            members.push((key, node.finish()));
         }
-        Table::from_distinct(members)
+        key::into_table(members)
     }
 }
 
