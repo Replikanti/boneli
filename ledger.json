@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-07T22:48:18+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-07T22:48:18+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -256,11 +256,11 @@
    "title": "Replica configuration and hand-written environments for three TypeScript repositories",
    "epic": 24,
    "order": 16,
-   "state": "pr-review",
-   "owner": "0cc9fde2",
+   "state": "done",
+   "owner": null,
    "pr": 222,
    "note": "PR #222 open",
-   "updated_at": "2026-12-04T09:04:11+00:00",
+   "updated_at": "2026-12-07T22:48:14+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -276,10 +276,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -2289,7 +2289,7 @@
    "title": "Replica configuration for Twenty and a green baseline in the sandbox",
    "epic": 24,
    "order": 89,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2298,7 +2298,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T18:06:28+00:00",
+   "updated_at": "2026-12-07T22:48:18+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2315,7 +2315,7 @@
    "title": "Replica configuration for Documenso and a green baseline in the sandbox",
    "epic": 24,
    "order": 90,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2324,7 +2324,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T18:06:28+00:00",
+   "updated_at": "2026-12-07T22:48:18+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2589,46 +2589,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T21:48:32+00:00",
-   "issue": 210,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-03T21:48:32+00:00",
-   "issue": 209,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-03T21:48:32+00:00",
-   "issue": 209,
-   "from": "ready",
-   "to": "claimed",
-   "by": "2876aa8a",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-03T21:51:48+00:00",
-   "issue": 207,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "bae09120",
-   "note": null
-  },
-  {
-   "at": "2026-12-03T22:11:45+00:00",
-   "issue": 209,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "2876aa8a",
-   "note": null
-  },
   {
    "at": "2026-12-03T22:14:30+00:00",
    "issue": 13,
@@ -2988,12 +2948,51 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-07T22:48:14+00:00",
+   "issue": 13,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0cc9fde2",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T22:48:18+00:00",
+   "issue": 17,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T22:48:18+00:00",
+   "issue": 16,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T22:48:18+00:00",
+   "issue": 205,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T22:48:18+00:00",
+   "issue": 204,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
   11,
   12,
-  13,
   14,
   15,
   16,
@@ -3021,7 +3020,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T22:43:51+00:00",
+ "updated_at": "2026-12-07T22:48:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
