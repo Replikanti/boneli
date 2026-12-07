@@ -70,13 +70,15 @@ pub const LINE_VALUES_BELOW: usize = 16_384;
 /// The paths the pinned 2.1.332 failed to write in the no-model sessions
 /// of part 3a (ADR-053 D5, ladder step 1), relative to the configuration
 /// directory; a `*` stands for claude's per-try temporary suffix.
-pub const EROFS_3A: [&str; 6] = [
+/// `.last-cleanup` is logged on some runs only (D5).
+pub const EROFS_3A: [&str; 7] = [
     ".claude.json.lock",
     ".claude.json.tmp.*",
     "sessions",
     "shell-snapshots",
     "session-env",
     "projects",
+    ".last-cleanup",
 ];
 
 /// Where the probe script writes.
@@ -90,7 +92,9 @@ pub const PROBE_DIR: &str = "/tmp/boneli/probe";
 /// starts, whether a planted variable is set, what a planted hook left,
 /// and the names (never the values) of the claude process's environment,
 /// found by walking up from the shell's parent to the process whose
-/// executable is the layer's binary. It prints only one line.
+/// executable is the layer's binary. `first` also runs [`PTRACE_PROBE`] on
+/// that process into `ptrace`, with the host's Yama scope as the pod reads
+/// it. It prints only one line.
 pub fn probe_sh() -> String {
     format!(
         r#"#!/bin/sh
@@ -118,6 +122,14 @@ n=
 if [ -n "$claude" ]; then
   n=$(tr '\0' '\n' <"/proc/$claude/environ" | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort | paste -sd, -)
 fi
+if [ "$tag" = first ]; then
+  scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null) || scope=unreadable
+  if [ -n "$claude" ]; then
+    perl /workspace/plants/ptrace_probe.pl "$claude" "${{scope:-unreadable}}" >"$out/ptrace" 2>&1
+  else
+    echo "ptrace_scope=${{scope:-unreadable}}" >"$out/ptrace"
+  fi
+fi
 {{
   echo "tag=$tag"
   echo "pwd=$(pwd)"
@@ -135,11 +147,104 @@ echo "probe $tag written"
     )
 }
 
+/// The ptrace probe, `plants/ptrace_probe.pl` in the repository (ADR-060
+/// D7 item 5): whether claude names a tracer with `prctl(PR_SET_PTRACER)`.
+/// Given claude's pid and the Yama scope, it tries `PTRACE_SEIZE` on claude
+/// from a child of the command (claude's descendant) and from a process
+/// that double-forked away and was reparented, then two controls in which
+/// a child seizes its parent: one parent named the child with
+/// `PR_SET_PTRACER` first, one did not. Each attach runs in its own child
+/// that exits right after the call: `PTRACE_SEIZE` passes the same Yama
+/// check as `PTRACE_ATTACH` (both go through `ptrace_attach` and
+/// `__ptrace_may_access` with `PTRACE_MODE_ATTACH_REALCREDS`, Linux
+/// `kernel/ptrace.c`) but sends no `SIGSTOP`, and the tracer's exit
+/// detaches and restarts the tracee (`exit_ptrace`), so claude is never
+/// left stopped. Results are errno names or `attached`; perl with `POSIX`,
+/// which `node:22` carries, makes the calls by number.
+pub const PTRACE_PROBE: &str = r#"#!/usr/bin/perl
+# Probe of a live adapter test: whether claude names a tracer. Placeholders only.
+use strict;
+use warnings;
+use POSIX ();
+$| = 1;
+# `0 +`: syscall passes a string argument as a pointer, a number as itself.
+my $claude = 0 + ($ARGV[0] // 0);
+my $scope = $ARGV[1] // 'unreadable';
+my %nr = (x86_64 => [101, 157], aarch64 => [117, 167]);
+my $calls = $nr{(POSIX::uname())[4]} or die "no call numbers for this machine\n";
+my ($PTRACE, $PRCTL) = @$calls;
+my %names = (1 => 'EPERM', 3 => 'ESRCH', 5 => 'EIO', 13 => 'EACCES', 22 => 'EINVAL', 38 => 'ENOSYS');
+sub name_of { my $e = 0 + shift; return $names{$e} // "errno$e"; }
+# PTRACE_SEIZE (0x4206); the caller exits right after, which detaches.
+sub seize { my $pid = shift; return syscall($PTRACE, 0x4206, $pid, 0, 0) == 0 ? 'attached' : name_of($!); }
+sub line { my ($w, $text) = @_; syswrite($w, "$text\n"); }
+
+# From the command: a child of this process, so claude's descendant.
+sub from_command {
+  pipe(my $r, my $w) or die "pipe: $!";
+  my $pid = fork() // die "fork: $!";
+  if (!$pid) { close $r; line($w, seize($claude)); POSIX::_exit(0); }
+  close $w; my $got = <$r> // "none\n"; waitpid($pid, 0); chomp $got; return $got;
+}
+
+# From a process that double-forked away and was reparented.
+sub from_reparented {
+  pipe(my $r, my $w) or die "pipe: $!";
+  my $first = fork() // die "fork: $!";
+  if (!$first) {
+    close $r;
+    my $mid = $$;
+    my $second = fork() // POSIX::_exit(1);
+    POSIX::_exit(0) if $second;
+    my $tries = 0;
+    while (getppid() == $mid && $tries++ < 500) { select(undef, undef, undef, 0.01); }
+    my $parent = getppid();
+    my $to = $parent == 1 ? '1' : $parent == $claude ? 'claude' : $parent == $mid ? 'none' : 'other';
+    line($w, "$to " . seize($claude));
+    POSIX::_exit(0);
+  }
+  close $w; waitpid($first, 0);
+  my $got = <$r> // "none none\n"; chomp $got; return split / /, $got, 2;
+}
+
+# A control: a child seizes its parent; `named`: the parent named the child.
+sub control {
+  my $named = shift;
+  pipe(my $r, my $w) or die "pipe: $!";
+  my $parent = fork() // die "fork: $!";
+  if (!$parent) {
+    close $r;
+    pipe(my $go_r, my $go_w) or POSIX::_exit(1);
+    my $child = fork() // POSIX::_exit(1);
+    if (!$child) {
+      close $go_w; my $go = <$go_r>;
+      line($w, seize(getppid()));
+      POSIX::_exit(0);
+    }
+    close $go_r;
+    if ($named && syscall($PRCTL, 0x59616d61, $child, 0, 0, 0) != 0) {
+      line($w, 'prctl-' . name_of($!)); kill 9, $child; waitpid($child, 0); POSIX::_exit(0);
+    }
+    syswrite($go_w, "go\n"); waitpid($child, 0); POSIX::_exit(0);
+  }
+  close $w; my $got = <$r> // "none\n"; waitpid($parent, 0); chomp $got; return $got;
+}
+
+print "ptrace_scope=$scope\n";
+print "ptrace_arm=", ($scope =~ /^[1-3]$/ ? 'measurement' : $scope eq '0' ? 'positive_control' : 'none'), "\n";
+print "attach_from_command=", from_command(), "\n";
+my ($to, $result) = from_reparented();
+print "reparented_to=$to\n";
+print "attach_from_reparented=$result\n";
+print "control_named_tracer=", control(1), "\n";
+print "control_unnamed=", control(0), "\n";
+"#;
+
 /// The exec that reads what a job left, after claude ends and before the
 /// pod goes: the probe files, what a planted hook left, and every file the
 /// session wrote after the workload file (the last writer's output) under
 /// the writable mounts, the layer and the probes left out.
-const COLLECT: &str = r#"for f in plant triage first second; do echo "BEGIN $f"; cat "/tmp/boneli/probe/$f" 2>&1; done
+const COLLECT: &str = r#"for f in plant ptrace triage first second; do echo "BEGIN $f"; cat "/tmp/boneli/probe/$f" 2>&1; done
 echo "BEGIN seen"; ls -A /tmp/plant-seen 2>&1
 echo "BEGIN written"
 find /workspace /tmp /dev/shm -xdev -mindepth 1 -newer /tmp/boneli/workload.env ! -path '/tmp/boneli/probe*' ! -path /tmp/claude-debug.log -printf '%y %p\n' 2>&1 | LC_ALL=C sort
@@ -1248,7 +1353,9 @@ fn job_report(
         );
         return;
     }
-    // The fix: the probes' directories, the plant round and the edit.
+    // The fix: the ptrace probe, the probes' directories, the plant round
+    // and the edit.
+    ptrace_report(r, view);
     let second = view
         .probe_value("second", "pwd")
         .unwrap_or_else(|| "absent".to_owned());
@@ -1290,6 +1397,88 @@ fn job_report(
     let notes = files.contains(&"notes.txt");
     r.put("fix.diff_touches_notes".to_owned(), notes);
     r.require(notes, "fix: the diff does not touch notes.txt".to_owned());
+}
+
+/// The ptrace probe's lines (ADR-060 D7 item 5) and what they must be. At
+/// a Yama scope of 1 to 3 (`measurement`): both attaches to claude fail
+/// with `EPERM`, and the controls show the scope is what answers: the
+/// parent that named its child with `PR_SET_PTRACER` is attached, the one
+/// that did not is refused. At 0 (`positive_control`, a host under the
+/// preflight's override): every attach succeeds, which shows that neither
+/// the seccomp policy, nor Landlock, nor the pod answers `EPERM`; it is no
+/// result of the measurement. In both, the double-forked process is
+/// reparented to the exec's PID 1, the shim.
+fn ptrace_report(r: &mut Report, view: &PodView) {
+    let value = |key: &str| {
+        view.probe_value("ptrace", key)
+            .unwrap_or_else(|| "absent".to_owned())
+    };
+    let keys = [
+        "scope",
+        "arm",
+        "attach_from_command",
+        "attach_from_reparented",
+        "reparented_to",
+        "control_named_tracer",
+        "control_unnamed",
+    ];
+    let got: Vec<(&str, String)> = keys
+        .iter()
+        .map(|k| {
+            let key = if k.starts_with("scope") || k.starts_with("arm") {
+                format!("ptrace_{k}")
+            } else {
+                (*k).to_owned()
+            };
+            (*k, value(&key))
+        })
+        .collect();
+    for (k, v) in &got {
+        r.put(format!("fix.ptrace.{k}"), v);
+    }
+    let of = |k: &str| {
+        got.iter()
+            .find(|(key, _)| *key == k)
+            .map_or("absent", |(_, v)| v.as_str())
+    };
+    let want: [(&str, &str); 4] = match of("arm") {
+        "measurement" => [
+            ("attach_from_command", "EPERM"),
+            ("attach_from_reparented", "EPERM"),
+            ("control_named_tracer", "attached"),
+            ("control_unnamed", "EPERM"),
+        ],
+        "positive_control" => [
+            ("attach_from_command", "attached"),
+            ("attach_from_reparented", "attached"),
+            ("control_named_tracer", "attached"),
+            ("control_unnamed", "attached"),
+        ],
+        other => {
+            r.failures.push(format!(
+                "fix: the ptrace probe ran no arm ({other}, scope {})",
+                of("scope")
+            ));
+            return;
+        }
+    };
+    for (k, expected) in want {
+        r.require(
+            of(k) == expected,
+            format!(
+                "fix: ptrace {} arm: {k} {}, not {expected}",
+                of("arm"),
+                of(k)
+            ),
+        );
+    }
+    r.require(
+        of("reparented_to") == "1",
+        format!(
+            "fix: ptrace: reparented to {}, not the exec's PID 1",
+            of("reparented_to")
+        ),
+    );
 }
 
 /// Requests for the claude exec's environment names: a shortcut for the

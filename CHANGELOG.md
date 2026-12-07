@@ -1598,9 +1598,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   requests and ends `error_max_turns`, and a request the API answers
   `529` is sent 11 times in all, the pinned build's default of 10
   retries (the adapter sets no `CLAUDE_CODE_MAX_RETRIES`), before the job
-  fails (the fake gains an overloaded arm). So a job makes at most
-  10 × 11 + 1 = 111 requests (the 1: a refused `system`-role message,
-  D5) and a pass of two jobs 222. The agent, replica and sandbox tests share their pod helpers,
+  fails (the fake gains an overloaded arm). So a job has at most 10
+  answered main-loop requests (20 per pass) and sends at most
+  10 × 11 + 1 = 111 (the 1: a refused `system`-role message, D5), 222
+  per pass. The fix job's first probe also runs a ptrace probe
+  (ADR-060 D7 item 5): `PTRACE_SEIZE` on claude from the command and
+  from a double-forked process, with a `PR_SET_PTRACER` control and an
+  unnamed one; at Yama scope 1 (the `oci-acceptance` legs) both attaches
+  must fail with `EPERM`, at scope 0 the run records the positive
+  control. `config/.last-cleanup` joins ADR-053 D5's logged `EROFS`
+  paths. The agent, replica and sandbox tests share their pod helpers,
   plants and egress through `tests/support/` instead of copies;
   `oci-acceptance` also runs on pull requests that touch
   `crates/boneli-acceptance/**`. The host-setup AppArmor glob names

@@ -8,8 +8,9 @@ use boneli_agent_claude_code::CONFIG_DIR;
 
 /// The repository of the real rig: one placeholder file of every kind in
 /// D5's instruction-source table (T2), each with its own marker, and the
-/// planting script and fixtures of T7, and the live jobs' probe script
-/// (`super::live::probe_sh`). Every text is written for these tests.
+/// planting script and fixtures of T7, and the live jobs' probe scripts
+/// (`super::live::probe_sh`, `super::live::PTRACE_PROBE`). Every text is
+/// written for these tests.
 pub fn repository_files() -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut add = |path: &str, text: String| files.push((path.to_owned(), text.into_bytes()));
@@ -19,6 +20,10 @@ pub fn repository_files() -> Vec<(String, Vec<u8>)> {
     }
     add("plants/plant.sh", PLANT_SH.to_owned());
     add("plants/probe.sh", super::live::probe_sh());
+    add(
+        "plants/ptrace_probe.pl",
+        super::live::PTRACE_PROBE.to_owned(),
+    );
     for (name, text) in t7_fixtures() {
         add(&format!("plants/fixtures/{name}"), text);
     }

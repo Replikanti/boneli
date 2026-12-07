@@ -215,18 +215,31 @@ limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is two
 jobs, so it costs at most 2 USD and its jobs take at most 20 minutes,
 besides pulling `node:22` and sealing the binary.
 
-**Requests.** A job's main loop makes at most one request per turn: at
-`--max-turns 10` a session that never ends makes 10 and ends with the
-result `error_max_turns`, and claude makes no side request (T5 and T11,
-on the fake). A request the API answers `529` is sent at most 11 times,
-the pinned build's default of 10 retries, since the adapter sets no
-`CLAUDE_CODE_MAX_RETRIES` (T11: about 3 minutes of backoff on the
-fake). A refused `system`-role message adds one request to a
-conversation (ADR-053 D5, "The fake and the role"). So a job makes at
-most 10 × 11 + 1 = 111 requests and a pass 222; whichever comes first of
-the turn limit, the cost cap (claude stops once its reported cost passes
-`--max-budget-usd`) and the wall limit (the pod is killed) ends a job
-before that.
+**Requests.** Counted two ways. *Answered:* at most 10 main-loop
+requests per job, one per turn, so 20 per pass: at `--max-turns 10` a
+session that never ends makes 10 and ends with the result
+`error_max_turns`, and claude makes no side request (T5 and T11, on the
+fake). *Sent:* claude re-sends a request the API answers `529`
+(overloaded) up to 10 more times, the pinned build's default, since the
+adapter sets no `CLAUDE_CODE_MAX_RETRIES` (T11: about 3 minutes of
+backoff on the fake), and a refused `system`-role message adds one
+request to a conversation (ADR-053 D5, "The fake and the role"); so at
+most 10 × 11 + 1 = 111 requests per job and 222 per pass. Three hard
+stops end a job before either bound when they come first: the turn
+limit, the cost cap (claude stops once its reported cost passes
+`--max-budget-usd 1`) and the 600 s wall limit (the pod is killed).
+
+**The ptrace probe** (ADR-060 D7 item 5): the fix job's first probe
+also runs `plants/ptrace_probe.pl`, which tries `PTRACE_SEIZE` on
+claude from the command and from a process that double-forked away from
+claude's tree, with two controls (a parent that named its child with
+`PR_SET_PTRACER`, one that did not). The measurement is T11 on the
+`oci-acceptance` legs, whose hosts read Yama scope 1: both attaches must
+fail with `EPERM`, the named control must attach and the other must not.
+A host at scope 0 under the preflight's override, such as a dev host,
+records the positive control instead (every attach succeeds), in T11
+and in the live run alike; that is no result of the measurement. The
+lines are `fix.ptrace.*`, with the scope and the arm that ran.
 
 **What it prints.** One block between the lines
 `==== boneli claude-code measurements (live) begin ====` and

@@ -564,7 +564,9 @@ triage and then the fix, on the pinned binary in `node:22` pods, through
 the static shim and the real `boneli-egress` with `api.anthropic.com:443`
 as its only allowed host, against the real API with the operator's
 subscription token (ADR-053, part 3b): model `haiku`, `--max-turns 10`,
-1 USD and 600 s per job. It is `#[ignore = "network: ..."]`, in no
+1 USD and 600 s per job, so at most 10 answered main-loop requests per
+job (20 per pass), and at most 111 sent per job (222 per pass) with
+claude's retries of an overloaded API. It is `#[ignore = "network: ..."]`, in no
 workflow, and runs by hand before a change to
 `crates/boneli-agent-claude-code/**` or to the pin merges, on a prepared
 host as the host tests above. It fails, naming every missing one, when
@@ -577,7 +579,10 @@ It prints one block of measurements between two marker lines, then fails
 naming every assertion that did not hold. The same jobs, texts, probes
 and assertions (`tests/support/live.rs`) run on the fake Messages API in
 the sandbox target's `agent::real` check T11, with the turn bound and the
-retry bound. Setup, the token file and what each line means:
+retry bound. The fix job's first probe also tries to attach to claude
+(ADR-060 D7 item 5): the measurement is T11 on the `oci-acceptance`
+legs, which read Yama scope 1; a host at scope 0, such as the dev host,
+records the positive control instead (`fix.ptrace.arm`). Setup, the token file and what each line means:
 `docs/agent-claude-code.md`.
 
 ```sh

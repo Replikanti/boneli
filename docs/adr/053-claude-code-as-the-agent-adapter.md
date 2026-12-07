@@ -1014,7 +1014,11 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `config/shell-snapshots` and `config/session-env`; T5's scripted
     session, with and without `--safe-mode`, adds `config/projects` (the
     copy of its 200 KB output, "Keeping it"); T5's system-file session,
-    which runs no command, names only the first three. Each is logged and
+    which runs no command, names only the first three. Runs of
+    2026-12-07 also logged `config/.last-cleanup` in every session that
+    runs a Bash command (T5, T7, T8, T10 and their arms); the runs of
+    2026-12-03 and 2026-12-04 did not, so claude writes it on some runs
+    only. Each is logged and
     skipped. T5 checks that every `EROFS` path lies under the
     layer's configuration directory or `HOME`.
     **`--safe-mode`:** the same scripted session with and without it gave
