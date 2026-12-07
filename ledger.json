@@ -2542,7 +2542,7 @@
    "owner": "74a5725d",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -3020,7 +3020,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T22:48:23+00:00",
+ "updated_at": "2026-12-07T22:48:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
