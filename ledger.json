@@ -2559,25 +2559,36 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 228,
+   "title": "boneli-toml: scale tests miss costs the key counter does not see (finished tables, [[a]] array passes)",
+   "epic": null,
+   "order": 100,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-07T22:43:51+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    217,
+    225
+   ],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T21:38:47+00:00",
-   "issue": 198,
-   "from": "claimed",
-   "to": "ready",
-   "by": "3a18bdcd",
-   "note": "plan approved at STOP 1 on 2026-12-03 (plan comment 7371745292, decisions A and B applied); released again to give its medium place to parked P1 work (operator, 2026-12-03); next step is implementation, full implementer lane"
-  },
-  {
-   "at": "2026-12-03T21:46:19+00:00",
-   "issue": 12,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "1e688737",
-   "note": "PR 1 (#197) and PR 2 (#203) merged; part 3 plan approved 12-03 (amendment on the issue, follow-up #209); part 3a (read-only config, pin, no-model checks) in implementation; part 3b = live run, needs the operator's token"
-  },
   {
    "at": "2026-12-03T21:48:32+00:00",
    "issue": 210,
@@ -2961,6 +2972,22 @@
    "to": "implementing",
    "by": "6ed11ffc",
    "note": null
+  },
+  {
+   "at": "2026-12-07T22:43:51+00:00",
+   "issue": 228,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-07T22:43:51+00:00",
+   "issue": 228,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2990,10 +3017,11 @@
   216,
   217,
   221,
-  224
+  224,
+  228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T22:42:23+00:00",
+ "updated_at": "2026-12-07T22:43:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
