@@ -1991,6 +1991,9 @@ const CDN: &str = "production.cloudfront.docker.com";
 const API: &str = "registry-1.docker.io";
 const AUTH: &str = "auth.docker.io";
 const EARLY: &str = "arrived before the request";
+/// What the error of a second attempt ends with, and no other error has.
+const SECOND: &str =
+    "(second attempt; the first connection showed input or ended before the request)";
 const LAYER: &[u8] = b"the bytes of one layer";
 
 /// The blob fetch of `blob_hub(LAYER)` with every dial passed through: its
@@ -2065,6 +2068,41 @@ fn early_input_twice_fails_after_two_dials() {
         let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
         assert!(detail.contains(&format!("{host}:443")), "{host}: {detail}");
         assert!(detail.contains(EARLY), "{host}: {detail}");
+        assert!(detail.ends_with(SECOND), "{host}: {detail}");
+        assert_eq!(dial.dials_to(host), 2, "{host}: {:?}", dial.dials());
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
+        assert!(
+            fake.seen().iter().all(|s| s.host != host),
+            "{host}: a refused connection carried a request"
+        );
+    }
+}
+
+/// A second attempt that fails in another way, here a refused dial, is
+/// returned with its own cause and with the note that it was the second:
+/// without the note nothing would show that the first connection was
+/// refused. Two dials to that host, nothing in the blob directory.
+#[test]
+fn a_failed_second_attempt_names_the_first() {
+    fn refused() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")
+    }
+    for host in [API, AUTH, CDN] {
+        let tmp = TempDir::new("early-then-refused");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, before| match (h == host, before) {
+            (true, 0) => Act::Byte,
+            (true, _) => Act::Fail(refused),
+            (false, _) => Act::Pass,
+        });
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
+        assert!(
+            detail.contains(&format!("{host}:443: connection refused")),
+            "{host}: {detail}"
+        );
+        assert!(detail.ends_with(SECOND), "{host}: {detail}");
+        assert!(!detail.contains(EARLY), "{host}: {detail}");
         assert_eq!(dial.dials_to(host), 2, "{host}: {:?}", dial.dials());
         assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
         assert!(
@@ -2165,6 +2203,7 @@ fn only_early_input_is_retried() {
             assert!(detail.contains(reason), "{what}: {detail}");
             assert!(detail.contains(&format!("{host}:443")), "{what}: {detail}");
             assert!(!detail.contains(EARLY), "{what}: {detail}");
+            assert!(!detail.contains(SECOND), "{what}: {detail}");
             assert_eq!(dial.dials_to(host), 1, "{what}: {:?}", dial.dials());
             assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
         }

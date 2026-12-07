@@ -54,8 +54,10 @@ impl Error {
     /// or the end of the stream arrived before the request. Nothing of the
     /// request was written when it is returned, so the peer never saw it,
     /// and a caller may make the same request again on a new connection.
-    /// Every other error, the other `Malformed` ones included, may come
-    /// after the request was written.
+    /// An I/O error of the same check (a reset, say) is returned before
+    /// the write too, but as `Error::Io` it cannot be told from one after
+    /// the write, so it is not this. Every other error, the other
+    /// `Malformed` ones included, may come after the request was written.
     pub fn is_early_input(&self) -> bool {
         matches!(self, Error::Malformed(detail) if *detail == EARLY_INPUT)
     }

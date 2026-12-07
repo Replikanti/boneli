@@ -1183,7 +1183,9 @@ impl<'a> Client<'a> {
     /// When `boneli-http` refuses the request before writing it, because
     /// the new connection showed input or its end ([`retry_allowed`]), the
     /// same request is made once more on another new connection, under the
-    /// same deadline (ADR-061). Every other error ends the request.
+    /// same deadline (ADR-061). Every other error ends the request. The
+    /// error of a second attempt ends with [`SECOND_ATTEMPT`], whatever it
+    /// failed with.
     fn send<T>(
         &self,
         url: &Url,
@@ -1203,7 +1205,10 @@ impl<'a> Client<'a> {
         }
         let mut attempt = 1;
         loop {
-            let mut conn = self.connect(url, deadline)?;
+            // Without the note a second attempt that fails in another way
+            // (a refused dial, the deadline) leaves no trace of the first.
+            let note = if attempt > 1 { SECOND_ATTEMPT } else { "" };
+            let mut conn = self.connect(url, deadline, note)?;
             match conn.request(&head, RequestBody::None) {
                 Ok(mut response) => {
                     let head = response.head.clone();
@@ -1221,14 +1226,23 @@ impl<'a> Client<'a> {
                 {
                     attempt += 1;
                 }
-                Err(e) => return Err(at(&e)),
+                Err(e) => {
+                    return Err(failed(format!("{}:{}: {e}{note}", url.host, url.port)));
+                }
             }
         }
     }
 
-    /// A new connection to `url`'s host and port under `deadline`.
-    fn connect(&self, url: &Url, deadline: Instant) -> Result<Connection<Timed>, PullError> {
-        let at = |e: &dyn std::fmt::Display| failed(format!("{}:{}: {e}", url.host, url.port));
+    /// A new connection to `url`'s host and port under `deadline`. Its
+    /// errors end with `note`: empty, or [`SECOND_ATTEMPT`].
+    fn connect(
+        &self,
+        url: &Url,
+        deadline: Instant,
+        note: &str,
+    ) -> Result<Connection<Timed>, PullError> {
+        let at =
+            |e: &dyn std::fmt::Display| failed(format!("{}:{}: {e}{note}", url.host, url.port));
         // Past the deadline nothing is dialed, not even a name resolved.
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err(at(&"the deadline passed"));
@@ -1245,6 +1259,12 @@ impl<'a> Client<'a> {
 /// The most attempts `Client::send` makes for one request: the first and
 /// one more (ADR-061).
 const MAX_ATTEMPTS: usize = 2;
+
+/// What the error of a second attempt ends with (ADR-061, D1), so that a
+/// log shows the first connection was refused whatever the second attempt
+/// failed with.
+const SECOND_ATTEMPT: &str =
+    " (second attempt; the first connection showed input or ended before the request)";
 
 /// Whether a request whose attempt number `attempt` (1 for the first)
 /// failed with `err` is made once more on a new connection (ADR-061):

@@ -46,7 +46,8 @@ kept-alive connection that the server closed between requests is ruled
 out. What fits is input right after the handshake on a new TLS
 connection: a session ticket whose record had only partly arrived when
 the check ran, or an early close by the host. Which of the two it was is
-not known.
+not known. The close in question is an orderly one, the end of the
+stream: a reset gives an I/O error and not this message (D2).
 
 **Observed rate.** In the 100 most recent `oci-acceptance` runs
 (2026-11-20 to 2026-12-04, two jobs each, so about 200 job runs), 6
@@ -75,9 +76,17 @@ The second attempt is the whole first one again: a new `Dial::dial` (name
 resolution, TCP, TLS with certificate verification and the revocation
 checks of ADR-017, ADR-020 and ADR-027), the same URL, and the same
 request head built once before the first attempt, so the same `Accept`
-and `Authorization` values. If it fails, its error is returned with the
-same text as today's, `<host>:<port>: <error>`. Any other error of either
-attempt is returned at once.
+and `Authorization` values. If it fails, its error is returned as
+`<host>:<port>: <error>`, as today, followed by a note that this was the
+second attempt and that the first connection showed input or ended before
+the request. The note is there because a second attempt can fail in
+another way before it has a response (a refused dial, the deadline, a
+failed read): without it the log would show only that cause, and the
+count the Consequences rely on would miss the refusal. Once the second
+attempt has a response, the repeat has done its work, and what the
+response leads to (a status, a digest mismatch) is reported as on a first
+attempt. An error of a first attempt keeps today's text. Any other error
+of either attempt is returned at once.
 
 `send` only ever issues a bodyless `GET`. Conditions 1 and 2 bind future
 callers: a `HEAD`, a `POST` or a body is never repeated, and the rule is
@@ -93,11 +102,25 @@ server may have processed; it is making, for the first time, a request
 that was never sent. That holds for any method, and the rule still keeps
 to a bodyless `GET` because nothing else needs it.
 
-Every other error may come after the request was written: a status, a
+One other error is returned before the first write too: an I/O error of
+the idle check itself, the `Err` arm of the same match. A host that
+resets a new connection instead of closing it gives one (`ECONNRESET`),
+and so does a record that rustls refuses while the check takes in what
+arrived (`InvalidData`). It is deliberately not repeated, for three
+reasons. It reaches the caller as `Error::Io`, the value a failed write
+or read gives after the request was sent, so telling the two apart needs
+a marker that `boneli-http` does not have. It includes TLS failures, and
+a TLS failure must end the pull at once. And the one observed event was
+the early-input refusal; no reset before a request has been seen. So of
+the hypothesis's second candidate only the orderly close is covered: a
+connection reset before the request fails the pull as it did before.
+
+Every remaining error may come after the request was written: a status, a
 response head that does not parse (the other `Malformed` errors of
 `boneli-http`), the end of the stream inside a response, a timeout, an
-I/O error. Repeating those would repeat a request the server may have
-seen, and would hide real faults. A failed dial (refused, TLS, revoked)
+I/O error of a write or read. Repeating those would repeat a request the
+server may have seen, and would hide real faults. A failed dial (refused,
+TLS, revoked)
 never reaches `request` and is not repeated either: a revoked or
 unverifiable certificate must fail closed at once.
 
@@ -138,7 +161,7 @@ decided before `send`, by ADR-039 D2.
   1 in 200. If the independence assumption is wrong (the host sends early
   input on every connection for a while), two failures in a row are what
   such a host produces, and the pull then fails closed and visibly, with
-  today's message.
+  today's message and the second-attempt note (D1).
 - **No delay between attempts.** Under the hypothesis the input belongs
   to the first connection's own handshake; no shared state needs time to
   clear, and a delay would only spend the request's deadline. If the
@@ -173,7 +196,13 @@ decided before `send`, by ADR-039 D2.
 
 - A connection that shows input or ends before the request no longer
   fails a pull on its own; two in a row on one request still do, with
-  today's message.
+  today's message and the second-attempt note (D1). The note marks every
+  request whose second attempt ended without a response, whatever it
+  failed with, so the log counts them.
+- A new connection that the host resets before the request is not
+  repeated (D2) and fails the pull as before, with an I/O error. None has
+  been observed; covering it needs a way to tell that error from a later
+  one, which is a decision of its own.
 - A request refused this way costs one more dial, TLS handshake and
   (cached) revocation check, at most 26 dials per blob fetch, all under
   the fetch's one deadline.
@@ -229,12 +258,15 @@ decided before `send`, by ADR-039 D2.
   checked by digest and is in the file once, one more dial, the request
   log equals the control's, both dials given the same deadline; it fails
   on a client without this rule with the message above),
-  `early_input_twice_fails_after_two_dials`,
+  `early_input_twice_fails_after_two_dials` (the error ends with the
+  second-attempt note), `a_failed_second_attempt_names_the_first` (input,
+  then a refused dial: the refused dial's error with the note),
   `retry_keeps_authorization_scoping`,
   `retry_past_the_deadline_dials_nothing`, `only_early_input_is_retried`
   (refused, TLS and revoked dials, statuses, the second `401`, a refused
   redirect, a head that does not parse, a short body and a digest
-  mismatch keep their error and their dials) and
+  mismatch keep their error and their dials; a failed first dial has no
+  note) and
   `early_input_on_every_request_doubles_the_dials` (the 13 and 26 of D4).
 - `provenance_v02_on_ghcr` is unchanged; the live job is not the
   regression check.
