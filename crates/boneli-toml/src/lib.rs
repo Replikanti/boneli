@@ -22,8 +22,11 @@
 
 mod document;
 mod error;
+mod key;
 mod limits;
 mod parse;
+#[cfg(test)]
+mod scale;
 mod value;
 
 pub use error::{Error, ErrorKind, Feature};
