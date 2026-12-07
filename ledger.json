@@ -2265,16 +2265,16 @@
    "title": "boneli-sys, boneli-shim: host tests connect_unix_busy_is_none and signals_reach_the_program_as_on_a_host flake",
    "epic": null,
    "order": 88,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "50b257fa",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-07T17:38:47+00:00",
+   "pr": 226,
+   "note": "PR #226 open",
+   "updated_at": "2026-12-07T21:01:01+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -2562,14 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:36:00+00:00",
-   "issue": 207,
-   "from": "ready",
-   "to": "claimed",
-   "by": "bae09120",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-03T20:44:26+00:00",
    "issue": 198,
@@ -2961,6 +2953,14 @@
    "to": "implementing",
    "by": "8e6785b9",
    "note": null
+  },
+  {
+   "at": "2026-12-07T21:01:01+00:00",
+   "issue": 199,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #226 open"
   }
  ],
  "open": [
@@ -2994,7 +2994,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T20:50:21+00:00",
+ "updated_at": "2026-12-07T21:01:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
