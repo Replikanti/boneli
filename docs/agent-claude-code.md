@@ -132,6 +132,10 @@ tools. The constant settings refuse messages from other sessions.
 - **The workload variables are in the commands' environment**, not in
   claude's: `printenv` in a Bash command shows them, the token not.
 - **One instruction source:** the playbook's system text and task.
+- **Commands to run verbatim go in code spans**, numbered, one per item.
+  In the live run `haiku` read "`probe.sh first`, then `cd src`, then
+  `probe.sh second`" written as prose as ordinals and ran the script
+  without its argument (ADR-053, "The live run").
 
 ## The token
 
@@ -240,6 +244,14 @@ A host at scope 0 under the preflight's override, such as a dev host,
 records the positive control instead (every attach succeeds), in T11
 and in the live run alike; that is no result of the measurement. The
 lines are `fix.ptrace.*`, with the scope and the arm that ran.
+
+**Measured.** The first passes ran on 2026-12-07 on an x86_64 dev host
+at Yama scope 0; ADR-053, "The live run (part 3b)", has every number.
+In short: of three passes the third passed, the first two failed on the
+task's wording only; egress went to `api.anthropic.com:443` only;
+the peak input tokens were 4 and 5 permille of the window; the token was
+in no transcript, debug log or command; claude's reported cost of all
+three passes was 0.00682168 USD.
 
 **What it prints.** One block between the lines
 `==== boneli claude-code measurements (live) begin ====` and

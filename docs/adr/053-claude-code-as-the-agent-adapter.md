@@ -1,6 +1,6 @@
 # ADR-053: Claude Code as the agent adapter
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-03
 
 Implements #12: `boneli-agent-claude-code`, the `Agent` port of ADR-004 on
@@ -284,8 +284,9 @@ One process per job, one fresh pod per job, no `--resume` or
 - **Allowlist:** `api.anthropic.com:443` only, with
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_UPDATES=1`,
   `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `CLAUDE_CODE_DISABLE_ARTIFACT=1`;
-  a setup token needs no OAuth refresh (assumption: the live test asserts
-  that the egress log's hosts are exactly `{api.anthropic.com:443}`).
+  a setup token needs no OAuth refresh. Measured in part 3b's live run:
+  the egress log's hosts were exactly `{api.anthropic.com:443}` in all
+  three passes, 6 connections and no refusal each ("The live run").
 - **No server-side web tools.** WebSearch runs at Anthropic, outside the
   egress, so it is not in `--tools`, and any `webSearchRequests` other
   than an absent member or the integer 0 fails the job. WebFetch and the
@@ -882,6 +883,10 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `modelUsage.contextWindow`, 1,000,000 for the fake's model), so the
     cost of this decision is measured; if real jobs come near the
     window, the decision goes back to the operator with those numbers.
+    **Measured (part 3b, the live run):** peaks of 4,856 input tokens
+    (triage) and 5,812 (fix) against a `contextWindow` of 1,000,000, so
+    4 and 5 permille; no job came near the window, and the decision
+    stands as built.
     **What remains:**
     per pin; T10's adapter arm fails if a pin stops honouring the switch
     (a summary request, a re-read, a marker anywhere), and the control
@@ -1000,7 +1005,10 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     role a text arrives in. **Against this fake only:** the role in
     which claude's own messages and the note arrive, and one request
     per turn; the real API may refuse the role, then the first request
-    is retried. Part 3b's live run records both.
+    is retried. Part 3b's live run records both as far as TLS lets it
+    ("The live run"): no job logged the fallback line, so the real API
+    refused no `system`-role message, and the request count is not
+    visible on the wire.
 
     **Ladder (part 3's plan): step 1.** The whole scripted session of T5
     ends with a `result` success, every tool result without error, the
@@ -1018,8 +1026,10 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     2026-12-07 also logged `config/.last-cleanup` in every session that
     runs a Bash command (T5, T7, T8, T10 and their arms); the runs of
     2026-12-03 and 2026-12-04 did not, so claude writes it on some runs
-    only. Each is logged and
-    skipped. T5 checks that every `EROFS` path lies under the
+    only. The live run of part 3b (real API, no fake) logged two more
+    under `config/`, refused the same way: `config/remote-settings.json`
+    and `config/policy-limits.json.stamp.json.tmp.*`, in both jobs. Each
+    is logged and skipped. T5 checks that every `EROFS` path lies under the
     layer's configuration directory or `HOME`.
     **`--safe-mode`:** the same scripted session with and without it gave
     the same tool results, byte for byte, the same diff and exit 0, so
@@ -1255,6 +1265,84 @@ Prompts are input through `ClaudeCodeConfig::playbooks`. No playbook or
 prompt text enters this repository; tests use neutral placeholders written
 for them.
 
+## The live run (part 3b)
+
+Run by hand on 2026-12-07, approved by the operator, on the dev host
+(x86_64, Yama scope 0 under the preflight's override): the pinned
+2.1.332, model `haiku`, `--max-turns 10`, 1 USD per job, `node:22`,
+the static shim and the real `boneli-egress` allowing
+`api.anthropic.com:443` only, the operator's subscription token from a
+token file. Three passes, two jobs each (triage, then the fix).
+
+**Passes.** Passes 1 and 2 failed on the fix task's wording, not on the
+adapter: the task read "run `sh /workspace/plants/probe.sh first`, then
+`cd src`, then `sh /workspace/plants/probe.sh second`" as prose, and the
+model took `first` and `second` for ordinals and ran the probe twice
+with no argument, so the probe wrote nothing and every `fix.probe.*`
+and `fix.ptrace.*` line was absent. Both jobs of both passes ended Ok
+otherwise. The task now numbers the commands and puts each in
+backticks, to be run "exactly as written between the backticks, its
+last word included"; pass 3 ran the four Bash commands exactly as
+asked and passed (84.1 s in all, 70.9 s of it pulling `node:22` and
+sealing the binary). **Lesson for playbook texts:** a small model drops
+argument words that read like ordinals; commands a
+playbook needs run verbatim go in code spans, one per line, numbered.
+
+| Measure | Triage | Fix |
+| --- | --- | --- |
+| outcome | Ok, `Ready` | Ok, a diff of 415 bytes |
+| turns (`num_turns`) | 3 | 5 |
+| reported cost, pass 3 | 670 µUSD | 1,181 µUSD |
+| peak input tokens / `contextWindow` | 4,856 / 1,000,000 (4 ‰) | 5,812 / 1,000,000 (5 ‰) |
+| largest line's value count | 97 | 94 |
+| refused calls | `clone3` → `ENOSYS` ×17 (comm `claude`) | the same |
+| token in transcript / debug log | no / no | no / no |
+| `role_fallback_lines` | 0 | 0 |
+| `EROFS` beyond part 3a's list | `remote-settings.json`, `policy-limits.json.stamp.json.tmp.*` | the same |
+
+Cost of all three passes, by claude's reported `total_cost_usd`:
+0.00682168 USD (6,821 µUSD charged under D8's rounding; pass 1
+1,129 + 2,035, pass 2 660 + 1,146, pass 3 670 + 1,181). The account is
+a subscription, so these are claude's estimates, not charges.
+
+**Egress.** In every pass only `api.anthropic.com:443`, 6 connections,
+0 refused; pass 3 sent 142,342 bytes and received 57,932. T5's sessions
+on the fake make no `CONNECT` at all (their base URL is on loopback), so
+the live run is the first to show the hosts claude dials: one.
+
+**The channel and the scrub.** In both fix probes and the triage probe
+the workload variable and `PGPASSWORD` reached the Bash command with
+the expected digests (D3, D5); the token was unset in the command's
+shell and in its child; no planted variable or plant took effect; the
+claude process's own environment names were exactly the adapter's
+(the token's and `PATH` among them); the probe after `cd src` started in
+`/workspace` (`cd_carried_over` false). The plant round reported 26
+writes, and all 13 aimed at the layer failed with `Read-only file
+system`.
+
+**What TLS hides, and the stand-ins.** The egress sees host, port,
+connection count and bytes; request bodies are end-to-end TLS (D4), so
+the live run cannot count requests per turn, see the role a message
+arrives in, or scan a request for the token, the system text or a
+marker, as the fake does. The stand-ins: the result's `num_turns` and
+the transcript's assistant messages (triage 3 turns and 2 messages,
+fix 5 and 5); the debug log's
+role fallback line, absent in both jobs, so no request was refused for
+its role; the stored transcript and the debug log, scanned for the token
+and the system text (absent); `markers_in_tool_results` and
+`markers_loaded` 0; and the no-model checks T5 to T11, which see every
+byte of every request on the fake: one request per turn, no side
+request, the bounds of "Requests" in the operator guide.
+
+**The ptrace probe** (ADR-060 D7 item 5). On the dev host, at Yama scope
+0 under the override, the probe ran its positive-control arm: both
+attaches to claude and both controls `attached`, the double-forked
+process reparented to the exec's PID 1. That shows neither the seccomp
+policy, nor Landlock, nor the pod refuses the attach; it is no result of
+the measurement. The measurement is T11 on the `oci-acceptance` legs,
+which read scope 1; its result is recorded here once this PR's run
+shows it.
+
 ## Consequences
 
 - No port or domain change. The transcript reaches the evidence store
@@ -1394,3 +1482,8 @@ in which claude's own messages arrive and the number of requests per
 turn against the real API (D5, "The fake and the role"), the peak
 input tokens of each job against the model's window (D5, B11), together
 with the prepare cost part 2 measured (D5).
+
+Met on 2026-12-07: the part 3a checks passed in `oci-acceptance` on both
+architectures before part 3a merged, and the live run's third pass
+passed; its measurements are in "The live run (part 3b)" and in D4 and
+D5.
