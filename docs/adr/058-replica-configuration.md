@@ -808,7 +808,7 @@ memory (1.4 × the pod's peak), 6 GiB workspace (1.97 × the 3.28 GB sealed),
 1,000,000 workspace inodes (3.3 × the sealed nodes) and 5 GiB of `/tmp`
 for Yarn's cache (the format requires the pod's memory to hold its memory
 file systems); run pods 8 GiB of memory (3.6-4.0 × the unit pod's
-2.15-2.41 GB peak). The command limits stay as configured (above). `min_passed` is 99 % of the
+2.15-2.40 GB peak). The command limits stay as configured (above). `min_passed` is 99 % of the
 passed count, the same on both legs (62, 114 and 4,146), rounded down:
 61, 112 and 4,104.
 
