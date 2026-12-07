@@ -905,11 +905,11 @@
    "title": "Pluggable Sandbox adapters: selection ADR, isolation conformance suite, adapter guide and Kubernetes design note",
    "epic": null,
    "order": 35,
-   "state": "pr-review",
-   "owner": "8e6785b9",
+   "state": "done",
+   "owner": null,
    "pr": 227,
-   "note": "",
-   "updated_at": "2026-12-07T21:03:22+00:00",
+   "note": "closed on GitHub",
+   "updated_at": "2026-12-07T21:32:36+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -921,10 +921,10 @@
     "sandbox"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -2439,16 +2439,16 @@
    "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
    "epic": null,
    "order": 95,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "6ed11ffc",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-07T17:56:16+00:00",
+   "note": "",
+   "updated_at": "2026-12-07T21:32:36+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2562,22 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:44:34+00:00",
-   "issue": 198,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3a18bdcd",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-03T20:53:24+00:00",
-   "issue": 207,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "bae09120",
-   "note": null
-  },
   {
    "at": "2026-12-03T21:35:13+00:00",
    "issue": 13,
@@ -2961,6 +2945,22 @@
    "to": "pr-review",
    "by": "8e6785b9",
    "note": null
+  },
+  {
+   "at": "2026-12-07T21:32:36+00:00",
+   "issue": 49,
+   "from": "pr-review",
+   "to": "done",
+   "by": "sync",
+   "note": "closed on GitHub"
+  },
+  {
+   "at": "2026-12-07T21:32:36+00:00",
+   "issue": 216,
+   "from": "ready",
+   "to": "claimed",
+   "by": "6ed11ffc",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2979,7 +2979,6 @@
   26,
   32,
   33,
-  49,
   69,
   196,
   198,
@@ -2994,7 +2993,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T21:05:02+00:00",
+ "updated_at": "2026-12-07T21:32:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
