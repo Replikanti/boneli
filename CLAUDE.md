@@ -223,21 +223,26 @@ makes the calls a program without threads must make itself). The run sets
 ```sh
 systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
-  BONELI_SANDBOX_LINUX_EXPECT_REFUSED=module-autoload,supplementary-groups \
+  BONELI_SANDBOX_LINUX_EXPECT_REFUSED=module-autoload,supplementary-groups,yama-ptrace-scope \
   cargo test -p boneli-sandbox-linux -- --ignored
 ```
 
 - `BONELI_SANDBOX_LINUX_EXPECT_REFUSED`: the host preflight's checks
   (ADR-042 D9: `features`, `nsdelegate`, `module-autoload`,
   `supplementary-groups`, `binfmt-interpreter`; ADR-049:
-  `ext4-fast-commit`, the file system of a fresh root beside the tests')
-  this host refuses without overrides, exactly; unset or empty, none.
+  `ext4-fast-commit`, the file system of a fresh root beside the tests';
+  ADR-060: `yama-ptrace-scope`) this host refuses without overrides,
+  exactly; unset or empty, none.
   `preflight_matches_this_host` and `root_file_system_matches_this_host`
   check it; the command above has the dev host's value, and CI sets it
   per leg in `ci.yml` and `floor.yml`. Every other host test overrides
-  `module-autoload`, `supplementary-groups` and `binfmt-interpreter`
-  (`HostOverrides`), so it runs on hosts that fail them; it does not
-  override `ext4-fast-commit`.
+  `module-autoload`, `supplementary-groups`, `binfmt-interpreter` and
+  `yama-ptrace-scope` (`HostOverrides`), so it runs on hosts that fail
+  them; it does not override `ext4-fast-commit`. Yama's scopes 2 and 3
+  pass the check, but there `a_debugger_works_inside_one_exec` and the
+  `boneli-sys` host tests that read their children's `/proc/<pid>/mem`
+  and `/proc/<pid>/syscall` (`src/anchor.rs`, `src/spawn.rs`) fail, and 3
+  cannot be lowered before a reboot.
 - `BONELI_SANDBOX_LINUX_STACKED`: the directory of the floor guest's
   stacked fixtures (`tools/floor-guest.sh stacked`: overlays over
   loop-mounted ext4 with and without fast commits, made as root inside

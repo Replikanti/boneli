@@ -300,6 +300,7 @@ fn pod_of_node_and_postgres() {
             allow_supplementary_groups: true,
             allow_binfmt_interpreters: true,
             allow_ext4_fast_commit: false,
+            allow_yama_ptrace_scope: true,
         },
         shim: None,
     })
@@ -639,6 +640,7 @@ impl DbPod {
                     allow_supplementary_groups: true,
                     allow_binfmt_interpreters: true,
                     allow_ext4_fast_commit: false,
+                    allow_yama_ptrace_scope: true,
                 },
                 shim: None,
             })

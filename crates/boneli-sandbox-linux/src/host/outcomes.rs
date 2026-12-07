@@ -499,6 +499,184 @@ fn a_debugger_works_inside_one_exec() {
     );
 }
 
+/// The probe of ADR-060: the exec's program forks an "ancestor" (not PID 1
+/// of the exec, as claude under the shim is not), which holds a buffer of
+/// 16 `A`, both ends of a pipe, and both ends of a second pipe it has
+/// written `OUT-BY-ANCESTOR` into and that nobody reads (its output, as
+/// claude's standard output is to the runner), and reads its standard input
+/// to the end; it forks a "descendant", which tries every access on it;
+/// then the ancestor prints its buffer, what came through its first pipe
+/// and what one more read of its standard input returns. Errors print as
+/// `err:<errno>`.
+const YAMA_PROBE: &str = r#"
+$| = 1;
+my $arch = (POSIX::uname())[4];
+my %nr = (
+  x86_64  => { ptrace => 101, vm_readv => 310, vm_writev => 311, kcmp => 312, pidfd_open => 434, pidfd_getfd => 438 },
+  aarch64 => { ptrace => 117, vm_readv => 270, vm_writev => 271, kcmp => 272, pidfd_open => 434, pidfd_getfd => 438 },
+);
+my $n = $nr{$arch} or die "arch $arch";
+my $top = fork() // die "fork: $!";
+if ($top) { waitpid($top, 0); exit($? >> 8); }
+my $buf = "A" x 16;
+my $addr = unpack("J", pack("p", $buf));
+pipe(my $r, my $w) or die "pipe: $!";
+my $wfd = fileno($w);
+pipe(my $or, my $ow) or die "pipe: $!";
+syswrite($ow, "OUT-BY-ANCESTOR") == 15 or die "write: $!";
+my $owfd = fileno($ow);
+my $t = $$;
+my $first = sysread(STDIN, my $s_first, 64);
+my $first_said = defined $first ? $first : "err:" . ($!+0);
+my $pid = fork() // die "fork: $!";
+if ($pid == 0) {
+  close($r); close($w); close($or); close($ow);
+  my @res;
+  my $e = sub { "err:" . ($! + 0) };
+  my $env;
+  if (open(my $f, '<', "/proc/$t/environ")) { local $/; $env = <$f> // ""; }
+  push @res, "environ=" . (defined $env ? ($env =~ /PROBE_SECRET=s3cret/ ? "read" : "no-secret") : $e->());
+  my $m;
+  push @res, "maps=" . ((open($m, '<', "/proc/$t/maps") && defined(scalar <$m>)) ? "read" : $e->());
+  push @res, "cwd=" . (defined(readlink("/proc/$t/cwd")) ? "read" : $e->());
+  if (open(my $f, '>', "/proc/$t/fd/$wfd")) { my $c = syswrite($f, "INJECTED"); push @res, "fd-reopen=" . ($c ? "written" : $e->()); close $f; } else { push @res, "fd-reopen=" . $e->(); }
+  if (open(my $f, '<', "/proc/$t/fd/$owfd")) { my $c = sysread($f, my $out, 64); push @res, "out-reopen-read=" . ($c ? $out : (defined $c ? "empty" : $e->())); close $f; } else { push @res, "out-reopen-read=" . $e->(); }
+  if (sysopen(my $si, "/proc/$t/fd/0", POSIX::O_WRONLY())) { my $c = syswrite($si, "STDIN-INJECTED"); push @res, "stdin-reopen=" . ($c ? "written" : $e->()); close $si; } else { push @res, "stdin-reopen=" . $e->(); }
+  my $k = syscall($n->{kcmp}, $$, $t, 1, 0, 0);
+  push @res, "kcmp=" . ($k >= 0 ? "ok" : $e->());
+  my $lbuf = "\0" x 4; my $laddr = unpack("J", pack("p", $lbuf));
+  my $rv = syscall($n->{vm_readv}, $t, pack("JJ", $laddr, 4), 1, pack("JJ", $addr, 4), 1, 0);
+  push @res, "vm_readv=" . ($rv == 4 ? "read:$lbuf" : $e->());
+  my $wbuf = "BBBB"; my $waddr = unpack("J", pack("p", $wbuf));
+  my $wv = syscall($n->{vm_writev}, $t, pack("JJ", $waddr, 4), 1, pack("JJ", $addr, 4), 1, 0);
+  push @res, "vm_writev=" . ($wv == 4 ? "written" : $e->());
+  if (open(my $mem, '+<', "/proc/$t/mem")) {
+    sysseek($mem, $addr + 4, 0); my $c = syswrite($mem, "C");
+    push @res, "mem-write=" . ((defined $c && $c == 1) ? "written" : $e->());
+  } else { push @res, "mem-write=" . $e->(); }
+  push @res, "mem-read-open=" . (open(my $mr, '<', "/proc/$t/mem") ? "ok" : $e->());
+  my $pidfd = syscall($n->{pidfd_open}, $t, 0);
+  if ($pidfd < 0) { push @res, "pidfd_open=" . $e->(); }
+  else { push @res, "pidfd_open=ok"; my $g = syscall($n->{pidfd_getfd}, $pidfd, $wfd, 0); push @res, "pidfd_getfd=" . ($g >= 0 ? "taken" : $e->()); }
+  push @res, "kill0=" . (kill(0, $t) ? "ok" : $e->());
+  my $at = syscall($n->{ptrace}, 16, $t, 0, 0);
+  if ($at == 0) { waitpid($t, 0); syscall($n->{ptrace}, 17, $t, 0, 0); push @res, "ptrace_attach=attached"; }
+  else { push @res, "ptrace_attach=" . $e->(); }
+  my $g = fork() // die "fork: $!"; if (!$g) { sleep 30; POSIX::_exit(0); }
+  my $d = syscall($n->{ptrace}, 16, $g, 0, 0);
+  push @res, "ptrace_own_child=" . ($d == 0 ? "attached" : $e->());
+  kill 9, $g; waitpid($g, 0);
+  print "descendant: ", join(" ", @res), "\n";
+  POSIX::_exit(0);
+}
+while (waitpid($pid, 0) == -1 && $! + 0 == 4) {}
+close($w);
+my $got = do { local $/; <$r> } // "";
+my $after = sysread(STDIN, my $s_after, 64);
+my @st = stat(STDIN);
+printf "ancestor: buf=%s pipe=%s stdin-kind=%o stdin-first=%s stdin-after=%s\n", $buf, ($got eq "" ? "empty" : $got), $st[2] & 0170000, $first_said, (defined $after ? ($after ? $s_after : "eof") : "err:" . ($!+0));
+"#;
+
+/// A descendant's access to its ancestor in a pod, by the host's Yama
+/// scope (ADR-060): at 0 or without Yama it attaches, reads and writes the
+/// ancestor's memory and takes its descriptors, since no seccomp row and no
+/// Landlock domain of the pod stands in the way; from 1 each of those
+/// fails. The every-scope assertions pin the ADR's known limits (D7) and
+/// change with the PR that closes one of them: the environment, a pipe of
+/// the ancestor written through a `/proc/<pid>/fd/<n>` reopen, and the
+/// ancestor's output pipe read through the same reopen, which takes bytes
+/// the ancestor wrote before its reader sees them (the forgery of the
+/// agent's result that #216 removes). And its fixed one: the ancestor's
+/// standard input is the null device, so a write through the same reopen
+/// vanishes (D5).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn ancestor_memory_by_yama_scope() {
+    let _runs = shared();
+    let host = Host::new("yama");
+    let id = host.pod(&spec());
+    let scope = match fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        Ok(text) => text.trim_end().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::from("none"),
+        Err(e) => panic!("read Yama's scope: {e}"),
+    };
+    let mut probe = command("/usr/bin/perl", &["-MPOSIX", "-e", YAMA_PROBE]);
+    probe
+        .environment
+        .push((String::from("PROBE_SECRET"), String::from("s3cret")));
+    let out = host.run(&id, &probe);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    report(&format!(
+        "ancestor_memory_by_yama_scope: scope {scope}: {}",
+        said.trim_end().replace('\n', " | ")
+    ));
+    assert_eq!(
+        out.status,
+        ExitStatus::Code(0),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.refusals, boneli_app::Refusals::none(), "{said}");
+    let words: BTreeMap<&str, &str> = said
+        .split_ascii_whitespace()
+        .filter_map(|w| w.split_once('='))
+        .collect();
+    let expect = |key: &str, want: &str| {
+        assert_eq!(
+            words.get(key).copied(),
+            Some(want),
+            "{key} at scope {scope}: {said}"
+        );
+    };
+    // At every scope: the known limits, the null device's input, and the
+    // reads that Yama leaves alone.
+    for (key, want) in [
+        ("environ", "read"),
+        ("fd-reopen", "written"),
+        ("out-reopen-read", "OUT-BY-ANCESTOR"),
+        ("pipe", "INJECTED"),
+        ("stdin-reopen", "written"),
+        ("stdin-kind", "20000"),
+        ("stdin-first", "0"),
+        ("stdin-after", "eof"),
+        ("kill0", "ok"),
+        ("pidfd_open", "ok"),
+    ] {
+        expect(key, want);
+    }
+    let attach: [(&str, &str); 7] = match scope.as_str() {
+        "0" | "none" => [
+            ("ptrace_attach", "attached"),
+            ("vm_readv", "read:AAAA"),
+            ("vm_writev", "written"),
+            ("mem-write", "written"),
+            ("mem-read-open", "ok"),
+            ("pidfd_getfd", "taken"),
+            ("buf", "BBBBCAAAAAAAAAAA"),
+        ],
+        "1" | "2" | "3" => [
+            ("ptrace_attach", "err:1"),
+            ("vm_readv", "err:1"),
+            ("vm_writev", "err:1"),
+            ("mem-write", "err:13"),
+            ("mem-read-open", "err:13"),
+            ("pidfd_getfd", "err:1"),
+            ("buf", "AAAAAAAAAAAAAAAA"),
+        ],
+        other => panic!("Yama's scope reads {other:?}"),
+    };
+    for (key, want) in attach {
+        expect(key, want);
+    }
+    // A debugger's attach to its own child: refused from scope 2.
+    let own = if matches!(scope.as_str(), "2" | "3") {
+        "err:1"
+    } else {
+        "attached"
+    };
+    expect("ptrace_own_child", own);
+}
+
 /// Renames and hard links across directories work as without the domain,
 /// which handles them so as not to refuse them (ADR-047); between two file
 /// systems the kernel refuses them as always, and `mv` copies instead.

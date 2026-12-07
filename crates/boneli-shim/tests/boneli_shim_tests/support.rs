@@ -345,8 +345,8 @@ pub struct Host {
 }
 
 /// The overrides every host test of the adapter but the preflight's sets
-/// (ADR-042 D9): supplementary groups, module autoload and `F`
-/// interpreters are this host's, not the shim's concern.
+/// (ADR-042 D9): supplementary groups, module autoload, `F` interpreters
+/// and Yama's scope (ADR-060) are this host's, not the shim's concern.
 fn overrides() -> HostOverrides {
     HostOverrides {
         allow_runner_swap: false,
@@ -354,6 +354,7 @@ fn overrides() -> HostOverrides {
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
         allow_ext4_fast_commit: false,
+        allow_yama_ptrace_scope: true,
     }
 }
 

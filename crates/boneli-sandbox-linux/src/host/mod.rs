@@ -53,8 +53,9 @@ const LEAF: &str = "leaf";
 
 /// The overrides of the host tests (ADR-042 D9, STOP 1 decision 3 of #8):
 /// the dev host and the CI runners have supplementary groups, the dev host
-/// has no `install` lines for the classifiers, and a host may have an
-/// interpreter registered with `F`. Not the runner's swap, which every
+/// has no `install` lines for the classifiers, a host may have an
+/// interpreter registered with `F`, and the dev host and the floor guest
+/// have Yama's scope at 0 (ADR-060). Not the runner's swap, which every
 /// host here can turn off. `preflight_matches_this_host` checks the verdict
 /// without them.
 fn overrides() -> HostOverrides {
@@ -64,6 +65,7 @@ fn overrides() -> HostOverrides {
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
         allow_ext4_fast_commit: false,
+        allow_yama_ptrace_scope: true,
     }
 }
 

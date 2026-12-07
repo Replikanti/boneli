@@ -131,10 +131,11 @@ jobs:
             # ENOPROTOOPT), setsockopt-tcp-md5 and alarm-rtc.
             host-gaps: syslog,shmget-hugetlb,nosys-statmount,nosys-listmount,nosys-setxattrat,nosys-removexattrat,nosys-open_tree_attr,nosys-file_setattr
             # What the adapter's preflight refuses in the prepared guest
-            # (BONELI_SANDBOX_LINUX_EXPECT_REFUSED, ADR-042 D9): nothing.
-            # The seed gives `runner` no supplementary group, and step 4
-            # of the host-setup block keeps the modules out.
-            expect-refused: ""
+            # (BONELI_SANDBOX_LINUX_EXPECT_REFUSED, ADR-042 D9): Yama's
+            # scope, measured 0, the image's default; the guest stays stock
+            # (ADR-060). The seed gives `runner` no supplementary group, and
+            # step 4 of the host-setup block keeps the modules out.
+            expect-refused: yama-ptrace-scope
     env:
       RUSTUP_TOOLCHAIN: stable
       FLOOR_WORK: ${{ github.workspace }}/../floor-work
