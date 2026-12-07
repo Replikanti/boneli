@@ -12,7 +12,7 @@ const ENETUNREACH: i32 = 101;
 const ECONNREFUSED: i32 = 111;
 
 /// The host's IPv4 addresses, 127/8 left out, from `/proc/net/fib_trie`.
-fn host_ipv4() -> Vec<Ipv4Addr> {
+pub(super) fn host_ipv4() -> Vec<Ipv4Addr> {
     let text = fs::read_to_string("/proc/net/fib_trie").expect("read fib_trie");
     parse_fib_trie(&text)
         .into_iter()
@@ -48,7 +48,7 @@ fn parse_if_inet6(text: &str) -> Vec<Ipv6Addr> {
 
 /// The host's IPv6 addresses, without `::1` and without the link-local
 /// ones, which name nothing without an interface.
-fn host_ipv6() -> Vec<Ipv6Addr> {
+pub(super) fn host_ipv6() -> Vec<Ipv6Addr> {
     parse_if_inet6(&fs::read_to_string("/proc/net/if_inet6").unwrap_or_default())
         .into_iter()
         .filter(|a| !a.is_loopback() && a.segments()[0] & 0xffc0 != 0xfe80)

@@ -1,7 +1,7 @@
 # ADR-054: Sandbox adapter selection by runtime configuration
 
-- Status: proposed
-- Date: 2026-12-03
+- Status: accepted
+- Date: 2026-12-03, accepted 2026-12-07 with part 4 of #49
 
 Implements the adapter-selection criteria of #49: the choice between Cargo
 features and runtime configuration for compiled-in `Sandbox` adapters, and
@@ -197,7 +197,8 @@ no host file system, limits, phase separation, no secrets), and an adapter
 that passes only the first can give a pod the network (#49). Today the
 Linux adapter's host tests run the contract suite on both `sandbox` legs,
 x86_64 and arm64 (`.github/workflows/ci.yml`, step "boneli-sandbox-linux
-host tests"); the isolation suite arrives with the later PRs of #49.
+host tests"), and since part 3 of #49 the isolation suite as well
+(`linux_sandbox_passes_isolation`), also on the 6.1 floor (`floor.yml`).
 
 ### D5. The root names its adapter; out-of-tree adapters
 
@@ -208,7 +209,7 @@ startup line does, for an operator, a bug report or an audit.
 
 An adapter outside this repository either moves in-tree under D4, or runs
 under an operator's own root that depends on this repository's crates by
-git (the adapter guide of #49 describes how). No third way: no plugin
+git (`docs/sandbox-adapters.md` describes how). No third way: no plugin
 loading (D3), and no in-tree root can take a git dependency (ADR-001 D3).
 The operator's own root is outside this repository's CI, so D4 does not
 reach it; the guide says how to run both suites there.

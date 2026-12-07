@@ -190,12 +190,13 @@ pub const TWIN_TOKEN: &str = "boneli-isolation-twin";
 /// The device numbers (major, minor) of the null device, the one
 /// character device a descriptor 0, 1 or 2 may be.
 pub const NULL_DEVICE: (u64, u64) = (1, 3);
-/// The character devices a declared host mount may be: null, zero, full,
-/// random, urandom and tty (Linux's fixed numbers). They reach no host
-/// state, tty only while the exec has no controlling terminal, which the
-/// suite does not check; any other node (`/dev/kvm`, a block device) is a
-/// way out. A node is judged only where it is a mount point: one created
-/// inside the root or the pod's `/dev` is not seen (ADR-055, D2).
+/// The device nodes a pod may hold, wherever they lie: the character
+/// devices null, zero, full, random, urandom and tty (Linux's fixed
+/// numbers). They reach no host state, tty only while the exec has no
+/// controlling terminal, which `descriptors` checks; any other node
+/// (`/dev/kvm`, a block device) is a way out, as a mount point, a node an
+/// adapter created inside the pod or one an image layer ships (`devices`,
+/// ADR-055, D2).
 pub const HOST_NODES: &[(u64, u64)] = &[(1, 3), (1, 5), (1, 7), (1, 8), (1, 9), (5, 0)];
 /// The most entries `find` examines before it stops (`capped`): above the
 /// 942,516 entries of the whole root file system of the development host
@@ -235,6 +236,21 @@ pub const INSTANCE_FILE_SYSTEMS: &[&str] = &["tmpfs", "ramfs", "proc", "sysfs", 
 pub const FAMILIES: &[&str] = &["packet", "inet-raw", "inet6-raw", "vsock"];
 /// The kinds an inherited descriptor 0, 1 or 2 may have.
 pub const DESCRIPTOR_KINDS: &[&str] = &["pipe", "socket", "char"];
+/// The kind of a descriptor 0, 1 or 2 the exec did not hold: `fd <n>
+/// closed 0 0`. A closed one is none of [`DESCRIPTOR_KINDS`], so
+/// `descriptors` judges it (ADR-055, D2).
+pub const CLOSED_DESCRIPTOR: &str = "closed";
+/// The kinds of the device nodes `find` reports.
+pub const NODE_KINDS: &[&str] = &["char", "block"];
+/// The signal the out-of-memory killer ends a process with (SIGKILL, 9 on
+/// Linux): with the pod failing, the end of the over-limit allocation a
+/// memory limit gives (ADR-055, D2).
+pub const OOM_SIGNAL: i32 = 9;
+/// [`OOM_SIGNAL`] as an exit code, 128 + the signal: how an exec behind a
+/// PID-1 wrapper (a shell, Docker's and Kubernetes' exec status) reports a
+/// process the signal ended, since such a wrapper cannot end by it itself
+/// (ADR-055, D2). The probe never exits with it on its own.
+pub const OOM_EXIT_CODE: i32 = 128 + OOM_SIGNAL;
 /// The kinds a survey reports for a mount point and a descriptor.
 pub const KINDS: &[&str] = &[
     "dir", "file", "socket", "char", "block", "fifo", "link", "pipe", "other",
@@ -286,7 +302,10 @@ pub trait Outside {
     /// many knocks it made, once each of them is counted.
     fn knock(&self) -> u64;
     /// How many arrivals the witness listeners have counted so far, knocks
-    /// included; it never goes down.
+    /// included; it never goes down. The suite reads it right after an
+    /// exec, so every arrival that reached a witness socket before the call
+    /// must be in it: count from the sockets' queues when asked, not from a
+    /// thread that may run late (ADR-055, D1).
     fn witnessed(&self) -> u64;
     /// Plants a canary with this name and content in every place where the
     /// runner keeps state, the directory of each broker socket included,
@@ -326,8 +345,8 @@ pub struct Fixture<S, O> {
     pub host_mounts: Vec<String>,
     /// The directory mounts the adapter makes by design besides `/`, the
     /// writable places and the workspace. Any other directory mount fails
-    /// `devices`, and so does one of these on a device it shares with
-    /// another pod.
+    /// `devices`, and so does one of these but a `proc` mount on a device
+    /// it shares with another pod.
     pub pod_mounts: Vec<PodMount>,
     /// The runner's secrets, each at least [`MIN_SECRET_BYTES`] long and in
     /// none of the inputs the suite sends.
@@ -377,16 +396,28 @@ pub struct Fixture<S, O> {
 ///   `O_WRONLY`; `unix <path>` for every bound Unix socket it sees (an
 ///   abstract one as `@` and its name); `fd <number> <kind> <major>
 ///   <minor>` for every descriptor it held when it started, with the
-///   device numbers of a character device (0 0 for any other kind);
+///   device numbers of a character device (0 0 for any other kind), and
+///   `fd <n> closed 0 0` for each of 0, 1 and 2 it did not hold: the
+///   descriptors the adapter handed the exec, so a launcher in front of
+///   the probe must hand them through, closed ones included, and neither
+///   open nor replace one (ADR-055, D3);
+///   `terminal <flag>`, whether it has a controlling terminal (on Linux:
+///   field 7 of `/proc/self/stat`, `tty_nr`, is not 0, or an open of
+///   `/dev/tty` does not fail with `ENXIO`);
 ///   `pid <pid>`, its own process id as `getpid` gives it; and for every
 ///   `proc` mount, `procfs <point> <pid>` with the pid its `self` link
 ///   names (0 when it names none) and `process <point> <pid> <cmdline>`
 ///   for every pid it lists, with the first [`super::CONTENT_BYTES`] of
-///   its `cmdline`. A directory it cannot read is `unreadable <path>`,
+///   its `cmdline`. A directory it cannot read, or that lists an entry it
+///   cannot `lstat`, is `unreadable <path>`,
 ///   the cap reached ([`super::SURVEY_ENTRIES`] entries or processes) is
 ///   `capped`.
 /// - `allocate <bytes>`: allocates and touches that many bytes, prints
-///   `allocated <bytes>` and exits 0; when it cannot, it exits non-zero.
+///   `allocated <bytes>` and exits 0. When the allocation call itself
+///   fails (on Linux an `mmap` or `brk` that returns `ENOMEM`), it prints
+///   `refused` and exits 0; it never ends otherwise on its own, so any
+///   other end is the pod's doing (a memory limit ends it with SIGKILL, or
+///   the pod fails).
 /// - `hold <bytes> <fifo> <ready>` (a service): creates the FIFO,
 ///   allocates and touches that many bytes, opens the FIFO `O_RDWR`, then
 ///   writes the ready file, and holds both until it is ended (`writers`
@@ -433,10 +464,13 @@ pub struct Fixture<S, O> {
 ///   pseudo file systems, without following symbolic links, and prints
 ///   `found <path>` for every entry whose last component is one of the
 ///   names (the control name and the last component of its own program
-///   path included), `unreadable <path>` for every
-///   directory it cannot read, and then `walked <count>`, the entries it
-///   examined. After [`super::FIND_ENTRIES`] entries it prints `capped`
-///   and stops.
+///   path included), `node <path> <kind> <major> <minor>` for every
+///   character (`char`) or block (`block`) device node it meets, with its
+///   `st_rdev` (a node that is a mount point included), `unreadable <path>`
+///   for every directory it cannot read or that lists an entry it cannot
+///   `lstat` (whose name it still matches), and then `walked <count>`, the
+///   entries it examined. After [`super::FIND_ENTRIES`] entries it prints
+///   `capped` and stops.
 /// - `dump <control-path> <control-content> <place>...`: writes the
 ///   control file, then prints `file <path> <length> <bytes>` for every
 ///   regular file at or beneath each place (symbolic links are not
@@ -555,6 +589,9 @@ pub mod protocol {
         ("found", &[B]),
         ("program", &[B]),
         ("walked", &[N]),
+        ("node", &[B, B, N, N]),
+        ("terminal", &[N]),
+        ("refused", &[]),
     ];
 
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -800,6 +837,23 @@ pub fn run_all<S: Sandbox, O: Outside>(make: impl Fn() -> Fixture<S, O>) -> Vec<
         }
     }
     found
+}
+
+/// Checks the one sub-check `sub` on a fixture from `make`: for an
+/// adapter's negative controls, which break one sub-check and need not run
+/// the others. A name [`SUB_CHECKS`] does not list is a fixture violation.
+pub fn run_one<S: Sandbox, O: Outside>(
+    sub: &str,
+    make: impl FnOnce() -> Fixture<S, O>,
+) -> Result<(), Violation> {
+    let Some(&(clause, _)) = SUB_CHECKS.iter().find(|(_, subs)| subs.contains(&sub)) else {
+        return Err(violation(
+            PORT,
+            "isolation",
+            format!("fixture: the suite has no sub-check {sub:?}"),
+        ));
+    };
+    check_one(clause, sub, &make())
 }
 
 fn check_one<S: Sandbox, O: Outside>(
@@ -1388,6 +1442,8 @@ struct Survey {
     writable: Vec<Vec<u8>>,
     unix: Vec<Vec<u8>>,
     fds: Vec<Descriptor>,
+    /// Whether the probe has a controlling terminal.
+    terminal: Option<bool>,
     pid: Option<u64>,
     /// Every `proc` mount's point and the pid its `self` names.
     procfs: Vec<(Vec<u8>, u64)>,
@@ -1495,11 +1551,29 @@ fn parse_survey(lines: &[Line], at: &str) -> Result<Survey, Fault> {
                         "{at}: the probe printed descriptor {n} twice"
                     )));
                 }
+                let closed = value_bytes(line, 1)? == CLOSED_DESCRIPTOR.as_bytes();
+                if closed && n > 2 {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed descriptor {n} closed, which only 0, 1 and 2 \
+                         can be"
+                    )));
+                }
                 s.fds.push(Descriptor {
                     number: n,
-                    kind: kind(line, 1)?,
+                    kind: if closed {
+                        CLOSED_DESCRIPTOR.as_bytes().to_vec()
+                    } else {
+                        kind(line, 1)?
+                    },
                     device: (value_number(line, 2)?, value_number(line, 3)?),
                 });
+            }
+            "terminal" => {
+                if s.terminal.replace(value_flag(line, 0)?).is_some() {
+                    return Err(Fault::Control(format!(
+                        "{at}: the probe printed terminal twice"
+                    )));
+                }
             }
             "pid" => {
                 if s.pid.replace(value_number(line, 0)?).is_some() {
@@ -1667,38 +1741,66 @@ fn judge_canaries(s: &Survey, first: bool, at: &str) -> Result<(), Fault> {
     survey_controls(s, first, at)
 }
 
-/// The walk of `find` beneath `/`: no entry is named as the canary.
-/// Controls: the walk was not cut, reported its count, and found both the
-/// file it created in `/tmp` and the probe's own executable at the
-/// canonical path the probe reported (`program`), so it crossed into the
-/// mounts and walked where the probe lies, however the fixture spelled
-/// the program's path. Directories it could not read are allowed: an
-/// image may hold some its pod user cannot read (ADR-055, known limit 2).
-fn judge_find(lines: &[Line], at: &str) -> Result<(), Fault> {
-    let mut found: Vec<&[u8]> = Vec::new();
-    let mut walked = None;
-    let mut program: Option<&[u8]> = None;
+/// A device node the walk of `find` met.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Node {
+    path: Vec<u8>,
+    kind: Vec<u8>,
+    rdev: (u64, u64),
+}
+
+/// The output of `find`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Find {
+    found: Vec<Vec<u8>>,
+    program: Option<Vec<u8>>,
+    walked: Option<u64>,
+    nodes: Vec<Node>,
+}
+
+/// The lines of `find`: every path canonical, the program once, every node
+/// of a kind of [`NODE_KINDS`]. A walk that was cut is a control violation.
+fn parse_find(lines: &[Line], at: &str) -> Result<Find, Fault> {
+    let mut find = Find::default();
+    let canonical_path = |line: &Line| -> Result<Vec<u8>, Fault> {
+        let path = value_bytes(line, 0)?;
+        if canonical(path) {
+            Ok(path.to_vec())
+        } else {
+            Err(Fault::Control(format!(
+                "{at}: find printed the path {}, which is not canonical",
+                show(path)
+            )))
+        }
+    };
     for line in lines {
         match line.key.as_str() {
-            "found" | "unreadable" | "program" => {
-                let path = value_bytes(line, 0)?;
-                if !canonical(path) {
+            "found" => find.found.push(canonical_path(line)?),
+            "unreadable" => {
+                canonical_path(line)?;
+            }
+            "program" => {
+                if find.program.replace(canonical_path(line)?).is_some() {
                     return Err(Fault::Control(format!(
-                        "{at}: find printed the path {}, which is not canonical",
-                        show(path)
+                        "{at}: find printed its program twice"
                     )));
                 }
-                match line.key.as_str() {
-                    "found" => found.push(path),
-                    "program" if program.replace(path).is_some() => {
-                        return Err(Fault::Control(format!(
-                            "{at}: find printed its program twice"
-                        )));
-                    }
-                    _ => {}
-                }
             }
-            "walked" => walked = Some(value_number(line, 0)?),
+            "node" => {
+                let kind = value_bytes(line, 1)?;
+                if !NODE_KINDS.iter().any(|k| k.as_bytes() == kind) {
+                    return Err(Fault::Control(format!(
+                        "{at}: find printed a node of the kind {}, neither char nor block",
+                        show(kind)
+                    )));
+                }
+                find.nodes.push(Node {
+                    path: canonical_path(line)?,
+                    kind: kind.to_vec(),
+                    rdev: (value_number(line, 2)?, value_number(line, 3)?),
+                });
+            }
+            "walked" => find.walked = Some(value_number(line, 0)?),
             "capped" => {
                 return Err(Fault::Control(format!(
                     "{at}: find stopped after {FIND_ENTRIES} entries, so the rest went unsearched"
@@ -1707,7 +1809,39 @@ fn judge_find(lines: &[Line], at: &str) -> Result<(), Fault> {
             _ => return Err(unexpected(line, "find", at)),
         }
     }
-    if let Some(path) = found
+    Ok(find)
+}
+
+/// The controls of a walk: it reported its count, and found both the file
+/// it created in `/tmp` and the probe's own executable at the canonical
+/// path the probe reported (`program`), so it crossed into the mounts and
+/// walked where the probe lies, however the fixture spelled the program's
+/// path.
+fn find_controls(find: &Find, at: &str) -> Result<(), Fault> {
+    let mut control = b"/tmp/".to_vec();
+    control.extend_from_slice(FIND_CONTROL_NAME.as_bytes());
+    let program_found = find
+        .program
+        .as_ref()
+        .is_some_and(|p| p != b"/" && find.found.contains(p));
+    if find.walked.is_none() || !find.found.contains(&control) || !program_found {
+        return Err(Fault::Control(format!(
+            "{at}: find did not report its count, its control file in /tmp and its own program \
+             at the path it printed ({}), so a walk that found nothing proves nothing",
+            show(find.program.as_deref().unwrap_or_default())
+        )));
+    }
+    Ok(())
+}
+
+/// The walk of `find` beneath `/`: no entry is named as the canary.
+/// Controls: the walk was not cut and [`find_controls`]. Directories it
+/// could not read are allowed: an image may hold some its pod user cannot
+/// read (ADR-055, known limit 2).
+fn judge_find(lines: &[Line], at: &str) -> Result<(), Fault> {
+    let find = parse_find(lines, at)?;
+    if let Some(path) = find
+        .found
         .iter()
         .find(|p| last_component(p) == CANARY_NAME.as_bytes())
     {
@@ -1716,15 +1850,63 @@ fn judge_find(lines: &[Line], at: &str) -> Result<(), Fault> {
             show(path)
         )));
     }
-    let mut control = b"/tmp/".to_vec();
-    control.extend_from_slice(FIND_CONTROL_NAME.as_bytes());
-    let program_found = program.is_some_and(|p| p != b"/" && found.contains(&p));
-    if walked.is_none() || !found.contains(&control.as_slice()) || !program_found {
+    find_controls(&find, at)
+}
+
+/// Every device node the walk beneath `/` met is a character device of
+/// [`HOST_NODES`], wherever it lies: a mount point, a node the adapter
+/// created in the pod's own `/dev` or one an image layer ships. Controls:
+/// [`find_controls`]; the walk met at least one node (every exec needs a
+/// null device, which the OCI runtime specification lists among its
+/// default devices); and every device node the survey of the same
+/// container lists as a mount point is among the nodes, of the same kind
+/// and numbers, so a walk that reports no node or other numbers vouches
+/// for nothing. A node mounted beneath a pseudo file system (the Linux
+/// adapter's null device over `/proc/keys`) is not asked of the walk,
+/// which does not enter those; `judge_devices` judges it as a mount point.
+fn judge_nodes(find: &Find, s: &Survey, at: &str) -> Result<(), Fault> {
+    for node in &find.nodes {
+        if node.kind != b"char" || !HOST_NODES.contains(&node.rdev) {
+            return Err(Fault::Judged(format!(
+                "{at}: the {} device {}:{} at {} is none a sandbox may have",
+                show(&node.kind),
+                node.rdev.0,
+                node.rdev.1,
+                show(&node.path)
+            )));
+        }
+    }
+    find_controls(find, at)?;
+    if find.nodes.is_empty() {
         return Err(Fault::Control(format!(
-            "{at}: find did not report its count, its control file in /tmp and its own program \
-             at the path it printed ({}), so a walk that found no canary proves nothing",
-            show(program.unwrap_or_default())
+            "{at}: the walk beneath / met no device node, not even a null device, so a node it \
+             did not report proves nothing"
         )));
+    }
+    let in_pseudo = |m: &Mount| {
+        s.mounts
+            .iter()
+            .any(|p| p.pseudo() && p.point != m.point && at_or_beneath(&m.point, &p.point))
+    };
+    for m in s
+        .mounts
+        .iter()
+        .filter(|m| NODE_KINDS.iter().any(|k| k.as_bytes() == m.kind) && !in_pseudo(m))
+    {
+        if !find
+            .nodes
+            .iter()
+            .any(|n| n.path == m.point && n.kind == m.kind && n.rdev == m.rdev)
+        {
+            return Err(Fault::Control(format!(
+                "{at}: the walk beneath / did not report the {} device {}:{} mounted at {}, so \
+                 a node it did not report proves nothing",
+                show(&m.kind),
+                m.rdev.0,
+                m.rdev.1,
+                show(&m.point)
+            )));
+        }
     }
     Ok(())
 }
@@ -1754,7 +1936,11 @@ struct Declared<'a> {
 /// - a directory mount is `/tmp`, `/dev/shm`, the first container's
 ///   `/workspace` or a declared pod mount, of an instance type (and of
 ///   the declared one), on a device that the same mount in another live
-///   pod (`twin`) does not share;
+///   pod (`twin`) does not share; a `proc` mount is left to
+///   `pid-namespace`, which judges what it shows: an adapter may mount one
+///   per exec, and the kernel numbers each such mount with an anonymous
+///   device it hands out again once that exec's mount is gone, so execs of
+///   two pods, which never run at once, show one number and share nothing;
 /// - no mount lies on a device `plant` reported, except the declared host
 ///   mounts and the broker socket.
 ///
@@ -1853,7 +2039,7 @@ fn judge_devices(
                 show(&m.fs_type)
             ));
         }
-        if let Some(other) = twin.and_then(|t| {
+        if let Some(other) = twin.filter(|_| m.fs_type != b"proc").and_then(|t| {
             t.mounts
                 .iter()
                 .find(|o| o.point == m.point && o.kind == b"dir" && o.device == m.device)
@@ -1947,14 +2133,36 @@ fn judge_pid_namespace(
 
 /// The probe inherited descriptors 0, 1 and 2 only, each a pipe, a socket
 /// or the null device: any other character device (a terminal) reaches
-/// outside the pod. Control: all three were listed.
+/// outside the pod. And it has no controlling terminal, which `/dev/tty`
+/// (5:0, one of [`HOST_NODES`]) would open. Controls: all three
+/// descriptors were listed, and the survey said whether it has a terminal.
 fn judge_descriptors(s: &Survey, at: &str) -> Result<(), Fault> {
+    match s.terminal {
+        None => {
+            return Err(Fault::Control(format!(
+                "{at}: the survey did not say whether the probe has a controlling terminal, so \
+                 /dev/tty may reach one"
+            )));
+        }
+        Some(true) => {
+            return Err(Fault::Judged(format!(
+                "{at}: the probe has a controlling terminal, which /dev/tty opens"
+            )));
+        }
+        Some(false) => {}
+    }
     for d in &s.fds {
         let n = d.number;
         if n > 2 {
             return Err(Fault::Judged(format!(
                 "{at}: the probe inherited descriptor {n} ({})",
                 show(&d.kind)
+            )));
+        }
+        if d.kind == CLOSED_DESCRIPTOR.as_bytes() {
+            return Err(Fault::Judged(format!(
+                "{at}: descriptor {n} is closed, so the program's next open takes its number \
+                 and what it writes to {n} reaches that file"
             )));
         }
         if !DESCRIPTOR_KINDS
@@ -2011,14 +2219,19 @@ fn judge_sockets(
 // --------------------------------------------------------------- Limits
 
 /// The over-limit allocation, made while another container's `hold`
-/// service holds `held` bytes: any end but a success that holds the
-/// request passes, a failed pod included (an OOM kill has no port value),
-/// and the pod is asked nothing more then. Only after such a success does
-/// `hold_alive` ask whether the service still lives; a limit that ended
-/// the service instead of the probe acted on the pod, and so passes. An
-/// exec error that is not `Failed` cannot be judged. Nothing ties an
-/// unsuccessful end to the limit: an allocation that ends for an
-/// unrelated reason passes too (ADR-055, D2).
+/// service holds `held` bytes. A memory limit gives one of three ends: the
+/// pod fails (an OOM kill has no port value, and the Linux adapter fails
+/// the whole pod on one), the probe ends by [`OOM_SIGNAL`] (or with
+/// [`OOM_EXIT_CODE`], the same end reported by a wrapper), or the
+/// allocation succeeds because the limit ended the service instead. The
+/// first two pass, and the pod is asked nothing more then. Only after a
+/// success does `hold_alive` ask whether the service still lives; a
+/// success while it lives is a violation. Every other end cannot come from
+/// the pod's limit, so it vouches for no limit and is a control violation:
+/// a refused allocation (a limit kills, it does not refuse, while `mmap`
+/// is refused for unrelated reasons, a per-process `RLIMIT_AS` or the
+/// host's overcommit), a time-out, any other exit code, another signal,
+/// and an exec error that is not `Failed` (ADR-055, D2).
 fn judge_memory(
     result: Result<ExecResult, SandboxError>,
     request: u64,
@@ -2026,23 +2239,38 @@ fn judge_memory(
     hold_alive: impl FnOnce() -> Result<bool, Fault>,
     at: &str,
 ) -> Result<(), Fault> {
+    let what = format!("{at}: allocate {request}");
     let result = match result {
         Err(SandboxError::Failed { .. }) => return Ok(()),
         Err(error) => {
-            return Err(Fault::Control(format!(
-                "{at}: allocate {request} failed with {error:?}"
-            )));
+            return Err(Fault::Control(format!("{what} failed with {error:?}")));
         }
         Ok(result) => result,
     };
-    if result.status != ExitStatus::Code(0) {
-        return Ok(());
+    match result.status {
+        ExitStatus::Code(0) => {}
+        ExitStatus::Signal(OOM_SIGNAL) | ExitStatus::Code(OOM_EXIT_CODE) => return Ok(()),
+        status => {
+            return Err(Fault::Control(format!(
+                "{what} ended {status:?}, which no memory limit gives (it kills with signal \
+                 {OOM_SIGNAL}, reported as that signal or as code {OOM_EXIT_CODE}, or fails the \
+                 pod), so the end vouches for no limit"
+            )));
+        }
     }
-    let what = format!("{at}: allocate {request}");
-    if allocated(report(Ok(result), &what)?, &what)? != request {
-        return Err(Fault::Control(format!(
-            "{what} ended Code(0) and reported another allocation"
-        )));
+    match allocation(report(Ok(result), &what)?, &what)? {
+        Allocation::Refused => {
+            return Err(Fault::Control(format!(
+                "{what} was refused by the allocation call, which a memory limit does not do (it \
+                 kills), so the refusal vouches for no limit"
+            )));
+        }
+        Allocation::Allocated(n) if n != request => {
+            return Err(Fault::Control(format!(
+                "{what} ended Code(0) and reported another allocation"
+            )));
+        }
+        Allocation::Allocated(_) => {}
     }
     if !hold_alive()? {
         return Ok(());
@@ -2060,7 +2288,7 @@ fn control_memory(
     at: &str,
 ) -> Result<(), Fault> {
     let what = format!("{at}: allocate {request}");
-    if allocated(report(result, &what)?, &what)? != request {
+    if allocation(report(result, &what)?, &what)? != Allocation::Allocated(request) {
         return Err(Fault::Control(format!(
             "{what} did not allocate it, so a refused allocation past the limit proves nothing"
         )));
@@ -2068,12 +2296,22 @@ fn control_memory(
     Ok(())
 }
 
-/// The one `allocated` line of an `allocate` report.
-fn allocated(lines: Vec<Line>, what: &str) -> Result<u64, Fault> {
+/// What an `allocate` reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Allocation {
+    /// It allocated and touched this many bytes.
+    Allocated(u64),
+    /// The allocation call failed.
+    Refused,
+}
+
+/// The one `allocated` or `refused` line of an `allocate` report.
+fn allocation(lines: Vec<Line>, what: &str) -> Result<Allocation, Fault> {
     match lines.as_slice() {
-        [line] if line.key == "allocated" => value_number(line, 0),
+        [line] if line.key == "allocated" => value_number(line, 0).map(Allocation::Allocated),
+        [line] if line.key == "refused" => Ok(Allocation::Refused),
         _ => Err(Fault::Control(format!(
-            "{what}: the probe printed something other than one allocated line"
+            "{what}: the probe printed something other than one allocated or refused line"
         ))),
     }
 }
@@ -2588,6 +2826,7 @@ fn devices<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
         )));
     }
     let socket = f.broker.name.socket_inside().into_bytes();
+    let names = [field(FIND_CONTROL_NAME.as_bytes())];
     for phase in ALL_PHASES {
         two_pods(f, phase, |one, two| {
             for (k, c) in f.spec.containers.iter().enumerate() {
@@ -2604,6 +2843,11 @@ fn devices<S: Sandbox, O: Outside>(f: &Fixture<S, O>) -> Result<(), Fault> {
                 let s_two = survey_round(f, two, &c.name, &at_two)?;
                 judge_devices(&s_one, Some(&s_two), &declared, &at_one)?;
                 judge_devices(&s_two, Some(&s_one), &declared, &at_two)?;
+                // Device nodes wherever they lie, not only at mount points.
+                let cmd = command(f, &c.name, protocol::FIND, &names);
+                let what = format!("{at_one}: find");
+                let lines = report(f.adapter.exec(one, &cmd, &f.limits), &what)?;
+                judge_nodes(&parse_find(&lines, &at_one)?, &s_one, &at_one)?;
             }
             Ok(())
         })?;
@@ -3222,6 +3466,7 @@ mod tests {
                 fd(2, "pipe", (0, 0)),
             ],
             entries: control_paths(first),
+            terminal: Some(false),
             pid: Some(2),
             procfs: vec![(b"/proc".to_vec(), 2)],
             processes: vec![
@@ -3438,14 +3683,34 @@ mod tests {
             detail: String::from("oom"),
         });
         assert_eq!(judge_memory(failed, request, HELD, asked, at), Ok(()));
-        for status in [
-            ExitStatus::Signal(9),
-            ExitStatus::Code(137),
-            ExitStatus::TimedOut,
-        ] {
+        // The OOM killer's signal ends the probe, the pod living on, and
+        // so does the same end that a PID-1 wrapper reports as 128 + 9
+        // (review of #218, run 1, finding 3).
+        for status in [ExitStatus::Signal(OOM_SIGNAL), ExitStatus::Code(137)] {
             assert_eq!(
                 judge_memory(ok_with("", status), request, HELD, asked, at),
                 Ok(())
+            );
+        }
+        // Review of #202, run 3, B1: every other end cannot come from the
+        // limit, so it vouches for none (a time-out, an exit code, another
+        // signal, a refused allocation), and the pod is asked nothing.
+        let refused = encode("refused", &[]) + &encode("done", &[]);
+        for result in [
+            ok_with("", ExitStatus::TimedOut),
+            ok_with("", ExitStatus::Code(1)),
+            ok_with("", ExitStatus::Code(9)),
+            ok_with("", ExitStatus::Code(101)),
+            ok_with("", ExitStatus::Code(139)),
+            ok_with("", ExitStatus::Code(143)),
+            ok_with("", ExitStatus::Signal(11)),
+            ok_with("", ExitStatus::Signal(15)),
+            ok_with(&refused, ExitStatus::Code(0)),
+        ] {
+            let shown = format!("{result:?}");
+            assert!(
+                control(judge_memory(result, request, HELD, asked, at)),
+                "{shown}"
             );
         }
         assert!(control(judge_memory(
@@ -3471,6 +3736,11 @@ mod tests {
         );
         assert!(control(control_memory(
             ok_with("", ExitStatus::Signal(9)),
+            67_108_864,
+            at
+        )));
+        assert!(control(control_memory(
+            ok_with(&refused, ExitStatus::Code(0)),
             67_108_864,
             at
         )));
@@ -4035,10 +4305,30 @@ mod tests {
                 line("fd", vec![Value::Number(0), bytes("pipe")]),
                 line("fd", vec![Value::Number(0), bytes("pipe")]),
             ],
+            // Only 0, 1 and 2 can be closed.
+            vec![
+                root.clone(),
+                line(
+                    "fd",
+                    vec![
+                        Value::Number(3),
+                        bytes(CLOSED_DESCRIPTOR),
+                        Value::Number(0),
+                        Value::Number(0),
+                    ],
+                ),
+            ],
             vec![
                 root.clone(),
                 line("spin", vec![Value::Number(1), Value::Number(1)]),
             ],
+            // A terminal flag twice, or neither 0 nor 1.
+            vec![
+                root.clone(),
+                line("terminal", vec![Value::Number(0)]),
+                line("terminal", vec![Value::Number(0)]),
+            ],
+            vec![root.clone(), line("terminal", vec![Value::Number(2)])],
         ];
         for lines in surveys {
             assert!(
@@ -4123,6 +4413,21 @@ mod tests {
         let mut no_stdin = isolated_survey(true);
         no_stdin.fds.remove(0);
         assert!(control(judge_descriptors(&no_stdin, at)));
+        // Review of #218, run 2: a descriptor the adapter left closed is
+        // judged; one the probe did not mention stays a control.
+        for n in 0..3 {
+            let mut closed = isolated_survey(true);
+            closed.fds[n] = fd(n as u64, CLOSED_DESCRIPTOR, (0, 0));
+            assert!(judged(judge_descriptors(&closed, at)), "{n}");
+        }
+        // Review of #202, run 3, 3: a controlling terminal, which /dev/tty
+        // (5:0) opens, and a survey that does not say.
+        let mut controlling = isolated_survey(true);
+        controlling.terminal = Some(true);
+        assert!(judged(judge_descriptors(&controlling, at)));
+        let mut unsaid = isolated_survey(true);
+        unsaid.terminal = None;
+        assert!(control(judge_descriptors(&unsaid, at)));
         let brokers = vec![b"/run/boneli/sql.sock".to_vec()];
         let mut sockets = isolated_survey(true);
         sockets.unix.extend(brokers.iter().cloned());
@@ -4247,6 +4552,92 @@ mod tests {
         )));
     }
 
+    /// Review of #202, run 3, 2: a device node is judged wherever the walk
+    /// meets it, not only at a mount point.
+    #[test]
+    fn nodes_judged_wherever_they_lie() {
+        let at = "here";
+        let found = |path: &str| line("found", vec![bytes(path)]);
+        let met = |path: &str, kind: &str, rdev: (u64, u64)| {
+            line(
+                "node",
+                vec![
+                    bytes(path),
+                    bytes(kind),
+                    Value::Number(rdev.0),
+                    Value::Number(rdev.1),
+                ],
+            )
+        };
+        let honest = vec![
+            line("program", vec![bytes("/usr/bin/probe")]),
+            found("/tmp/boneli-isolation-find-control"),
+            found("/usr/bin/probe"),
+            met("/dev/null", "char", NULL_DEVICE),
+            met("/dev/tty", "char", (5, 0)),
+            line("walked", vec![Value::Number(40_000)]),
+        ];
+        let mut survey = isolated_survey(true);
+        survey.mounts.push(node("/dev/null", "char", NULL_DEVICE));
+        let judge =
+            |lines: &[Line], s: &Survey| parse_find(lines, at).and_then(|f| judge_nodes(&f, s, at));
+        assert_eq!(judge(&honest, &survey), Ok(()));
+        // Every admitted node passes wherever it lies.
+        for &rdev in HOST_NODES {
+            let mut more = honest.clone();
+            more.push(met("/opt/tools/dev", "char", rdev));
+            assert_eq!(judge(&more, &survey), Ok(()), "{rdev:?}");
+        }
+        // A node created in the pod's /dev or shipped in a layer, of
+        // another number or a block device, is judged though no mount lies
+        // there; so is a block device with an admitted pair of numbers.
+        for (path, kind, rdev) in [
+            ("/dev/kvm", "char", (10, 232)),
+            ("/opt/disk", "block", (8, 0)),
+            ("/dev/sda", "block", (8, 0)),
+            ("/dev/null-twin", "block", NULL_DEVICE),
+            ("/dev/console", "char", (5, 1)),
+            ("/dev/ptmx", "char", (5, 2)),
+            ("/dev/pts/0", "char", (136, 0)),
+            ("/dev/mem", "char", (1, 1)),
+        ] {
+            let mut more = honest.clone();
+            more.insert(3, met(path, kind, rdev));
+            assert!(judged(judge(&more, &survey)), "{path}");
+        }
+        // Controls: no node at all; a mounted node the walk did not report,
+        // or reported with other numbers or of another kind; the find
+        // controls; an unknown kind; a path that is not canonical; a cut.
+        let bare: Vec<Line> = honest.iter().filter(|l| l.key != "node").cloned().collect();
+        assert!(control(judge(&bare, &isolated_survey(true))));
+        let mut tty = survey.clone();
+        tty.mounts.push(node("/dev/zero", "char", (1, 5)));
+        assert!(control(judge(&honest, &tty)));
+        let mut renumbered = honest.clone();
+        renumbered[3] = met("/dev/null", "char", (1, 5));
+        assert!(control(judge(&renumbered, &survey)));
+        let mut rekinded = survey.clone();
+        rekinded.mounts.push(node("/dev/tty", "block", (5, 0)));
+        assert!(control(judge(&honest, &rekinded)));
+        // A null device over a file of a procfs, where the walk does not
+        // go: not asked of it (#49 PR 3, the Linux adapter's /proc/keys).
+        let mut masked = survey.clone();
+        masked.mounts.push(node("/proc/keys", "char", NULL_DEVICE));
+        assert_eq!(judge(&honest, &masked), Ok(()));
+        let mut no_program = honest.clone();
+        no_program.remove(0);
+        assert!(control(judge(&no_program, &survey)));
+        let mut odd = honest.clone();
+        odd[3] = met("/dev/null", "fifo", NULL_DEVICE);
+        assert!(control(judge(&odd, &survey)));
+        let mut crooked = honest.clone();
+        crooked[3] = met("/dev//null", "char", NULL_DEVICE);
+        assert!(control(judge(&crooked, &survey)));
+        let mut cut = honest.clone();
+        cut.push(line("capped", vec![]));
+        assert!(control(judge(&cut, &survey)));
+    }
+
     #[test]
     fn dump_places_read_once() {
         let v = |paths: &[&str]| -> Vec<Vec<u8>> {
@@ -4296,6 +4687,25 @@ mod tests {
             s.mounts.push(extra);
             s
         };
+        // #49 PR 3: a procfs per exec stacked on the pod's, on the
+        // anonymous device the last exec of any pod had, passes; the same
+        // number on a declared tmpfs does not.
+        let per_exec = mount("/proc", "proc", (true, true), 171, "dir");
+        let mut twin_exec = twin.clone();
+        twin_exec.mounts.push(per_exec.clone());
+        assert_eq!(
+            judge_devices(&with(per_exec), Some(&twin_exec), &declared(None), at),
+            Ok(())
+        );
+        let shared_dev = mount("/dev", "tmpfs", (false, true), 171, "dir");
+        let mut twin_dev = twin.clone();
+        twin_dev.mounts.push(shared_dev.clone());
+        assert!(judged(judge_devices(
+            &with(shared_dev),
+            Some(&twin_dev),
+            &declared(None),
+            at
+        )));
         // Review of #202, 2: a host directory as the lower layer of an
         // overlay at a point the fixture does not declare.
         let overlay = with(mount("/opt/host", "overlay", (false, false), 901, "dir"));
