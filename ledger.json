@@ -2538,16 +2538,16 @@
    "title": "boneli-forge-github, boneli-tuf: retry once when a fresh connection shows input before the request",
    "epic": null,
    "order": 99,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "74a5725d",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-07T20:40:38+00:00",
+   "note": "",
+   "updated_at": "2026-12-07T20:40:46+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2562,14 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:35:30+00:00",
-   "issue": 207,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0257e2ff",
-   "note": ""
-  },
   {
    "at": "2026-12-03T20:35:38+00:00",
    "issue": 199,
@@ -2961,6 +2953,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-07T20:40:46+00:00",
+   "issue": 224,
+   "from": "ready",
+   "to": "claimed",
+   "by": "74a5725d",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -2994,7 +2994,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T20:40:38+00:00",
+ "updated_at": "2026-12-07T20:40:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
