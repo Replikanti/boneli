@@ -2490,16 +2490,16 @@
    "title": "boneli-oci: retry a GET once when a fresh connection shows input before the request",
    "epic": null,
    "order": 97,
-   "state": "pr-review",
-   "owner": "7fb4df5a",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 223,
    "note": "PR #223 open",
-   "updated_at": "2026-12-04T09:04:11+00:00",
+   "updated_at": "2026-12-07T20:40:34+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2538,7 +2538,7 @@
    "title": "boneli-forge-github, boneli-tuf: retry once when a fresh connection shows input before the request",
    "epic": null,
    "order": 99,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2547,7 +2547,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-07T17:40:46+00:00",
+   "updated_at": "2026-12-07T20:40:38+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2562,22 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:25:06+00:00",
-   "issue": 199,
-   "from": "ready",
-   "to": "claimed",
-   "by": "50b257fa",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-03T20:34:40+00:00",
-   "issue": 207,
-   "from": "stopped",
-   "to": "ready",
-   "by": "0257e2ff",
-   "note": "Waits for #182 (PR #201): the loader and ADR-056 it amends are not on main yet. Scout sized it medium."
-  },
   {
    "at": "2026-12-03T20:35:30+00:00",
    "issue": 207,
@@ -2961,6 +2945,22 @@
    "to": "pr-review",
    "by": "92102a74",
    "note": null
+  },
+  {
+   "at": "2026-12-07T20:40:34+00:00",
+   "issue": 220,
+   "from": "pr-review",
+   "to": "done",
+   "by": "7fb4df5a",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T20:40:38+00:00",
+   "issue": 224,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2990,12 +2990,11 @@
   210,
   216,
   217,
-  220,
   221,
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T20:28:36+00:00",
+ "updated_at": "2026-12-07T20:40:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
