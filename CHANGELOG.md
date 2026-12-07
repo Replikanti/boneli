@@ -1714,6 +1714,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   benchmark that failed 2 of 3 full arm64 runs). A suite with exclusions
   is run once more without them in every run, as their evidence.
   ADR-057 and ADR-058 are accepted.
+- `boneli-sys` (part 1 of #216, ADR-062 proposed): what the shim needs to
+  relay a program's output through sockets it owns. `Program::with_output`
+  gives the program two descriptors as its 1 and 2. `Init::spawn` places
+  them before `execve`: it clears `FD_CLOEXEC` on one already on its
+  number, and first moves the spawn's report pipe and a stderr on 1 above
+  2. It closes this process's copies on every path, and refuses a second
+  spawn of the same program with `Error::OutputSpent`.
+  `set_not_dumpable` (`prctl(PR_SET_DUMPABLE, 0)`) makes the caller's
+  descriptors, `environ` and `maps` unreachable through `/proc` for
+  processes of its uid without capabilities (measured in a sandbox).
+  `pass_credentials` (`SO_PASSCRED`) and `receive` (one non-blocking
+  `recvmsg` that returns the writer's pid with each read) name the writer
+  of every read on a Unix stream socket; descriptors sent along are
+  closed or dropped, never kept. `queued` (`FIONREAD`) counts the bytes
+  waiting. `Init::peek` names an ended child without reaping it
+  (`WNOWAIT`), and `Init::reap_pid` reaps that one. Nothing uses them yet;
+  part 2 adds the shim's `--relay-output`.
 
 ### Changed
 

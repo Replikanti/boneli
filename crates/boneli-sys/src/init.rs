@@ -23,7 +23,15 @@
 //! (aarch64). Both are allowed (`Own` in the census); the host tests
 //! measure glibc's, and boneli-shim's host tests measure the static musl
 //! shim on its own artifact (`the_shim_adds_no_refusal`).
+//!
+//! For a shim that relays its program's output (ADR-062),
+//! [`Program::with_output`] gives the program sockets as its 1 and 2,
+//! [`pass_credentials`] and [`receive`] name the writer of every read on
+//! them, [`queued`] counts what waits, [`Init::peek`] finds the program's
+//! end before it is reaped, and [`set_not_dumpable`] closes the init's own
+//! `/proc` entries to the processes it starts.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
@@ -92,29 +100,74 @@ pub(crate) fn signal_set(forwarded: &[c_int]) -> Result<u64> {
 
 /// A program to start with [`Init::spawn`]: its path, `argv` and `envp`,
 /// prepared before the fork so that the child allocates nothing
-/// (ADR-007, D4).
+/// (ADR-007, D4), and the descriptors it gets as 1 and 2.
 pub struct Program {
     command: Command,
+    output: Cell<Output>,
+}
+
+/// What a [`Program`] gets as its standard output and error.
+enum Output {
+    /// This process's own 1 and 2.
+    Inherited,
+    /// These, by [`Program::with_output`] (ADR-062).
+    Given { stdout: OwnedFd, stderr: OwnedFd },
+    /// Given, and handed to an earlier [`Init::spawn`].
+    Spent,
 }
 
 impl Program {
     /// The program at the absolute path `program` (there is no `PATH`
     /// search), with `args` after `argv[0]`, which is the path, and `env` as
     /// its whole environment. NUL bytes, an empty environment name or one
-    /// with `=`, and a relative path are refused.
+    /// with `=`, and a relative path are refused. It gets this process's
+    /// standard output and error.
     pub fn new(program: &Path, args: &[OsString], env: &[(OsString, OsString)]) -> Result<Program> {
         Ok(Program {
             command: prepare_command(program, args, env)?,
+            output: Cell::new(Output::Inherited),
         })
+    }
+
+    /// The program with `stdout` as its descriptor 1 and `stderr` as its
+    /// descriptor 2 instead of this process's (ADR-062, D1). The first
+    /// [`Init::spawn`] of it hands both to the child and closes them here,
+    /// so the program holds the only copies; a second spawn is refused with
+    /// [`Error::OutputSpent`].
+    #[must_use]
+    pub fn with_output(self, stdout: OwnedFd, stderr: OwnedFd) -> Program {
+        self.output.set(Output::Given { stdout, stderr });
+        self
+    }
+
+    /// The output to hand to a spawn: `None` for this process's own, the
+    /// descriptors once, then [`Error::OutputSpent`].
+    fn take_output(&self) -> Result<Option<(OwnedFd, OwnedFd)>> {
+        match self.output.replace(Output::Spent) {
+            Output::Inherited => {
+                self.output.set(Output::Inherited);
+                Ok(None)
+            }
+            Output::Given { stdout, stderr } => Ok(Some((stdout, stderr))),
+            Output::Spent => Err(Error::OutputSpent),
+        }
     }
 }
 
 impl fmt::Debug for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let output = self.output.replace(Output::Spent);
+        let shown = match &output {
+            Output::Inherited => "inherited",
+            Output::Given { .. } => "given",
+            Output::Spent => "spent",
+        };
+        self.output.set(output);
         f.debug_struct("Program")
             .field("program", &self.command.program)
             .field("argc", &(self.command.argv.len() - 1))
             .field("envc", &(self.command.envp.len() - 1))
+            .field("output", &shown)
             .finish()
     }
 }
@@ -201,11 +254,18 @@ impl Init {
 
     /// Starts `program` as a child of this process with every signal at
     /// its default disposition and an empty signal mask, the standard
-    /// descriptors of this process and nothing else that is close-on-exec
-    /// here. Returns its pid once it has executed. When `execve` fails, the
-    /// child exits, is reaped here, and the error is
-    /// [`Error::Exec`] with the call's errno.
+    /// descriptors of this process, or the output of
+    /// [`Program::with_output`] as 1 and 2, and nothing else that is
+    /// close-on-exec here. Returns its pid once it has executed. When
+    /// `execve` fails, or putting the output on 1 and 2 does, the child
+    /// exits, is reaped here, and the error is [`Error::Exec`] with the
+    /// call's errno. The output's descriptors are closed here on every
+    /// path, a refusal before the fork included.
     pub fn spawn(&self, program: &Program) -> Result<i32> {
+        let output = program.take_output()?;
+        let targets = output
+            .as_ref()
+            .map(|(stdout, stderr)| (stdout.as_raw_fd(), stderr.as_raw_fd()));
         let (read, write) = cloexec_pipe()?;
         // Every signal stays blocked from the fork until the child has
         // reset its dispositions, so no handler of this process runs in
@@ -216,12 +276,15 @@ impl Init {
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             // SAFETY: this is the child of the fork above; the command was
-            // prepared before it and the descriptor is the pipe's write end.
-            unsafe { exec_child(&program.command, write.as_raw_fd()) }
+            // prepared before it, the descriptor is the pipe's write end and
+            // the targets are open descriptors of this process.
+            unsafe { exec_child(&program.command, write.as_raw_fd(), targets) }
         }
         let fork_errno = errno();
         let restored = set_signal_mask(old);
         drop(write);
+        // The child holds its own copies; only the program keeps them.
+        drop(output);
         if pid < 0 {
             return Err(Error::Sys {
                 call: "fork",
@@ -310,33 +373,21 @@ impl Init {
     /// returns its pid and how it ended; `None` when no child has ended
     /// or there is none. Never waits.
     pub fn reap(&self) -> Result<Option<(i32, ExitStatus)>> {
-        loop {
-            // SAFETY: an all-zero siginfo_t is valid storage for waitid to
-            // fill, and reads as "no child" if it fills nothing (WNOHANG).
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: info is valid storage; P_ALL ignores the id.
-            let rc =
-                unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOHANG) };
-            if rc < 0 {
-                match errno() {
-                    libc::EINTR => continue,
-                    libc::ECHILD => return Ok(None),
-                    errno => {
-                        return Err(Error::Sys {
-                            call: "waitid",
-                            errno,
-                        });
-                    }
-                }
-            }
-            // SAFETY: waitid filled info for a child or left it zero; for
-            // both the SIGCHLD member of the union is the one to read.
-            let pid = unsafe { info.si_pid() };
-            if pid == 0 {
-                return Ok(None);
-            }
-            return Ok(Some((pid, exit_status(&info))));
-        }
+        wait_any(libc::WEXITED | libc::WNOHANG)
+    }
+
+    /// The pid of a child that has ended, without reaping it: it stays a
+    /// zombie, so its pid names no other process until it is reaped, and
+    /// the next `peek` may name it again. `None` when no child has ended
+    /// or there is none. Never waits (ADR-062).
+    pub fn peek(&self) -> Result<Option<i32>> {
+        Ok(wait_any(libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)?.map(|(pid, _)| pid))
+    }
+
+    /// Reaps the child `pid` and returns how it ended; waits for it if it
+    /// has not ended. For a pid [`Init::peek`] named, which has.
+    pub fn reap_pid(&self, pid: i32) -> Result<ExitStatus> {
+        reap_pid(pid)
     }
 
     /// Sends `signo` to the process `pid`. A `pid` of 0 or below would
@@ -353,6 +404,181 @@ impl AsFd for Init {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.signals.as_fd()
     }
+}
+
+/// `waitid(P_ALL)` with `flags`, which hold `WNOHANG`: the child it
+/// found, or `None` when none has ended or there is none.
+fn wait_any(flags: c_int) -> Result<Option<(i32, ExitStatus)>> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is valid storage for waitid to
+        // fill, and reads as "no child" if it fills nothing (WNOHANG).
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: info is valid storage; P_ALL ignores the id.
+        let rc = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, flags) };
+        if rc < 0 {
+            match errno() {
+                libc::EINTR => continue,
+                libc::ECHILD => return Ok(None),
+                errno => {
+                    return Err(Error::Sys {
+                        call: "waitid",
+                        errno,
+                    });
+                }
+            }
+        }
+        // SAFETY: waitid filled info for a child or left it zero; for
+        // both the SIGCHLD member of the union is the one to read.
+        let pid = unsafe { info.si_pid() };
+        if pid == 0 {
+            return Ok(None);
+        }
+        return Ok(Some((pid, exit_status(&info))));
+    }
+}
+
+/// Makes this process not dumpable (`prctl(PR_SET_DUMPABLE, 0)`): another
+/// process of its uid without `CAP_SYS_PTRACE` in its user namespace can
+/// then no longer reopen its descriptors through `/proc/<pid>/fd`, read its
+/// `environ`, `maps` or memory, or take its descriptors with
+/// `pidfd_getfd` (ADR-062, D3). Its `cmdline` and `status` stay readable.
+/// A child made by `fork` inherits the setting; `execve` resets it.
+pub fn set_not_dumpable() -> Result<()> {
+    // SAFETY: PR_SET_DUMPABLE takes plain integers.
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
+    if rc < 0 {
+        return Err(Error::last("prctl(PR_SET_DUMPABLE)"));
+    }
+    Ok(())
+}
+
+/// Sets `SO_PASSCRED` on the Unix socket `fd`: from then on every write
+/// to its peer carries the writer's credentials, which [`receive`] on `fd`
+/// returns, and a read never joins the bytes of two writers (ADR-062, M3).
+/// A write made before the call carries none (`unix_maybe_add_creds`).
+pub fn pass_credentials(fd: BorrowedFd<'_>) -> Result<()> {
+    let on: c_int = 1;
+    // SAFETY: on is a valid int for the call's duration, of the length
+    // passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&on as *const c_int).cast(),
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(Error::last("setsockopt(SO_PASSCRED)"));
+    }
+    Ok(())
+}
+
+/// One read of [`receive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Received {
+    /// The bytes read into the buffer; 0 is the end of the stream.
+    pub len: usize,
+    /// The pid of the process that wrote them, as this process's PID
+    /// namespace numbers it (0 when it cannot, or the write carried no
+    /// credentials); `None` when the read carried no credentials at all,
+    /// which is so without [`pass_credentials`] on the socket.
+    pub sender: Option<i32>,
+}
+
+/// One `recvmsg` on the Unix stream socket `fd` without waiting: `None`
+/// when nothing is there. With [`pass_credentials`] on `fd`, the bytes of
+/// one read come from one writer, and `sender` names it. Descriptors sent
+/// along with the bytes are never kept: the room for ancillary data holds
+/// one credential, so with `SO_PASSCRED` the kernel drops them, and any
+/// it installs without are closed here. Out-of-band bytes are not read.
+/// An empty `buf` is refused (`EINVAL`): its read would look like the end
+/// of the stream.
+pub fn receive(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Received>> {
+    if buf.is_empty() {
+        return Err(Error::Sys {
+            call: "recvmsg",
+            errno: libc::EINVAL,
+        });
+    }
+    loop {
+        // SAFETY: an all-zero message of a header and its data is a valid
+        // value for the kernel to fill.
+        let mut control: ffi::CredMessage = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: an all-zero msghdr is a valid value to fill in.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = (&mut control as *mut ffi::CredMessage).cast();
+        msg.msg_controllen = std::mem::size_of::<ffi::CredMessage>() as _;
+        // SAFETY: msg points at iov, which points at buf, and at control,
+        // all valid for the call's duration and of the lengths given.
+        let n = unsafe {
+            libc::recvmsg(
+                fd.as_raw_fd(),
+                &mut msg,
+                libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
+            )
+        };
+        if n < 0 {
+            match errno() {
+                libc::EINTR => continue,
+                libc::EAGAIN => return Ok(None),
+                errno => {
+                    return Err(Error::Sys {
+                        call: "recvmsg",
+                        errno,
+                    });
+                }
+            }
+        }
+        let written = msg.msg_controllen as usize;
+        let mut sender = None;
+        if written >= ffi::CMSG_LEN_0 && control.hdr.cmsg_level == libc::SOL_SOCKET {
+            let data = (control.hdr.cmsg_len as usize)
+                .min(written)
+                .saturating_sub(ffi::CMSG_LEN_0);
+            match control.hdr.cmsg_type {
+                libc::SCM_CREDENTIALS if data >= ffi::UCRED_SIZE => {
+                    // `struct ucred` starts with the pid.
+                    sender = Some(control.data[0]);
+                }
+                libc::SCM_RIGHTS => {
+                    for &passed in control.data.iter().take(data / 4) {
+                        // SAFETY: the kernel installed this descriptor in
+                        // this process for this message; nothing else
+                        // knows of it.
+                        drop(unsafe { OwnedFd::from_raw_fd(passed) });
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(Some(Received {
+            len: n as usize,
+            sender,
+        }));
+    }
+}
+
+/// The bytes waiting to be read on the socket or pipe `fd`
+/// (`ioctl(FIONREAD)`); for a Unix stream socket every queued byte, of
+/// every writer.
+pub fn queued(fd: BorrowedFd<'_>) -> Result<usize> {
+    let mut n: c_int = 0;
+    // SAFETY: FIONREAD writes one int through the pointer, which is valid
+    // for the call's duration. libc gives the request the type each C
+    // library's `ioctl` takes.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut n as *mut c_int) };
+    if rc < 0 {
+        return Err(Error::last("ioctl(FIONREAD)"));
+    }
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 
 /// [`Init::forward`] without the init, for the unit tests.
@@ -464,16 +690,18 @@ fn cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
-/// The child's side of [`Init::spawn`]: dispositions, mask, `execve`; on
-/// a failure its errno into `report` and `_exit(127)`. Allocates nothing
-/// and takes no lock.
+/// The child's side of [`Init::spawn`]: dispositions, mask, the output on
+/// 1 and 2, `execve`; on a failure its errno into `report` and
+/// `_exit(127)`. Allocates nothing and takes no lock.
 ///
 /// # Safety
 ///
-/// Only in the child of `fork`, with `command` prepared before it and
-/// `report` the write end of the parent's pipe.
-unsafe fn exec_child(command: &Command, report: RawFd) -> ! {
-    let fail = |errno: i32| -> ! {
+/// Only in the child of `fork`, with `command` prepared before it,
+/// `report` the write end of the parent's pipe and `output`, if any, two
+/// open descriptors other than `report`.
+unsafe fn exec_child(command: &Command, report: RawFd, output: Option<(RawFd, RawFd)>) -> ! {
+    let mut report = report;
+    let fail = |report: RawFd, errno: i32| -> ! {
         let bytes = errno.to_ne_bytes();
         // SAFETY: bytes is valid for its length; report is open.
         let _ = unsafe { libc::write(report, bytes.as_ptr().cast(), bytes.len()) };
@@ -505,7 +733,7 @@ unsafe fn exec_child(command: &Command, report: RawFd) -> ! {
             )
         };
         if rc < 0 {
-            fail(errno());
+            fail(report, errno());
         }
     }
     let empty: u64 = 0;
@@ -520,7 +748,14 @@ unsafe fn exec_child(command: &Command, report: RawFd) -> ! {
         )
     };
     if rc < 0 {
-        fail(errno());
+        fail(report, errno());
+    }
+    if let Some((stdout, stderr)) = output {
+        // SAFETY: this is the child of a fork; both descriptors and report
+        // are open and distinct, as this function requires.
+        if let Err(errno) = unsafe { place_output(stdout, stderr, &mut report) } {
+            fail(report, errno);
+        }
     }
     // SAFETY: program, argv and envp are NUL-terminated strings and
     // NULL-terminated pointer arrays that live in the parent's prepared
@@ -532,7 +767,81 @@ unsafe fn exec_child(command: &Command, report: RawFd) -> ! {
             command.envp.as_ptr(),
         )
     };
-    fail(errno())
+    fail(report, errno())
+}
+
+/// Puts `stdout` on 1 and `stderr` on 2 before `execve` (ADR-062), with
+/// no other copy of either left open: a descriptor that is already on its
+/// number has `FD_CLOEXEC` cleared, because `dup2(n, n)` leaves the flag
+/// set (and musl on aarch64 builds `dup2` from `dup3`, which refuses
+/// `n == n`); any other is copied there and closed. `report`, and a
+/// `stderr` on 1, are first copied above 2, so placing one stream
+/// overwrites neither. Returns the errno of a failed call; allocates
+/// nothing.
+///
+/// # Safety
+///
+/// Only in the child of `fork`, with `stdout`, `stderr` and `report` open
+/// and distinct: it closes descriptors this copy of the process holds.
+unsafe fn place_output(
+    stdout: RawFd,
+    stderr: RawFd,
+    report: &mut RawFd,
+) -> std::result::Result<(), i32> {
+    if *report == 1 || *report == 2 {
+        *report = copy_above_stdio(*report)?;
+    }
+    let stderr = if stderr == 1 {
+        copy_above_stdio(stderr)?
+    } else {
+        stderr
+    };
+    // SAFETY: this is the child of a fork (this function's contract).
+    unsafe { place(stdout, 1) }?;
+    // SAFETY: as above.
+    unsafe { place(stderr, 2) }?;
+    for left in [stdout, stderr] {
+        // 1 and 2 hold the output now; any other number is a copy.
+        if left != 1 && left != 2 {
+            // SAFETY: left is a descriptor of this child that nothing
+            // else uses after this point.
+            unsafe { libc::close(left) };
+        }
+    }
+    Ok(())
+}
+
+/// A close-on-exec copy of `fd` numbered 3 or above.
+fn copy_above_stdio(fd: RawFd) -> std::result::Result<RawFd, i32> {
+    // SAFETY: F_DUPFD_CLOEXEC takes a descriptor and a lowest number.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 { Err(errno()) } else { Ok(copy) }
+}
+
+/// `fd` as descriptor `target` across `execve`.
+///
+/// # Safety
+///
+/// Only in the child of `fork`: a `target` other than `fd` is closed
+/// first, whatever this copy of the process held there.
+unsafe fn place(fd: RawFd, target: RawFd) -> std::result::Result<(), i32> {
+    if fd == target {
+        // SAFETY: F_GETFD takes a descriptor and no argument.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(errno());
+        }
+        // SAFETY: F_SETFD takes a descriptor and the flags.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+            return Err(errno());
+        }
+        return Ok(());
+    }
+    // SAFETY: dup2 takes two descriptor numbers; they differ.
+    if unsafe { libc::dup2(fd, target) } < 0 {
+        return Err(errno());
+    }
+    Ok(())
 }
 
 /// How the child that `info` describes ended.
@@ -1009,6 +1318,199 @@ mod tests {
         assert!(
             shown.contains("argc: 2") && shown.contains("envc: 1"),
             "{shown}"
+        );
+    }
+
+    /// Every [`receive`] on `fd` until the end of the stream, with what
+    /// each read held. Waits for data with [`poll`], bounded.
+    fn receive_all(fd: BorrowedFd<'_>) -> Vec<(Vec<u8>, Option<i32>)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut reads = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match receive(fd, &mut buf).expect("receive") {
+                Some(Received { len: 0, .. }) => return reads,
+                Some(Received { len, sender }) => reads.push((buf[..len].to_vec(), sender)),
+                None => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!left.is_zero(), "no end of stream; read so far: {reads:?}");
+                    let mut fds = [PollFd::new(fd, Events::READ)];
+                    poll(&mut fds, Some(left)).expect("poll");
+                }
+            }
+        }
+    }
+
+    /// M3 of ADR-062: with `SO_PASSCRED` on the reading end, each read
+    /// carries its writer's pid and never holds bytes of two writers. The
+    /// test process writes, a child writes through a copy of the same
+    /// end, the test process writes again, and so does a second thread
+    /// of it, whose writes carry the process's pid.
+    #[test]
+    fn receive_names_each_writer() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
+        (&writer).write_all(b"program-1;").expect("write");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'FORGED-RESULT;'"])
+            .stdout(std::process::Stdio::from(OwnedFd::from(
+                writer.try_clone().expect("dup"),
+            )))
+            .spawn()
+            .expect("spawn sh");
+        let child_pid = child.id() as i32;
+        assert!(child.wait().expect("wait").success());
+        (&writer).write_all(b"program-2;").expect("write");
+        let copy = writer.try_clone().expect("dup");
+        std::thread::spawn(move || (&copy).write_all(b"thread;").expect("write"))
+            .join()
+            .expect("join");
+        drop(writer);
+        let own = std::process::id() as i32;
+        let reads = receive_all(reader.as_fd());
+        // The test process's two writes and its thread's are one writer,
+        // so the kernel may glue them into one read: compare by writer.
+        let mut by_writer: Vec<(Vec<u8>, Option<i32>)> = Vec::new();
+        for (bytes, sender) in reads.iter().cloned() {
+            match by_writer.last_mut() {
+                Some((joined, last)) if *last == sender => joined.extend_from_slice(&bytes),
+                _ => by_writer.push((bytes, sender)),
+            }
+        }
+        assert_eq!(
+            by_writer,
+            vec![
+                (b"program-1;".to_vec(), Some(own)),
+                (b"FORGED-RESULT;".to_vec(), Some(child_pid)),
+                (b"program-2;thread;".to_vec(), Some(own)),
+            ],
+            "reads: {reads:?}"
+        );
+    }
+
+    /// Without `SO_PASSCRED` on the reading end a read has no credential:
+    /// `sender` is `None`, which the shim counts as a foreign write. End of
+    /// stream is `len == 0`, nothing yet is `None`, and an empty buffer,
+    /// which would read as an end of stream, is refused.
+    #[test]
+    fn receive_without_credentials_is_foreign() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        let mut buf = [0u8; 64];
+        assert_eq!(receive(reader.as_fd(), &mut buf).expect("receive"), None);
+        (&writer).write_all(b"x").expect("write");
+        assert_eq!(
+            receive(reader.as_fd(), &mut buf).expect("receive"),
+            Some(Received {
+                len: 1,
+                sender: None
+            })
+        );
+        match receive(reader.as_fd(), &mut []) {
+            Err(Error::Sys { call, errno }) => {
+                assert_eq!((call, errno), ("recvmsg", libc::EINVAL));
+            }
+            other => panic!("empty buffer: {other:?}"),
+        }
+        drop(writer);
+        assert_eq!(
+            receive(reader.as_fd(), &mut buf).expect("receive"),
+            Some(Received {
+                len: 0,
+                sender: None
+            })
+        );
+    }
+
+    /// Sends `bytes` with `fd` attached as `SCM_RIGHTS`.
+    fn send_with_descriptor(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) {
+        let mut control = ffi::FdMessage {
+            // SAFETY: an all-zero cmsghdr is a valid value to fill.
+            hdr: unsafe { std::mem::zeroed() },
+            fds: [fd.as_raw_fd(), -1],
+        };
+        control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
+        control.hdr.cmsg_level = libc::SOL_SOCKET;
+        control.hdr.cmsg_type = libc::SCM_RIGHTS;
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr() as *mut libc::c_void,
+            iov_len: bytes.len(),
+        };
+        // SAFETY: an all-zero msghdr is a valid value to fill.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
+        msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
+        // SAFETY: msg points at iov and control, both valid for the call.
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        assert_eq!(
+            n,
+            bytes.len() as isize,
+            "sendmsg: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    /// A descriptor sent along with the bytes is never kept: with
+    /// `SO_PASSCRED` the credential fills the room and the kernel drops
+    /// it, without it the kernel installs it and `receive` closes it.
+    /// Seen through a pipe whose only write end travels: its read end
+    /// reaches the end of the pipe once every copy is closed.
+    #[test]
+    fn receive_installs_no_passed_descriptor() {
+        for credentials in [true, false] {
+            let (reader, writer) = UnixStream::pair().expect("socketpair");
+            if credentials {
+                pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
+            }
+            let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
+            send_with_descriptor(&writer, b"with-fd", pipe_write.as_fd());
+            drop(pipe_write);
+            let mut buf = [0u8; 64];
+            let got = receive(reader.as_fd(), &mut buf)
+                .expect("receive")
+                .expect("queued");
+            assert_eq!(&buf[..got.len], b"with-fd", "credentials {credentials}");
+            assert_eq!(got.sender.is_some(), credentials);
+            // Another test's fork may hold a copy for a moment before its
+            // exec closes it: wait for the hang-up, bounded.
+            let mut fds = [PollFd::new(pipe_read.as_fd(), Events::READ)];
+            poll(&mut fds, Some(Duration::from_secs(10))).expect("poll");
+            assert!(
+                fds[0].found().contains(Events::HANGUP),
+                "credentials {credentials}: the passed write end is still open"
+            );
+        }
+    }
+
+    /// `queued` counts every byte waiting, across writers, and what a
+    /// partial read left.
+    #[test]
+    fn queued_counts_what_waits() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
+        (&writer).write_all(b"0123456789").expect("write");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'abcd'"])
+            .stdout(std::process::Stdio::from(OwnedFd::from(
+                writer.try_clone().expect("dup"),
+            )))
+            .spawn()
+            .expect("spawn sh");
+        assert!(child.wait().expect("wait").success());
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 14);
+        let mut buf = [0u8; 4];
+        let got = receive(reader.as_fd(), &mut buf)
+            .expect("receive")
+            .expect("queued");
+        assert_eq!(got.len, 4);
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 10);
+        drop(writer);
+        assert_eq!(
+            queued(reader.as_fd()).expect("queued"),
+            10,
+            "after the close"
         );
     }
 

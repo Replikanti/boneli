@@ -243,3 +243,24 @@ const _: () = assert!(core::mem::offset_of!(Fiemap, extents) == 32);
 pub(crate) const SIGNALFD_SIGINFO_SIZE: usize = 128;
 
 const _: () = assert!(core::mem::size_of::<libc::signalfd_siginfo>() == SIGNALFD_SIGINFO_SIZE);
+
+/// The ancillary data of a [`crate::init::receive`]: one `struct cmsghdr`
+/// and room for one `struct ucred` (12 bytes) with its padding,
+/// `CMSG_SPACE(sizeof(struct ucred))` in all. A credential fills it, so a
+/// descriptor sent with the same bytes finds no room and the kernel
+/// drops it (`scm_detach_fds`, `net/core/scm.c`); without a credential
+/// the same room holds up to four descriptors, which `receive` closes.
+#[repr(C, align(8))]
+pub(crate) struct CredMessage {
+    pub hdr: libc::cmsghdr,
+    pub data: [libc::c_int; 4],
+}
+
+/// `sizeof(struct ucred)`: pid, uid and gid.
+pub(crate) const UCRED_SIZE: usize = core::mem::size_of::<libc::ucred>();
+
+const _: () = assert!(UCRED_SIZE == 12);
+const _: () = assert!(core::mem::offset_of!(CredMessage, data) == CMSG_LEN_0);
+// SAFETY: CMSG_SPACE is pure arithmetic on its argument.
+const _: () =
+    assert!(core::mem::size_of::<CredMessage>() == unsafe { libc::CMSG_SPACE(12) } as usize);
