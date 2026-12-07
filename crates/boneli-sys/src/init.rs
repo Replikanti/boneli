@@ -775,6 +775,34 @@ mod tests {
         }
     }
 
+    /// Runs `f` on a thread of its own whose descriptor table is private
+    /// and holds only 0-2. Other tests of this binary start processes, and
+    /// a child holds a copy of its parent's whole table from the fork
+    /// until close-on-exec acts in its `execve`: a socket opened in the
+    /// shared table can outlive its drop for that window (#199). No fork
+    /// copies this table, and it goes with the thread.
+    fn on_private_table<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: close_range takes plain integers; with
+                // CLOSE_RANGE_UNSHARE it gives this thread a copy of the
+                // table and closes 3 and up in that copy only.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_UNSHARE,
+                    )
+                };
+                assert_eq!(rc, 0, "close_range: {}", std::io::Error::last_os_error());
+                f()
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     /// A test process is no namespace's init: refused before any effect.
     #[test]
     fn init_requires_pid_1() {
@@ -864,56 +892,67 @@ mod tests {
     /// refused before any call.
     #[test]
     fn connect_unix_busy_is_none() {
-        let dir = SocketDir::new("busy");
-        let path = dir.0.join("s");
-        let listener = UnixListener::bind(&path).expect("bind");
-        // A backlog of 0 queues one connection: the second finds it full
-        // (`unix_recvq_full`).
-        // SAFETY: listen takes plain integers on a socket this test owns.
-        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let first = connect_unix(&path).expect("connect").expect("queued");
-        assert!(connect_unix(&path).expect("connect").is_none(), "full");
-        let accepted = listener.accept().expect("accept").0;
-        let second = connect_unix(&path).expect("connect").expect("room again");
-        // Non-blocking and close-on-exec.
-        let mut buf = [0u8; 1];
-        let err = (&second).read(&mut buf).expect_err("nothing to read");
-        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        // SAFETY: F_GETFD on a descriptor this test owns.
-        let flags = unsafe { libc::fcntl(second.as_raw_fd(), libc::F_GETFD) };
-        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
-        (&first).write_all(b"x").expect("write");
-        let mut accepted = accepted;
-        accepted.read_exact(&mut buf).expect("read");
-        assert_eq!(&buf, b"x");
-        drop(listener);
-        // The socket file stays, nothing listens.
-        match connect_unix(&path) {
-            Err(Error::Sys { call, errno }) => {
-                assert_eq!((call, errno), ("connect", libc::ECONNREFUSED));
+        on_private_table(|| {
+            let dir = SocketDir::new("busy");
+            let path = dir.0.join("s");
+            let listener = UnixListener::bind(&path).expect("bind");
+            // The listener sits in this thread's table only: the table the
+            // other threads share, and fork from, holds no copy of it. Link
+            // targets, not numbers, since the shared table may hold another
+            // file under the same number.
+            let fd = listener.as_raw_fd();
+            let own = std::fs::read_link(format!("/proc/thread-self/fd/{fd}")).expect("own link");
+            let shared = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok();
+            assert_ne!(shared, Some(own), "the listener is in the shared table");
+            // A backlog of 0 queues one connection: the second finds it full
+            // (`unix_recvq_full`).
+            // SAFETY: listen takes plain integers on a socket this test owns.
+            assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+            let first = connect_unix(&path).expect("connect").expect("queued");
+            assert!(connect_unix(&path).expect("connect").is_none(), "full");
+            let accepted = listener.accept().expect("accept").0;
+            let second = connect_unix(&path).expect("connect").expect("room again");
+            // Non-blocking and close-on-exec.
+            let mut buf = [0u8; 1];
+            let err = (&second).read(&mut buf).expect_err("nothing to read");
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            // SAFETY: F_GETFD on a descriptor this test owns.
+            let flags = unsafe { libc::fcntl(second.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            (&first).write_all(b"x").expect("write");
+            let mut accepted = accepted;
+            accepted.read_exact(&mut buf).expect("read");
+            assert_eq!(&buf, b"x");
+            // No other process holds a copy of the listener, so the drop
+            // ends the socket. The socket file stays, nothing listens.
+            drop(listener);
+            match connect_unix(&path) {
+                Err(Error::Sys { call, errno }) => {
+                    assert_eq!((call, errno), ("connect", libc::ECONNREFUSED));
+                }
+                other => panic!("refused: {other:?}"),
             }
-            other => panic!("refused: {other:?}"),
-        }
-        match connect_unix(&dir.0.join("missing")) {
-            Err(Error::Sys { errno, .. }) => assert_eq!(errno, libc::ENOENT),
-            other => panic!("missing: {other:?}"),
-        }
-        assert!(matches!(
-            connect_unix(Path::new("")),
-            Err(Error::SocketPath(_))
-        ));
-        assert!(matches!(
-            connect_unix(Path::new(&format!("/{}", "a".repeat(106)))),
-            Err(Error::Sys { .. })
-        ));
-        assert!(matches!(
-            connect_unix(Path::new(&format!("/{}", "a".repeat(107)))),
-            Err(Error::SocketPath(_))
-        ));
-        assert!(matches!(
-            connect_unix(Path::new("/a\0b")),
-            Err(Error::Nul(_))
-        ));
+            match connect_unix(&dir.0.join("missing")) {
+                Err(Error::Sys { errno, .. }) => assert_eq!(errno, libc::ENOENT),
+                other => panic!("missing: {other:?}"),
+            }
+            assert!(matches!(
+                connect_unix(Path::new("")),
+                Err(Error::SocketPath(_))
+            ));
+            assert!(matches!(
+                connect_unix(Path::new(&format!("/{}", "a".repeat(106)))),
+                Err(Error::Sys { .. })
+            ));
+            assert!(matches!(
+                connect_unix(Path::new(&format!("/{}", "a".repeat(107)))),
+                Err(Error::SocketPath(_))
+            ));
+            assert!(matches!(
+                connect_unix(Path::new("/a\0b")),
+                Err(Error::Nul(_))
+            ));
+        });
     }
 
     #[test]

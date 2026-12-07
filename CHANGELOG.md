@@ -2120,6 +2120,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` and `boneli-shim` tests (#199): two flaky tests.
+  `init::tests::connect_unix_busy_is_none` no longer meets a dropped
+  listener that still listens. Another test's child, between its fork and
+  its `execve`, held a copy of the test binary's descriptor table and so
+  kept the socket alive, and the connect got the busy answer. The test
+  now runs on a thread with a private descriptor table that holds only
+  stdio, and asserts that the shared table has no copy of the listener.
+  `pod::signals_reach_the_program_as_on_a_host` no longer samples PID 1
+  before the shim has reached its loop, where it reads `R (running)`.
+  The script waits until PID 1 sleeps (at most 2,000 tries 5 ms apart)
+  before it sends `SIGKILL` and `SIGSTOP` and takes its one sample, and a
+  positive control asserts that the reader shows a stopped process as
+  `T (stopped)`. Test-only: `connect_unix` and the shim are unchanged.
 - `boneli-oci` (#220, ADR-061, amends ADR-009 D11): a registry request
   whose new connection shows input or its end before the request is made
   once more on another new connection instead of failing the pull with
