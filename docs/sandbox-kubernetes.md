@@ -20,6 +20,12 @@ Containers and gVisor come from their own documentation, cited the same
 way (`kata-containers/kata-containers` at `8efb245ef61f`,
 `google/gvisor` at `9394c223145d`).
 
+What a runtime does that its documentation does not say was read in its
+source, on 2026-12-07: `containerd/containerd` at `d0b3e1ff7acb`,
+`opencontainers/runc` at `3942c4358e5d` and the kubelet in
+`kubernetes/kubernetes` at `1713caffe1c7`. Those statements say
+"Source:" and name the file. They were read, not measured on a cluster.
+
 A statement marked **Assumption** was not found in those sources. Each
 says how to check it; the first run of the suites on a cluster checks
 most of them, because they are what the probe observes.
@@ -31,12 +37,13 @@ most of them, because they are what the probe observes.
 | Pod | one Kubernetes Pod per sandbox, under Pod Security Restricted with user namespaces | `read-only-root`, `no-host-filesystem`, `limits-enforced`, `phase-separation/pods-apart`, `no-secrets` |
 | Brokers | node-local brokers outside the Pod's network namespace; each socket reaches the first container through a CSI ephemeral volume | `no-network/sockets`, `no-host-filesystem/devices`, `phase-separation/verify-sealed`, `no-secrets` |
 | Network | a deny-all NetworkPolicy plus a node filter the cluster adds; under gVisor, no external network at all | `no-network/outside`, `phase-separation/verify-sealed` |
-| Kernel | RuntimeClass gVisor or Kata | none by itself; it shrinks the shared-kernel residual risk |
+| Kernel | RuntimeClass gVisor or Kata | none: it shrinks the shared-kernel residual risk, and as configured by default each breaks `no-network/outside` (the broker is out of reach) and can fail `no-host-filesystem/devices` (below) |
 
 Three things Kubernetes does not give as the suites need them are open
 points for the adapter's ADR: a pod-level task limit per sandbox, the end
 of everything an exec started when it times out, and a mount table with
-no writable host file and no `cgroup2` mount (below).
+no read-write mount outside the writable places and no `cgroup2` mount:
+the runtime defaults and the kubelet add several (below).
 
 ## The Boneli pod as a Kubernetes Pod
 
@@ -128,17 +135,26 @@ What the documentation says about each, and what follows:
   process of that container's PID namespace, services included, so it
   cannot end one exec's processes without telling them apart. Deleting
   the Pod on a time-out ends everything and fails the sandbox.
-- **Descriptors and terminal.** The exec runs without a TTY, so the
-  probe sees pipes and no controlling terminal (`no-host-filesystem/descriptors`).
+- **Descriptors and terminal.** An exec takes standard input and a TTY
+  only on request, as `kubectl exec -i` and `-t` show
+  (`reference/kubectl/generated/kubectl_exec/_index.md`). The adapter
+  asks for no TTY, so the probe sees pipes and no controlling terminal
+  (`no-host-filesystem/descriptors`). **Assumption:** the exec API
+  allocates no TTY when none is asked for. Check: the `terminal` line of
+  the survey.
   **Assumption:** an exec without standard input gets a descriptor 0
   (a pipe or the null device), not a closed one, which `descriptors`
   judges as a violation. Check: the `descriptors` sub-check.
 
 **Mounts the Pod gets without asking.** The isolation suite judges the
-whole mount table against the fixture's declarations (ADR-055 D5): a
+whole mount table against the fixture's declarations (ADR-055 D5). A
 declared host file must be a read-only regular file or one of six
-character devices, and a directory mount must be a declared instance of
-`tmpfs`, `ramfs`, `proc`, `sysfs`, `devpts` or `mqueue`.
+character devices. A directory mount must be a declared instance of
+`tmpfs`, `ramfs`, `proc`, `sysfs`, `devpts` or `mqueue`, and no mount
+outside `/tmp`, `/dev/shm` and the first container's `/workspace` may be
+read-write (`read-only-root/mounts`). The runtime defaults do not pass.
+The items marked "Source:" below were read in the code of containerd,
+runc and the kubelet (Sources), not measured on a cluster:
 
 - **The termination message file.** Every container gets a file
   "mounted into the container's filesystem" at `terminationMessagePath`,
@@ -146,27 +162,57 @@ character devices, and a directory mount must be a declared instance of
   node reads (`reference/kubernetes-api/core/pod-v1.md`). The API
   reference documents a path and a policy for it and no way to turn it
   off. Where it stays, it is a writable host file outside the writable
-  places, which `read-only-root/mounts` fails. Moved beneath `/tmp`, it
-  is a non-directory mount the fixture cannot declare (declared mounts
-  must lie outside `/tmp`, `/dev/shm` and `/workspace`), which `devices`
-  fails. Open point: the runtime handler must drop it or mount it
-  read-only.
-- **`/proc` masking.** The default `procMount` "uses the container
+  places, which `mounts` fails. Moved beneath `/tmp`, it is a
+  non-directory mount the fixture cannot declare (declared mounts must
+  lie outside `/tmp`, `/dev/shm` and `/workspace`), which `devices`
+  fails.
+- **`/dev`.** Source: containerd's default `/dev` is a tmpfs with the
+  options `nosuid,strictatime,mode=755,size=65536k` and no `ro`
+  (`pkg/oci/mounts.go`). `readOnlyRootFilesystem` becomes
+  `oci.WithRootFSReadonly()` (`internal/cri/server/container_create.go`),
+  which makes `/` read-only and leaves `/dev` as it is: runc's
+  `finalizeRootfs` remounts a mount read-only only when the mount asks
+  for it (`libcontainer/rootfs_linux.go`). A read-write `/dev` fails
+  `mounts`, and `writable` too, since user 0 can create a file there.
+- **Masked `/proc` files.** The default `procMount` "uses the container
   runtime defaults for readonly paths and masked paths"
-  (`reference/kubernetes-api/core/pod-v1.md`). The fixture declares what
-  that mounts. **Assumption:** the runtime masks files with the null
-  device and directories with a read-only tmpfs, as our own runtime does
-  for `/proc/keys`. Check: the survey's mount lines on a first run.
+  (`reference/kubernetes-api/core/pod-v1.md`). Source: runc masks a file
+  with a plain bind of `/dev/null` and no read-only remount, and a
+  directory with a read-only tmpfs (`maskPaths` in
+  `libcontainer/rootfs_linux.go`). Each masked file is then a read-write
+  mount, which `mounts` fails. Our own runtime binds the null device
+  read-only (ADR-007).
+- **Device nodes under a user namespace.** Source: with a user namespace,
+  which `hostUsers: false` gives, runc bind-mounts the host's device
+  nodes instead of creating them (`createDevices` and
+  `bindMountDeviceNode` in `libcontainer/rootfs_linux.go`, a plain
+  `MS_BIND`). `/dev/null`, `/dev/zero` and the others are then read-write
+  mounts, which `mounts` fails.
 - **`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`.** The container's
   hostname is the Pod's name (`concepts/containers/container-environment.md`).
-  **Assumption:** the kubelet and the runtime bind these files from the
-  node, and read-write. Read-write fails `mounts`; read-only they are
-  declared host files, as for Linux (ADR-042 D7).
-- **`/sys/fs/cgroup`.** **Assumption:** the runtime mounts `cgroup2`
-  there by default. `cgroup2` is not an instance file system, because
-  every mount of it shares one superblock, so `devices` fails such a mount
-  whatever the fixture declares (ADR-055 D2). Open point, with the
-  termination file: a runtime handler that leaves it out.
+  Source: the kubelet passes `/etc/hosts` as a mount with
+  `ReadOnly: false` (`makeHostsMount` in `pkg/kubelet/kubelet_pods.go`),
+  which `mounts` fails. containerd mounts `/etc/hostname` and
+  `/etc/resolv.conf` read-only when `readOnlyRootFilesystem` is set
+  (`Readonly: securityContext.GetReadonlyRootfs()` in
+  `internal/cri/server/container_create.go`); read-only, they are
+  declared host files, as for Linux (ADR-042 D7). Check: the survey's
+  mount lines on a first run.
+- **`/sys/fs/cgroup`.** Source: containerd's CRI adds a `cgroup` mount at
+  `/sys/fs/cgroup`, read-only unless the cgroup is made writable
+  (`internal/cri/opts/spec_linux_opts.go`); on a cgroup v2 node it is
+  `cgroup2`. `cgroup2` is not an instance file system, because every
+  mount of it shares one superblock: an undeclared one fails `devices`,
+  and the fixture cannot declare one (`mounts_fixture` refuses it as a
+  `fixture:` violation, ADR-055 D5). Check: the survey's mount lines on a
+  first run.
+
+Open point: every read-write mount the runtime and the kubelet add
+(`/dev`, the masked files, the device binds under a user namespace,
+`/etc/hosts`, the termination message file) has to become read-only, and
+`/sys/fs/cgroup` has to go. Neither the Pod API nor the runtime defaults
+do that; a runtime handler of the RuntimeClass, or a plugin of the
+runtime, has to.
 
 What the Pod mapping proves, through the suites: each clause the table
 names, for the Pod spec the adapter writes, on the cluster the test ran
@@ -226,7 +272,15 @@ A `csi` volume in the Pod spec is a CSI ephemeral volume, stable since
 v1.25; its `volumeAttributes` come from the Pod spec and go to the driver
 (`concepts/storage/ephemeral-volumes.md`). The broker driver publishes
 the sandbox's socket into the volume, and the first container mounts it
-with `subPath` at `/run/boneli/<name>.sock` (`BrokerName::socket_inside`).
+with `subPath` and `readOnly: true` at `/run/boneli/<name>.sock`
+(`BrokerName::socket_inside`). Read-only, as the Linux adapter binds it:
+a read-write socket mount outside the writable places fails
+`read-only-root/mounts`, and the Linux adapter shows that a read-only
+bind still takes connections (it binds the socket with `writable:
+false`, and the broker control of the isolation suite connects to it).
+**Assumption** for the Kubernetes side: the runtime keeps the bind of a
+socket read-only when the volume mount says so. Check: the `mounts`
+sub-check.
 
 - **What it asks of the cluster.** A CSI node plugin on every sandbox
   node, run privileged by the cluster operator, next to the brokers. A
@@ -234,8 +288,23 @@ with `subPath` at `/run/boneli/<name>.sock` (`BrokerName::socket_inside`).
   `podInfoOnMount: true`, so the kubelet passes the Pod's name, namespace
   and UID in every `NodePublishVolume` call
   (`reference/kubernetes-api/storage/csi-driver-v1.md`). The driver
-  publishes the socket of the sandbox that Pod is, by that identity, and
-  takes nothing but the broker's name from `volumeAttributes`: the
+  keys on `csi.storage.k8s.io/pod.uid` alone: the adapter registers the
+  UID the API server returned for the sandbox's Pod with the driver, the
+  driver publishes that sandbox's socket for that UID and refuses an
+  unknown one. Why the UID: the Pod's name and namespace come from the
+  Pod spec, so anyone allowed to create Pods in the namespace chooses
+  them, and a Pod recreated under a sandbox's name would get its socket;
+  a UID is "systems-generated", and "every object created over the whole
+  lifetime of a Kubernetes cluster has a distinct UID"
+  (`reference/glossary/uid.md`). With `nodeName` the kubelet can ask
+  before the adapter has registered the UID from the create response.
+  **Assumption:** the kubelet retries a refused `NodePublishVolume`. The
+  documentation warns that a failing volume creation leaves Pod startup
+  stuck (`concepts/storage/ephemeral-volumes.md`), so the adapter
+  registers the UID at once, and the Pod waits until it has. Check: a
+  Pod created before its registration starts once the UID is registered.
+  The driver takes nothing but the broker's name from
+  `volumeAttributes`: the
   documentation's "CSI driver restrictions" say a driver must not take
   attributes "typically restricted to administrators" from the Pod spec,
   and that administrators restrict inline use through
@@ -274,10 +343,10 @@ namespace below Baseline. The analysis confirms it, for two reasons:
    one narrow policy limits the driver. With `hostPath` the namespace
    leaves Pod Security admission, and a policy of our own must restate
    every Restricted check; a gap in it is a gap in the sandbox.
-2. With CSI the node binds the socket to the Pod by the identity the
-   kubelet passes. With `hostPath` the Pod spec names the path, and only
-   a policy stands between a Pod and another sandbox's socket on its
-   node.
+2. With CSI the node binds the socket to the Pod by the UID the kubelet
+   passes, which the API server assigned and the adapter registered.
+   With `hostPath` the Pod spec names the path, and only a policy stands
+   between a Pod and another sandbox's socket on its node.
 
 The cost is a CSI node plugin, which `hostPath` does not need. Both need
 the node-local brokers.
@@ -388,12 +457,15 @@ Under gVisor or Kata the premise does not hold:
   through virtio-fs (`docs/design/architecture/README.md` in Kata
   Containers). The probe sees the guest kernel's device numbers, which
   say nothing about the host's.
-- gVisor reaches files through a proxy process, the Gofer
-  (`g3doc/user_guide/filesystem.md` in gVisor). **Assumption:** the
-  device numbers the probe sees there are the Sentry's own. Check:
-  compare the survey's `st_dev` values with the node's.
+- gVisor reaches files through a proxy process, the Gofer, and "Host
+  device numbers are mapped to sandbox-private device numbers"
+  (`g3doc/user_guide/filesystem.md` in gVisor). So no mount in the Pod
+  ever shows a planted device, and the control of `devices` that the
+  broker socket's mount lies on a device `plant` reported fails on every
+  gVisor run, not by chance.
 
-So a correct adapter under either can fail `devices`, and the
+So a correct adapter fails `devices` under gVisor always and under Kata
+by chance, and the
 planted-device rule cannot catch a bind of a planted place. ADR-054 D4
 admits only an adapter that passes both suites, so a Kubernetes adapter
 with such a RuntimeClass needs a suite change first, decided in an ADR
@@ -416,28 +488,60 @@ virtualization" (`concepts/containers/runtime-class.md`). The shared
 host kernel is our runtime's residual risk (ARCHITECTURE, "Residual
 risk"). gVisor "is an application kernel for containers" that "runs as a
 normal process" (`README.md` in gVisor); Kata runs a guest kernel in a
-VM. Either shrinks the risk. It proves
-no clause by itself: every clause is still judged by the suites, as for
-any runtime.
+VM. Either shrinks the risk. Neither proves a clause by itself, and as
+configured by default each breaks the broker path, so
+`no-network/outside` fails closed: its control requires that the probe
+connects to the broker socket in the first container (ADR-055 D2), and
+`sockets` does not list a socket the probe cannot see.
 
+- **gVisor and the broker.** runsc's flag `--host-uds` "controls
+  permission to access host Unix-domain sockets. Values:
+  none|open|create|all, default: none" (`runsc/config/flags.go` in
+  gVisor). With the default the probe cannot connect to the broker
+  socket bound in from the node. The runsc configuration of the
+  RuntimeClass handler therefore sets `--host-uds=open`. Its cost: it
+  holds for every Pod of that RuntimeClass, and any host socket that
+  reaches a Pod through a mount becomes connectable, not only the
+  broker. The suite bounds that cost from inside the Pod: `sockets`
+  admits only the spec's broker sockets, and `devices` admits no
+  undeclared mount. **Assumption:** `open` admits a connect to an
+  existing host socket and no bind. Check: the broker control passes and
+  `sockets` lists only the broker.
+- **Kata and the broker.** "Kubernetes `volumeMount.subPath` is not
+  supported by Kata Containers at the moment", and a `hostPath` volume
+  carries "host directories and regular files into the guest VM via
+  filesystem sharing" (`docs/Limitations.md` in Kata Containers). Neither
+  carries a socket the node's broker listens on: the guest kernel holds
+  no listener for it. A Kata adapter needs another broker transport, for
+  example vsock from the guest to a relay on the node, held by something
+  other than the workload, since `families` refuses a vsock socket that
+  the workload opens. That is open point 7.
 - **Kata and vsock.** Kata's runtime talks to its agent in the guest
   "over a VSOCK socket that provides a communications link between the
   VM and the host" (`docs/design/architecture/README.md` in Kata
   Containers). `no-network/families` requires that no vsock socket opens
-  for the workload. **Assumption:** the runtime's default seccomp
-  profile (`RuntimeDefault`, one of the two values Restricted allows)
-  refuses `AF_VSOCK`. Check: the `families` sub-check under the Kata
+  for the workload. Kata's configuration has `disable_guest_seccomp`:
+  "If set to true, seccomp is not applied within the guest (default:
+  true)" (`src/runtime/config/configuration-qemu.toml.in` in Kata
+  Containers). So the cluster must set `disable_guest_seccomp = false`,
+  so that the Pod's `RuntimeDefault` profile applies in the guest.
+  Source: containerd's default profile keeps `AF_VSOCK` out of the
+  socket families it allows
+  (`contrib/seccomp/seccomp_default.go`, at the commit read; older
+  releases may differ). Check: the `families` sub-check under the Kata
   RuntimeClass.
 - **gVisor and the network.** `--network=none` above.
-- **Both and the device numbers.** The premise above.
+- **Both and the device numbers.** The premise above: under gVisor
+  `devices` fails on every run, under Kata it can fail a correct
+  adapter by chance.
 
 ## What the cluster must meet, by clause
 
 | Clause | The cluster must provide |
 | --- | --- |
-| `no-network` | a network plugin that enforces the deny-all policy, a node filter for the Pod's own node, no vsock for the workload; under gVisor, `--network=none` |
-| `read-only-root` | `readOnlyRootFilesystem`, memory `emptyDir`s for the writable places, no writable host file (the termination message file) |
-| `no-host-filesystem` | no undeclared mount (no service account token, no `cgroup2` at `/sys/fs/cgroup`), the broker socket through the CSI driver only, twin Pods on one node with a shared kernel or the ADR-055 amendment |
+| `no-network` | a network plugin that enforces the deny-all policy, a node filter for the Pod's own node, no vsock for the workload (under Kata, `disable_guest_seccomp = false`); under gVisor, `--network=none` and `--host-uds=open`; under Kata, a broker transport other than a mounted socket |
+| `read-only-root` | `readOnlyRootFilesystem`, memory `emptyDir`s for the writable places, the broker socket mounted read-only, and no read-write mount that the runtime or the kubelet adds (`/dev`, masked files, device binds under a user namespace, `/etc/hosts`, the termination message file) |
+| `no-host-filesystem` | no undeclared mount (no service account token, no `cgroup2` at `/sys/fs/cgroup`), the broker socket through the CSI driver only, twin Pods on one node with a shared kernel, or the ADR-055 amendment for gVisor and Kata |
 | `limits-enforced` | pod-level `resources`, no swap, a node `podPidsLimit` no higher than the spec's `processes`, a time-out that ends every process an exec started |
 | `phase-separation` | no broker volume in a Verify Pod, the deny-all policy, one Pod per sandbox |
 | `no-secrets` | no service account token, no Secret volume or variable, brokers that hold no upstream credential, commands started with exactly their own environment |
@@ -446,9 +550,15 @@ any runtime.
 
 1. A per-sandbox task limit, where Kubernetes offers one per node.
 2. Ending everything an exec started on a time-out.
-3. The termination message file and `/sys/fs/cgroup` in every container.
+3. Every read-write mount the runtime and the kubelet add (`/dev`, the
+   masked `/proc` files, the device binds under a user namespace,
+   `/etc/hosts`, the termination message file) made read-only, and
+   `/sys/fs/cgroup` left out: a runtime handler or a runtime plugin.
 4. The workspace inode limit, which `emptyDir` lacks.
-5. The `devices` sub-check under a RuntimeClass with its own kernel.
+5. The `devices` sub-check under a RuntimeClass with its own kernel or
+   its own device numbers.
 6. The client: the Kubernetes API is HTTP and JSON. A client that needs
    an async runtime cannot move in-tree (`deny.toml`), and a new stack of
    crates is ADR-054 D3's trigger to put the adapter behind a feature.
+7. A broker transport for Kata, which mounts no host socket into the
+   guest.

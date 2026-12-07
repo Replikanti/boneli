@@ -226,7 +226,8 @@ keep yours small enough to read.
   after an exec, so everything that reached a witness socket before the
   call must be in it. Count from the sockets' queues when asked, not from
   a thread that may run late. The Linux witness takes every waiting
-  connection and datagram under one lock on each read (ADR-055 D1).
+  connection and datagram under one lock on each read (ADR-055 D2,
+  `no-network`).
 - `plant` plants a canary with the given name and content in every place
   where the runner keeps state and returns the `st_dev` of every place.
 
@@ -333,5 +334,5 @@ reach every witness target.
   fixture, with the bash launcher, the witness on every host address,
   the canaries, the secrets and the negative controls.
   `linux_sandbox_passes_isolation` runs every sub-check and prints the
-  time each took; the whole suite took 46.6 to 65.3 s on the CI legs
+  time each took; the whole suite took about 46 to 65 s on the CI legs
   (ADR-055, "Consequences").
