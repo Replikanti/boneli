@@ -1,14 +1,20 @@
 //! The key of a member of a table under construction (ADR-011, D5 and
-//! D11). Every comparison of two keys a parse makes, in a table's scan, in
-//! its B-tree index and while the table is finished, goes through `Key`,
-//! whose string no other module can reach: the text leaves a `Key` only in
-//! [`into_table`], which moves a finished table's members into the public
-//! `Table` and compares nothing. Under `cfg(test)` each comparison is
-//! counted on its thread, which is what the scale tests bound
-//! (`scale.rs`). A comparison written into `into_table` itself or into
-//! `Table::from_distinct`, the two steps from `Key` to `Table`, would not
-//! be counted; neither would one of key text the parser keeps outside a
-//! `Key`, which today it never does.
+//! D11). A table that is still being built (`Builder`, until its
+//! `finish` calls [`into_table`]) holds its keys as `Key`, whose string no
+//! other module can reach, so every comparison of its keys, in the scan,
+//! in the B-tree index and in the `finish` loop, goes through `Key`. Under
+//! `cfg(test)` each such comparison is counted on its thread, which is
+//! what the scale tests bound (`scale.rs`). The text leaves a `Key` in
+//! [`into_table`], which moves the members into the public `Table` and
+//! compares nothing.
+//!
+//! Not counted: any comparison on a finished `Table`. From `into_table`
+//! on, a table's keys are `String`s, and the parser still holds such
+//! tables (a child table while its parent finishes, an inline table after
+//! its `finish`, the root after the document's), so a `get`, `insert`,
+//! `collect`, `==` or `debug_assert!` over one of them, or a comparison
+//! written into `into_table` or `Table::from_distinct`, compiles and is
+//! not seen by the count. A follow-up issue covers it.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -178,8 +184,9 @@ mod tests {
 
     /// The parse of a table counts its comparisons: none for the first
     /// key, one for the second, and a duplicate is found through one.
-    /// Finishing the tables compares no key, so a comparison added there
-    /// shows in these counts too.
+    /// Finishing the tables compares no key, so a comparison of two `Key`s
+    /// added to the `finish` loop shows in these counts too (one on a
+    /// finished `Table` would not).
     #[test]
     fn key_comparisons_are_counted() {
         assert_eq!(parse_counted(""), (Ok(0), 0));

@@ -48,9 +48,10 @@ pub(crate) enum Node<'a> {
 
 /// A table under construction: members in creation order, and, once it
 /// has more than `SMALL` members, an index from key to member for
-/// O(log m) lookups (ADR-011, D11). Every key comparison, in the scan, in
-/// the index and in `finish`, goes through `Key`; that is what the scale
-/// tests count.
+/// O(log m) lookups (ADR-011, D11). Every comparison of its keys, in the
+/// scan, in the index and in the `finish` loop, goes through `Key`; that
+/// is what the scale tests count. Comparisons on the finished `Table` are
+/// not counted (`key.rs`).
 pub(crate) struct Builder<'a> {
     origin: Origin,
     nodes: Vec<(Key<'a>, Node<'a>)>,
@@ -140,7 +141,9 @@ impl<'a> Builder<'a> {
     /// and the members keep their order. It recurses through
     /// `Node::finish` once per level, with a plain loop so that a level
     /// costs two frames (ADR-011, D6). The keys stay `Key`s until
-    /// `into_table`, so a comparison here is counted as in the scan.
+    /// `into_table`, so a comparison of them in this loop is counted as in
+    /// the scan; one on the `Table` it returns, or on a child's finished
+    /// `Table`, is not.
     pub(crate) fn finish(self) -> Table {
         let Builder { nodes, index, .. } = self;
         drop(index);

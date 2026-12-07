@@ -9,14 +9,20 @@
 //! a later one, still by the count: a scan of the members after every
 //! index hit failed at 2^13 (34,175,635 comparisons against 6,881,280).
 //!
-//! Known limits: a cost that compares no key is outside these tests. An
-//! extra pass over an array of tables per `[[a]]` header passes them,
-//! although the 30 s wall-clock bound they replace failed it (#217: 5 of 5
-//! runs, 179 to 308 s for 2^16 headers). Keys stay `Key`s until a table
-//! is finished, so a comparison while finishing counts too; only one
-//! written into the move from `Key` to the public `Table` (`key::into_table`
-//! and `Table::from_distinct`) would not, or one of key text the parser
-//! kept outside a `Key`.
+//! What is counted: the key comparisons of tables still being built
+//! (`Builder`, through `Key`), in the scan, the index and the `finish`
+//! loop. Known limits, both left to a follow-up issue:
+//!
+//! - A comparison on a finished `Table` is not counted. From
+//!   `key::into_table` on, keys are `String`s, and the parser still holds
+//!   finished tables (child tables while their parent finishes, inline
+//!   tables, the root), so a `get`, `insert`, `collect`, `==` or a
+//!   `debug_assert!` over one of them passes these tests at the counts of
+//!   the unchanged parser, however many keys it compares.
+//! - A cost that compares no key is outside these tests. An extra pass
+//!   over an array of tables per `[[a]]` header passes them, although the
+//!   30 s wall-clock bound they replace failed it (#217: 5 of 5 runs, 179
+//!   to 308 s for 2^16 headers).
 
 use crate::key::count;
 use crate::{Error, ErrorKind, Limits, MAX_DEPTH, Table, Value, parse};
