@@ -2532,25 +2532,36 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 224,
+   "title": "boneli-forge-github, boneli-tuf: retry once when a fresh connection shows input before the request",
+   "epic": null,
+   "order": 99,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-07T17:40:46+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    220,
+    223
+   ],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:06:11+00:00",
-   "issue": 207,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-03T20:06:19+00:00",
-   "issue": 207,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0257e2ff",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-03T20:06:26+00:00",
    "issue": 12,
@@ -2934,6 +2945,22 @@
    "to": "implementing",
    "by": "92102a74",
    "note": null
+  },
+  {
+   "at": "2026-12-07T17:40:46+00:00",
+   "issue": 224,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-07T17:40:46+00:00",
+   "issue": 224,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2965,10 +2992,11 @@
   216,
   217,
   220,
-  221
+  221,
+  224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T17:40:02+00:00",
+ "updated_at": "2026-12-07T17:40:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
