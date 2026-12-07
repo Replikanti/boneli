@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::ErrorKind;
+use crate::key::Key;
 use crate::value::{Table, Value};
 
 /// An error kind and the byte offset it applies to.
@@ -47,11 +48,12 @@ pub(crate) enum Node<'a> {
 
 /// A table under construction: members in creation order, and, once it
 /// has more than `SMALL` members, an index from key to member for
-/// O(log m) lookups (ADR-011, D11).
+/// O(log m) lookups (ADR-011, D11). Every key comparison, in the scan and
+/// in the index, goes through `Key`; that is what the scale tests count.
 pub(crate) struct Builder<'a> {
     origin: Origin,
-    nodes: Vec<(Cow<'a, str>, Node<'a>)>,
-    index: BTreeMap<Cow<'a, str>, usize>,
+    nodes: Vec<(Key<'a>, Node<'a>)>,
+    index: BTreeMap<Key<'a>, usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -65,17 +67,18 @@ impl<'a> Builder<'a> {
 
     /// The slot of `key`.
     fn find(&self, key: &str) -> Option<usize> {
+        let key = Key::borrowed(key);
         if self.index.is_empty() {
-            self.nodes.iter().position(|(k, _)| k == key)
+            self.nodes.iter().position(|(k, _)| *k == key)
         } else {
-            self.index.get(key).copied()
+            self.index.get(&key).copied()
         }
     }
 
     /// Adds a member and returns its slot. The first member gets a buffer
     /// of exactly one, because most tables of a hostile chain hold one; the
     /// buffer grows as usual after that.
-    fn push(&mut self, key: Cow<'a, str>, node: Node<'a>) -> usize {
+    fn push(&mut self, key: Key<'a>, node: Node<'a>) -> usize {
         let slot = self.nodes.len();
         if slot == SMALL {
             for (i, (k, _)) in self.nodes.iter().enumerate() {
@@ -110,12 +113,15 @@ impl<'a> Builder<'a> {
                 if existing.is_some() {
                     return Err((ErrorKind::DuplicateKey, at));
                 }
-                t.push(key, Node::Frozen(value));
+                t.push(Key::new(key), Node::Frozen(value));
                 return Ok(());
             }
             let slot = match existing {
                 Some(slot) => slot,
-                None => t.push(key, Node::Table(Box::new(Builder::new(Origin::Dotted)))),
+                None => t.push(
+                    Key::new(key),
+                    Node::Table(Box::new(Builder::new(Origin::Dotted))),
+                ),
             };
             t = match t.nodes.get_mut(slot) {
                 Some((_, Node::Table(b))) if b.origin != Origin::Header => {
@@ -233,7 +239,7 @@ impl<'a> Document<'a> {
                         };
                         Node::Table(Box::new(Builder::new(origin)))
                     };
-                    t.push(key, node)
+                    t.push(Key::new(key), node)
                 }
                 Some(slot) => {
                     match (t.nodes.get_mut(slot).map(|(_, node)| node), last) {
@@ -278,15 +284,14 @@ impl<'a> Document<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
     use super::{Builder, Node};
+    use crate::key::Key;
 
     /// The per-table costs of ADR-011, D5 start from these sizes.
     #[test]
     fn builder_sizes_pinned() {
         assert_eq!(size_of::<Builder<'_>>(), 56);
         assert_eq!(size_of::<Node<'_>>(), 32);
-        assert_eq!(size_of::<(Cow<'_, str>, Node<'_>)>(), 56);
+        assert_eq!(size_of::<(Key<'_>, Node<'_>)>(), 56);
     }
 }

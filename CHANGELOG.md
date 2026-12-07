@@ -2132,6 +2132,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error, so the refused first connection stays visible in a log.
   `boneli-http` names the error with `EARLY_INPUT` and
   `Error::is_early_input`.
+- `boneli-toml` tests (#217): `many_keys_not_quadratic` and
+  `many_tables_not_quadratic` no longer fail on a loaded host. They count
+  the key comparisons a parse makes instead of timing it, through a
+  private `Key` type that every comparison of the parser's tables goes
+  through (no change to behaviour or the public API), and bound the
+  count per input size on a ladder of sizes, smallest first: at least one
+  per key but the first, at most `12 * segments * (log2(keys) + 1)`. The
+  tests moved from `tests/scale.rs` into the crate (`src/scale.rs`); a
+  new `index_handover_keeps_verdicts` pins tables of 8, 9 and 10 members.
+  A cost that compares no key is outside the count: a pass over an array
+  of tables per `[[a]]` header, which the old 30 s bound caught, now
+  passes.
 - `boneli-data-postgres` (#207, ADR-059, amends ADR-056 D2, D3
   and D8): a registered dump's host side is bounded. The open with its
   checks, every chunk read and the end check run on a reader thread per
