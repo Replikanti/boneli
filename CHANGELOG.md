@@ -1459,6 +1459,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   exec did not hold (`fd <n> closed 0 0`). Mutant tables: 50 regression
   mutants, 6 correct variants, 32 vacuous-fixture rows. `tools/host-features.sh` prints
   `nohz_full`.
+- Part 4 of #49 (ADR-054 accepted): `docs/sandbox-adapters.md`, "Writing
+  a Sandbox adapter": the git dependency pinned by `rev`, the in-tree
+  rules and the selection rule, how to run `contract::sandbox` and
+  `contract::isolation` from a crate outside the repository, the
+  fixtures, the probe, the witness, where to plant canaries, how to hold
+  the secrets and the declared mounts. `docs/sandbox-kubernetes.md`, the
+  design note for a Kubernetes adapter, with every Kubernetes fact
+  checked against the Kubernetes documentation or marked as an
+  assumption: one Pod per sandbox under Pod Security Restricted with
+  user namespaces and pod-level resources; node-local brokers whose
+  sockets reach the pod through a CSI ephemeral volume (chosen over
+  `hostPath`, which takes the namespace out of Pod Security admission);
+  a deny-all NetworkPolicy and what it leaves open (the Pod's own node,
+  ICMP, Pods started before the plugin handled the policy); where the
+  witnesses run; RuntimeClass gVisor or Kata; and what the device rules
+  of `no-host-filesystem/devices` ask of a cluster, which a runtime with
+  a kernel per Pod cannot meet without a change to the suite.
+  `docs/ARCHITECTURE.md`: the planned later `Sandbox` adapters, the
+  isolation suite under "Testing" and as the adapter-agnostic part of
+  the red-team suite under "Residual risk".
 
 - `boneli-agent-claude-code`, part 2 of #12 (ADR-053, still proposed):
   the adapter. `ClaudeCodeAgent` implements the `Agent` port over the
