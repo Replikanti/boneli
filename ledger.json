@@ -2565,16 +2565,16 @@
    "title": "boneli-toml: scale tests miss costs the key counter does not see (finished tables, [[a]] array passes)",
    "epic": null,
    "order": 100,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "292b0de9",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-07T22:57:26+00:00",
+   "note": "",
+   "updated_at": "2026-12-07T22:57:38+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2589,14 +2589,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T23:00:43+00:00",
-   "issue": 209,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "2876aa8a",
-   "note": null
-  },
   {
    "at": "2026-12-04T00:09:47+00:00",
    "issue": 12,
@@ -2988,6 +2980,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-07T22:57:38+00:00",
+   "issue": 228,
+   "from": "ready",
+   "to": "claimed",
+   "by": "292b0de9",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T22:57:26+00:00",
+ "updated_at": "2026-12-07T22:57:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
