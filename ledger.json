@@ -2565,7 +2565,7 @@
    "title": "boneli-toml: scale tests miss costs the key counter does not see (finished tables, [[a]] array passes)",
    "epic": null,
    "order": 100,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "292b0de9",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2574,7 +2574,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-07T22:57:38+00:00",
+   "updated_at": "2026-12-07T23:14:26+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2589,14 +2589,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T00:11:18+00:00",
-   "issue": 209,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #215 open"
-  },
   {
    "at": "2026-12-04T01:12:37+00:00",
    "issue": 216,
@@ -2988,6 +2980,14 @@
    "to": "plan-review",
    "by": "74a5725d",
    "note": null
+  },
+  {
+   "at": "2026-12-07T23:14:26+00:00",
+   "issue": 228,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "292b0de9",
+   "note": null
   }
  ],
  "open": [
@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T23:01:02+00:00",
+ "updated_at": "2026-12-07T23:14:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
