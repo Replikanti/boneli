@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "1e688737",
-   "pr": 214,
+   "pr": 229,
    "note": "part 3a merged (PR #214, 1f5507e); part 3b (live run, guide, ADR accepted) in progress, carries the closing reference",
-   "updated_at": "2026-12-04T08:59:55+00:00",
+   "updated_at": "2026-12-07T23:30:39+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2592,14 +2592,6 @@
   {
    "at": "2026-12-04T01:12:37+00:00",
    "issue": 216,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-04T01:12:37+00:00",
-   "issue": 216,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -2988,6 +2980,14 @@
    "to": "plan-review",
    "by": "292b0de9",
    "note": null
+  },
+  {
+   "at": "2026-12-07T23:30:39+00:00",
+   "issue": 12,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "1e688737",
+   "note": null
   }
  ],
  "open": [
@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T23:14:26+00:00",
+ "updated_at": "2026-12-07T23:30:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
