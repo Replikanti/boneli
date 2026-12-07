@@ -57,6 +57,14 @@ attempt above (checked 2026-12-04). That is a count of events, not a rate per co
 many TLS connections a job makes was not counted, and the event cannot be
 reproduced offline.
 
+One other of the 6 was a reset: `cgr.dev:443: I/O error: Connection reset
+by peer (os error 104)` (attempt 1 of run 46983197019, `acceptance
+(arm64)`; checked 2026-12-07). By its form it is an I/O error of
+`Connection::request` on a new connection, so of the idle check, of the
+write or of the read of the response head; the message does not say
+which. This ADR does not cover it (D2). The other 4 were two redirects
+to a host that ADR-035 has admitted since, a timeout and a build error.
+
 ## Decision
 
 ### D1. The rule
@@ -110,10 +118,12 @@ arrived (`InvalidData`). It is deliberately not repeated, for three
 reasons. It reaches the caller as `Error::Io`, the value a failed write
 or read gives after the request was sent, so telling the two apart needs
 a marker that `boneli-http` does not have. It includes TLS failures, and
-a TLS failure must end the pull at once. And the one observed event was
-the early-input refusal; no reset before a request has been seen. So of
-the hypothesis's second candidate only the orderly close is covered: a
-connection reset before the request fails the pull as it did before.
+a TLS failure must end the pull at once. And all that is known of the one
+reset the same runs hold (Context) is its message, which does not say
+whether it came before the request was written; a rule for it would rest
+on a guess. So of the hypothesis's second candidate only the orderly
+close is covered: a connection reset before the request fails the pull as
+it did before.
 
 Every remaining error may come after the request was written: a status, a
 response head that does not parse (the other `Malformed` errors of
@@ -200,9 +210,11 @@ decided before `send`, by ADR-039 D2.
   request whose second attempt ended without a response, whatever it
   failed with, so the log counts them.
 - A new connection that the host resets before the request is not
-  repeated (D2) and fails the pull as before, with an I/O error. None has
-  been observed; covering it needs a way to tell that error from a later
-  one, which is a decision of its own.
+  repeated (D2) and fails the pull as before, with an I/O error. One
+  reset on a new connection was seen in the same runs (Context); whether
+  it came before the request is not known. Covering it needs a way to
+  tell that error from a later one, which would also make a log say which
+  it was, and is a decision of its own.
 - A request refused this way costs one more dial, TLS handshake and
   (cached) revocation check, at most 26 dials per blob fetch, all under
   the fetch's one deadline.
