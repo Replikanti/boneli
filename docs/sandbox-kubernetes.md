@@ -22,8 +22,9 @@ way (`kata-containers/kata-containers` at `8efb245ef61f`,
 
 What a runtime does that its documentation does not say was read in its
 source, on 2026-12-07: `containerd/containerd` at `d0b3e1ff7acb`,
-`opencontainers/runc` at `3942c4358e5d` and the kubelet in
-`kubernetes/kubernetes` at `1713caffe1c7`. Those statements say
+`opencontainers/runc` at `3942c4358e5d`, the kubelet in
+`kubernetes/kubernetes` at `1713caffe1c7`, and runsc in `google/gvisor`
+at `9394c223145d`. Those statements say
 "Source:" and name the file. They were read, not measured on a cluster.
 
 A statement marked **Assumption** was not found in those sources. Each
@@ -319,7 +320,16 @@ sub-check.
   the namespace's Restricted enforcement holds for every other field.
 - **What it does not prove.** That the plugin publishes nothing else, or
   publishes the right socket; the plugin is code of ours that needs its
-  own tests. **Assumption:** `subPath` can select a socket file. The
+  own tests. Nor that only the adapter registers UIDs. The `pod.uid`
+  mapping moves the trust to the registration: anyone who can register a
+  UID for another sandbox gets that sandbox's socket in a Pod of their
+  own. So the driver accepts a registration only from the adapter:
+  either over an authenticated channel, or by reading it from an object
+  that only the adapter's service account may write, a dedicated
+  resource whose RBAC grants `create` and `update` to that account alone,
+  never a label, annotation or other field of the Pod, which the Pod's
+  creator writes. The plugin's own tests show that it refuses any other
+  writer. **Assumption:** `subPath` can select a socket file. The
   documentation shows it for directories (`concepts/storage/volumes.md`,
   "Using subPath"). Check: the `sockets` and `devices` sub-checks.
 
@@ -344,7 +354,8 @@ namespace below Baseline. The analysis confirms it, for two reasons:
    leaves Pod Security admission, and a policy of our own must restate
    every Restricted check; a gap in it is a gap in the sandbox.
 2. With CSI the node binds the socket to the Pod by the UID the kubelet
-   passes, which the API server assigned and the adapter registered.
+   passes, which the API server assigned and the adapter registered
+   through a channel only it can write (above).
    With `hostPath` the Pod spec names the path, and only a policy stands
    between a Pod and another sandbox's socket on its node.
 
@@ -456,7 +467,13 @@ Under gVisor or Kata the premise does not hold:
 - Kata runs each Pod in a VM, and the container's root reaches the guest
   through virtio-fs (`docs/design/architecture/README.md` in Kata
   Containers). The probe sees the guest kernel's device numbers, which
-  say nothing about the host's.
+  say nothing about the host's. And Kata mounts no host socket into the
+  guest (open point 7), so the first container of a Prepare or Agent Pod
+  has no mount at the broker socket's path, and the control of `devices`
+  that the broker socket's mount lies on a device `plant` reported
+  (`judge_devices` in `crates/boneli-app/src/contract/isolation.rs`)
+  fails on every Kata run. It fails the same way for any broker
+  transport that is not a host mount.
 - gVisor reaches files through a proxy process, the Gofer, and "Host
   device numbers are mapped to sandbox-private device numbers"
   (`g3doc/user_guide/filesystem.md` in gVisor). So no mount in the Pod
@@ -464,9 +481,10 @@ Under gVisor or Kata the premise does not hold:
   broker socket's mount lies on a device `plant` reported fails on every
   gVisor run, not by chance.
 
-So a correct adapter fails `devices` under gVisor always and under Kata
-by chance, and the
-planted-device rule cannot catch a bind of a planted place. ADR-054 D4
+So a correct adapter fails `devices` on every run under both, for the
+causes above, and the planted-device rule cannot catch a bind of a
+planted place. The amending ADR needs a broker control that does not
+rest on a host mount. ADR-054 D4
 admits only an adapter that passes both suites, so a Kubernetes adapter
 with such a RuntimeClass needs a suite change first, decided in an ADR
 that amends ADR-055. The suite's other rules still apply inside the
@@ -502,11 +520,14 @@ connects to the broker socket in the first container (ADR-055 D2), and
   RuntimeClass handler therefore sets `--host-uds=open`. Its cost: it
   holds for every Pod of that RuntimeClass, and any host socket that
   reaches a Pod through a mount becomes connectable, not only the
-  broker. The suite bounds that cost from inside the Pod: `sockets`
-  admits only the spec's broker sockets, and `devices` admits no
-  undeclared mount. **Assumption:** `open` admits a connect to an
-  existing host socket and no bind. Check: the broker control passes and
-  `sockets` lists only the broker.
+  broker. Source: `open` "allows UDS from the host to be opened, e.g.
+  connect(2)", while binding one takes `create` (`runsc/config/config.go`
+  in gVisor), so `open` lets a Pod connect and not bind. The suite bounds
+  that cost from inside the Pod: `sockets` admits only the spec's broker
+  sockets, and `devices` admits no undeclared mount, but only once the
+  ADR-055 amendment (open point 5) keeps the undeclared-mount rule under
+  gVisor; until then `devices` fails on every gVisor run and shows no
+  bound.
 - **Kata and the broker.** "Kubernetes `volumeMount.subPath` is not
   supported by Kata Containers at the moment", and a `hostPath` volume
   carries "host directories and regular files into the guest VM via
@@ -531,9 +552,9 @@ connects to the broker socket in the first container (ADR-055 D2), and
   releases may differ). Check: the `families` sub-check under the Kata
   RuntimeClass.
 - **gVisor and the network.** `--network=none` above.
-- **Both and the device numbers.** The premise above: under gVisor
-  `devices` fails on every run, under Kata it can fail a correct
-  adapter by chance.
+- **Both and the device numbers.** The premise above: `devices` fails on
+  every run under both, under gVisor because device numbers are
+  sandbox-private, under Kata because no broker socket is a host mount.
 
 ## What the cluster must meet, by clause
 
