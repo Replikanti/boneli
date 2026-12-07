@@ -170,6 +170,39 @@ fn excluded_alone(
     )
 }
 
+/// A suite with exclusions on this platform: its name, its literal
+/// variables and its exclusion arguments.
+type Excluding = (String, Vec<(String, String)>, Vec<String>);
+
+/// The suite as its baseline runs it, but without this platform's
+/// exclusion arguments, after the baseline: the evidence, run by run, that
+/// an exclusion is still needed (ADR-058, D5), under the same load as the
+/// baseline. The exit status, the failed tests and vitest's summary;
+/// printed, not judged.
+fn without_exclusions(
+    pods: &CalPods,
+    pod: &ReplicaPodId,
+    environment: &[(String, String)],
+) -> String {
+    let mut environment = environment.to_vec();
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    let out = sh_in_pod(
+        pods,
+        pod,
+        &environment,
+        "/usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 \
+         --no-cache --reporter=dot >/tmp/whole.out 2>&1; s=$?; \
+         grep -E '^ FAIL |Test Files|Tests  |Errors  |Unhandled|originated in|to be greater' \
+         /tmp/whole.out | head -n 60; rm -f /tmp/whole.out; exit $s",
+        "",
+    );
+    format!(
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim_end()
+    )
+}
+
 /// The adapter's sandbox, printing and keeping every exec it makes.
 struct Recorder {
     pod: Arc<LinuxSandbox>,
@@ -637,7 +670,7 @@ pub(super) fn cal_diy() {
     // What this platform's exclusions keep out (ADR-058, D5): the run does
     // not report an excluded file, so `vitest list` counts its cases.
     let mut excluded = 0_usize;
-    let mut exclusions: Vec<(Vec<(String, String)>, String)> = Vec::new();
+    let mut exclusions: Vec<Excluding> = Vec::new();
     for suite in &loaded.tests.suites {
         let args: Vec<String> = suite.exclude[usize::from(arch == Arch::Arm64)]
             .iter()
@@ -662,7 +695,9 @@ pub(super) fn cal_diy() {
                 platform()
             );
             excluded += n;
-            exclusions.push((environment.clone(), glob.clone()));
+        }
+        if !args.is_empty() {
+            exclusions.push((suite.name.clone(), environment, args));
         }
     }
 
@@ -709,11 +744,22 @@ pub(super) fn cal_diy() {
             println!("replica acceptance: report of {of}: {} B", s.stdout);
         }
     }
-    for (environment, glob) in &exclusions {
-        let alone = timed(&format!("the excluded {glob} on its own"), || {
-            excluded_alone(&pods, &pod, environment, glob)
+    for (name, environment, args) in &exclusions {
+        let whole = timed(&format!("suite {name} without its exclusions"), || {
+            without_exclusions(&pods, &pod, environment)
         });
-        println!("replica acceptance: the excluded {glob} on its own: {alone}");
+        println!("replica acceptance: suite {name} without its exclusions: {whole}");
+        for glob in args
+            .iter()
+            .skip_while(|a| *a != "--exclude")
+            .skip(1)
+            .step_by(2)
+        {
+            let alone = timed(&format!("the excluded {glob} on its own"), || {
+                excluded_alone(&pods, &pod, environment, glob)
+            });
+            println!("replica acceptance: the excluded {glob} on its own: {alone}");
+        }
     }
 
     // vitest's junit layout (ADR-058, D6): the file relative to the root

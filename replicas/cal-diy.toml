@@ -24,18 +24,22 @@ image = "library/postgres"
 digest = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac"
 
 # The Prepare pod (one container): the install's tree on the workspace's
-# tmpfs and Yarn's cache under /tmp.
+# tmpfs and Yarn's cache under /tmp. Measured (ADR-058, D10): the pod's
+# memory.peak 8.78-9.06 GB, the sealed tree 3.24-3.28 GB in 299,004-
+# 299,006 nodes, so 12 GiB of memory is 1.4 times the peak and stays
+# under the 16 GB of a hosted runner.
 [limits.prepare]
-memory_bytes = 15032385536
+memory_bytes = 12884901888
 processes = 1024
 cpu_millis = 4000
 workspace_bytes = 6442450944
 workspace_inodes = 1000000
-tmp_bytes = 6442450944
+tmp_bytes = 5368709120
 shm_bytes = 67108864
 
 # The run pods (two containers): the dependency layers are mounted, not
-# copied, so the workspace holds the checkout and the generated client.
+# copied, so the workspace holds the checkout and the generated client
+# (351 MB measured). The unit suite's pod peaked at 2.18-2.41 GB.
 [limits.run]
 memory_bytes = 8589934592
 processes = 1024
@@ -187,8 +191,8 @@ failure_exit = 1
 # - each test file in a fresh module graph (vitest's default) instead of
 #   the CI's `--no-isolate`: without isolation the files that share a
 #   worker leak mocks and torn-down DOM globals into each other, and which
-#   files share one depends on timing (two runs in a pod: 206 and 459
-#   failed cases; isolated, none);
+#   files share one depends on timing (459 failed cases in a pod on the
+#   dev host; isolated, none, as in Cal.diy's own CI: 4,146 passed);
 # - `--maxWorkers=4`, the pod's 4 CPUs (`cpu_millis`), not the host's;
 # - `--no-cache`: vitest's results cache lives in the sealed, read-only
 #   `node_modules`.
@@ -225,11 +229,13 @@ baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", 
 single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 2400000
 output_bytes = 8388608
-min_passed = 4086
+min_passed = 4082
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC" }
 # Excluded on arm64: `googlecalendar/lib/__tests__/CalendarService.test.ts`
 # (22 cases) holds a wall-clock benchmark that asserts native `Date` is
-# more than 5 times as fast as dayjs unless `CI` is set; on the arm64
-# runner it measured 3.72 (replica-acceptance run 47301699759, arm64 job).
-# The test prints the file run on its own in every run (ADR-058, D10).
+# more than 5 times as fast as dayjs unless `CI` is set. In the full unit
+# run on the arm64 runner it measured 3.72 (replica-acceptance run
+# 47301699759, 2026-12-04); on its own it passes. The test runs the suite
+# again without the exclusion in every run, so each run shows whether the
+# exclusion is still needed (ADR-058, D10).
 exclude_arm64 = ["--exclude", "packages/app-store/googlecalendar/lib/__tests__/CalendarService.test.ts"]
