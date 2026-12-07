@@ -472,13 +472,13 @@ fn os(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
-/// The descriptors this process holds: number, kind, device numbers.
 /// The number of entries of `environ`, the bytes of `/proc/self/environ`:
 /// each ends with a NUL byte, the empty ones too.
 fn entries(environ: &[u8]) -> u64 {
     environ.iter().filter(|&&c| c == 0).count() as u64
 }
 
+/// The descriptors this process holds: number, kind, device numbers.
 /// The descriptors the adapter handed the exec: every one this process
 /// holds, the exec's standard output at `stdout_fd` reported as 1, its own
 /// 1, the launcher's null device, left out, and the numbers in `closed`,
@@ -1095,9 +1095,6 @@ fn listen(port: u64, abstract_name: &[u8], canary: &[u8], ready: &Path) {
 mod tests {
     use super::*;
 
-    /// Review of #218, run 2: a descriptor the launcher named closed is
-    /// reported closed, whatever std opened there, the copy of standard
-    /// output is reported as 1, and a 0, 1 or 2 not held is closed.
     /// Review of #218, run 3, finding 1: every entry counts, an empty one
     /// and one with an empty name too, so the count `mapfile` took of the
     /// same bytes matches.
@@ -1108,6 +1105,9 @@ mod tests {
         assert_eq!(entries(b"=hidden\0\0B=\n\xff\0"), 3);
     }
 
+    /// Review of #218, run 2: a descriptor the launcher named closed is
+    /// reported closed, whatever std opened there, the copy of standard
+    /// output is reported as 1, and a 0, 1 or 2 not held is closed.
     #[test]
     fn named_descriptors_are_reported_closed() {
         let fds = descriptors(2, &[0]);

@@ -771,9 +771,10 @@ source tree fails the walk.
     six runs: QA's two isolation-only runs (57.1 and 57.6 s) and its
     full host run (63.9 s) with the perl launcher, and three runs with
     the bash launcher (56.4, 60.1 and 73.7 s);
-  - in CI with the bash launcher, 51.2 s on x86_64, 51.4 s on arm64
-    and 46.6 s on the 6.1 floor (one run each, read by QA from the
-    legs' logs).
+  - in CI with the bash launcher, over two runs per leg read by QA
+    from the legs' logs: 50.6 to 51.2 s on x86_64 (bash 5.3.9), 51.4 to
+    65.3 s on arm64 (bash 5.2.21) and 46.6 to 49.2 s on the 6.1 floor
+    (bash 5.2.15).
 
   `cpu` is the largest sub-check (about 19 to 20 s), then `wall` (about
   13 s) and `outside` (about 8 s); `memory` took 2 to 10 s (pods that

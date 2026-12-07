@@ -1434,8 +1434,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   canaries next to the adapter's root, the shim and the broker socket)
   and runner secrets in the environment and next to the root and the
   broker socket; with the fixture at the 64 MiB floor the suite took 56
-  to 74 s on the development host (six runs) and 46.6 to 51.4 s on the
-  CI legs (one run each); `cpu` is the largest sub-check, at about 20 s.
+  to 74 s on the development host (six runs) and 46.6 to 65.3 s on the
+  CI legs (two runs each); `cpu` is the largest sub-check, at about 20 s.
   `linux_probe_is_not_vacuous` shows the suite fails a flawed adapter
   (an extra variable, a broker in a Verify pod, four times the memory or
   the tasks, a canary in an image layer, a regular file as standard
