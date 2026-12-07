@@ -2466,7 +2466,7 @@
    "title": "boneli-toml: many_keys_not_quadratic fails its wall-clock bound under host load",
    "epic": null,
    "order": 96,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "92102a74",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2475,7 +2475,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-04T03:02:04+00:00",
+   "updated_at": "2026-12-07T17:40:02+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2535,14 +2535,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T19:15:48+00:00",
-   "issue": 12,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-03T20:06:11+00:00",
    "issue": 207,
@@ -2934,6 +2926,14 @@
    "to": "implementing",
    "by": "50b257fa",
    "note": null
+  },
+  {
+   "at": "2026-12-07T17:40:02+00:00",
+   "issue": 217,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "92102a74",
+   "note": null
   }
  ],
  "open": [
@@ -2968,7 +2968,7 @@
   221
  ],
  "xopen": [],
- "updated_at": "2026-12-07T17:38:47+00:00",
+ "updated_at": "2026-12-07T17:40:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
