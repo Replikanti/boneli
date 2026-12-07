@@ -275,11 +275,14 @@ decided before `send`, by ADR-039 D2.
   second-attempt note), `a_failed_second_attempt_names_the_first` (input,
   then a refused dial: the refused dial's error with the note),
   `retry_keeps_authorization_scoping`,
-  `retry_past_the_deadline_dials_nothing`, `only_early_input_is_retried`
+  `retry_past_the_deadline_dials_nothing` (the first attempt's error has
+  no note), `only_early_input_is_retried`
   (refused, TLS and revoked dials, statuses, the second `401`, a refused
   redirect, a head that does not parse, a short body and a digest
   mismatch keep their error and their dials; a failed first dial has no
-  note) and
+  note; each of the responses on a second attempt gives the first
+  attempt's error, with the note only after the head that does not
+  parse) and
   `early_input_on_every_request_doubles_the_dials` (the 13 and 26 of D4).
 - `provenance_v02_on_ghcr` is unchanged; the live job is not the
   regression check.
