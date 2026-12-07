@@ -130,7 +130,9 @@ Every remaining error may come after the request was written: a status, a
 response head that does not parse (the other `Malformed` errors of
 `boneli-http`), the end of the stream inside a response, a timeout, an
 I/O error of a write or read. Repeating those would repeat a request the
-server may have seen, and would hide real faults. A failed dial (refused,
+server may have seen, and would hide real faults. (The caller's own
+`InvalidInput` comes before the write too, but a repeat would return it
+again.) A failed dial (refused,
 TLS, revoked)
 never reaches `request` and is not repeated either: a revoked or
 unverifiable certificate must fail closed at once.

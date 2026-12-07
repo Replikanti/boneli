@@ -2279,6 +2279,13 @@ fn only_early_input_is_retried() {
             true,
         ),
         (
+            "the end of the stream instead of a response",
+            Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::Raw(Vec::new()))),
+            "unexpected end of stream",
+            to_cdn,
+            true,
+        ),
+        (
             "a short body",
             Box::new(move |s: &Seen| (s.host == CDN).then(|| Reply::http(200, &[], &short))),
             "ended 1 bytes before",

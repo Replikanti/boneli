@@ -57,7 +57,9 @@ impl Error {
     /// An I/O error of the same check (a reset, say) is returned before
     /// the write too, but as `Error::Io` it cannot be told from one after
     /// the write, so it is not this. Every other error, the other
-    /// `Malformed` ones included, may come after the request was written.
+    /// `Malformed` ones included, may come after the request was written,
+    /// except the caller's own `InvalidInput`, which a repeat would only
+    /// return again.
     pub fn is_early_input(&self) -> bool {
         matches!(self, Error::Malformed(detail) if *detail == EARLY_INPUT)
     }
