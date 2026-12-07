@@ -2415,16 +2415,16 @@
    "title": "boneli-sandbox-linux: host preflight requires Yama ptrace_scope of at least 1",
    "epic": null,
    "order": 94,
-   "state": "pr-review",
-   "owner": "2876aa8a",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 215,
    "note": "PR #215 open",
-   "updated_at": "2026-12-04T00:11:18+00:00",
+   "updated_at": "2026-12-07T17:56:12+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2439,7 +2439,7 @@
    "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
    "epic": null,
    "order": 95,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2448,7 +2448,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-04T01:12:37+00:00",
+   "updated_at": "2026-12-07T17:56:16+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2562,22 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:06:26+00:00",
-   "issue": 12,
-   "from": "plan-review",
-   "to": "plan-review",
-   "by": "dispatch",
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
-  },
-  {
-   "at": "2026-12-03T20:08:13+00:00",
-   "issue": 207,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "0257e2ff",
-   "note": "Scout NO-GO: builds on the registered-dump loader and ADR-056 of #182, which exist only on PR #201 (open, not on main). Issue body has no Depends-on line; scout sizes it medium, not small."
-  },
   {
    "at": "2026-12-03T20:24:54+00:00",
    "issue": 182,
@@ -2961,6 +2945,22 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-07T17:56:12+00:00",
+   "issue": 209,
+   "from": "pr-review",
+   "to": "done",
+   "by": "2876aa8a",
+   "note": null
+  },
+  {
+   "at": "2026-12-07T17:56:16+00:00",
+   "issue": 216,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -2987,7 +2987,6 @@
   204,
   205,
   208,
-  209,
   210,
   216,
   217,
@@ -2996,7 +2995,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T17:40:46+00:00",
+ "updated_at": "2026-12-07T17:56:16+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
