@@ -32,8 +32,8 @@ use boneli_sandbox_linux::LinuxSandbox;
 use boneli_sandbox_linux::tree::{MAX_SEAL_NODES, SEAL_METADATA_BUDGET};
 
 use super::{
-    Egress, Held, exec, image_store, linux_sandbox, operator, parts, psql, pull_images, run,
-    shim_copy, single, timed,
+    EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, image_store, linux_sandbox, named_binary,
+    operator, parts, psql, pull_images, run, shim_copy, single, timed,
 };
 use crate::{Scratch, parent, platform};
 
@@ -587,7 +587,12 @@ pub(super) fn cal_diy() {
     // Prepare: Yarn's install and Prisma's engines through the egress,
     // then the seal of every `node_modules` the install made.
     let allow = pods.egress(&config).expect("the egress allowlist");
-    let egress = Egress::start(&scratch, &allow);
+    let egress = Egress::start(
+        &named_binary(EGRESS_VAR, EGRESS_BUILD),
+        &scratch,
+        "replica",
+        &allow,
+    );
     let prepared = timed("prepare (install through the egress, seal)", || {
         pods.prepare(&config, &workspace, Some(egress.broker()))
     })
