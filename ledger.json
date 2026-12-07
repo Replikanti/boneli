@@ -2439,7 +2439,7 @@
    "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
    "epic": null,
    "order": 95,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "6ed11ffc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2448,7 +2448,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-07T21:58:47+00:00",
+   "updated_at": "2026-12-07T22:42:23+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2562,14 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T21:38:20+00:00",
-   "issue": 208,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-03T21:38:47+00:00",
    "issue": 198,
@@ -2961,6 +2953,14 @@
    "to": "plan-review",
    "by": "6ed11ffc",
    "note": null
+  },
+  {
+   "at": "2026-12-07T22:42:23+00:00",
+   "issue": 216,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "6ed11ffc",
+   "note": null
   }
  ],
  "open": [
@@ -2993,7 +2993,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T21:58:47+00:00",
+ "updated_at": "2026-12-07T22:42:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
