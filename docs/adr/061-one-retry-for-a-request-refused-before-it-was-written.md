@@ -89,7 +89,8 @@ and `Authorization` values. If it fails, its error is returned as
 second attempt and that the first connection showed input or ended before
 the request. The note is there because a second attempt can fail in
 another way before it has a response (a refused dial, the deadline, a
-failed read): without it the log would show only that cause, and the
+failed write of the request or read of the response head): without it
+the log would show only that cause, and the
 count the Consequences rely on would miss the refusal. Once the second
 attempt has a response, the repeat has done its work, and what the
 response leads to (a status, a digest mismatch) is reported as on a first

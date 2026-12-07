@@ -2155,6 +2155,8 @@ fn retry_past_the_deadline_dials_nothing() {
     let elapsed = start.elapsed();
     assert!(detail.contains(EARLY), "{detail}");
     assert!(detail.contains(&format!("{API}:443")), "{detail}");
+    // It was a first attempt: early input alone does not make the note.
+    assert!(!detail.contains(SECOND), "{detail}");
     assert_eq!(dial.dials(), [API]);
     assert!(fake.seen().is_empty());
     assert!(elapsed < late + io, "{elapsed:?}");
@@ -2163,7 +2165,10 @@ fn retry_past_the_deadline_dials_nothing() {
 
 /// Every other failure keeps its error and adds no dial: a failed dial
 /// (refused, TLS, revoked), any status, a refused redirect, a response
-/// head that does not parse, a short body and a digest mismatch.
+/// head that does not parse, a short body and a digest mismatch. And when
+/// such a response comes on a second attempt, its error is the first
+/// attempt's, letter for letter: the note is added only where the second
+/// attempt ended without a response (the head that does not parse).
 #[test]
 fn only_early_input_is_retried() {
     fn refused() -> std::io::Error {
@@ -2217,24 +2222,29 @@ fn only_early_input_is_retried() {
     type Answer = Box<dyn Fn(&Seen) -> Option<Reply> + Send + Sync>;
     let to_cdn = [API, AUTH, API, CDN].as_slice();
     let api_only = [API, AUTH, API].as_slice();
-    let cases: Vec<(&str, Answer, &str, &[&str])> = vec![
+    // The last field: whether a second attempt that fails this way ended
+    // without a response, so that its error has the note.
+    let cases: Vec<(&str, Answer, &str, &[&str], bool)> = vec![
         (
             "404",
             Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(404))),
             "answered 404",
             to_cdn,
+            false,
         ),
         (
             "429",
             Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(429))),
             "answered 429",
             to_cdn,
+            false,
         ),
         (
             "500",
             Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::status(500))),
             "answered 500",
             to_cdn,
+            false,
         ),
         (
             "401 after the re-authentication",
@@ -2249,6 +2259,7 @@ fn only_early_input_is_retried() {
             }),
             "refused a fresh token",
             api_only,
+            false,
         ),
         (
             "redirect off the allowlist",
@@ -2258,36 +2269,72 @@ fn only_early_input_is_retried() {
             }),
             "not on the allowlist",
             api_only,
+            false,
         ),
         (
             "a head that does not parse",
             Box::new(|s: &Seen| (s.host == CDN).then(|| Reply::Raw(b"NOT HTTP\r\n\r\n".to_vec()))),
             "malformed message",
             to_cdn,
+            true,
         ),
         (
             "a short body",
             Box::new(move |s: &Seen| (s.host == CDN).then(|| Reply::http(200, &[], &short))),
             "ended 1 bytes before",
             to_cdn,
+            false,
         ),
         (
             "a digest mismatch",
             Box::new(move |s: &Seen| (s.host == CDN).then(|| Reply::http(200, &[], &tampered))),
             "does not match its digest",
             to_cdn,
+            false,
         ),
     ];
-    for (what, answer, reason, dialed) in cases {
+    for (what, answer, reason, dialed, noted) in cases {
+        let answer = std::sync::Arc::new(answer);
         let tmp = TempDir::new("early-answer");
-        let (fake, d) = blob_hub(LAYER, answer);
+        let first = answer.clone();
+        let (fake, d) = blob_hub(LAYER, move |s: &Seen| first(s));
         let dial = Scripted::new(&fake, |_, _| Act::Pass);
         let dest = blobs(&tmp, &d);
         let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), what);
         assert!(detail.contains(reason), "{what}: {detail}");
         assert!(!detail.contains(EARLY), "{what}: {detail}");
+        assert!(!detail.contains(SECOND), "{what}: {detail}");
         assert_eq!(dial.dials(), dialed, "{what}");
         assert_eq!(dial.dials().len(), fake.seen().len(), "{what}");
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+
+        // The same answer on a second attempt: the first connection of
+        // the request that gets it shows input, so the answer comes on the
+        // repeat. One more dial to that host, the same requests.
+        let what = format!("{what} on a second attempt");
+        let host = *dialed.last().expect("dials");
+        let nth = dialed.iter().filter(|h| **h == host).count() - 1;
+        let tmp = TempDir::new("early-answer-second");
+        let (fake, d) = blob_hub(LAYER, move |s: &Seen| answer(s));
+        let dial = Scripted::new(&fake, move |h, before| {
+            if h == host && before == nth {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        let second = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), &what);
+        let expected = if noted {
+            format!("{detail} {SECOND}")
+        } else {
+            detail.clone()
+        };
+        assert_eq!(second, expected, "{what}");
+        let mut dials = dialed.to_vec();
+        dials.push(host);
+        assert_eq!(dial.dials(), dials, "{what}");
+        assert_eq!(fake.seen().len(), dialed.len(), "{what}");
         assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
     }
 }

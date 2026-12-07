@@ -1183,9 +1183,10 @@ impl<'a> Client<'a> {
     /// When `boneli-http` refuses the request before writing it, because
     /// the new connection showed input or its end ([`retry_allowed`]), the
     /// same request is made once more on another new connection, under the
-    /// same deadline (ADR-061). Every other error ends the request. The
-    /// error of a second attempt ends with [`SECOND_ATTEMPT`], whatever it
-    /// failed with.
+    /// same deadline (ADR-061). Every other error ends the request. A
+    /// second attempt that ends without a response has [`SECOND_ATTEMPT`]
+    /// at the end of its error; once it has a response, what `read`
+    /// returns is returned as on a first attempt.
     fn send<T>(
         &self,
         url: &Url,
@@ -1260,9 +1261,10 @@ impl<'a> Client<'a> {
 /// one more (ADR-061).
 const MAX_ATTEMPTS: usize = 2;
 
-/// What the error of a second attempt ends with (ADR-061, D1), so that a
-/// log shows the first connection was refused whatever the second attempt
-/// failed with.
+/// What the error of a second attempt ends with when that attempt ends
+/// without a response (ADR-061, D1), so that a log shows the first
+/// connection was refused also when the second attempt failed in another
+/// way. An error that `read` returns for a response does not have it.
 const SECOND_ATTEMPT: &str =
     " (second attempt; the first connection showed input or ended before the request)";
 
