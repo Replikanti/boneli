@@ -1,5 +1,5 @@
 //! The preflight over fixture trees (ADR-042, D9): every rule of the
-//! module, group, binfmt and nsdelegate checks, and the overrides.
+//! module, group, binfmt, nsdelegate and Yama checks, and the overrides.
 
 use super::*;
 use std::cell::RefCell;
@@ -45,10 +45,14 @@ fn lacking() -> Result<(), Vec<Missing>> {
     Err(vec![Missing::Cgroup2Missing])
 }
 
+/// Yama's scope in the fixture's procfs.
+const YAMA: &str = "proc/sys/kernel/yama/ptrace_scope";
+
 /// A host tree: a procfs with a runner of uid and gid 1000 and no other
 /// group, cgroup2 with nsdelegate, modules not disabled, a module tree of
-/// [`RELEASE`] that names [`WANTED`], an empty binfmt_misc, and two empty
-/// kmod directories (`etc`, `usr`) with a missing one between them.
+/// [`RELEASE`] that names [`WANTED`], an empty binfmt_misc, Yama's scope at
+/// 1, and two empty kmod directories (`etc`, `usr`) with a missing one
+/// between them.
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -92,6 +96,7 @@ impl Fixture {
         );
         f.write("proc/sys/fs/binfmt_misc/status", "enabled\n");
         f.write("proc/sys/fs/binfmt_misc/register", "");
+        f.write(YAMA, "1\n");
         fs::create_dir_all(f.path("etc")).expect("mkdir etc");
         fs::create_dir_all(f.path("usr")).expect("mkdir usr");
         f
@@ -502,6 +507,166 @@ fn preflight_binfmt() {
     assert_eq!(binfmt(&proc), Ok(()));
 }
 
+/// The text of the gap the Yama check found.
+fn yama_why(found: Result<(), HostGap>) -> String {
+    match found {
+        Err(HostGap::YamaPtraceScope { why }) => why,
+        other => panic!("not a Yama gap: {other:?}"),
+    }
+}
+
+/// Yama's scope (ADR-060, D1 and D2): of the kernel's four values 1, 2 and
+/// 3 pass, also without a newline, and 0 refuses; no Yama refuses with its
+/// own text (measured to be scope 0), and so does a path that cannot be
+/// read. The check is one of `check`'s, on `Sources::proc`.
+#[test]
+fn preflight_yama_scope() {
+    let f = Fixture::new("yama");
+    f.cover_all();
+    let proc = f.path("proc");
+    for fine in ["1\n", "2\n", "3\n", "1"] {
+        f.write(YAMA, fine);
+        assert_eq!(ptrace_scope(&proc), Ok(()), "{fine:?}");
+        assert_eq!(
+            check(&f.sources(), HostOverrides::default()),
+            Ok(vec![]),
+            "{fine:?}"
+        );
+    }
+    f.write(YAMA, "0\n");
+    assert_eq!(
+        yama_why(ptrace_scope(&proc)),
+        "kernel.yama.ptrace_scope is 0"
+    );
+    let refused = check(&f.sources(), HostOverrides::default()).expect_err("refused");
+    let ids: Vec<&str> = refused.iter().map(HostGap::id).collect();
+    assert_eq!(ids, ["yama-ptrace-scope"]);
+    let text = render(&refused);
+    assert!(
+        text.contains("kernel.yama.ptrace_scope is 0")
+            && text.contains("sysctl -w kernel.yama.ptrace_scope=1")
+            && text.contains("/etc/sysctl.d")
+            && text.contains("lsm=")
+            && text.contains("HostOverrides::allow_yama_ptrace_scope"),
+        "{text}"
+    );
+    assert_eq!(
+        refused[0].override_name(),
+        Some("HostOverrides::allow_yama_ptrace_scope")
+    );
+
+    // No Yama: no directory of its own in the procfs.
+    fs::remove_dir_all(f.path("proc/sys/kernel/yama")).expect("rm");
+    let why = yama_why(ptrace_scope(&proc));
+    assert!(
+        why.contains("does not exist")
+            && why.contains("not built into this kernel or not enabled")
+            && why.contains("lsm="),
+        "{why}"
+    );
+    assert_eq!(
+        check(&f.sources(), HostOverrides::default()).expect_err("refused")[0].id(),
+        "yama-ptrace-scope"
+    );
+    // A directory at the path refuses as unreadable, also as root.
+    fs::create_dir_all(f.path(YAMA)).expect("mkdir");
+    let why = yama_why(ptrace_scope(&proc));
+    assert!(why.contains("cannot be read"), "{why}");
+    fs::remove_dir(f.path(YAMA)).expect("rmdir");
+    // A file the runner may not read refuses.
+    if !running_as_root() {
+        f.write(YAMA, "1\n");
+        fs::set_permissions(f.path(YAMA), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let why = yama_why(ptrace_scope(&proc));
+        assert!(why.contains("cannot be read"), "{why}");
+    }
+}
+
+/// Anything but the four strings the kernel prints cannot be told and
+/// refuses, its value escaped in the text: the check neither trims nor
+/// parses (ADR-060, D2). Bytes that are not UTF-8 cannot be read.
+#[test]
+fn preflight_yama_scope_malformed() {
+    let f = Fixture::new("yama-odd");
+    let proc = f.path("proc");
+    for odd in [
+        "",
+        "\n",
+        "4\n",
+        "-1\n",
+        "+1\n",
+        "01\n",
+        " 1\n",
+        "1 \n",
+        "1\t\n",
+        "1\r\n",
+        "1\n\n",
+        "0x1\n",
+        "\u{ff11}\n",
+        "\u{661}\n",
+        "1\u{200b}\n",
+    ] {
+        f.write(YAMA, odd);
+        let why = yama_why(ptrace_scope(&proc));
+        let value = odd.strip_suffix('\n').unwrap_or(odd);
+        assert!(
+            why.contains("cannot be told") && why.contains(&format!("reads {value:?},")),
+            "{odd:?}: {why}"
+        );
+    }
+    // The zero-width space shows as an escape, not as nothing.
+    f.write(YAMA, "1\u{200b}\n");
+    let why = yama_why(ptrace_scope(&proc));
+    assert!(why.contains("\"1\\u{200b}\""), "{why}");
+    fs::write(f.path(YAMA), b"\xff\n").expect("write");
+    let why = yama_why(ptrace_scope(&proc));
+    assert!(why.contains("cannot be read"), "{why}");
+}
+
+/// The Yama override lets this gap through and nothing else, reports it
+/// once with its name, and reports nothing where it is not needed; no
+/// other override lets the gap through.
+#[test]
+fn preflight_yama_override_is_reported() {
+    let f = Fixture::new("yama-override");
+    f.cover_all();
+    f.write(YAMA, "0\n");
+    let over = HostOverrides {
+        allow_yama_ptrace_scope: true,
+        ..HostOverrides::default()
+    };
+    let overridden = check(&f.sources(), over).expect("overridden");
+    assert_eq!(overridden.len(), 1, "{overridden:?}");
+    let Overridden::Host(gap) = &overridden[0] else {
+        panic!("not a preflight gap: {}", overridden[0]);
+    };
+    assert_eq!(gap.id(), "yama-ptrace-scope");
+    assert_eq!(
+        gap.override_name(),
+        Some("HostOverrides::allow_yama_ptrace_scope")
+    );
+    let said = overridden[0].to_string();
+    assert!(
+        said.starts_with("allow_yama_ptrace_scope: kernel.yama.ptrace_scope is 0"),
+        "{said}"
+    );
+    // Every other override, not this one: still refused.
+    let others = HostOverrides {
+        allow_runner_swap: true,
+        allow_module_autoload: true,
+        allow_supplementary_groups: true,
+        allow_binfmt_interpreters: true,
+        allow_ext4_fast_commit: true,
+        allow_yama_ptrace_scope: false,
+    };
+    let refused = check(&f.sources(), others).expect_err("refused");
+    let ids: Vec<&str> = refused.iter().map(HostGap::id).collect();
+    assert_eq!(ids, ["yama-ptrace-scope"]);
+    // Not needed: not reported.
+    f.write(YAMA, "1\n");
+    assert_eq!(check(&f.sources(), over), Ok(vec![]));
+}
+
 #[test]
 fn preflight_nsdelegate_and_features_have_no_override() {
     let f = Fixture::new("nsdelegate");
@@ -512,6 +677,7 @@ fn preflight_nsdelegate_and_features_have_no_override() {
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
         allow_ext4_fast_commit: true,
+        allow_yama_ptrace_scope: true,
     };
     assert_eq!(check(&f.sources(), HostOverrides::default()), Ok(vec![]));
     // A remount without nsdelegate, while the runner lives.
@@ -557,6 +723,7 @@ fn preflight_overrides_are_reported() {
         "proc/sys/fs/binfmt_misc/qemu-x",
         &format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
     );
+    f.write(YAMA, "0\n");
     let refused = check(&f.sources(), HostOverrides::default()).expect_err("refused");
     let ids: Vec<&str> = refused.iter().map(HostGap::id).collect();
     assert_eq!(
@@ -564,7 +731,8 @@ fn preflight_overrides_are_reported() {
         [
             "module-autoload",
             "supplementary-groups",
-            "binfmt-interpreter"
+            "binfmt-interpreter",
+            "yama-ptrace-scope"
         ]
     );
     // Each override lets its own check through, and only that one.
@@ -579,35 +747,66 @@ fn preflight_overrides_are_reported() {
         allow_module_autoload: true,
         ..HostOverrides::default()
     };
-    assert_eq!(one(modules), ["supplementary-groups", "binfmt-interpreter"]);
+    assert_eq!(
+        one(modules),
+        [
+            "supplementary-groups",
+            "binfmt-interpreter",
+            "yama-ptrace-scope"
+        ]
+    );
     let groups = HostOverrides {
         allow_supplementary_groups: true,
         ..HostOverrides::default()
     };
-    assert_eq!(one(groups), ["module-autoload", "binfmt-interpreter"]);
+    assert_eq!(
+        one(groups),
+        ["module-autoload", "binfmt-interpreter", "yama-ptrace-scope"]
+    );
     let binfmt = HostOverrides {
         allow_binfmt_interpreters: true,
         ..HostOverrides::default()
     };
-    assert_eq!(one(binfmt), ["module-autoload", "supplementary-groups"]);
+    assert_eq!(
+        one(binfmt),
+        [
+            "module-autoload",
+            "supplementary-groups",
+            "yama-ptrace-scope"
+        ]
+    );
+    let yama = HostOverrides {
+        allow_yama_ptrace_scope: true,
+        ..HostOverrides::default()
+    };
+    assert_eq!(
+        one(yama),
+        [
+            "module-autoload",
+            "supplementary-groups",
+            "binfmt-interpreter"
+        ]
+    );
     let swap = HostOverrides {
         allow_runner_swap: true,
         ..HostOverrides::default()
     };
-    assert_eq!(one(swap).len(), 3);
-    // All three: run, and say what was let through.
+    assert_eq!(one(swap).len(), 4);
+    // All four: run, and say what was let through.
     let every = HostOverrides {
         allow_module_autoload: true,
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
+        allow_yama_ptrace_scope: true,
         ..HostOverrides::default()
     };
     let overridden = check(&f.sources(), every).expect("overridden");
-    assert_eq!(overridden.len(), 3);
+    assert_eq!(overridden.len(), 4);
     for (o, name) in overridden.iter().zip([
         "allow_module_autoload",
         "allow_supplementary_groups",
         "allow_binfmt_interpreters",
+        "allow_yama_ptrace_scope",
     ]) {
         assert!(o.to_string().starts_with(name), "{o}");
     }
@@ -615,6 +814,7 @@ fn preflight_overrides_are_reported() {
     f.cover_all();
     f.status(1000, 1000, "");
     fs::remove_file(f.path("proc/sys/fs/binfmt_misc/qemu-x")).expect("rm");
+    f.write(YAMA, "1\n");
     assert_eq!(check(&f.sources(), every), Ok(vec![]));
 }
 
@@ -1256,6 +1456,7 @@ fn fast_commit_override_is_reported() {
         allow_supplementary_groups: true,
         allow_binfmt_interpreters: true,
         allow_ext4_fast_commit: false,
+        allow_yama_ptrace_scope: true,
     };
     ext4_gap_text(f.root_check(others, FAST_COMMIT_PROBES));
     // Not needed: not reported.

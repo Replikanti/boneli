@@ -1,8 +1,9 @@
 //! Getting a seed file into the database container (ADR-048, D3): the
-//! `Sandbox` port gives an exec no input (its stdin is an ended pipe) and
-//! only the first container has the workspace (ADR-042, D2 and D4), so the
-//! adapter reads the file on the host with `copy_out` and writes it into
-//! the container's `/tmp` as base64 chunks, one exec argument each.
+//! `Sandbox` port gives an exec no input (its stdin is the container's
+//! `/dev/null`, ADR-060) and only the first container has the workspace
+//! (ADR-042, D2 and D4), so the adapter reads the file on the host with
+//! `copy_out` and writes it into the container's `/tmp` as base64 chunks,
+//! one exec argument each.
 //!
 //! A registered dump (ADR-056, D2) takes the same way: the adapter reads it
 //! from the runner's host file one chunk at a time instead of from

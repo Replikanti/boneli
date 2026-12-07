@@ -754,7 +754,7 @@ impl Pod {
             Ok(found) => found,
             Err(e) => return Ran::new(Err(at(e))),
         };
-        let pipes = || io::Result::Ok((ended()?, io::pipe()?, io::pipe()?));
+        let pipes = || io::Result::Ok((container.input()?, io::pipe()?, io::pipe()?));
         let (stdin, (out, out_child), (err, err_child)) = match pipes() {
             Ok(pipes) => pipes,
             Err(e) => return Ran::new(Err(at(e.to_string()))),
@@ -837,7 +837,7 @@ impl Pod {
                 };
                 let stdio = || {
                     io::Result::Ok(Stdio {
-                        stdin: ended()?,
+                        stdin: container.input()?,
                         stdout: container.null()?,
                         stderr: container.null()?,
                     })
@@ -934,20 +934,29 @@ impl Pod {
     }
 }
 
-/// A standard input at its end: the read end of a pipe nothing writes to.
-fn ended() -> io::Result<OwnedFd> {
-    let (read, _) = io::pipe()?;
-    Ok(read.into())
-}
-
 impl Container {
     /// The container's `/dev/null`, opened on the container's own mount of
     /// it, which is read-only: a device opens for writing all the same, and
     /// nothing else of it can be changed (ADR-045, D7). Opened anew for
     /// every descriptor, so that two services share nothing of it.
     fn null(&self) -> io::Result<OwnedFd> {
-        let path = format!("/proc/self/fd/{}/null", self.dev.as_raw_fd());
-        Ok(File::options().write(true).open(path)?.into())
+        Ok(File::options().write(true).open(self.null_path())?.into())
+    }
+
+    /// The standard input of every exec and every service: the container's
+    /// `/dev/null` as [`Container::null`] opens it, read-only, so a program
+    /// reads end of input and gets EBADF for a write. Not a pipe: a
+    /// descendant reopens its ancestor's `/proc/<pid>/fd/0` at every Yama
+    /// scope and, through an ended pipe, filled it after the reader had
+    /// seen its end; through the null device the write vanishes (ADR-060,
+    /// D5; measured). Not the host's `/dev/null` (ADR-045, D7).
+    fn input(&self) -> io::Result<OwnedFd> {
+        Ok(File::open(self.null_path())?.into())
+    }
+
+    /// The container's `/dev/null`, through its `/dev` descriptor.
+    fn null_path(&self) -> String {
+        format!("/proc/self/fd/{}/null", self.dev.as_raw_fd())
     }
 }
 

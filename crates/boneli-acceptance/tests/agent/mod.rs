@@ -509,6 +509,7 @@ impl Rig {
                 allow_supplementary_groups: true,
                 allow_binfmt_interpreters: true,
                 allow_ext4_fast_commit: false,
+                allow_yama_ptrace_scope: true,
             },
             shim: Some(shim),
         })
@@ -1564,6 +1565,7 @@ fn prepare_cost_child(parent_path: &Path) {
             allow_supplementary_groups: true,
             allow_binfmt_interpreters: true,
             allow_ext4_fast_commit: false,
+            allow_yama_ptrace_scope: true,
         },
         shim: None,
     })
