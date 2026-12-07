@@ -359,7 +359,14 @@ into the attribute, and XML reads it as a space; such a name in the report
 is not the name vitest matches `-t` against, and D4 refuses a line break
 in a selected name anyway, so a test whose name has one cannot be run as
 a single test (not green, never a pass; 28 of Cal.diy's 4,178 unit cases,
-D10).
+D10). The ` > ` join is not unique either: a title can hold ` > ` itself
+(Cal.diy's `returns null for hours > 14`), and the report cannot tell it
+from a describe block. A command that turns every ` > ` of the pattern
+into a space selects nothing for such a title, and vitest then exits 0
+with every case `<skipped/>`, which D7 reads as not green: a test that
+passes in the baseline would never be green alone (review run 1 of part
+4, measured with vitest 4.1.8). Cal.diy's command turns it into
+`(?: | > )` instead, which matches either reading (D10).
 
 Node's built-in reporter was checked in part 3, in a pod of the pinned
 `node:22` image (Node 22.23.5) running the fixture's baseline (D9): every
@@ -493,7 +500,7 @@ measured a value the plan had estimated, the row says so.
 
 | Bound (inclusive) | Value | Label | Derivation |
 | --- | --- | --- | --- |
-| Configuration size | 262,144 B | chosen | The test fixture, a complete two-container configuration, is 2,318 B (measured); Cal.diy's is 12,315 B (measured, D10; ≈ 6 KB estimated), so 256 KiB is ≈ 21 × that: room for the longest exclusion lists (D5: 16 suites × 2 architectures × at most 60 arguments = 1,920, ≈ 190 KB at ≈ 100 B a glob) while a hostile file stays small to parse. The first draft sized it for the largest legal quarantine list (2,000 entries of ≈ 100 B), which this replaces. |
+| Configuration size | 262,144 B | chosen | The test fixture, a complete two-container configuration, is 2,318 B (measured); Cal.diy's is 12,564 B (measured, D10; ≈ 6 KB estimated), so 256 KiB is ≈ 21 × that: room for the longest exclusion lists (D5: 16 suites × 2 architectures × at most 60 arguments = 1,920, ≈ 190 KB at ≈ 100 B a glob) while a hostile file stays small to parse. The first draft sized it for the largest legal quarantine list (2,000 entries of ≈ 100 B), which this replaces. |
 | TOML depth | 5 | derived | root (1) → `tests` (2) → `suite` array (3) → a suite (4) → its `environment` or an argument array (5); the deepest place the format has. |
 | Containers | 1-8 | chosen | 1.6 × the largest need read, Documenso's 5; every container costs `tmp_bytes + shm_bytes` of pod memory (ADR-042), so the memory rule bounds it again. |
 | Services | 0-8 | chosen | at most one service per container in every repository read; the same 8. |
@@ -716,10 +723,16 @@ in a run in a pod on the dev host, 2026-12-04):
   the pod's CPUs rather than the host's, and `--no-cache`, because the
   cache lives in the sealed `node_modules`.
 - **Single test**: vitest's `-t` matches the describe blocks and the name
-  joined by spaces, its report joins them by ` > `, so the configured
-  command is a `/bin/sh -c` script that turns each ` > ` of the pattern
-  into a space before it runs vitest; `{test_file}` and
-  `{test_name_pattern}` stay whole arguments (D4).
+  joined by spaces, its report joins them by ` > `, and a title can hold
+  ` > ` itself (D6), so the configured command is a `/bin/sh -c` script
+  that turns each ` > ` of the pattern into `(?: | > )` before it runs
+  vitest; `{test_file}` and `{test_name_pattern}` stay whole arguments
+  (D4). A pattern that so matches a second case of the file runs it, and
+  a selected run with a neighbour that ran is `Selection` (D7), so the
+  wider pattern fails closed. `replica::cal_diy` runs four single tests:
+  the most nested unit case, an integration case, the longest name and
+  `returns null for hours > 14`; the run of the commit that made the
+  change is named in #13's pull request.
 
 **Exclusions** (D5): none, on either leg. Two files looked like
 candidates and are not excluded, because the runs showed they can pass:
@@ -734,9 +747,16 @@ candidates and are not excluded, because the runs showed they can pass:
   attempt 2 at 4.29 (2026-12-07): 2 failures in 3 full runs, a
   wall-clock flake under load, not a test that cannot pass on arm64. The unit suite sets
   `CI=true`, as Cal.diy's own CI has it on the same runner class
-  (`ubuntu-latest`, where GitHub Actions sets it): the ratio is not
-  asserted, and Cal.diy's booking tests take its CI timeout of 5 s
-  instead of 20 s. On the dev host's slower pod (3 CPUs, the unit suite
+  (`ubuntu-latest`, where GitHub Actions sets it). At the pinned commit
+  `CI` changes four things, on both legs, not only arm64: the speedup
+  ratio of `CalendarService.test.ts` (line 317, the only assertion that
+  reads `CI`) is not asserted; 15 files of the unit suite take Cal.diy's
+  CI timeout of 5 s instead of 20 s (16 in the repository, the sixteenth
+  in the integration suite, which does not set `CI`); and vitest's own
+  defaults turn stricter, `allowOnly` off (a stray `.only` fails) and
+  snapshot update `none` (a missing snapshot fails instead of being
+  written). `vitest.config.mts` does not read `CI`, and the single tests
+  run under the same suite variables. On the dev host's slower pod (3 CPUs, the unit suite
   in 573-655 s against 106-243 s on a runner) some of those cases took
   5.3-5.6 s, so such a host fails them; the runners are the reference.
 - `bookings/.../reschedule.test.ts` (18 cases) failed on the dev host in
@@ -767,10 +787,16 @@ of this PR, the configuration as shipped but for `min_passed` (then
 | Delegated cgroup `memory.peak` | 13.65 GB | 13.35-13.50 GB |
 | Data copy per run | 0.2 s | 0.2 s |
 
-The earlier runs (47301699759, 47305022663 attempts 1-2, 47881533000
-attempts 1-2; 2026-12-04 to 2026-12-07) printed the same seal and egress
+The same counts came from run 47918322009 attempts 1-3 on `63f7b94`
+(the shipped configuration then) and run 47924565681 on `1d17328` (that
+commit with main merged in), both legs green, 2026-12-07. The single
+command's ` > ` change and the fourth single test came after them; they
+change no count above. The earlier runs
+(47301699759, 47305022663 attempts 1-2, 47881533000 attempts 1-2;
+2026-12-04 to 2026-12-07) printed the same seal and egress
 counts on their leg; their case counts differ by their exclusions only.
-Every command's limit is at least 3.7 times its slowest measured run and
+Every command's limit is at least 3.6 times its slowest measured run (the unit
+baseline's 2,400 s against 655 s on the dev host) and
 6.6 times its largest output, on the runners and on the dev host.
 
 The vitest layout and the single rule are in D6 and D7. A name with a
@@ -778,11 +804,11 @@ line break (28 of the 4,178 unit cases of a dev-host report) cannot be
 selected; the test runs one and checks that it is not green.
 
 **Limits** in the configuration, from these numbers: prepare pod 12 GiB of
-memory (1.4 × the pod's peak), 6 GiB workspace (1.8 × the 3.28 GB sealed),
+memory (1.4 × the pod's peak), 6 GiB workspace (1.97 × the 3.28 GB sealed),
 1,000,000 workspace inodes (3.3 × the sealed nodes) and 5 GiB of `/tmp`
 for Yarn's cache (the format requires the pod's memory to hold its memory
-file systems); run pods 8 GiB of memory (3.3 × the unit pod's
-peak). The command limits stay as configured (above). `min_passed` is 99 % of the
+file systems); run pods 8 GiB of memory (3.6-4.0 × the unit pod's
+2.15-2.41 GB peak). The command limits stay as configured (above). `min_passed` is 99 % of the
 passed count, the same on both legs (62, 114 and 4,146), rounded down:
 61, 112 and 4,104.
 
@@ -810,7 +836,8 @@ passed count, the same on both legs (62, 114 and 4,146), rounded down:
 - **Negative:** Node's report layout names no file, so a Node single test
   whose file holds a glob character is `Selection` (D6). vitest's names
   the file; a vitest test whose name holds a line break cannot be run as
-  a single test (D6).
+  a single test, and a configuration whose command maps ` > ` to a space
+  cannot run one whose title holds ` > ` (D6).
 - **Negative:** the bounds marked estimated or chosen may be wrong for a
   repository nobody read yet; each refusal names the key and the bound.
 - **Negative:** no failure is tolerated, so a flaky test fails the

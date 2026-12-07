@@ -21,8 +21,9 @@ name: replica-acceptance
 # drift outside this repository (a registry that drops a version, a
 # Prisma engine URL, a runner image whose kernel or memory changes) and
 # must show up within the week. `pull_request` runs it for the paths that
-# change what it runs: the shipped configurations, the adapter crate, and
-# this file (GitHub dispatches `workflow_dispatch` only for workflows
+# change what it runs: the shipped configurations, the adapter crate, the
+# test itself (`tests/replica/` and the target's entry file
+# `tests/sandbox.rs`, which pins the image digests) and this file (GitHub dispatches `workflow_dispatch` only for workflows
 # already on the default branch, so the PR that adds or edits this file
 # runs it before merge).
 #
@@ -45,6 +46,8 @@ on:
       - .github/workflows/replica-acceptance.yml
       - replicas/**
       - crates/boneli-replica-toml/**
+      - crates/boneli-acceptance/tests/replica/**
+      - crates/boneli-acceptance/tests/sandbox.rs
 
 concurrency:
   group: replica-acceptance-${{ github.ref }}
@@ -57,7 +60,7 @@ jobs:
   cal-diy:
     name: cal-diy (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # About 3 times the slowest measured leg (ADR-058, D8).
+    # About 10 times the slowest measured job, 11 min 37 s (ADR-058, D10).
     timeout-minutes: 120
     strategy:
       fail-fast: false

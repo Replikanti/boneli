@@ -200,13 +200,16 @@ failure_exit = 1
 # 4,146; ADR-058, D10), rounded down; a suite that loses more than 1 %
 # of its passes is not green.
 # A single test: vitest's `-t` matches the describe blocks and the name
-# joined by spaces, while its report joins them by ` > `, so the command
-# turns each ` > ` of the pattern into a space.
+# joined by spaces, while its report joins them by ` > `, and a title can
+# hold ` > ` itself (`returns null for hours > 14`), so the command turns
+# each ` > ` of the pattern into `(?: | > )`, which matches either. A
+# pattern that so matches a second case runs it, and the run is refused
+# as `Selection` (ADR-058, D7).
 [[tests.suite]]
 name = "timezone"
 suffixes = [".timezone.test.ts"]
 baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
-single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 600000
 output_bytes = 8388608
 min_passed = 61
@@ -216,7 +219,7 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 name = "integration"
 suffixes = [".integration-test.ts"]
 baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
-single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 1200000
 output_bytes = 8388608
 min_passed = 112
@@ -226,7 +229,7 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 name = "unit"
 suffixes = [".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".test.js", ".spec.js"]
 baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
-single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}' '; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4104

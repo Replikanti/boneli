@@ -830,8 +830,8 @@ pub(super) fn cal_diy() {
         assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
     });
 
-    // Three single tests from the baseline: the most deeply nested unit
-    // case, an integration case and the longest name. vitest writes a line
+    // Four single tests from the baseline: the most deeply nested unit
+    // case, an integration case, the longest name and a title with ` > `. vitest writes a line
     // break in a name raw into the `name` attribute, which XML reads as a
     // space (ADR-058, D6), so a name with two spaces in a row is most
     // likely such a name and cannot be selected; one of them is run below
@@ -868,10 +868,22 @@ pub(super) fn cal_diy() {
         .flat_map(|s| passed(s))
         .max_by_key(|c| (c.name.len(), std::cmp::Reverse((&c.file, &c.name))))
         .expect("a case");
+    // A title that holds ` > ` itself, which the report's join cannot tell
+    // from a describe block (ADR-058, D7): the configured command turns
+    // every ` > ` into `(?: | > )`, so the case is selected either way.
+    // Cal.diy has one at the pinned commit.
+    let arrow = unit
+        .iter()
+        .find(|c| {
+            c.file == "packages/features/calendars/lib/timezone-conversion.test.ts"
+                && c.name.ends_with(" > returns null for hours > 14")
+        })
+        .expect("the passed case `returns null for hours > 14` of timezone-conversion.test.ts");
     for (why, case) in [
         ("nested", *nested),
         ("integration", integration),
         ("longest name", longest),
+        ("title with ` > `", *arrow),
     ] {
         let got = timed(
             &format!("single ({why}) {:?} in {}", case.name, case.file),

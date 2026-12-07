@@ -519,14 +519,15 @@ PostgreSQL, a database copy per run and Node's `junit` reporter; it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
-the baseline, three single tests and the data copies, and prints every
+the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and
 bytes and `memory.peak`; it needs about 14 GB of memory (13.4-13.6 GB
 measured on the hosted runners) and 10 GB of disk and takes about 10
 minutes there, so `oci-acceptance` skips it and the
 `replica-acceptance` workflow runs it on both architectures, weekly and
-on every PR that touches `replicas/**` or
-`crates/boneli-replica-toml/**`. The other tests of the target need the
+on every PR that touches `replicas/**`,
+`crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
+of `boneli-acceptance`. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or

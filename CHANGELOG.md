@@ -1695,13 +1695,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fetches the Prisma engines and writes `@prisma/client`'s stub; every
   run pod generates the Prisma client and builds the platform packages
   offline, migrates and seeds PostgreSQL, and runs the timezone,
-  integration and unit suites. `every_shipped_replica_parses` loads every
+  integration and unit suites. Its single-test command turns each ` > `
+  of the pattern into `(?: | > )`, so a title that holds ` > ` itself is
+  selected too. `every_shipped_replica_parses` loads every
   file under `replicas/` as an operator configuration.
   `replica::cal_diy` in `boneli_acceptance_sandbox` runs it end to end
   and prints the numbers ADR-058 D8 and ADR-057 record; the new
   `replica-acceptance` workflow runs it on x86_64 and arm64, weekly, on
   dispatch and on PRs that touch `replicas/**`,
-  `crates/boneli-replica-toml/**` or the workflow (not a required
+  `crates/boneli-replica-toml/**`, the test (`tests/replica/**` and
+  `tests/sandbox.rs` of `boneli-acceptance`) or the workflow (not a required
   check); `oci-acceptance` skips it. Measured on the hosted runners: a
   green baseline on both legs (4,146 unit cases passed on each), the
   sealed tree 299,004-299,006 nodes and 3.24-3.28 GB (under 1,000,000
