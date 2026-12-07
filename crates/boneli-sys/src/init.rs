@@ -957,33 +957,36 @@ mod tests {
 
     #[test]
     fn poll_reports_readiness() {
-        let (read, write) = cloexec_pipe().expect("pipe");
-        let mut fds = [
-            PollFd::new(read.as_fd(), Events::READ),
-            PollFd::new(write.as_fd(), Events::WRITE),
-        ];
-        assert_eq!(poll(&mut fds[..1], Some(Duration::ZERO)).expect("poll"), 0);
-        assert_eq!(fds[0].found(), Events::NONE);
-        // A sub-millisecond timeout waits, rounded up, and finds nothing.
-        let start = std::time::Instant::now();
-        assert_eq!(
-            poll(&mut fds[..1], Some(Duration::from_micros(10))).expect("poll"),
-            0
-        );
-        assert!(start.elapsed() >= Duration::from_millis(1));
-        assert_eq!(poll(&mut fds, None).expect("poll"), 1);
-        assert!(fds[1].found().contains(Events::WRITE));
-        let mut file = std::fs::File::from(write);
-        file.write_all(b"x").expect("write");
-        let mut one = [PollFd::new(read.as_fd(), Events::READ)];
-        assert_eq!(poll(&mut one, None).expect("poll"), 1);
-        assert!(one[0].found().contains(Events::READ));
-        drop(file);
-        assert_eq!(poll(&mut one, None).expect("poll"), 1);
-        assert!(one[0].found().contains(Events::HANGUP));
-        assert!(Events::READ.union(Events::WRITE).contains(Events::WRITE));
-        assert!(!Events::READ.contains(Events::WRITE));
-        assert!(Events::NONE.is_empty());
+        // The hang-up needs the last write end gone: no fork may copy it (#199).
+        on_private_table(|| {
+            let (read, write) = cloexec_pipe().expect("pipe");
+            let mut fds = [
+                PollFd::new(read.as_fd(), Events::READ),
+                PollFd::new(write.as_fd(), Events::WRITE),
+            ];
+            assert_eq!(poll(&mut fds[..1], Some(Duration::ZERO)).expect("poll"), 0);
+            assert_eq!(fds[0].found(), Events::NONE);
+            // A sub-millisecond timeout waits, rounded up, and finds nothing.
+            let start = std::time::Instant::now();
+            assert_eq!(
+                poll(&mut fds[..1], Some(Duration::from_micros(10))).expect("poll"),
+                0
+            );
+            assert!(start.elapsed() >= Duration::from_millis(1));
+            assert_eq!(poll(&mut fds, None).expect("poll"), 1);
+            assert!(fds[1].found().contains(Events::WRITE));
+            let mut file = std::fs::File::from(write);
+            file.write_all(b"x").expect("write");
+            let mut one = [PollFd::new(read.as_fd(), Events::READ)];
+            assert_eq!(poll(&mut one, None).expect("poll"), 1);
+            assert!(one[0].found().contains(Events::READ));
+            drop(file);
+            assert_eq!(poll(&mut one, None).expect("poll"), 1);
+            assert!(one[0].found().contains(Events::HANGUP));
+            assert!(Events::READ.union(Events::WRITE).contains(Events::WRITE));
+            assert!(!Events::READ.contains(Events::WRITE));
+            assert!(Events::NONE.is_empty());
+        });
     }
 
     #[test]
