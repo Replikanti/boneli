@@ -2542,12 +2542,12 @@
    "owner": "74a5725d",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
-   "parked": null,
+   "parked": true,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-07T20:40:46+00:00",
+   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
+   "updated_at": "2026-12-07T20:42:09+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2562,14 +2562,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-03T20:35:38+00:00",
-   "issue": 199,
-   "from": "claimed",
-   "to": "claimed",
-   "by": "dispatch",
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
-  },
   {
    "at": "2026-12-03T20:35:46+00:00",
    "issue": 207,
@@ -2961,6 +2953,14 @@
    "to": "claimed",
    "by": "74a5725d",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-07T20:42:09+00:00",
+   "issue": 224,
+   "from": "claimed",
+   "to": "claimed",
+   "by": "dispatch",
+   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
   }
  ],
  "open": [
@@ -2994,7 +2994,7 @@
   224
  ],
  "xopen": [],
- "updated_at": "2026-12-07T20:42:04+00:00",
+ "updated_at": "2026-12-07T20:42:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
