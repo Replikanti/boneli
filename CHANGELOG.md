@@ -2140,6 +2140,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
+  `/proc/self/mountinfo` and `/proc/1/mountinfo` as bytes. A host with a
+  mount point that is not UTF-8, anywhere, is no longer refused: before,
+  the fast commit check refused every adapter root as "cannot be told"
+  and the module autoload and binfmt checks refused the host as outside
+  its mount namespace. Only the lines of the devices the fast commit
+  check looks up must parse, and they still must, whatever their bytes.
+  An upper or lower directory on OrangeFS, which the kernel registers as
+  `pvfs2`, is refused as "cannot be told" like one on another network
+  file system; the list named `orangefs`, which no kernel registers.
+- `boneli-sys` host test `notify::notification_cost` (#231) no longer
+  fails its 30 s hang bound on a loaded host. Its 20,000 denied calls
+  are a ping-pong between the probe and the supervisor thread, about
+  40,000 wake-ups that each wait for a CPU under load: on main, 7 of 20
+  runs under 24 busy loops at 300 % failed, with the two threads' run
+  delays 98 to 102 % of the wall time and their CPU under 0.85 s. The
+  bound is now the run's own time, wall time less the run delay of both
+  ends of the round trip (the probe's most delayed thread plus the
+  supervisor thread), with a 300 s wall-clock ceiling for a spin on a
+  starved host. It is judged at least every 100 ms on a reader thread,
+  also while the probe prints nothing, so a silent hang now fails by
+  assertion after 30 s of own time instead of at libtest's 60 s notice,
+  and the plain host run gets the same bounded read instead of
+  `Command::output`. The report line prints the wall time, own time and
+  both run delays. Test-only: the supervisor and the probe are
+  unchanged.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and

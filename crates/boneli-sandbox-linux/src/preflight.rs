@@ -29,6 +29,10 @@
 //!   reaches (D7). Unlike the others it looks at the root, so it runs apart
 //!   from [`check`], in [`root_file_system`].
 //!
+//! mountinfo is read and parsed as bytes: a mount point is any byte string
+//! its mounter chose, and one that is not UTF-8 must not refuse a host
+//! (ADR-063).
+//!
 //! Five of them have an override each in
 //! [`HostOverrides`](crate::HostOverrides), and what an override lets
 //! through is reported.
@@ -362,22 +366,31 @@ const STACKED: [&str; 2] = ["overlay", "ecryptfs"];
 const UNRESOLVED: [&str; 2] = ["aufs", "shiftfs"];
 
 /// Network file systems: a directory on one can be another directory of
-/// this host, exported back (ADR-049, D7).
+/// this host, exported back (ADR-049, D7). Each name is the one the kernel
+/// registers: OrangeFS is `pvfs2` (`fs/orangefs/orangefs-mod.c`,
+/// `orangefs_fs_type`, `.name = "pvfs2"`, line 48 on v6.1 and on master;
+/// no kernel registers `orangefs`, ADR-063 D4).
 const NETWORK: [&str; 10] = [
-    "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "ceph", "afs", "coda", "orangefs",
+    "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "ceph", "afs", "coda", "pvfs2",
 ];
+
+/// Whether the type `kind`, as decoded from mountinfo, is one of `list`.
+fn listed(list: &[&str], kind: &[u8]) -> bool {
+    list.iter().any(|name| name.as_bytes() == kind)
+}
 
 /// What kind of file system `kind` is when a directory on it can show the
 /// files of another one, which then gets the writes: a stacking, a FUSE
 /// or a network file system. Beneath a stacked root such a backing
 /// directory cannot be told: the mark and the inode see through it, and
 /// its own device is not the one a pod's `fsync` reaches (ADR-049, D7).
-fn mirror(kind: &str) -> Option<&'static str> {
-    if STACKED.contains(&kind) || UNRESOLVED.contains(&kind) {
+/// `fuse.` followed by any bytes is FUSE (ADR-063 D3).
+fn mirror(kind: &[u8]) -> Option<&'static str> {
+    if listed(&STACKED, kind) || listed(&UNRESOLVED, kind) {
         Some("a stacking file system")
-    } else if kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.") {
+    } else if kind == b"fuse" || kind == b"fuseblk" || kind.starts_with(b"fuse.") {
         Some("a FUSE file system")
-    } else if NETWORK.contains(&kind) {
+    } else if listed(&NETWORK, kind) {
         Some("a network file system")
     } else {
         None
@@ -414,7 +427,8 @@ fn probe(root: &Path) -> io::Result<()> {
 /// `shiftfs` roots, and a backing directory on a stacking, FUSE or network
 /// file system ([`mirror`]), cannot be told (ADR-049, D7). `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
 /// since its own name files are a probe and fast commits cannot be turned
-/// on by a remount.
+/// on by a remount. mountinfo is read as bytes, and only the lines of the
+/// devices it looks up must parse (ADR-063, D2).
 pub(crate) fn root_file_system(
     sources: &Sources,
     root: &Path,
@@ -440,23 +454,24 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         .map_err(|e| unknown(format!("{} cannot be looked at: {e}", root.display())))?;
     let (major, minor) = dev_numbers(dev);
     let file = sources.proc.join("self/mountinfo");
-    let mountinfo = fs::read_to_string(&file)
+    let mountinfo = read_mountinfo(&file)
         .map_err(|e| unknown(format!("{} cannot be read: {e}", file.display())))?;
     let lines = mount_lines(&mountinfo, major, minor).map_err(unknown)?;
     // No line names a device number a file system gives its files on its
     // own (a btrfs subvolume); ext4 reports its block device in `st_dev`
     // and in mountinfo alike.
-    let Some(kind) = agreed_type(&lines, major, minor).map_err(unknown)? else {
+    let Some(found) = agreed_type(&lines, major, minor).map_err(unknown)? else {
         return Ok(());
     };
-    if UNRESOLVED.contains(&kind) {
+    let shown = found.escape_ascii().to_string();
+    if listed(&UNRESOLVED, found) {
         return Err(unknown(format!(
-            "it is on {kind}, a stacking file system whose lower file system this check does \
+            "it is on {shown}, a stacking file system whose lower file system this check does \
              not resolve (ADR-049, D7)"
         )));
     }
-    if !STACKED.contains(&kind) {
-        if !EXT_TYPES.contains(&kind) {
+    let Some(kind) = STACKED.into_iter().find(|t| t.as_bytes() == found) else {
+        if !listed(&EXT_TYPES, found) {
             return Ok(());
         }
         let subject = format!("the adapter root {}", root.display());
@@ -465,11 +480,11 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
             root,
             probes,
             (major, minor),
-            kind,
+            &shown,
             &subject,
             &unknown,
         );
-    }
+    };
     let Some(backing) = stacked_backing(sources, root, dev, kind, &lines).map_err(unknown)? else {
         return Ok(());
     };
@@ -489,12 +504,13 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
     let (back_major, back_minor) = dev_numbers(back_dev);
     let back_lines = mount_lines(&mountinfo, back_major, back_minor)
         .map_err(|e| unknown(format!("{chain}: {e}")))?;
-    let Some(back_kind) = agreed_type(&back_lines, back_major, back_minor)
+    let Some(back_found) = agreed_type(&back_lines, back_major, back_minor)
         .map_err(|e| unknown(format!("{chain}: {e}")))?
     else {
         return Ok(());
     };
-    if let Some(class) = mirror(back_kind) {
+    let back_kind = back_found.escape_ascii().to_string();
+    if let Some(class) = mirror(back_found) {
         return Err(unknown(format!(
             "{chain} is on {back_kind}, {class}, which can show the files of another \
              directory: a second stacking level, or a mount over that directory made after \
@@ -502,7 +518,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
              (ADR-049, D7)"
         )));
     }
-    if !EXT_TYPES.contains(&back_kind) {
+    if !listed(&EXT_TYPES, back_found) {
         return Ok(());
     }
     let subject = format!(
@@ -517,7 +533,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         root,
         probes,
         (back_major, back_minor),
-        back_kind,
+        &back_kind,
         &subject,
         &unknown_below,
     )
@@ -658,7 +674,7 @@ fn overlay_backing(
     else {
         // The kernel forces an overlay without an upper layer read-only:
         // no write and no `fsync` reaches a layer.
-        if line.options.split(',').next() == Some("ro") {
+        if line.options.split(|b| *b == b',').next() == Some(b"ro".as_slice()) {
             return Ok(None);
         }
         return Err(String::from(
@@ -846,44 +862,75 @@ pub(crate) fn dev_numbers(dev: u64) -> (u32, u32) {
 }
 
 /// One line of `self/mountinfo` (proc(5)), with the mount root, the mount
-/// point and the source decoded.
+/// point, the type and the source decoded: all of them bytes, since the
+/// kernel prints any byte above 0x7f raw (ADR-063).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MountLine {
     /// The directory of the file system that is the root of this mount.
     pub(crate) root: PathBuf,
     /// Where it is mounted.
     pub(crate) point: PathBuf,
-    /// The file system type.
-    pub(crate) kind: String,
+    /// The file system type; a FUSE subtype is the mounter's string and
+    /// may hold escaped bytes.
+    pub(crate) kind: Vec<u8>,
     /// The source: a device, a directory, or anything the mounter passed.
     pub(crate) source: Vec<u8>,
     /// The super options as printed: their values are escaped, and a `,`
     /// in one is `\054`.
-    pub(crate) options: String,
+    pub(crate) options: Vec<u8>,
+}
+
+/// The bytes of a mountinfo file. A mount point is any byte string its
+/// mounter chose, so the text is not UTF-8 in general, and a decode of the
+/// whole file would refuse a host for a mount nothing here looks at
+/// (ADR-063).
+fn read_mountinfo(file: &Path) -> io::Result<Vec<u8>> {
+    fs::read(file)
+}
+
+/// The lines of a mountinfo text: they end at `\n` only, so a `\r` stays a
+/// byte of the last field (ADR-063, D1).
+fn text_lines(mountinfo: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    mountinfo.split(|b| *b == b'\n')
+}
+
+/// The fields of a mountinfo line, split at single blanks.
+fn fields(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(|b| *b == b' ')
 }
 
 /// The mountinfo lines of the device `<major>:<minor>`, in order. An error
 /// when such a line is cut short or holds an escape the kernel does not
-/// print.
+/// print. Lines of other devices are matched by their third field only,
+/// whatever their bytes or their shape (ADR-063, D2).
 pub(crate) fn mount_lines(
-    mountinfo: &str,
+    mountinfo: &[u8],
     major: u32,
     minor: u32,
 ) -> Result<Vec<MountLine>, String> {
     let dev = format!("{major}:{minor}");
     let mut found = Vec::new();
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.get(2) != Some(&dev.as_str()) {
+    for line in text_lines(mountinfo) {
+        let fields: Vec<&[u8]> = fields(line).collect();
+        if fields.get(2).copied() != Some(dev.as_bytes()) {
             continue;
         }
         // The root and the mount point start with `/`, and no option or
         // optional field is `-`, so the first `-` is the separator.
-        let sep = fields.iter().skip(3).position(|f| *f == "-").map(|i| i + 3);
+        let sep = fields
+            .iter()
+            .skip(3)
+            .position(|f| *f == b"-")
+            .map(|i| i + 3);
         let kind = sep
             .and_then(|s| fields.get(s + 1))
             .filter(|k| !k.is_empty())
-            .ok_or_else(|| format!("a mountinfo line of device {dev} has no type: {line:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "a mountinfo line of device {dev} has no type: \"{}\"",
+                    line.escape_ascii()
+                )
+            })?;
         let (Some(root), Some(point), Some(source), Some(options)) = (
             fields.get(3),
             fields.get(4),
@@ -891,18 +938,19 @@ pub(crate) fn mount_lines(
             sep.and_then(|s| fields.get(s + 3)),
         ) else {
             return Err(format!(
-                "a mountinfo line of device {dev} is cut short: {line:?}"
+                "a mountinfo line of device {dev} is cut short: \"{}\"",
+                line.escape_ascii()
             ));
         };
-        let decoded = |field: &str| {
+        let decoded = |field: &[u8]| {
             unescape(field).map_err(|e| format!("a mountinfo line of device {dev}: {e}"))
         };
         found.push(MountLine {
             root: PathBuf::from(OsString::from_vec(decoded(root)?)),
             point: PathBuf::from(OsString::from_vec(decoded(point)?)),
-            kind: (*kind).to_string(),
+            kind: decoded(kind)?,
             source: decoded(source)?,
-            options: (*options).to_string(),
+            options: options.to_vec(),
         });
     }
     Ok(found)
@@ -910,16 +958,17 @@ pub(crate) fn mount_lines(
 
 /// The one type of the lines of a device: `None` when there is no line,
 /// an error when they disagree.
-fn agreed_type(lines: &[MountLine], major: u32, minor: u32) -> Result<Option<&str>, String> {
-    let mut found: Option<&str> = None;
+fn agreed_type(lines: &[MountLine], major: u32, minor: u32) -> Result<Option<&[u8]>, String> {
+    let mut found: Option<&[u8]> = None;
     for line in lines {
         match found {
             None => found = Some(&line.kind),
             Some(seen) if seen == line.kind => {}
             Some(seen) => {
                 return Err(format!(
-                    "the mountinfo lines of device {major}:{minor} name the types {seen} and {}",
-                    line.kind
+                    "the mountinfo lines of device {major}:{minor} name the types {} and {}",
+                    seen.escape_ascii(),
+                    line.kind.escape_ascii()
                 ));
             }
         }
@@ -929,40 +978,42 @@ fn agreed_type(lines: &[MountLine], major: u32, minor: u32) -> Result<Option<&st
 
 /// The file system type of the device `<major>:<minor>` in a mountinfo
 /// text: the field after the ` - ` separator of every line whose third
-/// field names the device. `None` when no line does; an error when the
-/// lines disagree or one has no type. The check itself reads
+/// field names the device, decoded. `None` when no line does; an error
+/// when the lines disagree or one has no type. The check itself reads
 /// [`mount_lines`]; this is the tests' view.
 #[cfg(test)]
 pub(crate) fn mount_type(
-    mountinfo: &str,
+    mountinfo: &[u8],
     major: u32,
     minor: u32,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     let lines = mount_lines(mountinfo, major, minor)?;
-    agreed_type(&lines, major, minor).map(|k| k.map(String::from))
+    agreed_type(&lines, major, minor).map(|k| k.map(<[u8]>::to_vec))
 }
 
 /// A mountinfo field decoded: the kernel prints a byte it escapes as `\`
-/// and exactly three octal digits (`seq_escape`, `mangle`), never `\000`.
-/// Any other `\` is an error.
-pub(crate) fn unescape(field: &str) -> Result<Vec<u8>, String> {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// and exactly three octal digits (`seq_escape`, `mangle`), never `\000`,
+/// and every other byte as itself. Any other `\` is an error.
+pub(crate) fn unescape(field: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(field.len());
     let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
+    while let Some(&b) = field.get(i) {
         if b != b'\\' {
             out.push(b);
             i += 1;
             continue;
         }
-        let byte = bytes
+        let byte = field
             .get(i + 1..i + 4)
             .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)))
             .map(|d| d.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0')))
             .and_then(|v| u8::try_from(v).ok())
             .filter(|v| *v != 0)
             .ok_or_else(|| {
-                format!("{field:?} has a `\\` that is not an octal escape of a byte from 1 to 255")
+                format!(
+                    "\"{}\" has a `\\` that is not an octal escape of a byte from 1 to 255",
+                    field.escape_ascii()
+                )
             })?;
         out.push(byte);
         i += 4;
@@ -972,12 +1023,16 @@ pub(crate) fn unescape(field: &str) -> Result<Vec<u8>, String> {
 
 /// The decoded value of an overlay's `upperdir=` super option: `None`
 /// without one; an error when it is there twice, has no value or does not
-/// decode. The key is compared byte for byte after decoding.
-pub(crate) fn overlay_upper(options: &str) -> Result<Option<Vec<u8>>, String> {
+/// decode. The options are split at `,` and the first `=` as printed, and
+/// the key is compared byte for byte after decoding.
+pub(crate) fn overlay_upper(options: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let mut found = None;
-    for option in options.split(',') {
-        let (key, value) = match option.split_once('=') {
-            Some((key, value)) => (key, Some(value)),
+    for option in options.split(|b| *b == b',') {
+        let (key, value) = match option.iter().position(|b| *b == b'=') {
+            Some(at) => {
+                let (key, rest) = option.split_at(at);
+                (key, rest.get(1..))
+            }
             None => (option, None),
         };
         if unescape(key)? != b"upperdir" {
@@ -1132,15 +1187,16 @@ fn release_of(release: &str) -> Option<(u32, u32)> {
 /// field: the last line whose mount point is `/`, since a later mount on
 /// the point hides the earlier ones. `None` when no line has it, which is
 /// what a process whose root is no mount point sees (a chroot: the kernel
-/// skips mounts its root cannot reach).
-fn root_mount(mountinfo: &str) -> Option<(String, String)> {
-    mountinfo
-        .lines()
+/// skips mounts its root cannot reach). A line with fewer than five fields
+/// is skipped, and both fields are compared as printed, byte for byte
+/// (ADR-063).
+fn root_mount(mountinfo: &[u8]) -> Option<(&[u8], &[u8])> {
+    text_lines(mountinfo)
         .filter_map(|line| {
-            let mut fields = line.split(' ');
+            let mut fields = fields(line);
             let id = fields.next()?;
             let root = fields.nth(2)?;
-            (fields.next()? == "/").then(|| (id.to_string(), root.to_string()))
+            (fields.next()? == b"/").then_some((id, root))
         })
         .next_back()
 }
@@ -1206,23 +1262,26 @@ fn outside_host_mounts(proc: &Path) -> Option<String> {
         // Before 6.17 the initial mount namespace has no fixed inode.
         Some(_) => false,
     };
-    let own = proc.join("self/mountinfo");
-    let own = match fs::read_to_string(&own) {
-        Err(e) => return Some(format!("{} cannot be read: {e}", own.display())),
-        Ok(text) => root_mount(&text),
+    let own_file = proc.join("self/mountinfo");
+    let own = match read_mountinfo(&own_file) {
+        Err(e) => return Some(format!("{} cannot be read: {e}", own_file.display())),
+        Ok(text) => text,
     };
-    let Some((own_id, own_root)) = own else {
+    let Some((own_id, own_root)) = root_mount(&own) else {
         return Some(String::from(
             "the runner's mountinfo has no mount at /, so its root is no mount point (a chroot)",
         ));
     };
     let init = proc.join("1/mountinfo");
-    match fs::read_to_string(&init) {
+    match read_mountinfo(&init) {
         Ok(text) => match root_mount(&text) {
             Some((id, root)) if id == own_id && root == own_root => None,
             Some((id, root)) => Some(format!(
-                "the runner's / is mount {own_id} (root {own_root}), the host init's is mount \
-                 {id} (root {root})"
+                "the runner's / is mount {} (root {}), the host init's is mount {} (root {})",
+                own_id.escape_ascii(),
+                own_root.escape_ascii(),
+                id.escape_ascii(),
+                root.escape_ascii()
             )),
             None => Some(format!("{} has no mount at /", init.display())),
         },
