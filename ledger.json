@@ -2666,16 +2666,16 @@
    "title": "boneli-sys: bound the probe output reads in run_in and run_probe_host so a silent hang fails by assertion",
    "epic": null,
    "order": 104,
-   "state": "pr-review",
-   "owner": "e53b43c9",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 241,
    "note": "",
-   "updated_at": "2026-12-08T04:07:56+00:00",
+   "updated_at": "2026-12-08T16:14:04+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2758,33 +2758,57 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 251,
+   "title": "boneli-data-postgres: restores_keep_their_output_small lost the last error in the kill case under load",
+   "epic": null,
+   "order": 108,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T16:14:10+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 250,
+   "title": "replica(cal-diy): unit baseline NoReport from unhandled vi.waitFor rejections in reschedule.test.ts",
+   "epic": null,
+   "order": 109,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T16:14:10+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T00:53:35+00:00",
-   "issue": 17,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "4a0c274a",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:54:03+00:00",
-   "issue": 231,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "7b702468",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:54:58+00:00",
-   "issue": 233,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-08T00:54:58+00:00",
    "issue": 232,
@@ -3160,6 +3184,30 @@
    "to": "claimed",
    "by": "317e893e",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T16:14:04+00:00",
+   "issue": 234,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e53b43c9",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T16:14:10+00:00",
+   "issue": 251,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T16:14:10+00:00",
+   "issue": 250,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -3185,13 +3233,14 @@
   221,
   232,
   233,
-  234,
   243,
   248,
-  249
+  249,
+  250,
+  251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:07:35+00:00",
+ "updated_at": "2026-12-08T16:14:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
