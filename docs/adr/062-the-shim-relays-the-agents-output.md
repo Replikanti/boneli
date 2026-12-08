@@ -151,9 +151,9 @@ filled in by part 3.
 The shim gets an opt-in flag, `--relay-output` (part 2). With it, the
 shim gives its program one end of a Unix stream socketpair as fd 1 and
 another as fd 2, and relays both into its own fds 1 and 2, the runner's
-pipes, which do not change. It sets `SO_PASSCRED` on its end of the
-stdout pair before the program starts. The agent's exec sets the flag
-(part 3).
+pipes, which do not change. It sets `SO_PASSCRED` and `SO_OOBINLINE` on
+its end of the stdout pair before the program starts. The agent's exec
+sets the flag (part 3).
 
 A descendant then gets ENXIO for the program's fds 1 and 2 (M2, second
 row) and EACCES for the shim's (D3). It can neither drain the result
@@ -167,11 +167,15 @@ untrusted descendants, and a plain exec has no such ancestor.
 
 The primitives in `boneli_sys::init` (part 1):
 
-- `Program::with_output(stdout, stderr)`. `Init::spawn` puts the two
-  descriptors on the program's 1 and 2 before `execve`. A descriptor
-  already on its number has `FD_CLOEXEC` cleared with `fcntl`, because
-  `dup2(n, n)` leaves the flag set, and musl on aarch64 builds `dup2`
-  from `dup3`, which refuses `n == n`. Any other descriptor is copied
+- `Program::with_output(stdout, stderr)`. The `Program` holds the two
+  descriptors in a `Cell`, so `Init::spawn(&Program)` keeps its signature
+  and can take them out; this makes `Program` `!Sync`, which no caller
+  needs. `Init::spawn` puts the two descriptors on the program's 1 and 2
+  before `execve`. A descriptor already on its number has `FD_CLOEXEC`
+  cleared with `fcntl`, because `dup2(n, n)` leaves the flag set: the
+  `dup2` system call returns `n` untouched, and on aarch64, which has no
+  `dup2` system call, musl's `dup2` only checks `n` with `F_GETFD` and
+  returns it (musl `src/unistd/dup2.c`). Any other descriptor is copied
   there and then closed. Two collisions are handled before the copies:
   the spawn's own report pipe on 1 or 2 (when this process had them
   closed), and a stderr on 1 (which placing stdout would overwrite). Each
@@ -183,7 +187,16 @@ The primitives in `boneli_sys::init` (part 1):
   `Error::OutputSpent` without a fork, because its output is gone.
 - `set_not_dumpable()`: `prctl(PR_SET_DUMPABLE, 0)` (D3). The census
   allows it: `prctl` is `NeedsCap` only for the capability forms.
-- `pass_credentials(fd)`: `setsockopt(SOL_SOCKET, SO_PASSCRED, 1)`.
+- `pass_credentials(fd)`: `setsockopt(SOL_SOCKET, SO_OOBINLINE, 1)`, then
+  `setsockopt(SOL_SOCKET, SO_PASSCRED, 1)`. Without `SO_OOBINLINE`, a
+  byte a descendant sends with `MSG_OOB` is counted by `FIONREAD` but
+  never returned by a plain read, also after the end of the stream, and
+  no read names its writer. Part 2's drain at the program's end waits
+  for every counted byte, so one such byte would hold the shim until the
+  wall limit, and the writer rule would never see the write (measured on
+  Linux 7.3.6: the count stays at 1 at the end of the stream). With the
+  option, the byte is an ordinary byte of the stream: it comes back as a
+  read of its own with its writer's credential, and the count reaches 0.
 - `receive(fd, buf) -> Option<Received { len, sender }>`: one
   `recvmsg(MSG_DONTWAIT | MSG_CMSG_CLOEXEC)` with room for one
   `SCM_CREDENTIALS` message (`CMSG_SPACE(12)`, 32 bytes). EAGAIN is
@@ -195,13 +208,25 @@ The primitives in `boneli_sys::init` (part 1):
   (`net/core/scm.c`, lines 343-392) installs none and drops them.
   Without one, the kernel installs up to four and `receive` closes them.
   ADR-050 D5 requires that brokers never pass descriptors; this keeps a
-  descendant from passing one to the shim. Out-of-band bytes
-  (`MSG_OOB`) are not read, so they are never relayed. An empty buffer
-  is refused with EINVAL, because its read would look like the end of
-  the stream.
+  descendant from passing one to the shim. The call does not wait for
+  data, but a passed descriptor can still hold it: the kernel's drop and
+  `receive`'s own close can be the descriptor's last close, which runs
+  in the shim. A TCP socket with `SO_LINGER` set and unsent data then
+  blocks the call for up to its linger time (measured on Linux 7.3.6:
+  4.03 s and 4.06 s in two runs with a 4 s linger). A descendant can
+  stall the shim this way, so a forged write is judged late or the exec
+  runs into its wall limit instead of failing with 125. That is the same
+  outcome as D5 (c): it fails the job or delays it, and forges no
+  result. `SO_PASSRIGHTS` 0
+  on the shim's end would refuse descriptors at the sender (`EPERM`),
+  but it needs Linux 6.16, and the floor is 6.1. Out-of-band bytes come
+  in line (`SO_OOBINLINE`, set by `pass_credentials`), so the writer
+  rule judges them like any other. An empty buffer is refused with
+  EINVAL, because its read would look like the end of the stream.
 - `queued(fd)`: `ioctl(FIONREAD)`, every byte queued on the socket, from
-  every writer (`unix_inq_len`, line 3229). The request's type differs
-  between glibc and musl, and libc's constant has each one's.
+  every writer, out-of-band bytes included (`unix_inq_len`, line 3229).
+  The request's type differs between glibc and musl, and libc's constant
+  has each one's.
 - `Init::peek()`: `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`, the next
   child that has ended, without reaping it. It stays a zombie, so its pid
   cannot be reused while the shim counts its bytes (part 2's end of
@@ -271,6 +296,8 @@ These go to `docs/sandbox-linux.md` in part 3.
 - (b) A process that inherited fd 2 can add text to stderr (D2).
 - (c) Signals to claude: a stop or a kill fails the job or runs it into
   its wall limit (ADR-060 D7 item 3). They can no longer forge a result.
+  A descendant that passes the shim a lingering socket (D1, `receive`)
+  stalls the shim with the same outcome.
 - (d) Claude's other pipes, as M4 shows them. The far end of each
   tool-output pipe is a dumpable child (the Bash tool's shell, `rg`),
   whose own fds a descendant can reopen. Neither sockets on claude's side
@@ -300,6 +327,7 @@ Part 1's tests are in `crates/boneli-sys`. The unit tests in
 - `receive_names_each_writer` (M3);
 - `receive_without_credentials_is_foreign`;
 - `receive_installs_no_passed_descriptor`;
+- `receive_returns_an_out_of_band_byte_with_its_writer`;
 - `queued_counts_what_waits`.
 
 The host tests in `tests/boneli_sys_tests/init.rs` run as `init-*`
@@ -330,6 +358,7 @@ test:
 | a missing credential read as pid 0 | `receive_without_credentials_is_foreign` |
 | an empty buffer accepted | `receive_without_credentials_is_foreign` |
 | the credential ignored | `receive_names_each_writer` |
+| `SO_OOBINLINE` not set by `pass_credentials` | `receive_returns_an_out_of_band_byte_with_its_writer` |
 
 Parts 2 and 3 add their tests and mutants here: the writer rule, the
 drain at the program's end, EPIPE passed on, the budget, the flag on

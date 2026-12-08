@@ -456,7 +456,19 @@ pub fn set_not_dumpable() -> Result<()> {
 /// to its peer carries the writer's credentials, which [`receive`] on `fd`
 /// returns, and a read never joins the bytes of two writers (ADR-062, M3).
 /// A write made before the call carries none (`unix_maybe_add_creds`).
+///
+/// Sets `SO_OOBINLINE` too, first: an out-of-band byte (`MSG_OOB`) is
+/// then an ordinary byte of the stream, which [`receive`] returns with its
+/// writer's credential and [`queued`] stops counting once it is read.
+/// Without it the byte is counted by [`queued`] but never returned by a
+/// plain read, and no read names its writer (ADR-062, D1).
 pub fn pass_credentials(fd: BorrowedFd<'_>) -> Result<()> {
+    set_flag(fd, libc::SO_OOBINLINE, "setsockopt(SO_OOBINLINE)")?;
+    set_flag(fd, libc::SO_PASSCRED, "setsockopt(SO_PASSCRED)")
+}
+
+/// Turns the `SOL_SOCKET` option `option` on for `fd`.
+fn set_flag(fd: BorrowedFd<'_>, option: c_int, call: &'static str) -> Result<()> {
     let on: c_int = 1;
     // SAFETY: on is a valid int for the call's duration, of the length
     // passed.
@@ -464,13 +476,13 @@ pub fn pass_credentials(fd: BorrowedFd<'_>) -> Result<()> {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_PASSCRED,
+            option,
             (&on as *const c_int).cast(),
             std::mem::size_of::<c_int>() as libc::socklen_t,
         )
     };
     if rc < 0 {
-        return Err(Error::last("setsockopt(SO_PASSCRED)"));
+        return Err(Error::last(call));
     }
     Ok(())
 }
@@ -487,14 +499,23 @@ pub struct Received {
     pub sender: Option<i32>,
 }
 
-/// One `recvmsg` on the Unix stream socket `fd` without waiting: `None`
+/// One `recvmsg(MSG_DONTWAIT)` on the Unix stream socket `fd`: `None`
 /// when nothing is there. With [`pass_credentials`] on `fd`, the bytes of
-/// one read come from one writer, and `sender` names it. Descriptors sent
-/// along with the bytes are never kept: the room for ancillary data holds
-/// one credential, so with `SO_PASSCRED` the kernel drops them, and any
-/// it installs without are closed here. Out-of-band bytes are not read.
-/// An empty `buf` is refused (`EINVAL`): its read would look like the end
-/// of the stream.
+/// one read come from one writer, and `sender` names it; out-of-band
+/// bytes are read in line, like any other. Descriptors sent along with the
+/// bytes are never kept: the room for ancillary data holds one
+/// credential, so with `SO_PASSCRED` the kernel drops them, and any it
+/// installs without are closed here. An empty `buf` is refused (`EINVAL`):
+/// its read would look like the end of the stream.
+///
+/// The call does not wait for data, but it can wait on a passed
+/// descriptor: dropping or closing one here can be its last close, which
+/// runs in this process. A TCP socket with `SO_LINGER` set and unsent data
+/// then holds the call for up to its linger time (4.03 s and 4.06 s
+/// measured with a 4 s linger). That is a writer stalling the reader, the
+/// case of ADR-062 D5 (c). Refusing descriptors at the socket
+/// (`SO_PASSRIGHTS` 0) would close it, but it needs Linux 6.16, and the
+/// floor is 6.1.
 pub fn receive(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Received>> {
     if buf.is_empty() {
         return Err(Error::Sys {
@@ -568,7 +589,8 @@ pub fn receive(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Received>> {
 
 /// The bytes waiting to be read on the socket or pipe `fd`
 /// (`ioctl(FIONREAD)`); for a Unix stream socket every queued byte, of
-/// every writer.
+/// every writer, out-of-band bytes included, which [`receive`] returns
+/// only with [`pass_credentials`] on `fd` (`SO_OOBINLINE`).
 pub fn queued(fd: BorrowedFd<'_>) -> Result<usize> {
     let mut n: c_int = 0;
     // SAFETY: FIONREAD writes one int through the pointer, which is valid
@@ -773,8 +795,9 @@ unsafe fn exec_child(command: &Command, report: RawFd, output: Option<(RawFd, Ra
 /// Puts `stdout` on 1 and `stderr` on 2 before `execve` (ADR-062), with
 /// no other copy of either left open: a descriptor that is already on its
 /// number has `FD_CLOEXEC` cleared, because `dup2(n, n)` leaves the flag
-/// set (and musl on aarch64 builds `dup2` from `dup3`, which refuses
-/// `n == n`); any other is copied there and closed. `report`, and a
+/// set (the `dup2` system call returns `n` untouched, and on aarch64,
+/// which has no such call, musl's `dup2` only checks `n` with `F_GETFD`);
+/// any other is copied there and closed. `report`, and a
 /// `stderr` on 1, are first copied above 2, so placing one stream
 /// overwrites neither. Returns the errno of a failed call; allocates
 /// nothing.
@@ -1412,6 +1435,11 @@ mod tests {
             other => panic!("empty buffer: {other:?}"),
         }
         drop(writer);
+        // Another test's fork may hold a copy of the writer for a moment
+        // before its exec closes it: wait for the end of the stream,
+        // bounded.
+        let mut fds = [PollFd::new(reader.as_fd(), Events::READ)];
+        poll(&mut fds, Some(Duration::from_secs(10))).expect("poll");
         assert_eq!(
             receive(reader.as_fd(), &mut buf).expect("receive"),
             Some(Received {
@@ -1419,6 +1447,62 @@ mod tests {
                 sender: None
             })
         );
+    }
+
+    /// An out-of-band byte is an ordinary byte of the stream once
+    /// [`pass_credentials`] has set `SO_OOBINLINE`: a forked child sends
+    /// one with `MSG_OOB`, the test process then writes its result, and
+    /// the byte comes back as a read of its own with the child's pid,
+    /// after which nothing stays counted. Without the option `queued`
+    /// keeps counting the byte and no read returns or names it.
+    #[test]
+    fn receive_returns_an_out_of_band_byte_with_its_writer() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        pass_credentials(reader.as_fd()).expect("pass_credentials");
+        // SAFETY: the child makes only async-signal-safe calls
+        // (`close_range`, `send`, `_exit`) on memory both copies hold.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            // Close every copy but the writer at once: a sibling test
+            // waits for the end of its own pipes, which this child's copy
+            // of the descriptor table would otherwise hold until it exits.
+            if crate::child::close_except(&[writer.as_raw_fd()]).is_err() {
+                // SAFETY: _exit takes a plain int.
+                unsafe { libc::_exit(2) };
+            }
+            // SAFETY: the byte is valid for the call's duration, of the
+            // length passed.
+            let sent =
+                unsafe { libc::send(writer.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB) };
+            // SAFETY: _exit takes a plain int.
+            unsafe { libc::_exit(if sent == 1 { 0 } else { 1 }) };
+        }
+        let mut status: c_int = 0;
+        // SAFETY: status is a valid int for the call's duration.
+        let reaped = unsafe { libc::waitpid(child, &mut status, 0) };
+        assert_eq!(
+            reaped,
+            child,
+            "waitpid: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child's MSG_OOB send failed: status {status:#x}"
+        );
+        (&writer).write_all(b"program-result\n").expect("write");
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 16);
+        drop(writer);
+        let own = std::process::id() as i32;
+        assert_eq!(
+            receive_all(reader.as_fd()),
+            vec![
+                (b"X".to_vec(), Some(child)),
+                (b"program-result\n".to_vec(), Some(own)),
+            ]
+        );
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
     }
 
     /// Sends `bytes` with `fd` attached as `SCM_RIGHTS`.
