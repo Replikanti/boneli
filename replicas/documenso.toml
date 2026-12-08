@@ -25,23 +25,25 @@ image = "library/postgres"
 digest = "sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd"
 
 # The Prepare pod (one container): the install's tree on the workspace's
-# tmpfs, npm's cache and npm 11.19.1 under /tmp. Starting values sized
-# from the install measured in planning (153,872 nodes, 1.88 GB of file
-# data); ADR-068 D4 re-derives them from the runners.
+# tmpfs, npm's cache and npm 11.19.1 under /tmp. Measured (ADR-068, D5):
+# the pod's memory.peak 3.94-3.99 GB, the sealed tree 153,869-153,876
+# nodes and 1.84-1.89 GB, 495-506 MB downloaded. Derived in ADR-068 D4.
 [limits.prepare]
-memory_bytes = 10737418240
+memory_bytes = 6442450944
 processes = 1024
 cpu_millis = 4000
-workspace_bytes = 5368709120
+workspace_bytes = 4294967296
 workspace_inodes = 400000
-tmp_bytes = 2147483648
+tmp_bytes = 1073741824
 shm_bytes = 67108864
 
 # The run pods (two containers): the dependency layers are mounted, not
-# copied, so the workspace holds the checkout (99 MB in 3,232 files) and
-# the generated Prisma client (25 MB).
+# copied, so the workspace holds the checkout and the generated Prisma
+# client (177 MB exported after setup). The pod peaked at 0.78-0.79 GB
+# (ADR-068, D5); 4 GiB is the smallest whole GiB that holds its memory
+# file systems (1 GiB + 2 x (1 GiB + 64 MiB)).
 [limits.run]
-memory_bytes = 8589934592
+memory_bytes = 4294967296
 processes = 1024
 cpu_millis = 4000
 workspace_bytes = 1073741824
@@ -157,9 +159,10 @@ wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
 
+# The report measured 132,897-132,906 B (ADR-068, D5).
 [tests]
 junit = "/tmp/junit.xml"
-report_bytes = 8388608
+report_bytes = 2097152
 failure_exit = 1
 
 # The vitest suite of `packages/lib` (its config's `include` is
@@ -176,6 +179,9 @@ failure_exit = 1
 # of the pattern into `(?: | > )`, with the same `--config` and `--dir`.
 # `CI` turns vitest's `allowOnly` off and its snapshot update to `none`;
 # no file of `packages/lib` reads it.
+# `min_passed`: the exact passed count, the same on both legs (578;
+# ADR-068, D4), so a case that stops passing or starts to skip fails the
+# baseline.
 [[tests.suite]]
 name = "lib"
 suffixes = [".test.ts"]
@@ -183,7 +189,7 @@ baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", 
 exclude_amd64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
 exclude_arm64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
 single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --config packages/lib/vitest.config.ts --dir packages/lib --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
-wall_ms = 1200000
-output_bytes = 8388608
+wall_ms = 600000
+output_bytes = 1048576
 min_passed = 578
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true", NEXT_PRIVATE_DATABASE_URL = "{database_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{database_url}" }

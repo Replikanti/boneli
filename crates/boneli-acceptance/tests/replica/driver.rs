@@ -521,13 +521,27 @@ impl Sandbox for Recorder {
 
 type Pods = ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
 
+/// The sealed layers as [`sealed`] counts them.
+struct Sealed {
+    /// Every file and symlink, and every directory above one once.
+    nodes: u64,
+    /// 17 bytes, the path and the data or link target per file or symlink.
+    bytes: u64,
+    /// The files and symlinks.
+    files: u64,
+    /// The regular files' data, each rounded up to a 4 KiB page: what the
+    /// install's tree took of the prepare pod's workspace tmpfs, which
+    /// keeps a file in whole pages.
+    pages: u64,
+    /// The files and symlinks named `forbidden`, wherever they lie.
+    found: Vec<PathBuf>,
+}
+
 /// The nodes and bytes of the sealed layers under `layers`, counted as
-/// the seal's walk counts them (ADR-057, D1; ADR-042, D5): every file and
-/// symlink, and every directory above one once; 17 bytes, the path and
-/// the data or link target per file or symlink. Also the files and
-/// symlinks named `forbidden`, wherever they lie.
-fn sealed(layers: &Path, forbidden: Option<&str>) -> (u64, u64, u64, Vec<PathBuf>) {
-    let (mut nodes, mut bytes, mut files) = (0_u64, 0_u64, 0_u64);
+/// the seal's walk counts them (ADR-057, D1; ADR-042, D5), and the
+/// files named `forbidden`.
+fn sealed(layers: &Path, forbidden: Option<&str>) -> Sealed {
+    let (mut nodes, mut bytes, mut files, mut pages) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut found = Vec::new();
     for layer in fs::read_dir(layers).expect("the layer directory") {
         let root = layer.expect("a layer").path();
@@ -547,6 +561,7 @@ fn sealed(layers: &Path, forbidden: Option<&str>) -> (u64, u64, u64, Vec<PathBuf
                 let data = if meta.file_type().is_symlink() {
                     fs::read_link(&path).expect("a link").as_os_str().len() as u64
                 } else {
+                    pages += meta.size().div_ceil(4096) * 4096;
                     meta.size()
                 };
                 files += 1;
@@ -566,7 +581,13 @@ fn sealed(layers: &Path, forbidden: Option<&str>) -> (u64, u64, u64, Vec<PathBuf
             }
         }
     }
-    (nodes, bytes, files, found)
+    Sealed {
+        nodes,
+        bytes,
+        files,
+        pages,
+        found,
+    }
 }
 
 fn df(when: &str, paths: &[&Path]) {
@@ -788,17 +809,21 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         hosts.keys().all(|h| allow.contains(h)),
         "{hosts:?} against {allow:?}"
     );
-    let (nodes, bytes, files, forbidden) =
-        sealed(&scratch.path("sandbox/layers"), checks.not_sealed);
+    let layer = sealed(&scratch.path("sandbox/layers"), checks.not_sealed);
     let budget = loaded.prepare_limits.workspace_bytes + SEAL_METADATA_BUDGET;
     println!(
-        "replica acceptance: sealed {nodes} nodes ({files} files and symlinks) of at most \
-         {MAX_SEAL_NODES}, {bytes} B of at most {budget} B (ADR-057)"
+        "replica acceptance: sealed {} nodes ({} files and symlinks) of at most \
+         {MAX_SEAL_NODES}, {} B of at most {budget} B (ADR-057); file data in 4 KiB pages \
+         {} B of the prepare workspace's {} B",
+        layer.nodes, layer.files, layer.bytes, layer.pages, loaded.prepare_limits.workspace_bytes
     );
-    assert!(nodes <= MAX_SEAL_NODES as u64 && bytes <= budget);
+    assert!(layer.nodes <= MAX_SEAL_NODES as u64 && layer.bytes <= budget);
     if let Some(name) = checks.not_sealed {
-        println!("replica acceptance: sealed files named {name}: {forbidden:?}");
-        assert!(forbidden.is_empty(), "{name} sealed at {forbidden:?}");
+        println!(
+            "replica acceptance: sealed files named {name}: {:?}",
+            layer.found
+        );
+        assert!(layer.found.is_empty(), "{name} sealed at {:?}", layer.found);
     }
 
     // An offline Verify pod: PostgreSQL, the setup, the data steps, the

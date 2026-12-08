@@ -169,9 +169,28 @@ and end without finishing).
 
 Labels as in ADR-058 D8: **measured** is from the runs of D5,
 **derived** follows from a rule or another number, **chosen** is a
-judgement with its reason.
+judgement with its reason. The format's own bounds (ADR-058 D8) are not
+touched: every value below is far inside them (the configuration is
+9,153 B of 262,144; 6 prepare steps, 2 setup steps and 1 data step of 32
+each; 1 suite with 4 exclusion arguments).
 
-(filled in from the runs)
+| Value | Setting | Label | Derivation, and what breaks at another value |
+| --- | --- | --- | --- |
+| Prepare `memory_bytes` | 6 GiB | derived | The larger of 1.4 × the prepare pod's measured `memory.peak` (3.99 GB, so 5.59 GB; 1.4 as Cal.diy's margin for an install whose size varies with the registry's tarballs) and the sum the format requires the pod's memory to hold (workspace + `/tmp` + shm = 5.06 GiB), rounded up to a whole GiB. Lower than the sum is refused by the loader; much lower than the peak is an OOM kill of `npm ci`. |
+| Prepare `workspace_bytes` | 4 GiB | derived | The tmpfs holds the checkout (152 MB as a workspace) and the install's tree: its file data in whole 4 KiB pages, as tmpfs keeps it, measured on the sealed copy (D5), plus directories. 4 GiB is about 1.8 × that sum. Smaller than the tree is ENOSPC during `npm ci`; it also caps the sealed bytes (ADR-057: workspace + metadata budget). |
+| Prepare `workspace_inodes` | 400,000 | derived | 2.6 × the sealed nodes (153,869-153,876) plus the checkout's 3,232 files; a re-pin whose lockfile grows by half still fits. |
+| Prepare `tmp_bytes` | 1 GiB | derived | npm's cache under `/tmp` holds the downloaded tarballs, 495-506 MB measured as egress bytes, and npm 11.19.1 itself: about 2 × that. Smaller is ENOSPC in npm's cache. |
+| Run `memory_bytes` | 4 GiB | derived | The smallest whole GiB above the memory file systems of two containers (1 GiB workspace + 2 × (1 GiB `/tmp` + 64 MiB shm) = 3.125 GiB, which the loader requires); 5.0-5.5 × the run pod's measured `memory.peak` (0.78-0.79 GB). |
+| Run `workspace_bytes`, `workspace_inodes`, `tmp_bytes` | 1 GiB, 100,000, 1 GiB | chosen | The workspace after setup is 176-177 MB exported (the checkout and the generated client, types and Zod schemas), so 1 GiB is 5.8 ×; the database container's `/tmp` holds PostgreSQL's data directory with the template and at most 2 copies of a schema with no rows. Lowering them saves nothing the memory rule does not already bound. |
+| `processes`, `cpu_millis`, shm | 1024, 4000, 64 MiB | chosen | The runners' 4 CPUs; 1024 processes and 64 MiB of shm as Cal.diy's pods ran with, unmeasured here and not near a bound (vitest runs 4 workers). |
+| `npm ci` `wall_ms` | 1,800,000 | chosen | 34-43 s on the runners, but 26 minutes in planning on the saturated dev host: the slowest place it has run, with room for a slow registry. A hang is cut after 30 minutes. |
+| Other step `wall_ms` | 600,000 (60,000 for `ln`, `mkdir`) | chosen | The slowest Prisma command measured 4.4 s, patch-package 0.2 s: hang bounds two orders of magnitude above the runners. |
+| `lib` `wall_ms` | 600,000 | chosen | The baseline took 4.1-4.3 s on the runners (D5), the slowest single 0.9 s; a host 100 × slower still finishes, and a hung suite is cut after 10 minutes. |
+| `lib` `output_bytes` | 1 MiB | derived | 80 × the largest measured output (13,109 B, the baseline's dot reporter). |
+| `report_bytes` | 2 MiB | derived | 15.8 × the measured report (132,897-132,906 B); at least 10 × as for Cal.diy, so a report with long failure messages still fits. |
+| Step `output_bytes` | 8 MiB (`npm ci` 16 MiB) | chosen | The largest measured step output is 24,313 B (`migrate deploy`); a failing install prints one or more lines per package (2,078), so the limits keep a failure's whole text. |
+| `min_passed` | 578 | measured | The passed count on both legs in every run (D5); the exact count, not 99 %, by STOP 1, decision 3 (Alternatives). |
+| `max_live_copies` | 2 | chosen | A run's copy and the acceptance's second run; the acceptance asserts that a third is refused. |
 
 ### D5. Measured on the runners
 
