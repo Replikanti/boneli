@@ -317,7 +317,10 @@ pub trait Replica {
     /// Prepares the repository in `workspace`: runs the configuration's
     /// steps in a `Prepare` pod with `egress` as its only way out, seals the
     /// dependency directories and destroys the pod. A configuration without
-    /// egress takes no broker.
+    /// egress takes no broker. The operator's artifacts, files the runner
+    /// fetches and checks against their pins, are placed into the pod
+    /// before the first step; a configuration an agent wrote declares none
+    /// (ADR-070).
     fn prepare(
         &self,
         config: &ReplicaConfig,

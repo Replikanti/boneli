@@ -3250,6 +3250,9 @@ enum ReplicaBug {
     EgressEmptyForRefused,
     /// `egress` drops the last declared host.
     EgressDropsHost,
+    /// `check`, `egress` and `prepare` serve an agent's configuration as
+    /// the operator's, so its artifacts pass (ADR-070, D2).
+    AgentArtifacts,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
     /// Every run of every pod gets the first run's data.
@@ -3306,12 +3309,27 @@ struct ReplicaMutant {
     first: Mutex<Option<RunData>>,
 }
 
+impl ReplicaMutant {
+    /// The configuration as the inner adapter judges it: the operator's
+    /// under [`ReplicaBug::AgentArtifacts`], else as it is.
+    fn judged(&self, config: &ReplicaConfig) -> ReplicaConfig {
+        match self.bug {
+            ReplicaBug::AgentArtifacts => ReplicaConfig {
+                bytes: config.bytes.clone(),
+                origin: ImageOrigin::Operator,
+            },
+            _ => config.clone(),
+        }
+    }
+}
+
 impl Replica for ReplicaMutant {
     fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
-        self.inner.check(config)
+        self.inner.check(&self.judged(config))
     }
 
     fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        let config = &self.judged(config);
         match (self.bug, self.inner.egress(config)) {
             (ReplicaBug::EgressEmptyForRefused, Err(ReplicaError::Config { .. })) => Ok(Vec::new()),
             (ReplicaBug::EgressDropsHost, Ok(mut hosts)) => {
@@ -3328,6 +3346,7 @@ impl Replica for ReplicaMutant {
         workspace: &WorkspaceBytes,
         egress: Option<Broker>,
     ) -> Result<PreparedId, ReplicaError> {
+        let config = &self.judged(config);
         match self.bug {
             ReplicaBug::PrepareUnchecked if self.inner.check(config).is_err() => {
                 Ok(PreparedId::new(String::from("prepared-unchecked")))
@@ -3631,6 +3650,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         )],
         no_report: Vec::new(),
         runner_paths: replica_runner_paths(),
+        artifacts: false,
     }
 }
 
@@ -3739,6 +3759,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 ),
                 (b"replica-failing".to_vec(), replica_failing_script()),
                 (b"replica-nonzero".to_vec(), replica_nonzero_script()),
+                (
+                    b"replica-artifact".to_vec(),
+                    ReplicaScript {
+                        artifacts: true,
+                        ..replica_script(3)
+                    },
+                ),
             ]),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
@@ -3750,6 +3777,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             String::from("registry.npmjs.org:443"),
             String::from("binaries.prisma.sh:443"),
         ],
+        with_artifact: replica_config(b"replica-artifact"),
         silent: replica_config(b"replica-silent"),
         silent_single: Selection::Single {
             file: path("src/s.test.ts"),
@@ -4256,6 +4284,10 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::EgressEmptyForRefused,
         ),
         replica("egress-is-declared-hosts", ReplicaBug::EgressDropsHost),
+        replica(
+            "agent-config-declares-no-artifact",
+            ReplicaBug::AgentArtifacts,
+        ),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),

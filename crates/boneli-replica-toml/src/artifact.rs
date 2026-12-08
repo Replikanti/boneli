@@ -93,7 +93,7 @@ impl ArtifactUrl {
         if authority.contains(':') {
             return Err(InvalidUrl("must name a host without a port"));
         }
-        let host = name(authority).map_err(InvalidUrl)?;
+        let host = host_name(authority).map_err(InvalidUrl)?;
         if host != authority {
             return Err(InvalidUrl(
                 "must name its host in canonical form (lower case)",
@@ -138,7 +138,7 @@ impl fmt::Display for ArtifactUrl {
 /// `authority` as a host name on port 443 by ADR-003's grammar
 /// (`Target::parse_authority`, the egress proxy's own), canonical: lower
 /// case. An IP address is refused: a source names a host.
-fn name(authority: &str) -> Result<String, &'static str> {
+pub(crate) fn host_name(authority: &str) -> Result<String, &'static str> {
     let host = match Target::parse_authority(&format!("{authority}:{HTTPS_PORT}")) {
         Ok(Target::Authority { host, .. }) => host,
         _ => return Err("must name a host the HTTP layer accepts (ADR-003)"),
@@ -184,7 +184,8 @@ impl Location {
         if authority.contains(':') {
             return Err("the Location names a port other than 443 or an IP address");
         }
-        let host = name(authority).map_err(|_| "the Location's host is not a name of ADR-003")?;
+        let host =
+            host_name(authority).map_err(|_| "the Location's host is not a name of ADR-003")?;
         Ok(Location {
             host,
             target: target.to_owned(),
@@ -256,6 +257,18 @@ impl ArtifactTimeouts {
             .checked_mul(hops)
             .and_then(|setup| setup.checked_add(transfer))
             .and_then(|total| start.checked_add(total))
+    }
+}
+
+impl ArtifactTimeouts {
+    /// How long the placement of `bytes` into the Prepare pod may take
+    /// (ADR-070, D5), in milliseconds: one hop's `connection` for the
+    /// exec round trips and the transfer at `min_rate`, as the fetch would
+    /// give one hop. Saturates rather than wraps.
+    pub fn placement_ms(&self, bytes: u64) -> u64 {
+        let transfer = u128::from(bytes) * 1_000 / u128::from(self.min_rate);
+        let total = self.connection.as_millis().saturating_add(transfer);
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 }
 

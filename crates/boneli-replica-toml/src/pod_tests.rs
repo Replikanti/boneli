@@ -10,13 +10,15 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 
+use crate::artifact::ArtifactTimeouts;
 use crate::fake::{
     Call, DataLog, FakeData, FakeImages, FakeSandbox, FakeTimer, Knobs, ROOMY_STAT, SHELL, SHIM,
     SMALL_SIZES,
 };
+use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
-    CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, Parts, PartsProblem, RM,
-    ReplicaPods,
+    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, Parts,
+    PartsProblem, RM, ReplicaPods,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -216,10 +218,27 @@ struct Rig {
     data: Arc<Mutex<DataLog>>,
     plans: Arc<Mutex<Vec<DataPlan>>>,
     timer: Arc<FakeTimer>,
+    http: Arc<FakeHttp>,
 }
 
 impl Rig {
     fn with(knobs: Knobs, images: FakeImages, platform: &str) -> Rig {
+        Rig::fetching(knobs, images, platform, Some(ArtifactTimeouts::default()))
+    }
+
+    /// A rig whose adapter fetches artifacts from [`Rig::http`] under
+    /// `timeouts`, or fetches none.
+    fn fetching(
+        knobs: Knobs,
+        images: FakeImages,
+        platform: &str,
+        timeouts: Option<ArtifactTimeouts>,
+    ) -> Rig {
+        let http = Arc::new(FakeHttp::new());
+        let artifacts = timeouts.map(|timeouts| ArtifactFetch {
+            dial: Box::new(Shared(Arc::clone(&http))),
+            timeouts,
+        });
         let timer = Arc::new(FakeTimer::default());
         let images = Arc::new(images);
         let sandbox = Arc::new(
@@ -258,6 +277,7 @@ impl Rig {
             platform: String::from(platform),
             user: 999,
             policy: LoadPolicy::new(&["registry.npmjs.org:443"]).expect("a policy"),
+            artifacts,
         })
         .expect("valid parts")
         .with_timer(Box::new(Arc::clone(&timer)));
@@ -268,6 +288,7 @@ impl Rig {
             data,
             plans,
             timer,
+            http,
         }
     }
 
@@ -353,6 +374,12 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             &(unit(r#", "--pass=2""#, "", 3) + &integration(r#", "--pass=1""#, "", 1, true)),
         ),
         egress_hosts: vec![String::from("registry.npmjs.org:443")],
+        with_artifact: with_artifact_entries(&artifact_entry(
+            "skia",
+            "/tmp/skia.gz",
+            Some(("/a/x64.gz", &asset(1000, 1))),
+            Some(("/a/arm64.gz", &asset(1000, 2))),
+        )),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
@@ -1169,6 +1196,7 @@ fn parts_are_checked() {
             platform: String::from(platform),
             user,
             policy: LoadPolicy::default(),
+            artifacts: None,
         })
         .map(|_| ())
     };
@@ -1900,4 +1928,530 @@ fn runner_paths_of_a_prepared_layer() {
         rig.pods.runner_paths(&prepared),
         Err(ReplicaError::UnknownPrepared)
     );
+}
+
+// ------------------------------------------------ artifacts (ADR-070, D4)
+
+/// The host the fake origin serves artifacts on.
+const ASSETS: &str = "assets.example";
+
+/// `len` bytes that differ for every `seed`.
+fn asset(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|k| (k as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One `[[prepare.artifact]]` with a source per given architecture, each
+/// pinned to the bytes given with its path on [`ASSETS`].
+fn artifact_entry(
+    name: &str,
+    destination: &str,
+    amd64: Option<(&str, &[u8])>,
+    arm64: Option<(&str, &[u8])>,
+) -> String {
+    let mut out =
+        format!("\n[[prepare.artifact]]\nname = \"{name}\"\ndestination = \"{destination}\"\n");
+    for (key, source) in [("amd64", amd64), ("arm64", arm64)] {
+        if let Some((path, bytes)) = source {
+            out.push_str(&format!(
+                "{key} = {{ url = \"https://{ASSETS}{path}\", sha256 = \"{}\", bytes = {} }}\n",
+                hex(&boneli_https::Sha256::digest(bytes)),
+                bytes.len()
+            ));
+        }
+    }
+    out
+}
+
+/// The green fixture with `entries` before `[prepare.seal]`.
+fn with_artifact_entries(entries: &str) -> ReplicaConfig {
+    let head = HEAD.replacen("[prepare.seal]", &format!("{entries}\n[prepare.seal]"), 1);
+    operator(&format!("{head}{}", green_suites()))
+}
+
+/// The bytes the placement appends carried into the pod, in order, and
+/// the wall limit of each.
+fn appended(calls: &[Call]) -> (Vec<u8>, Vec<u64>) {
+    let mut bytes = Vec::new();
+    let mut walls = Vec::new();
+    for call in calls {
+        if let Call::Exec {
+            command, limits, ..
+        } = call
+            && command.args.get(1).map(String::as_str) == Some(crate::placement::PLACE_APPEND)
+        {
+            bytes.extend(crate::placement::decode(&command.args[4]).expect("base64"));
+            walls.push(limits.wall_ms);
+        }
+    }
+    (bytes, walls)
+}
+
+/// What each exec of the calls ran: its program, or the placement line
+/// it ran.
+fn exec_kinds(calls: &[Call]) -> Vec<String> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Create(_) => Some(String::from("create")),
+            Call::Exec { command, .. } => Some(match command.args.get(1).map(String::as_str) {
+                Some(crate::placement::PLACE_START) => String::from("place-start"),
+                Some(crate::placement::PLACE_APPEND) => String::from("place-append"),
+                _ if command.program == SHIM => command.args[3].clone(),
+                _ => command.program.clone(),
+            }),
+            Call::Seal { .. } => Some(String::from("seal")),
+            Call::Destroy(_) => Some(String::from("destroy")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A rig that serves `bytes` at `path` of [`ASSETS`].
+fn serving(rig: &Rig, path: &str, bytes: &[u8]) {
+    rig.http.answer(ASSETS, path, Reply::ok(bytes));
+}
+
+fn one_asset_config(len: usize) -> (ReplicaConfig, Vec<u8>) {
+    let bytes = asset(len, 7);
+    let config = with_artifact_entries(&artifact_entry(
+        "skia",
+        "/tmp/art/skia.gz",
+        Some(("/a/x64.gz", &bytes)),
+        None,
+    ));
+    (config, bytes)
+}
+
+#[track_caller]
+fn prepare_refused(got: &Result<boneli_app::PreparedId, ReplicaError>, needle: &str) -> String {
+    match got {
+        Err(ReplicaError::Prepare { detail }) => {
+            assert!(detail.contains(needle), "{needle:?} not in {detail:?}");
+            detail.clone()
+        }
+        other => panic!("expected Prepare naming {needle:?}, got {other:?}"),
+    }
+}
+
+/// The placement comes right after `create`, before the discovery and
+/// step 0: the start line, one append per chunk (200,000 bytes: 3), then
+/// `cat -- <destination>` with the pinned length as its output limit. The
+/// appends carry exactly the fetched bytes, which one plain `GET` got.
+#[test]
+fn artifacts_are_placed_before_the_first_step() {
+    let rig = Rig::new();
+    let (config, bytes) = one_asset_config(200_000);
+    serving(&rig, "/a/x64.gz", &bytes);
+    rig.prepare(&config).expect("prepare");
+    let calls = rig.sandbox.calls();
+    assert_eq!(
+        exec_kinds(&calls),
+        [
+            "create",
+            "place-start",
+            "place-append",
+            "place-append",
+            "place-append",
+            CAT,
+            FIND,
+            "/fake/step",
+            "/fake/step",
+            FIND,
+            "seal",
+            "destroy",
+        ]
+    );
+    let (placed, _) = appended(&calls);
+    assert_eq!(placed, bytes);
+    let cat = calls
+        .iter()
+        .find_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } if command.program == CAT => Some((command.clone(), *limits)),
+            _ => None,
+        })
+        .expect("the read-back");
+    assert_eq!(cat.0.args, ["--", "/tmp/art/skia.gz"]);
+    assert_eq!(cat.0.container.as_str(), "app");
+    assert_eq!(cat.1.output_bytes, 200_000);
+    // No time has passed on the fake clock: the whole placement deadline,
+    // 30,000 + 190 ms for 200,000 bytes.
+    assert_eq!(cat.1.wall_ms, 30_190);
+    let start = calls
+        .iter()
+        .find_map(|c| match c {
+            Call::Exec { command, .. }
+                if command.args.get(1).map(String::as_str)
+                    == Some(crate::placement::PLACE_START) =>
+            {
+                Some(command.clone())
+            }
+            _ => None,
+        })
+        .expect("the start");
+    assert_eq!(start.program, "/bin/sh");
+    assert_eq!(start.args[2], "boneli-artifact");
+    assert_eq!(start.args[3], "/tmp/art/skia.gz");
+    assert!(start.environment.is_empty());
+    let seen = rig.http.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        (seen[0].host.as_str(), seen[0].target.as_str()),
+        (ASSETS, "/a/x64.gz")
+    );
+}
+
+/// A placed file that is not the fetched one (a byte changed, the last
+/// chunk lost, a byte more) is `Prepare` naming the artifact: the pod is
+/// destroyed, and no step runs and nothing is sealed.
+#[test]
+fn placed_bytes_are_checked_again() {
+    for (what, change) in [
+        (
+            "a changed byte",
+            (|k: &mut Knobs| k.place_corrupt_at = Some(150_000)) as fn(&mut Knobs),
+        ),
+        ("the last chunk lost", |k| k.append_lost_at = Some(2)),
+        ("a byte more", |k| k.place_extra_byte = true),
+        ("the first byte changed", |k| k.place_corrupt_at = Some(0)),
+    ] {
+        let rig = Rig::knobs(change);
+        let (config, bytes) = one_asset_config(200_000);
+        serving(&rig, "/a/x64.gz", &bytes);
+        let got = rig.prepare(&config);
+        prepare_refused(&got, "prepare.artifact[0] skia (amd64)");
+        let kinds = exec_kinds(&rig.sandbox.calls());
+        assert!(
+            !kinds.iter().any(|k| k == "/fake/step" || k == "seal"),
+            "{what}: {kinds:?}"
+        );
+        assert_eq!(kinds.last().map(String::as_str), Some("destroy"), "{what}");
+        assert_eq!(rig.sandbox.live_pods(), 0, "{what}");
+        assert_eq!(rig.sandbox.live_layers(), 0, "{what}");
+    }
+}
+
+/// A start line that fails (a file already there, `mkdir`) or an append
+/// that exits non-zero is `Prepare`; the pod is destroyed and no later
+/// chunk is sent.
+#[test]
+fn placement_failures_abandon_the_pod() {
+    let rig = Rig::knobs(|k| k.place_start_fails = true);
+    let (config, bytes) = one_asset_config(200_000);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let detail = prepare_refused(
+        &rig.prepare(&config),
+        "prepare.artifact[0] skia (amd64): the start",
+    );
+    assert!(detail.contains("File exists"), "{detail}");
+    let kinds = exec_kinds(&rig.sandbox.calls());
+    assert_eq!(kinds, ["create", "place-start", "destroy"]);
+    let rig = Rig::knobs(|k| k.append_fails_at = Some(1));
+    serving(&rig, "/a/x64.gz", &bytes);
+    prepare_refused(
+        &rig.prepare(&config),
+        "prepare.artifact[0] skia (amd64): chunk 1",
+    );
+    let kinds = exec_kinds(&rig.sandbox.calls());
+    assert_eq!(
+        kinds,
+        [
+            "create",
+            "place-start",
+            "place-append",
+            "place-append",
+            "destroy"
+        ]
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// The read-back's wall limit, when it ran.
+fn readback_wall(calls: &[Call]) -> Option<u64> {
+    calls.iter().find_map(|c| match c {
+        Call::Exec {
+            command, limits, ..
+        } if command.program == CAT => Some(limits.wall_ms),
+        _ => None,
+    })
+}
+
+/// Each line's wall limit, the read-back's included, is the time left of
+/// the placement deadline, `connection + bytes / min_rate` from the start
+/// (30,000 + 187 ms for 196,602 bytes). The fake ends an exec at its wall
+/// limit as a sandbox does, so a line handed less than it needs times out,
+/// and a deadline that has passed stops the placement with `Prepare`.
+#[test]
+fn placement_deadline() {
+    let rig = Rig::knobs(|k| k.exec_ms = 7);
+    let (config, bytes) = one_asset_config(196_602);
+    serving(&rig, "/a/x64.gz", &bytes);
+    rig.prepare(&config).expect("prepare");
+    let calls = rig.sandbox.calls();
+    let start_wall = calls
+        .iter()
+        .find_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } if command.args.get(1).map(String::as_str) == Some(crate::placement::PLACE_START) => {
+                Some(limits.wall_ms)
+            }
+            _ => None,
+        })
+        .expect("the start");
+    assert_eq!(start_wall, 30_187);
+    assert_eq!(appended(&calls).1, [30_180, 30_173]);
+    assert_eq!(readback_wall(&calls), Some(30_166));
+    // 20 s per exec: the start leaves 10,187 ms for chunk 0, which is
+    // ended there; chunk 1 is never sent.
+    let rig = Rig::knobs(|k| k.exec_ms = 20_000);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let detail = prepare_refused(&rig.prepare(&config), "chunk 0: TimedOut");
+    assert!(!detail.contains("chunk 1"), "{detail}");
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [10_187]);
+    assert_eq!(readback_wall(&calls), None);
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    // 1 ms left is still a try, with a wall of 1, and an exec of 15,093 ms
+    // does not fit it.
+    let rig = Rig::knobs(|k| k.exec_ms = 15_093);
+    serving(&rig, "/a/x64.gz", &bytes);
+    prepare_refused(&rig.prepare(&config), "chunk 1: TimedOut");
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [15_094, 1]);
+    assert_eq!(readback_wall(&calls), None);
+    // A deadline reached exactly is passed: 197,133 bytes give 30,188 ms,
+    // and two execs of 15,094 ms (the second exactly its wall) end on it.
+    let bytes = asset(197_133, 7);
+    let config = with_artifact_entries(&artifact_entry(
+        "skia",
+        "/tmp/art/skia.gz",
+        Some(("/a/x64.gz", &bytes)),
+        None,
+    ));
+    let rig = Rig::knobs(|k| k.exec_ms = 15_094);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let detail = prepare_refused(&rig.prepare(&config), "placement deadline of 30188 ms");
+    assert!(detail.contains("before chunk 1"), "{detail}");
+    assert_eq!(appended(&rig.sandbox.calls()).1, [15_094]);
+    // The read-back is bounded by the same deadline. 197,133 bytes are 3
+    // chunks, so 4 lines of 7,547 ms end exactly on 30,188 ms and the
+    // read-back never runs.
+    let rig = Rig::knobs(|k| k.exec_ms = 7_547);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let detail = prepare_refused(&rig.prepare(&config), "placement deadline of 30188 ms");
+    assert!(detail.contains("before the read-back"), "{detail}");
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [22_641, 15_094, 7_547]);
+    assert_eq!(readback_wall(&calls), None);
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    // With 7,546 ms per line, 4 ms are left for the read-back, which is
+    // ended there.
+    let rig = Rig::knobs(|k| k.exec_ms = 7_546);
+    serving(&rig, "/a/x64.gz", &bytes);
+    prepare_refused(
+        &rig.prepare(&config),
+        "reading /tmp/art/skia.gz back: TimedOut",
+    );
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [22_642, 15_096, 7_550]);
+    assert_eq!(readback_wall(&calls), Some(4));
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// Any fetch failure of the first or the second artifact (another body
+/// of the same length, a longer body, a stall past the deadline) is
+/// `Prepare` naming that artifact, before any pull or pod: nothing is
+/// placed.
+#[test]
+fn failed_fetch_places_nothing() {
+    let a = asset(1_000, 1);
+    let b = asset(2_000, 2);
+    let config = with_artifact_entries(
+        &(artifact_entry("first", "/tmp/a", Some(("/a", &a)), None)
+            + &artifact_entry("second", "/tmp/b", Some(("/b", &b)), None)),
+    );
+    let fast = ArtifactTimeouts::new(
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(100),
+        1 << 30,
+    )
+    .expect("timeouts");
+    for (what, which, serve_a, serve_b) in [
+        (
+            "other bytes",
+            "prepare.artifact[0] first (amd64)",
+            Reply::ok(&asset(1_000, 9)),
+            Reply::ok(&b),
+        ),
+        (
+            "too long",
+            "prepare.artifact[1] second (amd64)",
+            Reply::ok(&a),
+            Reply::ok(&asset(2_001, 2)),
+        ),
+        (
+            "a stall",
+            "prepare.artifact[1] second (amd64)",
+            Reply::ok(&a),
+            Reply::Stall {
+                delay: std::time::Duration::from_secs(5),
+                then: Box::new(Reply::ok(&b)),
+            },
+        ),
+    ] {
+        let rig = Rig::fetching(knobs(), FakeImages::default(), "linux/amd64", Some(fast));
+        rig.http.answer(ASSETS, "/a", serve_a);
+        rig.http.answer(ASSETS, "/b", serve_b);
+        let got = rig.prepare(&config);
+        prepare_refused(&got, which);
+        assert!(rig.images.pulls().is_empty(), "{what}");
+        assert_eq!(rig.sandbox.creates(), 0, "{what}");
+        assert!(rig.sandbox.calls().is_empty(), "{what}");
+    }
+}
+
+/// A configuration that declares artifacts needs a runner that fetches
+/// them: without one, `check`, `egress` and `prepare` are `Config` and no
+/// pod is made. One without artifacts is served as before.
+#[test]
+fn artifacts_need_the_runners_fetcher() {
+    let rig = Rig::fetching(knobs(), FakeImages::default(), "linux/amd64", None);
+    let (config, _) = one_asset_config(10);
+    for got in [
+        rig.pods.check(&config),
+        rig.pods.egress(&config).map(|_| ()),
+    ] {
+        assert!(
+            matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains("fetches no artifacts")),
+            "{got:?}"
+        );
+    }
+    let got = rig.prepare(&config);
+    assert!(matches!(got, Err(ReplicaError::Config { .. })), "{got:?}");
+    assert_eq!(rig.sandbox.creates(), 0);
+    rig.prepare(&green())
+        .expect("no artifacts, no fetcher needed");
+}
+
+/// An agent's configuration with an artifact fetches nothing and makes
+/// no pod: `check`, `egress` and `prepare` refuse it with `Config`.
+#[test]
+fn agent_artifact_fetches_nothing() {
+    let rig = Rig::new();
+    let (mut config, bytes) = one_asset_config(1_000);
+    serving(&rig, "/a/x64.gz", &bytes);
+    rig.pods.check(&config).expect("the operator's loads");
+    config.origin = ImageOrigin::Agent;
+    assert!(matches!(
+        rig.pods.check(&config),
+        Err(ReplicaError::Config { .. })
+    ));
+    assert!(matches!(
+        rig.pods.egress(&config),
+        Err(ReplicaError::Config { .. })
+    ));
+    let got = rig.prepare(&config);
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail }) if detail.starts_with("prepare.artifact: ")),
+        "{got:?}"
+    );
+    assert!(rig.http.dials().is_empty());
+    assert!(rig.images.pulls().is_empty());
+    assert_eq!(rig.sandbox.creates(), 0);
+}
+
+/// Pins the loader refuses never reach the fetch, which takes any pin
+/// (review of part 1): a length past `MAX_ARTIFACT_BYTES`, and a sum past
+/// the Prepare pod's `tmp_bytes`.
+#[test]
+fn oversize_pins_never_reach_the_fetch() {
+    let rig = Rig::new();
+    let pin = hex(&boneli_https::Sha256::digest(b"x"));
+    let entry = |bytes: u64| {
+        format!(
+            "\n[[prepare.artifact]]\nname = \"big\"\ndestination = \"/tmp/big\"\n\
+             amd64 = {{ url = \"https://{ASSETS}/big\", sha256 = \"{pin}\", bytes = {bytes} }}\n"
+        )
+    };
+    for bytes in [268_435_457, 67_108_865] {
+        let config = with_artifact_entries(&entry(bytes));
+        let got = rig.prepare(&config);
+        assert!(
+            matches!(got, Err(ReplicaError::Config { .. })),
+            "{bytes}: {got:?}"
+        );
+    }
+    assert!(rig.http.dials().is_empty());
+    assert_eq!(rig.sandbox.creates(), 0);
+}
+
+/// With no egress the Prepare pod has no broker, and its artifacts are
+/// placed all the same.
+#[test]
+fn artifacts_without_egress() {
+    let rig = Rig::new();
+    let bytes = asset(5_000, 3);
+    let head = HEAD
+        .replacen("egress = [\"registry.npmjs.org:443\"]", "egress = []", 1)
+        .replacen(
+            "[prepare.seal]",
+            &format!(
+                "{}\n[prepare.seal]",
+                artifact_entry("a", "/tmp/a", Some(("/a", &bytes)), None)
+            ),
+            1,
+        );
+    serving(&rig, "/a", &bytes);
+    let config = operator(&format!("{head}{}", green_suites()));
+    rig.pods
+        .prepare(&config, &workspace(), None)
+        .expect("prepare");
+    let calls = rig.sandbox.calls();
+    let Some(Call::Create(spec)) = calls.first() else {
+        panic!("no create first: {calls:?}");
+    };
+    assert!(spec.brokers.is_empty());
+    assert_eq!(appended(&calls).0, bytes);
+    assert!(exec_kinds(&calls).iter().all(|k| k != SHIM));
+}
+
+/// An architecture without a source fetches and places nothing; with
+/// both, each platform fetches its own.
+#[test]
+fn artifacts_follow_the_platform() {
+    let x64 = asset(1_000, 4);
+    let arm = asset(1_500, 5);
+    let only_amd64 =
+        with_artifact_entries(&artifact_entry("a", "/tmp/a", Some(("/x64", &x64)), None));
+    let rig = Rig::with(knobs(), FakeImages::default(), "linux/arm64");
+    rig.prepare(&only_amd64).expect("prepare on arm64");
+    assert!(rig.http.dials().is_empty());
+    assert!(
+        !exec_kinds(&rig.sandbox.calls())
+            .iter()
+            .any(|k| k.starts_with("place") || k == CAT)
+    );
+    let both = with_artifact_entries(&artifact_entry(
+        "a",
+        "/tmp/a",
+        Some(("/x64", &x64)),
+        Some(("/arm", &arm)),
+    ));
+    for (platform, path, bytes) in [("linux/amd64", "/x64", &x64), ("linux/arm64", "/arm", &arm)] {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        serving(&rig, "/x64", &x64);
+        serving(&rig, "/arm", &arm);
+        rig.prepare(&both).expect("prepare");
+        let seen: Vec<String> = rig.http.seen().into_iter().map(|s| s.target).collect();
+        assert_eq!(seen, [path], "{platform}");
+        assert_eq!(&appended(&rig.sandbox.calls()).0, bytes, "{platform}");
+    }
 }

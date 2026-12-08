@@ -22,12 +22,14 @@
 //!   besides the report;
 //! - [`artifact`]: the fetch of an operator artifact on the runner, an
 //!   `https` file pinned by its length and SHA-256, through the
-//!   composition root's `Dial` (#243, ADR-070, D3).
+//!   composition root's `Dial` (#243, ADR-070, D3); the pod adapter
+//!   places it into the Prepare pod before the first step (D4).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod artifact;
 pub mod config;
 pub mod junit;
+mod placement;
 pub mod pod;
 pub mod readback;
 pub mod template;
@@ -35,7 +37,8 @@ pub mod verdict;
 
 pub use config::{Arch, Config, LoadPolicy, load};
 pub use pod::{
-    DataAdapter, DataFactory, DataPlan, EGRESS_BROKER, Parts, PartsProblem, ReplicaPods,
+    ArtifactFetch, DataAdapter, DataFactory, DataPlan, EGRESS_BROKER, Parts, PartsProblem,
+    ReplicaPods,
 };
 
 use boneli_app::{ReplicaConfig, ReplicaError};

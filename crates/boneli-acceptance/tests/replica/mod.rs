@@ -19,23 +19,36 @@
 //! wall time of every step, what the egress let through and refused, and
 //! the Node version the reporter layout of `boneli_replica_toml::junit`
 //! was measured on.
+//!
+//! `artifact_placement` prepares a configuration with one operator
+//! artifact of 200,000 bytes (3 chunks) that an in-test fake origin
+//! serves (ADR-070, D4) in the smallest Prepare pod the format allows
+//! (`processes = 4`), with the real image's `sh`, `mkdir` and `base64`;
+//! its steps check the placed file with `sha256sum` and copy it into a
+//! sealed directory, which a `Verify` pod then reads. It prints the time
+//! of every placement exec.
 
 use std::fs;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, Command, ExitStatus, ImageOrigin, ImageRef, ImageStore,
-    Limits, Phase, PreparedId, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    Sandbox, Selection, TestReport, WorkspaceBytes,
+    Broker, BrokerName, CaseOutcome, Command, ExecResult, ExitStatus, ImageOrigin, ImageRef,
+    ImageStore, LayerRef, Limits, Phase, PreparedId, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    ServiceRefusals, TestReport, WorkspaceBytes,
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::RunId;
+use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
+use boneli_replica_toml::artifact::ArtifactTimeouts;
 use boneli_replica_toml::{
-    DataAdapter, DataPlan, EGRESS_BROKER, LoadPolicy, Parts, ReplicaPods, load,
+    ArtifactFetch, DataAdapter, DataPlan, EGRESS_BROKER, LoadPolicy, Parts, ReplicaPods, load,
 };
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH,
@@ -419,6 +432,12 @@ fn parts<S: Sandbox>(
         platform: platform().to_owned(),
         user: USER,
         policy: LoadPolicy::default(),
+        // The shipped replicas' artifacts come from the network, as the
+        // runner fetches them (ADR-070, D3).
+        artifacts: Some(ArtifactFetch {
+            dial: dial(),
+            timeouts: ArtifactTimeouts::default(),
+        }),
     }
 }
 
@@ -825,4 +844,344 @@ fn cal_diy() {
 #[ignore = "network: GitHub, Docker Hub, registry.npmjs.org and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn documenso() {
     documenso::documenso();
+}
+
+// ------------------------------------------------- artifacts (ADR-070, D4)
+
+/// The artifact of `artifact_placement`: 3 chunks of the placement
+/// (98,301 + 98,301 + 3,398 bytes).
+const ARTIFACT_BYTES: usize = 200_000;
+
+/// Where the artifact goes in the Prepare pod.
+const ARTIFACT_AT: &str = "/tmp/boneli-artifacts/blob.bin";
+
+/// The host the fake origin answers for; no request leaves the test.
+const ARTIFACT_HOST: &str = "assets.example";
+
+/// An origin in the test: every dial gets a connection whose peer reads
+/// one request head and answers `200` with the body. It records each
+/// request head.
+struct FakeOrigin {
+    body: Arc<Vec<u8>>,
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Dial for FakeOrigin {
+    fn dial(&self, host: &str, port: u16, _deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        assert_eq!(
+            (host, port),
+            (ARTIFACT_HOST, 443),
+            "the fetch dialed elsewhere"
+        );
+        let (client, mut server) = UnixStream::pair()?;
+        let body = Arc::clone(&self.body);
+        let heads = Arc::clone(&self.heads);
+        std::thread::spawn(move || {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match server.read(&mut byte) {
+                    Ok(1) if head.len() < 1 << 16 => head.push(byte[0]),
+                    _ => return,
+                }
+            }
+            heads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let mut out =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            out.extend_from_slice(&body);
+            let _ = server.write_all(&out);
+        });
+        Ok(Box::new(client))
+    }
+}
+
+/// The Linux sandbox with every placement exec timed and printed.
+struct PlacementTimer {
+    pod: Arc<LinuxSandbox>,
+    /// The wall time of each placement exec, in microseconds.
+    micros: Mutex<Vec<(String, u128)>>,
+}
+
+impl Sandbox for PlacementTimer {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let started = Instant::now();
+        let result = self.pod.exec(id, command, limits);
+        let micros = started.elapsed().as_micros();
+        let what = match command.args.get(2).map(String::as_str) {
+            Some("boneli-artifact") if command.args.len() == 4 => String::from("start"),
+            Some("boneli-artifact") => String::from("append"),
+            _ => format!("{} {}", command.program, command.args.join(" ")),
+        };
+        println!(
+            "replica acceptance: exec {}: {:.1} ms, {:?} (limits {} ms, {} B)",
+            what.chars().take(120).collect::<String>(),
+            micros as f64 / 1_000.0,
+            result.as_ref().map(|o| &o.status),
+            limits.wall_ms,
+            limits.output_bytes
+        );
+        if let Ok(out) = &result
+            && out.status != ExitStatus::Code(0)
+        {
+            println!(
+                "replica acceptance: --- stderr\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        self.micros
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((what, micros));
+        result
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.pod.seal(id, paths)
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A configuration of `node:22` alone, offline, in the smallest Prepare
+/// pod the format allows (`processes = 4`: the anchor and three tasks of
+/// an exec), with one artifact pinned to `sha256`.
+fn artifact_config(sha256: &str) -> String {
+    format!(
+        r#"format = 1
+name = "artifact-placement"
+
+[[container]]
+name = "app"
+image = "library/node"
+digest = "{NODE}"
+
+[limits.prepare]
+memory_bytes = 536870912
+processes = 4
+cpu_millis = 1000
+workspace_bytes = 67108864
+workspace_inodes = 1000
+tmp_bytes = 67108864
+shm_bytes = 67108864
+
+[limits.run]
+memory_bytes = 536870912
+processes = 16
+cpu_millis = 1000
+workspace_bytes = 67108864
+workspace_inodes = 1000
+tmp_bytes = 67108864
+shm_bytes = 67108864
+
+[prepare]
+egress = []
+egress_port = 61000
+
+[[prepare.artifact]]
+name = "blob"
+destination = "{ARTIFACT_AT}"
+amd64 = {{ url = "https://{ARTIFACT_HOST}/releases/blob-amd64.bin", sha256 = "{sha256}", bytes = {ARTIFACT_BYTES} }}
+arm64 = {{ url = "https://{ARTIFACT_HOST}/releases/blob-arm64.bin", sha256 = "{sha256}", bytes = {ARTIFACT_BYTES} }}
+
+# The placed file has the pinned hash in the pod (sha256sum's own check).
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "echo \"$1  $2\" | /usr/bin/sha256sum -c -", "check", "{sha256}", "{ARTIFACT_AT}"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {{}}
+
+# The configuration's own step takes it into the sealed tree.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "/bin/mkdir -p /workspace/deps && /bin/cp -- \"$1\" /workspace/deps/blob.bin", "copy", "{ARTIFACT_AT}"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {{}}
+
+[prepare.seal]
+paths = ["deps"]
+
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 1048576
+failure_exit = 1
+runner_paths = []
+
+[[tests.suite]]
+name = "node"
+suffixes = [".test.js"]
+baseline = ["/usr/local/bin/node", "--test", "--test-reporter=junit", "--test-reporter-destination={{junit}}", "test/*.test.js"]
+single = ["/usr/local/bin/node", "--test", "--test-reporter=junit", "--test-reporter-destination={{junit}}", "--test-name-pattern", "{{test_name_pattern}}", "{{test_file}}"]
+wall_ms = 300000
+output_bytes = 1048576
+min_passed = 1
+environment = {{}}
+"#
+    )
+}
+
+/// An operator artifact reaches the real Prepare pod before its steps,
+/// through the image's own `sh`, `mkdir` and `base64`, in the smallest
+/// pod the format allows, and what a step makes of it is sealed
+/// (ADR-070, D4).
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn artifact_placement() {
+    let total = Instant::now();
+    let scratch = Scratch::new("artifact");
+    let shim = shim_copy(&scratch);
+    let store = image_store(&scratch);
+    pull_images(&store, [("library/node", NODE)]);
+    let linux = linux_sandbox(&scratch, &store, shim);
+    let timer = Arc::new(PlacementTimer {
+        pod: Arc::clone(&linux),
+        micros: Mutex::new(Vec::new()),
+    });
+    let db = ImageRef {
+        name: "library/postgres".to_owned(),
+        digest: POSTGRES.to_owned(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
+    let body: Vec<u8> = (0..ARTIFACT_BYTES as u32)
+        .map(|k| (k.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let sha256 = hex(&Sha256::digest(&body));
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let mut parts = parts(Arc::clone(&timer), &linux, &store, db);
+    parts.artifacts = Some(ArtifactFetch {
+        dial: Box::new(FakeOrigin {
+            body: Arc::new(body.clone()),
+            heads: Arc::clone(&heads),
+        }),
+        timeouts: ArtifactTimeouts::default(),
+    });
+    let pods = ReplicaPods::new(parts).expect("the parts");
+    let mut held = Held {
+        pods: &pods,
+        open: Vec::new(),
+        prepared: Vec::new(),
+    };
+    let config = operator(&artifact_config(&sha256));
+    let workspace = super::workspace_of(vec![("README", b"artifact placement\n".to_vec())]);
+
+    let prepared = timed("prepare (fetch, placement, steps, seal)", || {
+        pods.prepare(&config, &workspace, None)
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    held.prepared.push(prepared.clone());
+    let heads = heads.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let arch = if platform() == "linux/amd64" {
+        "amd64"
+    } else {
+        "arm64"
+    };
+    assert!(
+        heads[0].starts_with(&format!("GET /releases/blob-{arch}.bin HTTP/1.1\r\n")),
+        "{heads:?}"
+    );
+    let micros = timer
+        .micros
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let placement: Vec<&(String, u128)> = micros
+        .iter()
+        .take_while(|(what, _)| !what.starts_with("/bin/sh -c echo"))
+        .collect();
+    let kinds: Vec<&str> = placement.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start",
+            "append",
+            "append",
+            "append",
+            &format!("/bin/cat -- {ARTIFACT_AT}")
+        ],
+        "the placement ran first, in 3 chunks, then the read-back"
+    );
+    let sum: u128 = placement.iter().map(|(_, m)| m).sum();
+    println!(
+        "replica acceptance: placement of {ARTIFACT_BYTES} B in 3 chunks with the read-back: \
+         {:.1} ms; appends {:?} µs",
+        sum as f64 / 1_000.0,
+        placement
+            .iter()
+            .filter(|(w, _)| w == "append")
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>()
+    );
+
+    // The sealed copy in an offline Verify pod.
+    let pod = timed("open (the sealed copy)", || {
+        pods.open(&prepared, Phase::Verify, &workspace, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    held.open.push(pod.clone());
+    let id = pods.sandbox(&pod).expect("the pod's sandbox");
+    let out = pods
+        .sandbox_port()
+        .exec(
+            &id,
+            &Command {
+                container: super::name("app"),
+                program: String::from("/usr/bin/sha256sum"),
+                args: vec![String::from("/workspace/deps/blob.bin")],
+                environment: vec![],
+            },
+            &Limits {
+                wall_ms: 60_000,
+                output_bytes: 1 << 16,
+            },
+        )
+        .expect("sha256sum");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status, ExitStatus::Code(0), "{stdout}");
+    assert!(stdout.starts_with(&sha256), "{stdout}");
+    drop(held);
+    println!(
+        "replica acceptance: artifact_placement in {:.1} s",
+        total.elapsed().as_secs_f64()
+    );
 }

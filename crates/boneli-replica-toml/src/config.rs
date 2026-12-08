@@ -20,6 +20,7 @@ use boneli_app::{
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
 
+use crate::artifact::{self, ArtifactUrl};
 use crate::junit::WORKSPACE_PREFIX;
 use crate::template::{Placeholder, Template, escape_for_detail};
 
@@ -68,6 +69,26 @@ pub const MAX_OUTPUT_BYTES: u64 = 268_435_456;
 pub const MAX_MIN_PASSED: u64 = 100_000;
 /// Bytes of a pinned repository URL, inclusive.
 pub const MAX_URL_BYTES: usize = 2_048;
+/// Operator artifacts of one configuration, inclusive: 8 times the one the
+/// first consumer needs (ADR-070, D5).
+pub const MAX_ARTIFACTS: usize = 8;
+/// The most bytes of one artifact, and of one architecture's artifacts
+/// together, inclusive: 256 MiB, the output bound of one exec, which the
+/// read-back after the placement is (ADR-058 D8, ADR-070 D5). The fetch
+/// takes any pin, so this bound holds only because the loader checks it
+/// before anything is fetched.
+pub const MAX_ARTIFACT_BYTES: u64 = 268_435_456;
+/// The page the loader charges each artifact in against the Prepare pod's
+/// `/tmp`: 64 KiB, the largest Linux page size. tmpfs charges a file whole
+/// pages of the host's size, at most this one, and holds at least
+/// `tmp_bytes`; directories, names and inodes take no pages. So artifacts
+/// whose lengths rounded up to this page sum to at most `tmp_bytes` fit on
+/// any host (ADR-070, D5).
+const TMPFS_PAGE_BYTES: u64 = 65_536;
+/// Redirect hosts of one artifact, inclusive (ADR-070, D5).
+pub const MAX_REDIRECT_HOSTS: usize = 4;
+/// The prefix of every artifact destination: the Prepare pod's `/tmp`.
+pub const ARTIFACT_PREFIX: &str = "/tmp/";
 
 /// The egress port a prepare entry must name: HTTPS.
 pub const EGRESS_PORT: u16 = 443;
@@ -116,6 +137,23 @@ impl Arch {
         match self {
             Arch::Amd64 => "exclude_amd64",
             Arch::Arm64 => "exclude_arm64",
+        }
+    }
+
+    /// The architecture as the platform and an artifact's key name it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Arch::Amd64 => "amd64",
+            Arch::Arm64 => "arm64",
+        }
+    }
+
+    /// Its place in [`Arch::ALL`] and in the format's per-architecture
+    /// arrays.
+    fn index(self) -> usize {
+        match self {
+            Arch::Amd64 => 0,
+            Arch::Arm64 => 1,
         }
     }
 }
@@ -221,6 +259,41 @@ pub struct Seal {
     pub discover: Option<String>,
 }
 
+/// Where one architecture's copy of an artifact comes from, and its pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    /// The `https` URL the runner fetches it from.
+    pub url: ArtifactUrl,
+    /// Its SHA-256.
+    pub sha256: [u8; 32],
+    /// Its exact length, 1 to [`MAX_ARTIFACT_BYTES`].
+    pub bytes: u64,
+}
+
+/// One `[[prepare.artifact]]` (ADR-070, D1): a file the runner fetches,
+/// checks against its pins and places into the Prepare pod before the
+/// first step. Only the operator declares one (D2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artifact {
+    /// Its name, unique among the artifacts.
+    pub name: String,
+    /// Where it is placed: `/tmp/` and a canonical relative path, visible
+    /// ASCII.
+    pub destination: String,
+    /// Its source on amd64 and on arm64, in [`Arch::ALL`] order; at least
+    /// one. An architecture without one fetches and places nothing.
+    pub sources: [Option<Source>; 2],
+    /// The hosts a redirect may lead to besides the URL's own, canonical.
+    pub redirect_hosts: Vec<String>,
+}
+
+impl Artifact {
+    /// The source on `arch`, if the artifact has one there.
+    pub fn source_on(&self, arch: Arch) -> Option<&Source> {
+        self.sources[arch.index()].as_ref()
+    }
+}
+
 /// `[prepare]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepare {
@@ -228,6 +301,9 @@ pub struct Prepare {
     pub egress: Vec<String>,
     /// The port the shim forwards to the egress broker inside the pod.
     pub egress_port: u16,
+    /// The operator's artifacts, in file order; empty when the key is
+    /// absent.
+    pub artifacts: Vec<Artifact>,
     /// The steps, in the first container.
     pub steps: Vec<Step>,
     /// What is sealed.
@@ -293,11 +369,7 @@ impl Suite {
     /// is not run, so nothing about it is judged.
     pub fn baseline_on(&self, arch: Arch) -> Argv {
         let mut argv = self.baseline.clone();
-        let k = match arch {
-            Arch::Amd64 => 0,
-            Arch::Arm64 => 1,
-        };
-        argv.args.extend(self.exclude[k].iter().cloned());
+        argv.args.extend(self.exclude[arch.index()].iter().cloned());
         argv
     }
 }
@@ -878,12 +950,24 @@ fn prepare(
     containers: &[Container],
     origin: ImageOrigin,
     policy: &LoadPolicy,
+    tmp_bytes: u64,
 ) -> Res<Prepare> {
     let k = Keys::new(
         as_table("prepare", value)?,
         "prepare",
-        &["egress", "egress_port", "step", "seal"],
+        &["egress", "egress_port", "artifact", "step", "seal"],
     )?;
+    // The key alone refuses an agent's configuration, before any entry is
+    // read: an artifact is a pinned binary the install trusts and runs,
+    // and the loader cannot judge an agent's choice of one (ADR-070, D2).
+    let artifact_value = k.optional("artifact");
+    if artifact_value.is_some() && origin == ImageOrigin::Agent {
+        return Err(refuse(
+            &k.path("artifact"),
+            "a configuration an agent wrote declares no artifact; only the operator does \
+             (ADR-070, D2)",
+        ));
+    }
     let entries = k.array("egress")?;
     count(&k.path("egress"), entries.len(), 0, MAX_EGRESS)?;
     let mut egress: Vec<String> = Vec::new();
@@ -906,6 +990,10 @@ fn prepare(
     let port = k.integer("egress_port", 1, u64::from(u16::MAX))?;
     let egress_port =
         u16::try_from(port).map_err(|_| refuse(&k.path("egress_port"), "too large"))?;
+    let artifacts = match artifact_value {
+        Some(v) => artifacts(&k.path("artifact"), v, tmp_bytes)?,
+        None => Vec::new(),
+    };
     let steps = steps(
         &k.path("step"),
         k.required("step")?,
@@ -931,9 +1019,191 @@ fn prepare(
     Ok(Prepare {
         egress,
         egress_port,
+        artifacts,
         steps,
         seal,
     })
+}
+
+const ARTIFACT_KEYS: &[&str] = &["name", "destination", "amd64", "arm64", "redirect_hosts"];
+
+/// `prepare.artifact`: 1 to [`MAX_ARTIFACTS`] entries, unique names,
+/// destinations neither equal nor one beneath another, and per
+/// architecture a sum of pinned lengths within [`MAX_ARTIFACT_BYTES`] and,
+/// each length rounded up to whole 64 KiB pages, within the Prepare pod's
+/// `tmp_bytes`, where the destinations lie
+/// (ADR-070, D1 and D5). These bounds are what keeps the fetch, which
+/// takes any pin, and the read-back within their memory.
+fn artifacts(at: &str, value: &Value, tmp_bytes: u64) -> Res<Vec<Artifact>> {
+    let items = as_array(at, value)?;
+    count(at, items.len(), 1, MAX_ARTIFACTS)?;
+    let artifacts = items
+        .iter()
+        .enumerate()
+        .map(|(n, item)| artifact(&format!("{at}[{n}]"), item))
+        .collect::<Res<Vec<Artifact>>>()?;
+    if let Some(name) = duplicate(artifacts.iter().map(|a| a.name.as_str())) {
+        return Err(refuse(at, format!("two artifacts are named {name:?}")));
+    }
+    let places = artifacts
+        .iter()
+        .map(|a| {
+            let rest = a
+                .destination
+                .strip_prefix(ARTIFACT_PREFIX)
+                .unwrap_or_default();
+            RelativePath::parse(rest).map_err(|_| refuse(at, "a destination is not canonical"))
+        })
+        .collect::<Res<Vec<RelativePath>>>()?;
+    if let Some((a, b)) = overlapping_paths(&places) {
+        return Err(refuse(
+            at,
+            format!(
+                "the destinations {ARTIFACT_PREFIX}{} and {ARTIFACT_PREFIX}{} are equal or one \
+                 lies beneath the other",
+                a.as_str(),
+                b.as_str()
+            ),
+        ));
+    }
+    for arch in Arch::ALL {
+        let sum = artifacts
+            .iter()
+            .filter_map(|a| a.source_on(arch))
+            .fold(0u64, |sum, s| sum.saturating_add(s.bytes));
+        if sum > MAX_ARTIFACT_BYTES {
+            return Err(refuse(
+                at,
+                format!(
+                    "the {} artifacts hold {sum} bytes together, at most {MAX_ARTIFACT_BYTES}",
+                    arch.key()
+                ),
+            ));
+        }
+        let charged = artifacts
+            .iter()
+            .filter_map(|a| a.source_on(arch))
+            .fold(0u64, |sum, s| {
+                let pages = s.bytes.div_ceil(TMPFS_PAGE_BYTES);
+                sum.saturating_add(pages.saturating_mul(TMPFS_PAGE_BYTES))
+            });
+        if charged > tmp_bytes {
+            return Err(refuse(
+                at,
+                format!(
+                    "the {} artifacts take {charged} bytes in whole pages of {TMPFS_PAGE_BYTES} \
+                     bytes, more than the Prepare pod's /tmp of limits.prepare.tmp_bytes \
+                     {tmp_bytes}",
+                    arch.key()
+                ),
+            ));
+        }
+    }
+    Ok(artifacts)
+}
+
+fn artifact(at: &str, value: &Value) -> Res<Artifact> {
+    let k = Keys::new(as_table(at, value)?, at, ARTIFACT_KEYS)?;
+    let name = plain_name(&k.path("name"), k.string("name")?)?;
+    let destination = destination(&k.path("destination"), k.string("destination")?)?;
+    let mut sources: [Option<Source>; 2] = [None, None];
+    for (slot, arch) in sources.iter_mut().zip(Arch::ALL) {
+        if let Some(v) = k.optional(arch.key()) {
+            *slot = Some(source(&k.path(arch.key()), v)?);
+        }
+    }
+    if sources.iter().all(Option::is_none) {
+        return Err(refuse(
+            at,
+            "no source: an artifact has amd64, arm64 or both",
+        ));
+    }
+    let redirect_hosts = match k.optional("redirect_hosts") {
+        Some(v) => redirect_hosts(&k.path("redirect_hosts"), v)?,
+        None => Vec::new(),
+    };
+    Ok(Artifact {
+        name,
+        destination,
+        sources,
+        redirect_hosts,
+    })
+}
+
+/// `/tmp/` and a canonical relative path, in visible ASCII (0x21 to 0x7E),
+/// at most [`MAX_ARG_BYTES`]: it reaches the placement's shell only as a
+/// positional argument, and it is shown in details as it is.
+fn destination(at: &str, text: &str) -> Res<String> {
+    let visible = text.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    let ok = text.len() <= MAX_ARG_BYTES
+        && visible
+        && text
+            .strip_prefix(ARTIFACT_PREFIX)
+            .is_some_and(|rest| RelativePath::parse(rest).is_ok());
+    if ok {
+        Ok(String::from(text))
+    } else {
+        Err(refuse(
+            at,
+            format!(
+                "{:?} is not /tmp/ and a canonical relative path of visible ASCII, at most \
+                 {MAX_ARG_BYTES} bytes",
+                escape_for_detail(text)
+            ),
+        ))
+    }
+}
+
+fn source(at: &str, value: &Value) -> Res<Source> {
+    let k = Keys::new(as_table(at, value)?, at, &["url", "sha256", "bytes"])?;
+    let url = ArtifactUrl::parse(k.string("url")?).map_err(|e| refuse(&k.path("url"), e))?;
+    let text = k.string("sha256")?;
+    if !lower_hex(text, 64) {
+        return Err(refuse(
+            &k.path("sha256"),
+            "64 lowercase hexadecimal digits, without a prefix",
+        ));
+    }
+    let mut sha256 = [0u8; 32];
+    for (byte, pair) in sha256.iter_mut().zip(text.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).unwrap_or_default();
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| refuse(&k.path("sha256"), "not hex"))?;
+    }
+    Ok(Source {
+        url,
+        sha256,
+        bytes: k.integer("bytes", 1, MAX_ARTIFACT_BYTES)?,
+    })
+}
+
+/// 1 to [`MAX_REDIRECT_HOSTS`] host names in ADR-003's grammar, without a
+/// port and not an IP address, canonical and unique. GitHub's hosts are
+/// allowed: the runner follows the redirect, not the sandbox (ADR-070,
+/// D3).
+fn redirect_hosts(at: &str, value: &Value) -> Res<Vec<String>> {
+    let items = as_array(at, value)?;
+    count(at, items.len(), 1, MAX_REDIRECT_HOSTS)?;
+    let mut hosts: Vec<String> = Vec::new();
+    for (n, item) in items.iter().enumerate() {
+        let at = format!("{at}[{n}]");
+        let text = as_string(&at, item)?;
+        if text.contains(':') {
+            return Err(refuse(
+                &at,
+                format!(
+                    "{:?} is not a host name without a port",
+                    escape_for_detail(text)
+                ),
+            ));
+        }
+        let host = artifact::host_name(text)
+            .map_err(|why| refuse(&at, format!("{:?} {why}", escape_for_detail(text))))?;
+        if hosts.contains(&host) {
+            return Err(refuse(&at, format!("{host} is listed twice")));
+        }
+        hosts.push(host);
+    }
+    Ok(hosts)
 }
 
 fn seal(table: &Table) -> Res<Seal> {
@@ -1385,7 +1655,13 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
             format!("two services are named {name:?}"),
         ));
     }
-    let prepare = prepare(k.required("prepare")?, &containers, config.origin, policy)?;
+    let prepare = prepare(
+        k.required("prepare")?,
+        &containers,
+        config.origin,
+        policy,
+        prepare_limits.tmp_bytes,
+    )?;
     let setup = match k.optional("setup") {
         None => Vec::new(),
         Some(v) => {
