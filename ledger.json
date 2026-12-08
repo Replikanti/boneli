@@ -2538,16 +2538,16 @@
    "title": "boneli-forge-github, boneli-tuf: retry once when a fresh connection shows input before the request",
    "epic": null,
    "order": 99,
-   "state": "pr-review",
-   "owner": "74a5725d",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 247,
    "note": "PR 1 #236 merged bfb5d07; PR 2 (forge + TUF) in progress",
-   "updated_at": "2026-12-08T11:22:09+00:00",
+   "updated_at": "2026-12-08T11:50:16+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2713,14 +2713,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T00:19:02+00:00",
-   "issue": 231,
-   "from": "ready",
-   "to": "claimed",
-   "by": "7b702468",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T00:24:09+00:00",
    "issue": 199,
@@ -3112,6 +3104,14 @@
    "to": "pr-review",
    "by": "74a5725d",
    "note": null
+  },
+  {
+   "at": "2026-12-08T11:50:16+00:00",
+   "issue": 224,
+   "from": "pr-review",
+   "to": "done",
+   "by": "74a5725d",
+   "note": null
   }
  ],
  "open": [
@@ -3136,14 +3136,13 @@
   208,
   216,
   221,
-  224,
   232,
   233,
   234,
   243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T11:22:09+00:00",
+ "updated_at": "2026-12-08T11:50:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
