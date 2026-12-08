@@ -31,15 +31,17 @@ use std::time::Instant;
 
 use boneli_app::{
     CaseOutcome, Command, ExecResult, ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits,
-    Phase, RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
+    Phase, Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport,
+    WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
 use boneli_replica_toml::config::{Argv, Suite};
-use boneli_replica_toml::verdict::file_test;
-use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, load};
+use boneli_replica_toml::template::Values;
+use boneli_replica_toml::verdict::{self, SuiteOutput, file_test};
+use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, junit, load};
 use boneli_sandbox_linux::tree::{
     FIEMAP_ABOVE_BYTES, MAX_SEAL_NODES, ONE_EXTENT_BYTES, SEAL_METADATA_BUDGET, most_extents,
 };
@@ -135,7 +137,47 @@ pub(super) struct Checks {
     /// File shapes go to: inside the suite's reach, outside every
     /// directory of the checkout.
     pub scratch_dir: &'static str,
+    /// A test file planted in a suite whose cases pass and whose
+    /// rejections go unhandled: its run must still be `NoReport` under the
+    /// suite's exclusions (ADR-071, D3).
+    pub rejection_probe: Option<Probe>,
 }
+
+/// Where [`rejection_probe`] plants its file: the suite whose baseline
+/// runs it and the file's path from the workspace root.
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    pub suite: &'static str,
+    pub file: &'static str,
+}
+
+/// The probe's two cases (ADR-071, D3): one that rejects a promise nobody
+/// handles, and one that leaves a `vi.waitFor` unawaited until it times
+/// out while the case waits, which is how the excluded
+/// `reschedule.test.ts` rejects. Both pass; the rejections do not belong
+/// to a case.
+const PROBE_SOURCE: &str = r#"import { expect, test, vi } from "vitest";
+
+test("boneli probe: a rejection nobody handles", () => {
+  void Promise.reject(new Error("boneli probe: unhandled rejection"));
+  expect(1).toBe(1);
+});
+
+test("boneli probe: an unawaited vi.waitFor", async () => {
+  void vi.waitFor(
+    () => {
+      throw new Error("boneli probe: vi.waitFor timed out");
+    },
+    { timeout: 50, interval: 10 },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(1).toBe(1);
+});
+"#;
+
+/// The probe's report, apart from `tests.junit`, so the layout check
+/// below the baseline still reads the baseline's report.
+const PROBE_REPORT: &str = "/tmp/boneli-probe.xml";
 
 /// The shipped configuration `file`, from the workspace root.
 fn config_text(file: &str) -> String {
@@ -807,6 +849,116 @@ fn exclusions(suite: &Suite, arch: Arch) -> Vec<String> {
         .collect()
 }
 
+/// Plants `probe.file` in the pod and runs its suite's baseline on this
+/// platform on that file alone, exclusions included, with the report at
+/// [`PROBE_REPORT`] and the suite's literal variables (ADR-071, D3). The
+/// file filter goes after the baseline's own arguments and before the
+/// exclusions, where vitest reads `--exclude` after a file filter
+/// (ADR-058, D5). The verdict of the suite alone must be `NoReport`
+/// because the exit status and the report disagree: every case passed,
+/// only the rejections failed the run. A probe vitest did not collect, or
+/// whose rejections did not fire, fails here. The file and the report are
+/// removed afterwards.
+fn rejection_probe(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, arch: Arch, probe: Probe) {
+    let suite = loaded
+        .tests
+        .suites
+        .iter()
+        .find(|s| s.name == probe.suite)
+        .unwrap_or_else(|| panic!("no suite {}", probe.suite));
+    let values = Values {
+        junit: Some(PROBE_REPORT.to_owned()),
+        ..Values::default()
+    };
+    let argv = suite.baseline_on(arch);
+    let mut args: Vec<String> = argv
+        .args
+        .iter()
+        .map(|a| a.render(&values).expect("a baseline argument renders"))
+        .collect();
+    args.insert(suite.baseline.args.len(), probe.file.to_owned());
+    let mut command = vec![argv.program.clone()];
+    command.extend(args);
+    let mut environment = literal_environment(suite);
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    let mut script_args = vec![
+        format!("/workspace/{}", probe.file),
+        PROBE_SOURCE.to_owned(),
+        PROBE_REPORT.to_owned(),
+    ];
+    script_args.extend(command);
+    let out = sh_in_pod(
+        pods,
+        pod,
+        &environment,
+        "f=$1 src=$2 report=$3; shift 3; mkdir -p \"${f%/*}\" && printf '%s' \"$src\" >\"$f\" \
+         || exit 99; rm -f \"$report\"; \"$@\" >/tmp/probe.out 2>&1; s=$?; \
+         grep -E 'Test Files|Tests  |Errors  |Unhandled|originated in|boneli probe' \
+         /tmp/probe.out | head -n 20; rm -f /tmp/probe.out; exit $s",
+        &script_args,
+    );
+    let lines = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
+    let report = sh_in_pod(
+        pods,
+        pod,
+        &[],
+        "cat -- \"$1\"; s=$?; rm -f -- \"$1\" \"$2\"; rmdir -- \"${2%/*}\"; exit $s",
+        &[
+            PROBE_REPORT.to_owned(),
+            format!("/workspace/{}", probe.file),
+        ],
+    );
+    let bytes = (report.status == ExitStatus::Code(0)).then_some(report.stdout);
+    // What the report holds: the probe's two cases, both passed, and no
+    // case of another file. Without it the verdict below could be
+    // `NoReport` for a report that was never written.
+    let cases = bytes
+        .as_deref()
+        .map(|b| junit::read(b, loaded.tests.report_bytes));
+    let mut tests = loaded.tests.clone();
+    tests.suites.retain(|s| s.name == probe.suite);
+    let got = verdict::baseline(
+        &tests,
+        vec![SuiteOutput {
+            suite: probe.suite.to_owned(),
+            status: out.status,
+            report: bytes,
+            refusals: Refusals::none(),
+        }],
+    );
+    println!(
+        "replica acceptance: rejection probe {} in suite {} on {}: {:?}, {}\n{lines}",
+        probe.file,
+        probe.suite,
+        platform(),
+        out.status,
+        match &got {
+            Ok(r) => summary(r),
+            Err(e) => e.to_string(),
+        }
+    );
+    let cases = match cases {
+        Some(Ok(cases)) => cases,
+        other => panic!("the rejection probe's report: {other:?}"),
+    };
+    assert_eq!(cases.len(), 2, "the rejection probe's cases: {cases:?}");
+    assert!(
+        cases
+            .iter()
+            .all(|c| c.file == probe.file && c.outcome == CaseOutcome::Passed),
+        "the rejection probe's cases: {cases:?}"
+    );
+    assert_eq!(
+        out.status,
+        ExitStatus::Code(loaded.tests.failure_exit),
+        "the rejection probe's exit"
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "the rejection probe: {got:?}"
+    );
+}
+
 /// The globs of `--exclude <glob>` pairs.
 fn globs(args: &[String]) -> impl Iterator<Item = &String> {
     args.iter()
@@ -1468,6 +1620,14 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             !got.as_ref().is_ok_and(|r| r.green),
             "file ({why}) {f} was green"
         );
+    }
+
+    // Last before the pod closes, so the planted file touches no other
+    // check (ADR-071, D3).
+    if let Some(probe) = checks.rejection_probe {
+        timed(&format!("rejection probe in {}", probe.suite), || {
+            rejection_probe(&pods, &pod, &loaded, arch, probe)
+        });
     }
 
     timed("close", || pods.close(&pod)).expect("close");

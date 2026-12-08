@@ -2585,4 +2585,161 @@ fn artifact_table_forms_agree() {
          sha256 = \"{PIN_ARM64}\"\nbytes = 1000\n"
     ));
     assert_eq!(accepted(&inline), accepted(&sub));
+
+/// The shipped `replicas/cal-diy.toml`, loaded as the operator's (#250).
+fn cal_diy() -> Config {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/cal-diy.toml");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    load(
+        &ReplicaConfig {
+            bytes,
+            origin: ImageOrigin::Operator,
+        },
+        &LoadPolicy::default(),
+    )
+    .expect("the shipped cal-diy.toml loads")
+}
+
+/// The one file Cal.diy's `unit` baseline keeps out (ADR-071, D1).
+const RESCHEDULE: &str = "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts";
+
+/// `n` passed cases of `file`.
+fn passed_in(file: &str, n: u64) -> Vec<TestCase> {
+    (0..n)
+        .map(|k| tc(file, &format!("case {k}"), CaseOutcome::Passed))
+        .collect()
+}
+
+/// Cal.diy's exclusions are exactly `--exclude <the reschedule file>` on
+/// both architectures and only in `unit` (ADR-071, D1): no other glob, no
+/// look-alike of the path (another script, a blank, a `./` or
+/// `/workspace/` prefix keep nothing out), and no other runner flag, in
+/// particular none that changes what an unhandled error does to the exit
+/// status (ADR-058, D5). A single test still gets none.
+#[test]
+fn cal_diy_excludes_only_the_reschedule_file() {
+    let config = cal_diy();
+    let names: Vec<&str> = config
+        .tests
+        .suites
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["timezone", "integration", "unit"]);
+    for arch in Arch::ALL {
+        let k = usize::from(arch == Arch::Arm64);
+        for suite in &config.tests.suites {
+            let literals: Vec<Option<String>> =
+                suite.exclude[k].iter().map(|t| t.literal()).collect();
+            if suite.name == "unit" {
+                assert_eq!(
+                    literals,
+                    [
+                        Some(String::from("--exclude")),
+                        Some(String::from(RESCHEDULE))
+                    ],
+                    "{arch:?}"
+                );
+                let argv = suite.baseline_on(arch);
+                let n = argv.args.len();
+                assert_eq!(
+                    argv.args[n - 2..]
+                        .iter()
+                        .map(|t| t.literal())
+                        .collect::<Vec<_>>(),
+                    literals,
+                    "{arch:?}: the exclusion goes last"
+                );
+            } else {
+                assert!(literals.is_empty(), "{arch:?} {}: {literals:?}", suite.name);
+            }
+            assert!(
+                !suite
+                    .single
+                    .args
+                    .iter()
+                    .any(|a| a.literal().is_some_and(|l| l.contains("--exclude"))),
+                "{}",
+                suite.name
+            );
+        }
+    }
+}
+
+/// An unhandled rejection elsewhere in a suite still fails the run as
+/// `NoReport` (run 48038292553's shape: exit 1, every case passed), in
+/// each of the three suites, with the exclusion in force, and when the
+/// excluded file ran anyway and its cases are in the report (ADR-071, D3).
+#[test]
+fn cal_diy_rejection_elsewhere_is_no_report() {
+    let tests = cal_diy().tests;
+    let at_min = |s: &crate::config::Suite| passed_in("packages/lib/a.test.ts", s.min_passed);
+    for (k, rejected) in tests.suites.iter().enumerate() {
+        for with_reschedule in [false, true] {
+            let mut cases = passed_in("packages/lib/other.test.ts", rejected.min_passed + 42);
+            if with_reschedule {
+                cases.extend(passed_in(RESCHEDULE, 18));
+            }
+            let outputs = tests
+                .suites
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if i == k {
+                        output(&s.name, ExitStatus::Code(tests.failure_exit), Some(&cases))
+                    } else {
+                        output(&s.name, ExitStatus::Code(0), Some(&at_min(s)))
+                    }
+                })
+                .collect();
+            let got = baseline(&tests, outputs);
+            assert!(
+                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                "{} (reschedule cases {with_reschedule}): {got:?}",
+                rejected.name
+            );
+        }
+    }
+    // The positive control: every suite exits 0 at its minimum.
+    let outputs = tests
+        .suites
+        .iter()
+        .map(|s| output(&s.name, ExitStatus::Code(0), Some(&at_min(s))))
+        .collect();
+    assert!(baseline(&tests, outputs).expect("judged").green);
+}
+
+/// Each suite's `min_passed` is 99 % of the passed cases measured with the
+/// exclusion, rounded down (ADR-071, D4), and inclusive: at the bound the
+/// run is green, one passed case fewer in any one suite is not.
+#[test]
+fn cal_diy_min_passed_is_99_percent_of_measured() {
+    const MEASURED: [(&str, u64); 3] = [("timezone", 62), ("integration", 114), ("unit", 4_128)];
+    let tests = cal_diy().tests;
+    let mins: Vec<u64> = tests.suites.iter().map(|s| s.min_passed).collect();
+    assert_eq!(mins, [61, 112, 4_086]);
+    for ((name, measured), suite) in MEASURED.iter().zip(&tests.suites) {
+        assert_eq!(suite.name, *name);
+        assert_eq!(suite.min_passed, measured * 99 / 100, "{name}");
+    }
+    let run = |short: Option<usize>| {
+        let outputs = tests
+            .suites
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let n = s.min_passed - u64::from(short == Some(i));
+                output(
+                    &s.name,
+                    ExitStatus::Code(0),
+                    Some(&passed_in("packages/lib/a.test.ts", n)),
+                )
+            })
+            .collect();
+        baseline(&tests, outputs).expect("judged").green
+    };
+    assert!(run(None));
+    for i in 0..tests.suites.len() {
+        assert!(!run(Some(i)), "{} one below", tests.suites[i].name);
+    }
 }

@@ -1957,6 +1957,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failure after its transcript was stored, `NotStored` when the exec or
   the store failed, `NotRun` before the claude exec. Domain corpus 70 to
   76 scenarios, app corpus 2,978 to 3,131.
+- `replicas/cal-diy.toml` (#250, ADR-071, amends ADR-058 D10): the `unit`
+  baseline excludes `reschedule.test.ts` on both architectures. Its
+  round-robin cases leave up to three `vi.waitFor` calls unawaited, so on
+  a slow run a late rejection made vitest exit 1 with every case passed,
+  and the baseline failed as `NoReport` (1 of 41 full unit runs on the
+  x86_64 runner, 2 of 2 on the dev host). The unit `min_passed` is now
+  4,086, 99 % of the 4,128 passes left. `replica::cal_diy` checks that no
+  case of the file is reported and, with a probe file planted in the pod,
+  that an unhandled rejection under the suite's exclusions is still
+  `NoReport`; three unit tests pin the exclusion, the rejection verdict
+  and the minimums on the shipped file.
 - `boneli-replica-toml` (part 4 of #13, ADR-058 D7): a single test now
   takes skipped cases of other names next to the selected one. vitest
   4.1.8 writes every case of the selected file that its `-t` filter
