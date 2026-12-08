@@ -1353,12 +1353,6 @@ mod tests {
         }
     }
 
-    fn open_fds() -> usize {
-        std::fs::read_dir("/proc/self/fd")
-            .expect("list /proc/self/fd")
-            .count()
-    }
-
     /// An anchor spec on the unit root, every mount before the fill point.
     fn spec<'a>(unit: &UnitRoot, cgroup: &'a Cgroup, timeout: Duration) -> AnchorSpec<'a> {
         AnchorSpec {
@@ -1419,7 +1413,7 @@ mod tests {
         let unit = UnitRoot::with_overlay();
         cgroup_parent();
         for step in Step::ANCHOR_SEQUENCE {
-            let before = open_fds();
+            let before = crate::test_guard::fd_table();
             let cg = sandbox_cgroup("anchor-step");
             let s = spec(&unit, &cg, Duration::from_secs(10));
             let result = match Anchor::create_inner(&s, Fault::Fail(step)) {
@@ -1430,7 +1424,11 @@ mod tests {
             assert_eq!(children(), Vec::<i32>::new(), "{step:?}: reaped");
             drop(s);
             cg.destroy().expect("destroy the cgroup");
-            assert_eq!(open_fds(), before, "{step:?}: no descriptor leaked");
+            crate::test_guard::assert_no_new_fds(
+                &before,
+                crate::test_guard::FD_BOUND,
+                &format!("{step:?}: leak check"),
+            );
         }
     }
 
@@ -1445,7 +1443,7 @@ mod tests {
         let _host = host_lock();
         let unit = UnitRoot::new();
         cgroup_parent();
-        let before = open_fds();
+        let before = crate::test_guard::fd_table();
         let cg = sandbox_cgroup("join-fails");
         let s = spec(&unit, &cg, Duration::from_secs(10));
         let pod = holding(&s);
@@ -1483,7 +1481,7 @@ mod tests {
         drop(s);
         cg.destroy().expect("destroy the cgroup");
         assert_eq!(children(), Vec::<i32>::new());
-        assert_eq!(open_fds(), before, "no descriptor leaked");
+        crate::test_guard::assert_no_new_fds(&before, crate::test_guard::FD_BOUND, "leak check");
     }
 
     #[test]
@@ -1494,7 +1492,7 @@ mod tests {
         let cg = sandbox_cgroup("join-step");
         let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
         for step in Step::JOIN_SEQUENCE {
-            let before = open_fds();
+            let before = crate::test_guard::fd_table();
             let s = spec(&unit, &cg, Duration::from_secs(10));
             let result = match pod.join_inner(&s, Fault::Fail(step)) {
                 Err(e) => Err(e),
@@ -1503,7 +1501,11 @@ mod tests {
             expect_setup(result, step);
             assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
             drop(s);
-            assert_eq!(open_fds(), before, "{step:?}: no descriptor leaked");
+            crate::test_guard::assert_no_new_fds(
+                &before,
+                crate::test_guard::FD_BOUND,
+                &format!("{step:?}: leak check"),
+            );
         }
         drop(pod);
         cg.destroy().expect("destroy the cgroup");
@@ -1517,14 +1519,18 @@ mod tests {
         let cg = sandbox_cgroup("exec-step");
         let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
         for step in Step::EXEC_SEQUENCE {
-            let before = open_fds();
+            let before = crate::test_guard::fd_table();
             let e = exec_spec("/bin/true", Duration::from_secs(10));
             let result = pod
                 .exec_inner(&e, stdio(), Fault::Fail(step), Seam::None)
                 .map(|_| ());
             expect_setup(result, step);
             assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
-            assert_eq!(open_fds(), before, "{step:?}: no descriptor leaked");
+            crate::test_guard::assert_no_new_fds(
+                &before,
+                crate::test_guard::FD_BOUND,
+                &format!("{step:?}: leak check"),
+            );
         }
         // And a run that fails nothing.
         let mut child = pod

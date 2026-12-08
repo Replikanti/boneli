@@ -928,12 +928,6 @@ mod tests {
         spec_on(program, timeout, &unmounted_root(), cgroup)
     }
 
-    fn open_fds() -> usize {
-        std::fs::read_dir("/proc/self/fd")
-            .expect("list /proc/self/fd")
-            .count()
-    }
-
     fn reaped(pid: libc::pid_t) -> bool {
         !std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
@@ -1150,10 +1144,10 @@ mod tests {
         let overlay = crate::test_guard::UnitRoot::with_overlay();
         let plain = crate::test_guard::UnitRoot::new();
         // The parent cgroup holds a descriptor for the rest of the run;
-        // open it before the first count.
+        // open it before the first table.
         crate::test_guard::cgroup_parent();
         for step in Step::SEQUENCE {
-            let before = open_fds();
+            let before = crate::test_guard::fd_table();
             let mut pid = 0;
             let cg = crate::test_guard::sandbox_cgroup("every-step");
             let unit = if crate::test_guard::before_overlay(step) {
@@ -1183,7 +1177,11 @@ mod tests {
             drop(s);
             cg.destroy().expect("destroy the cgroup");
             assert!(pid > 0 && reaped(pid), "{step:?}: child {pid} reaped");
-            assert_eq!(open_fds(), before, "{step:?}: no descriptor leaked");
+            crate::test_guard::assert_no_new_fds(
+                &before,
+                crate::test_guard::FD_BOUND,
+                &format!("{step:?}: leak check"),
+            );
         }
     }
 
@@ -1212,7 +1210,7 @@ mod tests {
             (Fault::EmptyListener, listener(ListenerError::Missing)),
         ];
         for (fault, want) in cases {
-            let before = open_fds();
+            let before = crate::test_guard::fd_table();
             let mut pid = 0;
             let cg = crate::test_guard::sandbox_cgroup("hand-off");
             let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
@@ -1223,7 +1221,11 @@ mod tests {
             drop(s);
             cg.destroy().expect("destroy the cgroup");
             assert!(pid > 0 && reaped(pid), "{fault:?}: child {pid} reaped");
-            assert_eq!(open_fds(), before, "{fault:?}: no descriptor leaked");
+            crate::test_guard::assert_no_new_fds(
+                &before,
+                crate::test_guard::FD_BOUND,
+                &format!("{fault:?}: leak check"),
+            );
         }
     }
 
@@ -1284,7 +1286,7 @@ mod tests {
         let _host = crate::test_guard::host_lock();
         let unit = crate::test_guard::UnitRoot::new();
         let cg = crate::test_guard::sandbox_cgroup("timeout");
-        let before = open_fds();
+        let before = crate::test_guard::fd_table();
         let s = spec_on("/bin/true", Duration::from_millis(200), &unit.root, &cg);
         let mut pid = 0;
         let start = Instant::now();
@@ -1301,7 +1303,7 @@ mod tests {
         assert!(took < Duration::from_secs(5), "returned after {took:?}");
         drop(s);
         assert!(pid > 0 && reaped(pid), "child {pid} reaped");
-        assert_eq!(open_fds(), before, "no descriptor leaked");
+        crate::test_guard::assert_no_new_fds(&before, crate::test_guard::FD_BOUND, "leak check");
     }
 
     /// The calls `libc::pause` blocks in, as `/proc/<pid>/syscall` names

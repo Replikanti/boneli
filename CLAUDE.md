@@ -165,6 +165,15 @@ systemd-run --user --scope -q -p Delegate=yes \
   (ADR-007, D8). Without it every host test that starts a sandbox
   fails. Never set it in a terminal whose cgroup holds other processes.
 
+The unit tests also run in the mixed form `cargo test -p boneli-sys --lib
+-- --include-ignored` in the same scope, which CI does not run (#249): a
+host unit test holds `test_guard::host_lock`, which keeps out the other
+host tests and the plain tests that start a child (they hold
+`test_guard::share_children`, shared among themselves), and its leak
+checks fail only on a descriptor that is new and still open after 30 s
+(`test_guard::assert_no_new_fds`), so descriptors other tests' threads
+open and close do not count.
+
 Every sandbox these tests start runs without capabilities, with
 `no_new_privs`, in a Landlock domain that allows execution beneath its
 root only (ADR-047), and under the seccomp policy (ADR-007, D2 and D9); so

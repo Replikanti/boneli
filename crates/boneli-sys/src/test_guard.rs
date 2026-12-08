@@ -72,12 +72,133 @@ unsafe impl GlobalAlloc for Guard {
 /// process's descriptors and find their child among its children.
 static HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Takes the host test lock; a test that failed while holding it does not
-/// fail the others.
-pub fn host_lock() -> std::sync::MutexGuard<'static, ()> {
-    HOST.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Shared by the plain tests that start a child ([`share_children`]),
+/// exclusive for a host test ([`host_lock`]): under `--include-ignored`
+/// both kinds run in one binary, and a plain test's child would be one of
+/// the children a host test looks for its own among (#249).
+static CHILDREN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// What [`host_lock`] holds: the host test lock and the children lock.
+pub struct HostGuard {
+    _children: std::sync::RwLockWriteGuard<'static, ()>,
+    _host: std::sync::MutexGuard<'static, ()>,
 }
+
+/// Takes the host test lock, then the children lock exclusively, so no
+/// other host test and no plain test that starts a child runs until the
+/// guard drops; a test that failed while holding them does not fail the
+/// others. Never call it while holding [`share_children`]'s guard: the
+/// write would wait for that read forever.
+pub fn host_lock() -> HostGuard {
+    let host = HOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let children = CHILDREN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HostGuard {
+        _children: children,
+        _host: host,
+    }
+}
+
+std::thread_local! {
+    /// How many [`ChildrenShared`] guards this thread holds.
+    static SHARING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`share_children`] holds: the children lock, shared.
+pub struct ChildrenShared {
+    _children: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for ChildrenShared {
+    fn drop(&mut self) {
+        SHARING.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// The children lock, shared: a plain test that starts a child (a process,
+/// a `fork`) holds it for its whole run, so no host test runs beside it.
+/// Plain tests still run beside each other.
+pub fn share_children() -> ChildrenShared {
+    let children = CHILDREN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    SHARING.with(|n| n.set(n.get() + 1));
+    ChildrenShared {
+        _children: children,
+    }
+}
+
+/// Fails unless this thread holds [`share_children`]'s guard: called where
+/// a plain test starts a child, so a test that forgot the guard fails on
+/// every run, not only when a host test happens to run beside it.
+pub fn assert_children_shared() {
+    assert!(
+        SHARING.with(std::cell::Cell::get) > 0,
+        "a plain test that starts a child holds test_guard::share_children()"
+    );
+}
+
+/// This process's open descriptors, as (number, link target), from
+/// `/proc/self/fd`. The listing's own descriptor (target `/proc/<pid>/fd`)
+/// is left out, and so is an entry closed before its link is read.
+pub fn fd_table() -> std::collections::BTreeSet<(i32, String)> {
+    let listing = format!("/proc/{}/fd", std::process::id());
+    let mut table = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/proc/self/fd")
+        .expect("list /proc/self/fd")
+        .flatten()
+    {
+        let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = target.to_string_lossy().into_owned();
+        if target != listing {
+            table.insert((fd, target));
+        }
+    }
+    table
+}
+
+/// The entries of [`fd_table`] that `before` does not hold: a descriptor
+/// opened since, also at a number `before` had for another target.
+pub fn new_fds(before: &std::collections::BTreeSet<(i32, String)>) -> Vec<(i32, String)> {
+    fd_table().difference(before).cloned().collect()
+}
+
+/// Fails, naming `what` and the descriptors, when a descriptor that
+/// `before` does not hold is still open after `bound` (a hang bound).
+/// Other tests' threads open and close descriptors while a test runs, so
+/// what they closed since `before` is ignored and what they opened only
+/// has to be closed again within the bound; a leaked descriptor stays.
+pub fn assert_no_new_fds(
+    before: &std::collections::BTreeSet<(i32, String)>,
+    bound: std::time::Duration,
+    what: &str,
+) {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let new = new_fds(before);
+        if new.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: descriptors still open after {bound:?}: {new:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The hang bound of [`assert_no_new_fds`] in the leak checks: a
+/// descriptor another test's thread holds for a moment is closed long
+/// before it, also on a starved host (ADR-051), and a leaked one is never.
+pub const FD_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The pids of this process's children, from every thread's list.
 pub fn children() -> Vec<i32> {
@@ -371,4 +492,109 @@ fn before_overlay_splits_the_sequence() {
     assert_eq!(with.last(), Some(&Step::Overlay));
     assert_eq!(without.first(), Some(&Step::Proc));
     assert_eq!([with, without].concat(), Step::SEQUENCE);
+}
+
+/// The number and link target of `fd`, as [`fd_table`] lists it.
+fn entry_of(fd: &impl std::os::fd::AsRawFd) -> (i32, String) {
+    let n = fd.as_raw_fd();
+    let target = std::fs::read_link(format!("/proc/self/fd/{n}")).expect("read the link");
+    (n, target.to_string_lossy().into_owned())
+}
+
+/// A descriptor opened after the table and kept open fails the check
+/// once the bound has passed, and the message names it.
+#[test]
+#[should_panic(expected = "descriptors still open after")]
+fn assert_no_new_fds_reports_a_leaked_descriptor() {
+    let before = fd_table();
+    // A pipe, not a file: its target names its own inode, so no table
+    // entry another thread left behind can match it.
+    let (r, _w) = std::io::pipe().expect("pipe");
+    let (n, target) = entry_of(&r);
+    assert!(
+        new_fds(&before).contains(&(n, target.clone())),
+        "{n} {target} is new"
+    );
+    assert_no_new_fds(
+        &before,
+        std::time::Duration::from_millis(100),
+        "leaked pipe",
+    );
+}
+
+/// A descriptor open at the table and closed since does not count: the
+/// table held another thread's descriptor that the call it watches did
+/// not close (#249: 14 counted before, 12 after).
+#[test]
+fn assert_no_new_fds_ignores_closed_descriptors() {
+    let (r, w) = std::io::pipe().expect("pipe");
+    let gone = [entry_of(&r), entry_of(&w)];
+    let before = fd_table();
+    assert!(gone.iter().all(|e| before.contains(e)), "{gone:?} listed");
+    drop((r, w));
+    assert_no_new_fds(&before, FD_BOUND, "closed pipe");
+}
+
+/// A descriptor another thread opens after the table and closes a moment
+/// later passes once it is closed: the check waits instead of failing on
+/// its first look.
+#[test]
+fn assert_no_new_fds_waits_out_a_transient_descriptor() {
+    let before = fd_table();
+    let (opened, at) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let (r, w) = std::io::pipe().expect("pipe");
+        opened.send(entry_of(&r)).expect("send");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop((r, w));
+    });
+    let held = at.recv().expect("the pipe is open");
+    assert!(new_fds(&before).contains(&held), "{held:?} is new");
+    assert_no_new_fds(&before, FD_BOUND, "transient pipe");
+    holder.join().expect("join");
+}
+
+/// A number the table had for another target is new: a leaked descriptor
+/// that took the number of one closed since the table is still found.
+#[test]
+fn assert_no_new_fds_flags_a_reused_number() {
+    let (r, _w) = std::io::pipe().expect("pipe");
+    let (n, target) = entry_of(&r);
+    let mut before = fd_table();
+    assert!(before.remove(&(n, target.clone())), "{n} {target} listed");
+    before.insert((n, "pipe:[1]".to_owned()));
+    assert!(
+        new_fds(&before).contains(&(n, target.clone())),
+        "{n} {target} is new under another target"
+    );
+}
+
+/// The table never lists the descriptor it reads the directory through,
+/// whose number differs from one listing to the next.
+#[test]
+fn fd_table_excludes_its_own_listing() {
+    let listing = format!("/proc/{}/fd", std::process::id());
+    let table = fd_table();
+    assert!(
+        table.iter().all(|(_, target)| *target != listing),
+        "{table:?}"
+    );
+    // And it lists the others: a pipe opened before it is there.
+    let (r, _w) = std::io::pipe().expect("pipe");
+    assert!(fd_table().contains(&entry_of(&r)));
+}
+
+/// The guard check passes only while this thread holds a guard of
+/// [`share_children`], so a child-starting test without one fails on
+/// every run.
+#[test]
+fn children_shared_only_while_held() {
+    let held = std::panic::catch_unwind(|| {
+        let kids = share_children();
+        assert_children_shared();
+        drop(kids);
+    });
+    assert!(held.is_ok(), "passes while held");
+    let dropped = std::panic::catch_unwind(assert_children_shared);
+    assert!(dropped.is_err(), "fails once the guard is dropped");
 }

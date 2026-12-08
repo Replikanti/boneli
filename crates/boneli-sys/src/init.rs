@@ -1207,12 +1207,14 @@ mod tests {
     /// is what the test sees. A real child is signalled.
     #[test]
     fn forward_refuses_group_and_broadcast_pids() {
+        let _kids = crate::test_guard::share_children();
         for pid in [0, -1, -2, i32::MIN] {
             match forward_to(pid, libc::SIGWINCH) {
                 Err(Error::ForwardTarget(p)) => assert_eq!(p, pid),
                 other => panic!("pid {pid}: {other:?}"),
             }
         }
+        crate::test_guard::assert_children_shared();
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("60")
             .spawn()
@@ -1381,9 +1383,11 @@ mod tests {
     /// of it, whose writes carry the process's pid.
     #[test]
     fn receive_names_each_writer() {
+        let _kids = crate::test_guard::share_children();
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
         (&writer).write_all(b"program-1;").expect("write");
+        crate::test_guard::assert_children_shared();
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "printf 'FORGED-RESULT;'"])
             .stdout(std::process::Stdio::from(OwnedFd::from(
@@ -1467,8 +1471,10 @@ mod tests {
     /// keeps counting the byte and no read returns or names it.
     #[test]
     fn receive_returns_an_out_of_band_byte_with_its_writer() {
+        let _kids = crate::test_guard::share_children();
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         pass_credentials(reader.as_fd()).expect("pass_credentials");
+        crate::test_guard::assert_children_shared();
         // SAFETY: the child makes only async-signal-safe calls
         // (`close_range`, `send`, `_exit`) on memory both copies hold.
         let child = unsafe { libc::fork() };
@@ -1613,10 +1619,12 @@ mod tests {
     /// partial read left.
     #[test]
     fn queued_counts_what_waits() {
+        let _kids = crate::test_guard::share_children();
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
         (&writer).write_all(b"0123456789").expect("write");
+        crate::test_guard::assert_children_shared();
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "printf 'abcd'"])
             .stdout(std::process::Stdio::from(OwnedFd::from(

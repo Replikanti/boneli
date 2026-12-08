@@ -2379,6 +2379,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   forked hang and an open pipe fail by assertion and leave no process and
   no reader thread, a probe whose spawning thread ends dies with its
   forked child, and 256 KiB on each stream arrive whole.
+- `boneli-sys` unit tests (#249): the mixed form `cargo test -p
+  boneli-sys --lib -- --include-ignored`, plain and host tests in one
+  binary, no longer fails `listener_hand_off_fails_closed`,
+  `setup_timeout_kills_hung_child` and
+  `probe_filter_child_installs_a_filter`. The plain tests that start a
+  child (`collect::tests`, four in `init::tests`) share a lock that
+  `test_guard::host_lock` takes exclusively, so a host test that looks
+  for its own child among the process's children finds no other test's.
+  The seven leak checks in `spawn::tests` and `anchor::tests` compare the
+  descriptor table, as number and link target, with the one before the
+  call (`test_guard::assert_no_new_fds`) instead of counting it: a
+  descriptor another thread closed meanwhile no longer counts, one it
+  opened has 30 s to close again, and a leaked one fails the test naming
+  its number and target. Test-only.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and
