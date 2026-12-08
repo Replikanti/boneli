@@ -116,19 +116,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
-      # The FIEMAP helper behind the adapter's name-file test (#180): its
-      # unit test reports a skip where the file system cannot show delayed
-      # allocation. The runner's ext4 can, so here it must run: a skip, a
+      # The FIEMAP helpers behind the adapter's name-file test (#180) and
+      # the seal's extent charge (ADR-064): their unit tests report a skip
+      # where the file system cannot show delayed allocation or has no
+      # FIEMAP. The runner's ext4 can, so here they must run: a skip, a
       # missing `ran` line or a renamed test turns the step red.
-      - name: boneli-sys delayed allocation runs (#180)
+      - name: boneli-sys FIEMAP helpers run (#180, ADR-064)
         run: |
           out="$RUNNER_TEMP/fiemap.out"
           code=0
-          cargo test -p boneli-sys --lib -- --exact fs::tests::delayed_allocation_follows_the_write_back --nocapture > "$out" 2>&1 || code=$?
+          cargo test -p boneli-sys --lib -- --exact fs::tests::delayed_allocation_follows_the_write_back fs::tests::extent_count_writes_back_and_counts --nocapture > "$out" 2>&1 || code=$?
           cat "$out"
           test "$code" = 0
-          grep -q '^test fs::tests::delayed_allocation_follows_the_write_back \.\.\. ok$' "$out"
-          grep -q 'delayed_allocation_follows_the_write_back: ran$' "$out"
+          for t in delayed_allocation_follows_the_write_back extent_count_writes_back_and_counts; do
+            grep -q "^test fs::tests::$t \\.\\.\\. ok\$" "$out"
+            grep -q "$t: ran\$" "$out"
+          done
           if grep -q 'skipped' "$out"; then exit 1; fi
       # The CPU backstop of boneli-toml's scale tests (#228): libtest hides
       # the output of a passing test, so this run prints each shape's

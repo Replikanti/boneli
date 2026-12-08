@@ -292,7 +292,11 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   disk one layer takes as the seal charges it (ADR-064): every node 4,096
   bytes before it is created, and its blocks (`st_blocks` × 512) with
   1/32 of them on top once it is complete (twice the widest btrfs
-  checksum, sha256 or blake2, as DUP metadata stores it). A seal past
+  checksum, sha256 or blake2, as DUP metadata stores it), and a file of
+  more than one 4 KiB block 512 bytes for each extent past its first,
+  counted with FIEMAP after the file is written back: a btrfs whose
+  unallocated space is gone splits files at its free holes, down to one
+  block an extent. A seal past
   the budget fails closed and leaves no layer;
   `LinuxSandbox::layer_charge` reports a live layer's charge. The budget is per layer: the layers kept at once take
   up to their number times it, plus one node's blocks per seal in

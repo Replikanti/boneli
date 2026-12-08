@@ -1266,10 +1266,12 @@ fn seal_disk_budget_on_real_file_systems() {
         for (sample, nodes) in DISK_SAMPLES {
             disk_sample(&host, &id, sample);
             let before = fixture.used();
+            let started = std::time::Instant::now();
             let layer = host
                 .adapter
                 .seal(&id, &[path(sample)])
                 .unwrap_or_else(|e| panic!("{name}: seal {sample}: {e}"));
+            let took = started.elapsed().as_millis();
             let after = fixture.used();
             let charge = host.adapter.layer_charge(&layer).expect("a live layer");
             let number = layer.as_str().trim_start_matches("layer-");
@@ -1281,7 +1283,7 @@ fn seal_disk_budget_on_real_file_systems() {
             report(&format!(
                 "seal_disk_budget_on_real_file_systems: {name}: {sample}: {nodes} nodes, \
                  charge {charge} B, used {used} B, st_blocks {blocks} B, used beyond st_blocks \
-                 {beyond} B a node, charge over used {:.3}{}",
+                 {beyond} B a node, charge over used {:.3}, sealed in {took} ms{}",
                 charge as f64 / used.max(1) as f64,
                 extents(&host.root.join("layers").join(number), sample)
             ));

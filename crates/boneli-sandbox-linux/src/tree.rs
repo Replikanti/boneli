@@ -137,9 +137,26 @@ pub const NODE_METADATA_CHARGE: u64 = 4_096;
 /// with a file and so cannot come out of [`NODE_METADATA_CHARGE`]. The
 /// widest checksum `mkfs.btrfs --csum` offers, sha256 or blake2, stores 32
 /// bytes per 4,096-byte block, 64 raw with DUP metadata, 1/64; 1/32 is
-/// twice that, the rest for the items of a file's extents. So no checksum
-/// choice under-charges (crc32c's 4 bytes would be 1/512).
+/// twice that, the rest for the items of extents FIEMAP maps as one
+/// (physically adjacent ones btrfs keeps apart, such as compression's
+/// 128 KiB pieces). So no checksum choice under-charges while metadata is
+/// kept twice (crc32c's 4 bytes would be 1/512).
 pub const DATA_CHECKSUM_DIVISOR: u64 = 32;
+
+/// What the seal charges for every extent of a file past its first
+/// (ADR-064, D1): the items btrfs keeps outside `st_blocks` for an extent,
+/// its `EXTENT_DATA`, its `EXTENT_ITEM` and a checksum item of its own,
+/// written twice in DUP metadata: at most 448 bytes raw beyond the
+/// checksum on the fixtures of ADR-064 D5. A btrfs whose unallocated space
+/// is gone splits a file at its free holes, into extents as small as one
+/// block, which [`DATA_CHECKSUM_DIVISOR`]'s share does not cover.
+pub const EXTENT_CHARGE: u64 = 512;
+
+/// A file whose blocks take at most this many bytes has at most one
+/// extent on a file system of 4 KiB blocks or larger, so the seal does
+/// not ask for its extents (ADR-064, D1): the write-back the question
+/// waits for costs time, and the fixed charge covers one extent's items.
+pub const ONE_EXTENT_BYTES: u64 = 4_096;
 
 /// The charge of `bytes` bytes of a node's blocks: those bytes and
 /// 1/[`DATA_CHECKSUM_DIVISOR`] of them, rounded up (ADR-064, D1); `None`
@@ -190,6 +207,11 @@ impl DiskMeter {
     /// The charge of a node's `st_blocks`, in units of 512 bytes.
     pub(crate) fn blocks(&mut self, st_blocks: u64) -> Result<(), Problem> {
         self.add(st_blocks.checked_mul(512).and_then(data_charge))
+    }
+
+    /// The charge of a file's `extents` past its first.
+    pub(crate) fn extents(&mut self, extents: u64) -> Result<(), Problem> {
+        self.add(extents.saturating_sub(1).checked_mul(EXTENT_CHARGE))
     }
 
     /// What the budget leaves.
@@ -597,7 +619,8 @@ pub(crate) fn export_measured(
 /// `budget` (ADR-064): [`NODE_METADATA_CHARGE`] before it is created and
 /// the [`data_charge`] of its `st_blocks` once it is complete, a file or a
 /// symlink when it is written and closed, a directory when no later entry
-/// lies beneath it. A node whose fixed charge does not fit is not
+/// lies beneath it; a file of more than [`ONE_EXTENT_BYTES`] also
+/// [`EXTENT_CHARGE`] for each extent past its first. A node whose fixed charge does not fit is not
 /// created, a file's data is copied only up to the room left, and the
 /// copy fails with [`Problem::DiskBudget`] at the first charge past the
 /// budget. Returns the layer's charge.
@@ -621,9 +644,12 @@ pub fn copy_tree(
         ));
     }
     check_target(target)?;
+    // The base the copy's files are opened beneath again for their extents.
+    let dir = File::open(target).map_err(|_| TreeError::at(b"", Problem::Target))?;
     let mut walk = Walk::new(caps, 0).with_stop(stop);
     let mut sink = CopyInto {
         target: target.to_path_buf(),
+        dir: dir.into(),
         previous: None,
         stop,
         meter: DiskMeter::new(budget),
@@ -822,6 +848,8 @@ pub(crate) fn copy_chunks(
 /// node charged against the seal's disk budget (ADR-064, D1).
 struct CopyInto<'s> {
     target: PathBuf,
+    /// `target`, open.
+    dir: OwnedFd,
     /// The previous entry's path, whose parents exist already.
     previous: Option<Vec<u8>>,
     /// Set when the pod is being destroyed (ADR-057).
@@ -851,6 +879,52 @@ impl CopyInto<'_> {
         self.meter
             .blocks(meta.blocks())
             .map_err(|p| TreeError::at(rel, p))?;
+        charge_counted(rel);
+        Ok(())
+    }
+
+    /// Charges the complete, closed file at `rel` below `target`: its
+    /// blocks and, when they take more than [`ONE_EXTENT_BYTES`], its
+    /// extents past the first, which FIEMAP counts after writing the file
+    /// back (ADR-064, D1). A file system without FIEMAP is charged no
+    /// extents.
+    fn charge_file(&mut self, rel: &[u8]) -> Result<(), TreeError> {
+        let opened = open_beneath(self.dir.as_fd(), rel, Open::Read).map_err(|e| {
+            TreeError::at(
+                rel,
+                Problem::Io {
+                    call: "openat2",
+                    detail: e.to_string(),
+                },
+            )
+        })?;
+        let file = File::from(opened);
+        let meta = file
+            .metadata()
+            .map_err(|e| TreeError::at(rel, io_problem("fstat", &e)))?;
+        if !meta.file_type().is_file() {
+            return Err(TreeError::at(rel, Problem::Changed));
+        }
+        self.meter
+            .blocks(meta.blocks())
+            .map_err(|p| TreeError::at(rel, p))?;
+        if meta.blocks().saturating_mul(512) > ONE_EXTENT_BYTES {
+            let extents = boneli_sys::fs::extent_count(file.as_fd()).map_err(|e| {
+                TreeError::at(
+                    rel,
+                    Problem::Io {
+                        call: "ioctl(FS_IOC_FIEMAP)",
+                        detail: e.to_string(),
+                    },
+                )
+            })?;
+            if let Some(extents) = extents {
+                extents_counted(rel, extents);
+                self.meter
+                    .extents(extents)
+                    .map_err(|p| TreeError::at(rel, p))?;
+            }
+        }
         charge_counted(rel);
         Ok(())
     }
@@ -974,7 +1048,7 @@ impl Sink for CopyInto<'_> {
         // Closed first, so a file system frees what it allocated ahead
         // past the end of the file.
         drop(out);
-        self.charge(path, fs::FileType::is_file)?;
+        self.charge_file(path)?;
         Ok(n)
     }
 
@@ -1448,6 +1522,28 @@ fn take_charged() -> Vec<Vec<u8>> {
 
 #[cfg(not(test))]
 fn charge_counted(_: &[u8]) {}
+
+#[cfg(test)]
+thread_local! {
+    /// The files whose extents a seal counted on this thread, with the
+    /// count, for the extent tests.
+    static EXTENTS: std::cell::RefCell<Vec<(Vec<u8>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records that the file at `rel` has `extents` extents (tests only).
+#[cfg(test)]
+fn extents_counted(rel: &[u8], extents: u64) {
+    EXTENTS.with(|c| c.borrow_mut().push((rel.to_vec(), extents)));
+}
+
+/// Takes what [`extents_counted`] recorded on this thread.
+#[cfg(test)]
+fn take_extents() -> Vec<(Vec<u8>, u64)> {
+    EXTENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+#[cfg(not(test))]
+fn extents_counted(_: &[u8], _: u64) {}
 
 /// Appends `/name` to `path`, or `name` to an empty one.
 fn push_name(path: &mut Vec<u8>, name: &[u8]) {

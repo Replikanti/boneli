@@ -71,33 +71,66 @@ itself included:
   share in the table, 3,440 bytes raw on btrfs. Were it 0, a btrfs layer
   of empty files and directories would be charged nothing, which D5's
   sweep fails.
-- The node's blocks, `b` = `st_blocks` × 512, read with `lstat` once the
-  node is complete, plus `div_ceil(b, 32)` (`DATA_CHECKSUM_DIVISOR`) for
-  btrfs's data checksums and the items of a file's extents, which grow
-  with its size and so cannot come out of the fixed 4,096. The widest
+- The node's blocks, `b` = `st_blocks` × 512, once the node is complete
+  (`lstat` for a directory or a symlink, `fstat` for a file), plus
+  `div_ceil(b, 32)` (`DATA_CHECKSUM_DIVISOR`) for btrfs's data checksums,
+  which grow with a file's size and so cannot come out of the fixed
+  4,096. The widest
   checksum `mkfs.btrfs --csum` offers, sha256 or blake2, stores 32 bytes
   per 4,096-byte block, 1/128 logical and 1/64 raw with DUP metadata;
   1/32 = 3.1 % is twice that, so no checksum choice under-charges
-  (crc32c, the default, stores 4 bytes, 1/512 raw; xxhash 8). The other
-  half, 1/64 of the blocks, is for the extent items: an `EXTENT_DATA` and
-  an `EXTENT_ITEM` of 78 bytes logical each and a checksum item header of
-  25, about 360 bytes raw per extent, which it covers for extents of 23
-  KiB and more on average (D5 measured how a seal's files split).
+  while metadata is kept twice (DUP, the single-device default, or
+  RAID1; crc32c, the default checksum, stores 4 bytes, 1/512 raw;
+  xxhash 8). RAID1C3 and RAID1C4 metadata keep three and four copies,
+  1/43 and 1/32 raw for sha256, and also raise the small-file share the
+  fixed charge covers; they are among the btrfs profiles outside the
+  fixtures (Consequences). The other half, 1/64 of the blocks, is for
+  the items of extents that FIEMAP (next item) maps as one: btrfs keeps
+  extents apart that lie next to each other on the device, such as the
+  128 KiB pieces `compress-force` writes. Such an extent took at most
+  512 bytes raw with its checksum on D5's `btrfs-force` cells, so the
+  1/64 covers them while they average 32 KiB or more.
+- `EXTENT_CHARGE` = **512 bytes** for each extent of a file past its
+  first, for a file whose blocks take more than 4,096 bytes
+  (`ONE_EXTENT_BYTES`). The seal counts them with `FS_IOC_FIEMAP` and
+  `FIEMAP_FLAG_SYNC` once the file is closed, so the file is written back
+  first and its delayed allocation is counted as the extents it became.
+  A btrfs with no unallocated space left places a file in the free holes
+  of its block groups and halves an extent it cannot place until one
+  fits (`btrfs_reserve_extent`), down to one block. That is the usual
+  state of a long-lived btrfs, not an attack: D5's `btrfs-frag` fixture
+  wrote a 64 MiB file as 16,384 extents, which took 4.2 MB raw beyond its
+  blocks where the checksum share paid 2.1 MB. Why 512: on `btrfs-force`
+  an extent with its checksum took at most 512 bytes raw (arm64: 2,392,064
+  bytes used, less 2,097,152 of data and about 32 KiB of tree nodes, over
+  512 extents), so 448 beyond the 64-byte checksum the share pays; on
+  `btrfs-frag` 254 to 268 with the checksum, its items going into leaves
+  the deletes had half emptied. An extent of one block is charged 512 +
+  128 = 640 against at most 512, 1.25 times. A file of one block has at
+  most one extent on 4 KiB blocks, whose items the fixed charge covers
+  (the table's 4,097-byte sample is one extent of two blocks), so it is
+  not asked: the question waits for the file's write-back (D5 measured
+  what that costs).
 
 The layer directory, which `seal` creates before the copy starts, is
 charged its 4,096 first, before any node is copied.
 
 So a node costs `b + div_ceil(b, 32) + 4,096`: 4,096 for an empty file
 or a btrfs directory, 8,320 for a 1-byte file on 4 KiB blocks, 12,544 for
-a 4,097-byte one. One formula for every file system: it over-charges
-ext4 (no hidden share) by 4,096 a node, which is the price of not
-telling file systems apart (Alternatives).
+a 4,097-byte one written as one extent; a file of more than one block
+also 512 for each extent past its first. One formula for every file
+system: it over-charges ext4 (no hidden share) by 4,096 a node, and a
+file that ext4 or xfs splits into extents by 512 for each (their extent
+blocks are in `st_blocks`), which is the price of not telling file
+systems apart (Alternatives).
 
 When a node is complete:
 
 - A file when it is written, its mode set and its descriptor closed
   (closing first lets xfs free speculative preallocation past the end of
-  the file; reasoned, not run). A symlink when it is created.
+  the file; reasoned, not run); it is then opened again beneath the
+  layer directory (`openat2`, no symlink followed) for its `fstat` and
+  its extents. A symlink when it is created.
 - A directory strictly beneath a seal path when the next entry no longer
   lies beneath it, or when that path's walk ends; a seal path's own
   directory when its walk ends; the directories above the seal paths and
@@ -123,12 +156,14 @@ all paths of one seal, as ADR-057 D1's caps.
 
 Where 12 GiB comes from, using upper estimates of the charge that put
 every node at the worst per-node figure (`st_blocks` beyond the count:
-ext4 4,091, xfs `parent=1` 8,213 and xfs `parent=0` 4,117 from ADR-057,
-btrfs 4,075 for the shortest path, Context) plus 4,096, the checksum
-share and one byte a node for its rounding up:
+ext4 4,096, a directory, which the walk counts as 0 bytes and ext4 gives
+one 4 KiB block (ADR-057 measured 4,091 on files); xfs `parent=1` 8,213
+and xfs `parent=0` 4,117 from ADR-057; btrfs 4,075 for the shortest
+path, Context) plus 4,096, the checksum share and one byte a node for
+its rounding up:
 
 - **Cal.diy, measured** (ADR-057: 299,006 nodes, 3,278,224,334 counted
-  bytes): ext4 5,867,156,021; xfs `parent=1` 7,138,174,464; xfs
+  bytes): ext4 5,868,697,771; xfs `parent=1` 7,138,174,464; xfs
   `parent=0` 5,875,173,120; btrfs 5,862,222,422 (derived). The real tree
   has longer names, so its real charge is lower; this PR's acceptance
   runs measured it (Consequences).
@@ -138,9 +173,13 @@ share and one byte a node for its rounding up:
   8,260,062,889 (derived).
 - **A hostile install at Cal.diy's own prepare limits**
   (`workspace_bytes` 6 GiB, so a byte cap of 6,701,450,944, and 1,000,000
-  nodes): the charge the caps admit is at most btrfs 15,210,215,036;
-  ext4 15,226,715,036; xfs `parent=0` 15,253,527,536; xfs `parent=1`
-  19,477,527,536 (derived). On btrfs a tree reaches 15,206,995,328 of it
+  nodes): the upper estimate of the charge the caps admit, at the
+  figures above, is btrfs 15,210,215,036; ext4 15,231,871,286; xfs
+  `parent=0` 15,253,527,536; xfs `parent=1` 19,477,527,536 (derived). A
+  directory that grows past one block takes more than the estimate gives
+  it (its entries' names), so these are estimates, not bounds; the
+  window's upper bound rests on a tree that reaches a charge, not on
+  them. On btrfs a tree reaches 15,206,995,328 of the estimate
   (derived): seal path `a`, 999,998 files of 1 byte named by 1 to 4
   printable ASCII characters (93 + 8,835 + 830,584 + 160,486) and one
   file with the rest of the byte cap, 6,678,299,484 bytes; the 3,219,708
@@ -158,6 +197,20 @@ The window:
 - 12 GiB is the smallest whole GiB inside the window, 2,322,093,440
   bytes below its upper bound. It leaves Cal.diy 1.80× (xfs `parent=1`)
   to 2.20× (btrfs) under its upper estimates and Twenty 1.56×.
+
+The estimates above are for a device with room for a file's extents.
+Where every free range is one 4 KiB block, each file of more than one
+block is also charged 512 per block past its first, at most an eighth
+of the counted bytes: 409,778,042 more for Cal.diy and 474,181,797 for
+Twenty (derived). Twenty's xfs `parent=1` estimate then becomes
+8,734,244,686, and 12 GiB is 1.48 times that; Cal.diy's btrfs one
+6,272,000,464, 2.05 times. Both stack two worst cases, each node at its
+largest share and every file split block by block (on xfs, which keeps
+its extent blocks in `st_blocks`, the extent charge only adds
+over-charge), so the default stays: the lower bound's 1.5 is headroom on
+the estimate of an unfragmented device, and the window's upper bound
+still holds: the extent charge only adds to what the hostile tree
+reaches.
 
 What breaks at another value:
 
@@ -193,8 +246,12 @@ separate error at `new`.
 - The total is checked after every charge: exactly the budget passes, one
   byte more fails. The arithmetic is checked and fails closed on
   overflow.
-- So at every check a seal holds at most the budget plus the blocks of
-  the one node that crossed it.
+- So at every check a seal holds at most the budget plus what the one
+  node that crossed it took: its blocks and, for a file, the items of
+  its extents, which are counted and charged right after its blocks and
+  before the next node. Those items are at most 448 bytes raw for each
+  4 KiB block of the file on the fixtures (D1), about 11 % of its
+  blocks, and its data is at most the room left (above).
 
 The outcome is a `Failed` with the detail "makes the layer take more than
 N bytes of disk as the seal charges it (the layer disk budget)". No port
@@ -289,29 +346,25 @@ the layer directory, and `layer-1` unknown to a later `create`.
   layers the adapter keeps at once.
 - **What the budget does not cover** (carried over from ADR-057's
   not-measured list, and not measured here): file systems, block sizes
-  and mkfs options outside the six fixtures (64 KiB blocks charge more,
+  and mkfs options outside the seven fixtures (64 KiB blocks charge more,
   D2; ext4's `inline_data`, other xfs inode sizes, btrfs node sizes and
   profiles: a RAID1 data profile writes data twice, which the checksum
-  share does not cover); security labels and default ACLs (the hosted
-  runners label no file, so the fixtures carry none; ADR-057's samples
-  carried a 36-byte SELinux label); a directory of 1,000,000 entries,
-  which no sample reached; a btrfs file split into extents of less than
-  about 23 KiB on average, whose extent items (about 360 bytes raw each)
-  pass the 1/64 of the checksum share left for them, by up to about 8 %
-  of the data at one extent per 4 KiB block; and space a file system
-  reserves ahead or frees later in the background. btrfs makes an extent
-  smaller than the range it writes back (up to 128 MiB) only when no
-  free range of that size is left in its block groups and no new chunk
-  can be allocated (reasoned from `btrfs_reserve_extent`, not run), so
-  on a device whose unallocated space is gone, which other writers of
-  that file system make as much as the seal. A charge for it needs
-  every file's extent count (FIEMAP, an `ioctl` for `boneli-sys`) or a
-  share near 1/10, which moves D2's lower bound past 12 GiB; the
-  compressed and uncompressed extents `compress-force` makes are
-  measured (D5). The charge reads what the file system
-  reports per node, so a layout the kernel chooses is seen as far as
-  `st_blocks` shows it; what it does not show is the fixed charge's to
-  cover, and D5 is where that was measured.
+  share does not cover, and RAID1C3 or RAID1C4 metadata keeps more
+  copies than D1's share counts); security labels and default ACLs (the
+  hosted runners label no file, so the fixtures carry none; ADR-057's
+  samples carried a 36-byte SELinux label); a directory of 1,000,000
+  entries, which no sample reached; extents that FIEMAP maps as one and
+  that average less than 32 KiB, which only the 1/64 of the checksum
+  share pays for (D1: btrfs keeps extents apart that lie next to each
+  other on the device; compression writes them as 128 KiB pieces, and a
+  file that the kernel writes back in parts during its copy is split at
+  what one write-back takes, reasoned, not run); a file system without
+  FIEMAP (tmpfs, whose `st_blocks` shows the pages it takes; ZFS, not
+  measured), whose files are charged no extents; and space a file system
+  reserves ahead or frees later in the background. The charge reads what
+  the file system reports per node, so a layout the kernel chooses is
+  seen as far as `st_blocks` and FIEMAP show it; what they do not show
+  is the fixed charge's to cover, and D5 is where that was measured.
 - **ext4 inodes.** The charge is bytes; ext4's inodes are fixed at mkfs
   time, and a layer still takes a free inode per node, as ADR-057 notes.
 - **Cal.diy.** `replica-acceptance` run 48007088739 charged its one layer
@@ -328,12 +381,16 @@ the layer directory, and `layer-1` unknown to a later `create`.
   instances, so these bound the cost rather than measure it.
 - **Security.** The meter is new code on the runner's side of the
   boundary. It uses `lstat` (no follow) inside the private 0700 layer
-  directory, as `materialize`'s path-based writes do (ADR-010 D3), adds
-  no `unsafe` and no dependency, and sees only block counts: every name
+  directory, as `materialize`'s path-based writes do (ADR-010 D3), and
+  opens a file it wrote again with `openat2` beneath the layer directory
+  (no symlink followed) for `fstat` and FIEMAP; it adds no dependency
+  and one `unsafe` block, the `ioctl` of `boneli_sys::fs::extent_count`
+  in `boneli-sys`, and sees only block and extent counts: every name
   still goes through the walk of ADR-042 D5.
 - Tests (in every `cargo test`): `default_layer_disk_budget` pins
-  12,884,901,888, 4,096 and 32; `disk_charge_arithmetic` the worked
-  values; `disk_meter_refuses_on_overflow` sums near 2^64;
+  12,884,901,888, 4,096, 32, 512 and 4,096; `disk_charge_arithmetic` the
+  worked values and the extent charge; `disk_meter_refuses_on_overflow`
+  sums near 2^64, an extent count included;
   `disk_budget_inclusive` a charge equal to the budget and one byte less;
   `disk_budget_below_one_node` budgets 0 and 4,095 (refused at the layer
   directory) and 4,096 and 8,191 (at the first directory), with nothing
@@ -341,8 +398,13 @@ the layer directory, and `layer-1` unknown to a later `create`.
   `disk_budget_limits_the_data_copy` a sparse 1 GiB file under a 1 MiB
   budget; `byte_cap_and_disk_room_precedence` the three orders of limit
   and room; `disk_charge_counts_every_node_once` the charge against a
-  recomputation by `lstat` of every node; `disk_budget_holds_across_paths`
-  one budget over two paths. Six hand-applied mutants (no check before a
+  recomputation by `lstat` and FIEMAP of every node;
+  `disk_charge_counts_extents_past_one_block` that exactly the files of
+  more than one block are asked for their extents;
+  `disk_budget_holds_across_paths` one budget over two paths; and
+  `boneli-sys`'s `extent_count_writes_back_and_counts` the FIEMAP count
+  (none for an empty file, one for 8 KiB just written, no longer delayed
+  after it, two around a hole), which CI requires to run. Six hand-applied mutants (no check before a
   node is created, a copy past the room, no directory charges, `>=` for
   `>`, a fixed charge of 0, no checksum share) are all caught (the fixed
   charge of 0 already by the tests' build: their budgets underflow); the

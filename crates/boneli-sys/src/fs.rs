@@ -195,6 +195,45 @@ pub fn read_link(link: BorrowedFd<'_>) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The extents of the file `file`, as `FS_IOC_FIEMAP` counts them after
+/// writing its data back (`FIEMAP_FLAG_SYNC`): with no room for extents
+/// (`fm_extent_count` 0) the kernel only counts. So delayed allocation is
+/// placed first and counted as the extents it became, an inline extent is
+/// one and a hole none, and a file system that maps physically contiguous
+/// extents as one (btrfs) counts them once. `None` when the file system
+/// has no FIEMAP (tmpfs: EOPNOTSUPP); any other failure is
+/// [`Error::Sys`] with the call `ioctl(FS_IOC_FIEMAP)`.
+///
+/// It writes the file back and waits for that, so it costs that write-back
+/// at the call (ADR-064).
+pub fn extent_count(file: BorrowedFd<'_>) -> Result<Option<u64>> {
+    let mut map = ffi::FiemapHeader {
+        start: 0,
+        length: u64::MAX,
+        flags: ffi::FIEMAP_FLAG_SYNC,
+        ..ffi::FiemapHeader::default()
+    };
+    // SAFETY: map is a valid, writable struct fiemap whose extent_count of
+    // 0 announces no extents after it, alive for the call; file is open.
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            ffi::FS_IOC_FIEMAP as _,
+            &mut map as *mut ffi::FiemapHeader,
+        )
+    };
+    if rc < 0 {
+        return match errno() {
+            libc::EOPNOTSUPP => Ok(None),
+            e => Err(Error::Sys {
+                call: "ioctl(FS_IOC_FIEMAP)",
+                errno: e,
+            }),
+        };
+    }
+    Ok(Some(u64::from(map.mapped_extents)))
+}
+
 /// Whether the file system still holds data of the file `file` that it has
 /// not placed on the device: an extent `FS_IOC_FIEMAP` reports as delayed
 /// allocation (`FIEMAP_EXTENT_DELALLOC`). ext4 and btrfs report data that
@@ -544,15 +583,51 @@ mod tests {
         ));
     }
 
+    /// [`extent_count`] writes a file back and counts the extents it
+    /// became (ADR-064): none for an empty file, one for 8 KiB just
+    /// written, which is no longer held as delayed allocation after the
+    /// count, and two for two such ranges with a hole of 64 MiB between
+    /// them. Runs on the target directory's file system; where it has no
+    /// FIEMAP the answer is `None` and the test reports a skip. CI requires
+    /// the `ran` line (`ci.yml`).
+    #[test]
+    fn extent_count_writes_back_and_counts() {
+        use std::io::Write;
+        const TEST: &str = "extent_count_writes_back_and_counts";
+        let s = Scratch::new("extents");
+        let empty = std::fs::File::create(s.0.join("empty")).expect("create");
+        match extent_count(empty.as_fd()).expect("fiemap") {
+            None => {
+                skip(TEST, "the file system has no FIEMAP");
+                return;
+            }
+            Some(n) => assert_eq!(n, 0, "an empty file"),
+        }
+        let mut file = std::fs::File::create(s.0.join("data")).expect("create");
+        file.write_all(&[1u8; 8192]).expect("write");
+        assert_eq!(extent_count(file.as_fd()).expect("fiemap"), Some(1));
+        assert!(!delayed_allocation(file.as_fd()).expect("fiemap"));
+        let mut sparse = std::fs::File::create(s.0.join("sparse")).expect("create");
+        sparse.write_all(&[1u8; 8192]).expect("write");
+        std::io::Seek::seek(&mut sparse, std::io::SeekFrom::Start(64 << 20)).expect("seek");
+        sparse.write_all(&[2u8; 8192]).expect("write");
+        assert_eq!(extent_count(sparse.as_fd()).expect("fiemap"), Some(2));
+        assert!(!delayed_allocation(sparse.as_fd()).expect("fiemap"));
+        report(&format!("{TEST}: ran"));
+    }
+
     /// A file system without FIEMAP (`/dev/shm`, tmpfs on common hosts)
     /// fails with the call and EOPNOTSUPP, which [`fiemap_gap`]
-    /// names as a skip. Where `/dev/shm` is missing or answers FIEMAP, there
-    /// is nothing to check.
+    /// names as a skip and [`extent_count`] answers with `None`. Where
+    /// `/dev/shm` is missing or answers FIEMAP, there is nothing to check.
     #[test]
     fn fiemap_gap_names_a_file_system_without_fiemap() {
         let Ok(shm) = std::fs::File::open("/dev/shm") else {
             return;
         };
+        if let Ok(None) = extent_count(shm.as_fd()) {
+            assert!(delayed_allocation(shm.as_fd()).is_err());
+        }
         match delayed_allocation(shm.as_fd()) {
             Ok(_) => {}
             Err(e) => {

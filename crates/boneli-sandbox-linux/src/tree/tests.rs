@@ -1747,15 +1747,23 @@ fn export_skips_dependency_mounts() {
 
 /// What the seal charges for the tree under `target`, recomputed from
 /// `lstat` of every node in it, the target itself included: the fixed
-/// [`NODE_METADATA_CHARGE`] and the node's blocks with their checksum
-/// share (ADR-064, D1). Independent of the file system: no block count is
-/// written down.
+/// [`NODE_METADATA_CHARGE`], the node's blocks with their checksum share
+/// and, for a file whose blocks take more than [`ONE_EXTENT_BYTES`],
+/// [`EXTENT_CHARGE`] for each extent past its first (ADR-064, D1).
+/// Independent of the file system: no block or extent count is written
+/// down.
 fn recomputed(target: &Path) -> u64 {
     let mut total = 0u64;
     let mut pending = vec![target.to_path_buf()];
     while let Some(at) = pending.pop() {
         let meta = fs::symlink_metadata(&at).expect("lstat");
         total += NODE_METADATA_CHARGE + data_charge(meta.blocks() * 512).expect("no overflow");
+        if meta.is_file() && meta.blocks() * 512 > ONE_EXTENT_BYTES {
+            let file = File::open(&at).expect("open");
+            if let Some(extents) = boneli_sys::fs::extent_count(file.as_fd()).expect("fiemap") {
+                total += extents.saturating_sub(1) * EXTENT_CHARGE;
+            }
+        }
         if meta.is_dir() {
             for entry in fs::read_dir(&at).expect("list") {
                 pending.push(entry.expect("an entry").path());
@@ -1765,13 +1773,15 @@ fn recomputed(target: &Path) -> u64 {
     total
 }
 
-/// ADR-064: the budget's default and the two constants of the charge.
+/// ADR-064: the budget's default and the constants of the charge.
 #[test]
 fn default_layer_disk_budget() {
     assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12_884_901_888);
     assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12 << 30);
     assert_eq!(NODE_METADATA_CHARGE, 4_096);
     assert_eq!(DATA_CHECKSUM_DIVISOR, 32);
+    assert_eq!(EXTENT_CHARGE, 512);
+    assert_eq!(ONE_EXTENT_BYTES, 4_096);
 }
 
 /// ADR-064 D1: the charge of one node, by the worked values.
@@ -1789,6 +1799,13 @@ fn disk_charge_arithmetic() {
     meter.node().expect("a node");
     meter.blocks(8).expect("its blocks");
     assert_eq!(meter.charged(), 8_320);
+    // A file's extents: none and the first are not charged, each one past
+    // the first is.
+    meter.extents(0).expect("no extents");
+    meter.extents(1).expect("one extent");
+    assert_eq!(meter.charged(), 8_320);
+    meter.extents(3).expect("three extents");
+    assert_eq!(meter.charged(), 8_320 + 2 * 512);
 }
 
 /// Sums near 2^64 are refused as over the budget, never wrapped.
@@ -1803,6 +1820,11 @@ fn disk_meter_refuses_on_overflow() {
         "the checksum share on top"
     );
     assert_eq!(data_charge(u64::MAX), None);
+    assert_eq!(
+        meter.extents(u64::MAX),
+        Err(over.clone()),
+        "extents × EXTENT_CHARGE"
+    );
     meter.blocks(u64::MAX / 1_024).expect("half of the range");
     assert_eq!(meter.blocks(u64::MAX / 1_024), Err(over), "the running sum");
 }
@@ -1980,6 +2002,36 @@ fn disk_charge_counts_every_node_once() {
     nodes.sort();
     assert_eq!(nodes.len(), 16);
     assert_eq!(charged, nodes, "each node charged once");
+    assert_eq!(charge, recomputed(&target.0));
+}
+
+/// ADR-064 D1: the extents of exactly the files whose blocks take more
+/// than [`ONE_EXTENT_BYTES`] are counted, each once, after it is written
+/// back; a file of one block is not asked. Where the target's file system
+/// has no FIEMAP nothing is counted.
+#[test]
+fn disk_charge_counts_extents_past_one_block() {
+    let s = Scratch::new("disk-extents");
+    s.write("d/one", b"1");
+    s.write("d/block", &[3; 4_096]);
+    s.write("d/two", &[4; 4_097]);
+    s.write("d/e/big", &[5; 1 << 20]);
+    let target = layer("layer-disk-extents");
+    let probe = File::open(s.path("d/two")).expect("open");
+    let fiemap = boneli_sys::fs::extent_count(probe.as_fd())
+        .expect("fiemap")
+        .is_some();
+    take_extents();
+    let charge = copy_tree(s.fd().as_fd(), &[rel("d")], &target.0, &caps()).expect("seal");
+    let mut counted = take_extents();
+    counted.sort();
+    let names: Vec<&[u8]> = counted.iter().map(|(p, _)| p.as_slice()).collect();
+    if fiemap {
+        assert_eq!(names, [b"d/e/big".as_slice(), b"d/two"]);
+        assert!(counted.iter().all(|(_, n)| *n >= 1), "{counted:?}");
+    } else {
+        assert!(names.is_empty(), "{counted:?}");
+    }
     assert_eq!(charge, recomputed(&target.0));
 }
 
