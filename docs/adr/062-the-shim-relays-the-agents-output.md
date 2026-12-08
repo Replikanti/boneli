@@ -404,14 +404,18 @@ These go to `docs/sandbox-linux.md` in part 3.
   command included, and no choice of claude's own stdio changes that. Its
   bytes are tool results. They reach the model, and the runner only as
   JSON string values inside the `user` lines claude itself serializes on
-  its relayed stdout. There they can fail a job: `read_transcript` fails
-  it on the credential or on its line limits, the job is charged, and the
+  its relayed stdout. There they can fail a job in two ways. A credential
+  in them makes `read_transcript` fail the job, which is charged, and the
   lines are stored redacted (the unit test
-  `token_in_transcript_is_redacted_and_fails_the_job`). They never become
-  a result, a verdict or a cost: the runner takes those only from
-  claude's `result` line, and every claim in it passes the gates
-  (CLAUDE.md invariant 6). A command can already fail a job the same way
-  by printing its own environment. Claude's other descriptors
+  `token_in_transcript_is_redacted_and_fails_the_job`). Enough of them
+  push the exec past `output_bytes`, and the job fails with "no
+  transcript", is charged the cap and stores nothing (`agent.rs`, the
+  exec failure branch). They never become a result, a verdict or a cost:
+  the runner takes those only from claude's `result` line, and every
+  claim in it passes the gates (CLAUDE.md invariant 6). A command does
+  not hold the token (`ENV_INDIRECTION` unsets it), but it can read it
+  from claude's `/proc/<pid>/environ` (D5 (e)) and fail a job the same
+  way. Claude's other descriptors
   are sockets (ENXIO) and anonymous inodes (EACCES). No MCP channel
   exists: the adapter passes `{}` with `--strict-mcp-config` (ADR-053 row
   A8), and M4 found none.
