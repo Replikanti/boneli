@@ -1,0 +1,450 @@
+# ADR-062: The shim relays the agent's output
+
+- Status: proposed
+- Date: 2026-12-08
+
+Implements #216 in three parts. Part 1 adds the primitives to
+`boneli_sys::init`. Part 2 adds the shim's `--relay-output`, and part 3
+sets it on the agent's exec and runs measurement M4 with the pinned
+claude. Only the last part closes the issue. This ADR is written in part
+1 and is accepted in part 3, with the runs of parts 2 and 3. The
+operator approved the design, the reading of the acceptance criteria and
+the three parts at STOP 1 of #216.
+
+## Context
+
+ADR-060 D7 item 2 leaves one hole open at every Yama scope. Any program
+of an exec can forge the agent's result. The agent's exec runs claude
+under `boneli-shim`
+(`crates/boneli-agent-claude-code/src/invocation.rs` builds
+`<shim> --forward egress=<port> -- <claude> ...`). Claude's standard
+output is a pipe to the runner, and it carries the stream-json lines with
+the result among them. A descendant of claude can do the following:
+
+1. reopen that pipe through `/proc/<claude>/fd/1` for reading and take
+   the result line before the runner reads it;
+2. stop claude with SIGSTOP;
+3. write a result line of its own, through the same kind of reopen for
+   writing;
+4. continue claude.
+
+The runner then reads one result, the forged one. The review of #209's
+PR (#215) ran this in a real pod at scope 0: 13 of 20 execs gave the
+runner the forged result, with exit 0 and no refused call. The reopen is
+a `PTRACE_MODE_READ` check, which Yama does not handle, so no scope
+closes it.
+
+Two facts of the kernel decide the remedy:
+
+- **A socket cannot be opened through `/proc`.** A socket's inode keeps
+  `no_open_fops` (`fs/inode.c`, `init_special_inode`, the `S_IFSOCK`
+  case, lines 2640-2642 in Linux 7.0), whose `open` is `no_open` and
+  returns `-ENXIO` (lines 213-216). A pipe's inode gets `pipefifo_fops`
+  and opens.
+- **A process that is not dumpable hides its descriptors.** Every
+  `/proc/<pid>/fd` link goes through `proc_fd_access_allowed`
+  (`fs/proc/base.c`, line 708), which is `ptrace_may_access(...,
+  PTRACE_MODE_READ_FSCREDS)`. `__ptrace_may_access` (`kernel/ptrace.c`,
+  lines 341-344) refuses a target whose `mm` is not `SUID_DUMP_USER`
+  unless the caller has `CAP_SYS_PTRACE` in the target's user namespace,
+  and a pod's processes have no capabilities (ADR-007 D9). This check
+  comes before the LSM hook, so before Yama. `PR_SET_DUMPABLE` with 0
+  sets it (`kernel/sys.c`, lines 2570-2576). `execve` sets it back to
+  `SUID_DUMP_USER` when the ids match (`fs/exec.c`, line 1215), unless
+  the binary cannot be read (`would_dump`).
+
+## Measurement
+
+Run at planning on 2026-12-07 on the development host, Fedora 44, Linux
+7.3.6, Yama scope 0. Outside a pod, in a user namespace with one id
+mapped and no capabilities after `exec` (`unshare -U --map-user=<uid>
+--map-group=<gid>`, ADR-060's setup (b)). A perl driver forked the
+program with its fds 1 and 2 as a pipe, then as a Unix stream
+socketpair, with stdin `/dev/null`, and printed the exit status and both
+streams. The pod rows come from the tests of parts 1 and 2.
+
+**M1. What programs do with a socket as standard output and error.**
+bash 5.3.9, also run as `sh`; node 22.22.2; the `postgres:17` image
+(sha256:e711be2c7ff6..., PostgreSQL 17.12, `/bin/sh` = dash), run in its
+exported root with a cluster on a Unix socket in `/tmp`, with scripts as
+`crates/boneli-data-postgres/src/transport.rs` builds them.
+
+| Program | pipe | socket |
+|---|---|---|
+| bash, sh: `echo x > /dev/stdout`, `> /dev/stderr`, `> /dev/fd/1`, `> /proc/self/fd/2` | ok | exit 1, ENXIO |
+| dash: `> /dev/stdout`, `> /dev/stderr` | ok | exit 2, `cannot create /dev/stdout: No such device or address` |
+| `echo x \| tee /dev/stderr` (bash and dash) | ok | exit 1, `tee: /dev/stderr: No such device or address` |
+| `>&1`, `>&2` (bash and dash) | ok | ok |
+| node: `process.stdout.write`, `console.error`, `fs.writeSync(1 / 2)` | ok | ok |
+| node: `fs.writeFileSync("/dev/stdout")`, `appendFileSync("/dev/stderr")`, `createWriteStream("/dev/stdout")` | ok | ENXIO |
+| node: 1 MiB through `process.stdout.write`, then `process.exit(0)` | 65,536 bytes arrive | 219,264 bytes arrive |
+| `PSQL` (`show server_version_num`), `PSQL` with an error, `RESTORE_SQL` with 500 warnings (18,892 bytes of stderr) and with an error (exit 3), `RESTORE_DUMP` ok and failing (exit 1), `pg_restore -f -` | ok | same bytes, same status |
+| `psql -o /dev/stdout` | ok | exit 1, ENXIO |
+| Claude Code 2.1.339 `--version`, `--help`, `-p` start-up | ok | ok |
+
+The node 1 MiB row loses bytes on both kinds: node does not flush its
+output before `process.exit`, and a socket only holds more of it. The
+adapter's own scripts never open these paths: there is no `/dev/std*` or
+`/dev/fd/` in `crates/` outside the `Mount::Dev` links
+(`crates/boneli-sys/src/mount.rs`, `DEV_LINKS`). 2.1.339 is a release
+close to the pin 2.1.332; the pin on a socket over a whole session is
+part 3's check.
+
+**M2. Reopen from another process of the same uid without capabilities.**
+Errno 6 is ENXIO, 13 is EACCES.
+
+| Target | `readlink fd/1` | `open(fd/1, O_RDONLY)` | `open(fd/1, O_WRONLY)` | `environ` | `fd/` |
+|---|---|---|---|---|---|
+| dumpable (perl), stdout a pipe | `pipe:[...]` | ok | ok | read | listed, uid 1000 |
+| dumpable (perl), stdout a socket | `socket:[...]` | 6 | 6 | read | listed |
+| perl after `prctl(PR_SET_DUMPABLE, 0)`, pipe or socket | 13 | 13 | 13 | 13 | 13, owner 65534 |
+| claude 2.1.339 from a mode-0755 file, pipe | `pipe:[...]` | ok | ok | read | listed |
+| claude 2.1.339 from a mode-0111 file (not dumpable after `exec`) | 13 | 13 | 13 | 13 | 13 |
+
+A process that is not dumpable still has `cmdline`, `status`, `stat`,
+`cgroup`, `mountinfo` and `limits` readable; `maps` and `environ` give
+13. Part 1 repeats the third row in a sandbox, as PID 1 of its PID
+namespace with an observer of the same uid without capabilities
+(`not_dumpable_hides_fds_and_environ` in
+`crates/boneli-sys/tests/boneli_sys_tests/init.rs`): `fd/1` as a link,
+opened for reading and for writing, `environ` and `maps` give EACCES
+once the probe has called `set_not_dumpable`, and all of them were
+readable before; `cmdline` and `status` stay readable. That Yama's scope
+changes none of this is inferred from the order of the checks above;
+part 2 pins it at scopes 0 and 1. `pidfd_getfd` and `ptrace` against a
+process that is not dumpable go through the same check (inferred, also
+pinned in part 2).
+
+**M3. The writer of each read on a Unix stream socket.** `SO_PASSCRED`
+was set on the reading end. The program wrote `program-1;`, a forked
+child wrote `FORGED-RESULT;`, then the program wrote `program-2;`. This
+gave three reads of 10, 14 and 10 bytes, each with its writer's pid in
+`SCM_CREDENTIALS`, and no read held bytes of two writers. The kernel
+lines that make this so (Linux 7.0, `net/unix/af_unix.c`):
+
+- `unix_maybe_add_creds` (lines 2015-2036) attaches the writer's thread
+  group, uid and gid to every buffer of a write when either end has
+  `SO_PASSCRED`. A write made before the option is set carries none;
+  hence the option goes on before the program starts (D1).
+- `unix_stream_read_generic` (lines 3007-3015, "Never glue messages from
+  different writers") stops a read at the first buffer whose credentials
+  differ from the first one's (`unix_skb_scm_eq`, lines 2038-2045).
+- `scm_set_cred` (`include/net/scm.h`, line 73) gives the pid as the
+  reader's PID namespace numbers it (`pid_vnr`), so the shim, PID 1 of
+  the exec's namespace, compares it with the pid its own `fork` returned.
+  A writer outside that namespace reads as 0.
+
+Part 1 repeats M3 as the unit test `receive_names_each_writer`, with a
+second thread of the writing process added, whose writes carry the
+process's pid.
+
+**M4. The descriptors of claude's exec** (part 3, with the pinned binary
+in a pod): every descriptor of every process of the exec that a
+descendant can read, with its kind, the other holders of the same pipe
+inode, and whether a reopen for reading or for writing succeeds. To be
+filled in by part 3.
+
+## Decision
+
+### D1. The agent's output goes through sockets the shim owns
+
+The shim gets an opt-in flag, `--relay-output` (part 2). With it, the
+shim gives its program one end of a Unix stream socketpair as fd 1 and
+another as fd 2, and relays both into its own fds 1 and 2, the runner's
+pipes, which do not change. Before the program starts, it sets
+`SO_PASSCRED` and `SO_OOBINLINE` on its end of the stdout pair and
+`SO_OOBINLINE` alone on its end of the stderr pair. The drain at the
+program's end waits for every byte `queued` counts on both, so both need
+out-of-band bytes in line; only stdout has a writer rule (D2), so only
+stdout gets credentials. The agent's exec sets the flag (part 3).
+
+A descendant then gets ENXIO for the program's fds 1 and 2 (M2, second
+row) and EACCES for the shim's (D3). It can neither drain the result
+line nor write one through a reopen.
+
+A caller whose trusted program runs untrusted descendants must set the
+flag. The adapter's plain exec keeps pipes: on a socket, every path
+write to `/dev/stdout` or `/dev/stderr` fails in bash, dash, `tee`,
+node's `fs` and `psql -o` (M1). The threat needs a trusted program with
+untrusted descendants, and a plain exec has no such ancestor.
+
+The primitives in `boneli_sys::init` (part 1):
+
+- `Program::with_output(stdout, stderr)`. The `Program` holds the two
+  descriptors in a `Cell`, so `Init::spawn(&Program)` keeps its signature
+  and can take them out; this makes `Program` `!Sync`, which no caller
+  needs. `Init::spawn` puts the two descriptors on the program's 1 and 2
+  before `execve`. A descriptor already on its number has `FD_CLOEXEC`
+  cleared with `fcntl`, because `dup2(n, n)` leaves the flag set: the
+  `dup2` system call returns `n` untouched, and on aarch64, which has no
+  `dup2` system call, musl's `dup2` only checks `n` with `F_GETFD` and
+  returns it (musl `src/unistd/dup2.c`). Any other descriptor is copied
+  there and then closed. Two collisions are handled before the copies:
+  the spawn's own report pipe on 1 or 2 (when this process had them
+  closed), and a stderr on 1 (which placing stdout would overwrite). Each
+  is first copied above 2. `spawn` closes this process's copies after the
+  fork on every path (exec, failed exec, failed fork, a refusal before
+  the fork), so the program holds the only copies, and the relay sees the
+  end of a stream when the program and its children have closed it. A
+  second spawn of the same `Program` is refused with
+  `Error::OutputSpent` without a fork, because its output is gone.
+- `set_not_dumpable()`: `prctl(PR_SET_DUMPABLE, 0)` (D3). The census
+  allows it: `prctl` is `NeedsCap` only for the capability forms.
+- `inline_out_of_band(fd)`: `setsockopt(SOL_SOCKET, SO_OOBINLINE, 1)`.
+  Without it, a byte a descendant sends with `MSG_OOB` is counted by
+  `FIONREAD` but never returned by a plain read, also after the end of
+  the stream. Part 2's drain at the program's end waits for every
+  counted byte on stdout and on stderr, so one such byte on either would
+  hold the shim until the wall limit (measured on Linux 7.3.6: the count
+  stays at 1 at the end of the stream, on a stdout end without the
+  option and on a stderr end without it). With the option, the byte is
+  an ordinary byte of the stream, and the count reaches 0. The shim sets
+  it alone on the stderr end.
+- `pass_credentials(fd)`: `inline_out_of_band(fd)`, then
+  `setsockopt(SOL_SOCKET, SO_PASSCRED, 1)`, for the stdout end. With
+  both, an out-of-band byte comes back as a read of its own with its
+  writer's credential, so the writer rule judges it; without
+  `SO_OOBINLINE` no read would name its writer.
+- `receive(fd, buf) -> Option<Received { len, sender }>`: one
+  `recvmsg(MSG_DONTWAIT | MSG_CMSG_CLOEXEC)` with room for one
+  `SCM_CREDENTIALS` message (`CMSG_SPACE(12)`, 32 bytes). EAGAIN is
+  `None` and `len == 0` is the end of the stream. A read without a
+  credential has `sender: None`, and the shim counts it as a foreign
+  write. A writer the shim's namespace cannot number reads as
+  `Some(0)`. Descriptors sent with the bytes over `SCM_RIGHTS` are never
+  kept. With a credential, the room is full, and `scm_detach_fds`
+  (`net/core/scm.c`, lines 343-392) installs none and drops them.
+  Without one, the kernel installs up to four and `receive` closes them.
+  ADR-050 D5 requires that brokers never pass descriptors; this keeps a
+  descendant from passing one to the shim. The call does not wait for
+  data, but a passed descriptor can still hold it: the kernel's drop and
+  `receive`'s own close can be the descriptor's last close, which runs
+  in the shim. A TCP socket with `SO_LINGER` set and unsent data then
+  blocks the call for up to its linger time (measured on Linux 7.3.6:
+  4.03 s and 4.06 s in two runs with a 4 s linger). A descendant can
+  stall the shim this way, so a forged write is judged late or the exec
+  runs into its wall limit instead of failing with 125. That is the same
+  outcome as D5 (c): it fails the job or delays it, and forges no
+  result. `SO_PASSRIGHTS` 0
+  on the shim's end would refuse descriptors at the sender (`EPERM`),
+  but it needs Linux 6.16, and the floor is 6.1. Out-of-band bytes come
+  in line (`SO_OOBINLINE`, set by `inline_out_of_band` on both ends), so
+  the drain counts them out and the writer rule judges them like any
+  other. An empty buffer is refused with
+  EINVAL, because its read would look like the end of the stream.
+- `queued(fd)`: `ioctl(FIONREAD)`, every byte queued on the socket, from
+  every writer, out-of-band bytes included (`unix_inq_len`, line 3229).
+  The request's type differs between glibc and musl, and libc's constant
+  has each one's.
+- `Init::peek()`: `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`, the next
+  child that has ended, without reaping it. It stays a zombie, so its pid
+  cannot be reused while the shim counts its bytes (part 2's end of
+  program). `Init::reap_pid(pid)` then reaps that one. `Init::reap` is
+  unchanged.
+
+### D2. The writer rule applies on stdout only
+
+On stdout, a chunk whose `sender` is not the program's pid, or that has
+no credential, is a foreign write. The shim kills the program, stops
+relaying, writes one line naming the bytes and the pid to its stderr,
+and exits with 125 (`SHIM_FAILED`), which the agent adapter already
+reads as the shim's own failure. The program's threads and a program it
+`exec`s keep its pid, so they pass. Stdout carries the result the runner
+acts on.
+
+Stderr goes through a socket too, which closes the reopen, but it has no
+writer rule, and its end has no `SO_PASSCRED`: a read there names no
+writer, and nothing asks it to. It has `SO_OOBINLINE` (D1), so an
+out-of-band byte on stderr is relayed like any other byte and cannot
+hold the drain. A process that inherited fd 2 can add text to it. That text
+can only fail a job (the credential check of
+`crates/boneli-agent-claude-code/src/agent.rs`) or add detail to a job
+that has already failed. A writer rule there would fail every job whose
+program lets a child inherit stderr. Bun's `spawn` does that by default,
+which is an assumption part 3's M4 checks.
+
+### D3. The shim is not dumpable, in every mode
+
+The shim calls `set_not_dumpable` before it starts the program, with or
+without the flag. This closes three things to the processes of its exec:
+`/proc/1/fd` (the runner's pipes, which the shim holds), `/proc/1/environ`
+(which holds the program's whole environment, the token included) and
+`pidfd_getfd` on PID 1 (M2). It costs the shim nothing: nothing reads
+the shim's `/proc` entries but its own code through `/proc/self`, which
+the check allows (`__ptrace_may_access` passes a
+process's own thread group first, line 298), and `cmdline` and
+`status`, which the shim's tests read, stay readable. This supersedes the
+clause of ADR-050 D5 that the shim's own descriptors are reachable at
+`/proc/1/fd`. The program the shim `exec`s is dumpable again (`fs/exec.c`,
+line 1215). That is why its fds 1 and 2 are sockets (D1), not pipes that a
+non-dumpable shim would protect.
+
+### D4. Numbers
+
+- **64 KiB buffer per stream** (`OUTPUT_BUFFER`, part 2). That is a Linux
+  pipe's default capacity (pipe(7): 16 pages, 65,536 bytes), so one relay
+  write can fill an empty runner pipe. 1 MiB, the `output_bytes` that the
+  agent tests give claude's exec, is 16 writes. (The job's real cap is
+  operator configuration.) A smaller buffer costs only system calls. A
+  larger one costs shim memory and gains nothing past the runner pipe's
+  64 KiB, because the relay cannot write faster than the runner reads.
+- **The descriptor budget is `BASE + 4` with the flag** (part 2): the
+  two socket ends the shim keeps, plus the program's two ends until
+  `spawn` returns. At the usual soft limit of 1,024, 7 forwards need 12 +
+  7 × 130 = 922 and pass, and 8 need 1,052 and are refused. That is the
+  same 7/8 boundary as without the relay (918 / 1,048).
+- **Room for one credential** in `receive`: 32 bytes,
+  `CMSG_SPACE(sizeof(struct ucred))`, the aligned size of one
+  credential message. With more room, a descriptor sent with a
+  credential would be installed in the shim. With less than 28 bytes
+  (`CMSG_LEN(12)`), the credential would be cut and every read would
+  look foreign.
+
+### D5. What stays open
+
+These go to `docs/sandbox-linux.md` in part 3.
+
+- (a) A plain exec's output pipes can be reopened by its descendants.
+- (b) A process that inherited fd 2 can add text to stderr (D2).
+- (c) Signals to claude: a stop or a kill fails the job or runs it into
+  its wall limit (ADR-060 D7 item 3). They can no longer forge a result.
+  A descendant that passes the shim a lingering socket (D1, `receive`)
+  stalls the shim with the same outcome.
+- (d) Claude's other pipes, as M4 shows them. The far end of each
+  tool-output pipe is a dumpable child (the Bash tool's shell, `rg`),
+  whose own fds a descendant can reopen. Neither sockets on claude's side
+  nor a non-dumpable claude can close them. Their bytes are tool results,
+  which the runner never acts on (invariant 6). No MCP pipe exists,
+  because the adapter passes `{}` with `--strict-mcp-config` (ADR-053
+  row A8), and M4 is to confirm it.
+- (e) `environ` (the MVP exception) and memory at scope 0 (the preflight
+  refuses scope 0, ADR-060).
+- (f) A program whose own child legitimately writes its stdout cannot
+  run with the flag.
+
+**Pre-registered rule for part 3.** Part 3 stops and goes back to the
+operator, without a patch around it, if any of these happens:
+
+- M4 shows a pipe of claude's whose other end is not a command or tool
+  child;
+- M4 shows a channel whose bytes the runner acts on;
+- claude itself lets a child write its stdout, so the real sessions fail
+  with 125.
+
+### Tests and mutants
+
+Part 1's tests are in `crates/boneli-sys`. The unit tests in
+`src/init.rs` run in every `cargo test`:
+
+- `receive_names_each_writer` (M3);
+- `receive_without_credentials_is_foreign`;
+- `receive_installs_no_passed_descriptor`;
+- `receive_returns_an_out_of_band_byte_with_its_writer`;
+- `inline_out_of_band_returns_the_byte_without_credentials` (the stderr
+  end);
+- `queued_counts_what_waits`.
+
+The host tests in `tests/boneli_sys_tests/init.rs` run as `init-*`
+probes, PID 1 of a sandbox:
+
+- `spawn_hands_the_output_and_keeps_no_copy`: stdout given without
+  `FD_CLOEXEC`, a failed exec, a second spawn;
+- `spawn_output_on_its_own_number`: the descriptors already on 1 and 2,
+  then crossed;
+- `spawn_output_moves_the_report`;
+- `peek_leaves_the_child_unreaped`;
+- `not_dumpable_hides_fds_and_environ` (M2).
+
+Mutants applied by hand to part 1's code, each run against the named
+test:
+
+| Mutant | Fails |
+|---|---|
+| `FD_CLOEXEC` left on a descriptor already on its number | `spawn_output_on_its_own_number` |
+| parent keeps the child ends (`mem::forget`) | `spawn_hands_the_output_and_keeps_no_copy` |
+| report pipe not moved off 1 and 2 | `spawn_output_moves_the_report` |
+| stderr on 1 not moved before stdout is placed | `spawn_output_on_its_own_number` |
+| source descriptor not closed after the copy | `spawn_hands_the_output_and_keeps_no_copy` |
+| a spent output spawns again with the init's own 1 and 2 | `spawn_hands_the_output_and_keeps_no_copy` |
+| `peek` without `WNOWAIT` | `peek_leaves_the_child_unreaped` |
+| `set_not_dumpable` sets 1 | `not_dumpable_hides_fds_and_environ` |
+| a descriptor passed with the bytes kept | `receive_installs_no_passed_descriptor` |
+| a missing credential read as pid 0 | `receive_without_credentials_is_foreign` |
+| an empty buffer accepted | `receive_without_credentials_is_foreign` |
+| the credential ignored | `receive_names_each_writer` |
+| `SO_OOBINLINE` not set by `pass_credentials` | `receive_returns_an_out_of_band_byte_with_its_writer` |
+| `SO_OOBINLINE` not set by `inline_out_of_band` (the stderr end without it) | `inline_out_of_band_returns_the_byte_without_credentials` |
+
+Parts 2 and 3 add their tests and mutants here: the writer rule, the
+drain at the program's end, EPIPE passed on, the budget, the flag on
+claude's argv. Part 2's `relay_ends_with_the_program` has a descendant
+that keeps the stderr socket open send one `MSG_OOB` byte on stderr, and
+the relay still ends with the program, not at the wall limit; the mutant
+that leaves the shim's stderr end without `inline_out_of_band` fails
+it.
+
+## Consequences
+
+- With part 3, a descendant of claude can no longer read or write the
+  runner's view of claude's output. A forged stdout write by a process
+  that inherited fd 1 fails the job with 125 instead of passing.
+- Every exec under the shim gets a shim that is not dumpable (D3), from
+  part 2 on: the processes of that exec lose `/proc/1/fd`, `environ`,
+  `maps` and `pidfd_getfd` on PID 1.
+- A program under the flag cannot write to `/dev/stdout` or
+  `/dev/stderr` by path (M1). Claude's start-up does not (M1); a whole
+  session is part 3's check.
+- The output passes through one more process, with one more copy of
+  every byte. At the agent's output sizes this is not measurable against
+  a model turn (inferred).
+- What stays open is D5.
+
+## Alternatives considered
+
+- **Sockets for every exec.** This fails on the M1 rows, and a plain
+  exec has no trusted ancestor to protect.
+- **A per-command stdio field on the `Sandbox` port.** It changes
+  `boneli-app`, the memory adapter, the contract, the isolation suite and
+  its mutants. A Kubernetes exec gets the runtime's pipes
+  (`docs/sandbox-kubernetes.md`). The shim relay works in any adapter
+  that runs the shim as PID 1.
+- **A non-dumpable claude through a mode-0111 binary layer.** M2 shows
+  it works with 2.1.339, but it has three problems:
+  - the seal maps every file to 0644 or 0755 and refuses files it cannot
+    read (`crates/boneli-sandbox-linux/src/tree.rs`), so it needs a seal
+    change through the port;
+  - the fake claude is an `sh` script, which an execute-only file cannot
+    run;
+  - a child that inherited claude's fd 1 would keep a pipe that can be
+    reopened.
+
+  Its main gain over D1 is `environ`, which #20 removes.
+- **A PID namespace for claude's commands.** Inside a pod,
+  `CLONE_NEWUSER` is EPERM, and the other namespace flags need
+  `CAP_SYS_ADMIN` (census `clone` and `unshare`), so only the runner
+  could make one. That means a command broker in place of claude's own
+  spawning.
+- **A nested Landlock domain per command** through Claude Code's
+  `CLAUDE_CODE_SHELL_PREFIX` (`landlock_restrict_self` is `Own`). It
+  would depend on which of claude's spawns the prefix covers. That is a
+  behavior inside the binary, unverified, and it changes with each pin.
+- **Language.** Rust, as for the rest of the runtime. The primitives
+  live in `boneli-sys`, the one crate where `unsafe` is allowed, and the
+  relay in the shim, which is Rust already.
+
+## Accept when
+
+Part 3 flips the status, after all of the following:
+
+1. Part 1's host tests pass on both sandbox legs (scope 1) and on the
+   6.1 floor (scope 0).
+2. Part 2's shim host tests pass on both sandbox legs and the floor, on
+   the static musl shim. Among them is the reopen of the program's fds 1
+   and 2 (ENXIO) and of the shim's (EACCES) at scopes 0 and 1.
+3. Part 3's `oci-acceptance` runs on both legs, which give:
+   - `forged_result_never_reaches_the_runner`;
+   - `inherited_writer_fails_the_job`;
+   - `real_claude_descendants_cannot_reach_its_output`, with M4 printed
+     and filled into this ADR;
+   - every existing `agent::` and `agent::real` test, with the relay.
+4. None of the pre-registered stop conditions of D5 occurs.

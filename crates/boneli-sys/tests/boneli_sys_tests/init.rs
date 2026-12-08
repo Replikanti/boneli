@@ -12,12 +12,14 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::Write;
-use std::os::fd::AsFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use boneli_sys::init::{Events, FORWARDED, Init, NotInit, PollFd, Program, poll};
+use boneli_sys::init::{Events, FORWARDED, Init, NotInit, PollFd, Program, poll, set_not_dumpable};
 use boneli_sys::seccomp::Row;
 use boneli_sys::{Error, ExitStatus};
 
@@ -71,6 +73,10 @@ fn run(action: &str) -> Result<(), String> {
         "forward" => forward(),
         "threads" => threads(),
         "sigchld" => sigchld(),
+        "output" => output(),
+        "peek" => peek(),
+        "dumpable" => dumpable(),
+        "observe" => observe(),
         other => Err(format!("unknown init action {other:?}")),
     }
 }
@@ -329,6 +335,381 @@ fn threads() -> Result<(), String> {
     Ok(())
 }
 
+/// A copy of `fd` at 3 or above, close-on-exec, outside `OwnedFd`: the
+/// probes below put it back on a standard number by hand.
+fn dup_high(fd: RawFd) -> Result<RawFd, String> {
+    // SAFETY: F_DUPFD_CLOEXEC takes a descriptor and a lowest number.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(format!("dup {fd}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(copy)
+}
+
+/// `dup3(from, to, flags)`.
+fn dup_onto(from: RawFd, to: RawFd, flags: i32) -> Result<(), String> {
+    // SAFETY: dup3 takes plain integers.
+    if unsafe { libc::dup3(from, to, flags) } < 0 {
+        return Err(format!(
+            "dup3 {from} {to}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// The `/proc` link text of a socket: `socket:[<inode>]`.
+fn socket_link(fd: BorrowedFd<'_>) -> Result<String, String> {
+    // SAFETY: an all-zero stat is valid storage for fstat to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: st is valid storage; fd is open.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(format!("fstat: {}", std::io::Error::last_os_error()));
+    }
+    Ok(format!("socket:[{}]", st.st_ino))
+}
+
+/// What a socket end held until its end of stream, and whether that end
+/// came within [`BOUND`]. It never comes while another copy of the peer
+/// end is open, which is how the probes see a copy kept by the parent.
+fn drain(sock: &UnixStream) -> Result<(Vec<u8>, bool), String> {
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("nonblocking: {e}"))?;
+    let deadline = Instant::now() + BOUND;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match (&*sock).read(&mut buf) {
+            Ok(0) => return Ok((bytes, true)),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok((bytes, false));
+                }
+                let mut fds = [PollFd::new(sock.as_fd(), Events::READ)];
+                poll(&mut fds, Some(left)).map_err(|e| format!("poll: {e}"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+}
+
+/// Bytes as one line: `\n` shown as `|`.
+fn line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\n', "|")
+}
+
+/// A socketpair: (ours, the program's).
+type Pair = (UnixStream, UnixStream);
+
+/// Two socketpairs, one per stream.
+fn output_pairs() -> Result<(Pair, Pair), String> {
+    let out = UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+    let err = UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+    Ok((out, err))
+}
+
+/// The script whose output the `output` probes compare: its own fds 1 and
+/// 2 as `/proc` shows them, and the list of its descriptors.
+const SHOW_OUTPUT: &str = "printf 'out\\n'; readlink /proc/$$/fd/1; \
+     ls /proc/$$/fd | tr '\\n' ' '; printf 'err\\n' >&2; readlink /proc/$$/fd/2 >&2";
+
+/// `Program::with_output` through `Init::spawn` (ADR-062): by
+/// `BONELI_INIT_MODE`, `handed` (sockets above 2, stdout's not
+/// close-on-exec, a failed exec, a second spawn), `own-number` and `swapped` (the given descriptors already on 1
+/// and 2, or crossed), and `report-low` (1 and 2 closed, so the spawn's
+/// own report pipe gets those numbers).
+fn output() -> Result<(), String> {
+    let init = take()?;
+    match std::env::var("BONELI_INIT_MODE").as_deref() {
+        Ok("handed") => output_handed(&init),
+        Ok("own-number") => output_on_low_numbers(&init, false),
+        Ok("swapped") => output_on_low_numbers(&init, true),
+        Ok("report-low") => output_report_low(&init),
+        other => Err(format!("BONELI_INIT_MODE {other:?}")),
+    }
+}
+
+fn output_handed(init: &Init) -> Result<(), String> {
+    let ((out, theirs_out), (err, theirs_err)) = output_pairs()?;
+    // Not close-on-exec: the program must still hold it on 1 only.
+    // SAFETY: F_SETFD on a descriptor this probe owns.
+    if unsafe { libc::fcntl(theirs_out.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+        return Err(String::from("F_SETFD"));
+    }
+    put("given_out", &socket_link(theirs_out.as_fd())?);
+    put("given_err", &socket_link(theirs_err.as_fd())?);
+    let shown = program("/bin/sh", &["-c", SHOW_OUTPUT])?
+        .with_output(OwnedFd::from(theirs_out), OwnedFd::from(theirs_err));
+    init.spawn(&shown).map_err(|e| format!("spawn: {e}"))?;
+    let seen = collect(init, 1, |_, _| Ok(()))?;
+    put("status", &format!("{:?}", seen.ended[0].1));
+    let (stdout, out_eof) = drain(&out)?;
+    let (stderr, err_eof) = drain(&err)?;
+    put("stdout", &line(&stdout));
+    put("stderr", &line(&stderr));
+    put("eof", &format!("{out_eof},{err_eof}"));
+    // A second spawn of the same program: its output is gone, refused
+    // before any fork.
+    match init.spawn(&shown) {
+        Err(Error::OutputSpent) => put("second", "OutputSpent"),
+        other => return Err(format!("second spawn: {other:?}")),
+    }
+    // A failed exec: the parent's copies are closed on that path too.
+    let ((out, theirs_out), (err, theirs_err)) = output_pairs()?;
+    let missing = program("/nonexistent/program", &[])?
+        .with_output(OwnedFd::from(theirs_out), OwnedFd::from(theirs_err));
+    match init.spawn(&missing) {
+        Err(Error::Exec { errno }) => put("missing_errno", &errno.to_string()),
+        other => return Err(format!("missing: {other:?}")),
+    }
+    let (stdout, out_eof) = drain(&out)?;
+    let (stderr, err_eof) = drain(&err)?;
+    put("missing_bytes", &(stdout.len() + stderr.len()).to_string());
+    put("missing_eof", &format!("{out_eof},{err_eof}"));
+    put("others", &others()?.to_string());
+    Ok(())
+}
+
+/// The program's sockets placed on 1 and 2 of this process (crossed when
+/// `swapped`), close-on-exec as `OwnedFd`s from std are; this process's
+/// own 1 and 2 are kept aside and put back after the spawn.
+fn output_on_low_numbers(init: &Init, swapped: bool) -> Result<(), String> {
+    let ((out, theirs_out), (err, theirs_err)) = output_pairs()?;
+    let given_out = socket_link(theirs_out.as_fd())?;
+    let given_err = socket_link(theirs_err.as_fd())?;
+    let (out_at, err_at) = if swapped { (2, 1) } else { (1, 2) };
+    let shown = program("/bin/sh", &["-c", SHOW_OUTPUT])?;
+    let saved_out = dup_high(1)?;
+    let saved_err = dup_high(2)?;
+    dup_onto(theirs_out.as_raw_fd(), out_at, libc::O_CLOEXEC)?;
+    dup_onto(theirs_err.as_raw_fd(), err_at, libc::O_CLOEXEC)?;
+    drop((theirs_out, theirs_err));
+    // SAFETY: the number was just made a copy of the socket, and nothing
+    // else in this process owns it until it is put back.
+    let stdout_fd = unsafe { OwnedFd::from_raw_fd(out_at) };
+    // SAFETY: as above.
+    let stderr_fd = unsafe { OwnedFd::from_raw_fd(err_at) };
+    let spawned = init.spawn(&shown.with_output(stdout_fd, stderr_fd));
+    // The spawn closed 1 and 2 here; this process's own come back.
+    dup_onto(saved_out, 1, 0)?;
+    dup_onto(saved_err, 2, 0)?;
+    // SAFETY: the saved copies are this probe's and used no more.
+    unsafe {
+        libc::close(saved_out);
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::close(saved_err);
+    }
+    spawned.map_err(|e| format!("spawn: {e}"))?;
+    put("given_out", &given_out);
+    put("given_err", &given_err);
+    let seen = collect(init, 1, |_, _| Ok(()))?;
+    put("status", &format!("{:?}", seen.ended[0].1));
+    let (stdout, out_eof) = drain(&out)?;
+    let (stderr, err_eof) = drain(&err)?;
+    put("stdout", &line(&stdout));
+    put("stderr", &line(&stderr));
+    put("eof", &format!("{out_eof},{err_eof}"));
+    Ok(())
+}
+
+/// 1 and 2 closed while the given sockets sit above 2: the spawn's report
+/// pipe then takes 1 and 2 (read end first), which the child's placement
+/// must not overwrite. A missing program, then a real one.
+fn output_report_low(init: &Init) -> Result<(), String> {
+    let ((out_a, theirs_out_a), (err_a, theirs_err_a)) = output_pairs()?;
+    let ((out_b, theirs_out_b), (err_b, theirs_err_b)) = output_pairs()?;
+    let missing = program("/nonexistent/program", &[])?
+        .with_output(OwnedFd::from(theirs_out_a), OwnedFd::from(theirs_err_a));
+    let real = program("/bin/sh", &["-c", "printf out; printf err >&2"])?
+        .with_output(OwnedFd::from(theirs_out_b), OwnedFd::from(theirs_err_b));
+    let saved_out = dup_high(1)?;
+    let saved_err = dup_high(2)?;
+    // SAFETY: closing this process's own 1 and 2; the saved copies keep
+    // what they were.
+    unsafe {
+        libc::close(1);
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::close(2);
+    }
+    let first = init.spawn(&missing);
+    let second = init.spawn(&real);
+    dup_onto(saved_out, 1, 0)?;
+    dup_onto(saved_err, 2, 0)?;
+    // SAFETY: the saved copies are this probe's and used no more.
+    unsafe {
+        libc::close(saved_out);
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::close(saved_err);
+    }
+    match first {
+        Err(Error::Exec { errno }) => put("missing_errno", &errno.to_string()),
+        other => return Err(format!("missing: {other:?}")),
+    }
+    second.map_err(|e| format!("spawn: {e}"))?;
+    let seen = collect(init, 1, |_, _| Ok(()))?;
+    put("status", &format!("{:?}", seen.ended[0].1));
+    let (a_out, _) = drain(&out_a)?;
+    let (a_err, _) = drain(&err_a)?;
+    put("missing_bytes", &(a_out.len() + a_err.len()).to_string());
+    let (b_out, _) = drain(&out_b)?;
+    let (b_err, _) = drain(&err_b)?;
+    put("stdout", &line(&b_out));
+    put("stderr", &line(&b_err));
+    Ok(())
+}
+
+/// The state letter of `/proc/<pid>/stat`, or `gone`.
+fn proc_state(pid: i32) -> String {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the command name's closing parenthesis.
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .unwrap_or("?")
+            .to_string(),
+        Err(_) => String::from("gone"),
+    }
+}
+
+/// `Init::peek` names an ended child without reaping it, and only an
+/// ended one; `Init::reap_pid` then reaps it.
+fn peek() -> Result<(), String> {
+    let init = take()?;
+    put(
+        "no_child",
+        &format!("{:?}", init.peek().map_err(|e| e.to_string())?),
+    );
+    let sleeper = init
+        .spawn(&program("/bin/sh", &["-c", "exec sleep 60"])?)
+        .map_err(|e| format!("spawn: {e}"))?;
+    let pid = init
+        .spawn(&program("/bin/sh", &["-c", "exit 3"])?)
+        .map_err(|e| format!("spawn: {e}"))?;
+    let deadline = Instant::now() + BOUND;
+    let first = loop {
+        if let Some(found) = init.peek().map_err(|e| format!("peek: {e}"))? {
+            break found;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("no ended child after {BOUND:?}"));
+        }
+        let mut fds = [PollFd::new(init.as_fd(), Events::READ)];
+        poll(&mut fds, Some(left)).map_err(|e| format!("poll: {e}"))?;
+        while init
+            .next_signal()
+            .map_err(|e| format!("next_signal: {e}"))?
+            .is_some()
+        {}
+    };
+    put("first_is_ended", &(first == pid).to_string());
+    put("state", &proc_state(pid));
+    let again = init.peek().map_err(|e| format!("peek: {e}"))?;
+    put("again_is_ended", &(again == Some(pid)).to_string());
+    let status = init.reap_pid(pid).map_err(|e| format!("reap_pid: {e}"))?;
+    put("status", &format!("{status:?}"));
+    put("state_after", &proc_state(pid));
+    put(
+        "running_only",
+        &format!("{:?}", init.peek().map_err(|e| e.to_string())?),
+    );
+    init.forward(sleeper, libc::SIGKILL)
+        .map_err(|e| format!("kill: {e}"))?;
+    let killed = init
+        .reap_pid(sleeper)
+        .map_err(|e| format!("reap_pid: {e}"))?;
+    put("sleeper", &format!("{killed:?}"));
+    put(
+        "none_left",
+        &format!("{:?}", init.peek().map_err(|e| e.to_string())?),
+    );
+    Ok(())
+}
+
+/// `prctl(PR_GET_DUMPABLE)`.
+fn dumpable_flag() -> String {
+    // SAFETY: PR_GET_DUMPABLE takes no further argument.
+    let flag = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    flag.to_string()
+}
+
+/// The observer `observe` of PID 1, started by the init, before and after
+/// `set_not_dumpable`.
+fn dumpable() -> Result<(), String> {
+    let init = take()?;
+    put("flag_before", &dumpable_flag());
+    observe_from(&init, "visible")?;
+    set_not_dumpable().map_err(|e| format!("set_not_dumpable: {e}"))?;
+    put("flag_after", &dumpable_flag());
+    observe_from(&init, "hidden")?;
+    Ok(())
+}
+
+fn observe_from(init: &Init, tag: &str) -> Result<(), String> {
+    let env = [
+        (
+            OsString::from(probe::ACTION_VAR),
+            OsString::from("init-observe"),
+        ),
+        (OsString::from("BONELI_OBSERVE_TAG"), OsString::from(tag)),
+    ];
+    let observer = Program::new(Path::new(crate::support::rootfs::PROBE), &[], &env)
+        .map_err(|e| format!("observer: {e}"))?;
+    init.spawn(&observer)
+        .map_err(|e| format!("spawn observer: {e}"))?;
+    let seen = collect(init, 1, |_, _| Ok(()))?;
+    put(&format!("{tag}_exit"), &format!("{:?}", seen.ended[0].1));
+    Ok(())
+}
+
+/// `ok`, or the errno of `e`.
+fn outcome<T>(result: std::io::Result<T>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => e.raw_os_error().map_or(e.to_string(), |n| n.to_string()),
+    }
+}
+
+/// A process of the same uid as PID 1, without capabilities: what it can
+/// reach of PID 1 through `/proc`. Writes nothing to PID 1's descriptors
+/// and reads nothing from them; an open is enough.
+fn observe() -> Result<(), String> {
+    let tag = std::env::var("BONELI_OBSERVE_TAG").map_err(|e| format!("tag: {e}"))?;
+    let own = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    put(
+        &format!("{tag}_cap_eff"),
+        &format!("{:x}", mask(&own, "CapEff")),
+    );
+    let open = |write: bool| {
+        std::fs::OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/proc/1/fd/1")
+    };
+    for (key, result) in [
+        ("fd1_link", outcome(std::fs::read_link("/proc/1/fd/1"))),
+        ("fd1_read", outcome(open(false))),
+        ("fd1_write", outcome(open(true))),
+        ("environ", outcome(std::fs::read("/proc/1/environ"))),
+        ("maps", outcome(std::fs::read("/proc/1/maps"))),
+        ("cmdline", outcome(std::fs::read("/proc/1/cmdline"))),
+        ("status", outcome(std::fs::read("/proc/1/status"))),
+    ] {
+        put(&format!("{tag}_{key}"), &result);
+    }
+    Ok(())
+}
+
 /// The status mask `field` from `/proc/<pid>/status` text.
 fn mask(text: &str, field: &str) -> u64 {
     let line = text
@@ -488,4 +869,146 @@ fn other_probes_reach_libtest() {
     assert_eq!(p.status, ExitStatus::Exited(1), "{}", p.raw);
     let unknown = run_probe("init-no-such-action", ids(0, 0), &[]);
     assert_eq!(unknown.status, ExitStatus::Exited(3), "{}", unknown.raw);
+}
+
+/// The output `SHOW_OUTPUT` must print on the given sockets: each stream
+/// carries its own link, and the program holds 0, 1 and 2 only.
+fn assert_shown_output(p: &crate::support::Probe) {
+    assert_eq!(p.get("status"), "Exited(0)", "{}", p.raw);
+    assert_eq!(
+        p.get("stdout"),
+        format!("out|{}|0 1 2 ", p.get("given_out")),
+        "{}",
+        p.raw
+    );
+    assert_eq!(
+        p.get("stderr"),
+        format!("err|{}|", p.get("given_err")),
+        "{}",
+        p.raw
+    );
+    assert_eq!(
+        p.get("eof"),
+        "true,true",
+        "the parent kept no copy: {}",
+        p.raw
+    );
+}
+
+/// `with_output` puts the sockets on the program's 1 and 2, and `spawn`
+/// closes this process's copies on success and on a failed exec: the
+/// ends this process keeps then reach their end of stream. A second spawn
+/// of the same program is refused without a fork (ADR-062).
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn spawn_hands_the_output_and_keeps_no_copy() {
+    let p = run_probe("init-output", ids(0, 0), &[("BONELI_INIT_MODE", "handed")]);
+    p.assert_ok();
+    assert_shown_output(&p);
+    assert_eq!(p.get("second"), "OutputSpent", "{}", p.raw);
+    assert_eq!(
+        p.get("missing_errno"),
+        libc::ENOENT.to_string(),
+        "{}",
+        p.raw
+    );
+    assert_eq!(p.get("missing_bytes"), "0", "{}", p.raw);
+    assert_eq!(p.get("missing_eof"), "true,true", "{}", p.raw);
+    assert_eq!(p.get("others"), "0", "{}", p.raw);
+}
+
+/// Given descriptors that already sit on 1 and 2, close-on-exec: the
+/// program still gets them (the flag is cleared, `dup2(n, n)` would not),
+/// also when they are crossed (stdout on 2, stderr on 1).
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn spawn_output_on_its_own_number() {
+    for mode in ["own-number", "swapped"] {
+        let p = run_probe("init-output", ids(0, 0), &[("BONELI_INIT_MODE", mode)]);
+        p.assert_ok();
+        assert_shown_output(&p);
+    }
+}
+
+/// With this process's 1 and 2 closed, the spawn's report pipe takes
+/// those numbers; the child moves it before it places the output, so a
+/// failed exec is still reported, and nothing of the report reaches the
+/// program's stderr.
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn spawn_output_moves_the_report() {
+    let p = run_probe(
+        "init-output",
+        ids(0, 0),
+        &[("BONELI_INIT_MODE", "report-low")],
+    );
+    p.assert_ok();
+    assert_eq!(
+        p.get("missing_errno"),
+        libc::ENOENT.to_string(),
+        "{}",
+        p.raw
+    );
+    assert_eq!(p.get("missing_bytes"), "0", "{}", p.raw);
+    assert_eq!(p.get("status"), "Exited(0)", "{}", p.raw);
+    assert_eq!(p.get("stdout"), "out", "{}", p.raw);
+    assert_eq!(p.get("stderr"), "err", "{}", p.raw);
+}
+
+/// `peek` names the ended child, leaves it a zombie and names it again;
+/// a running child is never named; `reap_pid` reaps the one named.
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn peek_leaves_the_child_unreaped() {
+    let p = run_probe("init-peek", ids(0, 0), &[]);
+    p.assert_ok();
+    assert_eq!(p.get("no_child"), "None", "{}", p.raw);
+    assert_eq!(p.get("first_is_ended"), "true", "{}", p.raw);
+    assert_eq!(p.get("state"), "Z", "still a zombie: {}", p.raw);
+    assert_eq!(p.get("again_is_ended"), "true", "{}", p.raw);
+    assert_eq!(p.get("status"), "Exited(3)", "{}", p.raw);
+    assert_eq!(p.get("state_after"), "gone", "{}", p.raw);
+    assert_eq!(p.get("running_only"), "None", "{}", p.raw);
+    assert_eq!(
+        p.get("sleeper"),
+        format!("{:?}", ExitStatus::Signaled(libc::SIGKILL)),
+        "{}",
+        p.raw
+    );
+    assert_eq!(p.get("none_left"), "None", "{}", p.raw);
+}
+
+/// M2 of ADR-062 in the sandbox: a process of the same uid without
+/// capabilities reopens PID 1's fd 1 and reads its `environ` and `maps`
+/// while PID 1 is dumpable, and gets EACCES for all of them once it is
+/// not; `cmdline` and `status` stay readable.
+#[test]
+#[ignore = "host: unprivileged user namespaces"]
+fn not_dumpable_hides_fds_and_environ() {
+    let p = run_probe("init-dumpable", ids(0, 0), &[]);
+    p.assert_ok();
+    assert_eq!(p.get("flag_before"), "1", "{}", p.raw);
+    assert_eq!(p.get("flag_after"), "0", "{}", p.raw);
+    let eacces = libc::EACCES.to_string();
+    for tag in ["visible", "hidden"] {
+        assert_eq!(p.get(&format!("{tag}_exit")), "Exited(0)", "{}", p.raw);
+        assert_eq!(p.get(&format!("{tag}_cap_eff")), "0", "{}", p.raw);
+        for key in ["cmdline", "status"] {
+            assert_eq!(
+                p.get(&format!("{tag}_{key}")),
+                "ok",
+                "{tag} {key}: {}",
+                p.raw
+            );
+        }
+    }
+    for key in ["fd1_link", "fd1_read", "fd1_write", "environ", "maps"] {
+        assert_eq!(
+            p.get(&format!("visible_{key}")),
+            "ok",
+            "control {key}: {}",
+            p.raw
+        );
+        assert_eq!(p.get(&format!("hidden_{key}")), eacces, "{key}: {}", p.raw);
+    }
 }
