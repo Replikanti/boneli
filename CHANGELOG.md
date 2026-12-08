@@ -1904,6 +1904,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   budget of half its charge. The replica acceptance prints each layer's
   charge and its files by the bytes of their blocks. ADR-057's known
   limit "no disk budget" points to ADR-064.
+- Replica artifacts, part 1 of 3 (#243, ADR-070 proposed): the fetch.
+  `boneli_replica_toml::artifact::fetch` fetches one operator artifact on
+  the runner through the composition root's `Dial`, outside the sandbox
+  and its egress allowlist: one deadline for every hop (`connection` 30 s
+  per hop for up to 3 hops plus the length at 1 MiB/s), a new connection
+  and one `GET` with `Host` only per hop, repeated once when the request
+  was never written (ADR-066), `200` only, redirects only to the URL's own
+  host or an exact listed host and at most 2, `identity` coding only, a
+  body of exactly the pinned length whose SHA-256 is the pin; errors
+  never show a query or body bytes. `ArtifactUrl` is the configuration
+  form of a source. No caller yet: the format, the operator-only rule and
+  the placement come in part 2.
 
 ### Changed
 

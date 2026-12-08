@@ -31,3 +31,8 @@ boneli-toml.workspace = true
 # allowlist (ADR-006, D2), so an entry the loader accepts is one the proxy
 # parses to the same host and port.
 boneli-http.workspace = true
+# The `Dial` seam with its deadline wrapper `Timed`, which the runner's
+# `TlsDial` fills, and `Sha256`: the fetch of operator artifacts on the
+# runner, outside the sandbox (ADR-070, D3), as boneli-oci and boneli-tuf
+# fetch. A support crate, no new external edge.
+boneli-https.workspace = true
