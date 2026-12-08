@@ -2788,7 +2788,7 @@
    "title": "replica(cal-diy): unit baseline NoReport from unhandled vi.waitFor rejections in reschedule.test.ts",
    "epic": null,
    "order": 109,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e15a24db",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2797,7 +2797,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T16:14:34+00:00",
+   "updated_at": "2026-12-08T16:32:41+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T01:45:28+00:00",
-   "issue": 204,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "9b29f593",
-   "note": null
-  },
   {
    "at": "2026-12-08T01:48:03+00:00",
    "issue": 234,
@@ -3208,6 +3200,14 @@
    "to": "claimed",
    "by": "c7a9e1ca",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T16:32:41+00:00",
+   "issue": 250,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e15a24db",
+   "note": null
   }
  ],
  "open": [
@@ -3239,7 +3239,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:32:01+00:00",
+ "updated_at": "2026-12-08T16:32:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
