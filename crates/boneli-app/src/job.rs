@@ -6,10 +6,17 @@
 //! charged. [`JobFailure::new`] is the only constructor and never produces a
 //! blank detail, so no `Agent`, `Verifier` or `Forge` adapter can hand
 //! `DebugTicket` one.
+//!
+//! A failure also carries the job's [`Transcript`] (ADR-069, D3).
+//! [`JobFailure::new`] sets [`Transcript::NotRun`], which is true for every
+//! `Verifier` and `Forge` failure and for an agent failure before the model
+//! started; an agent adapter whose model ran adds the transcript with
+//! [`JobFailure::with_transcript`].
 
 use alloc::format;
 use alloc::string::String;
 
+use boneli_domain::Transcript;
 use boneli_domain::values::is_blank;
 
 /// The detail of a failure that left neither error output nor a status.
@@ -18,8 +25,9 @@ pub const NO_OUTPUT_NO_STATUS: &str = "the job failed with no error output and n
 /// The longest `JobFailed` detail `DebugTicket` records, in bytes: 1 MiB
 /// (ADR-023, D2). A stored line is at most 8 MiB (ADR-012, D3), and JSON
 /// escapes a byte into at most 6 (`\u0000`), so a 1 MiB detail takes at
-/// most 6 MiB and leaves 2 MiB for the rest of the line, which is under
-/// 200 bytes. 2 MiB would need up to 12 MiB. Details come from adapters
+/// most 6 MiB and leaves 2 MiB for the rest of the line, which is 233
+/// bytes with a `sha256:` transcript reference (ADR-069, D5). 2 MiB would
+/// need up to 12 MiB. Details come from adapters
 /// that echo their input (a git error lists every patch of a diff that
 /// does not apply), so without a cap an outcome the run accepted could
 /// fail its append and go unrecorded.
@@ -50,6 +58,7 @@ pub fn cap_detail(detail: String) -> String {
 pub struct JobFailure {
     detail: String,
     cost_micro_usd: u64,
+    transcript: Transcript,
 }
 
 impl JobFailure {
@@ -76,7 +85,14 @@ impl JobFailure {
         JobFailure {
             detail,
             cost_micro_usd,
+            transcript: Transcript::NotRun,
         }
+    }
+
+    /// The same failure naming the job's transcript: the model ran
+    /// (ADR-069, D3).
+    pub fn with_transcript(self, transcript: Transcript) -> JobFailure {
+        JobFailure { transcript, ..self }
     }
 
     /// What went wrong; never blank.
@@ -87,6 +103,12 @@ impl JobFailure {
     /// The provider cost in micro-USD the job ran up before it failed.
     pub fn cost_micro_usd(&self) -> u64 {
         self.cost_micro_usd
+    }
+
+    /// The job's transcript: [`Transcript::NotRun`] unless
+    /// [`JobFailure::with_transcript`] named another.
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
     }
 }
 
@@ -183,5 +205,18 @@ mod tests {
         let failure = JobFailure::new("", "", u64::MAX);
         assert_eq!(failure.cost_micro_usd(), u64::MAX);
         assert_eq!(JobFailure::new("x", "y", 7).cost_micro_usd(), 7);
+    }
+
+    #[test]
+    fn transcript_defaults_to_not_run() {
+        let failure = JobFailure::new("boom", "exit status 1", 7);
+        assert_eq!(failure.transcript(), &Transcript::NotRun);
+        let stored = boneli_domain::EvidenceRef::parse("evidence/t").expect("not blank");
+        let named = failure
+            .clone()
+            .with_transcript(Transcript::Stored(stored.clone()));
+        assert_eq!(named.transcript(), &Transcript::Stored(stored));
+        assert_eq!(named.detail(), failure.detail());
+        assert_eq!(named.cost_micro_usd(), 7);
     }
 }

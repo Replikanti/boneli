@@ -4,7 +4,8 @@
 //! dependency, `unsafe` or I/O boundary between them that separate crates
 //! would protect, and every consumer needs several. The job adapters
 //! ([`MemoryAgent`], [`MemoryVerifier`], [`MemoryForge`]) answer from a
-//! script of plain data and record every request; the stores keep their
+//! script of plain data and record every request (a scripted failure
+//! carries the transcript it names, ADR-069); the stores keep their
 //! data in a `BTreeMap`. [`MemorySandbox`] runs scripted [`Program`]s in a
 //! workspace map per sandbox, [`MemoryGit`] holds fixed commits and has its
 //! own snapshot and diff formats ([`pack_tree`]), [`MemoryImageStore`] a
@@ -36,6 +37,7 @@ mod verifier;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use boneli_app::JobFailure;
+use boneli_domain::Transcript;
 
 pub use agent::{AgentRequest, AgentScript, MemoryAgent};
 pub use clock::{SequentialIds, StepClock};
@@ -58,12 +60,16 @@ pub struct ScriptedFailure {
     pub status: String,
     /// What the job cost before it failed, in micro-USD.
     pub cost_micro_usd: u64,
+    /// The transcript the failure names (ADR-069): `NotRun` for a job that
+    /// failed before its model, and for every verifier and forge failure.
+    pub transcript: Transcript,
 }
 
 impl ScriptedFailure {
-    /// The failure as the port reports it.
+    /// The failure as the port reports it, naming the scripted transcript.
     pub fn to_failure(&self) -> JobFailure {
         JobFailure::new(&self.error_output, &self.status, self.cost_micro_usd)
+            .with_transcript(self.transcript.clone())
     }
 }
 
@@ -77,7 +83,8 @@ pub enum Response<T> {
 }
 
 /// The answer when an operation's script is used up: a failure that names
-/// the operation, never a panic.
+/// the operation, never a panic, and no transcript (`NotRun`): no model
+/// ran.
 fn exhausted(operation: &str) -> JobFailure {
     JobFailure::new(&format!("no scripted response for {operation}"), "", 0)
 }

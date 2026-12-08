@@ -94,9 +94,19 @@ fn two_processes_produce_identical_debug_output() {
     assert_eq!(
         out_a
             .lines()
-            .filter(|l| l.starts_with("vacuous-fixture Git "))
+            .filter(|l| {
+                l.starts_with("vacuous-fixture Git ") || l.starts_with("vacuous-fixture Agent ")
+            })
             .count(),
         mutants::vacuous_fixture_violations().len()
+    );
+    // The two `transcript-stored` rows are the Agent port's (ADR-069, D4).
+    assert_eq!(
+        out_a
+            .lines()
+            .filter(|l| l.starts_with("vacuous-fixture Agent "))
+            .count(),
+        2
     );
     assert_eq!(
         out_a

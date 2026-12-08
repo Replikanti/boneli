@@ -1394,7 +1394,9 @@ another run. Scope 2 closes all of these.
 ## Consequences
 
 - No port or domain change. The transcript reaches the evidence store
-  through `Evidence::put`; the run log names it only after #196.
+  through `Evidence::put`; the run log names it only after #196. ADR-069
+  closes this: every agent result and every `JobFailed` names the
+  transcript in the run log.
 - **Known limit, stated not hidden:** code running as the same uid in the
   pod can read `/proc/<claude pid>/environ`, and with it the token. This
   is the "subscription token in the sandbox" exception of

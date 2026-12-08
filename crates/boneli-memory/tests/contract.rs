@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use boneli_app::Evidence;
+use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure};
 use boneli_app::{
     BranchName, Broker, BrokerName, Command, ContainerName, ContainerSpec, DatabaseCopy,
@@ -9,12 +11,12 @@ use boneli_app::{
     Refusal, Refusals, RelativePath, RepoUrl, RootCauseReport, RootfsRef, SandboxId, SandboxSpec,
     ServiceRefusals, SnapshotSource, TreePath, TriageReport, WorkspaceBytes, Written,
 };
-use boneli_domain::{CitationStatus, CommitSha, FixChecks, TriageVerdict};
+use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerdict};
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryDataSnapshot, MemoryEventStore,
-    MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryVerifier, Program, Response,
-    ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree,
-    unpack_tree,
+    MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryVerifier,
+    Program, Response, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE,
+    Write, pack_tree, unpack_tree,
 };
 
 /// The status the silent-failure fixtures report.
@@ -31,6 +33,7 @@ pub fn silent() -> ScriptedFailure {
         error_output: String::new(),
         status: String::from(STATUS),
         cost_micro_usd: 10,
+        transcript: Transcript::NotRun,
     }
 }
 
@@ -110,9 +113,88 @@ fn in_memory_ids_passes_contract() {
     assert_eq!(contract::ids::run(&SequentialIds::new()), Ok(()));
 }
 
+/// An agent scripted to end every operation as `end` asks, naming
+/// `transcript` where its model ran and `NotRun` where it failed before it.
+pub fn ending_agent(end: JobEnd, transcript: &Transcript) -> MemoryAgent {
+    fn fail<T>(transcript: Transcript) -> Vec<Response<T>> {
+        vec![Response::Fail(ScriptedFailure {
+            error_output: String::from("the model stopped"),
+            status: String::from(STATUS),
+            cost_micro_usd: 10,
+            transcript,
+        })]
+    }
+    match end {
+        JobEnd::Succeeds => MemoryAgent::new(AgentScript {
+            triage: vec![Response::Answer(TriageReport {
+                verdict: TriageVerdict::Ready,
+                cost_micro_usd: 1,
+                transcript: transcript.clone(),
+            })],
+            write_reproduction: vec![Response::Answer(Written {
+                content: b"test".to_vec(),
+                cost_micro_usd: 2,
+                transcript: transcript.clone(),
+            })],
+            analyze_root_cause: vec![Response::Answer(RootCauseReport {
+                analysis: b"analysis".to_vec(),
+                citations: vec![],
+                cost_micro_usd: 3,
+                transcript: transcript.clone(),
+            })],
+            write_fix: vec![Response::Answer(Written {
+                content: b"diff".to_vec(),
+                cost_micro_usd: 4,
+                transcript: transcript.clone(),
+            })],
+        }),
+        JobEnd::FailsAfterModel => MemoryAgent::new(AgentScript {
+            triage: fail(transcript.clone()),
+            write_reproduction: fail(transcript.clone()),
+            analyze_root_cause: fail(transcript.clone()),
+            write_fix: fail(transcript.clone()),
+        }),
+        JobEnd::FailsBeforeModel => MemoryAgent::new(AgentScript {
+            triage: fail(Transcript::NotRun),
+            write_reproduction: fail(Transcript::NotRun),
+            analyze_root_cause: fail(Transcript::NotRun),
+            write_fix: fail(Transcript::NotRun),
+        }),
+    }
+}
+
+/// The Agent suite under both answers to "does it keep transcripts": with
+/// references put into a `MemoryEvidence` first, and with `NotProduced`.
 #[test]
 fn in_memory_agent_passes_contract() {
-    assert_eq!(contract::agent::run(silent_agent), Ok(()));
+    let evidence = MemoryEvidence::new();
+    let stored = Transcript::Stored(evidence.put(b"transcript").expect("put"));
+    let transcribed = |end| Transcribed {
+        adapter: ending_agent(end, &stored),
+        evidence: &evidence,
+    };
+    assert_eq!(
+        contract::agent::run(silent_agent, Produces::Transcripts, transcribed),
+        Ok(())
+    );
+    let none = Transcript::NotProduced;
+    let untranscribed = |end| Transcribed {
+        adapter: ending_agent(end, &none),
+        evidence: &evidence,
+    };
+    assert_eq!(
+        contract::agent::run(silent_agent, Produces::NoTranscripts, untranscribed),
+        Ok(())
+    );
+    // Each answer fails the other's suite at its first sub-check that runs
+    // a model, so the two are not both vacuous.
+    let crossed = contract::agent::run(silent_agent, Produces::NoTranscripts, transcribed)
+        .expect_err("stored transcripts under NoTranscripts");
+    assert_eq!(crossed.clause, "transcript-stored");
+    assert!(
+        crossed.detail.starts_with("triage/succeeds:"),
+        "{crossed:?}"
+    );
 }
 
 #[test]
@@ -131,6 +213,31 @@ fn in_memory_forge_passes_contract() {
     );
 }
 
+/// An exhausted script names no transcript: no model ran (ADR-069).
+#[test]
+fn exhausted_script_names_no_transcript() {
+    use boneli_app::{Agent, FixRequest};
+    let evidence = MemoryEvidence::new();
+    let stored = Transcript::Stored(evidence.put(b"transcript").expect("put"));
+    let agent = MemoryAgent::new(AgentScript {
+        write_fix: vec![Response::Fail(ScriptedFailure {
+            transcript: stored.clone(),
+            ..silent()
+        })],
+        ..AgentScript::default()
+    });
+    let request = FixRequest {
+        ticket: contract::sample_ticket(),
+        base: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("valid SHA"),
+        test: vec![],
+        analysis: vec![],
+    };
+    let scripted = agent.write_fix(&request).expect_err("scripted failure");
+    assert_eq!(scripted.transcript(), &stored);
+    let exhausted = agent.write_fix(&request).expect_err("script used up");
+    assert_eq!(exhausted.transcript(), &Transcript::NotRun);
+}
+
 /// The scripts answer in order and an exhausted queue fails with the
 /// operation's name instead of panicking.
 #[test]
@@ -141,17 +248,20 @@ fn scripts_answer_in_order_then_fail_by_name() {
             Response::Answer(TriageReport {
                 verdict: TriageVerdict::Ready,
                 cost_micro_usd: 1,
+                transcript: Transcript::NotProduced,
             }),
             Response::Fail(silent()),
         ],
         write_reproduction: vec![Response::Answer(Written {
             content: b"t".to_vec(),
             cost_micro_usd: 2,
+            transcript: Transcript::NotProduced,
         })],
         analyze_root_cause: vec![Response::Answer(RootCauseReport {
             analysis: b"a".to_vec(),
             citations: vec![],
             cost_micro_usd: 3,
+            transcript: Transcript::NotProduced,
         })],
         write_fix: vec![],
     });

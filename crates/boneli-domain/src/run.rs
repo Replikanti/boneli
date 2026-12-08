@@ -5,6 +5,9 @@
 //! [`Run::handle`] takes that event and returns the next run and the commands
 //! for the application. `JobFailed` is accepted in every waiting state; every
 //! other event out of sequence is an [`DomainError::UnexpectedEvent`].
+//!
+//! A run also keeps one [`JobTranscript`] per answered agent job: the
+//! transcript its result or its `JobFailed` named (ADR-069, D2).
 
 use alloc::string::String;
 use alloc::vec;
@@ -18,7 +21,7 @@ use crate::gate::{
     FixCheck, FixChecks, GateFailure, GateOutcome, fix_gate, patch_gate, reproduction_gate,
     root_cause_gate, root_cause_precheck,
 };
-use crate::values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, is_blank};
+use crate::values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, Transcript, is_blank};
 
 /// Where a run is (`docs/ARCHITECTURE.md`, "Debugging line").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +90,16 @@ pub enum AgentOutputProblem {
         /// Its index.
         index: usize,
     },
+}
+
+/// The transcript of one answered agent job (ADR-069, D2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobTranscript {
+    /// The agent result the run waited for: `TriageFinished`,
+    /// `ReproductionWritten`, `RootCauseProposed` or `FixWritten`.
+    pub job: EventKind,
+    /// What its result or its `JobFailed` carried.
+    pub transcript: Transcript,
 }
 
 /// The ticket and base, known after intake.
@@ -215,6 +228,8 @@ pub struct Run {
     /// The first dimension a charge exceeded; sticky (ADR-002). Only a run
     /// that carries an overrun past the fix gate keeps waiting with it set.
     crossed: Option<BudgetDimension>,
+    /// One entry per answered agent job, in event order (ADR-069, D2).
+    transcripts: Vec<JobTranscript>,
     state: State,
 }
 
@@ -233,6 +248,7 @@ impl Run {
             budget,
             spent: Usage::default(),
             crossed: None,
+            transcripts: Vec::new(),
             state: State::Intake,
         })
     }
@@ -250,6 +266,15 @@ impl Run {
     /// The total consumption so far, saturated at `u64::MAX`.
     pub fn spent(&self) -> Usage {
         self.spent
+    }
+
+    /// The transcript of every agent job the run got an answer for, in
+    /// event order: one entry per accepted agent result and per `JobFailed`
+    /// accepted while the run waited for one (ADR-069, D2). An entry stays
+    /// when the same event ends the run over its budget or with invalid
+    /// agent output.
+    pub fn transcripts(&self) -> &[JobTranscript] {
+        &self.transcripts
     }
 
     /// Where the run is.
@@ -290,7 +315,16 @@ impl Run {
     ///    title is a [`DomainError::InvalidTicket`] (the run stays in
     ///    intake), and a blank forge reference on `QuestionsPosted` or
     ///    `PullRequestOpened` or a blank `JobFailed` detail is a
-    ///    [`DomainError::BlankEventField`]. None of them is charged.
+    ///    [`DomainError::BlankEventField`]. Then a `JobFailed` while the
+    ///    run waits for a result that is not an agent job's must carry
+    ///    [`Transcript::NotRun`], else it is a
+    ///    [`DomainError::TranscriptOutsideAgentJob`] (ADR-069, D2). None of
+    ///    them is charged. An accepted agent result, and a `JobFailed`
+    ///    accepted while the run waits for one, adds its
+    ///    [`JobTranscript`] here, before the charge, so the entry stays
+    ///    whatever steps 3 and 4 decide. Agent results take any transcript:
+    ///    whether an adapter names the right one is the contract suite's
+    ///    clause `transcript-stored`, not the domain's.
     /// 3. The event's usage is charged; a crossed limit stays crossed. A
     ///    total over a limit ends the run as
     ///    [`Outcome::BudgetExceeded`] with no command, whatever the event
@@ -304,6 +338,7 @@ impl Run {
             budget,
             spent,
             crossed,
+            mut transcripts,
             state,
         } = self;
         let (waiting, event) = match (state, event) {
@@ -320,6 +355,7 @@ impl Run {
                     budget,
                     spent,
                     crossed,
+                    transcripts,
                     state: State::Waiting(Waiting::Triage(Opened { ticket, base })),
                 };
                 return Ok((run, vec![command]));
@@ -331,6 +367,7 @@ impl Run {
                     budget,
                     spent,
                     crossed,
+                    transcripts,
                     state,
                 }
                 .expects();
@@ -349,6 +386,24 @@ impl Run {
         };
         if text.is_some_and(is_blank) {
             return Err(DomainError::BlankEventField(event.kind()));
+        }
+        let awaiting = waiting.expects();
+        if let RunEvent::JobFailed { transcript, .. } = &event
+            && !awaiting.is_agent_result()
+            && *transcript != Transcript::NotRun
+        {
+            return Err(DomainError::TranscriptOutsideAgentJob(awaiting));
+        }
+        // The answered agent job's entry (ADR-069, D2): its own result, or a
+        // JobFailed while the run waits for one. `accepts` admitted only
+        // the awaited kind or JobFailed, so `awaiting` names the job.
+        if awaiting.is_agent_result()
+            && let Some(transcript) = event.transcript()
+        {
+            transcripts.push(JobTranscript {
+                job: awaiting,
+                transcript: transcript.clone(),
+            });
         }
 
         let fix = match &event {
@@ -392,6 +447,7 @@ impl Run {
             budget,
             spent,
             crossed,
+            transcripts,
             state,
         };
         Ok((run, commands))

@@ -64,5 +64,7 @@ pub use patch::{
 };
 pub use patch_js::Marker;
 pub use patch_path::ForbiddenClass;
-pub use run::{AgentOutputProblem, Outcome, Run, Stage};
-pub use values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketField, TicketSource};
+pub use run::{AgentOutputProblem, JobTranscript, Outcome, Run, Stage};
+pub use values::{
+    Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketField, TicketSource, Transcript,
+};

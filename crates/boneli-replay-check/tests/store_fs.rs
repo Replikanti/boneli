@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use boneli_app::{
     BranchName, CheckoutId, Clock, CommitInfo, DebugRequest, DebugTicket, DebugTicketError,
-    EventStore, Evidence, Git, GitError, MAX_DETAIL_BYTES, RelativePath, RepoUrl, replay,
+    EventStore, Evidence, Git, GitError, MAX_DETAIL_BYTES, RelativePath, RepoUrl, StoreError,
+    replay,
 };
 use boneli_domain::{
     CommitSha, EventKind, EvidenceRef, Outcome, Patch, RunEvent, RunId, Stage, UnreadablePath,
@@ -205,50 +206,51 @@ fn rerun_after_restart_reads_questions_from_disk() {
     assert_eq!(second.run.id(), &RunId::new(String::from("run-2")));
 }
 
-/// A run logged in version 1 that ended with questions still answers a
-/// re-run (ADR-023, D7): its header is rewritten to version 1 before the
-/// store reopens, and the re-run's triage gets the questions from it.
+/// A run logged before version 3 that ended with questions does not
+/// answer a re-run (ADR-069, D5): its header is rewritten to version 1 or
+/// 2 before the store reopens, and the re-run fails closed with
+/// `Store(Unavailable)` before a run id is taken, so the next run gets
+/// `run-2` and the agent sees no second triage request for the re-run.
 #[test]
-fn rerun_reads_questions_from_a_version_1_log() {
+fn rerun_on_a_log_before_version_3_is_refused() {
     let scenario = hand_written()
         .into_iter()
         .find(|s| s.name == "rerun-after-questions")
         .expect("the scenario");
-    let tmp = TempDir::new("rerun-v1");
-    let root = tmp.0.join("store");
-    let jobs = Jobs::of(&scenario);
-    {
-        let store = FsStore::open(&root).expect("open");
-        jobs.run(&store, scenario.requests[0].clone())
-            .expect("the first run");
+    for version in [1, 2] {
+        let tmp = TempDir::new("rerun-old");
+        let root = tmp.0.join("store");
+        let jobs = Jobs::of(&scenario);
+        {
+            let store = FsStore::open(&root).expect("open");
+            jobs.run(&store, scenario.requests[0].clone())
+                .expect("the first run");
+        }
+        let logs: Vec<PathBuf> = std::fs::read_dir(root.join("runs"))
+            .expect("list the logs")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        let [log] = logs.as_slice() else {
+            panic!("one log expected: {logs:?}");
+        };
+        let text = std::fs::read_to_string(log).expect("read");
+        assert!(text.starts_with("{\"format\":\"boneli-run-log\",\"version\":3,"));
+        let text = text.replacen("\"version\":3,", &format!("\"version\":{version},"), 1);
+        std::fs::write(log, text).expect("write");
+        let store = FsStore::open(&root).expect("reopen");
+        let refused = jobs.run(&store, scenario.requests[1].clone());
+        match refused {
+            Err(DebugTicketError::Store(StoreError::Unavailable { detail })) => {
+                assert!(detail.contains("before version 3"), "{detail}");
+            }
+            other => panic!("version {version}: {other:?}"),
+        }
+        assert_eq!(jobs.agent.requests().len(), 1, "version {version}");
+        let next = jobs
+            .run(&store, scenario.requests[0].clone())
+            .expect("a new run");
+        assert_eq!(next.run.id(), &RunId::new(String::from("run-2")));
     }
-    let logs: Vec<PathBuf> = std::fs::read_dir(root.join("runs"))
-        .expect("list the logs")
-        .map(|e| e.expect("entry").path())
-        .collect();
-    let [log] = logs.as_slice() else {
-        panic!("one log expected: {logs:?}");
-    };
-    let text = std::fs::read_to_string(log).expect("read");
-    assert!(text.starts_with("{\"format\":\"boneli-run-log\",\"version\":2,"));
-    let text = text.replacen("\"version\":2,", "\"version\":1,", 1);
-    std::fs::write(log, text).expect("write");
-    let store = FsStore::open(&root).expect("reopen");
-    let second = jobs
-        .run(&store, scenario.requests[1].clone())
-        .expect("the re-run");
-    assert_eq!(second.run.id(), &RunId::new(String::from("run-2")));
-    let previous = jobs
-        .agent
-        .requests()
-        .into_iter()
-        .filter_map(|r| match r {
-            AgentRequest::Triage(t) => t.previous,
-            _ => None,
-        })
-        .next()
-        .expect("the re-run's triage names the previous run");
-    assert_eq!(previous.questions, questions());
 }
 
 /// The forge gets the bytes the verifier checked (ADR-004, D9), read back

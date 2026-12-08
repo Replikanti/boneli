@@ -35,6 +35,7 @@ fn every_clause_is_killed() {
 
 /// Every clause has a mutant, and a clause with sub-checks has one per
 /// sub-check: `silent-failure-detail` per operation of its port,
+/// `transcript-stored` per operation and job end (ADR-069),
 /// `tampered-refused` and `exemption-reported` per pull,
 /// `workspace-metadata-inert`,
 /// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
@@ -50,7 +51,10 @@ fn mutant_table_covers_every_clause() {
         (
             "Agent",
             contract::agent::CLAUSES,
-            &[("silent-failure-detail", contract::agent::OPERATIONS)],
+            &[
+                ("silent-failure-detail", contract::agent::OPERATIONS),
+                ("transcript-stored", contract::agent::TRANSCRIPT_CHECKS),
+            ],
         ),
         (
             "Verifier",
@@ -163,17 +167,36 @@ fn regression_mutants_name_covered_cases() {
 /// pointed at it) are fixture violations of `workspace-metadata-inert`,
 /// not passes; the vacuous fixtures of #64 (an `edit` that skips uncitable
 /// paths, a list without a class, a twin at the base) are fixture
-/// violations of `uncitable-paths-carried`.
+/// violations of `uncitable-paths-carried`. The two misconfigured
+/// transcript fixtures of #196 (an after-model fixture that fails before
+/// the model, a success whose store is another) are violations of
+/// `transcript-stored` at the sub-check they misconfigure.
 #[test]
 fn vacuous_fixture_hooks_are_violations() {
     let rows = vacuous_fixture_violations();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 10);
+    let mut transcript = Vec::new();
     for (bug, clause, result) in rows {
         let violation = result.expect_err("a vacuous fixture must not pass");
+        if clause == "transcript-stored" {
+            assert_eq!(violation.port, "Agent", "{bug}");
+            assert_eq!(violation.clause, clause, "{bug}");
+            transcript.push(violation.detail);
+            continue;
+        }
         assert_eq!((violation.port, violation.clause), ("Git", clause), "{bug}");
         assert!(
             violation.detail.starts_with("fixture:"),
             "{bug}: {violation:?}"
         );
     }
+    assert_eq!(transcript.len(), 2);
+    assert!(
+        transcript[0].starts_with("triage/after-model:"),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript[1].starts_with("triage/succeeds:"),
+        "{transcript:?}"
+    );
 }

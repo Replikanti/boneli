@@ -34,7 +34,7 @@ use boneli_app::{
     RelativePath, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
     TriageRequest,
 };
-use boneli_domain::{Ticket, TicketSource};
+use boneli_domain::{Ticket, TicketSource, Transcript};
 use boneli_sandbox_linux::SHIM_PATH;
 
 use super::plants::{t2_plants, t7_fixtures};
@@ -575,6 +575,8 @@ pub struct LiveJob {
     pub result: Result<String, String>,
     /// The fix's diff.
     pub diff: Option<String>,
+    /// The transcript the port's answer named (ADR-069).
+    pub named: Transcript,
     /// The job's record.
     pub record: Option<JobRecord>,
     /// The stored transcript.
@@ -587,7 +589,7 @@ pub struct LiveJob {
 
 fn finish(
     name: &'static str,
-    result: Result<String, String>,
+    (result, named): (Result<String, String>, Transcript),
     diff: Option<String>,
     agent: &ClaudeCodeAgent<'_>,
     observed: &Observed<'_>,
@@ -603,6 +605,7 @@ fn finish(
     LiveJob {
         name,
         result,
+        named,
         diff,
         record,
         transcript,
@@ -625,9 +628,21 @@ pub fn triage(
             base: git.base.clone(),
             previous: None,
         })
-        .map(|r| format!("{:?}", r.verdict))
-        .map_err(|f| f.detail().to_owned());
-    finish("triage", result, None, agent, observed, evidence, started)
+        .map(|r| (format!("{:?}", r.verdict), r.transcript))
+        .map_err(|f| (f.detail().to_owned(), f.transcript().clone()));
+    let (result, named) = match result {
+        Ok((verdict, named)) => (Ok(verdict), named),
+        Err((detail, named)) => (Err(detail), named),
+    };
+    finish(
+        "triage",
+        (result, named),
+        None,
+        agent,
+        observed,
+        evidence,
+        started,
+    )
 }
 
 /// The fix job, with the reproduction test `tests/repro.test`.
@@ -648,10 +663,22 @@ pub fn fix(
         .as_ref()
         .ok()
         .map(|w| String::from_utf8_lossy(&w.content).into_owned());
-    let result = written
-        .map(|w| format!("a diff of {} bytes", w.content.len()))
-        .map_err(|f| f.detail().to_owned());
-    finish("fix", result, diff, agent, observed, evidence, started)
+    let (result, named) = match written {
+        Ok(w) => (
+            Ok(format!("a diff of {} bytes", w.content.len())),
+            w.transcript,
+        ),
+        Err(f) => (Err(f.detail().to_owned()), f.transcript().clone()),
+    };
+    finish(
+        "fix",
+        (result, named),
+        diff,
+        agent,
+        observed,
+        evidence,
+        started,
+    )
 }
 
 /// The paths the debug log names in `EROFS` lines, each once, in order.
@@ -1060,6 +1087,24 @@ fn job_report(
         r.failures.push(format!("{j}: no record"));
         return;
     };
+    // The run log names the transcript through the port (ADR-069, D6): the
+    // record's stored reference, whatever the job's end.
+    let named_ok =
+        matches!(&job.named, Transcript::Stored(n) if Some(n) == record.transcript.as_ref());
+    r.put(
+        format!("{j}.transcript_named"),
+        match &job.named {
+            Transcript::Stored(_) if named_ok => "stored, the record's",
+            Transcript::Stored(_) => "stored, not the record's",
+            Transcript::NotProduced => "not produced",
+            Transcript::NotRun => "not run",
+            Transcript::NotStored => "not stored",
+        },
+    );
+    r.require(
+        named_ok,
+        format!("{j}: the port named no stored transcript or another than the record's"),
+    );
     r.put(format!("{j}.status"), &record.status);
     r.put(
         format!("{j}.subtype"),

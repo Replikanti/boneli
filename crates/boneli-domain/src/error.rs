@@ -2,7 +2,8 @@
 //!
 //! A [`DomainError`] means the caller sent something wrong: an event out of
 //! sequence, invalid intake input, a blank forge reference, job failure detail
-//! or evidence reference, an invalid budget or a malformed SHA. The
+//! or evidence reference, a transcript on a job that ran no model, an
+//! invalid budget or a malformed SHA. The
 //! run does not advance. Bad agent output is not an error; it ends the run
 //! with an outcome (fail closed, `docs/ARCHITECTURE.md`, "Debugging line").
 
@@ -32,6 +33,11 @@ pub enum DomainError {
     BlankEventField(EventKind),
     /// A blank evidence reference (see [`crate::values::is_blank`]).
     BlankEvidenceRef,
+    /// A `JobFailed` while the run waits for a result that is not an agent
+    /// job's carries a transcript other than
+    /// [`crate::values::Transcript::NotRun`]: no model runs there
+    /// (ADR-069, D2). The kind is the one the run waits for.
+    TranscriptOutsideAgentJob(EventKind),
     /// A budget limit is zero.
     InvalidBudget(BudgetDimension),
     /// Not a full lowercase SHA-1 or SHA-256 object name.
@@ -57,6 +63,10 @@ impl fmt::Display for DomainError {
                 write!(f, "{kind:?} carries a blank required text")
             }
             DomainError::BlankEvidenceRef => f.write_str("blank evidence reference"),
+            DomainError::TranscriptOutsideAgentJob(awaiting) => write!(
+                f,
+                "JobFailed names a transcript, but the run waits for {awaiting:?}, which runs no model"
+            ),
             DomainError::InvalidBudget(dimension) => {
                 write!(f, "budget limit {dimension:?} is zero")
             }

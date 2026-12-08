@@ -188,8 +188,8 @@ pub mod event_store {
     use crate::store::{EventStore, RunLog, RunStart, StoreError};
     use boneli_domain::{
         ChangeProblem, CitationProblem, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
-        PatchLimits, PatchVerdict, PatchViolation, RunEvent, TestDisabling, TriageVerdict,
-        UnreadablePath, Usage,
+        PatchLimits, PatchVerdict, PatchViolation, RunEvent, TestDisabling, Transcript,
+        TriageVerdict, UnreadablePath, Usage,
     };
     use core::num::NonZeroU32;
 
@@ -431,14 +431,17 @@ pub mod event_store {
             RunEvent::TriageFinished {
                 verdict: TriageVerdict::NeedsInformation { questions: texts },
                 usage: max,
+                transcript: Transcript::Stored(reference(TEXTS[2])?),
             },
             RunEvent::TriageFinished {
                 verdict: TriageVerdict::NeedsInformation { questions: vec![] },
                 usage: zero,
+                transcript: Transcript::NotProduced,
             },
             RunEvent::TriageFinished {
                 verdict: TriageVerdict::Ready,
                 usage: zero,
+                transcript: Transcript::NotRun,
             },
             RunEvent::QuestionsPosted {
                 reference: String::from(TEXTS[5]),
@@ -446,6 +449,7 @@ pub mod event_store {
             RunEvent::ReproductionWritten {
                 test: reference(TEXTS[1])?,
                 usage: max,
+                transcript: Transcript::NotStored,
             },
             RunEvent::ReproductionChecked {
                 status: TestStatus::TimedOut,
@@ -455,11 +459,13 @@ pub mod event_store {
                 analysis: reference(TEXTS[0])?,
                 citations: vec![citation],
                 usage: max,
+                transcript: Transcript::Stored(reference(TEXTS[5])?),
             },
             RunEvent::RootCauseProposed {
                 analysis: reference(TEXTS[4])?,
                 citations: vec![],
                 usage: zero,
+                transcript: Transcript::NotRun,
             },
             RunEvent::CitationsChecked {
                 results: vec![
@@ -476,6 +482,7 @@ pub mod event_store {
             RunEvent::FixWritten {
                 diff: reference(TEXTS[3])?,
                 usage: zero,
+                transcript: Transcript::Stored(reference(TEXTS[0])?),
             },
             RunEvent::PatchChecked {
                 check: PatchCheck::Judged {
@@ -529,6 +536,17 @@ pub mod event_store {
             RunEvent::JobFailed {
                 detail: format!("{}{}", TEXTS[2], TEXTS[3]),
                 usage: max,
+                transcript: Transcript::NotStored,
+            },
+            RunEvent::JobFailed {
+                detail: String::from(TEXTS[1]),
+                usage: zero,
+                transcript: Transcript::Stored(reference(TEXTS[4])?),
+            },
+            RunEvent::JobFailed {
+                detail: String::from(TEXTS[5]),
+                usage: zero,
+                transcript: Transcript::NotProduced,
             },
         ])
     }
@@ -896,11 +914,13 @@ pub mod ids {
 pub mod agent {
     use super::*;
     use crate::agent::{Agent, FixRequest, ReproductionRequest, RootCauseRequest, TriageRequest};
+    use crate::evidence::Evidence;
+    use boneli_domain::Transcript;
 
     const PORT: &str = "Agent";
 
     /// The clauses, in the order [`run`] checks them.
-    pub const CLAUSES: &[&str] = &["silent-failure-detail"];
+    pub const CLAUSES: &[&str] = &["silent-failure-detail", "transcript-stored"];
 
     /// The operations `silent-failure-detail` checks, in order; a violation
     /// detail starts with one of them.
@@ -911,51 +931,227 @@ pub mod agent {
         "write_fix",
     ];
 
+    /// The sub-checks of `transcript-stored`, in order (ADR-069, D4): each
+    /// operation once for each [`JobEnd`]. A violation detail starts with
+    /// one of them.
+    pub const TRANSCRIPT_CHECKS: &[&str] = &[
+        "triage/succeeds",
+        "triage/after-model",
+        "triage/before-model",
+        "write_reproduction/succeeds",
+        "write_reproduction/after-model",
+        "write_reproduction/before-model",
+        "analyze_root_cause/succeeds",
+        "analyze_root_cause/after-model",
+        "analyze_root_cause/before-model",
+        "write_fix/succeeds",
+        "write_fix/after-model",
+        "write_fix/before-model",
+    ];
+
+    /// Whether the adapter keeps transcripts (ADR-069, D4).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Produces {
+        /// Every job whose model ran names a stored transcript.
+        Transcripts,
+        /// The adapter keeps none: every job whose model ran names
+        /// [`Transcript::NotProduced`].
+        NoTranscripts,
+    }
+
+    /// How the fixture of one `transcript-stored` sub-check is set up to end
+    /// every operation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum JobEnd {
+        /// The job succeeds.
+        Succeeds,
+        /// The model runs, then the job fails.
+        FailsAfterModel,
+        /// The job fails before any model starts.
+        FailsBeforeModel,
+    }
+
+    impl JobEnd {
+        fn name(self) -> &'static str {
+            match self {
+                JobEnd::Succeeds => "succeeds",
+                JobEnd::FailsAfterModel => "after-model",
+                JobEnd::FailsBeforeModel => "before-model",
+            }
+        }
+    }
+
+    /// An adapter set up for one [`JobEnd`], and the `Evidence` store it
+    /// puts its transcripts in: the one the composition root also hands
+    /// `DebugTicket` (ADR-069, D3).
+    pub struct Transcribed<'e, A> {
+        /// The adapter.
+        pub adapter: A,
+        /// Where its transcripts are stored.
+        pub evidence: &'e dyn Evidence,
+    }
+
     /// Checks every clause. `silent` gives a fresh adapter for each of the
-    /// four operations.
-    pub fn run<A: Agent>(silent: impl Fn() -> SilentFailure<A>) -> Result<(), Violation> {
-        let base = sample_base(PORT, "silent-failure-detail")?;
+    /// four operations of `silent-failure-detail`; `transcribed` gives a
+    /// fresh adapter for each of the twelve sub-checks of
+    /// `transcript-stored`, set up to end as asked, and `produces` says
+    /// whether it keeps transcripts.
+    pub fn run<'e, A: Agent>(
+        silent: impl Fn() -> SilentFailure<A>,
+        produces: Produces,
+        transcribed: impl Fn(JobEnd) -> Transcribed<'e, A>,
+    ) -> Result<(), Violation> {
+        let clause = "silent-failure-detail";
+        let base = sample_base(PORT, clause)?;
         let ticket = sample_ticket();
-        let fixture = silent();
-        let request = TriageRequest {
-            ticket: ticket.clone(),
-            base: base.clone(),
-            previous: None,
-        };
-        silent_detail(
+        for &operation in OPERATIONS {
+            let fixture = silent();
+            match call(&fixture.adapter, operation, &ticket, &base) {
+                Answer::Unknown => return Err(unknown(clause, operation)),
+                Answer::Done(shown, _) => {
+                    // `Arguments` writes its text as it is under `Debug`, so
+                    // the violation reads as the report's own `Debug`.
+                    let value = Ok::<_, JobFailure>(format_args!("{shown}"));
+                    silent_detail(PORT, operation, value, &fixture.status)?;
+                }
+                Answer::Failed(failure) => {
+                    silent_detail(PORT, operation, Err::<(), _>(failure), &fixture.status)?;
+                }
+            }
+        }
+        for &operation in OPERATIONS {
+            for end in [
+                JobEnd::Succeeds,
+                JobEnd::FailsAfterModel,
+                JobEnd::FailsBeforeModel,
+            ] {
+                transcript_stored(operation, end, produces, transcribed(end), &ticket, &base)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One answer of an operation: its report, shown as text, and its
+    /// transcript, or its failure.
+    enum Answer {
+        Done(String, Transcript),
+        Failed(JobFailure),
+        Unknown,
+    }
+
+    fn unknown(clause: &'static str, operation: &str) -> Violation {
+        violation(
             PORT,
-            "triage",
-            fixture.adapter.triage(&request),
-            &fixture.status,
-        )?;
-        let fixture = silent();
-        let request = ReproductionRequest {
-            ticket: ticket.clone(),
-            base: base.clone(),
-        };
-        let result = fixture.adapter.write_reproduction(&request);
-        silent_detail(PORT, "write_reproduction", result, &fixture.status)?;
-        let fixture = silent();
-        let request = RootCauseRequest {
-            ticket: ticket.clone(),
-            base: base.clone(),
-            test: b"test".to_vec(),
-        };
-        let result = fixture.adapter.analyze_root_cause(&request);
-        silent_detail(PORT, "analyze_root_cause", result, &fixture.status)?;
-        let fixture = silent();
-        let request = FixRequest {
-            ticket,
-            base,
-            test: b"test".to_vec(),
-            analysis: b"analysis".to_vec(),
-        };
-        silent_detail(
-            PORT,
-            "write_fix",
-            fixture.adapter.write_fix(&request),
-            &fixture.status,
+            clause,
+            format!("{operation}: the suite has no such operation"),
         )
+    }
+
+    fn call<A: Agent>(adapter: &A, operation: &str, ticket: &Ticket, base: &CommitSha) -> Answer {
+        let answer = |result: Result<(String, Transcript), JobFailure>| match result {
+            Ok((shown, transcript)) => Answer::Done(shown, transcript),
+            Err(failure) => Answer::Failed(failure),
+        };
+        match operation {
+            "triage" => answer(
+                adapter
+                    .triage(&TriageRequest {
+                        ticket: ticket.clone(),
+                        base: base.clone(),
+                        previous: None,
+                    })
+                    .map(|r| (format!("{r:?}"), r.transcript)),
+            ),
+            "write_reproduction" => answer(
+                adapter
+                    .write_reproduction(&ReproductionRequest {
+                        ticket: ticket.clone(),
+                        base: base.clone(),
+                    })
+                    .map(|w| (format!("{w:?}"), w.transcript)),
+            ),
+            "analyze_root_cause" => answer(
+                adapter
+                    .analyze_root_cause(&RootCauseRequest {
+                        ticket: ticket.clone(),
+                        base: base.clone(),
+                        test: b"test".to_vec(),
+                    })
+                    .map(|r| (format!("{r:?}"), r.transcript)),
+            ),
+            "write_fix" => answer(
+                adapter
+                    .write_fix(&FixRequest {
+                        ticket: ticket.clone(),
+                        base: base.clone(),
+                        test: b"test".to_vec(),
+                        analysis: b"analysis".to_vec(),
+                    })
+                    .map(|w| (format!("{w:?}"), w.transcript)),
+            ),
+            _ => Answer::Unknown,
+        }
+    }
+
+    /// `transcript-stored` for one operation and one end (ADR-069, D4): the
+    /// job ends as the fixture was set up to, and names the transcript the
+    /// end requires. A job whose model ran names a stored transcript that
+    /// reads back from the fixture's `Evidence` under
+    /// [`Produces::Transcripts`] and [`Transcript::NotProduced`] under
+    /// [`Produces::NoTranscripts`]; a job that failed before its model
+    /// names [`Transcript::NotRun`]. Whether the stored bytes are this
+    /// job's transcript is the adapter's own test.
+    fn transcript_stored<A: Agent>(
+        operation: &str,
+        end: JobEnd,
+        produces: Produces,
+        fixture: Transcribed<'_, A>,
+        ticket: &Ticket,
+        base: &CommitSha,
+    ) -> Result<(), Violation> {
+        let clause = "transcript-stored";
+        let check = format!("{operation}/{}", end.name());
+        let fail = |detail: String| Err(violation(PORT, clause, format!("{check}: {detail}")));
+        let transcript = match (call(&fixture.adapter, operation, ticket, base), end) {
+            (Answer::Unknown, _) => return Err(unknown(clause, operation)),
+            (Answer::Done(_, transcript), JobEnd::Succeeds) => transcript,
+            (Answer::Failed(failure), JobEnd::FailsAfterModel | JobEnd::FailsBeforeModel) => {
+                failure.transcript().clone()
+            }
+            (Answer::Done(shown, _), _) => {
+                return fail(format!("succeeded with {shown} instead of failing"));
+            }
+            (Answer::Failed(failure), JobEnd::Succeeds) => {
+                return fail(format!(
+                    "failed with detail {:?} instead of succeeding",
+                    failure.detail()
+                ));
+            }
+        };
+        match (end, produces, &transcript) {
+            (JobEnd::FailsBeforeModel, _, Transcript::NotRun) => Ok(()),
+            (JobEnd::FailsBeforeModel, _, other) => fail(format!(
+                "no model ran, but the failure names the transcript {other:?} instead of NotRun"
+            )),
+            (_, Produces::Transcripts, Transcript::Stored(reference)) => {
+                match fixture.evidence.get(reference) {
+                    Ok(_) => Ok(()),
+                    Err(error) => fail(format!(
+                        "the transcript {reference:?} does not read back from the evidence \
+                         store: {error}"
+                    )),
+                }
+            }
+            (_, Produces::Transcripts, other) => fail(format!(
+                "the model ran, but the job names the transcript {other:?} instead of a \
+                 stored one"
+            )),
+            (_, Produces::NoTranscripts, Transcript::NotProduced) => Ok(()),
+            (_, Produces::NoTranscripts, other) => fail(format!(
+                "the adapter keeps no transcripts, but the job names {other:?} instead of \
+                 NotProduced"
+            )),
+        }
     }
 }
 

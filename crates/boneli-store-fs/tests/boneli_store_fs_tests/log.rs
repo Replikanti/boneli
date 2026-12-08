@@ -7,7 +7,7 @@ use boneli_app::{EventStore, RunLog, RunStart, StoreError};
 use boneli_domain::{
     Budget, CommitSha, EvidenceRef, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
     PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, Ticket,
-    TicketSource, TriageVerdict, Usage,
+    TicketSource, Transcript, TriageVerdict, Usage,
 };
 use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
 
@@ -21,7 +21,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The header line `create` writes for [`start`], without its `\n`.
 fn header_line(run: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-run-log\",\"version\":2,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
+        "{{\"format\":\"boneli-run-log\",\"version\":3,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
     )
 }
 
@@ -162,8 +162,8 @@ fn header_run_mismatch_fails_closed() {
     assert_eq!(fresh.load(&a), Ok(log_of(vec![marker(1)])));
 }
 
-/// Version 3, version 0, version `2.0`, another format or a header with an
-/// extra key fails closed.
+/// Versions 4, 0, `3.0`, `"3"` and `1.0`, another format or a header with
+/// an extra key fails closed.
 #[test]
 fn unknown_format_or_version_fails_closed() {
     let fresh = Fresh::new("format-version");
@@ -172,11 +172,11 @@ fn unknown_format_or_version_fails_closed() {
     let path = log_path(fresh.store.root(), &run);
     let good = header_line("run-1");
     for header in [
-        good.replace("\"version\":2", "\"version\":3"),
-        good.replace("\"version\":2", "\"version\":0"),
-        good.replace("\"version\":2", "\"version\":2.0"),
-        good.replace("\"version\":2", "\"version\":\"2\""),
-        good.replace("\"version\":2", "\"version\":1.0"),
+        good.replace("\"version\":3", "\"version\":4"),
+        good.replace("\"version\":3", "\"version\":0"),
+        good.replace("\"version\":3", "\"version\":3.0"),
+        good.replace("\"version\":3", "\"version\":\"3\""),
+        good.replace("\"version\":3", "\"version\":1.0"),
         good.replace("boneli-run-log", "boneli-run-log2"),
         good.replace(",\"previous\":null}", ",\"previous\":null,\"extra\":0}"),
         good.replace(",\"previous\":null}", "}"),
@@ -237,9 +237,9 @@ fn torn_tail_limit_boundary() {
 /// number, and the file stays byte for byte.
 #[test]
 fn corrupt_complete_line_fails_closed() {
-    let fix = "{\"event\":\"FixWritten\",\"diff\":\"d\",\"usage\":{\"cost_micro_usd\":1,\"duration_ms\":2}}";
+    let fix = "{\"event\":\"FixWritten\",\"diff\":\"d\",\"usage\":{\"cost_micro_usd\":1,\"duration_ms\":2},\"transcript\":{\"kind\":\"NotRun\"}}";
     let citation = format!(
-        "{{\"event\":\"RootCauseProposed\",\"analysis\":\"a\",\"citations\":[{{\"path\":\"p\",\"line\":1,\"sha\":\"{SHA}\",\"quote\":\"q\"}}],\"usage\":{{\"cost_micro_usd\":1,\"duration_ms\":2}}}}"
+        "{{\"event\":\"RootCauseProposed\",\"analysis\":\"a\",\"citations\":[{{\"path\":\"p\",\"line\":1,\"sha\":\"{SHA}\",\"quote\":\"q\"}}],\"usage\":{{\"cost_micro_usd\":1,\"duration_ms\":2}},\"transcript\":{{\"kind\":\"Stored\",\"reference\":\"t\"}}}}"
     );
     let ticket = format!(
         "{{\"event\":\"TicketReceived\",\"ticket\":{{\"source\":\"GitHub\",\"key\":\"k\",\"title\":\"t\",\"body\":\"b\"}},\"base\":\"{SHA}\"}}"
@@ -268,6 +268,9 @@ fn corrupt_complete_line_fails_closed() {
         ticket.replace("\"GitHub\"", "\"github\""),
         fix.replace("\"diff\":\"d\"", "\"diff\":\" \""),
         fix.replace("\"diff\":\"d\"", "\"diff\":null"),
+        fix.replace("NotRun", "Stored"),
+        fix.replace(",\"transcript\":{\"kind\":\"NotRun\"}", ""),
+        citation.replace("\"reference\":\"t\"", "\"reference\":\"\""),
         String::from("[]"),
         String::from("null"),
     ];
@@ -310,10 +313,11 @@ fn non_canonical_line_fails_closed() {
 /// the file is touched.
 #[test]
 fn line_limit_boundary() {
-    let empty = "{\"event\":\"JobFailed\",\"detail\":\"\",\"usage\":{\"cost_micro_usd\":0,\"duration_ms\":0}}";
+    let empty = "{\"event\":\"JobFailed\",\"detail\":\"\",\"usage\":{\"cost_micro_usd\":0,\"duration_ms\":0},\"transcript\":{\"kind\":\"NotRun\"}}";
     let detail = |n: usize| RunEvent::JobFailed {
         detail: "x".repeat(n),
         usage: Usage::default(),
+        transcript: Transcript::NotRun,
     };
     let (fresh, run, path) = one_run("line-limit");
     let at_limit = detail(MAX_LINE_BYTES - empty.len());
@@ -337,28 +341,97 @@ fn line_limit_boundary() {
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), at_limit])));
 }
 
-/// `TriageFinished` with 65,528 questions holds exactly `MAX_VALUES`
-/// values (8 for the event and 1 per question) and is stored; one question
-/// more is refused before the file is touched.
+fn stored(text: &str) -> Transcript {
+    Transcript::Stored(EvidenceRef::parse(text).expect("reference"))
+}
+
+/// `TriageFinished` with a stored transcript and 65,525 questions holds
+/// exactly `MAX_VALUES` values (11 for the event and 1 per question) and is
+/// stored; one question more is refused before the file is touched
+/// (ADR-069, D5).
 #[test]
 fn value_limit_boundary() {
     assert_eq!(MAX_VALUES, 65_536);
+    assert_eq!(MAX_VALUES - 11, 65_525);
     let triage = |n: usize| RunEvent::TriageFinished {
         verdict: TriageVerdict::NeedsInformation {
             questions: vec![String::from("q"); n],
         },
         usage: Usage::default(),
+        transcript: stored("sha256:t"),
     };
     let (fresh, run, path) = one_run("value-limit");
     fresh
-        .append(&run, &triage(MAX_VALUES - 8))
+        .append(&run, &triage(MAX_VALUES - 11))
         .expect("exactly the value limit");
     let before = std::fs::read(&path).expect("read");
-    unavailable_detail(fresh.append(&run, &triage(MAX_VALUES - 7)));
+    let refused = unavailable_detail(fresh.append(&run, &triage(MAX_VALUES - 10)));
+    assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(
         fresh.load(&run),
-        Ok(log_of(vec![marker(1), triage(MAX_VALUES - 8)]))
+        Ok(log_of(vec![marker(1), triage(MAX_VALUES - 11)]))
+    );
+}
+
+/// `RootCauseProposed` with a stored transcript is 10 values plus 5 per
+/// citation: 13,105 citations (65,535 values) append, 13,106 (65,540) are
+/// refused with the file unchanged (ADR-069, D5).
+#[test]
+fn citation_value_limit_with_transcript() {
+    assert_eq!(10 + 5 * 13_105, 65_535);
+    assert_eq!(10 + 5 * 13_106, 65_540);
+    let proposed = |n: usize| RunEvent::RootCauseProposed {
+        analysis: EvidenceRef::parse("sha256:a").expect("reference"),
+        citations: vec![
+            boneli_domain::Citation {
+                path: String::from("p"),
+                line: 1,
+                sha: CommitSha::parse(SHA).expect("sha"),
+                quote: String::from("q"),
+            };
+            n
+        ],
+        usage: Usage::default(),
+        transcript: stored("sha256:t"),
+    };
+    let (fresh, run, path) = one_run("citation-limit");
+    fresh
+        .append(&run, &proposed(13_105))
+        .expect("13,105 citations fit");
+    let before = std::fs::read(&path).expect("read");
+    let refused = unavailable_detail(fresh.append(&run, &proposed(13_106)));
+    assert!(refused.contains("TooManyValues"), "{refused}");
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    assert_eq!(
+        fresh.load(&run),
+        Ok(log_of(vec![marker(1), proposed(13_105)]))
+    );
+}
+
+/// A line cut inside its transcript object is the unacknowledged tail:
+/// `load` ignores it and `append` truncates it (ADR-012, D4).
+#[test]
+fn torn_transcript_line_is_the_unacknowledged_tail() {
+    let full = "{\"event\":\"JobFailed\",\"detail\":\"d\",\"usage\":{\"cost_micro_usd\":0,\"duration_ms\":0},\"transcript\":{\"kind\":\"Stored\",\"reference\":\"sha256:t\"}}";
+    let cut = &full[..full.find("\"reference\"").expect("reference") + 5];
+    let (fresh, run, path) = one_run("torn-transcript");
+    append_raw(&path, cut.as_bytes());
+    assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1)])));
+    fresh.append(&run, &marker(2)).expect("append");
+    assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), marker(2)])));
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(!text.contains("sha256:t"), "{text}");
+    // The whole line, with its `\n`, is an event the log holds.
+    append_raw(&path, format!("{full}\n").as_bytes());
+    let events = fresh.load(&run).expect("load").events;
+    assert_eq!(
+        events.last(),
+        Some(&RunEvent::JobFailed {
+            detail: String::from("d"),
+            usage: Usage::default(),
+            transcript: stored("sha256:t"),
+        })
     );
 }
 
@@ -429,8 +502,8 @@ fn error_details_never_echo_content() {
     }
 }
 
-/// The events of a run up to `CitationsChecked`, as version 1 had them.
-fn before_the_fix() -> Vec<RunEvent> {
+/// The events of a short run, each kind that carries a transcript once.
+fn with_transcripts() -> Vec<RunEvent> {
     let usage = Usage {
         cost_micro_usd: 1,
         duration_ms: 2,
@@ -446,19 +519,61 @@ fn before_the_fix() -> Vec<RunEvent> {
             base: CommitSha::parse(SHA).expect("sha"),
         },
         RunEvent::TriageFinished {
-            verdict: TriageVerdict::NeedsInformation {
-                questions: vec![String::from("Which record?")],
-            },
+            verdict: TriageVerdict::Ready,
             usage,
+            transcript: stored("sha256:t1"),
         },
-        marker(1),
+        RunEvent::FixWritten {
+            diff: EvidenceRef::parse("sha256:00").expect("reference"),
+            usage,
+            transcript: Transcript::NotProduced,
+        },
+        RunEvent::JobFailed {
+            detail: String::from("d"),
+            usage,
+            transcript: Transcript::NotStored,
+        },
     ]
 }
 
-fn fix_written() -> RunEvent {
-    RunEvent::FixWritten {
-        diff: EvidenceRef::parse("sha256:00").expect("reference"),
-        usage: Usage::default(),
+/// Turns the log's header into one of `version`.
+fn make_version(path: &Path, version: u8) {
+    let text = std::fs::read_to_string(path).expect("read");
+    let (header, rest) = text.split_once('\n').expect("a header line");
+    assert!(header.contains("\"version\":3,"), "{header}");
+    let header = header.replace("\"version\":3,", &format!("\"version\":{version},"));
+    std::fs::write(path, format!("{header}\n{rest}")).expect("write");
+}
+
+/// Logs of versions 1 and 2, whose events name no transcript, are refused
+/// at `load` and at `append` with the file unchanged (ADR-069, D5), with
+/// and without event lines, and with the event lines of their own
+/// version.
+#[test]
+fn logs_before_version_3_are_refused() {
+    for version in [1, 2] {
+        let fresh = Fresh::new("before-v3");
+        let run = id("run-1");
+        fresh.create(&run, &start()).expect("create");
+        let path = log_path(fresh.store.root(), &run);
+        make_version(&path, version);
+        assert_fails_closed(&fresh, &run, &path, Some(1), "an old header alone");
+        let detail = unavailable_detail(fresh.load(&run));
+        assert!(detail.contains("before version 3"), "{detail}");
+
+        let fresh = Fresh::new("before-v3-events");
+        fresh.create(&run, &start()).expect("create");
+        for event in with_transcripts() {
+            fresh.append(&run, &event).expect("append");
+        }
+        assert_eq!(fresh.load(&run), Ok(log_of(with_transcripts())));
+        let path = log_path(fresh.store.root(), &run);
+        make_version(&path, version);
+        assert_fails_closed(&fresh, &run, &path, Some(1), "an old header");
+        // The lines of their own version: no transcript key.
+        let old = "{\"event\":\"FixWritten\",\"diff\":\"sha256:00\",\"usage\":{\"cost_micro_usd\":1,\"duration_ms\":2}}";
+        std::fs::write(&path, format!("{}\n{old}\n", header_line("run-1"))).expect("write");
+        assert_fails_closed(&fresh, &run, &path, Some(2), "an old event line");
     }
 }
 
@@ -472,78 +587,19 @@ fn patch_checked() -> RunEvent {
     }
 }
 
-/// Turns the log's header into a version 1 header; the event lines are
-/// the same in both versions.
-fn make_version_1(path: &Path) {
-    let text = std::fs::read_to_string(path).expect("read");
-    let (header, rest) = text.split_once('\n').expect("a header line");
-    assert!(header.contains("\"version\":2,"), "{header}");
-    let header = header.replace("\"version\":2,", "\"version\":1,");
-    std::fs::write(path, format!("{header}\n{rest}")).expect("write");
-}
-
-/// A version 1 log that ends before `FixWritten` loads as written, so a
-/// previous-run lookup (ADR-004, D6) still finds its questions, and it
-/// takes appends of events version 1 allows.
+/// `PatchChecked` after a `FixWritten` loads in version 3.
 #[test]
-fn version_1_log_before_fix_written_loads() {
-    let fresh = Fresh::new("v1-loads");
+fn fix_and_patch_check_load() {
+    let fresh = Fresh::new("fix-patch");
     let run = id("run-1");
     fresh.create(&run, &start()).expect("create");
-    for event in before_the_fix() {
-        fresh.append(&run, &event).expect("append");
-    }
-    let path = log_path(fresh.store.root(), &run);
-    make_version_1(&path);
-    assert_eq!(fresh.load(&run), Ok(log_of(before_the_fix())));
-    fresh
-        .append(&run, &marker(2))
-        .expect("append to a version 1 log");
-    let mut events = before_the_fix();
-    events.push(marker(2));
-    assert_eq!(fresh.load(&run), Ok(log_of(events.clone())));
-    // The fix cannot be appended to it: the log would no longer load.
-    for event in [fix_written(), patch_checked()] {
-        let before = std::fs::read(&path).expect("read");
-        let refused = unavailable_detail(fresh.append(&run, &event));
-        assert!(refused.contains("version 1"), "{refused}");
-        assert_eq!(std::fs::read(&path).expect("read"), before);
+    let mut events = with_transcripts();
+    events.pop();
+    events.push(patch_checked());
+    for event in &events {
+        fresh.append(&run, event).expect("append");
     }
     assert_eq!(fresh.load(&run), Ok(log_of(events)));
-}
-
-/// A version 1 log that holds `FixWritten` is refused: under version 2 the
-/// event after it replays differently.
-#[test]
-fn version_1_log_past_fix_written_is_refused() {
-    let fresh = Fresh::new("v1-fix");
-    let run = id("run-1");
-    fresh.create(&run, &start()).expect("create");
-    for event in before_the_fix() {
-        fresh.append(&run, &event).expect("append");
-    }
-    fresh.append(&run, &fix_written()).expect("append");
-    let path = log_path(fresh.store.root(), &run);
-    make_version_1(&path);
-    assert_fails_closed(&fresh, &run, &path, Some(5), "version 1 with FixWritten");
-}
-
-/// `PatchChecked`, which version 1 did not have, in a version 1 log is
-/// refused; the same lines under the version 2 header load.
-#[test]
-fn version_1_patch_checked_is_refused() {
-    let fresh = Fresh::new("v1-patch");
-    let run = id("run-1");
-    fresh.create(&run, &start()).expect("create");
-    fresh.append(&run, &marker(1)).expect("append");
-    fresh.append(&run, &patch_checked()).expect("append");
-    assert_eq!(
-        fresh.load(&run),
-        Ok(log_of(vec![marker(1), patch_checked()]))
-    );
-    let path = log_path(fresh.store.root(), &run);
-    make_version_1(&path);
-    assert_fails_closed(&fresh, &run, &path, Some(3), "version 1 with PatchChecked");
 }
 
 /// The worst-case `PatchChecked` line of ADR-023 D7: a size violation and,
@@ -626,6 +682,7 @@ fn logs_survive_reopen() {
             cost_micro_usd: 7,
             duration_ms: 8,
         },
+        transcript: stored("sha256:t"),
     };
     {
         let store = FsStore::open(&root).expect("open");

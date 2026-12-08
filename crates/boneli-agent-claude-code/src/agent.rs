@@ -10,6 +10,12 @@
 //! claude ran names the transcript's reference and charges the job's
 //! cost: the reported one when the transcript is whole and the exec
 //! exited, the per-job cap otherwise (ADR-053, D8).
+//!
+//! The port's [`Transcript`] says the same to the run log (ADR-069, D6):
+//! `Stored` with the reference on every success and on every failure after
+//! the transcript was stored, `NotStored` when claude's exec failed in the
+//! sandbox or the transcript's `put` failed, and `NotRun` on a failure
+//! before the claude exec.
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -20,7 +26,7 @@ use boneli_app::{
     ReproductionRequest, RootCauseReport, RootCauseRequest, Sandbox, SandboxError, SandboxId,
     SandboxSpec, TriageReport, TriageRequest, WorkspaceBytes, Written,
 };
-use boneli_domain::{CommitSha, EvidenceRef, Ticket};
+use boneli_domain::{CommitSha, EvidenceRef, Ticket, Transcript};
 use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
 use crate::credential::{Access, PlaybookHoldsToken, Redactor};
@@ -150,8 +156,9 @@ impl fmt::Display for ConfigProblem {
 impl std::error::Error for ConfigProblem {}
 
 /// What one job that reached the claude exec left behind (ADR-053, D1).
-/// The run log names the transcript only after #196; until then the
-/// composition root reads it here.
+/// The run log names the transcript through the port's [`Transcript`]
+/// (ADR-069); the record keeps the rest: the playbook, the status, the
+/// charge, the result's figures and the refused calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobRecord {
     /// The job.
@@ -235,6 +242,8 @@ struct Done {
     charged: u64,
     /// The status text with the transcript's reference.
     status: String,
+    /// The stored transcript: a job that ran cleanly always has one.
+    transcript: EvidenceRef,
 }
 
 /// What happened in the pod.
@@ -331,7 +340,8 @@ impl<'a> ClaudeCodeAgent<'a> {
         self.redactor.stderr_detail(detail.as_bytes())
     }
 
-    /// A failure before claude ran: nothing was spent.
+    /// A failure before claude ran: nothing was spent, and no transcript
+    /// exists (`NotRun`, the default of `JobFailure::new`).
     fn before(&self, detail: &str) -> JobFailure {
         JobFailure::new(&self.clean(detail), "", 0)
     }
@@ -500,7 +510,8 @@ impl<'a> ClaudeCodeAgent<'a> {
                 if let Some(problem) = destroy_problem {
                     detail = format!("{detail}; {problem}");
                 }
-                return Err(JobFailure::new(&self.clean(&detail), &status, cap));
+                return Err(JobFailure::new(&self.clean(&detail), &status, cap)
+                    .with_transcript(Transcript::NotStored));
             }
         };
         let transcript = read_transcript(
@@ -561,7 +572,7 @@ impl<'a> ClaudeCodeAgent<'a> {
             job: kind,
             playbook_id: playbook.id.clone(),
             playbook_version: playbook.version.clone(),
-            transcript: reference,
+            transcript: reference.clone(),
             status: status.clone(),
             charged_micro_usd: charged,
             cost_known: exited && judgement.cost_known,
@@ -574,8 +585,8 @@ impl<'a> ClaudeCodeAgent<'a> {
             playbook_lines_withheld: transcript.playbook_lines_withheld,
         });
         let failed = out.status != ExitStatus::Code(0) || !problems.is_empty();
-        match transcript.result {
-            Some(result) if !failed => Ok(Done {
+        match (transcript.result, reference) {
+            (Some(result), Some(reference)) if !failed => Ok(Done {
                 result,
                 base,
                 start,
@@ -583,19 +594,20 @@ impl<'a> ClaudeCodeAgent<'a> {
                 test_paths: Vec::new(),
                 charged,
                 status,
+                transcript: reference,
             }),
-            _ => {
+            (_, reference) => {
                 if !out.stderr.iter().all(u8::is_ascii_whitespace) {
                     problems.push(format!(
                         "error output: {}",
                         self.redactor.stderr_detail(&out.stderr)
                     ));
                 }
-                Err(JobFailure::new(
-                    &self.clean(&problems.join("; ")),
-                    &status,
-                    charged,
-                ))
+                let named = reference.map_or(Transcript::NotStored, Transcript::Stored);
+                Err(
+                    JobFailure::new(&self.clean(&problems.join("; ")), &status, charged)
+                        .with_transcript(named),
+                )
             }
         }
     }
@@ -625,9 +637,11 @@ impl<'a> ClaudeCodeAgent<'a> {
         lock(&self.records).push(record);
     }
 
-    /// A failure after claude ran, charged what the job cost.
+    /// A failure after claude ran, charged what the job cost and naming
+    /// its stored transcript.
     fn after(&self, done: &Done, detail: &str) -> JobFailure {
         JobFailure::new(&self.clean(detail), &done.status, done.charged)
+            .with_transcript(Transcript::Stored(done.transcript.clone()))
     }
 
     /// The diff of a code-writing job: against its start, which must not
@@ -663,6 +677,7 @@ impl<'a> ClaudeCodeAgent<'a> {
         Ok(Written {
             content,
             cost_micro_usd: done.charged,
+            transcript: Transcript::Stored(done.transcript.clone()),
         })
     }
 }
@@ -740,6 +755,7 @@ impl Agent for ClaudeCodeAgent<'_> {
         Ok(TriageReport {
             verdict,
             cost_micro_usd: done.charged,
+            transcript: Transcript::Stored(done.transcript.clone()),
         })
     }
 
@@ -791,6 +807,7 @@ impl Agent for ClaudeCodeAgent<'_> {
             analysis,
             citations,
             cost_micro_usd: done.charged,
+            transcript: Transcript::Stored(done.transcript.clone()),
         })
     }
 
@@ -1351,15 +1368,44 @@ mod tests {
         out
     }
 
+    /// The suite with the three ends of `transcript-stored` (ADR-069, D4):
+    /// claude succeeds, claude exits 3 after the model ran, a writer exits
+    /// 1 before claude.
     #[test]
     fn agent_contract_holds() {
         let world = scripted(|_| exiting(3));
-        contract::agent::run(|| contract::SilentFailure {
-            adapter: world.agent(),
-            status: "exit status 3".to_owned(),
-        })
+        let succeeds = scripted(succeeding);
+        let before = world_with(succeeding, |_| {}, ExitStatus::Code(1), files());
+        contract::agent::run(
+            || contract::SilentFailure {
+                adapter: world.agent(),
+                status: "exit status 3".to_owned(),
+            },
+            contract::agent::Produces::Transcripts,
+            |end| {
+                let world = match end {
+                    contract::agent::JobEnd::Succeeds => &succeeds,
+                    contract::agent::JobEnd::FailsAfterModel => &world,
+                    contract::agent::JobEnd::FailsBeforeModel => &before,
+                };
+                contract::agent::Transcribed {
+                    adapter: world.agent(),
+                    evidence: &world.evidence,
+                }
+            },
+        )
         .expect("contract");
-        assert!(world.all_destroyed());
+        assert!(world.all_destroyed() && succeeds.all_destroyed() && before.all_destroyed());
+    }
+
+    /// The `Stored` reference a port answer names, which must be the
+    /// record's and hold what claude wrote (ADR-069, D6).
+    fn stored(world: &World, record: &JobRecord, transcript: &Transcript) -> Vec<u8> {
+        let Transcript::Stored(reference) = transcript else {
+            panic!("{transcript:?}");
+        };
+        assert_eq!(record.transcript.as_ref(), Some(reference));
+        world.evidence.get(reference).expect("stored")
     }
 
     #[test]
@@ -1369,8 +1415,10 @@ mod tests {
         let report = triage(&agent).expect("triage");
         assert_eq!(report.verdict, TriageVerdict::Ready);
         assert_eq!(report.cost_micro_usd, COST);
+        let mut named = vec![report.transcript];
         let written = reproduction(&agent).expect("reproduction");
         assert_eq!(written.cost_micro_usd, COST);
+        named.push(written.transcript.clone());
         let tree = applied(&world, &written.content);
         assert_eq!(tree["notes.txt"], b"one\nchecked\n");
         assert!(!tree.contains_key(TEST_PATH));
@@ -1379,8 +1427,20 @@ mod tests {
         assert_eq!(report.citations.len(), 1);
         assert_eq!(report.citations[0].sha, sha());
         assert_eq!(report.cost_micro_usd, COST);
-        fix(&agent).expect("fix");
+        named.push(report.transcript);
+        named.push(fix(&agent).expect("fix").transcript);
         let records = agent.records();
+        // Each success names the record's stored transcript.
+        for (record, answer) in records.iter().zip(&named) {
+            let kind = record.job;
+            let structured = match kind {
+                JobKind::Triage => Some(READY),
+                JobKind::RootCause => Some(CAUSE),
+                JobKind::Reproduction | JobKind::Fix => None,
+            };
+            assert_eq!(stored(&world, record, answer), transcript(structured));
+        }
+        assert_eq!(named.len(), 4);
         assert_eq!(
             records.iter().map(|r| r.job).collect::<Vec<_>>(),
             JobKind::ALL
@@ -1414,6 +1474,140 @@ mod tests {
             assert_eq!(spec.brokers[0].name.as_str(), "egress");
             assert_eq!(spec.brokers[0].socket, "/run/egress.sock");
         }
+    }
+
+    /// The fake claude of a run end to end: as [`succeeding`], but the fix
+    /// job edits `src/a.rs`, so its export is a change from its start (the
+    /// base with the reproduction test) that leaves the test alone.
+    fn delivering(kind: JobKind) -> Claude {
+        match kind {
+            JobKind::Fix => Claude {
+                writes: vec![(relative("src/a.rs"), Write::File(b"let x = 2;\n".to_vec()))],
+                ..succeeding(kind)
+            },
+            _ => succeeding(kind),
+        }
+    }
+
+    /// One `DebugTicket` run over this adapter and the in-memory ports,
+    /// with the adapter's `Evidence` store as the run's: the report and the
+    /// logged events.
+    fn debug_ticket(world: &World) -> (boneli_app::DebugReport, Vec<boneli_domain::RunEvent>) {
+        use boneli_app::{DebugRequest, DebugTicket, EventStore};
+        use boneli_domain::{
+            Budget, CheckStatus, CitationStatus, FixChecks, PatchLimits, TestStatus,
+        };
+        use boneli_memory::{
+            ForgeScript, MemoryEventStore, MemoryForge, MemoryVerifier, Response, SequentialIds,
+            StepClock, VerifierScript,
+        };
+        let agent = world.agent();
+        let verifier = MemoryVerifier::new(VerifierScript {
+            check_reproduction: vec![Response::Answer(TestStatus::FailedOnAssertion)],
+            verify_citations: vec![Response::Answer(vec![CitationStatus::Verified])],
+            verify_fix: vec![Response::Answer(FixChecks {
+                reproduction_test: TestStatus::Passed,
+                reproduction_test_unchanged: CheckStatus::Passed,
+                previously_green_tests: CheckStatus::Passed,
+                lint: CheckStatus::Passed,
+                typecheck: CheckStatus::Passed,
+            })],
+        });
+        let forge = MemoryForge::scripted(ForgeScript::default());
+        let events = MemoryEventStore::new();
+        let clock = StepClock::new(1_000, 10);
+        let ids = SequentialIds::new();
+        let report = DebugTicket {
+            agent: &agent,
+            verifier: &verifier,
+            forge: &forge,
+            git: &world.git,
+            events: &events,
+            evidence: &world.evidence,
+            clock: &clock,
+            ids: &ids,
+        }
+        .run(DebugRequest {
+            ticket: ticket(),
+            base: sha(),
+            repo: world.config.repo.clone(),
+            // Room for a job charged the cap after three charged COST.
+            budget: Budget {
+                cost_micro_usd: 2 * CAP,
+                duration_ms: 600_000,
+            },
+            patch_limits: PatchLimits::DEFAULT,
+            previous: None,
+        })
+        .expect("a finished run");
+        let log = events.load(report.run.id()).expect("the log");
+        let (replayed, _) = boneli_app::replay(report.run.id(), &log).expect("replays");
+        assert_eq!(replayed, report.run);
+        (report, log.events)
+    }
+
+    /// `DebugTicket` over this adapter logs every agent job's transcript as
+    /// the reference the adapter stored, which resolves in the one
+    /// `Evidence` store; a fix job that exits 3 logs its `JobFailed` with
+    /// its stored transcript (ADR-069, D3 and D6).
+    #[test]
+    fn debug_ticket_logs_every_transcript() {
+        use boneli_domain::{EventKind, Outcome, RunEvent, Stage};
+        let world = scripted(delivering);
+        let (report, events) = debug_ticket(&world);
+        assert!(
+            matches!(report.run.stage(), Stage::Done(Outcome::Delivered { .. })),
+            "{:?}",
+            report.run.stage()
+        );
+        let named: Vec<&Transcript> = events.iter().filter_map(RunEvent::transcript).collect();
+        assert_eq!(named.len(), 4, "{events:?}");
+        let kept: Vec<_> = report.run.transcripts().iter().map(|t| t.job).collect();
+        assert_eq!(
+            kept,
+            [
+                EventKind::TriageFinished,
+                EventKind::ReproductionWritten,
+                EventKind::RootCauseProposed,
+                EventKind::FixWritten,
+            ]
+        );
+        for (entry, transcript) in report.run.transcripts().iter().zip(&named) {
+            assert_eq!(&&entry.transcript, transcript);
+            let Transcript::Stored(reference) = transcript else {
+                panic!("{transcript:?}");
+            };
+            let content = world.evidence.get(reference).expect("resolves");
+            assert!(content.starts_with(b"{\"type\":\"system\""));
+        }
+        // The fix job exits 3 after the model ran.
+        let world = scripted(|kind| match kind {
+            JobKind::Fix => exiting(3),
+            _ => delivering(kind),
+        });
+        let (report, events) = debug_ticket(&world);
+        let Some(RunEvent::JobFailed { transcript, .. }) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert!(
+            matches!(
+                report.run.stage(),
+                Stage::Done(Outcome::JobFailed {
+                    awaiting: EventKind::FixWritten,
+                    ..
+                })
+            ),
+            "{:?}",
+            report.run.stage()
+        );
+        let Transcript::Stored(reference) = transcript else {
+            panic!("{transcript:?}");
+        };
+        world.evidence.get(reference).expect("resolves");
+        assert_eq!(
+            report.run.transcripts().last().map(|t| &t.transcript),
+            Some(transcript)
+        );
     }
 
     #[test]
@@ -1484,8 +1678,100 @@ mod tests {
             "{failure:?}"
         );
         assert_eq!(failure.cost_micro_usd(), 0);
+        assert_eq!(failure.transcript(), &Transcript::NotRun);
         assert!(lock(&world.sandbox.specs).is_empty());
         assert!(agent.records().is_empty());
+    }
+
+    /// Every failure before the claude exec names no transcript and leaves
+    /// no record: a writer that fails, a pod that cannot be created, a
+    /// base that cannot be fetched (ADR-069, D6).
+    #[test]
+    fn failures_before_claude_name_no_transcript() {
+        let world = world_with(succeeding, |_| {}, ExitStatus::Code(1), files());
+        let agent = world.agent();
+        for kind in JobKind::ALL {
+            let failure = failure(&agent, kind);
+            assert_eq!(failure.transcript(), &Transcript::NotRun, "{failure:?}");
+            assert_eq!(failure.cost_micro_usd(), 0);
+        }
+        assert!(agent.records().is_empty());
+        assert!(world.claude_execs().is_empty());
+        let mut files = files();
+        files.insert(tree_path(".boneli-claude-code/x"), b"x".to_vec());
+        let world = world_with(succeeding, |_| {}, ExitStatus::Code(0), files);
+        let failure = triage(&world.agent()).expect_err("refused");
+        assert!(failure.detail().starts_with("creating the pod failed: "));
+        assert_eq!(failure.transcript(), &Transcript::NotRun);
+        let world = scripted(succeeding);
+        let agent = world.agent();
+        let failure = agent
+            .triage(&TriageRequest {
+                ticket: ticket(),
+                base: CommitSha::parse(&"f".repeat(40)).expect("sha"),
+                previous: None,
+            })
+            .expect_err("unknown base");
+        assert!(
+            failure
+                .detail()
+                .starts_with("fetching the base commit failed")
+        );
+        assert_eq!(failure.transcript(), &Transcript::NotRun);
+        assert!(agent.records().is_empty());
+    }
+
+    /// Every failure after claude ran names the record's stored transcript:
+    /// a nonzero exit, a kill by signal, a timeout, and with exit 0 an
+    /// unchanged workspace (the code-writing jobs) or output that does not
+    /// parse (triage, root cause). A playbook text in a question is
+    /// `playbook_text_in_a_question_fails_the_job`.
+    #[test]
+    fn every_failure_after_claude_names_its_transcript() {
+        let ends: [(&str, Box<Script>); 4] = [
+            (
+                "exit status 1",
+                Box::new(|kind| Claude {
+                    status: ExitStatus::Code(1),
+                    ..succeeding(kind)
+                }),
+            ),
+            (
+                "killed by signal 9",
+                Box::new(|kind| Claude {
+                    status: ExitStatus::Signal(9),
+                    ..succeeding(kind)
+                }),
+            ),
+            (
+                "timed out after 60000 ms",
+                Box::new(|kind| Claude {
+                    runs_ms: WALL_MS + 1,
+                    ..succeeding(kind)
+                }),
+            ),
+            (
+                "exit status 0",
+                Box::new(|kind| Claude {
+                    writes: Vec::new(),
+                    stdout: transcript(Some("{}")),
+                    ..succeeding(kind)
+                }),
+            ),
+        ];
+        for (status, claude) in ends {
+            let world = scripted(claude);
+            let agent = world.agent();
+            for kind in JobKind::ALL {
+                let failure = failure(&agent, kind);
+                assert!(failure.detail().starts_with(status), "{failure:?}");
+                let records = agent.records();
+                let record = records.last().expect("a record");
+                assert_eq!(record.job, kind);
+                let content = stored(&world, record, failure.transcript());
+                assert!(content.starts_with(b"{\"type\":\"system\""), "{status}");
+            }
+        }
     }
 
     #[test]
@@ -1650,6 +1936,7 @@ mod tests {
             );
             // The transcript carries a cost; a killed exec's is not taken.
             assert_eq!(failure.cost_micro_usd(), CAP);
+            assert!(matches!(failure.transcript(), Transcript::Stored(_)));
         }
         assert!(agent.records().iter().all(|r| !r.cost_known));
         let world = scripted(|kind| Claude {
@@ -1666,6 +1953,9 @@ mod tests {
         );
         assert!(failure.detail().contains("passed output_bytes"));
         assert_eq!(failure.cost_micro_usd(), CAP);
+        // The exec failed in the sandbox: claude may have run, but there is
+        // no transcript to store (ADR-069, D6).
+        assert_eq!(failure.transcript(), &Transcript::NotStored);
         let records = agent.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].transcript, None);
@@ -1724,6 +2014,7 @@ mod tests {
             );
             assert!(failure.detail().contains("storing the transcript failed: "));
             assert_eq!(failure.cost_micro_usd(), COST);
+            assert_eq!(failure.transcript(), &Transcript::NotStored);
         }
         assert!(agent.records().iter().all(|r| r.transcript.is_none()));
     }
@@ -2276,6 +2567,7 @@ mod tests {
         );
         assert!(!failure.detail().contains(&text));
         assert_eq!(failure.cost_micro_usd(), COST);
+        assert!(matches!(failure.transcript(), Transcript::Stored(_)));
     }
 
     #[test]
