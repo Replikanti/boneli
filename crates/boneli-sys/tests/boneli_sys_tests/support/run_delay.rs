@@ -13,6 +13,7 @@
 //! the bounds are the plain clock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The second field of a `schedstat` line, in nanoseconds. A kernel that
@@ -112,6 +113,216 @@ impl ProcessDelay {
     pub fn most(&self) -> Option<Duration> {
         self.most
     }
+}
+
+/// The run delays of a changing set of tasks, added up: each task's delay
+/// since its first reading, or since its baseline for a task that was there
+/// at the start. A task that exits keeps what was read of it; what it added
+/// after the last sample is lost. A task read below its last reading is a
+/// new task on a reused id and counts from 0, as in [`delay_since`].
+#[derive(Debug, Clone, Default)]
+pub struct TaskSum {
+    last: BTreeMap<i32, Duration>,
+    total: Option<Duration>,
+}
+
+impl TaskSum {
+    /// A sum whose tasks in `base` count from those readings.
+    pub fn start(base: &[(i32, Duration)]) -> TaskSum {
+        TaskSum {
+            last: base.iter().copied().collect(),
+            total: None,
+        }
+    }
+
+    /// Takes one sample of `(tid, run delay)` readings and adds what each
+    /// task added since its last reading. An empty sample changes nothing.
+    pub fn note(&mut self, sample: &[(i32, Duration)]) {
+        for &(tid, delay) in sample {
+            let added = delay_since(self.last.get(&tid).copied(), delay);
+            self.total = Some(self.total.unwrap_or_default() + added);
+            self.last.insert(tid, delay);
+        }
+    }
+
+    /// The sum so far; `None` until a sample read something.
+    pub fn total(&self) -> Option<Duration> {
+        self.total
+    }
+}
+
+/// The `some` total of a `cpu.pressure` text (PSI): the time in which at
+/// least one task of the cgroup waited for a CPU, from microseconds.
+pub fn parse_pressure_some(text: &str) -> Option<Duration> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    let total = line
+        .split_ascii_whitespace()
+        .find_map(|f| f.strip_prefix("total="))?;
+    Some(Duration::from_micros(total.parse().ok()?))
+}
+
+/// The `cpu.pressure` `some` total of the cgroup at `path`; `None` where
+/// the kernel keeps no pressure (built or booted without PSI, or turned
+/// off in `cgroup.pressure`).
+pub fn cgroup_cpu_pressure(path: &Path) -> Option<Duration> {
+    parse_pressure_some(&std::fs::read_to_string(path.join("cpu.pressure")).ok()?)
+}
+
+/// Where the tasks of a probe run are.
+#[derive(Debug, Clone)]
+pub enum Tree {
+    /// Every task of the cgroup at this path, for a sandbox run: the probe
+    /// and everything it started, exited tasks included.
+    Cgroup(PathBuf),
+    /// The process with this pid and its descendants, by
+    /// `/proc/<pid>/task/*/children`, for a run on the host.
+    Descendants(i32),
+}
+
+/// The run delay of a probe run's whole path (#241 review): the probe's
+/// tasks and the threads of this process its progress waits on (its
+/// seccomp supervisor, the readers of its pipes). [`ProcessDelay`] took the
+/// most delayed thread of the probe process alone, so a run whose work sat
+/// in another task, or in several one after the other, was judged on
+/// nearly its wall time.
+///
+/// The probe's tasks count as the time in which at least one of them
+/// waited for a CPU: for a [`Tree::Cgroup`] the cgroup's `cpu.pressure`
+/// (PSI), which the kernel keeps for every task of it, exited ones too;
+/// without PSI, and for a [`Tree::Descendants`], the tasks' delays as
+/// sampled and added up ([`TaskSum`]). Each helper thread counts its own
+/// delay. The delay is the largest of these parts, not their sum: they
+/// wait in the same starved periods, and the sum outran the wall time in
+/// every loaded run measured, where the largest part stays a time that one
+/// task on the path did spend waiting. So it can subtract less than the
+/// path waited, never more than one of its tasks did, but for the sampled
+/// sum, which counts tasks that wait at the same time twice: the host
+/// probes run one task at a time (libtest's test thread, a forked child
+/// while the parent waits), and a hang that sleeps adds no delay however
+/// it is counted. A hang that spins on a starved host ends at the wall
+/// ceiling ([`super::own_wait_ceiling`]), as before.
+#[derive(Debug, Clone)]
+pub struct PathDelay {
+    tree: Tree,
+    pressure: Option<(Duration, Duration)>,
+    tasks: TaskSum,
+    helpers: Vec<(i32, TaskSum)>,
+}
+
+impl PathDelay {
+    /// Reads the baselines now: the tree's pressure or its tasks, and the
+    /// threads `helpers` of this process.
+    pub fn start(tree: Tree, helpers: &[i32]) -> PathDelay {
+        let pressure = match &tree {
+            Tree::Cgroup(path) => cgroup_cpu_pressure(path).map(|p| (p, p)),
+            Tree::Descendants(_) => None,
+        };
+        let tasks = TaskSum::start(&read_tasks(&tasks_of(&tree)));
+        let helpers = helpers
+            .iter()
+            .map(|&tid| (tid, TaskSum::start(&read_helper(tid))))
+            .collect();
+        PathDelay {
+            tree,
+            pressure,
+            tasks,
+            helpers,
+        }
+    }
+
+    /// Reads every part once more.
+    pub fn sample(&mut self) {
+        match (&self.tree, &mut self.pressure) {
+            (Tree::Cgroup(path), Some((_, now))) => {
+                if let Some(p) = cgroup_cpu_pressure(path) {
+                    *now = (*now).max(p);
+                }
+            }
+            (tree, _) => {
+                let sample = read_tasks(&tasks_of(tree));
+                self.tasks.note(&sample);
+            }
+        }
+        for (tid, sum) in &mut self.helpers {
+            sum.note(&read_helper(*tid));
+        }
+    }
+
+    /// The delay of the path since the start ([`path_delay`]).
+    pub fn delay(&self) -> Option<Duration> {
+        let tree = match self.pressure {
+            Some((base, now)) => Some(now.saturating_sub(base)),
+            None => self.tasks.total(),
+        };
+        let helpers: Vec<_> = self.helpers.iter().map(|(_, s)| s.total()).collect();
+        path_delay(tree, &helpers)
+    }
+}
+
+/// The largest of the parts that could be read; `None` when none could.
+pub fn path_delay(tree: Option<Duration>, helpers: &[Option<Duration>]) -> Option<Duration> {
+    helpers
+        .iter()
+        .copied()
+        .fold(tree, |most, part| match (most, part) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+}
+
+/// The thread ids in `tree` now.
+fn tasks_of(tree: &Tree) -> Vec<i32> {
+    match tree {
+        Tree::Cgroup(path) => std::fs::read_to_string(path.join("cgroup.threads"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect(),
+        Tree::Descendants(pid) => descendant_tids(*pid),
+    }
+}
+
+/// The threads of `pid` and of its descendants, by the `children` file of
+/// each thread. A descendant whose parent exited is reparented away and
+/// not found.
+fn descendant_tids(pid: i32) -> Vec<i32> {
+    let mut procs = vec![pid];
+    let mut seen = BTreeSet::new();
+    let mut tids = Vec::new();
+    while let Some(p) = procs.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let proc = p.to_string();
+        for tid in thread_ids(&proc) {
+            tids.push(tid);
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/{p}/task/{tid}/children")) {
+                procs.extend(
+                    text.split_ascii_whitespace()
+                        .filter_map(|c| c.parse::<i32>().ok()),
+                );
+            }
+        }
+    }
+    tids
+}
+
+/// The run delay of each of `tids` that can be read now.
+fn read_tasks(tids: &[i32]) -> Vec<(i32, Duration)> {
+    tids.iter()
+        .filter_map(|&tid| {
+            let text = std::fs::read_to_string(format!("/proc/{tid}/schedstat")).ok()?;
+            Some((tid, parse_run_delay(&text)?))
+        })
+        .collect()
+}
+
+/// The run delay of thread `tid` of this process, if it can be read.
+fn read_helper(tid: i32) -> Vec<(i32, Duration)> {
+    thread_run_delay("self", tid)
+        .map(|d| (tid, d))
+        .into_iter()
+        .collect()
 }
 
 /// The name `src/keeper.rs` gives the statistics keeper's thread.
@@ -218,6 +429,73 @@ fn process_delay_keeps_an_exited_thread() {
     let mut d = ProcessDelay::from_base(1, BTreeMap::new());
     d.note(&[(1, ms(40)), (2, ms(40))]);
     assert_eq!(d.most(), Some(ms(40)));
+}
+
+#[test]
+fn task_sum_adds_serial_delays() {
+    let ms = Duration::from_millis;
+    // The thread there at the start counts from its baseline.
+    let mut s = TaskSum::start(&[(1, ms(100))]);
+    assert_eq!(s.total(), None);
+    s.note(&[]);
+    assert_eq!(s.total(), None);
+    s.note(&[(1, ms(130))]);
+    assert_eq!(s.total(), Some(ms(30)));
+    // A forked child waits after the parent: both count, all of the new
+    // one's delay.
+    s.note(&[(1, ms(130)), (2, ms(40))]);
+    assert_eq!(s.total(), Some(ms(70)));
+    // It exits: what was read of it stays.
+    s.note(&[(1, ms(150))]);
+    assert_eq!(s.total(), Some(ms(90)));
+    // A reused id reads below its last reading: a new task from 0.
+    s.note(&[(2, ms(5))]);
+    assert_eq!(s.total(), Some(ms(95)));
+}
+
+#[test]
+fn parse_pressure_some_reads_the_total() {
+    let text = "some avg10=1.00 avg60=0.50 avg300=0.10 total=2500000\n\
+                full avg10=0.00 avg60=0.00 avg300=0.00 total=7\n";
+    assert_eq!(parse_pressure_some(text), Some(Duration::from_millis(2500)));
+    for bad in [
+        "",
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=7\n",
+        "some avg10=1.00 avg60=0.50 avg300=0.10\n",
+        "some avg10=1.00 total=x\n",
+        "some avg10=1.00 total=-1\n",
+        "something total=5\n",
+    ] {
+        assert_eq!(parse_pressure_some(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn path_delay_takes_the_largest_part() {
+    let ms = Duration::from_millis;
+    assert_eq!(path_delay(None, &[]), None);
+    assert_eq!(path_delay(None, &[None, None]), None);
+    assert_eq!(path_delay(Some(ms(5)), &[]), Some(ms(5)));
+    // The supervisor waited longer than any task of the probe.
+    assert_eq!(path_delay(Some(ms(5)), &[Some(ms(40)), None]), Some(ms(40)));
+    assert_eq!(path_delay(None, &[Some(ms(7)), Some(ms(3))]), Some(ms(7)));
+    // Not the sum: parts that waited in the same periods count once.
+    assert_eq!(
+        path_delay(Some(ms(30)), &[Some(ms(30)), Some(ms(20))]),
+        Some(ms(30))
+    );
+}
+
+#[test]
+fn path_delay_reads_this_process_tree() {
+    // This process as the tree: its threads read, so the delay is known.
+    let mut d = PathDelay::start(Tree::Descendants(std::process::id() as i32), &[]);
+    d.sample();
+    assert!(d.delay().is_some());
+    // A cgroup path with no files: no pressure, no tasks, nothing known.
+    let mut d = PathDelay::start(Tree::Cgroup(PathBuf::from("/nonexistent-cgroup")), &[]);
+    d.sample();
+    assert_eq!(d.delay(), None);
 }
 
 #[test]
