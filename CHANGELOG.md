@@ -2192,13 +2192,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stderr on threads of their own while the test thread judges the probe's
   whole run in its own time, as `support::wait_own` does (#178): 30 s
   (`PROBE_HANG_BOUND`) of wall time less the run delay of the probe's
-  most delayed thread, with the wall-clock ceiling of 2.5 times the bound
-  (75 s). A host probe that fails the bound is killed and reaped, as a
-  sandboxed one already was, and a descendant that keeps a pipe open
-  after the probe ended fails the test 30 s later instead of hanging it.
-  The probe actions `hang` and `flood` and four tests pin it: a silent
-  probe fails both helpers by assertion and leaves no process, and
-  256 KiB on each stream arrive whole.
+  path, with the wall-clock ceiling of 2.5 times the bound (75 s). The
+  path's delay is the largest of: the time in which at least one task of
+  the sandbox's cgroup waited for a CPU (its `cpu.pressure`, which counts
+  exited tasks too; where the kernel keeps no pressure, and for a host
+  probe over its descendants, the tasks' sampled delays added up), the
+  delay of the run's seccomp supervisor and that of each pipe reader. The
+  probe's most delayed thread alone left `notify-threads`, whose work
+  waits on its supervisor, 10.9 to 29.0 s of own time against the 30 s
+  bound at 100 % quota with 48 spinners; the path leaves it 1.1 to 3.1 s
+  (5 runs each). A host probe runs in a process group of its own; one
+  that fails the bound is killed with its whole group and reaped, as a
+  sandboxed one already was, so a hang in a forked child leaves no
+  process either, and a descendant that keeps a pipe open after the probe
+  ended fails the test 30 s later instead of hanging it. The probe
+  actions `hang`, `hang-fork`, `leave-child` and `flood` and six tests
+  pin it: a silent probe fails both helpers by assertion and leaves no
+  process, a forked hang and an open pipe fail by assertion and leave no
+  process and no reader thread, and 256 KiB on each stream arrive
+  whole.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and

@@ -20,6 +20,11 @@ pub const MODULE_BRIDGE_VAR: &str = "BONELI_SYS_PROBE_BRIDGE";
 /// Names a `hang` probe in its environment, so a test can look for it in
 /// `/proc/*/environ` after the run (#234).
 pub const HANG_TAG_VAR: &str = "BONELI_PROBE_HANG_TAG";
+/// How long the child of `hang-fork` and `leave-child` sleeps at most: a
+/// harness that fails to kill it leaks it for this long, not for good,
+/// and a run that waits for its pipes to close without a bound returns
+/// after it, so its test fails instead of hanging (#241 review).
+pub const CHILD_SLEEP_SECS: u32 = 20;
 /// What `flood` writes to stdout and to stderr each: four times a pipe's
 /// default 64 KiB, so a run that does not drain both pipes while it waits
 /// for the probe blocks it (#234).
@@ -146,6 +151,8 @@ pub fn main(action: &str) -> ! {
         "tcp-connect" => tcp_connect(),
         "anchor-runner" => crate::anchors::runner(),
         "hang" => hang(),
+        "hang-fork" => hang_fork(),
+        "leave-child" => leave_child(),
         "flood" => flood(),
         _ => fail(1, &format!("unknown action {action}")),
     }
@@ -163,6 +170,48 @@ fn hang() -> ! {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+}
+
+/// Forks a child that sleeps for [`CHILD_SLEEP_SECS`] with this probe's
+/// pipes and environment and no parent-death signal (cleared by fork, as
+/// in the forking seccomp and Landlock probes), and returns its pid.
+fn sleeping_child() -> libc::pid_t {
+    // SAFETY: fork has no memory arguments; the child calls only sleep and
+    // _exit, both async-signal-safe.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        fail(3, &format!("fork: errno {}", errno()));
+    }
+    if pid == 0 {
+        let mut left = CHILD_SLEEP_SECS;
+        while left > 0 {
+            // SAFETY: sleep takes a count of seconds and no pointer.
+            left = unsafe { libc::sleep(left) };
+        }
+        // SAFETY: _exit ends the forked child without running anything.
+        unsafe { libc::_exit(0) };
+    }
+    pid
+}
+
+/// [`hang`] in a forked child: the probe waits for a child that neither
+/// writes nor exits, so the hang outlives a kill of the probe alone
+/// (#241 review).
+fn hang_fork() -> ! {
+    let pid = sleeping_child();
+    let mut status = 0;
+    // SAFETY: status is valid storage; pid is this process's child.
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    fail(
+        3,
+        &format!("the hanging child ended: waitpid {rc}, status {status}"),
+    )
+}
+
+/// Exits at once and leaves a sleeping child that holds its pipes: a
+/// descendant that keeps them open after the probe ended (#241 QA).
+fn leave_child() {
+    sleeping_child();
 }
 
 /// Writes [`FLOOD_BYTES`] of `x` to stdout, then as many `y` to stderr.
