@@ -1768,6 +1768,102 @@ fn async_exit_is_green_alone_and_found_against_the_base() {
     }
 }
 
+/// Node's report drops describe titles (review of #17's part 1, Node
+/// 22.22.2): `it('handles input')` under the describe blocks `parser` and
+/// `writer` is one name twice. On base the second fails; on base plus fix
+/// it exits after an `await`, and only the first reports. `verdict::file`
+/// is green, and only a count of each name finds the vanished one. The
+/// reports are the review's, with the stack's path and the host name
+/// replaced.
+#[test]
+fn a_vanished_duplicate_name_is_found_by_count() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let out = |xml: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(xml.as_bytes().to_vec()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let a = path("t/a.test.js");
+    let base = judge(&config.tests, &a, out(BASE, 1)).expect("base judged");
+    assert!(!base.green, "{base:?}");
+    assert_eq!(base.runs[0].cases.len(), 2, "{base:?}");
+    let fix = judge(&config.tests, &a, out(FIX, 0)).expect("fix judged");
+    assert!(
+        fix.green,
+        "one report cannot see the vanished test: {fix:?}"
+    );
+    let missing = fix.not_passed_from(&base);
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].1.name, "handles input");
+    assert_eq!(
+        missing[0].1.outcome,
+        CaseOutcome::Failed,
+        "the second occurrence"
+    );
+    const BASE: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="parser" time="0.003123" disabled="0" errors="0" tests="1" failures="0" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.001291" classname="test"/>
+	</testsuite>
+	<testsuite name="writer" time="0.002507" disabled="0" errors="0" tests="1" failures="1" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.002209" classname="test" failure="Expected values to be strictly equal:1 !== 2">
+			<failure type="testCodeFailure" message="Expected values to be strictly equal:1 !== 2">
+Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+1 !== 2
+
+    at async Promise.all (index 0) {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  1 !== 2
+  
+      at TestContext.&lt;anonymous> (/workspace/t/a.test.js:4:81)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async Promise.all (index 0)
+      at async Suite.run (node:internal/test_runner/test:1442:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+			</failure>
+		</testcase>
+	</testsuite>
+	<!-- tests 2 -->
+	<!-- suites 2 -->
+	<!-- pass 1 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 348.594729 -->
+</testsuites>
+"##;
+    const FIX: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="parser" time="0.003131" disabled="0" errors="0" tests="1" failures="0" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.001250" classname="test"/>
+	</testsuite>
+	<!-- tests 1 -->
+	<!-- suites 1 -->
+	<!-- pass 1 -->
+	<!-- fail 0 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 398.231539 -->
+</testsuites>
+"##;
+}
+
 /// A file no suite takes, or one that starts with `-`, is `Selection`
 /// before anything runs: no command and no copy of the data.
 #[test]

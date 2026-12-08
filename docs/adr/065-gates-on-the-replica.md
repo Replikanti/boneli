@@ -110,8 +110,12 @@ checked against both diffs (decision 4).
   run as passed.** The reproduction and fix gates run the same file on
   base and on base plus fix. The run on base plus fix counts as passed
   only when it is green and reports as passed every case (suite, file,
-  name) the run on base of the same file reported:
-  `TestReport::not_passed_from(base)` must be empty. Otherwise the run
+  name) the run on base of the same file reported, as many times as the
+  base run reported it: `TestReport::not_passed_from(base)` must be
+  empty. Counts, not a set: Node's report drops describe titles, so
+  `it('handles input')` under two describe blocks is one name twice, and
+  a fix run that reports it once lost one (review of #17's part 1, Node
+  22.22.2, pinned in `a_vanished_duplicate_name_is_found_by_count`). Otherwise the run
   is inconclusive (`Selection`), never `Passed`: the gate fails closed.
   The comparison is a pure function of two `File` reports and sits on
   the port's `TestReport` (`boneli_app::replica`), so the gate crate needs

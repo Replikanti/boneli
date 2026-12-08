@@ -12,7 +12,7 @@
 //! `test` runs a selection and says whether it is green. Mapping a
 //! [`CaseOutcome`] to the domain's `TestStatus` is the verifier's (#17).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -169,8 +169,11 @@ impl TestReport {
         u64::try_from(n).unwrap_or(u64::MAX)
     }
 
-    /// The cases of `base` that this report does not hold as passed, by
-    /// suite, file and name, each once, in `base`'s order (ADR-065, D1).
+    /// The cases of `base` that this report does not hold as passed as
+    /// many times, by suite, file and name, in `base`'s order (ADR-065,
+    /// D1): one entry per occurrence this report lacks. A key `base`
+    /// reported `n` times (any outcome) and this report passed `k < n`
+    /// times gives its last `n - k` occurrences in `base`.
     ///
     /// A single `File` report cannot show a test that never reported: a
     /// file that calls `process.exit(0)` after an `await` in its second
@@ -178,25 +181,33 @@ impl TestReport {
     /// second, and exit 0, a green report. The gates compare the run on
     /// base plus fix with the run on base of the same file through this:
     /// a case the base run reported that the fix run does not report as
-    /// passed makes the fix run no pass.
+    /// passed as often makes the fix run no pass. Counts, not a set: Node's
+    /// report drops describe titles, so `it('x')` under two describe
+    /// blocks is one key twice, and the fix run may report only one.
     pub fn not_passed_from<'a>(&self, base: &'a TestReport) -> Vec<(&'a str, &'a TestCase)> {
-        let passed: BTreeSet<(&str, &str, &str)> = self
-            .runs
-            .iter()
-            .flat_map(|run| {
-                run.cases
-                    .iter()
-                    .filter(|c| c.outcome == CaseOutcome::Passed)
-                    .map(move |c| (run.suite.as_str(), c.file.as_str(), c.name.as_str()))
-            })
-            .collect();
-        let mut seen: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+        let mut passed: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+        for run in &self.runs {
+            for c in run
+                .cases
+                .iter()
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+            {
+                *passed
+                    .entry((run.suite.as_str(), c.file.as_str(), c.name.as_str()))
+                    .or_default() += 1;
+            }
+        }
         base.runs
             .iter()
             .flat_map(|run| run.cases.iter().map(move |c| (run.suite.as_str(), c)))
             .filter(|(suite, c)| {
-                let key = (*suite, c.file.as_str(), c.name.as_str());
-                seen.insert(key) && !passed.contains(&key)
+                match passed.get_mut(&(*suite, c.file.as_str(), c.name.as_str())) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        false
+                    }
+                    _ => true,
+                }
             })
             .collect()
     }
@@ -399,14 +410,29 @@ mod tests {
             ],
             false,
         );
+        // `repro` twice in base (one key under two describe blocks, as
+        // Node writes it): each occurrence the later run lacks is listed.
         let vanished = report("unit", vec![node("passes", CaseOutcome::Passed)], true);
         let got = vanished.not_passed_from(&base);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!((got[0].0, got[0].1.name.as_str()), ("unit", "repro"));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got.iter()
+                .all(|(s, c)| (*s, c.name.as_str()) == ("unit", "repro"))
+        );
+        let once = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert_eq!(once.not_passed_from(&base).len(), 1, "passed once of twice");
         let fixed = report(
             "unit",
             vec![
                 node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
                 node("repro", CaseOutcome::Passed),
             ],
             true,
@@ -419,7 +445,7 @@ mod tests {
                 vec![node("passes", CaseOutcome::Passed), node("repro", outcome)],
                 false,
             );
-            assert_eq!(other.not_passed_from(&base).len(), 1, "{outcome:?}");
+            assert_eq!(other.not_passed_from(&base).len(), 2, "{outcome:?}");
         }
         // The same names under another suite or file are other cases.
         let elsewhere = report(
@@ -430,7 +456,7 @@ mod tests {
             ],
             true,
         );
-        assert_eq!(elsewhere.not_passed_from(&base).len(), 2);
+        assert_eq!(elsewhere.not_passed_from(&base).len(), 3);
         let mut moved = fixed.clone();
         moved.runs[0].cases[1].file = String::from("t/a.test.js");
         assert_eq!(moved.not_passed_from(&base).len(), 1);
