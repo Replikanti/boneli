@@ -2690,16 +2690,16 @@
    "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
    "epic": null,
    "order": 105,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "c7a9e1ca",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 254,
+   "pr": 256,
    "note": "PR 1/3 merged (#254, ADR-070 proposed); PR 2 format+rule+placement next, then PR 3 Documenso",
-   "updated_at": "2026-12-08T20:36:44+00:00",
+   "updated_at": "2026-12-08T21:29:40+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T10:25:49+00:00",
-   "issue": 12,
-   "from": "pr-review",
-   "to": "done",
-   "by": "1e688737",
-   "note": null
-  },
   {
    "at": "2026-12-08T10:25:52+00:00",
    "issue": 20,
@@ -3208,6 +3200,14 @@
    "to": "implementing",
    "by": "c7a9e1ca",
    "note": "PR 1/3 merged (#254, ADR-070 proposed); PR 2 format+rule+placement next, then PR 3 Documenso"
+  },
+  {
+   "at": "2026-12-08T21:29:40+00:00",
+   "issue": 243,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "c7a9e1ca",
+   "note": null
   }
  ],
  "open": [
@@ -3237,7 +3237,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T21:24:32+00:00",
+ "updated_at": "2026-12-08T21:29:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
