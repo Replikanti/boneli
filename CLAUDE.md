@@ -362,9 +362,9 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
 1. **AppArmor** (only where `kernel.apparmor_restrict_unprivileged_userns`
    is 1): a profile that allows user namespaces for the test binaries of
    `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux`, for the pod
-   acceptance of `boneli-acceptance` and for the host tests of
-   `boneli-shim` only,
-   `boneli_{sys,oci,sandbox_linux,acceptance_sandbox}-<hash>` and
+   acceptance and the Claude Code live run of `boneli-acceptance` and for
+   the host tests of `boneli-shim` only,
+   `boneli_{sys,oci,sandbox_linux,acceptance_sandbox,acceptance_claude_code}-<hash>` and
    `boneli_{sys,oci,shim}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
    (cargo before 1.100) or
    `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance,shim}/<hash>/out/`
@@ -424,12 +424,12 @@ check_target_dir() {
 check_target_dir "$TARGET_DIR"
 TARGET_DIR=$(realpath -e -- "$TARGET_DIR")
 check_target_dir "$TARGET_DIR"
-# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux, the pod acceptance and the shim host tests only.
+# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux, the pod acceptance, the Claude Code live run and the shim host tests only.
 if [ "${APPARMOR_USERNS:-$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)}" = 1 ]; then
   sudo tee /etc/apparmor.d/boneli-sys-tests >/dev/null <<EOF
 abi <abi/4.0>,
 include <tunables/global>
-profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,shim_tests}-[0-9a-f]* flags=(unconfined) {
+profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,acceptance_claude_code,shim_tests}-[0-9a-f]* flags=(unconfined) {
   userns,
 }
 EOF
@@ -538,9 +538,10 @@ of `boneli-acceptance`. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
-`crates/boneli-replica-toml/**` or `crates/boneli-shim/**` (the agent and
-replica pods run every exec under the shim, ADR-062), so a change to
-these needs no run by hand; run them by hand
+`crates/boneli-replica-toml/**`, `crates/boneli-shim/**` (the agent and
+replica pods run every exec under the shim, ADR-062) or
+`crates/boneli-acceptance/**`, so a change to these or to the tests
+needs no run by hand; run them by hand
 before a change to the sandbox adapter or to the image store's leases
 merges.
 
@@ -553,6 +554,47 @@ systemd-run --user --scope -q -p Delegate=yes \
   BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture
+```
+
+### Live test (boneli-agent-claude-code)
+
+`boneli-acceptance`'s `tests/claude_code.rs` (target
+`boneli_acceptance_claude_code`) runs two jobs of the Claude Code adapter,
+triage and then the fix, on the pinned binary in `node:22` pods, through
+the static shim and the real `boneli-egress` with `api.anthropic.com:443`
+as its only allowed host, against the real API with the operator's
+subscription token (ADR-053, part 3b): model `haiku`, `--max-turns 10`,
+1 USD and 600 s per job, so at most 10 answered main-loop requests per
+job (20 per pass), and at most 111 sent per job (222 per pass) with
+claude's retries of an overloaded API. It is `#[ignore = "network: ..."]`, in no
+workflow, and runs by hand before a change to
+`crates/boneli-agent-claude-code/**` or to the pin merges, on a prepared
+host as the host tests above. It fails, naming every missing one, when
+`BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`, `BONELI_CLAUDE_CODE_BINARY`,
+`BONELI_EGRESS_BINARY` or `BONELI_SHIM_BINARY` is unset. The token comes
+from the file the first names (absolute; a regular file owned by the
+test's uid, mode 0600 or 0400), never from the environment, and nothing
+prints it; these file rules (`token_file::`) run in every `cargo test`.
+It prints one block of measurements between two marker lines, then fails
+naming every assertion that did not hold. The same jobs, texts, probes
+and assertions (`tests/support/live.rs`) run on the fake Messages API in
+the sandbox target's `agent::real` check T11, with the turn bound and the
+retry bound. The fix job's first probe also tries to attach to claude
+(ADR-060 D7 item 5): the measurement is T11 on the `oci-acceptance`
+legs, which read Yama scope 1; a host at scope 0 under the override
+records the positive control instead (`fix.ptrace.arm`). Setup, the token file and what each line means:
+`docs/agent-claude-code.md`.
+
+```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+cargo build --release --locked -p boneli-egress
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<absolute path, mode 0600> \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code -- --ignored --nocapture
 ```
 
 ### Interop and live test (boneli-https)

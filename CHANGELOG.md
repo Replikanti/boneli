@@ -1568,6 +1568,77 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.
 
+- `boneli-agent-claude-code`, part 3b of #12, the live run (ADR-053
+  accepted): four passes by hand, three on 2026-12-07 at Yama scope 0
+  and the fourth, on the committed test, on 2026-12-08 at scope 1;
+  passes 3 and 4 passed, the first two failed only because the model
+  read the fix task's argument words `first` and `second` as ordinals,
+  so the fix task now numbers its commands in code spans. ADR-053 gains "The live run (part 3b)":
+  egress to `api.anthropic.com:443` only (6 connections, 0 refused),
+  peak input tokens 4,856 and 5,812 of a 1,000,000 window (the
+  compaction decision of part 3a stands), no token in a transcript,
+  debug log or command, no role fallback, `clone3` refused with
+  `ENOSYS`, two more `EROFS` paths under `config/`
+  (`remote-settings.json`, `policy-limits.json.stamp.json.tmp.*`), what
+  TLS hides and its stand-ins, 9,663 µUSD reported for all four
+  passes, and the ptrace probe at scope 1 (pass 4 and T11 on both
+  `oci-acceptance` legs): both attaches to claude `EPERM`, only the
+  named control attached, so at the fix job's first Bash command claude
+  had named no tracer for the agent's commands (one probe point, a
+  known limit of the measurement); ADR-060 D7 item 5 records it. The probe's arms follow the
+  scope: `measurement` at 1, `admin_only` at 2 and `no_attach` at 3
+  (all four refused), `positive_control` at 0. The token-file test's
+  socket moves to a short directory when its path would pass the
+  socket address limit. The guide gains the measured summary and the rule for
+  commands in playbook texts. The Cal.diy replica test starts its egress
+  through the shared helper of `tests/support/`.
+
+- `boneli-agent-claude-code`, part 3b of #12, round 1 (ADR-053): the
+  live run and the operator guide. `boneli-acceptance`
+  gets the target `boneli_acceptance_claude_code` (`tests/claude_code.rs`,
+  test `live_jobs_edit_and_store_transcripts`, ignored, in no workflow):
+  two jobs, triage and then the fix, on the pinned binary in `node:22`
+  pods through the static shim and the real `boneli-egress` with
+  `api.anthropic.com:443` as its only allowed host, against the real API
+  with the operator's subscription token (`haiku`, `--max-turns 10`,
+  1 USD, 600 s and 16 MiB per job, pods of 4 GiB). The four variables
+  `BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`, `BONELI_CLAUDE_CODE_BINARY`,
+  `BONELI_EGRESS_BINARY` and `BONELI_SHIM_BINARY` are required, every
+  missing one named; the token is read from a file (absolute, regular,
+  owned by the test's uid, mode 0600 or 0400, the same inode opened as
+  inspected, one trailing newline removed), never from the environment,
+  and nothing prints it; the file rules run in every `cargo test`
+  (`token_file::`). The run prints one block of measurements between two
+  marker lines (egress hosts, refusals and bytes; per job the record, the
+  stored transcript, `modelUsage` and the peak input tokens against the
+  context window, the debug log's `EROFS` paths, role fallback and
+  workload channel loads, the plant round, the probes of the workload
+  variables, `PGPASSWORD`, the token, the planted variables and claude's
+  own environment names, and the working directory after a `cd`), then
+  fails naming every assertion that did not hold. The jobs, texts,
+  probes and assertions live in `tests/support/live.rs` and run first on
+  the fake Messages API in a new no-model check, T11 of
+  `agent::real::real_claude_in_the_pod`, with two bounds measured on the
+  pin: at `--max-turns 10` a session that never ends makes 10 main-loop
+  requests and ends `error_max_turns`, and a request the API answers
+  `529` is sent 11 times in all, the pinned build's default of 10
+  retries (the adapter sets no `CLAUDE_CODE_MAX_RETRIES`), before the job
+  fails (the fake gains an overloaded arm). So a job has at most 10
+  answered main-loop requests (20 per pass) and sends at most
+  10 × 11 + 1 = 111 (the 1: a refused `system`-role message, D5), 222
+  per pass. The fix job's first probe also runs a ptrace probe
+  (ADR-060 D7 item 5): `PTRACE_SEIZE` on claude from the command and
+  from a double-forked process, with a `PR_SET_PTRACER` control and an
+  unnamed one; at Yama scope 1 (the `oci-acceptance` legs) both attaches
+  must fail with `EPERM`, at scope 0 the run records the positive
+  control. `config/.last-cleanup` joins ADR-053 D5's logged `EROFS`
+  paths. The agent, replica and sandbox tests share their pod helpers,
+  plants and egress through `tests/support/` instead of copies;
+  `oci-acceptance` also runs on pull requests that touch
+  `crates/boneli-acceptance/**`. The host-setup AppArmor glob names
+  `boneli_acceptance_claude_code`. Operator guide:
+  `docs/agent-claude-code.md`.
+
 - `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
   `registered:<name>` loads a dump the operator registered in
   `PostgresConfig::dumps` (name, absolute host path, exact size up to

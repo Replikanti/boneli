@@ -9,7 +9,8 @@
 //! documented streaming events; a request that does not carry the test's
 //! system marker (a side request, such as a title) gets one short text
 //! turn. A scripted turn can be the API's refusal of a prompt over the
-//! window, which drives claude into compaction; a compaction's summary
+//! window, which drives claude into compaction, or the API being
+//! overloaded (`529`), which claude retries; a compaction's summary
 //! request, recognized by the build's own instruction, gets a summary.
 //! `POST /v1/messages/count_tokens` gets a count, every `CONNECT`
 //! `403`, everything else `404`. The strict arm answers a
@@ -44,6 +45,10 @@ pub enum Turn {
     /// tokens > <m> maximum`, read in the binary). Answered once; every
     /// main-loop request after it gets a `done` text turn.
     TooLong,
+    /// The API's `529` `overloaded_error`, at every main-loop request that
+    /// reaches it (no assistant turn follows, so a retry reaches it
+    /// again): what claude's own retries add to a job's requests (T11).
+    Overloaded,
 }
 
 /// A request the fake answered.
@@ -363,6 +368,7 @@ fn serve(stream: UnixStream, state: &Mutex<State>, script: &[Turn], marker: &str
             200 => "OK",
             400 => "Bad Request",
             403 => "Forbidden",
+            529 => "Overloaded",
             _ => "Not Found",
         };
         let is_connect = request.line.starts_with("CONNECT ");
@@ -490,6 +496,16 @@ fn answer(
                     false,
                 );
             }
+            Turn::Overloaded => {
+                return (
+                    529,
+                    "application/json",
+                    br#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                        .to_vec(),
+                    Some(assistants),
+                    false,
+                );
+            }
             other => other,
         };
         (Some(assistants), scripted)
@@ -541,7 +557,7 @@ fn usage(output: u64) -> Value {
 fn stop_reason(turn: &Turn) -> &'static str {
     match turn {
         Turn::Tool(..) => "tool_use",
-        Turn::Text(_) | Turn::TooLong => "end_turn",
+        Turn::Text(_) | Turn::TooLong | Turn::Overloaded => "end_turn",
     }
 }
 
@@ -558,7 +574,7 @@ fn block(id: &str, turn: &Turn) -> Value {
             ("type", "text".into()),
             ("text", text.as_str().into()),
         ]),
-        Turn::TooLong => unreachable!("a refusal has no block"),
+        Turn::TooLong | Turn::Overloaded => unreachable!("a refusal has no block"),
     }
 }
 
@@ -623,7 +639,7 @@ fn events(id: &str, model: &str, turn: &Turn) -> Vec<u8> {
                 ("text", text.as_str().into()),
             ]),
         ),
-        Turn::TooLong => unreachable!("a refusal has no events"),
+        Turn::TooLong | Turn::Overloaded => unreachable!("a refusal has no events"),
     };
     event(
         "content_block_start",
