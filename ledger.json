@@ -2215,16 +2215,16 @@
    "title": "Run log names the transcript evidence reference of every agent job",
    "epic": null,
    "order": 86,
-   "state": "pr-review",
-   "owner": "edd48312",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 252,
    "note": "PR #252 open",
-   "updated_at": "2026-12-08T17:40:53+00:00",
+   "updated_at": "2026-12-08T23:50:08+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2832,14 +2832,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T11:50:32+00:00",
-   "issue": 196,
-   "from": "ready",
-   "to": "claimed",
-   "by": "edd48312",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-08T12:06:19+00:00",
    "issue": 196,
    "from": "claimed",
@@ -3230,6 +3222,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #258 open"
+  },
+  {
+   "at": "2026-12-08T23:50:08+00:00",
+   "issue": 196,
+   "from": "pr-review",
+   "to": "done",
+   "by": "edd48312",
+   "note": null
   }
  ],
  "open": [
@@ -3247,7 +3247,6 @@
   32,
   33,
   69,
-  196,
   205,
   221,
   232,
@@ -3259,7 +3258,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-08T23:49:48+00:00",
+ "updated_at": "2026-12-08T23:50:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
