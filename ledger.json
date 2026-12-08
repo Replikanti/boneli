@@ -2265,16 +2265,16 @@
    "title": "boneli-sys, boneli-shim: host tests connect_unix_busy_is_none and signals_reach_the_program_as_on_a_host flake",
    "epic": null,
    "order": 88,
-   "state": "pr-review",
-   "owner": "50b257fa",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 226,
    "note": "PR #226 open",
-   "updated_at": "2026-12-07T21:01:01+00:00",
+   "updated_at": "2026-12-08T00:24:09+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -2613,14 +2613,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T03:07:02+00:00",
-   "issue": 49,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "8e6785b9",
-   "note": null
-  },
   {
    "at": "2026-12-04T03:11:42+00:00",
    "issue": 13,
@@ -3012,6 +3004,14 @@
    "to": "claimed",
    "by": "7b702468",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T00:24:09+00:00",
+   "issue": 199,
+   "from": "pr-review",
+   "to": "done",
+   "by": "50b257fa",
+   "note": null
   }
  ],
  "open": [
@@ -3032,7 +3032,6 @@
   69,
   196,
   198,
-  199,
   204,
   205,
   208,
@@ -3044,7 +3043,7 @@
   231
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:20:08+00:00",
+ "updated_at": "2026-12-08T00:24:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
