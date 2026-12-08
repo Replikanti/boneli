@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, demote};
 use crate::head::Framing;
 use crate::limits::Limits;
 use crate::wire::{HeadScan, READ_CHUNK, Wire};
@@ -199,6 +199,10 @@ impl<'a, S: Read> BodyReader<'a, S> {
 }
 
 impl<S: Read> Read for BodyReader<'_, S> {
+    /// The body's bytes. Every body read passes here, so its errors are
+    /// demoted: a body is read after its request was written, and none of
+    /// them may let a caller repeat that request, even one the stream
+    /// hands back from another (ADR-066, D1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -209,7 +213,7 @@ impl<S: Read> Read for BodyReader<'_, S> {
                 if !matches!(*self.state, BodyState::Failed(_)) {
                     *self.state = BodyState::Failed(e.status());
                 }
-                Err(e.into())
+                Err(demote(e.into()))
             }
         }
     }

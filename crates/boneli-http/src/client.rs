@@ -9,7 +9,7 @@
 use std::io::{self, Read, Write};
 
 use crate::body::{BodyReader, BodyState, BodyWriter};
-use crate::error::{EARLY_INPUT, Error, Result};
+use crate::error::{EARLY_INPUT, Error, Result, demote};
 use crate::head::{
     Framing, Headers, RequestHead, ResponseHead, Target, authority_host, encode_fields, host_field,
     parse_response, response_framing,
@@ -110,8 +110,14 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
     /// report input (`IdleCheck::is_idle`), and on a connection used before
     /// it must report that it is idle; otherwise nothing is written, the
     /// connection is no longer reusable, and the caller opens a new one.
-    /// Input or the end of the stream there is the one error that
-    /// [`Error::is_early_input`] names: the peer never saw the request.
+    /// Input or the end of the stream there is the error that
+    /// [`Error::is_early_input`] names: the peer never saw the request. An
+    /// I/O error of that check is returned as `Error::Io` with its kind and
+    /// a note in its text that the request was not written; when it is a
+    /// reset, [`Error::is_reset_before_request`] names it. A caller asks
+    /// [`Error::may_repeat_on_new_connection`] for either (ADR-066). No
+    /// error after the check has either mark, even one that the body
+    /// reader or the stream hands back.
     pub fn request(
         &mut self,
         head: &RequestHead,
@@ -181,13 +187,32 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
             }
             Err(e) => {
                 self.close = true;
-                return Err(e.into());
+                return Err(Error::before_request(e));
             }
         }
 
-        // From here on a failure leaves the stream in an unknown state.
+        // From here on a failure leaves the stream in an unknown state, and
+        // the peer may have seen the request: no error says otherwise, even
+        // one a body reader or the stream hands back (ADR-066, D1).
         self.close = true;
         self.used = true;
+        let response = self
+            .exchange(head, out, body)
+            .map_err(Error::after_request)?;
+        Ok(Response {
+            head: response,
+            body: BodyReader::new(&mut self.wire, &mut self.body, self.limits),
+        })
+    }
+
+    /// Writes the encoded head `out` and `body`, reads the final response
+    /// head and sets the body state from it.
+    fn exchange(
+        &mut self,
+        head: &RequestHead,
+        mut out: Vec<u8>,
+        body: RequestBody<'_>,
+    ) -> Result<ResponseHead> {
         let stream = &mut self.wire.stream;
         match body {
             RequestBody::None => stream.write_all(&out)?,
@@ -220,10 +245,7 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
         };
         self.close =
             response.headers.wants_close() || matches!(self.body, BodyState::UntilClose { .. });
-        Ok(Response {
-            head: response,
-            body: BodyReader::new(&mut self.wire, &mut self.body, self.limits),
-        })
+        Ok(response)
     }
 }
 
@@ -242,6 +264,8 @@ impl<'a, S: Read> Response<'a, S> {
 }
 
 impl<S: Read> Read for Response<'_, S> {
+    /// The body's bytes, through [`BodyReader`], which demotes its errors
+    /// (ADR-066, D1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.body.read(buf)
     }
@@ -302,10 +326,12 @@ pub fn connect_tunnel_with<S: Read + Write>(
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
     encode_fields(&mut request, fields)?;
     request.extend_from_slice(b"\r\n");
-    stream.write_all(&request)?;
-    stream.flush()?;
+    // No idle check runs here, so no error may let a caller repeat the
+    // CONNECT, even one the stream hands back (ADR-066, D1).
+    stream.write_all(&request).map_err(demote)?;
+    stream.flush().map_err(demote)?;
     let mut wire = Wire::new(stream, None);
-    let head = read_final_head(&mut wire, limits)?;
+    let head = read_final_head(&mut wire, limits).map_err(Error::after_request)?;
     if !(200..300).contains(&head.status) {
         return Err(Error::Status(head.status));
     }

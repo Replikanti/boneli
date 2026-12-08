@@ -217,7 +217,8 @@ decided before `send`, by ADR-039 D2.
   reset on a new connection was seen in the same runs (Context); whether
   it came before the request is not known. Covering it needs a way to
   tell that error from a later one, which would also make a log say which
-  it was, and is a decision of its own.
+  it was, and is a decision of its own. ADR-066 makes that decision: a
+  marked reset before the request is repeated under this rule.
 - A request refused this way costs one more dial, TLS handshake and
   (cached) revocation check, at most 26 dials per blob fetch, all under
   the fetch's one deadline.
