@@ -1163,23 +1163,40 @@ fn disk_sample(host: &Host, id: &SandboxId, sample: &str) {
     host.sh(id, &format!("perl - {sample} <<'EOF'\n{DISK_SAMPLE}\nEOF"));
 }
 
-/// The extents of the one file of the `big` and `random` samples in the
-/// layer directory `layer`, as `filefrag` counts them (FIEMAP), for the
-/// report; empty for the other samples, and a note where `filefrag` is
-/// not there.
+/// The extents of the sample's regular files in the layer directory
+/// `layer`, as `filefrag` counts them (FIEMAP, which merges physically
+/// contiguous extents), for the report; a note where `filefrag` is not
+/// there. Asked after the used bytes, so after a `sync -f`: no data is
+/// held as delayed allocation any more.
 fn extents(layer: &Path, sample: &str) -> String {
-    if sample != "big" && sample != "random" {
-        return String::new();
-    }
-    let file = layer.join(sample).join("f");
-    match std::process::Command::new("filefrag").arg(&file).output() {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let found = text.rsplit(": ").next().unwrap_or("").trim().to_string();
-            format!(", {found}")
+    let mut files = Vec::new();
+    let mut pending = vec![layer.join(sample)];
+    while let Some(at) = pending.pop() {
+        let meta = fs::symlink_metadata(&at).expect("lstat");
+        if meta.is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        } else if meta.is_file() {
+            files.push(at);
         }
-        _ => String::from(", extents not counted (no filefrag)"),
     }
+    let mut found = 0u64;
+    for batch in files.chunks(500) {
+        let Ok(out) = std::process::Command::new("filefrag").args(batch).output() else {
+            return String::from(", extents not counted (no filefrag)");
+        };
+        assert!(out.status.success(), "filefrag: {out:?}");
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let count = line.rsplit(": ").next().unwrap_or("");
+            found += count
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("a filefrag line: {line:?}"));
+        }
+    }
+    format!(", {found} extents in {} files", files.len())
 }
 
 /// The bytes of `st_blocks` of every node under `dir`, itself included.
@@ -1233,6 +1250,8 @@ fn seal_disk_budget_on_real_file_systems() {
         wanted.sort_unstable();
         assert_eq!(found, wanted, "the fixtures against {DISK_EXPECT_VAR}");
     }
+    // Every cell is printed before the coverage is asserted.
+    let mut short = Vec::new();
     for fixture in &fixtures {
         let name = &fixture.name;
         // (a) The sweep.
@@ -1266,10 +1285,11 @@ fn seal_disk_budget_on_real_file_systems() {
                 charge as f64 / used.max(1) as f64,
                 extents(&host.root.join("layers").join(number), sample)
             ));
-            assert!(
-                charge >= used,
-                "{name}: {sample}: charged {charge} B, the file system used {used} B"
-            );
+            if charge < used {
+                short.push(format!(
+                    "{name}: {sample}: charged {charge} B, the file system used {used} B"
+                ));
+            }
             if sample == "f1" {
                 f1_charge = charge;
             }
@@ -1318,4 +1338,5 @@ fn seal_disk_budget_on_real_file_systems() {
         "seal_disk_budget_on_real_file_systems: {} fixtures",
         fixtures.len()
     ));
+    assert!(short.is_empty(), "charges below the used bytes: {short:#?}");
 }

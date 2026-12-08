@@ -370,8 +370,9 @@ jobs:
             # the file systems ADR-057 measured, xfs with parent pointers
             # on and off; btrfs also with the widest data checksum
             # (sha256), and with it under compress-force, which splits a
-            # file into many extents.
-            disk-fixtures: ext4,xfs-parent,xfs,btrfs,btrfs-sha256,btrfs-force
+            # file into many extents; and btrfs-frag, a sha256 btrfs with no
+            # unallocated space left and its free space in 4 KiB holes.
+            disk-fixtures: ext4,xfs-parent,xfs,btrfs,btrfs-sha256,btrfs-force,btrfs-frag
             # The target the shim is built for natively (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
           - arch: arm64
@@ -382,7 +383,7 @@ jobs:
             # No xfs-parent: xfsprogs 6.6 of Ubuntu 24.04 predates parent
             # pointers (`-n parent=1`, xfsprogs 6.10); the x86_64 leg
             # measures them.
-            disk-fixtures: ext4,xfs,btrfs,btrfs-sha256,btrfs-force
+            disk-fixtures: ext4,xfs,btrfs,btrfs-sha256,btrfs-force,btrfs-frag
             musl: aarch64-unknown-linux-musl
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -508,8 +509,14 @@ jobs:
       # /mnt/boneli-disk/fixtures (name, mount, kind, btrfs fsid). ext4
       # without fast commits, or ADR-049's preflight refuses the root.
       # btrfs-sha256 has 32-byte data checksums, the widest `--csum`;
-      # btrfs-force has them too and is mounted compress-force=zstd. A
-      # listed fixture that cannot be made fails the step.
+      # btrfs-force has them too and is mounted compress-force=zstd.
+      # btrfs-frag is btrfs-sha256 on a 1,280 MiB image aged as a
+      # long-lived host is: filled with 4 KiB files until ENOSPC, so no
+      # unallocated space is left, then every other file deleted, so its
+      # free space is 4 KiB holes and a file written there is split into
+      # 4 KiB extents. 1,280 MiB, not 1 GiB: mkfs.btrfs makes a volume of
+      # 1 GiB or less with mixed block groups. A listed fixture that
+      # cannot be made fails the step.
       - name: Disk fixtures
         env:
           DISK_FIXTURES: ${{ matrix.disk-fixtures }}
@@ -550,6 +557,7 @@ jobs:
               btrfs) kind=btrfs; sudo mkfs.btrfs -q "$img" ;;
               btrfs-sha256) kind=btrfs; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
               btrfs-force) kind=btrfs; opts=loop,compress-force=zstd; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
+              btrfs-frag) kind=btrfs; truncate -s 1280M "$img"; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
               *) echo "unknown disk fixture $name"; exit 1 ;;
             esac
             mnt="$base/$name"
@@ -561,6 +569,36 @@ jobs:
               fsid=$(sudo blkid -s UUID -o value "$(findmnt -no SOURCE "$mnt")")
               test -r "/sys/fs/btrfs/$fsid/allocation/data/disk_used"
               echo "$name: checksum $(cat "/sys/fs/btrfs/$fsid/checksum")"
+            fi
+            if [ "$name" = btrfs-frag ]; then
+              sudo perl - "$mnt/fill" <<'PERL'
+          use Errno qw(ENOSPC);
+          my $d = shift;
+          my $block = "f" x 4096;
+          my $n = 0;
+          mkdir($d) or die "$d: $!";
+          FILL: for (my $s = 0; ; $s++) {
+            mkdir("$d/$s") or ($! == ENOSPC ? last FILL : die "$d/$s: $!");
+            for my $i (0 .. 999) {
+              my $p = "$d/$s/$i";
+              open(my $f, ">", $p) or ($! == ENOSPC ? last FILL : die "$p: $!");
+              my $w = syswrite($f, $block);
+              my $err = defined($w) && $w == 4096 ? 0 : ($! + 0 || -1);
+              close($f) or $err ||= $! + 0;
+              if ($err) {
+                unlink($p);
+                $err == ENOSPC ? last FILL : die "$p: errno $err";
+              }
+              $n++;
+            }
+          }
+          print "btrfs-frag: filled with $n files of 4096 bytes\n";
+          PERL
+              sudo sync -f "$mnt"
+              sudo find "$mnt/fill" -type f -name '*[13579]' -delete
+              sudo sync -f "$mnt"
+              sudo sync -f "$mnt"
+              sudo btrfs filesystem usage -b "$mnt"
             fi
             if [ "$kind" = xfs ]; then
               xfs_info "$mnt" | grep -o 'parent=[01]' || true
