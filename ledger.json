@@ -2592,7 +2592,7 @@
    "title": "boneli-sys: host test notify::notification_cost exceeds its 30 s probe bound under load",
    "epic": null,
    "order": 101,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "7b702468",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2601,7 +2601,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T00:19:02+00:00",
+   "updated_at": "2026-12-08T00:54:03+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2613,14 +2613,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T08:59:55+00:00",
-   "issue": 12,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "1e688737",
-   "note": "part 3a merged (PR #214, 1f5507e); part 3b (live run, guide, ADR accepted) in progress, carries the closing reference"
-  },
   {
    "at": "2026-12-04T09:04:11+00:00",
    "issue": 220,
@@ -3012,6 +3004,14 @@
    "to": "implementing",
    "by": "4a0c274a",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:54:03+00:00",
+   "issue": 231,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "7b702468",
+   "note": null
   }
  ],
  "open": [
@@ -3043,7 +3043,7 @@
   231
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:53:35+00:00",
+ "updated_at": "2026-12-08T00:54:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
