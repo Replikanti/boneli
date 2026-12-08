@@ -1714,6 +1714,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   benchmark that failed 2 of 3 full arm64 runs). A suite with exclusions
   is run once more without them in every run, as their evidence.
   ADR-057 and ADR-058 are accepted.
+- `boneli-sys` (part 1 of #216, ADR-062 proposed): what the shim needs to
+  relay a program's output through sockets it owns. `Program::with_output`
+  gives the program two descriptors as its 1 and 2. `Init::spawn` places
+  them before `execve`: it clears `FD_CLOEXEC` on one already on its
+  number, and first moves the spawn's report pipe and a stderr on 1 above
+  2. It closes this process's copies on every path, and refuses a second
+  spawn of the same program with `Error::OutputSpent`.
+  `set_not_dumpable` (`prctl(PR_SET_DUMPABLE, 0)`) makes the caller's
+  descriptors, `environ` and `maps` unreachable through `/proc` for
+  processes of its uid without capabilities (measured in a sandbox).
+  `inline_out_of_band` (`SO_OOBINLINE`: an out-of-band byte is read
+  and counted like any other, for the stderr end) and
+  `pass_credentials` (`SO_OOBINLINE` plus `SO_PASSCRED`, for the stdout
+  end) and `receive` (one
+  non-blocking `recvmsg` that returns the writer's pid with each read)
+  name the writer of every read on a Unix stream socket; descriptors sent
+  along are closed or dropped, never kept. `queued` (`FIONREAD`) counts
+  the bytes waiting. `Init::peek` names an ended child without reaping it
+  (`WNOWAIT`), and `Init::reap_pid` reaps that one. Nothing uses them
+  yet; part 2 adds the shim's `--relay-output`.
 
 ### Changed
 
@@ -2120,6 +2140,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
+  `init::tests::connect_unix_busy_is_none` no longer meets a dropped
+  listener that still listens. Another test's child, between its fork and
+  its `execve`, held a copy of the test binary's descriptor table and so
+  kept the socket alive, and the connect got the busy answer. The test
+  now runs on a thread with a private descriptor table that holds only
+  stdio, and asserts that the shared table has no copy of the listener.
+  `init::tests::poll_reports_readiness` had the same cause: a copied
+  write end kept its pipe from hanging up. It runs on such a thread too.
+  `pod::signals_reach_the_program_as_on_a_host` no longer samples PID 1
+  before the shim has reached its loop, where it reads `R (running)`.
+  The script waits until PID 1 sleeps before it sends `SIGKILL` and
+  `SIGSTOP` and takes its one sample, and a positive control asserts
+  that the reader shows a stopped process as `T (stopped)`. Both waits
+  end at one deadline 60 s after the script starts, half the exec's
+  120 s wall limit, so a shim that never sleeps fails as `idle-timeout`
+  also under load. Test-only: `connect_unix` and the shim are unchanged.
 - `boneli-oci` (#220, ADR-061, amends ADR-009 D11): a registry request
   whose new connection shows input or its end before the request is made
   once more on another new connection instead of failing the pull with
