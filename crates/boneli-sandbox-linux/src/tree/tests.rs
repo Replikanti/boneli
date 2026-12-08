@@ -1952,6 +1952,7 @@ fn disk_charge_counts_every_node_once() {
     fs::hard_link(s.path("a/c/hard1"), s.path("a/c/hard2")).expect("hardlink");
     s.write("a/c/z/last", b"z");
     let target = layer("layer-disk-once");
+    take_charged();
     let charge = copy_tree(
         s.fd().as_fd(),
         &[rel("a/b"), rel("a/c")],
@@ -1959,19 +1960,26 @@ fn disk_charge_counts_every_node_once() {
         &caps(),
     )
     .expect("seal");
+    // Every node's blocks were charged once, by name: on btrfs, where a
+    // directory shows no blocks, the sums alone cannot tell.
+    let mut charged = take_charged();
+    charged.sort();
     // 16 nodes: the target, a, a/b, a/b/sub, a/b/sub/deep, a/c, a/c/z and
     // nine entries.
-    let mut nodes = 0;
+    let mut nodes = Vec::new();
     let mut pending = vec![target.0.clone()];
     while let Some(at) = pending.pop() {
-        nodes += 1;
+        let rel = at.strip_prefix(&target.0).expect("beneath the target");
+        nodes.push(rel.as_os_str().as_bytes().to_vec());
         if fs::symlink_metadata(&at).expect("lstat").is_dir() {
             for entry in fs::read_dir(&at).expect("list") {
                 pending.push(entry.expect("an entry").path());
             }
         }
     }
-    assert_eq!(nodes, 16);
+    nodes.sort();
+    assert_eq!(nodes.len(), 16);
+    assert_eq!(charged, nodes, "each node charged once");
     assert_eq!(charge, recomputed(&target.0));
 }
 

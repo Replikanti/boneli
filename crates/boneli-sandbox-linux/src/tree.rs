@@ -848,7 +848,9 @@ impl CopyInto<'_> {
         }
         self.meter
             .blocks(meta.blocks())
-            .map_err(|p| TreeError::at(rel, p))
+            .map_err(|p| TreeError::at(rel, p))?;
+        charge_counted(rel);
+        Ok(())
     }
 
     /// Charges the open directories that `path` does not lie beneath: no
@@ -1422,6 +1424,28 @@ fn take_sort_work() -> (u64, u64) {
 
 #[cfg(not(test))]
 fn sort_counted(_: u64, _: u64) {}
+
+#[cfg(test)]
+thread_local! {
+    /// The nodes whose blocks a seal charged on this thread, in order, for
+    /// `disk_charge_counts_every_node_once`.
+    static CHARGED: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records that the blocks of the node at `rel` were charged (tests only).
+#[cfg(test)]
+fn charge_counted(rel: &[u8]) {
+    CHARGED.with(|c| c.borrow_mut().push(rel.to_vec()));
+}
+
+/// Takes what [`charge_counted`] recorded on this thread.
+#[cfg(test)]
+fn take_charged() -> Vec<Vec<u8>> {
+    CHARGED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+#[cfg(not(test))]
+fn charge_counted(_: &[u8]) {}
 
 /// Appends `/name` to `path`, or `name` to an empty one.
 fn push_name(path: &mut Vec<u8>, name: &[u8]) {
