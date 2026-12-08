@@ -193,7 +193,10 @@ that CI's `sandbox` legs make as root on the throwaway runner:
 directory for adapter roots. On each it seals 2,000-node samples, each
 as its own layer kept to the end (so xfs inode chunks are not reused):
 1-byte, 2,048-, 4,095- and 4,097-byte files with 255-byte names; symlinks
-with 60- and 3,000-byte targets and 255-byte names; 200 chains of 14
+with 60- and 1,000-byte targets and 255-byte names (xfs refuses a target
+longer than 1,024 bytes with ENAMETOOLONG, so a seal of such a symlink
+fails on xfs whatever the budget; the first run with 3,000 bytes did);
+200 chains of 14
 directories with 248-byte names down to a 1-byte file; 2,000 60-byte
 files with 5-byte names; and one 64 MiB file. For each it reads the used
 bytes before and after, after `sync -f` (`statfs` on ext4 and xfs; on

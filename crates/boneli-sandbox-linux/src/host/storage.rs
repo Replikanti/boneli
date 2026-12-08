@@ -1100,7 +1100,9 @@ impl DiskFixture {
 
 /// Builds a disk sample in the pod's workspace, in a directory of its own
 /// name: `f<size>`, 2,000 files of `size` bytes, and `l<length>`, 2,000
-/// symlinks with targets of `length` bytes, each with a 255-byte name;
+/// symlinks with targets of `length` bytes, each with a 255-byte name (xfs
+/// refuses a target longer than 1,024 bytes with ENAMETOOLONG, so the long
+/// ones have 1,000);
 /// `chains`, 200 chains of 14 directories with 248-byte names down to a
 /// 1-byte file; `short`, 2,000 files of 60 bytes with 5-byte names; `big`,
 /// one file of 64 MiB.
@@ -1132,7 +1134,7 @@ const DISK_SAMPLES: [(&str, u64); 9] = [
     ("f4095", 2_001),
     ("f4097", 2_001),
     ("l60", 2_001),
-    ("l3000", 2_001),
+    ("l1000", 2_001),
     ("chains", 3_001),
     ("short", 2_001),
     ("big", 2),
