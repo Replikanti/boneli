@@ -62,11 +62,11 @@
    "title": "boneli-gw: LLM gateway with budget, transcripts and secret redaction",
    "epic": null,
    "order": 31,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-08T10:25:52+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-08T10:25:52+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -287,11 +287,11 @@
    "title": "boneli-agent-claude-code: headless Claude Code in the sandbox through the egress proxy",
    "epic": 23,
    "order": 13,
-   "state": "pr-review",
-   "owner": "1e688737",
+   "state": "done",
+   "owner": null,
    "pr": 229,
    "note": "part 3a merged (PR #214, 1f5507e); part 3b (live run, guide, ADR accepted) in progress, carries the closing reference",
-   "updated_at": "2026-12-07T23:30:39+00:00",
+   "updated_at": "2026-12-08T10:25:49+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -308,10 +308,10 @@
     "agent"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -665,11 +665,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:37:39+00:00",
+   "updated_at": "2026-12-08T10:25:52+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2215,7 +2215,7 @@
    "title": "Run log names the transcript evidence reference of every agent job",
    "epic": null,
    "order": 86,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2224,7 +2224,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T03:13:17+00:00",
+   "updated_at": "2026-12-08T10:25:52+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2714,46 +2714,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-07T23:14:26+00:00",
-   "issue": 228,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "292b0de9",
-   "note": null
-  },
-  {
-   "at": "2026-12-07T23:30:39+00:00",
-   "issue": 12,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "1e688737",
-   "note": null
-  },
-  {
-   "at": "2026-12-07T23:31:19+00:00",
-   "issue": 216,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "6ed11ffc",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:17:40+00:00",
-   "issue": 228,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "292b0de9",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:19:02+00:00",
-   "issue": 231,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
    "at": "2026-12-08T00:19:02+00:00",
    "issue": 17,
    "from": "ready",
@@ -3112,11 +3072,50 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #246 open"
+  },
+  {
+   "at": "2026-12-08T10:25:49+00:00",
+   "issue": 12,
+   "from": "pr-review",
+   "to": "done",
+   "by": "1e688737",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T10:25:52+00:00",
+   "issue": 20,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T10:25:52+00:00",
+   "issue": 14,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T10:25:52+00:00",
+   "issue": 32,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T10:25:52+00:00",
+   "issue": 196,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
   11,
-  12,
   14,
   15,
   16,
@@ -3144,7 +3143,7 @@
   243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T10:23:23+00:00",
+ "updated_at": "2026-12-08T10:25:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
