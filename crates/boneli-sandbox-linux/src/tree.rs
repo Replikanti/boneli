@@ -152,11 +152,25 @@ pub const DATA_CHECKSUM_DIVISOR: u64 = 32;
 /// block, which [`DATA_CHECKSUM_DIVISOR`]'s share does not cover.
 pub const EXTENT_CHARGE: u64 = 512;
 
-/// A file whose blocks take at most this many bytes has at most one
-/// extent on a file system of 4 KiB blocks or larger, so the seal does
-/// not ask for its extents (ADR-064, D1): the write-back the question
-/// waits for costs time, and the fixed charge covers one extent's items.
+/// The smallest extent on a file system of 4 KiB blocks or larger: an
+/// extent maps at least one block, so a file whose blocks take `b` bytes
+/// has at most `b` / this many extents, rounded up ([`most_extents`]), and
+/// one of at most this many bytes has at most one, whose items the fixed
+/// charge covers (ADR-064, D1).
 pub const ONE_EXTENT_BYTES: u64 = 4_096;
+
+/// A file whose blocks take more than this many bytes has its extents
+/// counted with FIEMAP, which waits for the file's write-back; one whose
+/// blocks take at most this many is charged [`most_extents`] of them
+/// unasked, which can only over-count (ADR-064, D1).
+pub const FIEMAP_ABOVE_BYTES: u64 = 262_144;
+
+/// The most extents a file whose blocks take `bytes` bytes can have on a
+/// file system of 4 KiB blocks or larger: one per [`ONE_EXTENT_BYTES`],
+/// rounded up (ADR-064, D1).
+pub fn most_extents(bytes: u64) -> u64 {
+    bytes.div_ceil(ONE_EXTENT_BYTES)
+}
 
 /// The charge of `bytes` bytes of a node's blocks: those bytes and
 /// 1/[`DATA_CHECKSUM_DIVISOR`] of them, rounded up (ADR-064, D1); `None`
@@ -613,14 +627,17 @@ pub(crate) fn export_measured(
 ///
 /// Once `stop` is set (the pod is being destroyed) the copy fails with
 /// [`Problem::Stopped`] at its next look (ADR-057): before every name the
-/// walk opens or lists and before every [`COPY_CHUNK`] of a file.
+/// walk opens or lists, before every [`COPY_CHUNK`] of a file and before
+/// the extent count of a file over [`FIEMAP_ABOVE_BYTES`] (ADR-064).
 ///
 /// Every node the copy creates, `target` included, is charged against
 /// `budget` (ADR-064): [`NODE_METADATA_CHARGE`] before it is created and
 /// the [`data_charge`] of its `st_blocks` once it is complete, a file or a
 /// symlink when it is written and closed, a directory when no later entry
 /// lies beneath it; a file of more than [`ONE_EXTENT_BYTES`] also
-/// [`EXTENT_CHARGE`] for each extent past its first. A node whose fixed charge does not fit is not
+/// [`EXTENT_CHARGE`] for each extent past its first, the [`most_extents`]
+/// of its blocks up to [`FIEMAP_ABOVE_BYTES`] and the extents FIEMAP
+/// counts above. A node whose fixed charge does not fit is not
 /// created, a file's data is copied only up to the room left, and the
 /// copy fails with [`Problem::DiskBudget`] at the first charge past the
 /// budget. Returns the layer's charge.
@@ -884,10 +901,11 @@ impl CopyInto<'_> {
     }
 
     /// Charges the complete, closed file at `rel` below `target`: its
-    /// blocks and, when they take more than [`ONE_EXTENT_BYTES`], its
-    /// extents past the first, which FIEMAP counts after writing the file
-    /// back (ADR-064, D1). A file system without FIEMAP is charged no
-    /// extents.
+    /// blocks and its extents past the first (ADR-064, D1). Up to
+    /// [`FIEMAP_ABOVE_BYTES`] of blocks, the [`most_extents`] they can
+    /// form, unasked: no write-back to wait for. Above, the extents FIEMAP
+    /// counts after writing the file back, once the stop flag is still
+    /// clear; a file system without FIEMAP is charged no extents there.
     fn charge_file(&mut self, rel: &[u8]) -> Result<(), TreeError> {
         let opened = open_beneath(self.dir.as_fd(), rel, Open::Read).map_err(|e| {
             TreeError::at(
@@ -908,7 +926,18 @@ impl CopyInto<'_> {
         self.meter
             .blocks(meta.blocks())
             .map_err(|p| TreeError::at(rel, p))?;
-        if meta.blocks().saturating_mul(512) > ONE_EXTENT_BYTES {
+        let bytes = meta.blocks().saturating_mul(512);
+        if bytes <= FIEMAP_ABOVE_BYTES {
+            // At most one extent per block: 0 charged up to one block.
+            self.meter
+                .extents(most_extents(bytes))
+                .map_err(|p| TreeError::at(rel, p))?;
+        } else {
+            // The write-back FIEMAP waits for is the one wait of a seal
+            // with no look at the flag inside it (ADR-057, D4).
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(TreeError::at(rel, Problem::Stopped));
+            }
             let extents = boneli_sys::fs::extent_count(file.as_fd()).map_err(|e| {
                 TreeError::at(
                     rel,

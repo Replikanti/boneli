@@ -40,7 +40,9 @@ use boneli_oci::OciImageStore;
 use boneli_replica_toml::config::{Argv, Suite};
 use boneli_replica_toml::verdict::file_test;
 use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, load};
-use boneli_sandbox_linux::tree::{MAX_SEAL_NODES, SEAL_METADATA_BUDGET};
+use boneli_sandbox_linux::tree::{
+    FIEMAP_ABOVE_BYTES, MAX_SEAL_NODES, ONE_EXTENT_BYTES, SEAL_METADATA_BUDGET, most_extents,
+};
 use boneli_sandbox_linux::{DEFAULT_LAYER_DISK_BUDGET, LinuxSandbox};
 
 use super::{
@@ -611,6 +613,64 @@ struct Sealed {
     found: Vec<PathBuf>,
 }
 
+/// The regular files of the sealed layers under `layers` by the bytes of
+/// their blocks, as the seal's extent charge tells them apart (ADR-064,
+/// D1): of one block; up to [`FIEMAP_ABOVE_BYTES`], charged the most
+/// extents their blocks can form, which is printed with what FIEMAP counts
+/// for them now that the layer is on disk; above it, counted with FIEMAP.
+/// Within those, files are also printed up to 16 KiB, 64 KiB and 1 MiB.
+fn extent_classes(layers: &Path) {
+    let edges = [
+        ONE_EXTENT_BYTES,
+        16_384,
+        65_536,
+        FIEMAP_ABOVE_BYTES,
+        1 << 20,
+        u64::MAX,
+    ];
+    let mut classes = [(0_u64, 0_u64); 6];
+    let (mut unasked, mut counted, mut asked) = (0_u64, 0_u64, 0_u64);
+    let mut pending: Vec<PathBuf> = vec![layers.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("a sealed directory") {
+            let path = entry.expect("an entry").path();
+            let meta = fs::symlink_metadata(&path).expect("lstat");
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let b = meta.blocks() * 512;
+            let class = edges
+                .iter()
+                .position(|e| b <= *e)
+                .unwrap_or(edges.len() - 1);
+            classes[class].0 += 1;
+            classes[class].1 += b;
+            if b <= ONE_EXTENT_BYTES {
+                continue;
+            }
+            let file = fs::File::open(&path).expect("open a sealed file");
+            let extents = boneli_sys::fs::extent_count(std::os::fd::AsFd::as_fd(&file))
+                .expect("fiemap")
+                .unwrap_or(1);
+            if b <= FIEMAP_ABOVE_BYTES {
+                unasked += (most_extents(b) - 1) * 512;
+                counted += extents.saturating_sub(1) * 512;
+            } else {
+                asked += extents.saturating_sub(1) * 512;
+            }
+        }
+    }
+    println!(
+        "replica acceptance: sealed files by bytes of blocks, (count, bytes) up to \
+         {edges:?}: {classes:?}; extent charge up to {FIEMAP_ABOVE_BYTES} B: {unasked} B \
+         unasked, {counted} B by FIEMAP; above: {asked} B (ADR-064)"
+    );
+}
+
 /// The nodes and bytes of the sealed layers under `layers`, counted as
 /// the seal's walk counts them (ADR-057, D1; ADR-042, D5), and the
 /// files named `forbidden`.
@@ -932,6 +992,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
          {DEFAULT_LAYER_DISK_BUDGET} B (ADR-064)"
     );
     assert!(!charges.is_empty() && charges.iter().all(|c| *c <= DEFAULT_LAYER_DISK_BUDGET));
+    extent_classes(&scratch.path("sandbox/layers"));
     if let Some(name) = checks.not_sealed {
         println!(
             "replica acceptance: sealed files named {name}: {:?}",

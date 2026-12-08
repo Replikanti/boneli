@@ -413,7 +413,10 @@ impl Sandbox for LinuxSandbox {
             self.faults.copied(&copied);
             Ok(copied?)
         });
-        // After the thaw: the pod waits for no disk.
+        // After the thaw, the rest of the layer reaches the disk: the pod
+        // waited only for the write-back of each file whose blocks take
+        // more than `tree::FIEMAP_ABOVE_BYTES`, which its extent count
+        // needs (ADR-064, D1).
         let sealed = sealed.and_then(|charge| durable(&dir).map(|()| charge));
         match sealed {
             Ok(charge) => {

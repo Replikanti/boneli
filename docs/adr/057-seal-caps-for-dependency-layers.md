@@ -185,6 +185,9 @@ run deadline, or drops the adapter, would wait with it.
   look splits the read or the sort; the per-name opens between them are
   looked at, so a flag lands in one of the two, and the wait is the
   longer one, not their sum. The sort is the longer one for long names.
+  ADR-064 D1 adds one item: the write-back of one file whose blocks take
+  more than 256 KiB, which its extent count waits for after the file's
+  last chunk; the flag is looked at before it, not during it.
 - The sort compares two names' common length as one slice, a `memcmp`,
   and then at most three bytes one at a time (`Child::tree_order`). It
   first compared the keys byte by byte through a chained iterator, and
