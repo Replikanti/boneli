@@ -165,8 +165,11 @@ impl Error {
 }
 
 /// `e` without a mark that [`Error::may_repeat_on_new_connection`] reads,
-/// in its own payload or in an `Error` it carries; any other `io::Error`
-/// is returned as it is. See [`Error::after_request`].
+/// in its own payload or in an `Error` it carries, at any depth: every
+/// `Error::Io` it carries is demoted too, whether or not that level reads
+/// as repeatable, because each `Error` to `io::Error` and back peels one
+/// layer and would bring a deeper mark up (review of #224). Any other
+/// `io::Error` is returned as it is. See [`Error::after_request`].
 pub(crate) fn demote(e: io::Error) -> io::Error {
     let kind = e.kind();
     let Some(inner) = e.get_ref() else {
@@ -177,7 +180,7 @@ pub(crate) fn demote(e: io::Error) -> io::Error {
     }
     if !inner
         .downcast_ref::<Error>()
-        .is_some_and(Error::may_repeat_on_new_connection)
+        .is_some_and(|ours| matches!(ours, Error::Io(_)) || ours.may_repeat_on_new_connection())
     {
         return e;
     }

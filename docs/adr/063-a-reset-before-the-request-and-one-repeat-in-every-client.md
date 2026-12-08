@@ -83,11 +83,15 @@ after it began to write this one, and `?` would return it unchanged
 (found at review). So every error after the idle check is demoted: from
 the point the connection is marked used, every error of
 `Connection::request` (the write of the head and body, the read of the
-final response head), every error of the response body's reads, and
-every error of a CONNECT (which has no idle check) loses both marks. A
-marked I/O error keeps its kind and text without the private payload;
+final response head), every error of a body read (in `BodyReader::read`,
+which `Response::read` and `Response::body` both go through), and every
+error of a CONNECT (which has no idle check) loses both marks. A marked
+I/O error keeps its kind and text without the private payload;
 `Malformed(EARLY_INPUT)` becomes another `Malformed` detail. An `Error`
-carried inside an `io::Error` is demoted the same way. This covers the
+carried inside an `io::Error` is demoted the same way, at any depth:
+every `Error::Io` layer is demoted whether or not it reads as repeatable
+itself, because each `Error` to `io::Error` and back peels one layer and
+would bring a deeper mark up. This covers the
 early input of ADR-061 too, which had the same gap.
 
 ### D2. `boneli-oci`
@@ -257,7 +261,10 @@ stream or caller outside it can build one, whatever text its error has.
   reset, early input and a marked reset wrapped once more, handed back
   through a body reader after the head was written, through the read of
   the response head, the response body and a CONNECT: neither predicate,
-  also after a round trip) and `other_errors_are_not_early_input`,
+  also after each of 4 round trips; the marks also three `Error::Io`
+  layers deep), `deeply_carried_marks_are_demoted` (a mark three layers
+  deep through a body reader), `body_reader_errors_are_demoted` (a read
+  through `Response::body`) and `other_errors_are_not_early_input`,
   extended to the new predicates.
 - `crates/boneli-oci/src/registry.rs`: `retry_rule`, where a marked reset
   is allowed under the same conditions as early input and a plain reset

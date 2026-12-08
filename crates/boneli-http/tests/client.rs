@@ -919,11 +919,23 @@ fn carried_reset() -> io::Error {
     io::Error::from(err)
 }
 
+/// `e` three `Error::Io` layers deep, each in an `io::Error`, as callers
+/// that wrap errors by hand could pass it on.
+fn nested3(e: Error) -> io::Error {
+    io::Error::other(Error::Io(io::Error::other(Error::Io(io::Error::other(e)))))
+}
+
 /// Errors that let a caller repeat a request, carried as `io::Error`s the
 /// way a body reader or a stream could hand them back: the marked reset,
-/// the early input, and the marked reset wrapped once more by hand.
+/// the early input, the marked reset wrapped once more by hand, and both
+/// marks three layers deep.
 fn carried() -> Vec<(&'static str, io::Error)> {
     vec![
+        ("reset, 3 layers", nested3(Error::Io(carried_reset()))),
+        (
+            "early input, 3 layers",
+            nested3(Error::Malformed(EARLY_INPUT)),
+        ),
         ("marked reset", carried_reset()),
         (
             "early input",
@@ -942,6 +954,18 @@ fn assert_not_repeatable(err: &Error, what: &str) {
     assert!(!err.is_early_input(), "{what}: {err:?}");
     assert!(!err.is_reset_before_request(), "{what}: {err:?}");
     assert!(!err.may_repeat_on_new_connection(), "{what}: {err:?}");
+}
+
+/// Asserts that `err`, which came after the request was written, is not
+/// one a caller may repeat, also after each of 4 round trips through
+/// `io::Error`, each of which peels one layer a caller wrapped; returns it
+/// after the last.
+fn assert_never_repeatable(mut err: Error, what: &str) -> Error {
+    for trip in 0..=4 {
+        assert_not_repeatable(&err, &format!("{what}, {trip} round trips"));
+        err = Error::from(io::Error::from(err));
+    }
+    err
 }
 
 /// A body reader that fails with the error it was given.
@@ -1031,9 +1055,7 @@ fn carried_marks_are_demoted_after_the_write() {
             sent.starts_with("PUT /upload HTTP/1.1\r\n"),
             "{what}: {sent:?}"
         );
-        assert_not_repeatable(&err, what);
-        let back = Error::from(io::Error::from(Error::from(io::Error::from(err))));
-        assert_not_repeatable(&back, &format!("{what}, round trip"));
+        let back = assert_never_repeatable(err, what);
         if what == "marked reset" {
             let Error::Io(inner) = &back else {
                 panic!("{what}: {back:?}");
@@ -1052,7 +1074,7 @@ fn carried_marks_are_demoted_after_the_write() {
             Connection::new(Carrier::new(b"", err), "example.test", wide()).expect("connection");
         let err = fetch(&mut conn, &get("/")).expect_err("the read fails");
         assert!(!conn.get_ref().written.is_empty(), "{what}");
-        assert_not_repeatable(&err, &format!("{what}, response head"));
+        assert_never_repeatable(err, &format!("{what}, response head"));
     }
 
     // Through the read of the response body.
@@ -1061,7 +1083,23 @@ fn carried_marks_are_demoted_after_the_write() {
         let mut conn =
             Connection::new(Carrier::new(answer, err), "example.test", wide()).expect("connection");
         let err = fetch(&mut conn, &get("/")).expect_err("the body read fails");
-        assert_not_repeatable(&err, &format!("{what}, response body"));
+        assert_never_repeatable(err, &format!("{what}, response body"));
+    }
+
+    // Through the body's own reader, `Response::body`.
+    for (what, err) in carried() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let mut conn =
+            Connection::new(Carrier::new(answer, err), "example.test", wide()).expect("connection");
+        let mut response = conn
+            .request(&get("/"), RequestBody::None)
+            .expect("the head");
+        let mut body = Vec::new();
+        let err = response
+            .body()
+            .read_to_end(&mut body)
+            .expect_err("the body read fails");
+        assert_never_repeatable(Error::from(err), &format!("{what}, Response::body"));
     }
 
     // Through a CONNECT.
@@ -1069,7 +1107,65 @@ fn carried_marks_are_demoted_after_the_write() {
         let err = boneli_http::connect_tunnel(Carrier::new(b"", err), "example.test", 443, &wide())
             .err()
             .expect("the read fails");
-        assert_not_repeatable(&err, &format!("{what}, CONNECT"));
+        assert_never_repeatable(err, &format!("{what}, CONNECT"));
+    }
+}
+
+/// A mark three `Error::Io` layers deep, handed back by a body reader
+/// after the head was written (review run 2): the error never lets a
+/// caller repeat the request, before or after any number of the round
+/// trips that peel those layers.
+#[test]
+fn deeply_carried_marks_are_demoted() {
+    for (what, deep) in [
+        ("reset, 3 layers", nested3(Error::Io(carried_reset()))),
+        (
+            "early input, 3 layers",
+            nested3(Error::Malformed(EARLY_INPUT)),
+        ),
+    ] {
+        let (mut conn, _, written) = faulty(&[EMPTY_OK]);
+        let mut relay = Relay(Some(deep));
+        let head = with_method("PUT", "/upload");
+        let err = conn
+            .request(
+                &head,
+                RequestBody::Reader {
+                    reader: &mut relay,
+                    length: None,
+                },
+            )
+            .err()
+            .expect("the body reader fails");
+        let sent = String::from_utf8_lossy(&written.borrow()).into_owned();
+        assert!(
+            sent.starts_with("PUT /upload HTTP/1.1\r\n"),
+            "{what}: {sent:?}"
+        );
+        assert_never_repeatable(err, what);
+    }
+}
+
+/// A read through `Response::body`, the body's own reader, after the
+/// response head arrived (review run 2): another request's marked error
+/// that the stream hands back there never lets a caller repeat the
+/// request.
+#[test]
+fn body_reader_errors_are_demoted() {
+    for (what, err) in carried() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let mut conn =
+            Connection::new(Carrier::new(answer, err), "example.test", wide()).expect("connection");
+        let mut response = conn
+            .request(&get("/"), RequestBody::None)
+            .expect("the head");
+        let mut body = Vec::new();
+        let err = response
+            .body()
+            .read_to_end(&mut body)
+            .expect_err("the body read fails");
+        assert!(!conn.get_ref().written.is_empty(), "{what}");
+        assert_never_repeatable(Error::from(err), what);
     }
 }
 

@@ -264,10 +264,10 @@ impl<'a, S: Read> Response<'a, S> {
 }
 
 impl<S: Read> Read for Response<'_, S> {
-    /// The body's bytes. Its errors come after the request was written, so
-    /// none carries a mark that lets a caller repeat it (ADR-063, D1).
+    /// The body's bytes, through [`BodyReader`], which demotes its errors
+    /// (ADR-063, D1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.body.read(buf).map_err(demote)
+        self.body.read(buf)
     }
 }
 

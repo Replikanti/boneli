@@ -2228,7 +2228,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   may repeat (early input or that reset); only the idle check makes such
   an error: an error after the request began to be written, of a
   response body read or of a CONNECT never carries either mark, also when
-  a body reader or the stream hands back another request's marked error.
+  a body reader or the stream hands back another request's marked error,
+  at any depth of wrapping.
   The second-attempt note names the first cause. Marked errors no longer carry `raw_os_error()`; the OS
   text stays in the message and the OS error is their `source()`.
 - `boneli-toml` tests (#217): `many_keys_not_quadratic` and
