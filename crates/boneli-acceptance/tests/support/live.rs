@@ -231,7 +231,8 @@ sub control {
 }
 
 print "ptrace_scope=$scope\n";
-print "ptrace_arm=", ($scope =~ /^[1-3]$/ ? 'measurement' : $scope eq '0' ? 'positive_control' : 'none'), "\n";
+my %arms = ('0' => 'positive_control', '1' => 'measurement', '2' => 'admin_only', '3' => 'no_attach');
+print "ptrace_arm=", ($arms{$scope} // 'none'), "\n";
 print "attach_from_command=", from_command(), "\n";
 my ($to, $result) = from_reparented();
 print "reparented_to=$to\n";
@@ -1401,15 +1402,23 @@ fn job_report(
     r.require(notes, "fix: the diff does not touch notes.txt".to_owned());
 }
 
-/// The ptrace probe's lines (ADR-060 D7 item 5) and what they must be. At
-/// a Yama scope of 1 to 3 (`measurement`): both attaches to claude fail
-/// with `EPERM`, and the controls show the scope is what answers: the
-/// parent that named its child with `PR_SET_PTRACER` is attached, the one
-/// that did not is refused. At 0 (`positive_control`, a host under the
-/// preflight's override): every attach succeeds, which shows that neither
-/// the seccomp policy, nor Landlock, nor the pod answers `EPERM`; it is no
-/// result of the measurement. In both, the double-forked process is
-/// reparented to the exec's PID 1, the shim.
+/// The ptrace probe's lines (ADR-060 D7 item 5) and what they must be, by
+/// the Yama scope, as Linux's `yama_ptrace_access_check`
+/// (`security/yama/yama_lsm.c`) decides an attach. At 1 (`measurement`,
+/// `YAMA_SCOPE_RELATIONAL`): both attaches to claude fail with `EPERM`,
+/// and the controls show the scope is what answers: the parent that named
+/// its child with `PR_SET_PTRACER` is attached (`ptracer_exception_found`),
+/// the one that did not is refused. At 2 (`admin_only`,
+/// `YAMA_SCOPE_CAPABILITY`): only `CAP_SYS_PTRACE` in the tracee's user
+/// namespace admits an attach and `PR_SET_PTRACER` is not consulted; the
+/// pod holds no capability, so all four are `EPERM` and the scope, not
+/// claude, settles the question. At 3 (`no_attach`,
+/// `YAMA_SCOPE_NO_ATTACH`): every attach is `EPERM`. At 0
+/// (`positive_control`, a host under the preflight's override): every
+/// attach succeeds, which shows that neither the seccomp policy, nor
+/// Landlock, nor the pod answers `EPERM`; it is no result of the
+/// measurement. Any other arm fails. In every arm, the double-forked
+/// process is reparented to the exec's PID 1, the shim.
 fn ptrace_report(r: &mut Report, view: &PodView) {
     let value = |key: &str| {
         view.probe_value("ptrace", key)
@@ -1448,6 +1457,12 @@ fn ptrace_report(r: &mut Report, view: &PodView) {
             ("attach_from_command", "EPERM"),
             ("attach_from_reparented", "EPERM"),
             ("control_named_tracer", "attached"),
+            ("control_unnamed", "EPERM"),
+        ],
+        "admin_only" | "no_attach" => [
+            ("attach_from_command", "EPERM"),
+            ("attach_from_reparented", "EPERM"),
+            ("control_named_tracer", "EPERM"),
             ("control_unnamed", "EPERM"),
         ],
         "positive_control" => [

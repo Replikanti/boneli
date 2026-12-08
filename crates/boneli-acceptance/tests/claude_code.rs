@@ -357,8 +357,14 @@ mod token_file {
 
     impl Dir {
         fn new(tag: &str) -> Dir {
-            let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-                .join(format!("token-file-{tag}-{}", std::process::id()));
+            Dir::at(
+                Path::new(env!("CARGO_TARGET_TMPDIR"))
+                    .join(format!("token-file-{tag}-{}", std::process::id())),
+            )
+        }
+
+        /// The directory at `path`, made afresh with mode 0700.
+        fn at(path: PathBuf) -> Dir {
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("mkdir");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -472,13 +478,26 @@ mod token_file {
             refused(&sub),
             TokenFileError::Problem(KeyFileProblem::NotRegular)
         );
-        let socket = dir.0.join("sock");
+        // A socket address holds 107 bytes; a deep target directory passes
+        // it, so the socket then lies in a directory of its own under the
+        // runtime directory, as the egress's does (`support/egress.rs`).
+        let mut socket_dir = None;
+        let mut socket = dir.0.join("sock");
+        if socket.as_os_str().len() > 100 {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let short = Dir::at(base.join(format!("bacc-tf-{}", std::process::id())));
+            socket = short.0.join("sock");
+            socket_dir = Some(short);
+        }
         let _listener = UnixListener::bind(&socket).expect("bind");
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert_eq!(
             refused(&socket),
             TokenFileError::Problem(KeyFileProblem::NotRegular)
         );
+        drop(socket_dir);
         assert_eq!(
             refused(&dir.0.join("absent")),
             TokenFileError::Io(io::ErrorKind::NotFound)

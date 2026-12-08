@@ -240,6 +240,10 @@ claude's tree, with two controls (a parent that named its child with
 `PR_SET_PTRACER`, one that did not). The measurement is T11 on the
 `oci-acceptance` legs, whose hosts read Yama scope 1: both attaches must
 fail with `EPERM`, the named control must attach and the other must not.
+At scope 2 (`admin_only`) Yama admits only `CAP_SYS_PTRACE` and ignores
+`PR_SET_PTRACER`, and at 3 (`no_attach`) it refuses every attach, so
+there all four must fail with `EPERM`: the scope settles the question
+whatever claude does.
 A host at scope 0 under the preflight's override, such as a dev host,
 records the positive control instead (every attach succeeds), in T11
 and in the live run alike; that is no result of the measurement. The
