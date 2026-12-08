@@ -2237,7 +2237,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Claude's 1 and 2 are now sockets the shim relays: a reopen gives ENXIO,
   the shim's own descriptors EACCES, and a write on claude's standard
   output by any other process fails the job with the shim's 125. The
-  fake claude's `mode-proxy` prints node's line itself. New pod tests
+  fake claude's `mode-proxy` prints node's line itself, and T3's shell
+  prints what its commands wrote, since under the flag a child of the
+  program may not write the program's stdout. New pod tests
   `agent::forged_result_never_reaches_the_runner`,
   `agent::inherited_writer_fails_the_job` and the real-binary check T11
   `real_claude_descendants_cannot_reach_its_output`, which prints every

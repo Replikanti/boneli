@@ -1,10 +1,11 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
-//! T5 to T10).
+//! T5 to T10), and what a command claude runs can reach of claude's
+//! descriptors (ADR-062, T11 and its measurement M4).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T10 are checks of one test,
+//! binary layer once: T1, T2 and T5 to T11 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around

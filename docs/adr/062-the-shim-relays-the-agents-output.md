@@ -154,10 +154,11 @@ descriptors whether a reopen for reading and one for writing succeed
 (`O_NONBLOCK`, closed at once, nothing read or written). The second
 command starts a sampler that lists claude's descriptors every 20 ms
 until the last turn, 65 to 79 samples per run. A socket is named from
-`/proc/net/unix` and `/proc/net/tcp`. Three runs, with the same lists up
-to descriptor numbers: the development host (x86_64, Linux 7.3.6, scope 0
-under the override; the sockets there were not yet named by type) and
-both legs of `oci-acceptance` (scope 1, run 48024996089).
+`/proc/net/unix` and `/proc/net/tcp`. Five runs, with the same lists up
+to descriptor numbers and the moments noted in the table: the
+development host (x86_64, Linux 7.3.6, scope 0 under the override; the
+sockets there were not yet named by type) and both legs of
+`oci-acceptance` (scope 1) in runs 48024996089 and 48027396495.
 
 - Claude's fds 1 and 2 are Unix stream sockets, and a reopen for reading
   or for writing gives ENXIO. The shim's fds 1 and 2, its `fd` directory
@@ -180,7 +181,8 @@ both legs of `oci-acceptance` (scope 1, run 48024996089).
 | 1 | `inotify` | EACCES / EACCES |
 | 1 or 2 while a command runs | `pidfd` | EACCES / EACCES |
 | 1 | the directory `/tmp/claude-<uid>/-workspace/<session>/tasks` | ok / EISDIR |
-| 1 for moments (sampler only) | the working-directory record `/tmp/claude-<n>-cwd` (ADR-053 B4), a command's output file, `/workspace`, `/workspace/src`, `/workspace/src/app.js` | not tried |
+| 1 for moments (sampler only) | the working-directory record `/tmp/claude-<n>-cwd` (ADR-053 B4), a command's output file opened for writing before claude hands it to the command, `/workspace`, `/workspace/src`, `/workspace/src/app.js`, the layer's `config` directory | not tried |
+| 1 for a moment (sampler only, one x86_64 run) | a socket in neither table: not Unix or TCP, or gone between the two reads | not tried |
 
 - **No pipe.** Claude held none at the first command and in no sample of
   any run. The Bash tool's `bash` has `/dev/null` as fd 0 and one file,
@@ -620,3 +622,10 @@ Part 3 flips the status, after all of the following:
      and filled into this ADR;
    - every existing `agent::` and `agent::real` test, with the relay.
 4. None of the pre-registered stop conditions of D5 occurs.
+
+Met on 2026-12-08. Items 1 and 2: the `sandbox` legs and the floor were
+green on #230 (part 1) and #242 (part 2). Item 3: `oci-acceptance` run
+48027396495 at ae1b049 passed the 24 tests of `boneli_acceptance_sandbox`
+its step runs on each leg, every test named above among them. The run
+before it, 48024996089 at 56981d6, failed only T3, which the next commit
+adapted (part 3's tests above). Item 4: M4.
