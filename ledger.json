@@ -2215,16 +2215,16 @@
    "title": "Run log names the transcript evidence reference of every agent job",
    "epic": null,
    "order": 86,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "edd48312",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T16:15:10+00:00",
+   "pr": 252,
+   "note": "PR #252 open",
+   "updated_at": "2026-12-08T17:40:53+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2810,14 +2810,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T06:08:26+00:00",
-   "issue": 198,
-   "from": "claimed",
-   "to": "implementing",
-   "by": "3416f4ef",
-   "note": null
-  },
-  {
    "at": "2026-12-08T06:43:48+00:00",
    "issue": 231,
    "from": "pr-review",
@@ -3208,6 +3200,14 @@
    "to": "implementing",
    "by": "4a0c274a",
    "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate"
+  },
+  {
+   "at": "2026-12-08T17:40:53+00:00",
+   "issue": 196,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #252 open"
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T17:21:15+00:00",
+ "updated_at": "2026-12-08T17:40:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
