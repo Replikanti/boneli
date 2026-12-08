@@ -342,7 +342,7 @@ The core does not depend on the stack. Only the env builder and case builder ada
 - **Seeds:** the basis of the data replica and of injecting data bugs.
 - **Replay:** signing in as a specific user according to the application's auth library.
 
-**Candidate repositories** for the env builder and set A: Cal.diy (the MIT-licensed edition that `calcom/cal.com` now redirects to; the first replica, `replicas/cal-diy.toml`, #13, ADR-058), Twenty, Documenso. For each, verify the license, a compose-based dev setup, tests from the command line and an active issue tracker. n8n only after reading its fair-code license, which restricts commercial use.
+**Candidate repositories** for the env builder and set A: Cal.diy (the MIT-licensed edition that `calcom/cal.com` now redirects to; the first replica, `replicas/cal-diy.toml`, #13, ADR-058), Twenty, Documenso (the second replica, `replicas/documenso.toml`, #204, ADR-068; without the skia-canvas binary until #243, so its PDF paths cannot load and its template has no seed). For each, verify the license, a compose-based dev setup, tests from the command line and an active issue tracker. n8n only after reading its fair-code license, which restricts commercial use.
 
 **Second stack:** Python (Django) with Postgres, once onboarding on TypeScript works.
 
