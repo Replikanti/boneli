@@ -2796,8 +2796,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 253,
-   "note": "PR #253 open",
-   "updated_at": "2026-12-08T18:01:22+00:00",
+   "note": "STOP 2: #17 requirement + Editor.test.tsx follow-up",
+   "updated_at": "2026-12-08T22:17:18+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T10:25:52+00:00",
-   "issue": 20,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-08T10:25:52+00:00",
    "issue": 14,
@@ -3208,6 +3200,14 @@
    "to": "pr-review",
    "by": "c7a9e1ca",
    "note": null
+  },
+  {
+   "at": "2026-12-08T22:17:18+00:00",
+   "issue": 250,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "e15a24db",
+   "note": "STOP 2: #17 requirement + Editor.test.tsx follow-up"
   }
  ],
  "open": [
@@ -3237,7 +3237,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T21:29:40+00:00",
+ "updated_at": "2026-12-08T22:17:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3247,7 +3247,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796746007,
+  "at": 1796768238,
   "private": false
  },
  "schema": 2,
