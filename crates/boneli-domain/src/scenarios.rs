@@ -9,7 +9,10 @@
 //! (ADR-001, decision D1), so the corpus runs every error path: every
 //! rejected (state, event) pair, every gate failure, every outcome, and an
 //! overrun both set and unset. The patch check sits between `FixWritten`
-//! and `FixVerified` (ADR-023, D1 and D8).
+//! and `FixVerified` (ADR-023, D1 and D8). Agent results name stored
+//! transcripts `evidence/transcript-<job>`; the transcript scenarios run
+//! the other three cases and the rule for a `JobFailed` that names one
+//! where no model runs (ADR-069, D2).
 
 use alloc::string::String;
 use alloc::vec;
@@ -23,7 +26,7 @@ use crate::gate::{CheckStatus, CitationStatus, FixChecks, PatchCheck, TestStatus
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
 use crate::run::{Run, Stage};
-use crate::values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketSource};
+use crate::values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketSource, Transcript};
 
 /// One named event sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +148,23 @@ pub(crate) fn diff_ref() -> EvidenceRef {
     EvidenceRef::from_corpus("evidence/fix-diff")
 }
 
+/// The stored transcripts of the four agent jobs.
+pub(crate) fn triage_transcript() -> Transcript {
+    Transcript::Stored(EvidenceRef::from_corpus("evidence/transcript-triage"))
+}
+
+pub(crate) fn reproduction_transcript() -> Transcript {
+    Transcript::Stored(EvidenceRef::from_corpus("evidence/transcript-reproduction"))
+}
+
+pub(crate) fn root_cause_transcript() -> Transcript {
+    Transcript::Stored(EvidenceRef::from_corpus("evidence/transcript-root-cause"))
+}
+
+pub(crate) fn fix_transcript() -> Transcript {
+    Transcript::Stored(EvidenceRef::from_corpus("evidence/transcript-fix"))
+}
+
 pub(crate) fn citation(path: &str, line: u32) -> Citation {
     Citation {
         path: String::from(path),
@@ -227,16 +247,26 @@ fn received_with(key: &str, title: &str) -> RunEvent {
 }
 
 fn ready(usage: Usage) -> RunEvent {
+    ready_t(usage, triage_transcript())
+}
+
+fn ready_t(usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::TriageFinished {
         verdict: TriageVerdict::Ready,
         usage,
+        transcript,
     }
 }
 
 fn needs(questions: Vec<String>, usage: Usage) -> RunEvent {
+    needs_t(questions, usage, triage_transcript())
+}
+
+fn needs_t(questions: Vec<String>, usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::TriageFinished {
         verdict: TriageVerdict::NeedsInformation { questions },
         usage,
+        transcript,
     }
 }
 
@@ -251,9 +281,14 @@ fn posted_as(reference: &str) -> RunEvent {
 }
 
 fn written(usage: Usage) -> RunEvent {
+    written_t(usage, reproduction_transcript())
+}
+
+fn written_t(usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::ReproductionWritten {
         test: test_ref(),
         usage,
+        transcript,
     }
 }
 
@@ -262,10 +297,15 @@ fn checked(status: TestStatus, usage: Usage) -> RunEvent {
 }
 
 fn proposed(citations: Vec<Citation>, usage: Usage) -> RunEvent {
+    proposed_t(citations, usage, root_cause_transcript())
+}
+
+fn proposed_t(citations: Vec<Citation>, usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::RootCauseProposed {
         analysis: analysis_ref(),
         citations,
         usage,
+        transcript,
     }
 }
 
@@ -274,9 +314,14 @@ fn cited(results: Vec<CitationStatus>, usage: Usage) -> RunEvent {
 }
 
 fn fixed(usage: Usage) -> RunEvent {
+    fixed_t(usage, fix_transcript())
+}
+
+fn fixed_t(usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::FixWritten {
         diff: diff_ref(),
         usage,
+        transcript,
     }
 }
 
@@ -298,14 +343,24 @@ fn opened_as(reference: &str) -> RunEvent {
     }
 }
 
+/// A failed job that ran no model: legal in every waiting state.
 fn failed(usage: Usage) -> RunEvent {
-    failed_with(FAILURE, usage)
+    failed_t(usage, Transcript::NotRun)
+}
+
+fn failed_t(usage: Usage, transcript: Transcript) -> RunEvent {
+    failed_with_t(FAILURE, usage, transcript)
 }
 
 fn failed_with(detail: &str, usage: Usage) -> RunEvent {
+    failed_with_t(detail, usage, Transcript::NotRun)
+}
+
+fn failed_with_t(detail: &str, usage: Usage, transcript: Transcript) -> RunEvent {
     RunEvent::JobFailed {
         detail: String::from(detail),
         usage,
+        transcript,
     }
 }
 
@@ -511,25 +566,34 @@ pub fn all() -> Vec<Scenario> {
             ),
         ),
         // A failed job in every waiting state.
-        scenario("job-failed-triage", with(head(1), vec![failed(JOB)])),
+        scenario(
+            "job-failed-triage",
+            with(head(1), vec![failed_t(JOB, triage_transcript())]),
+        ),
         scenario(
             "job-failed-questions",
             with(after_triage(), vec![failed(JOB)]),
         ),
         scenario(
             "job-failed-reproduction-writing",
-            with(head(2), vec![failed(JOB)]),
+            with(head(2), vec![failed_t(JOB, reproduction_transcript())]),
         ),
         scenario(
             "job-failed-reproduction-check",
             with(head(3), vec![failed(JOB)]),
         ),
-        scenario("job-failed-root-cause", with(head(4), vec![failed(JOB)])),
+        scenario(
+            "job-failed-root-cause",
+            with(head(4), vec![failed_t(JOB, root_cause_transcript())]),
+        ),
         scenario(
             "job-failed-citation-check",
             with(head(5), vec![failed(JOB)]),
         ),
-        scenario("job-failed-fix", with(head(6), vec![failed(JOB)])),
+        scenario(
+            "job-failed-fix",
+            with(head(6), vec![failed_t(JOB, fix_transcript())]),
+        ),
         scenario("job-failed-verify", with(head(8), vec![failed(JOB)])),
         scenario("job-failed-pull-request", with(head(9), vec![failed(JOB)])),
         // Intake validation: rejected, then accepted.
@@ -881,7 +945,55 @@ pub fn all() -> Vec<Scenario> {
                 failed(usage(0, 0)),
             ],
         ),
+        // Transcripts (ADR-069, D2): the three cases besides a stored one,
+        // and the rule for a JobFailed where no model runs.
+        scenario("transcripts-not-produced", not_produced_path()),
+        scenario(
+            "transcript-not-stored",
+            with(head(6), vec![failed_t(JOB, Transcript::NotStored)]),
+        ),
+        scenario(
+            "agent-failed-before-model",
+            with(head(1), vec![failed_t(JOB, Transcript::NotRun)]),
+        ),
+        scenario(
+            "transcript-outside-agent-job",
+            with(
+                head(3),
+                vec![failed_t(JOB, reproduction_transcript()), failed(JOB)],
+            ),
+        ),
+        // The blank detail is checked first, then the transcript rule.
+        scenario(
+            "blank-detail-before-transcript-rule",
+            with(
+                head(5),
+                vec![
+                    failed_with_t("", JOB, root_cause_transcript()),
+                    failed_t(JOB, root_cause_transcript()),
+                    failed(JOB),
+                ],
+            ),
+        ),
+        // The root-cause job crosses the budget: its entry stays.
+        limited(
+            "transcript-kept-over-budget",
+            LATE_BUDGET,
+            with(head(4), vec![proposed(citations(), usage(7_001, 100))]),
+        ),
     ]
+}
+
+/// The default path with every agent result `NotProduced`: an adapter that
+/// keeps no transcripts.
+fn not_produced_path() -> Vec<RunEvent> {
+    let none = || Transcript::NotProduced;
+    let mut events = path(JOB, JOB);
+    events[1] = ready_t(JOB, none());
+    events[2] = written_t(JOB, none());
+    events[4] = proposed_t(citations(), JOB, none());
+    events[6] = fixed_t(JOB, none());
+    events
 }
 
 #[cfg(test)]
@@ -889,7 +1001,7 @@ mod tests {
     use super::*;
     use crate::budget::{BudgetDimension, Overrun};
     use crate::gate::{CitationProblem, FixCheck, GateFailure};
-    use crate::run::{AgentOutputProblem, Outcome, Record};
+    use crate::run::{AgentOutputProblem, JobTranscript, Outcome, Record};
     use crate::values::TicketField;
     use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -1711,6 +1823,58 @@ mod tests {
                 ),
                 usage(u64::MAX, 7),
             ),
+            x("transcripts-not-produced", head_wants(10), j(7)),
+            x(
+                "transcript-not-stored",
+                join(head_wants(6), vec![job_failed(K::FixWritten)]),
+                j(6),
+            ),
+            x(
+                "agent-failed-before-model",
+                join(head_wants(1), vec![job_failed(K::TriageFinished)]),
+                j(1),
+            ),
+            x(
+                "transcript-outside-agent-job",
+                join(
+                    head_wants(3),
+                    vec![
+                        refused(
+                            DomainError::TranscriptOutsideAgentJob(K::ReproductionChecked),
+                            Stage::Reproduce,
+                        ),
+                        job_failed(K::ReproductionChecked),
+                    ],
+                ),
+                j(3),
+            ),
+            x(
+                "blank-detail-before-transcript-rule",
+                join(
+                    head_wants(5),
+                    vec![
+                        refused(DomainError::BlankEventField(K::JobFailed), Stage::RootCause),
+                        refused(
+                            DomainError::TranscriptOutsideAgentJob(K::CitationsChecked),
+                            Stage::RootCause,
+                        ),
+                        job_failed(K::CitationsChecked),
+                    ],
+                ),
+                j(5),
+            ),
+            x(
+                "transcript-kept-over-budget",
+                join(
+                    head_wants(4),
+                    vec![budget_ends(over(
+                        BudgetDimension::Cost,
+                        usage(10_001, 400),
+                        LATE_BUDGET,
+                    ))],
+                ),
+                usage(10_001, 400),
+            ),
         ]
     }
 
@@ -1755,11 +1919,11 @@ mod tests {
     fn expectations_and_scenarios_are_a_bijection() {
         let scenarios: Vec<&str> = all().iter().map(|s| s.name).collect();
         let expected: Vec<&str> = expectations().iter().map(|e| e.name).collect();
-        assert_eq!(scenarios.len(), 70);
+        assert_eq!(scenarios.len(), 76);
         assert_eq!(scenarios.len(), expected.len());
         let a: BTreeSet<&str> = scenarios.into_iter().collect();
         let b: BTreeSet<&str> = expected.into_iter().collect();
-        assert_eq!(a.len(), 70, "scenario names are unique");
+        assert_eq!(a.len(), 76, "scenario names are unique");
         assert_eq!(a, b);
     }
 
@@ -1783,6 +1947,19 @@ mod tests {
     fn corpus_evidence_refs_parse() {
         for r in [test_ref(), analysis_ref(), diff_ref()] {
             assert_eq!(EvidenceRef::parse(r.as_str()), Ok(r.clone()));
+        }
+        for t in [
+            triage_transcript(),
+            reproduction_transcript(),
+            root_cause_transcript(),
+            fix_transcript(),
+        ] {
+            match t {
+                Transcript::Stored(r) => {
+                    assert_eq!(EvidenceRef::parse(r.as_str()), Ok(r.clone()));
+                }
+                other => panic!("not a stored transcript: {other:?}"),
+            }
         }
     }
 
@@ -2021,6 +2198,262 @@ mod tests {
         match final_record("reproduction-unknown") {
             Record::Reproduced(r) => assert_eq!(r.test, test_ref()),
             other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    // Transcripts (ADR-069, D2).
+
+    fn transcripts_of(name: &str) -> Vec<JobTranscript> {
+        let trace = fold(&scenario_named(name)).expect("valid budget");
+        trace.run.transcripts().to_vec()
+    }
+
+    fn entry(job: EventKind, transcript: Transcript) -> JobTranscript {
+        JobTranscript { job, transcript }
+    }
+
+    /// The ten waiting states, each as the events that reach it.
+    fn waiting_states() -> Vec<Vec<RunEvent>> {
+        let mut states = vec![head(1), with(head(1), vec![needs(questions(), JOB)])];
+        states.extend((2..=9).map(head));
+        states
+    }
+
+    #[test]
+    fn agent_result_kinds_are_the_four_that_carry_a_transcript() {
+        let agent: Vec<EventKind> = EventKind::ALL
+            .into_iter()
+            .filter(|k| k.is_agent_result())
+            .collect();
+        assert_eq!(
+            agent,
+            vec![
+                EventKind::TriageFinished,
+                EventKind::ReproductionWritten,
+                EventKind::RootCauseProposed,
+                EventKind::FixWritten,
+            ]
+        );
+        for kind in EventKind::ALL {
+            let carries = sample(kind).transcript().is_some();
+            assert_eq!(
+                carries,
+                kind.is_agent_result() || kind == EventKind::JobFailed,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_rule_over_every_waiting_state() {
+        let values = || {
+            vec![
+                triage_transcript(),
+                Transcript::NotProduced,
+                Transcript::NotRun,
+                Transcript::NotStored,
+            ]
+        };
+        let states = waiting_states();
+        assert_eq!(states.len(), 10);
+        let (mut accepted, mut rejected) = (0, 0);
+        for prefix in states {
+            let before = fold(&scenario("rule", prefix.clone())).expect("valid budget");
+            let awaiting = before.run.expects().expect("a waiting state");
+            for transcript in values() {
+                let event = failed_t(JOB, transcript.clone());
+                let after = fold(&scenario("rule", with(prefix.clone(), vec![event])))
+                    .expect("valid budget");
+                let last = after.entries.last().expect("one event more");
+                let legal = awaiting.is_agent_result() || transcript == Transcript::NotRun;
+                if legal {
+                    accepted += 1;
+                    assert_eq!(last.result, Ok(vec![]), "{awaiting:?} {transcript:?}");
+                    assert!(
+                        matches!(
+                            after.run.stage(),
+                            Stage::Done(Outcome::JobFailed { awaiting: a, .. }) if a == awaiting
+                        ),
+                        "{awaiting:?} {transcript:?}"
+                    );
+                    let mut want = before.run.transcripts().to_vec();
+                    if awaiting.is_agent_result() {
+                        want.push(entry(awaiting, transcript.clone()));
+                    }
+                    assert_eq!(after.run.transcripts(), want.as_slice());
+                } else {
+                    rejected += 1;
+                    assert_eq!(
+                        last.result,
+                        Err(DomainError::TranscriptOutsideAgentJob(awaiting)),
+                        "{transcript:?}"
+                    );
+                    // Not charged and not advanced: the run is the one before.
+                    assert_eq!(after.run, before.run, "{awaiting:?} {transcript:?}");
+                }
+            }
+        }
+        assert_eq!(accepted, 22);
+        assert_eq!(rejected, 18);
+    }
+
+    #[test]
+    fn blank_detail_precedes_the_transcript_rule() {
+        let trace =
+            fold(&scenario_named("blank-detail-before-transcript-rule")).expect("valid budget");
+        let n = trace.entries.len();
+        assert_eq!(
+            trace.entries[n - 3].expected,
+            Some(EventKind::CitationsChecked)
+        );
+        assert_eq!(
+            trace.entries[n - 3].result,
+            Err(DomainError::BlankEventField(EventKind::JobFailed))
+        );
+        assert_eq!(
+            trace.entries[n - 2].result,
+            Err(DomainError::TranscriptOutsideAgentJob(
+                EventKind::CitationsChecked
+            ))
+        );
+        assert_eq!(trace.entries[n - 1].result, Ok(vec![]));
+    }
+
+    #[test]
+    fn no_agent_job_no_transcript_entry() {
+        for name in [
+            "reject-in-intake",
+            "ticket-blank-title",
+            "ticket-blank-key",
+            "reject-in-triage",
+        ] {
+            assert_eq!(transcripts_of(name), vec![], "{name}");
+        }
+        let intake = Run::new(RunId::new(String::from("run-1")), BUDGET).expect("valid");
+        assert!(intake.transcripts().is_empty());
+    }
+
+    #[test]
+    fn transcript_entries_follow_event_order() {
+        use EventKind as K;
+        assert_eq!(
+            transcripts_of("delivered"),
+            vec![
+                entry(K::TriageFinished, triage_transcript()),
+                entry(K::ReproductionWritten, reproduction_transcript()),
+                entry(K::RootCauseProposed, root_cause_transcript()),
+                entry(K::FixWritten, fix_transcript()),
+            ]
+        );
+        let failed = transcripts_of("transcript-not-stored");
+        assert_eq!(failed.len(), 4);
+        assert_eq!(failed[0], entry(K::TriageFinished, triage_transcript()));
+        assert_eq!(failed[3], entry(K::FixWritten, Transcript::NotStored));
+        assert_eq!(
+            transcripts_of("transcripts-not-produced"),
+            [
+                K::TriageFinished,
+                K::ReproductionWritten,
+                K::RootCauseProposed,
+                K::FixWritten
+            ]
+            .into_iter()
+            .map(|job| entry(job, Transcript::NotProduced))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            transcripts_of("agent-failed-before-model"),
+            vec![entry(K::TriageFinished, Transcript::NotRun)]
+        );
+        // A JobFailed outside an agent job adds no entry.
+        assert_eq!(transcripts_of("transcript-outside-agent-job").len(), 2);
+        assert_eq!(transcripts_of("job-failed-pull-request").len(), 4);
+    }
+
+    #[test]
+    fn equal_transcript_references_are_both_kept() {
+        let events = vec![received(), ready(JOB), written_t(JOB, triage_transcript())];
+        let trace = fold(&scenario("equal", events)).expect("valid budget");
+        assert_eq!(
+            trace.run.transcripts(),
+            [
+                entry(EventKind::TriageFinished, triage_transcript()),
+                entry(EventKind::ReproductionWritten, triage_transcript()),
+            ]
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn transcript_kept_when_the_budget_ends_the_run() {
+        for (name, job, transcript) in [
+            (
+                "transcript-kept-over-budget",
+                EventKind::RootCauseProposed,
+                root_cause_transcript(),
+            ),
+            (
+                "budget-stops-fix-written",
+                EventKind::FixWritten,
+                fix_transcript(),
+            ),
+            (
+                "budget-beats-job-failed",
+                EventKind::TriageFinished,
+                Transcript::NotRun,
+            ),
+        ] {
+            let trace = fold(&scenario_named(name)).expect("valid budget");
+            assert!(
+                matches!(trace.run.stage(), Stage::Done(Outcome::BudgetExceeded(_))),
+                "{name}"
+            );
+            assert_eq!(
+                trace.run.transcripts().last(),
+                Some(&entry(job, transcript)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_triage_keeps_its_transcript() {
+        for name in ["triage-no-questions", "triage-blank-question"] {
+            let trace = fold(&scenario_named(name)).expect("valid budget");
+            assert!(
+                matches!(
+                    trace.run.stage(),
+                    Stage::Done(Outcome::InvalidAgentOutput { .. })
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                trace.run.transcripts(),
+                [entry(EventKind::TriageFinished, triage_transcript())].as_slice(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_answered_agent_job_has_one_entry() {
+        let traces = traces();
+        assert_eq!(traces.len(), 76);
+        for (scenario, trace) in traces {
+            let name = scenario.name;
+            let want: Vec<JobTranscript> = trace
+                .entries
+                .iter()
+                .zip(&scenario.events)
+                .filter(|(e, _)| e.result.is_ok())
+                .filter_map(|(e, event)| {
+                    let job = e.expected?;
+                    let answered = e.got == job || e.got == EventKind::JobFailed;
+                    (job.is_agent_result() && answered)
+                        .then(|| entry(job, event.transcript().cloned().expect("carries one")))
+                })
+                .collect();
+            assert_eq!(trace.run.transcripts(), want.as_slice(), "{name}");
         }
     }
 }

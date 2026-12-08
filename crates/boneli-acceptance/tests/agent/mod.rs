@@ -733,16 +733,63 @@ fn token_in_workspace_fails_the_job() {
     }
 }
 
-/// The `Agent` contract suite in real pods: the fake exits 3 with nothing
-/// on stdout for the suite's sample ticket.
+/// A fake `claude` that succeeds in every job, by the job's name in the
+/// request: the contract suite's `transcript-stored` world where the model
+/// ran and the job succeeded (ADR-069, D4).
+const FAKE_SUCCEEDS: &str = r#"#!/bin/sh
+set -u
+request=/tmp/boneli/request.json
+job=$(grep -o '"job":"[a-z_]*"' "$request" | head -n 1)
+result() {
+  printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"total_cost_usd\":0.01,\"modelUsage\":{},\"permission_denials\":[]$1}"
+}
+printf '%s\n' '{"type":"system","subtype":"init","tools":[]}'
+case $job in
+'"job":"triage"') result ',"structured_output":{"verdict":"ready","questions":[]}' ;;
+'"job":"analyze_root_cause"') result ',"structured_output":{"analysis":"a is one","citations":[{"path":"src/a.js","line":1,"quote":"module.exports = 1;"}]}' ;;
+'"job":"write_reproduction"' | '"job":"write_fix"') printf 'checked\n' >>/workspace/notes.txt; result '' ;;
+*) exit 4 ;;
+esac
+"#;
+
+/// The `Agent` contract suite in real pods. `silent-failure-detail`: the
+/// fake exits 3 with nothing on stdout for the suite's sample ticket.
+/// `transcript-stored` (ADR-069, D4): that fake again after the model,
+/// [`FAKE_SUCCEEDS`] for a success, and a repository that cannot be
+/// fetched before the model.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn agent_contract_holds_in_the_pod() {
     let rig = Rig::new("contract");
-    contract::agent::run(|| contract::SilentFailure {
-        adapter: rig.agent(&[]),
-        status: "exit status 3".to_owned(),
-    })
+    let bytes = FAKE_SUCCEEDS.as_bytes().to_vec();
+    let succeeds = Rig::with_binary("contract-succeeds", bytes.clone(), &test_pin(&bytes), &[]);
+    let unfetchable = || {
+        let mut config = rig.config(&[]);
+        config.repo = RepoUrl::new(format!("{}-missing", config.repo.as_str()));
+        ClaudeCodeAgent::new(config, &rig.git, &rig.sandbox, &rig.evidence)
+            .unwrap_or_else(|e| panic!("agent: {e}"))
+    };
+    contract::agent::run(
+        || contract::SilentFailure {
+            adapter: rig.agent(&[]),
+            status: "exit status 3".to_owned(),
+        },
+        contract::agent::Produces::Transcripts,
+        |end| match end {
+            contract::agent::JobEnd::Succeeds => contract::agent::Transcribed {
+                adapter: succeeds.agent(&[]),
+                evidence: &succeeds.evidence,
+            },
+            contract::agent::JobEnd::FailsAfterModel => contract::agent::Transcribed {
+                adapter: rig.agent(&[]),
+                evidence: &rig.evidence,
+            },
+            contract::agent::JobEnd::FailsBeforeModel => contract::agent::Transcribed {
+                adapter: unfetchable(),
+                evidence: &rig.evidence,
+            },
+        },
+    )
     .unwrap_or_else(|v| panic!("{v:?}"));
 }
 

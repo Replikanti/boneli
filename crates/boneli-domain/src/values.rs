@@ -82,6 +82,24 @@ impl EvidenceRef {
     }
 }
 
+/// What an agent job left of its model run (ADR-069, D1). Every agent result
+/// and every `JobFailed` carries one, so the run log names the transcript of
+/// each agent job, or says why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transcript {
+    /// The model ran and its transcript is stored under this reference.
+    Stored(EvidenceRef),
+    /// The adapter keeps no transcripts at all.
+    NotProduced,
+    /// No model ran in this job: it failed before the model started, or it
+    /// was not an agent job.
+    NotRun,
+    /// A model may have run, but no transcript was stored. An exec error
+    /// does not say whether the program started, so this claims only that
+    /// no transcript exists; `NotRun` is the firm "no model ran".
+    NotStored,
+}
+
 /// Where a ticket came from: the intake list of `docs/ARCHITECTURE.md`,
 /// "Debugging line", step 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -11,13 +11,14 @@ use boneli_app::{
 };
 use boneli_domain::{
     AgentOutputProblem, Budget, BudgetDimension, DomainError, EventKind, FixCheck, ForbiddenClass,
-    GateFailure, Marker, Outcome, Overrun, PatchCheck, PatchLimits, PatchVerdict, PatchViolation,
-    RunEvent, RunId, Stage, TestDisabling, TicketField, UnreadablePath, Usage,
+    GateFailure, JobTranscript, Marker, Outcome, Overrun, PatchCheck, PatchLimits, PatchVerdict,
+    PatchViolation, RunEvent, RunId, Stage, TestDisabling, TicketField, Transcript, UnreadablePath,
+    Usage,
 };
 use boneli_memory::{AgentRequest, ForgeRequest, VerifierRequest};
 use boneli_replay_check::app::{
     AppScenario, CLOCK_START, Call, FAULT, Fault, FaultKind, Played, STEP_MS, fix_diff, play,
-    questions, scenarios, second_questions,
+    questions, scenarios, second_questions, transcript,
 };
 
 type Want = Result<(Stage, Usage), DebugTicketError>;
@@ -458,6 +459,45 @@ fn hand_written_expectations() -> Vec<Expectation> {
             )],
             (4, 2, 0),
         ),
+        // Transcripts (ADR-069).
+        expect(
+            "transcripts-not-produced",
+            vec![done(asked("comment-1"), TRIAGE)],
+            (1, 0, 1),
+        ),
+        expect(
+            "transcript-on-agent-failure",
+            vec![done(
+                job_failed(
+                    EventKind::ReproductionWritten,
+                    "exit status 1: the model stopped",
+                ),
+                usage(1_600, 2_000),
+            )],
+            (2, 0, 0),
+        ),
+        expect(
+            "transcript-not-stored",
+            vec![done(
+                job_failed(
+                    EventKind::FixWritten,
+                    "exit status 1: storing the transcript failed",
+                ),
+                usage(3_800, 6_000),
+            )],
+            (4, 2, 0),
+        ),
+        expect(
+            "verifier-transcript-ignored",
+            vec![done(
+                job_failed(
+                    EventKind::ReproductionChecked,
+                    "exit status 1: runner crashed",
+                ),
+                usage(2_000, 3_000),
+            )],
+            (2, 1, 0),
+        ),
     ]
 }
 
@@ -478,6 +518,9 @@ fn refused(violations: Vec<PatchViolation>) -> Want {
 /// change in what `DebugTicket` calls or charges shows up as a mismatch.
 struct Job {
     awaiting: EventKind,
+    /// For an agent job, the `<job>` of the transcript its report names
+    /// (`transcript/<job>`, ADR-069).
+    transcript: Option<&'static str>,
     loads: &'static [&'static str],
     /// The agent, verifier or forge call; the patch check makes none.
     call: Option<Call>,
@@ -500,6 +543,7 @@ const TEST: &str = "reproduction test";
 const DELIVERED_RUN: [Job; 9] = [
     Job {
         awaiting: EventKind::TriageFinished,
+        transcript: Some("triage"),
         loads: &[],
         call: Some(Call::Triage),
         git: &[],
@@ -509,6 +553,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::ReproductionWritten,
+        transcript: Some("reproduction"),
         loads: &[],
         call: Some(Call::WriteReproduction),
         git: &[],
@@ -518,6 +563,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::ReproductionChecked,
+        transcript: None,
         loads: &[TEST],
         call: Some(Call::CheckReproduction),
         git: &[],
@@ -527,6 +573,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::RootCauseProposed,
+        transcript: Some("root-cause"),
         loads: &[TEST],
         call: Some(Call::AnalyzeRootCause),
         git: &[],
@@ -536,6 +583,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::CitationsChecked,
+        transcript: None,
         loads: &[],
         call: Some(Call::VerifyCitations),
         git: &[],
@@ -545,6 +593,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::FixWritten,
+        transcript: Some("fix"),
         loads: &[TEST, "analysis"],
         call: Some(Call::WriteFix),
         git: &[],
@@ -554,6 +603,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::PatchChecked,
+        transcript: None,
         loads: &["diff"],
         call: None,
         git: CHECK_PATCH,
@@ -563,6 +613,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::FixVerified,
+        transcript: None,
         loads: &["diff", TEST],
         call: Some(Call::VerifyFix),
         git: &[],
@@ -572,6 +623,7 @@ const DELIVERED_RUN: [Job; 9] = [
     },
     Job {
         awaiting: EventKind::PullRequestOpened,
+        transcript: None,
         loads: &["diff", TEST, "analysis"],
         call: Some(Call::OpenPullRequest),
         git: &[],
@@ -586,6 +638,9 @@ const DELIVERED_RUN: [Job; 9] = [
 struct Model<'a> {
     fault: Option<&'a Fault>,
     calls: Vec<Call>,
+    /// The run's transcript entries (ADR-069): one per agent job the run
+    /// got an answer for.
+    transcripts: Vec<JobTranscript>,
 }
 
 impl Model<'_> {
@@ -613,7 +668,9 @@ impl Model<'_> {
     /// 1 000 µUSD and 700 µUSD when they fail, measured jobs last 1 000 ms,
     /// verifier and forge failures charge no cost, a backwards reading
     /// within a job charges the job's cost with 0 ms, and a backwards first
-    /// reading ends the run before the job runs.
+    /// reading ends the run before the job runs. An agent job names
+    /// `transcript/<job>` once its agent answered, `NotRun` before that or
+    /// when the injected failure (which names none) hit the agent call.
     fn run(&mut self) -> (Want, (usize, usize, usize)) {
         let mut counts = (0, 0, 0);
         let _ = self.hit(Call::RunId);
@@ -634,11 +691,13 @@ impl Model<'_> {
                 before = self.now(previous);
                 previous = Some(before);
                 if let Some(last) = last.filter(|last| before < *last) {
+                    self.answered(job, Transcript::NotRun);
                     let outcome = job_failed(job.awaiting, &backwards(last, before));
                     return (done(outcome, spent), counts);
                 }
             }
             let mut cost = 0;
+            let mut named = Transcript::NotRun;
             let mut failed: Option<String> = None;
             for what in job.loads {
                 if let Some(FaultKind::Evidence(error)) = self.hit(Call::Get) {
@@ -658,6 +717,7 @@ impl Model<'_> {
                     cost = if job.agent { 700 } else { 0 };
                 } else if job.agent {
                     cost = 1_000;
+                    named = job.transcript.map_or(Transcript::NotRun, transcript);
                 }
             }
             for (call, step) in job.git {
@@ -684,6 +744,7 @@ impl Model<'_> {
                 }
             }
             spent = usage(spent.cost_micro_usd + cost, spent.duration_ms + duration);
+            self.answered(job, named);
             if let Some(detail) = failed {
                 return (done(job_failed(job.awaiting, &detail), spent), counts);
             }
@@ -693,14 +754,36 @@ impl Model<'_> {
         }
         (done(delivered("pull-1"), spent), counts)
     }
+
+    /// The entry of an agent job whose result or failure the run took.
+    fn answered(&mut self, job: &Job, named: Transcript) {
+        if job.agent {
+            self.transcripts.push(JobTranscript {
+                job: job.awaiting,
+                transcript: named,
+            });
+        }
+    }
 }
 
 fn model(fault: &Fault) -> (Want, (usize, usize, usize)) {
     Model {
         fault: Some(fault),
         calls: Vec::new(),
+        transcripts: Vec::new(),
     }
     .run()
+}
+
+/// The transcript entries of the model's run under `fault`.
+fn model_transcripts(fault: Option<&Fault>) -> Vec<JobTranscript> {
+    let mut model = Model {
+        fault,
+        calls: Vec::new(),
+        transcripts: Vec::new(),
+    };
+    let _ = model.run();
+    model.transcripts
 }
 
 /// Every fault point of the delivered run by the model: its call sequence
@@ -710,6 +793,7 @@ fn delivered_fault_points() -> Vec<(String, Fault)> {
     let mut clean = Model {
         fault: None,
         calls: Vec::new(),
+        transcripts: Vec::new(),
     };
     let _ = clean.run();
     let mut points = Vec::new();
@@ -1467,4 +1551,168 @@ fn patch_checked_logs_limits_and_verdict() {
             }]),
         }
     );
+}
+
+// ------------------------------------------------------------ Transcripts
+
+fn entry(job: EventKind, transcript: Transcript) -> JobTranscript {
+    JobTranscript { job, transcript }
+}
+
+/// The run of a scenario's only request.
+fn only_run(name: &str) -> boneli_domain::Run {
+    let played = played(name);
+    match played.results.as_slice() {
+        [Ok(report)] => report.run.clone(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The transcript of the run's last logged event.
+fn last_logged_transcript(name: &str) -> Option<Transcript> {
+    let played = played(name);
+    let (_, log) = played.logs.last().expect("a log");
+    log.events.last().and_then(RunEvent::transcript).cloned()
+}
+
+/// The run keeps the transcript entries the independent model derives,
+/// for the delivered run and every one of its fault scenarios that
+/// finishes (ADR-069, D3).
+#[test]
+fn transcripts_match_the_model() {
+    use EventKind as K;
+    assert_eq!(
+        model_transcripts(None),
+        vec![
+            entry(K::TriageFinished, transcript("triage")),
+            entry(K::ReproductionWritten, transcript("reproduction")),
+            entry(K::RootCauseProposed, transcript("root-cause")),
+            entry(K::FixWritten, transcript("fix")),
+        ]
+    );
+    assert_eq!(only_run("delivered").transcripts(), model_transcripts(None));
+    let mut checked = 0;
+    for (name, fault) in delivered_fault_points() {
+        let played = played(&name);
+        if let [Ok(report)] = played.results.as_slice() {
+            assert_eq!(
+                report.run.transcripts(),
+                model_transcripts(Some(&fault)),
+                "{name}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// The transcript scenarios log exactly what the agent named, and a
+/// verifier's transcript is ignored.
+#[test]
+fn transcript_scenarios_log_what_the_agent_named() {
+    use EventKind as K;
+    assert_eq!(
+        only_run("transcripts-not-produced").transcripts(),
+        [entry(K::TriageFinished, Transcript::NotProduced)]
+    );
+    assert_eq!(
+        only_run("transcript-on-agent-failure").transcripts(),
+        [
+            entry(K::TriageFinished, transcript("triage")),
+            entry(K::ReproductionWritten, transcript("reproduction")),
+        ]
+    );
+    assert_eq!(
+        last_logged_transcript("transcript-on-agent-failure"),
+        Some(transcript("reproduction"))
+    );
+    assert_eq!(
+        only_run("transcript-not-stored").transcripts().last(),
+        Some(&entry(K::FixWritten, Transcript::NotStored))
+    );
+    // The verifier's scripted transcript is not the run's: NotRun, and the
+    // run ends as a failed job, not a domain error.
+    assert_eq!(
+        last_logged_transcript("verifier-transcript-ignored"),
+        Some(Transcript::NotRun)
+    );
+    assert_eq!(
+        only_run("verifier-transcript-ignored").transcripts().len(),
+        2
+    );
+}
+
+/// Storing the reproduction test fails after the agent answered: the
+/// `JobFailed` names the agent's transcript and charges its cost.
+#[test]
+fn put_failure_after_agent_success_keeps_transcript() {
+    let name = "fault-delivered-put-1-unavailable";
+    let run = only_run(name);
+    assert_eq!(run.spent(), usage(2_000, 2_000));
+    assert!(matches!(
+        run.stage(),
+        Stage::Done(Outcome::JobFailed {
+            awaiting: EventKind::ReproductionWritten,
+            ..
+        })
+    ));
+    assert_eq!(
+        last_logged_transcript(name),
+        Some(transcript("reproduction"))
+    );
+}
+
+/// The clock goes backwards within triage, after the agent answered: the
+/// `JobFailed` names triage's transcript, with duration 0.
+#[test]
+fn clock_backwards_after_agent_job_keeps_transcript() {
+    let name = "fault-delivered-now-2-backwards";
+    let run = only_run(name);
+    assert_eq!(run.spent(), usage(1_000, 0));
+    assert!(matches!(
+        run.stage(),
+        Stage::Done(Outcome::JobFailed {
+            awaiting: EventKind::TriageFinished,
+            ..
+        })
+    ));
+    assert_eq!(last_logged_transcript(name), Some(transcript("triage")));
+}
+
+/// A job that ends before its agent is called names no transcript: the
+/// clock went backwards before `write_reproduction`, or loading the test
+/// failed before `analyze_root_cause`.
+#[test]
+fn failure_before_agent_call_is_not_run() {
+    for (name, awaiting, agent_calls) in [
+        (
+            "fault-delivered-now-3-backwards",
+            EventKind::ReproductionWritten,
+            1,
+        ),
+        (
+            "fault-delivered-get-2-unavailable",
+            EventKind::RootCauseProposed,
+            2,
+        ),
+    ] {
+        let played = played(name);
+        assert_eq!(played.agent.len(), agent_calls, "{name}");
+        let run = only_run(name);
+        assert!(
+            matches!(run.stage(), Stage::Done(Outcome::JobFailed { awaiting: a, .. }) if a == awaiting),
+            "{name}: {:?}",
+            run.stage()
+        );
+        assert_eq!(
+            last_logged_transcript(name),
+            Some(Transcript::NotRun),
+            "{name}"
+        );
+        assert_eq!(
+            run.transcripts().last(),
+            Some(&entry(awaiting, Transcript::NotRun)),
+            "{name}"
+        );
+    }
 }

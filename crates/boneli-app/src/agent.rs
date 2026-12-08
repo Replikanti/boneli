@@ -5,11 +5,19 @@
 //! `Evidence` port, and the reports carry the bytes the agent produced and
 //! the provider cost of the job in micro-USD (ADR-002, D3). The duration is
 //! measured by `DebugTicket` with the `Clock` port, not reported here.
+//!
+//! Every report, and every [`JobFailure`] of an agent, names the job's
+//! model transcript (ADR-069, D3): [`Transcript::Stored`] with the
+//! reference the adapter got from the `Evidence` port the root shares with
+//! `DebugTicket`, [`Transcript::NotProduced`] from an adapter that keeps
+//! none, [`Transcript::NotStored`] when the model may have run and nothing was
+//! stored, and on a failure [`Transcript::NotRun`] when the model never
+//! started. The contract clause `transcript-stored` checks it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use boneli_domain::{Citation, CommitSha, Outcome, RunId, Ticket, TriageVerdict};
+use boneli_domain::{Citation, CommitSha, Outcome, RunId, Ticket, Transcript, TriageVerdict};
 
 use crate::job::JobFailure;
 
@@ -44,6 +52,8 @@ pub struct TriageReport {
     pub verdict: TriageVerdict,
     /// What the job cost, in micro-USD.
     pub cost_micro_usd: u64,
+    /// The job's model transcript (ADR-069).
+    pub transcript: Transcript,
 }
 
 /// Input of the job that writes the reproduction test.
@@ -62,6 +72,8 @@ pub struct Written {
     pub content: Vec<u8>,
     /// What the job cost, in micro-USD.
     pub cost_micro_usd: u64,
+    /// The job's model transcript (ADR-069).
+    pub transcript: Transcript,
 }
 
 /// Input of the root-cause analysis job.
@@ -84,6 +96,8 @@ pub struct RootCauseReport {
     pub citations: Vec<Citation>,
     /// What the job cost, in micro-USD.
     pub cost_micro_usd: u64,
+    /// The job's model transcript (ADR-069).
+    pub transcript: Transcript,
 }
 
 /// Input of the job that writes the fix.

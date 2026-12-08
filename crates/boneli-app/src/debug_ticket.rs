@@ -20,6 +20,15 @@
 //! so the event fits a log line (ADR-023, D2). A
 //! failure of the event store itself returns [`DebugTicketError::Store`] at
 //! once, and the log stays the prefix of accepted events.
+//!
+//! Every agent result and every `JobFailed` names the job's [`Transcript`]
+//! (ADR-069, D3): the agent's report or failure gives it, and so does an
+//! agent job that then fails in `DebugTicket` (storing its content, a clock
+//! that went backwards). A job that never reached the agent, and every
+//! verifier, patch-check and forge job, names [`Transcript::NotRun`]; the
+//! transcript a `Verifier` or `Forge` failure carries is ignored.
+//! `DebugTicket` does not read the reference back: the composition root
+//! hands the agent and the use case the same `Evidence` store.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -31,7 +40,7 @@ use core::fmt;
 use boneli_domain::{
     Budget, Citation, CitationStatus, CommitSha, DomainError, EventKind, EvidenceRef, FixChecks,
     Outcome, PatchCheck, PatchLimits, Run, RunCommand, RunEvent, RunId, Stage, TestStatus, Ticket,
-    TriageVerdict, Usage, patch_policy,
+    Transcript, TriageVerdict, Usage, patch_policy,
 };
 
 use crate::agent::{
@@ -168,52 +177,89 @@ enum Produced {
 }
 
 impl Produced {
-    fn into_event(self, usage: Usage) -> RunEvent {
+    /// The event; `transcript` fills the four agent results and is unused
+    /// for the others.
+    fn into_event(self, usage: Usage, transcript: Transcript) -> RunEvent {
         match self {
-            Produced::Triage(verdict) => RunEvent::TriageFinished { verdict, usage },
-            Produced::Reproduction(test) => RunEvent::ReproductionWritten { test, usage },
+            Produced::Triage(verdict) => RunEvent::TriageFinished {
+                verdict,
+                usage,
+                transcript,
+            },
+            Produced::Reproduction(test) => RunEvent::ReproductionWritten {
+                test,
+                usage,
+                transcript,
+            },
             Produced::ReproductionStatus(status) => RunEvent::ReproductionChecked { status, usage },
             Produced::RootCause(analysis, citations) => RunEvent::RootCauseProposed {
                 analysis,
                 citations,
                 usage,
+                transcript,
             },
             Produced::Citations(results) => RunEvent::CitationsChecked { results, usage },
-            Produced::Fix(diff) => RunEvent::FixWritten { diff, usage },
+            Produced::Fix(diff) => RunEvent::FixWritten {
+                diff,
+                usage,
+                transcript,
+            },
             Produced::Patch(check) => RunEvent::PatchChecked { check, usage },
             Produced::Checks(checks) => RunEvent::FixVerified { checks, usage },
         }
     }
 }
 
-/// The end of a measured job: its provider cost, and what it produced or
-/// the failure detail.
+/// The end of a measured job: its provider cost, its transcript, and what
+/// it produced or the failure detail.
 struct Job {
     cost_micro_usd: u64,
+    transcript: Transcript,
     result: Result<Produced, String>,
 }
 
 impl Job {
+    /// A job that ran no model: a verifier or the patch check.
     fn done(cost_micro_usd: u64, produced: Produced) -> Job {
         Job {
             cost_micro_usd,
+            transcript: Transcript::NotRun,
             result: Ok(produced),
         }
     }
 
+    /// A job that ended before any model ran, or ran none.
     fn failed(cost_micro_usd: u64, detail: String) -> Job {
         Job {
             cost_micro_usd,
+            transcript: Transcript::NotRun,
             result: Err(detail),
         }
     }
 
-    /// An agent failure charges the cost the agent ran up.
-    fn agent_failed(failure: JobFailure) -> Job {
-        Job::failed(failure.cost_micro_usd(), String::from(failure.detail()))
+    /// An agent job that answered: its cost and transcript as reported,
+    /// and what `DebugTicket` made of its output (storing it can still
+    /// fail, and the transcript stays).
+    fn agent(cost_micro_usd: u64, transcript: Transcript, result: Result<Produced, String>) -> Job {
+        Job {
+            cost_micro_usd,
+            transcript,
+            result,
+        }
     }
 
-    /// A verifier spends no provider budget (ADR-004, D5).
+    /// An agent failure charges the cost the agent ran up and names its
+    /// transcript.
+    fn agent_failed(failure: JobFailure) -> Job {
+        Job::agent(
+            failure.cost_micro_usd(),
+            failure.transcript().clone(),
+            Err(String::from(failure.detail())),
+        )
+    }
+
+    /// A verifier spends no provider budget (ADR-004, D5) and runs no model:
+    /// a transcript it names is ignored (ADR-069, D3).
     fn verifier_failed(failure: &JobFailure) -> Job {
         Job::failed(0, String::from(failure.detail()))
     }
@@ -226,12 +272,13 @@ struct Input {
     patch_limits: PatchLimits,
 }
 
-/// A forge failure carries no usage (ADR-002, D3). Its detail is capped
-/// like every `JobFailed` detail ([`cap_detail`]).
+/// A forge failure carries no usage (ADR-002, D3) and no transcript. Its
+/// detail is capped like every `JobFailed` detail ([`cap_detail`]).
 fn forge_failed(detail: String) -> RunEvent {
     RunEvent::JobFailed {
         detail: cap_detail(detail),
         usage: Usage::default(),
+        transcript: Transcript::NotRun,
     }
 }
 
@@ -360,9 +407,11 @@ impl DebugTicket<'_> {
                     previous: previous.cloned(),
                 };
                 match self.agent.triage(&request) {
-                    Ok(report) => {
-                        Job::done(report.cost_micro_usd, Produced::Triage(report.verdict))
-                    }
+                    Ok(report) => Job::agent(
+                        report.cost_micro_usd,
+                        report.transcript,
+                        Ok(Produced::Triage(report.verdict)),
+                    ),
                     Err(failure) => Job::agent_failed(failure),
                 }
             }),
@@ -377,12 +426,12 @@ impl DebugTicket<'_> {
             RunCommand::WriteReproduction { ticket, base } => self.measured(last, || {
                 let request = ReproductionRequest { ticket, base };
                 match self.agent.write_reproduction(&request) {
-                    Ok(written) => Job {
-                        cost_micro_usd: written.cost_micro_usd,
-                        result: self
-                            .store("reproduction test", &written.content)
+                    Ok(written) => Job::agent(
+                        written.cost_micro_usd,
+                        written.transcript,
+                        self.store("reproduction test", &written.content)
                             .map(Produced::Reproduction),
-                    },
+                    ),
                     Err(failure) => Job::agent_failed(failure),
                 }
             }),
@@ -403,12 +452,12 @@ impl DebugTicket<'_> {
                 };
                 let request = RootCauseRequest { ticket, base, test };
                 match self.agent.analyze_root_cause(&request) {
-                    Ok(report) => Job {
-                        cost_micro_usd: report.cost_micro_usd,
-                        result: self
-                            .store("analysis", &report.analysis)
+                    Ok(report) => Job::agent(
+                        report.cost_micro_usd,
+                        report.transcript,
+                        self.store("analysis", &report.analysis)
                             .map(|analysis| Produced::RootCause(analysis, report.citations)),
-                    },
+                    ),
                     Err(failure) => Job::agent_failed(failure),
                 }
             }),
@@ -438,10 +487,11 @@ impl DebugTicket<'_> {
                     analysis,
                 };
                 match self.agent.write_fix(&request) {
-                    Ok(written) => Job {
-                        cost_micro_usd: written.cost_micro_usd,
-                        result: self.store("diff", &written.content).map(Produced::Fix),
-                    },
+                    Ok(written) => Job::agent(
+                        written.cost_micro_usd,
+                        written.transcript,
+                        self.store("diff", &written.content).map(Produced::Fix),
+                    ),
                     Err(failure) => Job::agent_failed(failure),
                 }
             }),
@@ -557,16 +607,20 @@ impl DebugTicket<'_> {
     /// usage; a second reading lower than the first ends it with duration 0
     /// and the job's cost. A clock that goes backwards would under-charge
     /// the duration budget, and ending the run stops all further spending.
+    /// The first case names no transcript (no job ran); the second names
+    /// the job's (ADR-069, D3).
     fn measured(&self, last: &Cell<Option<u64>>, job: impl FnOnce() -> Job) -> RunEvent {
         let before = self.clock.now_ms();
         if let Some(previous) = last.get().filter(|previous| before < *previous) {
             return RunEvent::JobFailed {
                 detail: format!("the clock went backwards: {previous} ms, then {before} ms"),
                 usage: Usage::default(),
+                transcript: Transcript::NotRun,
             };
         }
         let Job {
             cost_micro_usd,
+            transcript,
             result,
         } = job();
         let after = self.clock.now_ms();
@@ -578,6 +632,7 @@ impl DebugTicket<'_> {
                     cost_micro_usd,
                     duration_ms: 0,
                 },
+                transcript,
             };
         };
         let usage = Usage {
@@ -585,10 +640,11 @@ impl DebugTicket<'_> {
             duration_ms,
         };
         match result {
-            Ok(produced) => produced.into_event(usage),
+            Ok(produced) => produced.into_event(usage, transcript),
             Err(detail) => RunEvent::JobFailed {
                 detail: cap_detail(detail),
                 usage,
+                transcript,
             },
         }
     }

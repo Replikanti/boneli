@@ -3,14 +3,17 @@
 //! Every job result carries the job's [`Usage`]; the two forge results
 //! (`QuestionsPosted`, `PullRequestOpened`) and the ticket spend no agent
 //! budget and carry none. `PatchChecked` is the patch policy's result
-//! between `FixWritten` and `FixVerified` (ADR-023, D1).
+//! between `FixWritten` and `FixVerified` (ADR-023, D1). The four agent
+//! results and `JobFailed` also carry the job's [`Transcript`]: the
+//! reference of the stored model transcript, or why there is none
+//! (ADR-069, D2).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::budget::Usage;
 use crate::gate::{CitationStatus, FixChecks, PatchCheck, TestStatus};
-use crate::values::{Citation, CommitSha, EvidenceRef, Ticket};
+use crate::values::{Citation, CommitSha, EvidenceRef, Ticket, Transcript};
 
 /// The result of triage.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub enum RunEvent {
         verdict: TriageVerdict,
         /// What the job consumed.
         usage: Usage,
+        /// The job's model transcript (ADR-069).
+        transcript: Transcript,
     },
     /// The forge posted the triage questions.
     QuestionsPosted {
@@ -52,6 +57,8 @@ pub enum RunEvent {
         test: EvidenceRef,
         /// What the job consumed.
         usage: Usage,
+        /// The job's model transcript (ADR-069).
+        transcript: Transcript,
     },
     /// The reproduction test ran on the base SHA.
     ReproductionChecked {
@@ -68,6 +75,8 @@ pub enum RunEvent {
         citations: Vec<Citation>,
         /// What the job consumed.
         usage: Usage,
+        /// The job's model transcript (ADR-069).
+        transcript: Transcript,
     },
     /// The citations were verified against the base SHA.
     CitationsChecked {
@@ -82,6 +91,8 @@ pub enum RunEvent {
         diff: EvidenceRef,
         /// What the job consumed.
         usage: Usage,
+        /// The job's model transcript (ADR-069).
+        transcript: Transcript,
     },
     /// The patch policy judged the diff, applied to the base (ADR-023).
     PatchChecked {
@@ -110,6 +121,10 @@ pub enum RunEvent {
         detail: String,
         /// What the job consumed before it failed.
         usage: Usage,
+        /// The transcript of the agent job that failed; [`Transcript::NotRun`]
+        /// when the run waited for a verifier, patch-check or forge result,
+        /// because no model ran (ADR-069, D2).
+        transcript: Transcript,
     },
 }
 
@@ -158,6 +173,18 @@ impl EventKind {
         EventKind::PullRequestOpened,
         EventKind::JobFailed,
     ];
+
+    /// Whether this kind is the result of an agent job, the four kinds
+    /// that carry a model's [`Transcript`] (ADR-069, D2).
+    pub fn is_agent_result(self) -> bool {
+        matches!(
+            self,
+            EventKind::TriageFinished
+                | EventKind::ReproductionWritten
+                | EventKind::RootCauseProposed
+                | EventKind::FixWritten
+        )
+    }
 }
 
 impl RunEvent {
@@ -194,6 +221,25 @@ impl RunEvent {
             | RunEvent::PatchChecked { usage, .. }
             | RunEvent::FixVerified { usage, .. }
             | RunEvent::JobFailed { usage, .. } => Some(*usage),
+        }
+    }
+
+    /// The transcript the event carries; `None` for the seven kinds that
+    /// carry none (ADR-069, D2).
+    pub fn transcript(&self) -> Option<&Transcript> {
+        match self {
+            RunEvent::TriageFinished { transcript, .. }
+            | RunEvent::ReproductionWritten { transcript, .. }
+            | RunEvent::RootCauseProposed { transcript, .. }
+            | RunEvent::FixWritten { transcript, .. }
+            | RunEvent::JobFailed { transcript, .. } => Some(transcript),
+            RunEvent::TicketReceived { .. }
+            | RunEvent::QuestionsPosted { .. }
+            | RunEvent::ReproductionChecked { .. }
+            | RunEvent::CitationsChecked { .. }
+            | RunEvent::PatchChecked { .. }
+            | RunEvent::FixVerified { .. }
+            | RunEvent::PullRequestOpened { .. } => None,
         }
     }
 }

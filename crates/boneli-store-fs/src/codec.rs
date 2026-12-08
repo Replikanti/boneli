@@ -1,9 +1,9 @@
-//! The run log format, version 2 (ADR-012, D3; ADR-023, D7): one JSON
-//! object per line, encoded and decoded by hand over `boneli_json::Value`
-//! (ADR-008).
+//! The run log format, version 3 (ADR-012, D3; ADR-023, D7; ADR-069, D5):
+//! one JSON object per line, encoded and decoded by hand over
+//! `boneli_json::Value` (ADR-008).
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-run-log","version":2,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
+//! `{"format":"boneli-run-log","version":3,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
 //! every further line is one event, `{"event":"<RunEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. Enums without data are their variant names, numbers
@@ -11,13 +11,16 @@
 //! violations and their payloads) are objects, `{"kind":"<variant>", ...}`
 //! with the variant's fields in declaration order; a payload that is an
 //! enum without data is named for its type (`problem`, `class`, `marker`).
+//! The transcript of the four agent results and `JobFailed` is their last
+//! key, `"transcript":{"kind":"Stored","reference":s}` or
+//! `{"kind":"NotProduced"}`, `{"kind":"NotRun"}`, `{"kind":"NotStored"}`.
 //!
-//! Version 2 added `PatchChecked` between `FixWritten` and `FixVerified`.
-//! Version 1 logs are read with the same decoder, except that a version 1
-//! log holding `FixWritten` or `PatchChecked` is refused: after
-//! `FixWritten` the run table of version 2 expects another event, so such a
-//! log would replay to another run ([`admits`]). New logs are written as
-//! version 2 only.
+//! Version 2 added `PatchChecked` between `FixWritten` and `FixVerified`,
+//! version 3 the transcripts. Logs of versions 1 and 2 are refused
+//! (ADR-069, D5): their agent events name no transcript, and reading them
+//! would need a value that says "not recorded", which the domain would
+//! then have to accept on events where no model ran. No such log exists
+//! outside tests: nothing but the replay gate writes run logs yet.
 //!
 //! Decoding is strict and fails closed: a wrong type, a missing or unknown
 //! key, an unknown variant, a number that is not a `u64` (or a `u32` for a
@@ -37,7 +40,7 @@ use boneli_domain::{
     Budget, ChangeProblem, CheckStatus, Citation, CitationProblem, CitationStatus, CommitSha,
     EventKind, EvidenceRef, FixChecks, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
     PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, TestStatus, Ticket,
-    TicketSource, TriageVerdict, UnreadablePath, Usage,
+    TicketSource, Transcript, TriageVerdict, UnreadablePath, Usage,
 };
 use boneli_json::{Limits, Object, Value};
 
@@ -48,50 +51,22 @@ pub const MAX_LINE_BYTES: usize = 8_388_608;
 
 /// The deepest nesting of a line: the schema's own depth, event → `check`
 /// → `verdict` → `violations` → violation → `problem` (ADR-023, D7; 3 in
-/// version 1, ADR-012 D3).
+/// version 1, ADR-012 D3). A transcript object adds depth 2 only, so
+/// version 3 keeps the limit (ADR-069, D5).
 pub const MAX_DEPTH: usize = 6;
 
 /// The most values in one line: 2^16, where the per-value memory term of
 /// ADR-008 D5 (136 B × 65,536 = 8.5 MiB) matches the byte term (ADR-012,
-/// D3). Admits 13,105 citations or 65,528 questions in one event.
+/// D3). Admits 13,105 citations or 65,525 questions in one event with a
+/// stored transcript (ADR-069, D5): `TriageFinished` is 11 values plus one
+/// per question, `RootCauseProposed` 10 plus 5 per citation.
 pub const MAX_VALUES: usize = 65_536;
 
 /// The `format` of the header.
 const FORMAT: &str = "boneli-run-log";
 
-/// The version of a log's format, from its header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Version {
-    /// ADR-012: no `PatchChecked`, `FixVerified` after `FixWritten`.
-    V1,
-    /// ADR-023: `PatchChecked` between `FixWritten` and `FixVerified`.
-    V2,
-}
-
-/// The version new logs are written in.
-pub(crate) const CURRENT: Version = Version::V2;
-
-fn version_number(version: Version) -> u64 {
-    match version {
-        Version::V1 => 1,
-        Version::V2 => 2,
-    }
-}
-
-/// Whether a log of `version` may hold an event of `kind`: a version 1
-/// log may not hold `FixWritten`, because the version 2 table expects
-/// `PatchChecked` after it where version 1 expected `FixVerified`, and it
-/// cannot hold `PatchChecked`, which version 1 did not have. A version 1
-/// log that ends before the fix still replays the same, so a previous-run
-/// lookup (ADR-004, D6) on it works.
-pub(crate) fn admits(version: Version, kind: EventKind) -> Result<(), Malformed> {
-    match (version, kind) {
-        (Version::V1, EventKind::FixWritten | EventKind::PatchChecked) => Err(Malformed::Line(
-            "a version 1 log cannot hold the fix: version 2 checks the patch after it",
-        )),
-        _ => Ok(()),
-    }
-}
+/// The one version this store reads and writes (ADR-069, D5).
+const VERSION: u64 = 3;
 
 /// Why a line does not decode. Only static text, so no content of the line
 /// can reach an error detail.
@@ -471,11 +446,31 @@ fn patch_check_value(check: &PatchCheck) -> Value {
     Value::Object(o)
 }
 
-/// The header of a run's log, in `version`.
-pub(crate) fn encode_header(id: &RunId, start: &RunStart, version: Version) -> Value {
+fn transcript_value(transcript: &Transcript) -> Value {
+    let mut o = Object::with_capacity(2);
+    match transcript {
+        Transcript::Stored(reference) => {
+            o.insert("kind", "Stored");
+            o.insert("reference", reference.as_str());
+        }
+        Transcript::NotProduced => {
+            o.insert("kind", "NotProduced");
+        }
+        Transcript::NotRun => {
+            o.insert("kind", "NotRun");
+        }
+        Transcript::NotStored => {
+            o.insert("kind", "NotStored");
+        }
+    }
+    Value::Object(o)
+}
+
+/// The header of a run's log.
+pub(crate) fn encode_header(id: &RunId, start: &RunStart) -> Value {
     let mut o = Object::with_capacity(5);
     o.insert("format", FORMAT);
-    o.insert("version", version_number(version));
+    o.insert("version", VERSION);
     o.insert("run", id.as_str());
     o.insert("budget", budget_value(&start.budget));
     o.insert(
@@ -491,7 +486,7 @@ pub(crate) fn encode_header(id: &RunId, start: &RunStart, version: Version) -> V
 /// One event. The match is exhaustive, so a new `RunEvent` variant does not
 /// compile until it has an encoding.
 pub(crate) fn encode_event(event: &RunEvent) -> Value {
-    let mut o = Object::with_capacity(4);
+    let mut o = Object::with_capacity(5);
     o.insert("event", kind_name(event.kind()));
     match event {
         RunEvent::TicketReceived { ticket, base } => {
@@ -503,7 +498,11 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
             o.insert("ticket", Value::Object(t));
             o.insert("base", base.as_str());
         }
-        RunEvent::TriageFinished { verdict, usage } => {
+        RunEvent::TriageFinished {
+            verdict,
+            usage,
+            transcript,
+        } => {
             let mut v = Object::with_capacity(2);
             match verdict {
                 TriageVerdict::Ready => {
@@ -516,13 +515,19 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
             }
             o.insert("verdict", Value::Object(v));
             o.insert("usage", usage_value(usage));
+            o.insert("transcript", transcript_value(transcript));
         }
         RunEvent::QuestionsPosted { reference } | RunEvent::PullRequestOpened { reference } => {
             o.insert("reference", reference.as_str());
         }
-        RunEvent::ReproductionWritten { test, usage } => {
+        RunEvent::ReproductionWritten {
+            test,
+            usage,
+            transcript,
+        } => {
             o.insert("test", test.as_str());
             o.insert("usage", usage_value(usage));
+            o.insert("transcript", transcript_value(transcript));
         }
         RunEvent::ReproductionChecked { status, usage } => {
             o.insert("status", test_status_name(*status));
@@ -532,6 +537,7 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
             analysis,
             citations,
             usage,
+            transcript,
         } => {
             o.insert("analysis", analysis.as_str());
             let list = citations
@@ -547,6 +553,7 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
                 .collect();
             o.insert("citations", Value::Array(list));
             o.insert("usage", usage_value(usage));
+            o.insert("transcript", transcript_value(transcript));
         }
         RunEvent::CitationsChecked { results, usage } => {
             let list = results
@@ -556,9 +563,14 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
             o.insert("results", Value::Array(list));
             o.insert("usage", usage_value(usage));
         }
-        RunEvent::FixWritten { diff, usage } => {
+        RunEvent::FixWritten {
+            diff,
+            usage,
+            transcript,
+        } => {
             o.insert("diff", diff.as_str());
             o.insert("usage", usage_value(usage));
+            o.insert("transcript", transcript_value(transcript));
         }
         RunEvent::PatchChecked { check, usage } => {
             o.insert("check", patch_check_value(check));
@@ -583,9 +595,14 @@ pub(crate) fn encode_event(event: &RunEvent) -> Value {
             o.insert("checks", Value::Object(c));
             o.insert("usage", usage_value(usage));
         }
-        RunEvent::JobFailed { detail, usage } => {
+        RunEvent::JobFailed {
+            detail,
+            usage,
+            transcript,
+        } => {
             o.insert("detail", detail.as_str());
             o.insert("usage", usage_value(usage));
+            o.insert("transcript", transcript_value(transcript));
         }
     }
     Value::Object(o)
@@ -642,6 +659,23 @@ fn usage(o: &Object) -> Decoded<Usage> {
 
 fn evidence_ref(o: &Object, key: &'static str) -> Decoded<EvidenceRef> {
     EvidenceRef::parse(&string(o, key)?).map_err(|_| Malformed::Field(key, "a blank reference"))
+}
+
+/// The transcript at `"transcript"` (ADR-069, D5): exactly the keys of its
+/// kind, and a reference the domain accepts.
+fn transcript(o: &Object) -> Decoded<Transcript> {
+    let value = member(o, "transcript")?;
+    let unit = |transcript| object(value, "transcript", &["kind"]).map(|_| transcript);
+    match kind_of(value, "transcript")? {
+        "Stored" => {
+            let t = object(value, "transcript", &["kind", "reference"])?;
+            Ok(Transcript::Stored(evidence_ref(t, "reference")?))
+        }
+        "NotProduced" => unit(Transcript::NotProduced),
+        "NotRun" => unit(Transcript::NotRun),
+        "NotStored" => unit(Transcript::NotStored),
+        _ => Err(UNKNOWN_KIND),
+    }
 }
 
 fn commit_sha(o: &Object, key: &'static str) -> Decoded<CommitSha> {
@@ -903,23 +937,27 @@ fn patch_check(value: &Value) -> Decoded<PatchCheck> {
     }
 }
 
-/// The header: the run id, how the run started and the log's version.
-pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart, Version)> {
+/// The header: the run id and how the run started, in version 3.
+pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
     let o = value
         .as_object()
         .ok_or(Malformed::Line("the header is not an object"))?;
     if o.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(Malformed::Line("not a boneli run log"));
     }
-    let version = match o
+    match o
         .get("version")
         .and_then(Value::as_number)
         .map(|n| n.as_str())
     {
-        Some("1") => Version::V1,
-        Some("2") => Version::V2,
+        Some("3") => {}
+        Some("1" | "2") => {
+            return Err(Malformed::Line(
+                "a log before version 3, whose events name no transcript",
+            ));
+        }
         _ => return Err(Malformed::Line("an unsupported log version")),
-    };
+    }
     let o = object(
         value,
         "header",
@@ -944,7 +982,6 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart, Version)
             },
             previous,
         },
-        version,
     ))
 }
 
@@ -979,7 +1016,7 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             }
         }
         EventKind::TriageFinished => {
-            let o = object(value, "event", &["event", "verdict", "usage"])?;
+            let o = object(value, "event", &["event", "verdict", "usage", "transcript"])?;
             let verdict = member(o, "verdict")?;
             let kind = verdict
                 .as_object()
@@ -1004,6 +1041,7 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             RunEvent::TriageFinished {
                 verdict,
                 usage: usage(o)?,
+                transcript: transcript(o)?,
             }
         }
         EventKind::QuestionsPosted => {
@@ -1013,10 +1051,11 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             }
         }
         EventKind::ReproductionWritten => {
-            let o = object(value, "event", &["event", "test", "usage"])?;
+            let o = object(value, "event", &["event", "test", "usage", "transcript"])?;
             RunEvent::ReproductionWritten {
                 test: evidence_ref(o, "test")?,
                 usage: usage(o)?,
+                transcript: transcript(o)?,
             }
         }
         EventKind::ReproductionChecked => {
@@ -1027,7 +1066,11 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             }
         }
         EventKind::RootCauseProposed => {
-            let o = object(value, "event", &["event", "analysis", "citations", "usage"])?;
+            let o = object(
+                value,
+                "event",
+                &["event", "analysis", "citations", "usage", "transcript"],
+            )?;
             let citations = member(o, "citations")?
                 .as_array()
                 .ok_or(Malformed::Field("citations", "not an array"))?
@@ -1047,6 +1090,7 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
                 analysis: evidence_ref(o, "analysis")?,
                 citations,
                 usage: usage(o)?,
+                transcript: transcript(o)?,
             }
         }
         EventKind::CitationsChecked => {
@@ -1068,10 +1112,11 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             }
         }
         EventKind::FixWritten => {
-            let o = object(value, "event", &["event", "diff", "usage"])?;
+            let o = object(value, "event", &["event", "diff", "usage", "transcript"])?;
             RunEvent::FixWritten {
                 diff: evidence_ref(o, "diff")?,
                 usage: usage(o)?,
+                transcript: transcript(o)?,
             }
         }
         EventKind::PatchChecked => {
@@ -1118,10 +1163,11 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<RunEvent> {
             }
         }
         EventKind::JobFailed => {
-            let o = object(value, "event", &["event", "detail", "usage"])?;
+            let o = object(value, "event", &["event", "detail", "usage", "transcript"])?;
             RunEvent::JobFailed {
                 detail: string(o, "detail")?,
                 usage: usage(o)?,
+                transcript: transcript(o)?,
             }
         }
     };
@@ -1188,11 +1234,10 @@ fn checked_line<T: PartialEq>(
     }
 }
 
-/// The header line of a new log, in the [`CURRENT`] version, without its
-/// `\n`.
+/// The header line of a new log, without its `\n`.
 pub(crate) fn header_line(id: &RunId, start: &RunStart) -> Result<Vec<u8>, Unwritable> {
-    let want = (id.clone(), start.clone(), CURRENT);
-    checked_line(&encode_header(id, start, CURRENT), &want, decode_header)
+    let want = (id.clone(), start.clone());
+    checked_line(&encode_header(id, start), &want, decode_header)
 }
 
 /// The line of an event, without its `\n`.
@@ -1217,18 +1262,14 @@ fn read_line<T>(
     Ok(decoded)
 }
 
-/// The header of a stored log, of either version.
-pub(crate) fn read_header(line: &[u8]) -> Decoded<(RunId, RunStart, Version)> {
-    read_line(line, decode_header, |(id, start, version)| {
-        encode_header(id, start, *version)
-    })
+/// The header of a stored log; one before version 3 is refused.
+pub(crate) fn read_header(line: &[u8]) -> Decoded<(RunId, RunStart)> {
+    read_line(line, decode_header, |(id, start)| encode_header(id, start))
 }
 
-/// One stored event of a log in `version` ([`admits`]).
-pub(crate) fn read_event(line: &[u8], version: Version) -> Decoded<RunEvent> {
-    let event = read_line(line, decode_event, encode_event)?;
-    admits(version, event.kind())?;
-    Ok(event)
+/// One stored event.
+pub(crate) fn read_event(line: &[u8]) -> Decoded<RunEvent> {
+    read_line(line, decode_event, encode_event)
 }
 
 #[cfg(test)]
@@ -1544,6 +1585,17 @@ mod tests {
         checks
     }
 
+    /// The four transcripts, the stored one under `t` plus a marker so a
+    /// blank text still makes a reference.
+    fn transcripts(t: &str) -> [Transcript; 4] {
+        [
+            Transcript::Stored(reference(&format!("t{t}"))),
+            Transcript::NotProduced,
+            Transcript::NotRun,
+            Transcript::NotStored,
+        ]
+    }
+
     /// Events of every kind, with every value of every enum, every text of
     /// [`texts`], zero and `u64::MAX` usage and a citation line of
     /// `u32::MAX`, and every patch check of [`every_patch_check`].
@@ -1572,6 +1624,7 @@ mod tests {
                     questions: vec![text.clone(), String::new()],
                 },
                 usage,
+                transcript: transcripts(&text)[k % 4].clone(),
             });
             events.push(RunEvent::QuestionsPosted {
                 reference: text.clone(),
@@ -1582,6 +1635,7 @@ mod tests {
             events.push(RunEvent::JobFailed {
                 detail: text.clone(),
                 usage,
+                transcript: transcripts(&text)[(k + 1) % 4].clone(),
             });
             events.push(RunEvent::RootCauseProposed {
                 analysis: reference(&format!("a{text}")),
@@ -1592,6 +1646,7 @@ mod tests {
                     quote: text.clone(),
                 }],
                 usage,
+                transcript: transcripts(&text)[(k + 2) % 4].clone(),
             });
         }
         for source in SOURCES {
@@ -1605,27 +1660,33 @@ mod tests {
                 base: sha(),
             });
         }
-        for usage in usages() {
+        for (k, usage) in usages().into_iter().enumerate() {
+            let transcript = |n: usize| transcripts("sha256:0f")[(k + n) % 4].clone();
             events.push(RunEvent::TriageFinished {
                 verdict: TriageVerdict::Ready,
                 usage,
+                transcript: transcript(0),
             });
             events.push(RunEvent::TriageFinished {
                 verdict: TriageVerdict::NeedsInformation { questions: vec![] },
                 usage,
+                transcript: transcript(1),
             });
             events.push(RunEvent::ReproductionWritten {
                 test: reference("sha256:00"),
                 usage,
+                transcript: transcript(2),
             });
             events.push(RunEvent::FixWritten {
                 diff: reference("d"),
                 usage,
+                transcript: transcript(3),
             });
             events.push(RunEvent::RootCauseProposed {
                 analysis: reference("a"),
                 citations: vec![],
                 usage,
+                transcript: transcript(0),
             });
             events.push(RunEvent::CitationsChecked {
                 results: CITATION_STATUSES.to_vec(),
@@ -1679,7 +1740,7 @@ mod tests {
         for event in &events {
             let line = event_line(event).expect("writable");
             assert!(!line.contains(&b'\n'), "{event:?}");
-            assert_eq!(read_event(&line, CURRENT).as_ref(), Ok(event));
+            assert_eq!(read_event(&line).as_ref(), Ok(event));
         }
         assert_eq!(SOURCES.len(), 4);
         assert_eq!(TEST_STATUSES.len(), 6);
@@ -1698,48 +1759,48 @@ mod tests {
             };
             let id = RunId::new(String::from(id));
             let line = header_line(&id, &start).expect("writable");
-            assert_eq!(read_header(&line), Ok((id, start, CURRENT)));
+            assert_eq!(read_header(&line), Ok((id, start)));
         }
     }
 
-    /// The on-disk format of version 1, pinned: a hand-written v1 log
-    /// decodes to a known `RunLog`, and encoding that log gives the bytes
-    /// back exactly. Its event lines are version 2 lines too; as a version
-    /// 1 log it holds `FixWritten`, which [`admits`] refuses there.
+    /// The on-disk format of version 3, pinned: a hand-written log of every
+    /// event kind and every transcript case decodes to a known `RunLog`,
+    /// and encoding that log gives the bytes back exactly.
     #[test]
-    fn golden_v1_log() {
+    fn golden_v3_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":1,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
+            r#"{"format":"boneli-run-log","version":3,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
             "\n",
             r#"{"event":"TicketReceived","ticket":{"source":"GitLab","key":"BUG-17","title":"Total \"off\"","body":"line 1\nline 2\u0000"},"base":"0123456789abcdef0123456789abcdef01234567"}"#,
             "\n",
-            r#"{"event":"TriageFinished","verdict":{"kind":"NeedsInformation","questions":["Which record?"]},"usage":{"cost_micro_usd":1000,"duration_ms":100}}"#,
+            r#"{"event":"TriageFinished","verdict":{"kind":"NeedsInformation","questions":["Which record?"]},"usage":{"cost_micro_usd":1000,"duration_ms":100},"transcript":{"kind":"NotProduced"}}"#,
             "\n",
-            r#"{"event":"TriageFinished","verdict":{"kind":"Ready"},"usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
+            r#"{"event":"TriageFinished","verdict":{"kind":"Ready"},"usage":{"cost_micro_usd":0,"duration_ms":0},"transcript":{"kind":"Stored","reference":"sha256:t1"}}"#,
             "\n",
             r#"{"event":"QuestionsPosted","reference":"issue-comment/55"}"#,
             "\n",
-            r#"{"event":"ReproductionWritten","test":"sha256:aa","usage":{"cost_micro_usd":1,"duration_ms":2}}"#,
+            r#"{"event":"ReproductionWritten","test":"sha256:aa","usage":{"cost_micro_usd":1,"duration_ms":2},"transcript":{"kind":"Stored","reference":"sha256:t2"}}"#,
             "\n",
             r#"{"event":"ReproductionChecked","status":"FailedOnAssertion","usage":{"cost_micro_usd":3,"duration_ms":4}}"#,
             "\n",
-            r#"{"event":"RootCauseProposed","analysis":"sha256:bb","citations":[{"path":"src/a.rs","line":4294967295,"sha":"0123456789abcdef0123456789abcdef01234567","quote":"x"}],"usage":{"cost_micro_usd":5,"duration_ms":6}}"#,
+            r#"{"event":"RootCauseProposed","analysis":"sha256:bb","citations":[{"path":"src/a.rs","line":4294967295,"sha":"0123456789abcdef0123456789abcdef01234567","quote":"x"}],"usage":{"cost_micro_usd":5,"duration_ms":6},"transcript":{"kind":"Stored","reference":"sha256:t3"}}"#,
             "\n",
             r#"{"event":"CitationsChecked","results":["Verified","Mismatch","Unverifiable"],"usage":{"cost_micro_usd":7,"duration_ms":8}}"#,
             "\n",
-            r#"{"event":"FixWritten","diff":"sha256:cc","usage":{"cost_micro_usd":9,"duration_ms":10}}"#,
+            r#"{"event":"FixWritten","diff":"sha256:cc","usage":{"cost_micro_usd":9,"duration_ms":10},"transcript":{"kind":"NotStored"}}"#,
             "\n",
             r#"{"event":"FixVerified","checks":{"reproduction_test":"Passed","reproduction_test_unchanged":"Passed","previously_green_tests":"Failed","lint":"NotConfigured","typecheck":"Unknown"},"usage":{"cost_micro_usd":11,"duration_ms":12}}"#,
             "\n",
             r#"{"event":"PullRequestOpened","reference":"pull/101"}"#,
             "\n",
-            r#"{"event":"JobFailed","detail":"sandbox exited with status 137","usage":{"cost_micro_usd":18446744073709551615,"duration_ms":0}}"#,
+            r#"{"event":"JobFailed","detail":"sandbox exited with status 137","usage":{"cost_micro_usd":18446744073709551615,"duration_ms":0},"transcript":{"kind":"NotRun"}}"#,
             "\n",
         );
         let usage = |cost_micro_usd, duration_ms| Usage {
             cost_micro_usd,
             duration_ms,
         };
+        let stored = |text: &str| Transcript::Stored(reference(text));
         let want = RunLog {
             start: RunStart {
                 budget: Budget {
@@ -1763,10 +1824,12 @@ mod tests {
                         questions: vec![String::from("Which record?")],
                     },
                     usage: usage(1_000, 100),
+                    transcript: Transcript::NotProduced,
                 },
                 RunEvent::TriageFinished {
                     verdict: TriageVerdict::Ready,
                     usage: usage(0, 0),
+                    transcript: stored("sha256:t1"),
                 },
                 RunEvent::QuestionsPosted {
                     reference: String::from("issue-comment/55"),
@@ -1774,6 +1837,7 @@ mod tests {
                 RunEvent::ReproductionWritten {
                     test: reference("sha256:aa"),
                     usage: usage(1, 2),
+                    transcript: stored("sha256:t2"),
                 },
                 RunEvent::ReproductionChecked {
                     status: TestStatus::FailedOnAssertion,
@@ -1788,6 +1852,7 @@ mod tests {
                         quote: String::from("x"),
                     }],
                     usage: usage(5, 6),
+                    transcript: stored("sha256:t3"),
                 },
                 RunEvent::CitationsChecked {
                     results: CITATION_STATUSES.to_vec(),
@@ -1796,6 +1861,7 @@ mod tests {
                 RunEvent::FixWritten {
                     diff: reference("sha256:cc"),
                     usage: usage(9, 10),
+                    transcript: Transcript::NotStored,
                 },
                 RunEvent::FixVerified {
                     checks: FixChecks {
@@ -1813,30 +1879,19 @@ mod tests {
                 RunEvent::JobFailed {
                     detail: String::from("sandbox exited with status 137"),
                     usage: usage(u64::MAX, 0),
+                    transcript: Transcript::NotRun,
                 },
             ],
         };
         let mut lines = golden.split_terminator('\n');
-        let (id, start, version) =
-            read_header(lines.next().expect("header").as_bytes()).expect("header");
+        let (id, start) = read_header(lines.next().expect("header").as_bytes()).expect("header");
         assert_eq!(id, RunId::new(String::from("run-7")));
-        assert_eq!(version, Version::V1);
-        let lines: Vec<&str> = lines.collect();
         let events: Vec<RunEvent> = lines
-            .iter()
-            .map(|l| read_event(l.as_bytes(), Version::V2).expect("event"))
+            .map(|l| read_event(l.as_bytes()).expect("event"))
             .collect();
         assert_eq!(RunLog { start, events }, want);
-        for (line, event) in lines.iter().zip(&want.events) {
-            let v1 = read_event(line.as_bytes(), Version::V1);
-            if event.kind() == EventKind::FixWritten {
-                assert!(v1.is_err(), "{line}");
-            } else {
-                assert_eq!(v1.as_ref(), Ok(event), "{line}");
-            }
-        }
 
-        let mut encoded = serialize(&encode_header(&id, &want.start, Version::V1)).expect("header");
+        let mut encoded = header_line(&id, &want.start).expect("header");
         encoded.push(b'\n');
         for event in &want.events {
             encoded.extend(event_line(event).expect("event"));
@@ -1845,13 +1900,240 @@ mod tests {
         assert_eq!(String::from_utf8(encoded).expect("UTF-8"), golden);
     }
 
-    /// The on-disk format of version 2, pinned: the header and the three
-    /// shapes of `PatchChecked`, with payload objects at the deepest
-    /// nesting, decode to known events and encode back exactly.
+    /// Headers of versions 1 and 2 are refused with static text, and so is
+    /// every other version; version 3 is the one read (ADR-069, D5).
     #[test]
-    fn golden_v2_log() {
+    fn headers_before_version_3_are_refused() {
+        let header = |version: &str| {
+            format!(
+                r#"{{"format":"boneli-run-log","version":{version},"run":"r","budget":{{"cost_micro_usd":1,"duration_ms":1}},"previous":null}}"#
+            )
+        };
+        assert!(read_header(header("3").as_bytes()).is_ok());
+        for old in ["1", "2"] {
+            assert_eq!(
+                read_header(header(old).as_bytes()),
+                Err(Malformed::Line(
+                    "a log before version 3, whose events name no transcript"
+                )),
+                "{old}"
+            );
+        }
+        for other in ["0", "4", "3.0", "\"3\"", "-3", "null"] {
+            assert_eq!(
+                read_header(header(other).as_bytes()),
+                Err(Malformed::Line("an unsupported log version")),
+                "{other}"
+            );
+        }
+        // An event line of version 2, without its transcript, is refused.
+        let v2 = r#"{"event":"FixWritten","diff":"sha256:cc","usage":{"cost_micro_usd":9,"duration_ms":10}}"#;
+        assert_eq!(
+            read_event(v2.as_bytes()),
+            Err(Malformed::Missing("transcript"))
+        );
+    }
+
+    /// Each of the four transcripts in each of the five events that carry
+    /// one: 20 lines, each decoding to the event and re-encoding to the
+    /// same bytes (ADR-069, D5).
+    #[test]
+    fn transcript_round_trips_in_every_agent_event() {
+        let mut lines = 0;
+        for transcript in transcripts("sha256:ab") {
+            let usage = Usage::default();
+            let t = || transcript.clone();
+            let events = [
+                RunEvent::TriageFinished {
+                    verdict: TriageVerdict::Ready,
+                    usage,
+                    transcript: t(),
+                },
+                RunEvent::ReproductionWritten {
+                    test: reference("sha256:aa"),
+                    usage,
+                    transcript: t(),
+                },
+                RunEvent::RootCauseProposed {
+                    analysis: reference("sha256:bb"),
+                    citations: vec![],
+                    usage,
+                    transcript: t(),
+                },
+                RunEvent::FixWritten {
+                    diff: reference("sha256:cc"),
+                    usage,
+                    transcript: t(),
+                },
+                RunEvent::JobFailed {
+                    detail: String::from("boom"),
+                    usage,
+                    transcript: t(),
+                },
+            ];
+            for event in events {
+                let line = event_line(&event).expect("writable");
+                let back = read_event(&line).expect("reads back");
+                assert_eq!(back, event);
+                assert_eq!(event_line(&back).expect("writable"), line);
+                assert_eq!(back.transcript(), Some(&transcript));
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 20);
+    }
+
+    /// A `FixWritten` line with `transcript` replaced by `t`.
+    fn fix_line(t: &str) -> String {
+        format!(
+            r#"{{"event":"FixWritten","diff":"sha256:cc","usage":{{"cost_micro_usd":0,"duration_ms":0}},"transcript":{t}}}"#
+        )
+    }
+
+    /// Malformed transcripts are refused, each with static text: a missing
+    /// key, an extra key, a reference on a case without one, none on
+    /// `Stored`, `null`, a number, and keys in another order.
+    #[test]
+    fn transcript_decoding_is_strict() {
+        assert!(read_event(fix_line(r#"{"kind":"NotRun"}"#).as_bytes()).is_ok());
+        assert!(read_event(fix_line(r#"{"kind":"Stored","reference":"r"}"#).as_bytes()).is_ok());
+        let missing = r#"{"event":"FixWritten","diff":"sha256:cc","usage":{"cost_micro_usd":0,"duration_ms":0}}"#;
+        let bad: [(&str, Malformed); 9] = [
+            (missing, Malformed::Missing("transcript")),
+            (
+                &fix_line(r#"{"kind":"NotRun","extra":0}"#),
+                Malformed::UnknownKey,
+            ),
+            (
+                &fix_line(r#"{"kind":"NotRun","reference":"r"}"#),
+                Malformed::UnknownKey,
+            ),
+            (
+                &fix_line(r#"{"kind":"Stored"}"#),
+                Malformed::Missing("reference"),
+            ),
+            (
+                &fix_line(r#"{"kind":"Stored","reference":"r","extra":0}"#),
+                Malformed::UnknownKey,
+            ),
+            (
+                &fix_line("null"),
+                Malformed::Field("transcript", "not an object"),
+            ),
+            (
+                &fix_line(r#"{"kind":"Stored","reference":7}"#),
+                Malformed::Field("reference", "not a string"),
+            ),
+            (&fix_line(r#"{}"#), Malformed::Missing("kind")),
+            (
+                &fix_line(r#"{"reference":"r","kind":"Stored"}"#),
+                Malformed::Line("not the store's own encoding of its content"),
+            ),
+        ];
+        for (line, want) in bad {
+            assert_eq!(read_event(line.as_bytes()), Err(want), "{line}");
+        }
+        // The transcript before `usage`: not the canonical order either.
+        let early = r#"{"event":"FixWritten","diff":"sha256:cc","transcript":{"kind":"NotRun"},"usage":{"cost_micro_usd":0,"duration_ms":0}}"#;
+        assert_eq!(
+            read_event(early.as_bytes()),
+            Err(Malformed::Line(
+                "not the store's own encoding of its content"
+            ))
+        );
+    }
+
+    /// Kinds that only look like a known one are unknown variants, and a
+    /// blank reference is refused by the domain's rule.
+    #[test]
+    fn transcript_kind_lookalikes_are_refused() {
+        for kind in [
+            "stored",
+            " Stored",
+            "Stored\u{200B}",
+            "St\u{043E}red",
+            "NotRun\u{00A0}",
+            "",
+        ] {
+            let line = fix_line(&format!(r#"{{"kind":"{kind}"}}"#));
+            assert_eq!(read_event(line.as_bytes()), Err(UNKNOWN_KIND), "{kind:?}");
+            let line = fix_line(&format!(r#"{{"kind":"{kind}","reference":"r"}}"#));
+            assert_eq!(read_event(line.as_bytes()), Err(UNKNOWN_KIND), "{kind:?}");
+        }
+        for blank in ["", " ", "\u{200B}", "\u{FEFF}"] {
+            let line = fix_line(&format!(r#"{{"kind":"Stored","reference":"{blank}"}}"#));
+            assert_eq!(
+                read_event(line.as_bytes()),
+                Err(Malformed::Field("reference", "a blank reference")),
+                "{blank:?}"
+            );
+        }
+    }
+
+    /// A reference with a quote, a backslash, NUL or text outside ASCII is
+    /// carried verbatim.
+    #[test]
+    fn transcript_reference_escapes_round_trip() {
+        for text in ["a\"b", "a\\b", "a\u{0}b", "\u{1F600}", "\u{2028}x"] {
+            let event = RunEvent::JobFailed {
+                detail: String::from("d"),
+                usage: Usage::default(),
+                transcript: Transcript::Stored(reference(text)),
+            };
+            let line = event_line(&event).expect("writable");
+            assert_eq!(read_event(&line), Ok(event.clone()), "{text:?}");
+            match read_event(&line) {
+                Ok(RunEvent::JobFailed {
+                    transcript: Transcript::Stored(r),
+                    ..
+                }) => assert_eq!(r.as_str(), text),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The longest `JobFailed` `DebugTicket` writes still fits a line: a
+    /// detail capped at `MAX_DETAIL_BYTES` of control bytes (6 escaped
+    /// bytes each) and a `sha256:` transcript reference. The rest of the
+    /// line is 233 bytes; a reference escaped at 6 bytes per byte would
+    /// still fit up to 349,498 bytes (ADR-069, D5).
+    #[test]
+    fn capped_detail_with_transcript_fits_a_line() {
+        let cap = boneli_app::MAX_DETAIL_BYTES;
+        let reference_text = format!("sha256:{}", "f".repeat(64));
+        let event = |detail: String, reference_text: &str| RunEvent::JobFailed {
+            detail,
+            usage: Usage {
+                cost_micro_usd: u64::MAX,
+                duration_ms: u64::MAX,
+            },
+            transcript: Transcript::Stored(reference(reference_text)),
+        };
+        let line = event_line(&event("\u{1}".repeat(cap), &reference_text)).expect("fits");
+        assert_eq!(line.len(), 6 * cap + 233);
+        assert_eq!(line.len(), 6_291_689);
+        assert_eq!(MAX_LINE_BYTES - line.len(), 2_096_919);
+        // The rest besides the reference's own 71 bytes is 162; the room
+        // left for an escaped reference is (MAX_LINE_BYTES - 6 * cap - 162)
+        // / 6 bytes.
+        let room = (MAX_LINE_BYTES - 6 * cap - 162) / 6;
+        assert_eq!(room, 349_498);
+        let widest = "\u{1}".repeat(room);
+        assert!(event_line(&event("\u{1}".repeat(cap), &widest)).is_ok());
+        let wider = "\u{1}".repeat(room + 1);
+        assert!(matches!(
+            event_line(&event("\u{1}".repeat(cap), &wider)),
+            Err(Unwritable::TooLong(_))
+        ));
+    }
+
+    /// The three shapes of `PatchChecked` pinned (added in version 2), with
+    /// payload objects at the deepest nesting: they decode to known events
+    /// and encode back exactly.
+    #[test]
+    fn golden_patch_checked_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":2,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
+            r#"{"format":"boneli-run-log","version":3,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
             "\n",
             r#"{"event":"PatchChecked","check":{"kind":"Judged","limits":{"max_changed_files":25,"max_changed_lines":1000,"max_changed_bytes":42000},"verdict":{"kind":"Pass","files":1,"lines":2}},"usage":{"cost_micro_usd":0,"duration_ms":1000}}"#,
             "\n",
@@ -1908,11 +2190,9 @@ mod tests {
             },
         ];
         let mut lines = golden.split_terminator('\n');
-        let (id, start, version) =
-            read_header(lines.next().expect("header").as_bytes()).expect("header");
-        assert_eq!(version, Version::V2);
+        let (id, start) = read_header(lines.next().expect("header").as_bytes()).expect("header");
         let events: Vec<RunEvent> = lines
-            .map(|l| read_event(l.as_bytes(), Version::V2).expect("event"))
+            .map(|l| read_event(l.as_bytes()).expect("event"))
             .collect();
         assert_eq!(events, want);
         let mut encoded = header_line(&id, &start).expect("header");
@@ -1944,8 +2224,7 @@ mod tests {
                 usage: Usage::default(),
             };
             let line = event_line(&event).expect("writable");
-            assert_eq!(read_event(&line, Version::V2), Ok(event.clone()));
-            assert!(read_event(&line, Version::V1).is_err(), "{event:?}");
+            assert_eq!(read_event(&line), Ok(event.clone()));
         }
     }
 
@@ -1980,7 +2259,7 @@ mod tests {
             line(r#"{"kind":"Unreadable","path":{"kind":"Change","index":0}}"#),
         ];
         for text in &good {
-            assert!(read_event(text.as_bytes(), Version::V2).is_ok(), "{text}");
+            assert!(read_event(text.as_bytes()).is_ok(), "{text}");
         }
         let bad = [
             judged(
@@ -2024,7 +2303,7 @@ mod tests {
             line(r#"{"limits":{},"verdict":{}}"#),
         ];
         for text in &bad {
-            assert!(read_event(text.as_bytes(), Version::V2).is_err(), "{text}");
+            assert!(read_event(text.as_bytes()).is_err(), "{text}");
         }
     }
 
@@ -2076,7 +2355,7 @@ mod tests {
             MARK.to_owned(),
         ];
         for line in lines {
-            let error = read_event(line.as_bytes(), CURRENT).expect_err("malformed");
+            let error = read_event(line.as_bytes()).expect_err("malformed");
             let shown = format!("{error} {error:?}");
             assert!(!shown.contains(MARK), "{shown}");
         }

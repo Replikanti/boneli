@@ -39,7 +39,9 @@ pub enum AgentRequest {
 
 /// An `Agent` that answers from an [`AgentScript`] and records every
 /// request. An operation whose queue is used up fails with
-/// `no scripted response for <operation>`.
+/// `no scripted response for <operation>` and names no transcript. Scripted
+/// transcripts, in reports and failures, are carried as given: whether
+/// they resolve is up to the script's author (ADR-069).
 #[derive(Debug, Default)]
 pub struct MemoryAgent {
     triage: Mutex<VecDeque<Response<TriageReport>>>,

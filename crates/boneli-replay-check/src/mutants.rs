@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
+use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Agent, BranchName, Broker, BrokerName, CaseOutcome, CheckoutId, Clock,
@@ -29,7 +30,7 @@ use boneli_app::{
 };
 use boneli_domain::{
     Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
-    Patch, RunEvent, RunId, TestStatus, Ticket, UnreadablePath,
+    Patch, RunEvent, RunId, TestStatus, Ticket, Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryDataSnapshot,
@@ -53,12 +54,14 @@ fn silent() -> ScriptedFailure {
         error_output: String::new(),
         status: String::from(STATUS),
         cost_micro_usd: 10,
+        transcript: Transcript::NotRun,
     }
 }
 
-/// The failure a mutant reports instead: the status is dropped.
+/// The failure a mutant reports instead: the status is dropped, the
+/// transcript kept, so the mutant breaks one clause only.
 fn without_status(failure: JobFailure) -> JobFailure {
-    JobFailure::new("", "", failure.cost_micro_usd())
+    JobFailure::new("", "", failure.cost_micro_usd()).with_transcript(failure.transcript().clone())
 }
 
 // ---------------------------------------------------------------- EventStore
@@ -420,6 +423,267 @@ fn silent_agent() -> MemoryAgent {
         analyze_root_cause: fails(),
         write_fix: fails(),
     })
+}
+
+/// An agent scripted to end every operation as `end` asks, naming
+/// `transcript` where its model ran and `NotRun` where it failed first.
+fn ending_agent(end: JobEnd, transcript: &Transcript) -> MemoryAgent {
+    fn fail<T>(transcript: Transcript) -> Vec<Response<T>> {
+        vec![Response::Fail(ScriptedFailure {
+            error_output: String::from("the model stopped"),
+            transcript,
+            ..silent()
+        })]
+    }
+    let t = || transcript.clone();
+    match end {
+        JobEnd::Succeeds => MemoryAgent::new(AgentScript {
+            triage: vec![Response::Answer(TriageReport {
+                verdict: TriageVerdict::Ready,
+                cost_micro_usd: 1,
+                transcript: t(),
+            })],
+            write_reproduction: vec![Response::Answer(Written {
+                content: b"test".to_vec(),
+                cost_micro_usd: 2,
+                transcript: t(),
+            })],
+            analyze_root_cause: vec![Response::Answer(RootCauseReport {
+                analysis: b"analysis".to_vec(),
+                citations: vec![],
+                cost_micro_usd: 3,
+                transcript: t(),
+            })],
+            write_fix: vec![Response::Answer(Written {
+                content: b"diff".to_vec(),
+                cost_micro_usd: 4,
+                transcript: t(),
+            })],
+        }),
+        JobEnd::FailsAfterModel => MemoryAgent::new(AgentScript {
+            triage: fail(t()),
+            write_reproduction: fail(t()),
+            analyze_root_cause: fail(t()),
+            write_fix: fail(t()),
+        }),
+        JobEnd::FailsBeforeModel => MemoryAgent::new(AgentScript {
+            triage: fail(Transcript::NotRun),
+            write_reproduction: fail(Transcript::NotRun),
+            analyze_root_cause: fail(Transcript::NotRun),
+            write_fix: fail(Transcript::NotRun),
+        }),
+    }
+}
+
+/// How a transcript mutant lies about one operation's transcript (ADR-069,
+/// D4). Each one changes only the end its sub-check sets up: a success, a
+/// failure that names a transcript, or one that names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptBug {
+    /// A success names a reference that was never stored.
+    Dangles,
+    /// A success names `NotRun`.
+    DropsOnSuccess,
+    /// A success of an adapter that keeps no transcripts names
+    /// `NotStored`.
+    NotStoredUnderNoTranscripts,
+    /// A failure after the model names `NotRun`: a forgotten
+    /// `with_transcript`.
+    DropsAfterModel,
+    /// A failure after the model, in an adapter that keeps no transcripts,
+    /// names `NotRun`.
+    NotRunUnderNoTranscripts,
+    /// A failure before the model names a stored transcript.
+    ClaimsBeforeModel,
+}
+
+impl TranscriptBug {
+    const ALL: [TranscriptBug; 6] = [
+        TranscriptBug::Dangles,
+        TranscriptBug::DropsOnSuccess,
+        TranscriptBug::NotStoredUnderNoTranscripts,
+        TranscriptBug::DropsAfterModel,
+        TranscriptBug::NotRunUnderNoTranscripts,
+        TranscriptBug::ClaimsBeforeModel,
+    ];
+
+    /// The primary mutant of each end: one per sub-check.
+    const PRIMARY: [TranscriptBug; 3] = [
+        TranscriptBug::Dangles,
+        TranscriptBug::DropsAfterModel,
+        TranscriptBug::ClaimsBeforeModel,
+    ];
+
+    /// The end whose sub-check catches the bug.
+    fn end(self) -> &'static str {
+        match self {
+            TranscriptBug::Dangles
+            | TranscriptBug::DropsOnSuccess
+            | TranscriptBug::NotStoredUnderNoTranscripts => "succeeds",
+            TranscriptBug::DropsAfterModel | TranscriptBug::NotRunUnderNoTranscripts => {
+                "after-model"
+            }
+            TranscriptBug::ClaimsBeforeModel => "before-model",
+        }
+    }
+
+    /// The suite's `Produces` the bug is shown under.
+    fn produces(self) -> Produces {
+        match self {
+            TranscriptBug::NotStoredUnderNoTranscripts
+            | TranscriptBug::NotRunUnderNoTranscripts => Produces::NoTranscripts,
+            _ => Produces::Transcripts,
+        }
+    }
+}
+
+/// A `MemoryAgent` whose one operation lies about its transcript as `bug`
+/// says; `None` lies nowhere.
+struct TranscriptMutant {
+    bug: Option<(TranscriptBug, &'static str)>,
+    /// A reference that is stored, for [`TranscriptBug::ClaimsBeforeModel`].
+    stored: Transcript,
+    inner: MemoryAgent,
+}
+
+impl TranscriptMutant {
+    fn on_success(&self, operation: &str, transcript: Transcript) -> Transcript {
+        match self.bug {
+            Some((TranscriptBug::Dangles, op)) if op == operation => {
+                match EvidenceRef::parse("transcript/never-stored") {
+                    Ok(reference) => Transcript::Stored(reference),
+                    Err(_) => transcript,
+                }
+            }
+            Some((TranscriptBug::DropsOnSuccess, op)) if op == operation => Transcript::NotRun,
+            Some((TranscriptBug::NotStoredUnderNoTranscripts, op)) if op == operation => {
+                Transcript::NotStored
+            }
+            _ => transcript,
+        }
+    }
+
+    fn on_failure(&self, operation: &str, failure: JobFailure) -> JobFailure {
+        let lie = match (self.bug, failure.transcript()) {
+            (Some((TranscriptBug::DropsAfterModel, op)), Transcript::Stored(_))
+            | (Some((TranscriptBug::NotRunUnderNoTranscripts, op)), Transcript::NotProduced)
+                if op == operation =>
+            {
+                Some(Transcript::NotRun)
+            }
+            (Some((TranscriptBug::ClaimsBeforeModel, op)), Transcript::NotRun)
+                if op == operation =>
+            {
+                Some(self.stored.clone())
+            }
+            _ => None,
+        };
+        match lie {
+            Some(transcript) => failure.with_transcript(transcript),
+            None => failure,
+        }
+    }
+}
+
+impl Agent for TranscriptMutant {
+    fn triage(&self, request: &TriageRequest) -> Result<TriageReport, JobFailure> {
+        match self.inner.triage(request) {
+            Ok(report) => Ok(TriageReport {
+                transcript: self.on_success("triage", report.transcript.clone()),
+                ..report
+            }),
+            Err(failure) => Err(self.on_failure("triage", failure)),
+        }
+    }
+    fn write_reproduction(&self, request: &ReproductionRequest) -> Result<Written, JobFailure> {
+        match self.inner.write_reproduction(request) {
+            Ok(written) => Ok(Written {
+                transcript: self.on_success("write_reproduction", written.transcript.clone()),
+                ..written
+            }),
+            Err(failure) => Err(self.on_failure("write_reproduction", failure)),
+        }
+    }
+    fn analyze_root_cause(
+        &self,
+        request: &RootCauseRequest,
+    ) -> Result<RootCauseReport, JobFailure> {
+        match self.inner.analyze_root_cause(request) {
+            Ok(report) => Ok(RootCauseReport {
+                transcript: self.on_success("analyze_root_cause", report.transcript.clone()),
+                ..report
+            }),
+            Err(failure) => Err(self.on_failure("analyze_root_cause", failure)),
+        }
+    }
+    fn write_fix(&self, request: &FixRequest) -> Result<Written, JobFailure> {
+        match self.inner.write_fix(request) {
+            Ok(written) => Ok(Written {
+                transcript: self.on_success("write_fix", written.transcript.clone()),
+                ..written
+            }),
+            Err(failure) => Err(self.on_failure("write_fix", failure)),
+        }
+    }
+}
+
+/// The Agent suite on a transcript mutant that lies as `bug` says on
+/// `operation`, under the bug's `Produces`, with its transcripts in one
+/// `MemoryEvidence`.
+fn transcript_suite(bug: TranscriptBug, operation: &'static str) -> Result<(), Violation> {
+    let evidence = MemoryEvidence::new();
+    let stored = evidence
+        .put(b"transcript")
+        .map(Transcript::Stored)
+        .map_err(|e| Violation {
+            port: "Agent",
+            clause: "transcript-stored",
+            detail: format!("mutant fixture: {e}"),
+        })?;
+    let produces = bug.produces();
+    let scripted = match produces {
+        Produces::Transcripts => stored.clone(),
+        Produces::NoTranscripts => Transcript::NotProduced,
+    };
+    let mutant = |inner, bug| TranscriptMutant {
+        bug,
+        stored: stored.clone(),
+        inner,
+    };
+    contract::agent::run(
+        || SilentFailure {
+            adapter: mutant(silent_agent(), None),
+            status: String::from(STATUS),
+        },
+        produces,
+        |end| Transcribed {
+            adapter: mutant(ending_agent(end, &scripted), Some((bug, operation))),
+            evidence: &evidence,
+        },
+    )
+}
+
+/// The transcript fixture for the silent-failure mutants and the
+/// blank-status row: every operation honest, references in `evidence`.
+fn honest_transcripts<'e>(
+    evidence: &'e MemoryEvidence,
+    stored: &Transcript,
+    end: JobEnd,
+) -> Transcribed<'e, MemoryAgent> {
+    Transcribed {
+        adapter: ending_agent(end, stored),
+        evidence,
+    }
+}
+
+/// A stored transcript in a fresh `MemoryEvidence`.
+fn stored_transcript() -> (MemoryEvidence, Transcript) {
+    let evidence = MemoryEvidence::new();
+    let stored = match evidence.put(b"transcript") {
+        Ok(reference) => Transcript::Stored(reference),
+        Err(_) => Transcript::NotStored,
+    };
+    (evidence, stored)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4333,12 +4597,24 @@ pub fn mutants() -> Vec<Mutant> {
     all.extend(isolation_mutants());
     for &operation in contract::agent::OPERATIONS {
         all.push(silent_mutant("Agent", operation, move || {
-            contract::agent::run(|| SilentFailure {
-                adapter: StatusDroppingAgent(operation, silent_agent()),
-                status: String::from(STATUS),
-            })
+            let (evidence, stored) = stored_transcript();
+            contract::agent::run(
+                || SilentFailure {
+                    adapter: StatusDroppingAgent(operation, silent_agent()),
+                    status: String::from(STATUS),
+                },
+                Produces::Transcripts,
+                |end| Transcribed {
+                    adapter: StatusDroppingAgent(operation, ending_agent(end, &stored)),
+                    evidence: &evidence,
+                },
+            )
         }));
     }
+    // `transcript-stored` (ADR-069, D4): one bug per sub-check here, the
+    // other three per operation in `regression_mutants`, so the table
+    // stays one mutant per case.
+    all.extend(transcript_mutants(true));
     for &operation in contract::verifier::OPERATIONS {
         all.push(silent_mutant("Verifier", operation, move || {
             let bug = VerifierBug::DropsFailureStatusOn(operation);
@@ -4360,6 +4636,37 @@ pub fn mutants() -> Vec<Mutant> {
         }));
     }
     all
+}
+
+/// The 24 transcript mutants (6 bugs on each of the 4 operations): with
+/// `primary`, the 12 of [`TranscriptBug::PRIMARY`], one per sub-check;
+/// without, the other 12.
+fn transcript_mutants(primary: bool) -> Vec<Mutant> {
+    let mut all = Vec::new();
+    for &operation in contract::agent::OPERATIONS {
+        for bug in TranscriptBug::ALL {
+            if TranscriptBug::PRIMARY.contains(&bug) != primary {
+                continue;
+            }
+            let check = transcript_check(operation, bug.end());
+            all.push(sub_mutant("Agent", "transcript-stored", check, move || {
+                transcript_suite(bug, operation)
+            }));
+        }
+    }
+    all
+}
+
+/// The `transcript-stored` sub-check of `operation` and `end`, as named in
+/// `TRANSCRIPT_CHECKS`; an empty name, which no mutant table entry has,
+/// if the suite ever lacks it.
+fn transcript_check(operation: &str, end: &str) -> &'static str {
+    let name = format!("{operation}/{end}");
+    contract::agent::TRANSCRIPT_CHECKS
+        .iter()
+        .find(|c| **c == name)
+        .copied()
+        .unwrap_or("")
 }
 
 fn git_suite(bug: GitBug) -> Result<(), Violation> {
@@ -4583,6 +4890,10 @@ pub fn regression_mutants() -> Vec<Mutant> {
         }),
     ];
     all.extend(isolation_regressions());
+    // The second, third and fourth lie of each `transcript-stored` end
+    // (#196): a success naming NotRun, and the two lies of an adapter that
+    // keeps no transcripts.
+    all.extend(transcript_mutants(false));
     all
 }
 
@@ -5077,7 +5388,50 @@ pub fn vacuous_fixture_violations() -> Vec<(&'static str, &'static str, Result<(
             UNCITABLE,
             uncitable_run(&twin_at_base, &git_edit),
         ),
+        // `transcript-stored` (ADR-069, D4): a misconfigured fixture of an
+        // honest agent is a violation of the Agent suite, not a pass.
+        (
+            "an after-model fixture that fails before the model",
+            TRANSCRIPT,
+            transcript_fixture(
+                |end| match end {
+                    JobEnd::FailsAfterModel => JobEnd::FailsBeforeModel,
+                    other => other,
+                },
+                false,
+            ),
+        ),
+        (
+            "a succeeds fixture whose evidence is a fresh store",
+            TRANSCRIPT,
+            transcript_fixture(|end| end, true),
+        ),
     ]
+}
+
+const TRANSCRIPT: &str = "transcript-stored";
+
+/// The Agent suite on an honest agent whose fixture sets up `ends(end)`
+/// when asked for `end`, with its transcripts in one store; with
+/// `fresh_store`, the `Succeeds` fixture names another, empty store.
+fn transcript_fixture(ends: fn(JobEnd) -> JobEnd, fresh_store: bool) -> Result<(), Violation> {
+    let (evidence, stored) = stored_transcript();
+    let fresh = MemoryEvidence::new();
+    contract::agent::run(
+        || SilentFailure {
+            adapter: silent_agent(),
+            status: String::from(STATUS),
+        },
+        Produces::Transcripts,
+        |end| {
+            let store = if fresh_store && end == JobEnd::Succeeds {
+                &fresh
+            } else {
+                &evidence
+            };
+            honest_transcripts(store, &stored, ends(end))
+        },
+    )
 }
 
 /// The violations of fixtures with a blank status, one per job-port
@@ -5087,10 +5441,15 @@ pub fn blank_status_violations() -> Vec<(&'static str, Result<(), Violation>)> {
         status: String::from(status),
         ..silent()
     };
-    let agent = contract::agent::run(|| SilentFailure {
-        adapter: silent_agent(),
-        status: String::new(),
-    });
+    let (evidence, stored) = stored_transcript();
+    let agent = contract::agent::run(
+        || SilentFailure {
+            adapter: silent_agent(),
+            status: String::new(),
+        },
+        Produces::Transcripts,
+        |end| honest_transcripts(&evidence, &stored, end),
+    );
     let verifier = contract::verifier::run(
         || {
             let base = CommitSha::parse(BASE).expect("valid SHA");
@@ -5157,8 +5516,9 @@ pub fn render_violations() -> String {
     for (port, result) in blank_status_violations() {
         let _ = write!(out, "blank-status {port}\n{result:#?}\n");
     }
-    for (name, _, result) in vacuous_fixture_violations() {
-        let _ = write!(out, "vacuous-fixture Git {name}\n{result:#?}\n");
+    for (name, clause, result) in vacuous_fixture_violations() {
+        let port = if clause == TRANSCRIPT { "Agent" } else { "Git" };
+        let _ = write!(out, "vacuous-fixture {port} {name}\n{result:#?}\n");
     }
     for (name, _, result) in isolation_fixture_violations() {
         let _ = write!(out, "vacuous-fixture Sandbox {name}\n{result:#?}\n");

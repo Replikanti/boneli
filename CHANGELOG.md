@@ -1940,6 +1940,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The run log names every agent job's transcript (#196, ADR-069,
+  proposed; amends ADR-002, ADR-004, ADR-012, ADR-023 and ADR-053). New
+  domain value `Transcript` (`Stored(EvidenceRef)`, `NotProduced`,
+  `NotRun`, `NotStored`) on the four agent result events and on
+  `JobFailed`; a `JobFailed` while the run waits for a job that runs no
+  model must be `NotRun` (`DomainError::TranscriptOutsideAgentJob`);
+  `Run::transcripts()` keeps one entry per answered agent job. The
+  `Agent` port's reports and `JobFailure` (`with_transcript`) carry it,
+  `DebugTicket` copies it into the event without reading it back, and
+  the `Agent` contract suite gains the clause `transcript-stored` (12
+  sub-checks under `Produces` and `JobEnd`, 24 mutants).
+  `boneli-store-fs` writes and reads log format version 3 only: logs of
+  versions 1 and 2 are refused, and a re-run on one fails closed.
+  `boneli-agent-claude-code` names `Stored` on every success and every
+  failure after its transcript was stored, `NotStored` when the exec or
+  the store failed, `NotRun` before the claude exec. Domain corpus 70 to
+  76 scenarios, app corpus 2,978 to 3,131.
 - `boneli-replica-toml` (part 4 of #13, ADR-058 D7): a single test now
   takes skipped cases of other names next to the selected one. vitest
   4.1.8 writes every case of the selected file that its `-t` filter

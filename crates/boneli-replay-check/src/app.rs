@@ -12,6 +12,11 @@
 //! ([`git_commits`]), which the patch check fetches and applies the
 //! agent's diff to (ADR-023, D8).
 //!
+//! Every scripted agent report names a stored transcript,
+//! `transcript/<job>` ([`transcript`]); the transcript scenarios script the
+//! other cases (ADR-069). `DebugTicket` does not read those references, so
+//! nothing is put under them.
+//!
 //! [`fault_scenarios`] derives the fault matrix from the hand-written
 //! scenarios. [`ScriptedClock`] knowingly breaks the `Clock` contract, to
 //! reach a backwards clock with given readings.
@@ -36,7 +41,7 @@ use boneli_app::{
 use boneli_domain::{
     Budget, CheckStatus, Citation, CitationStatus, CommitSha, DomainError, EventKind, EvidenceRef,
     FixChecks, Patch, PatchLimits, RunEvent, RunId, Stage, TestStatus, Ticket, TicketSource,
-    TriageVerdict, UnreadablePath,
+    Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentRequest, AgentScript, ForgeRequest, ForgeScript, GitCommit, MemoryAgent, MemoryEventStore,
@@ -1071,11 +1076,25 @@ fn limited(cost_micro_usd: u64, duration_ms: u64) -> DebugRequest {
     }
 }
 
+/// A scripted failure that names no transcript: before the model, or a
+/// verifier or forge failure.
 fn failure(error_output: &str, status: &str, cost_micro_usd: u64) -> ScriptedFailure {
     ScriptedFailure {
         error_output: String::from(error_output),
         status: String::from(status),
         cost_micro_usd,
+        transcript: Transcript::NotRun,
+    }
+}
+
+/// The stored transcript every scripted report of `job` names:
+/// `transcript/<job>`, with `job` one of `triage`, `reproduction`,
+/// `root-cause` and `fix`. Never a `sha256:` form: the file-store replay
+/// rewrites those (`tests/store_fs.rs`).
+pub fn transcript(job: &str) -> Transcript {
+    match EvidenceRef::parse(&format!("transcript/{job}")) {
+        Ok(reference) => Transcript::Stored(reference),
+        Err(_) => Transcript::NotStored,
     }
 }
 
@@ -1083,20 +1102,27 @@ fn ready() -> Response<TriageReport> {
     Response::Answer(TriageReport {
         verdict: TriageVerdict::Ready,
         cost_micro_usd: AGENT_COST,
+        transcript: transcript("triage"),
     })
 }
 
 fn needs(questions: Vec<String>) -> Response<TriageReport> {
+    needs_with(questions, transcript("triage"))
+}
+
+fn needs_with(questions: Vec<String>, transcript: Transcript) -> Response<TriageReport> {
     Response::Answer(TriageReport {
         verdict: TriageVerdict::NeedsInformation { questions },
         cost_micro_usd: AGENT_COST,
+        transcript,
     })
 }
 
-fn written(content: &[u8]) -> Response<Written> {
+fn written(content: &[u8], job: &str) -> Response<Written> {
     Response::Answer(Written {
         content: content.to_vec(),
         cost_micro_usd: AGENT_COST,
+        transcript: transcript(job),
     })
 }
 
@@ -1105,6 +1131,7 @@ fn analyzed(citations: Vec<Citation>) -> Response<RootCauseReport> {
         analysis: b"cause".to_vec(),
         citations,
         cost_micro_usd: AGENT_COST,
+        transcript: transcript("root-cause"),
     })
 }
 
@@ -1112,16 +1139,16 @@ fn analyzed(citations: Vec<Citation>) -> Response<RootCauseReport> {
 fn agent_after(triage: Vec<Response<TriageReport>>) -> AgentScript {
     AgentScript {
         triage,
-        write_reproduction: vec![written(b"test")],
+        write_reproduction: vec![written(b"test", "reproduction")],
         analyze_root_cause: vec![analyzed(citations())],
-        write_fix: vec![written(&fix_diff())],
+        write_fix: vec![written(&fix_diff(), "fix")],
     }
 }
 
 /// The delivering agent with another fix.
 fn fixing(diff: Vec<u8>) -> AgentScript {
     AgentScript {
-        write_fix: vec![written(&diff)],
+        write_fix: vec![written(&diff, "fix")],
         ..delivering_agent()
     }
 }
@@ -1486,6 +1513,42 @@ pub fn hand_written() -> Vec<AppScenario> {
                 "patch-refused-over-duration",
                 vec![limited(1_000_000, 6_999)],
             )
+        },
+        // Transcripts (ADR-069): the other cases besides a stored one on
+        // success, each short, so its fault matrix stays small.
+        AppScenario {
+            agent: agent_after(vec![needs_with(questions(), Transcript::NotProduced)]),
+            ..scenario("transcripts-not-produced", vec![request()])
+        },
+        AppScenario {
+            agent: AgentScript {
+                write_reproduction: vec![Response::Fail(ScriptedFailure {
+                    transcript: transcript("reproduction"),
+                    ..failure("the model stopped", "exit status 1", 600)
+                })],
+                ..delivering_agent()
+            },
+            ..scenario("transcript-on-agent-failure", vec![request()])
+        },
+        AppScenario {
+            agent: AgentScript {
+                write_fix: vec![Response::Fail(ScriptedFailure {
+                    transcript: Transcript::NotStored,
+                    ..failure("storing the transcript failed", "exit status 1", 800)
+                })],
+                ..delivering_agent()
+            },
+            ..scenario("transcript-not-stored", vec![request()])
+        },
+        AppScenario {
+            verifier: VerifierScript {
+                check_reproduction: vec![Response::Fail(ScriptedFailure {
+                    transcript: transcript("reproduction"),
+                    ..failure("runner crashed", "exit status 1", 5)
+                })],
+                ..VerifierScript::default()
+            },
+            ..scenario("verifier-transcript-ignored", vec![request()])
         },
     ]
 }
