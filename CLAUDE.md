@@ -581,7 +581,7 @@ and assertions (`tests/support/live.rs`) run on the fake Messages API in
 the sandbox target's `agent::real` check T11, with the turn bound and the
 retry bound. The fix job's first probe also tries to attach to claude
 (ADR-060 D7 item 5): the measurement is T11 on the `oci-acceptance`
-legs, which read Yama scope 1; a host at scope 0, such as the dev host,
+legs, which read Yama scope 1; a host at scope 0 under the override
 records the positive control instead (`fix.ptrace.arm`). Setup, the token file and what each line means:
 `docs/agent-claude-code.md`.
 

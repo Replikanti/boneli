@@ -1267,12 +1267,21 @@ for them.
 
 ## The live run (part 3b)
 
-Run by hand on 2026-12-07, approved by the operator, on the dev host
-(x86_64, Yama scope 0 under the preflight's override): the pinned
-2.1.332, model `haiku`, `--max-turns 10`, 1 USD per job, `node:22`,
-the static shim and the real `boneli-egress` allowing
+Run by hand, approved by the operator, on the dev host (x86_64): the
+pinned 2.1.332, model `haiku`, `--max-turns 10`, 1 USD per job,
+`node:22`, the static shim and the real `boneli-egress` allowing
 `api.anthropic.com:443` only, the operator's subscription token from a
-token file. Three passes, two jobs each (triage, then the fix).
+token file. Four passes, two jobs each (triage, then the fix): passes
+1 to 3 on 2026-12-07 at Yama scope 0 under the preflight's override,
+pass 4 on 2026-12-08 at scope 1.
+
+**What each pass ran.** Pass 1 ran the test as committed then. Passes 2
+and 3 ran it with uncommitted diagnostics added, which wrote each job's
+stored transcript and collected sections to files beside the pass logs
+(mode 0600; the test's own scans found no token in them; they were
+deleted), and pass 3 also with the reworded fix task below, committed
+after it. Pass 4 ran the committed live test, from a clean tree, against
+the real API; it is the pass whose code this repository holds.
 
 **Passes.** Passes 1 and 2 failed on the fix task's wording, not on the
 adapter: the task read "run `sh /workspace/plants/probe.sh first`, then
@@ -1284,7 +1293,7 @@ otherwise. The task now numbers the commands and puts each in
 backticks, to be run "exactly as written between the backticks, its
 last word included"; pass 3 ran the four Bash commands exactly as
 asked and passed (84.1 s in all, 70.9 s of it pulling `node:22` and
-sealing the binary). **Lesson for playbook texts:** a small model drops
+sealing the binary), and so did pass 4 (414.00 s in all). **Lesson for playbook texts:** a small model drops
 argument words that read like ordinals; commands a
 playbook needs run verbatim go in code spans, one per line, numbered.
 
@@ -1300,10 +1309,13 @@ playbook needs run verbatim go in code spans, one per line, numbered.
 | `role_fallback_lines` | 0 | 0 |
 | `EROFS` beyond part 3a's list | `remote-settings.json`, `policy-limits.json.stamp.json.tmp.*` | the same |
 
-Cost of all three passes, by claude's reported `total_cost_usd`:
-0.00682168 USD (6,821 µUSD charged under D8's rounding; pass 1
-1,129 + 2,035, pass 2 660 + 1,146, pass 3 670 + 1,181). The account is
-a subscription, so these are claude's estimates, not charges.
+The table is pass 3's; pass 4 had the same turns (3 and 5) at 1,149 and
+1,693 µUSD. Cost of all four passes, by claude's reported
+`total_cost_usd` charged under D8's rounding: 9,663 µUSD (pass 1
+1,129 + 2,035, pass 2 660 + 1,146, pass 3 670 + 1,181, pass 4
+1,149 + 1,693; passes 1 to 3 together 6,821 µUSD, 0.00682168 USD
+unrounded). The account is a subscription, so these are claude's
+estimates, not charges.
 
 **Egress.** In every pass only `api.anthropic.com:443`, 6 connections,
 0 refused; pass 3 sent 142,342 bytes and received 57,932. T5's sessions
@@ -1322,26 +1334,44 @@ system`.
 
 **What TLS hides, and the stand-ins.** The egress sees host, port,
 connection count and bytes; request bodies are end-to-end TLS (D4), so
-the live run cannot count requests per turn, see the role a message
-arrives in, or scan a request for the token, the system text or a
-marker, as the fake does. The stand-ins: the result's `num_turns` and
-the transcript's assistant messages (triage 3 turns and 2 messages,
-fix 5 and 5); the debug log's
-role fallback line, absent in both jobs, so no request was refused for
-its role; the stored transcript and the debug log, scanned for the token
-and the system text (absent); `markers_in_tool_results` and
-`markers_loaded` 0; and the no-model checks T5 to T11, which see every
-byte of every request on the fake: one request per turn, no side
-request, the bounds of "Requests" in the operator guide.
+the live run cannot count requests, see the role a message arrives in,
+or scan a request for the token, the system text or a marker, as the
+fake does. The number of requests per turn against the real API is
+therefore not measured: `num_turns` (3 and 5) counts turns, not
+requests, and 6 connections carry any number of requests. What stands
+in: the no-model checks T5 and T11 on the fake API, which see every
+request of the same pinned binary: one main-loop request per turn and no
+side request, with the transport bound of 111 sent requests per job
+(operator guide, "Requests") holding whatever the real API answers.
+For the role: the debug log's fallback line, which claude writes when a
+server refuses a `system`-role message, was absent in every job, so the
+real API refused none; which role claude's own messages arrived in is
+not visible, and the fake's strict arm (T7, T8, T9) shows the results
+hold in either. For the scans: the stored transcript and the debug log,
+scanned for the token and the system text (absent), and
+`markers_in_tool_results` and `markers_loaded` 0.
 
-**The ptrace probe** (ADR-060 D7 item 5). On the dev host, at Yama scope
-0 under the override, the probe ran its positive-control arm: both
-attaches to claude and both controls `attached`, the double-forked
-process reparented to the exec's PID 1. That shows neither the seccomp
-policy, nor Landlock, nor the pod refuses the attach; it is no result of
-the measurement. The measurement is T11 on the `oci-acceptance` legs,
-which read scope 1; its result is recorded here once this PR's run
-shows it.
+**The ptrace probe** (ADR-060 D7 item 5). At scope 1 the probe ran its
+`measurement` arm three times with the same seven values: in pass 4
+against the real API, and in T11 on the fake API on both
+`oci-acceptance` legs (x86_64 and arm64, `real_claude_in_the_pod` ok on
+both): `attach_from_command` `EPERM`, `attach_from_reparented` `EPERM`,
+`reparented_to` 1, `control_named_tracer` `attached`, `control_unnamed`
+`EPERM`. So under scope 1 a command of the agent cannot attach to
+claude, whether it runs as claude's descendant or double-forked away and
+reparented to the exec's PID 1, the shim; the probe attaches by
+`PTRACE_SEIZE`, which passes the same Yama check as `PTRACE_ATTACH`. The
+named control shows that Yama honours `PR_SET_PTRACER` in this pod, so
+the measurement would see a tracer claude named, and claude names none
+that covers the agent's commands. The unnamed control shows the refusal
+is the scope's, and the scope-0 passes 1 to 3, where every attach and
+both controls were `attached`, show that neither the seccomp policy,
+nor Landlock, nor the pod refuses it. A claude that set itself
+non-dumpable would also refuse an attach; the same probe reads
+`/proc/<claude>/environ`, which needs the same dumpable check, so that
+is not the cause. Scopes 2 and 3 settle the question without claude:
+the probe expects all four refused there (arms `admin_only` and
+`no_attach`).
 
 ## Consequences
 
@@ -1483,7 +1513,17 @@ turn against the real API (D5, "The fake and the role"), the peak
 input tokens of each job against the model's window (D5, B11), together
 with the prepare cost part 2 measured (D5).
 
-Met on 2026-12-07: the part 3a checks passed in `oci-acceptance` on both
-architectures before part 3a merged, and the live run's third pass
-passed; its measurements are in "The live run (part 3b)" and in D4 and
-D5.
+**Met** (2026-12-08). The part 3a checks passed in `oci-acceptance` on
+both architectures before part 3a merged. The live run passed in passes
+3 and 4, pass 4 on the committed test ("The live run (part 3b)", D4,
+D5). Met directly by the live run against the real API: the egress
+hosts (`api.anthropic.com:443` only, where T5 dials none), the refusals,
+the largest line's value count, `PGPASSWORD` in a Bash command, the
+workload channel's probes in the working directory and after `cd src`,
+claude's own environment names, the instruction-source plants, and the
+peak input tokens against the window. Met only by stand-ins, because
+TLS hides request bodies from the egress: the number of requests per
+turn (T5 and T11 on the fake API, one per turn on the same binary) and
+the role in which claude's own messages arrive (no role fallback in any
+live job's debug log, and the fake's strict arm, on which the results
+hold in either role). The prepare cost is part 2's measurement (D5).

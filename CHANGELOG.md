@@ -1569,18 +1569,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `oci-acceptance` downloads the pinned binary for both architectures.
 
 - `boneli-agent-claude-code`, part 3b of #12, the live run (ADR-053
-  accepted): three passes by hand on 2026-12-07; the third passed, the
-  first two failed only because the model read the fix task's argument
-  words `first` and `second` as ordinals, so the fix task now numbers
-  its commands in code spans. ADR-053 gains "The live run (part 3b)":
+  accepted): four passes by hand, three on 2026-12-07 at Yama scope 0
+  and the fourth, on the committed test, on 2026-12-08 at scope 1;
+  passes 3 and 4 passed, the first two failed only because the model
+  read the fix task's argument words `first` and `second` as ordinals,
+  so the fix task now numbers its commands in code spans. ADR-053 gains "The live run (part 3b)":
   egress to `api.anthropic.com:443` only (6 connections, 0 refused),
   peak input tokens 4,856 and 5,812 of a 1,000,000 window (the
   compaction decision of part 3a stands), no token in a transcript,
   debug log or command, no role fallback, `clone3` refused with
   `ENOSYS`, two more `EROFS` paths under `config/`
   (`remote-settings.json`, `policy-limits.json.stamp.json.tmp.*`), what
-  TLS hides and its stand-ins, and 0.00682168 USD reported for all three
-  passes. The guide gains the measured summary and the rule for
+  TLS hides and its stand-ins, 9,663 µUSD reported for all four
+  passes, and the ptrace probe at scope 1 (pass 4 and T11 on both
+  `oci-acceptance` legs): both attaches to claude `EPERM`, only the
+  named control attached, so claude names no tracer for the agent's
+  commands; ADR-060 D7 item 5 records it. The probe's arms follow the
+  scope: `measurement` at 1, `admin_only` at 2 and `no_attach` at 3
+  (all four refused), `positive_control` at 0. The token-file test's
+  socket moves to a short directory when its path would pass the
+  socket address limit. The guide gains the measured summary and the rule for
   commands in playbook texts. The Cal.diy replica test starts its egress
   through the shared helper of `tests/support/`.
 

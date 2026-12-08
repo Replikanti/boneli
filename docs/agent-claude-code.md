@@ -249,13 +249,17 @@ records the positive control instead (every attach succeeds), in T11
 and in the live run alike; that is no result of the measurement. The
 lines are `fix.ptrace.*`, with the scope and the arm that ran.
 
-**Measured.** The first passes ran on 2026-12-07 on an x86_64 dev host
-at Yama scope 0; ADR-053, "The live run (part 3b)", has every number.
-In short: of three passes the third passed, the first two failed on the
-task's wording only; egress went to `api.anthropic.com:443` only;
-the peak input tokens were 4 and 5 permille of the window; the token was
-in no transcript, debug log or command; claude's reported cost of all
-three passes was 0.00682168 USD.
+**Measured.** Four passes ran on an x86_64 dev host, passes 1 to 3 on
+2026-12-07 at Yama scope 0 and pass 4, on the committed test, on
+2026-12-08 at scope 1; ADR-053, "The live run (part 3b)", has every
+number. In short: passes 3 and 4 passed, the first two failed on the
+task's wording only; egress went to `api.anthropic.com:443` only; the
+peak input tokens were 4 and 5 permille of the window; the token was in
+no transcript, debug log or command; claude's reported cost of all four
+passes was 9,663 µUSD. At scope 1, in pass 4 and in T11 on both
+`oci-acceptance` legs, both attaches to claude failed with `EPERM` and
+only the named control attached: claude names no tracer that covers the
+agent's commands.
 
 **What it prints.** One block between the lines
 `==== boneli claude-code measurements (live) begin ====` and
