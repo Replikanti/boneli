@@ -502,8 +502,9 @@ fn a_debugger_works_inside_one_exec() {
 /// The probe of ADR-060: the exec's program forks an "ancestor" (not PID 1
 /// of the exec, as claude under the shim is not), which holds a buffer of
 /// 16 `A`, both ends of a pipe, and both ends of a second pipe it has
-/// written `OUT-BY-ANCESTOR` into and that nobody reads (its output, as
-/// claude's standard output is to the runner), and reads its standard input
+/// written `OUT-BY-ANCESTOR` into and that nobody reads (its output, as a
+/// plain exec's standard output is to the runner; claude's is a socket of
+/// the shim's relay, ADR-062), and reads its standard input
 /// to the end; it forks a "descendant", which tries every access on it;
 /// then the ancestor prints its buffer, what came through its first pipe
 /// and what one more read of its standard input returns. Errors print as
@@ -585,10 +586,13 @@ printf "ancestor: buf=%s pipe=%s stdin-kind=%o stdin-first=%s stdin-after=%s\n",
 /// change with the PR that closes one of them: the environment, a pipe of
 /// the ancestor written through a `/proc/<pid>/fd/<n>` reopen, and the
 /// ancestor's output pipe read through the same reopen, which takes bytes
-/// the ancestor wrote before its reader sees them (the forgery of the
-/// agent's result that #216 removes). And its fixed one: the ancestor's
-/// standard input is the null device, so a write through the same reopen
-/// vanishes (D5).
+/// the ancestor wrote before its reader sees them: the forgery of the
+/// agent's result, ADR-060 D7 item 2. ADR-062 closes that for the agent's
+/// exec, whose output the shim relays through sockets (pinned by the
+/// shim's `relayed::` pod tests at scopes 0 and 1); this row stays and
+/// pins the pipes of a plain exec, which ADR-062 D5 (a) leaves open. And
+/// its fixed one: the ancestor's standard input is the null device, so a
+/// write through the same reopen vanishes (D5).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn ancestor_memory_by_yama_scope() {

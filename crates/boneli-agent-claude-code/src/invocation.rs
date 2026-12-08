@@ -1157,8 +1157,13 @@ impl Invocation {
     }
 
     /// The claude exec of `job` under the shim:
-    /// `<shim> --forward egress=<port> -- <claude> -p <task>
+    /// `<shim> --relay-output --forward egress=<port> -- <claude> -p <task>
     /// --append-system-prompt <system> <flags>`.
+    ///
+    /// `--relay-output` makes claude's standard output and error sockets
+    /// the shim relays to the runner: no command claude runs can reopen
+    /// them, and a write on standard output by any process but claude
+    /// fails the exec with 125 (ADR-062, D1 and D2).
     ///
     /// The task follows `-p` at once and the system text follows it:
     /// `--tools` and `--allowedTools` take a variadic list, which would
@@ -1169,6 +1174,8 @@ impl Invocation {
         let tools = job.tools().as_str();
         let playbook = self.playbooks.get(job);
         let mut args: Vec<String> = [
+            // ADR-062 D1: the stream the result comes on is the shim's.
+            "--relay-output",
             "--forward",
             &format!("{EGRESS_BROKER}={}", self.proxy_port),
             "--",
@@ -1468,7 +1475,7 @@ pub(crate) mod tests {
             let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
             let playbook = set.get(job);
             assert_eq!(
-                args[4..8],
+                args[5..9],
                 [
                     "-p",
                     playbook.task.as_str(),
@@ -1477,7 +1484,7 @@ pub(crate) mod tests {
                 ]
             );
             let tools = args.iter().position(|a| *a == "--tools").expect("--tools");
-            assert!(7 < tools, "{job:?}");
+            assert!(8 < tools, "{job:?}");
             // The text is one argument, exactly once, and in no
             // environment value.
             assert_eq!(args.iter().filter(|a| **a == playbook.system).count(), 1);
@@ -2570,9 +2577,12 @@ pub(crate) mod tests {
         for job in JobKind::ALL {
             let command = invocation.claude_command(job);
             assert_eq!(command.program, "/run/boneli/shim");
+            // ADR-062 D1: the shim relays claude's output through sockets
+            // of its own, so no command claude runs can reopen it.
             assert_eq!(
-                command.args[..6],
+                command.args[..7],
                 [
+                    "--relay-output",
                     "--forward",
                     "egress=61000",
                     "--",

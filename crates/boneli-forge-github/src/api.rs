@@ -2,9 +2,17 @@
 //! one connection per request to `api.github.com:443` through the `Dial`
 //! seam, response limits, and the mapping of answers to failures.
 //!
-//! Nothing here retries or follows a redirect; the token cache retries a
-//! `401` once ([`crate::InstallationTokens`]) and the forge looks up an
-//! ambiguous pull-request creation once ([`crate::GitHubForge`]).
+//! Two terms are kept apart (ADR-066, D3, amending ADR-014). A *second
+//! attempt* is made at the transport level, inside [`Http::send`], and
+//! only for a request that was never written: `boneli-http` refused it
+//! because the new connection showed input, ended or was reset before the
+//! request. It goes to a new connection, under the same deadline, with
+//! the same head and body bytes, `POST` included, at most once per send.
+//! A *retry* repeats a request GitHub answered. Nothing here retries or
+//! follows a redirect; the token cache retries a `401` once
+//! ([`crate::InstallationTokens`]) and the forge looks up an ambiguous
+//! pull-request creation once ([`crate::GitHubForge`]), and each send of
+//! those has its own second attempt.
 
 use std::fmt;
 use std::io::Read;
@@ -367,6 +375,16 @@ impl Http {
     /// status; `Err` is a request that got no complete answer within the
     /// limits and the deadline. `authorization` is the whole field value
     /// (`Bearer <jwt or token>`); every detail is redacted of it.
+    ///
+    /// When `boneli-http` refuses the request before writing it, because
+    /// the new connection showed input or its end or was reset
+    /// ([`retry_allowed`]), the same head and body are sent once more on
+    /// another new connection under the same deadline: a second attempt,
+    /// not a retry, since GitHub never received the first (ADR-066, D3).
+    /// Every other error ends the request. A second attempt that ends
+    /// without a response has [`second_attempt_note`] of the first error
+    /// at the end of its error; once it has a response, everything is as
+    /// on a first attempt.
     pub(crate) fn send(
         &self,
         endpoint: &Endpoint,
@@ -386,33 +404,58 @@ impl Http {
             self.limits.body_bytes as u64,
         )
         .map_err(|e| fail(format!("HTTP limits: {e}")))?;
-        let stream = self
-            .dial
-            .dial(API_HOST, API_PORT, deadline)
-            .map_err(|e| fail(e.to_string()))?;
-        let timed = Timed::new(stream, deadline, self.limits.deadline);
-        let mut conn = Connection::new(timed, API_HOST, http).map_err(|e| fail(e.to_string()))?;
+        // One head for every attempt: the same bytes are sent again.
         let method = Method::new(endpoint.method()).map_err(|e| fail(e.to_string()))?;
         let mut head = RequestHead::new(method, Target::Origin(endpoint.target(repository)));
         head.headers.append("Accept", ACCEPT);
         head.headers.append("X-GitHub-Api-Version", API_VERSION);
         head.headers.append("User-Agent", USER_AGENT);
         head.headers.append("Authorization", authorization);
-        let request_body = match body {
-            Some(bytes) => {
-                head.headers.append("Content-Type", "application/json");
-                RequestBody::Bytes(bytes)
+        if body.is_some() {
+            head.headers.append("Content-Type", "application/json");
+        }
+        let mut attempt = 1;
+        // Without the note a second attempt that fails in another way (a
+        // refused dial, the deadline) leaves no trace of the first.
+        let mut note = "";
+        loop {
+            let at = |e: &dyn fmt::Display| fail(format!("{e}{note}"));
+            let stream = self
+                .dial
+                .dial(API_HOST, API_PORT, deadline)
+                .map_err(|e| at(&e))?;
+            let timed = Timed::new(stream, deadline, self.limits.deadline);
+            let mut conn = Connection::new(timed, API_HOST, http).map_err(|e| at(&e))?;
+            let request_body = match body {
+                Some(bytes) => RequestBody::Bytes(bytes),
+                None => RequestBody::None,
+            };
+            match conn.request(&head, request_body) {
+                Ok(mut response) => {
+                    let answer = response.head.clone();
+                    return self.reply(answer, &mut response, &fail);
+                }
+                Err(e) if retry_allowed(&e, attempt, Instant::now(), deadline) => {
+                    note = second_attempt_note(&e);
+                    attempt += 1;
+                }
+                Err(e) => return Err(at(&e)),
             }
-            None => RequestBody::None,
-        };
-        let mut response = conn
-            .request(&head, request_body)
-            .map_err(|e| fail(e.to_string()))?;
-        let answer = response.head.clone();
+        }
+    }
+
+    /// The [`Reply`] for the response `answer` with `body`: the body within
+    /// the limit and the fields the adapter reads. `fail` makes the failure
+    /// of a body that cannot be read or is too long.
+    fn reply(
+        &self,
+        answer: ResponseHead,
+        body: &mut dyn Read,
+        fail: &dyn Fn(String) -> Failure,
+    ) -> Result<Reply, Failure> {
         let cap = self.limits.body_bytes as u64;
         let mut bytes = Vec::new();
-        (&mut response)
-            .take(cap + 1)
+        body.take(cap + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| fail(boneli_http::Error::from(e).to_string()))?;
         if bytes.len() as u64 > cap {
@@ -440,5 +483,142 @@ impl Http {
             reset,
             body: bytes,
         })
+    }
+}
+
+/// The most attempts [`Http::send`] makes for one request: the first and
+/// one more (ADR-066, D3).
+const MAX_ATTEMPTS: usize = 2;
+
+/// What the error of a second attempt ends with when that attempt ends
+/// without a response (ADR-066, D2 and D3), naming why the first attempt
+/// was refused, so that a log shows it also when the second attempt
+/// failed in another way. `first` is the error that allowed the second
+/// attempt.
+fn second_attempt_note(first: &boneli_http::Error) -> &'static str {
+    if first.is_reset_before_request() {
+        " (second attempt; the first connection was reset before the request)"
+    } else {
+        " (second attempt; the first connection showed input or ended before the request)"
+    }
+}
+
+/// Whether a request whose attempt number `attempt` (1 for the first)
+/// failed with `err` is sent once more on a new connection (ADR-066, D3):
+/// only when `boneli-http` refused it before writing it
+/// (`Error::may_repeat_on_new_connection`: input or the end of the
+/// stream, or a reset, before the request), only while fewer than
+/// `MAX_ATTEMPTS` were made, and only while `now` is before the request's
+/// `deadline`, which the next attempt keeps. Every method and body
+/// qualifies: GitHub never received such a request, so sending it again,
+/// `POST` included, is its first delivery.
+fn retry_allowed(
+    err: &boneli_http::Error,
+    attempt: usize,
+    now: Instant,
+    deadline: Instant,
+) -> bool {
+    err.may_repeat_on_new_connection() && attempt < MAX_ATTEMPTS && now < deadline
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use boneli_http::{
+        Connection, EARLY_INPUT, Error, IdleCheck, Limits, Method, RequestBody, RequestHead, Target,
+    };
+
+    use super::{MAX_ATTEMPTS, retry_allowed, second_attempt_note};
+
+    /// The error `boneli-http` returns when the idle check of a new
+    /// connection fails with `kind`: marked as before the request.
+    fn idle_failure(kind: io::ErrorKind) -> Error {
+        struct Failing(io::ErrorKind);
+        impl io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl io::Write for Failing {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl IdleCheck for Failing {
+            fn is_idle(&mut self) -> io::Result<Option<bool>> {
+                Err(io::Error::new(self.0, "idle check"))
+            }
+        }
+
+        let limits = Limits::new(1 << 16, 64, 1).expect("limits");
+        let mut conn = Connection::new(Failing(kind), "example.test", limits).expect("connection");
+        let head = RequestHead::new(
+            Method::new("POST").expect("method"),
+            Target::Origin("/".into()),
+        );
+        conn.request(&head, RequestBody::Bytes(b"{}"))
+            .err()
+            .expect("the idle check fails")
+    }
+
+    /// ADR-066, D3: only a request refused before it was written (early
+    /// input, or a reset there), on its first attempt and before its
+    /// deadline, is sent once more; the deadline is exclusive. Every other
+    /// combination is not: a reset not marked as before the request, and a
+    /// TLS failure that the idle check met, included.
+    #[test]
+    fn retry_rule() {
+        assert_eq!(MAX_ATTEMPTS, 2);
+        let errors = || {
+            [
+                ("early", Error::Malformed(EARLY_INPUT)),
+                ("reset", idle_failure(io::ErrorKind::ConnectionReset)),
+                ("Timeout", Error::Timeout),
+                ("UnexpectedEof", Error::UnexpectedEof),
+                ("Status", Error::Status(500)),
+                ("other Malformed", Error::Malformed("bad status line")),
+                ("InvalidInput", Error::InvalidInput(EARLY_INPUT)),
+                ("BodyTooLarge", Error::BodyTooLarge),
+                (
+                    "plain reset",
+                    Error::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+                ),
+                ("idle TLS", idle_failure(io::ErrorKind::InvalidData)),
+            ]
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut allowed = Vec::new();
+        for (what, err) in errors() {
+            for attempt in [1, 2, 3] {
+                for (when, now) in [
+                    ("before", deadline - Duration::from_nanos(1)),
+                    ("at", deadline),
+                    ("after", deadline + Duration::from_nanos(1)),
+                ] {
+                    if retry_allowed(&err, attempt, now, deadline) {
+                        allowed.push(format!("{what} {attempt} {when}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(allowed, ["early 1 before", "reset 1 before"]);
+    }
+
+    /// The note names the first cause: a reset, or early input.
+    #[test]
+    fn second_attempt_note_names_the_cause() {
+        assert_eq!(
+            second_attempt_note(&idle_failure(io::ErrorKind::ConnectionReset)),
+            " (second attempt; the first connection was reset before the request)"
+        );
+        assert_eq!(
+            second_attempt_note(&Error::Malformed(EARLY_INPUT)),
+            " (second attempt; the first connection showed input or ended before the request)"
+        );
     }
 }
