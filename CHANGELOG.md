@@ -2229,6 +2229,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-agent-claude-code` (part 3 of #216, ADR-062 accepted): claude's
+  exec runs under the shim's `--relay-output`. A command claude runs, or
+  code that command runs, could reopen claude's standard output pipe
+  through `/proc/<pid>/fd/1`, take its result line, write a forged one
+  and have the runner accept it, at every Yama scope (ADR-060 D7 item 2).
+  Claude's 1 and 2 are now sockets the shim relays: a reopen gives ENXIO,
+  the shim's own descriptors EACCES, and a write on claude's standard
+  output by any other process fails the job with the shim's 125. The
+  fake claude's `mode-proxy` prints node's line itself, and T3's shell
+  prints what its commands wrote, since under the flag a child of the
+  program may not write the program's stdout. New pod tests
+  `agent::forged_result_never_reaches_the_runner`,
+  `agent::inherited_writer_fails_the_job` and the real-binary check T12
+  `real_claude_descendants_cannot_reach_its_output`, which prints every
+  descriptor of claude's exec (ADR-062 M4).
 - `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
   `/proc/self/mountinfo` and `/proc/1/mountinfo` as bytes. A host with a
   mount point that is not UTF-8, anywhere, is no longer refused: before,

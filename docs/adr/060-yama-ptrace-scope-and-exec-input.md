@@ -277,8 +277,10 @@ Host tests (`--ignored`, delegated scope):
   refused call, `environ` read, the ancestor's pipe written through a
   reopen, and its output pipe read through a reopen: `out-reopen-read`
   returns the `OUT-BY-ANCESTOR` the ancestor wrote, which nobody else
-  reads. These pin the known limits of D7 items 1 and 2 and change with
-  the PR that closes one; #216 closes the last. The reopen of fd 0 is
+  reads. These pin the known limits of D7 items 1 and 2. ADR-062 closes
+  item 2 for the agent's exec, whose output the shim relays through
+  sockets; the rows stay and now pin the pipes of a plain exec, which
+  ADR-062 D5 (a) leaves open by design. The reopen of fd 0 is
   written but the ancestor's input a
   character device that reads 0 bytes before and end of input after,
   `kill(pid, 0)` and `pidfd_open` ok. At 0 or without Yama: attached,
@@ -336,7 +338,10 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
    "Isolation", ADR-053's known limit), which the gateway mode of #20
    removes.
 2. **Any program of an exec can forge the agent's result, at every Yama
-   scope.** This is open; #216 is where it is to be closed. A descendant
+   scope.** Closed for the agent's exec by ADR-062: the shim relays
+   claude's output through sockets, which cannot be reopened, and fails
+   the exec on a write to claude's stdout by any other process. What
+   follows is the hole as this ADR measured it. A descendant
    reopens its ancestor's pipes through `/proc/<pid>/fd/<n>` for reading
    as well as for writing. The reopen is a `PTRACE_MODE_READ` check, which
    Yama does not handle. D5 closes standard input; the output pipes stay
@@ -375,7 +380,7 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
      are the read reopen and a stop and continue (item 3). Neither
      involves a check Yama handles.
    - A socket cannot be reopened this way (ENXIO, measured on the
-     development host). #216 decides the remedy.
+     development host). ADR-062 builds the remedy on it.
 3. **Signals to the ancestor**, at every scope. A stop and a continue
    are invisible to the runner, and item 2's forgery uses them. A killed
    claude fails the job or reaches its wall limit.
@@ -415,9 +420,9 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
   and boneli-sys's `src/anchor.rs` and `src/spawn.rs` tests that read
   their children's `/proc/<pid>/mem` and `/proc/<pid>/syscall`); 3 cannot
   be lowered before a reboot.
-- The agent's result stays forgeable by any program of its exec, at every
-  scope (D7 item 2). The check does not change that; #216 is where it is
-  to be closed.
+- The check does not close D7 item 2, the forgery of the agent's result
+  by any program of its exec at every scope. ADR-062 closes it for the
+  agent's exec, with the shim's `--relay-output`.
 - Every exec and every service now reads its input from the null device.
   Node, perl, `sh` and `wc` were measured to read 0 bytes from it. The
   real pinned claude binary runs on it too: the `agent::real` tests that
