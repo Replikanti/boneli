@@ -196,8 +196,9 @@ data, no sync), and the file the root shows must have the inode number
 of the file there; an ecryptfs root is proved by the inode number and the
 `statfs` file system id of its mount point, which must be the source's,
 and by such a file made in the root that must appear in the root's own
-lower directory, found by inode numbers, and be gone there once removed
-(ADR-067). An upper or lower directory passes only on ext2, ext3 or ext4
+lower directory, found by inode numbers on the source's own device (so
+another mount inside the lower path, a btrfs subvolume among them,
+refuses), and be gone there once removed (ADR-067). An upper or lower directory passes only on ext2, ext3 or ext4
 (judged as above), tmpfs, ramfs or rootfs, or a type
 `/proc/filesystems` lists without `nodev` other than `fuseblk`: such a
 file system stores its files on its own block device, while any other

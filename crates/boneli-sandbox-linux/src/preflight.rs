@@ -963,6 +963,7 @@ fn ecryptfs_backing(
         point: top.point.clone(),
         components,
         source: named.clone(),
+        source_dev: lower_dev,
         root_id,
         budget: LOWER_SCAN_LIMIT,
     };
@@ -1032,6 +1033,16 @@ fn lower_refusal(proof: &LowerProof, verdict: &LowerVerdict) -> String {
             "finding the root and a file made in it there takes more than {limit} directory \
              entries, the limit of one check (ADR-067)"
         ),
+        LowerVerdict::OtherDevice { path, dev } => {
+            let (major, minor) = dev_numbers(*dev);
+            let (source_major, source_minor) = dev_numbers(proof.source_dev);
+            format!(
+                "{}, where the root's lower files are, is on device {major}:{minor} and the \
+                 source on {source_major}:{source_minor}, so another mount stands in the lower \
+                 tree and the source's file system is not the one that holds them (ADR-067)",
+                path.display()
+            )
+        }
     }
 }
 
@@ -1047,6 +1058,9 @@ pub(crate) struct LowerProof {
     pub(crate) components: Vec<OsString>,
     /// The ecryptfs source: `point`'s lower directory.
     pub(crate) source: PathBuf,
+    /// The source's device, the one the check judges: every level and the
+    /// lower file of the file made in the root must be on it.
+    pub(crate) source_dev: u64,
     /// The root's device, the ecryptfs mount's, and its inode number.
     pub(crate) root_id: (u64, u64),
     /// How many directory entries the proof may examine in all.
@@ -1080,6 +1094,10 @@ pub(crate) enum LowerVerdict {
     StillThere { path: PathBuf },
     /// More than the budget of entries examined.
     TooMany { limit: usize },
+    /// A level, or the lower file of the file made in the root, is on
+    /// another device than the source: another mount stands in the lower
+    /// tree.
+    OtherDevice { path: PathBuf, dev: u64 },
 }
 
 /// A node of the lower proof's file system view.
@@ -1162,7 +1180,11 @@ fn lower_proof(proof: &LowerProof) -> io::Result<LowerVerdict> {
 /// each level of the source has a directory entry with it, confirmed by
 /// `lstat`. Then a file made in the root must have an entry in that
 /// directory with its number, which is gone once the file is removed
-/// through the root. Every entry examined counts against the budget. The
+/// through the root. Every level found and that entry must be on the
+/// source's device, the one the check judges: ecryptfs never crosses a
+/// mount on its lower side, so another device there is another mount
+/// standing in the lower tree. Every entry examined counts against the
+/// budget. The
 /// file is removed on every path.
 pub(crate) fn prove_lower(fs: &dyn LowerFs, proof: &LowerProof) -> io::Result<LowerVerdict> {
     let (dev, root_ino) = proof.root_id;
@@ -1208,7 +1230,16 @@ pub(crate) fn prove_lower(fs: &dyn LowerFs, proof: &LowerProof) -> io::Result<Lo
             &mut left,
             proof.budget,
         ) {
-            Ok((Some(found), _)) => lower = found,
+            // ecryptfs never crosses a mount on its lower side, so the
+            // root's lower directories are on the source's device, the one
+            // the check judges.
+            Ok((Some((found, node)), _)) if node.dev != proof.source_dev => {
+                return Ok(LowerVerdict::OtherDevice {
+                    path: found,
+                    dev: node.dev,
+                });
+            }
+            Ok((Some((found, _)), _)) => lower = found,
             Ok((None, unconfirmed)) => {
                 return Ok(LowerVerdict::NoLevel {
                     dir: lower,
@@ -1235,7 +1266,13 @@ pub(crate) fn prove_lower(fs: &dyn LowerFs, proof: &LowerProof) -> io::Result<Lo
     match found {
         Err(verdict) => Ok(verdict),
         Ok((None, _)) => Ok(LowerVerdict::Missing { dir: lower }),
-        Ok((Some(entry), _)) => match fs.lstat(&entry) {
+        Ok((Some((entry, node)), _)) if node.dev != proof.source_dev => {
+            Ok(LowerVerdict::OtherDevice {
+                path: entry,
+                dev: node.dev,
+            })
+        }
+        Ok((Some((entry, _)), _)) => match fs.lstat(&entry) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(LowerVerdict::Proved),
             Ok(_) => Ok(LowerVerdict::StillThere { path: entry }),
             Err(e) => Err(looked(&entry, e)),
@@ -1244,8 +1281,9 @@ pub(crate) fn prove_lower(fs: &dyn LowerFs, proof: &LowerProof) -> io::Result<Lo
 }
 
 /// The first entry of `dir` whose `d_ino` is `ino` and whose `lstat` is a
-/// `want` with that number, and whether an entry carried the number
-/// without that; each entry examined takes one of `left`.
+/// `want` with that number, with that `lstat`, and whether an entry
+/// carried the number without that; each entry examined takes one of
+/// `left`.
 fn find_entry(
     fs: &dyn LowerFs,
     dir: &Path,
@@ -1253,7 +1291,7 @@ fn find_entry(
     want: NodeKind,
     left: &mut usize,
     limit: usize,
-) -> Result<(Option<PathBuf>, bool), LowerVerdict> {
+) -> Result<(Option<(PathBuf, Node)>, bool), LowerVerdict> {
     let unlistable = |e: io::Error| LowerVerdict::Unlistable {
         path: dir.to_path_buf(),
         error: e.to_string(),
@@ -1268,7 +1306,7 @@ fn find_entry(
         let path = dir.join(&name);
         match fs.lstat(&path) {
             Ok(node) if node.kind == want && node.ino == ino => {
-                return Ok((Some(path), unconfirmed));
+                return Ok((Some((path, node)), unconfirmed));
             }
             _ => unconfirmed = true,
         }

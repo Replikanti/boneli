@@ -3716,6 +3716,7 @@ fn stacked_ecryptfs_proved_passes() {
             point: PathBuf::from(ECR_POINT),
             components: vec![OsString::from("pods"), OsString::from("root")],
             source: PathBuf::from(LOWER),
+            source_dev: makedev(BACK_DEV),
             root_id: (makedev(STACK_DEV), 21),
             budget: LOWER_SCAN_LIMIT,
         }]
@@ -3853,6 +3854,16 @@ fn stacked_ecryptfs_refusal_reasons() {
             String::from("takes more than 1048576 directory entries, the limit of one check"),
         ),
         (
+            Ok(LowerVerdict::OtherDevice {
+                path: lower.join("x"),
+                dev: makedev((8, 3)),
+            }),
+            format!(
+                "{LOWER}/x, where the root's lower files are, is on device 8:3 and the source on \
+                 253:9, so another mount stands in the lower tree"
+            ),
+        ),
+        (
             Err(ErrorKind::StorageFull),
             String::from("a file made in the root to find in it failed"),
         ),
@@ -3908,6 +3919,8 @@ struct FakeFs {
     /// (the root, a directory, a name): before the directory is listed, a
     /// hard link to the root's mark is made in it under the name.
     link_mark: Option<(PathBuf, PathBuf, OsString)>,
+    /// Directories whose entries `lstat` shows on another device.
+    moved: BTreeSet<PathBuf>,
 }
 
 impl LowerFs for FakeFs {
@@ -3939,6 +3952,12 @@ impl LowerFs for FakeFs {
     fn lstat(&self, path: &Path) -> io::Result<Node> {
         match self.nodes.get(path) {
             Some(node) => Ok(*node),
+            None if path.parent().is_some_and(|p| self.moved.contains(p)) => {
+                HostFs.lstat(path).map(|node| Node {
+                    dev: node.dev ^ 0xffff,
+                    ..node
+                })
+            }
             None => HostFs.lstat(path),
         }
     }
@@ -3960,6 +3979,7 @@ fn real_proof(point: &Path, parts: &[&[u8]], source: &Path) -> LowerProof {
             .map(|p| OsStr::from_bytes(p).to_os_string())
             .collect(),
         source: source.to_path_buf(),
+        source_dev: fs::metadata(source).expect("stat the source").dev(),
         root_id: (meta.dev(), meta.ino()),
         budget: LOWER_SCAN_LIMIT,
     }
@@ -4076,7 +4096,7 @@ fn lower_walk_non_directory_match() {
     fake.nodes.insert(
         s.join("d"),
         Node {
-            dev: 0,
+            dev: proof.source_dev,
             ino: n,
             kind: NodeKind::Directory,
         },
@@ -4086,6 +4106,79 @@ fn lower_walk_non_directory_match() {
         verdict(&fake, &proof),
         LowerVerdict::Missing { dir: s.join("d") }
     );
+    assert_no_mark(&t);
+}
+
+/// A level found on another device than the source refuses: a clone with
+/// the source's file system id over the source path, with the real lower
+/// directory bound inside it, shows the hidden directory's `d_ino` and,
+/// through the bind, a directory with that number on the real lower file
+/// system (review of #198). The bind stands in as a symbolic link whose
+/// `lstat` is the real directory's on another device.
+#[test]
+fn lower_walk_level_on_another_device_refuses() {
+    let f = Fixture::new("lower-level-dev");
+    let t = f.path("t");
+    let c = f.path("c");
+    fs::create_dir_all(t.join("a")).expect("mkdir");
+    fs::create_dir_all(&c).expect("mkdir");
+    std::os::unix::fs::symlink(t.join("a"), c.join("enc-a")).expect("symlink");
+    let real = HostFs.lstat(&t.join("a")).expect("lstat");
+    let proof = real_proof(&t, &[b"a"], &c);
+    let mut fake = FakeFs::default();
+    fake.listed
+        .insert(c.clone(), vec![(OsString::from("enc-a"), real.ino)]);
+    let moved = Node {
+        dev: real.dev ^ 0xffff,
+        ..real
+    };
+    fake.nodes.insert(c.join("enc-a"), moved);
+    assert_eq!(
+        verdict(&fake, &proof),
+        LowerVerdict::OtherDevice {
+            path: c.join("enc-a"),
+            dev: moved.dev,
+        }
+    );
+    assert_no_mark(&t);
+    // The same level on the source's device is followed.
+    fake.nodes.insert(c.join("enc-a"), real);
+    assert_eq!(verdict(&fake, &proof), LowerVerdict::Proved);
+    assert_no_mark(&t);
+}
+
+/// The lower file of the file made in the root on another device than the
+/// source refuses, though every level is on it; the file is removed.
+#[test]
+fn lower_mark_on_another_device_refuses() {
+    let f = Fixture::new("lower-mark-dev");
+    let t = f.path("t");
+    let s = f.path("s");
+    fs::create_dir_all(t.join("a")).expect("mkdir");
+    fs::create_dir_all(&s).expect("mkdir");
+    std::os::unix::fs::symlink(t.join("a"), s.join("d")).expect("symlink");
+    let real = HostFs.lstat(&t.join("a")).expect("lstat");
+    let proof = real_proof(&t, &[b"a"], &s);
+    let mut fake = FakeFs::default();
+    fake.listed
+        .insert(s.clone(), vec![(OsString::from("d"), real.ino)]);
+    fake.nodes.insert(s.join("d"), real);
+    fake.moved.insert(s.join("d"));
+    match verdict(&fake, &proof) {
+        LowerVerdict::OtherDevice { path, dev } => {
+            assert_eq!(path.parent(), Some(s.join("d").as_path()), "{path:?}");
+            assert!(
+                path.file_name()
+                    .is_some_and(|n| n.as_bytes().starts_with(b"stack-mark-")),
+                "{path:?}"
+            );
+            assert_eq!(dev, real.dev ^ 0xffff);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_no_mark(&t);
+    fake.moved.clear();
+    assert_eq!(verdict(&fake, &proof), LowerVerdict::Proved);
     assert_no_mark(&t);
 }
 

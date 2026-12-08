@@ -2256,8 +2256,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   overlay mark also compares inode numbers, so a decoy of its name does
   not pass. An ecryptfs root is also proved by a file made in the root
   that must appear in the root's lower directory, found by inode numbers
-  within 2^20 directory entries, and be gone there once removed, so a
-  clone with the source's file system id over its path refuses. The floor
+  on the source's device within 2^20 directory entries, and be gone there
+  once removed, so a clone with the source's file system id over its
+  path refuses, also with the real lower directory bound inside it. The floor
   guest's stacked step adds an overlay whose upper directory a read-only
   overlay covers, refused as `nodev` (`8 of 8 verdicts`).
 - `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads

@@ -1,6 +1,8 @@
 # ADR-067: Stacked roots proved by identity, not by a list of types
 
-- Status: proposed
+- Status: accepted (2026-12-08, with #198: the floor leg of run
+  48020855727 printed `stacked_roots_on_real_overlays: 8 of 8 verdicts as
+  expected` on Linux 6.1)
 - Date: 2026-12-08
 - Numbered 067 when the PR opened: 063 is on main (#238), and the open
   PRs #236, #237 and #239 each name 063 and will take 064 to 066.
@@ -174,11 +176,27 @@ the root must appear in the root's own lower directory:
    this mount's lower directory now (a clone over its path). An entry
    that survives the removal: a static entry with that number, not the
    file's lower file.
-4. Nothing is written outside the root: no file in the mount point or in
+4. Every lower directory found in step 2 and the lower file found in
+   step 3 must be on the source's device (`st_dev` of the source path,
+   the device D1 and ADR-049 D2 judge), else the proof refuses, naming
+   the path and both devices. ecryptfs never crosses a mount on its
+   lower side (its lower lookups are `lookup_one_len*` within one
+   mount), so the root's real lower files are always on the source
+   mount's file system. Without this, a clone with the source's
+   file system id mounted over the source path, with the real lower
+   directory bound inside it, passed: the clone's `readdir` lists the
+   hidden directory's `d_ino`, which a clone shares, the bind's `lstat`
+   gives the real directory with that number, the mark appears and goes
+   there, and the check then judged the clone's counters (found at
+   review of #198). A bind of the same file system inside the lower tree
+   keeps the files on the judged device and is not refused; no mountinfo
+   read is needed for that. A btrfs subvolume inside the lower path has
+   its own device and now refuses (the override).
+5. Nothing is written outside the root: no file in the mount point or in
    the lower directory, no data, no sync. A runner killed between the
    create and the unlink leaves one empty file in the root, as the overlay
    mark and the probe already can.
-5. It runs in every check, at `new` and at each `create`, like the overlay
+6. It runs in every check, at `new` and at each `create`, like the overlay
    mark (ADR-049 D3); `create` still runs no probe.
 
 The source path stays the backing directory whose device and type D1 and
@@ -232,6 +250,8 @@ case cannot be built without root) `lower_walk_finds_each_level`,
 `lower_walk_clone_has_other_inodes`, `lower_walk_non_directory_match`,
 `lower_walk_symlink_component_refused`,
 `lower_walk_path_must_reach_the_root`, `lower_walk_wrong_level_is_refused`,
+`lower_walk_level_on_another_device_refuses` (the review's clone with the
+real lower directory bound inside it), `lower_mark_on_another_device_refuses`,
 `lower_mark_proves_and_cleans`, `lower_mark_static_entry_is_still_there`,
 `lower_budget_is_total_across_levels`, `lower_budget_boundaries` and
 `lower_non_utf8_names`. ADR-049's existing stacked tests keep their rows;
@@ -259,7 +279,7 @@ a wrong reading costs availability, not safety. No rootless real-overlay
 host test: `boneli-sys` has no mount helper with an upper layer, and
 `unsafe` stays there.
 
-Thirty-three hand-applied mutants, each failing the named test (all 33
+Thirty-six hand-applied mutants, each failing the named test (all 36
 killed, none by a build failure). D1: `nodev` read as listed, the
 `fuseblk` exception dropped, a dotted type stripped to its base
 (`backing_type_rule_by_filesystems_list`); an unreadable
@@ -291,7 +311,11 @@ by the check (`stacked_ecryptfs_clone_with_same_id_refuses`); the budget
 (`lower_budget_is_total_across_levels`); the mark not removed when the
 scan fails (`lower_mark_proves_and_cleans`); the proof skipped after the
 first check, and a probe added at `create`
-(`stacked_ecryptfs_create_marks_without_probe`).
+(`stacked_ecryptfs_create_marks_without_probe`); D4 step 4: the level
+device check dropped (`lower_walk_level_on_another_device_refuses`), the
+lower file device check dropped (`lower_mark_on_another_device_refuses`),
+the source's device taken from the ecryptfs mount instead
+(`stacked_ecryptfs_proved_passes`).
 
 ### D7. Known limits
 
@@ -306,7 +330,9 @@ first check, and a probe added at `create`
   UBIFS or JFFS2 (raw flash; a host that runs this runner has cgroup v2,
   Landlock, user namespaces and gigabytes of memory, which such a board
   does not), NFS, CIFS, 9p, virtiofs, Ceph and FUSE (refused before as
-  well), and an ecryptfs whose lower directory the runner cannot list.
+  well), an ecryptfs whose lower directory the runner cannot list, and
+  one with another mount (such as a btrfs subvolume) inside the root's
+  lower path.
 - An overlay that reports another inode number for a fresh upper file (an
   xino overflow on a 64-bit-inode upper was not measured) refuses.
 - The first stacked bullet of ADR-049 D6 stays: a root directly on an
