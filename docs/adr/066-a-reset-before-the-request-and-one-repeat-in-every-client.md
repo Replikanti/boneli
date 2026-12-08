@@ -1,4 +1,4 @@
-# ADR-063: A reset before the request, and one repeat in every client
+# ADR-066: A reset before the request, and one repeat in every client
 
 - Status: proposed
 - Date: 2026-12-08

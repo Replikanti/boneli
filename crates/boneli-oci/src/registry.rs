@@ -28,7 +28,7 @@
 //!   A request gets a second attempt only when `boneli-http` refused it
 //!   before writing it (input or the end of the stream, or a reset, on
 //!   the new connection), a `GET` without a body under the same deadline
-//!   (ADR-061, amending ADR-009 D11; ADR-063).
+//!   (ADR-061, amending ADR-009 D11; ADR-066).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1184,7 +1184,7 @@ impl<'a> Client<'a> {
     /// When `boneli-http` refuses the request before writing it, because
     /// the new connection showed input or its end or was reset
     /// ([`retry_allowed`]), the same request is made once more on another
-    /// new connection, under the same deadline (ADR-061, ADR-063). Every
+    /// new connection, under the same deadline (ADR-061, ADR-066). Every
     /// other error ends the request. A second attempt that ends without a
     /// response has [`second_attempt_note`] of the first error at the end
     /// of its error; once it has a response, what `read` returns is
@@ -1265,7 +1265,7 @@ impl<'a> Client<'a> {
 const MAX_ATTEMPTS: usize = 2;
 
 /// What the error of a second attempt ends with when that attempt ends
-/// without a response (ADR-061, D1; ADR-063, D2), naming why the first
+/// without a response (ADR-061, D1; ADR-066, D2), naming why the first
 /// attempt was refused, so that a log shows it also when the second
 /// attempt failed in another way. `first` is the error that allowed the
 /// second attempt. An error that `read` returns for a response does not
@@ -1280,7 +1280,7 @@ fn second_attempt_note(first: &boneli_http::Error) -> &'static str {
 
 /// Whether a request whose attempt number `attempt` (1 for the first)
 /// failed with `err` is made once more on a new connection (ADR-061,
-/// ADR-063): only a `GET` without a body, only when `boneli-http` refused
+/// ADR-066): only a `GET` without a body, only when `boneli-http` refused
 /// it before writing it (`Error::may_repeat_on_new_connection`: input or
 /// the end of the stream, or a reset, before the request), only while
 /// fewer than `MAX_ATTEMPTS` were made, and only while `now` is before the
@@ -1434,7 +1434,7 @@ mod tests {
 
     /// The error `boneli-http` returns when the idle check before a
     /// request fails with `kind`: marked as coming before the request
-    /// (ADR-063). The mark is private to `boneli-http`, so the test takes
+    /// (ADR-066). The mark is private to `boneli-http`, so the test takes
     /// it from a real `Connection::request`.
     fn idle_failure(kind: std::io::ErrorKind) -> boneli_http::Error {
         use std::io;
@@ -1474,7 +1474,7 @@ mod tests {
             .expect("the idle check fails")
     }
 
-    /// ADR-061 and ADR-063: only a `GET` without a body, refused before it
+    /// ADR-061 and ADR-066: only a `GET` without a body, refused before it
     /// was written (early input or a reset there), on its first attempt and
     /// before its deadline, is made once more. Every other combination is
     /// not: a reset not marked as before the request, and a TLS failure

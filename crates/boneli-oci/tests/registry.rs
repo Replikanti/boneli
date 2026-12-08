@@ -2484,7 +2484,7 @@ const SECOND_AFTER_RESET: &str =
 const BEFORE: &str = ", before the request was written";
 
 /// A reset before the request on the first connection to the API, the
-/// token or the blob host is the early input's case (ADR-063): that
+/// token or the blob host is the early input's case (ADR-066): that
 /// request is made once more on a new connection, the blob is fetched and
 /// checked against its digest, one more dial, the fake's log is the
 /// control's, and both dials of the request got the same deadline. Fails

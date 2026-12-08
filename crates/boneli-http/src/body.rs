@@ -202,7 +202,7 @@ impl<S: Read> Read for BodyReader<'_, S> {
     /// The body's bytes. Every body read passes here, so its errors are
     /// demoted: a body is read after its request was written, and none of
     /// them may let a caller repeat that request, even one the stream
-    /// hands back from another (ADR-063, D1).
+    /// hands back from another (ADR-066, D1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);

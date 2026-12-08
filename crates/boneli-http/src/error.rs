@@ -51,12 +51,12 @@ pub const EARLY_INPUT: &str = "bytes or the end of the stream arrived before the
 
 /// The detail an early-input error gets when it comes out of the client
 /// after a request was written, handed back by a body reader or a stream
-/// (ADR-063, D1): it no longer names an unsent request.
+/// (ADR-066, D1): it no longer names an unsent request.
 const CARRIED_EARLY_INPUT: &str =
     "an early-input error of another request came back after this request was written";
 
 /// An I/O error of the idle check that `Connection::request` runs before it
-/// writes a request (ADR-063, D1). The kind stays the inner error's; the
+/// writes a request (ADR-066, D1). The kind stays the inner error's; the
 /// type is private, so only this crate can make one, and
 /// [`Error::is_reset_before_request`] tells it from an I/O error of the
 /// write or of the response.
@@ -88,7 +88,7 @@ impl Error {
 
     /// This error with neither mark that lets a caller repeat a request:
     /// what the client returns for every error after it began to write a
-    /// request (ADR-063, D1). A body reader or a stream could hand back
+    /// request (ADR-066, D1). A body reader or a stream could hand back
     /// another request's marked error; once this request's bytes may have
     /// reached the peer, none may say that nothing was written. A marked
     /// I/O error keeps its kind and text, and the early input becomes
@@ -118,7 +118,7 @@ impl Error {
 
     /// Whether this is a reset (`ConnectionReset`) that the idle check of
     /// `Connection::request` met before the request was written, so the
-    /// peer never saw the request (ADR-063, D1). Every I/O error of that
+    /// peer never saw the request (ADR-066, D1). Every I/O error of that
     /// check carries the same mark in its text, but only a reset is this:
     /// a TLS failure there reaches the check as `InvalidData` and must end
     /// the request. An I/O error of the write or of the response read,
@@ -133,13 +133,13 @@ impl Error {
     /// any of it, for a cause that a new connection may not have, so a
     /// caller may make the same request once more on a new connection:
     /// [`Error::is_early_input`] or [`Error::is_reset_before_request`]
-    /// (ADR-063). The one place that decides which errors those are.
+    /// (ADR-066). The one place that decides which errors those are.
     ///
     /// Only the idle check before a request makes such an error: every
     /// error the client returns after it began to write a request, or from
     /// a CONNECT or the read of a response body, has neither mark, also
     /// when a body reader or the stream hands back one that had
-    /// (ADR-063, D1). An error built outside this crate never
+    /// (ADR-066, D1). An error built outside this crate never
     /// has the reset's mark; the early input's is a public constant, so a
     /// caller that builds `Malformed(EARLY_INPUT)` itself makes one.
     pub fn may_repeat_on_new_connection(&self) -> bool {

@@ -2213,7 +2213,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error, so the refused first connection stays visible in a log.
   `boneli-http` names the error with `EARLY_INPUT` and
   `Error::is_early_input`.
-- `boneli-oci` (part 1 of #224, ADR-063, proposed; amends ADR-061): a
+- `boneli-oci` (part 1 of #224, ADR-066, proposed; amends ADR-061): a
   registry request whose new connection is reset before the request is
   written is made once more on another new connection, under ADR-061's
   rule and its one repeat, instead of failing the pull with "Connection

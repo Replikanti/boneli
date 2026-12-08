@@ -115,7 +115,7 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
     /// I/O error of that check is returned as `Error::Io` with its kind and
     /// a note in its text that the request was not written; when it is a
     /// reset, [`Error::is_reset_before_request`] names it. A caller asks
-    /// [`Error::may_repeat_on_new_connection`] for either (ADR-063). No
+    /// [`Error::may_repeat_on_new_connection`] for either (ADR-066). No
     /// error after the check has either mark, even one that the body
     /// reader or the stream hands back.
     pub fn request(
@@ -193,7 +193,7 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
 
         // From here on a failure leaves the stream in an unknown state, and
         // the peer may have seen the request: no error says otherwise, even
-        // one a body reader or the stream hands back (ADR-063, D1).
+        // one a body reader or the stream hands back (ADR-066, D1).
         self.close = true;
         self.used = true;
         let response = self
@@ -265,7 +265,7 @@ impl<'a, S: Read> Response<'a, S> {
 
 impl<S: Read> Read for Response<'_, S> {
     /// The body's bytes, through [`BodyReader`], which demotes its errors
-    /// (ADR-063, D1).
+    /// (ADR-066, D1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.body.read(buf)
     }
@@ -327,7 +327,7 @@ pub fn connect_tunnel_with<S: Read + Write>(
     encode_fields(&mut request, fields)?;
     request.extend_from_slice(b"\r\n");
     // No idle check runs here, so no error may let a caller repeat the
-    // CONNECT, even one the stream hands back (ADR-063, D1).
+    // CONNECT, even one the stream hands back (ADR-066, D1).
     stream.write_all(&request).map_err(demote)?;
     stream.flush().map_err(demote)?;
     let mut wire = Wire::new(stream, None);
