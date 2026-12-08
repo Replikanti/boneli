@@ -214,7 +214,7 @@ at start and after creates.
 | `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
 | `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
 | `allow_ext4_fast_commit` | a root on ext4 with fast commits, or on overlayfs or ecryptfs over one, or one where that cannot be told (an overlay whose upper directory the runner cannot look up or that a mark does not prove, an ecryptfs whose source a file system id does not prove, an upper or lower directory on a stacking, FUSE or network file system, aufs, shiftfs) | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
-| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060). What stays open at every scope, with or without the override: reading their environment, and forging the agent's result through claude's output pipe (#216) |
+| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060). What stays open at every scope, with or without the override: reading their environment. The agent's result cannot be forged through a reopen of claude's output at any scope, because the shim relays it through sockets (ADR-062) |
 
 `boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
 seccomp) and `nsdelegate` have no override: the runtime refuses such a host
@@ -252,13 +252,17 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   release ships it (#32), build it from the repository with `cargo build
   --release --locked -p boneli-shim --target <arch>-unknown-linux-musl`
   (x86_64 or aarch64; `rustup target add` the target once). A command
-  runs through it as `/run/boneli/shim [--forward <broker>=<port>]...
-  -- <program> [<arg>...]`; it exits 125 for its own failure (not PID 1
-  of the exec, a missing broker socket, a mount that is not the pod's, too
-  few descriptors, a forwarded port taken on `127.0.0.1` or `[::1]`, and on
-  kernels whose Landlock lacks ABI 3 (Linux 6.1, 6.2) a descriptor that is
-  a file or directory or a writable mount outside the pod's memory), with a line on stderr that starts `boneli-shim: `
-  (ADR-050 D5 to D7).
+  runs through it as `/run/boneli/shim [--relay-output] [--forward
+  <broker>=<port>]... -- <program> [<arg>...]`; it exits 125 for its own
+  failure (not PID 1 of the exec, a missing broker socket, a mount that is
+  not the pod's, too few descriptors, a forwarded port taken on
+  `127.0.0.1` or `[::1]`, and on kernels whose Landlock lacks ABI 3 (Linux
+  6.1, 6.2) a descriptor that is a file or directory or a writable mount
+  outside the pod's memory), with a line on stderr that starts
+  `boneli-shim: ` (ADR-050 D5 to D7). With `--relay-output` the program's
+  standard output and error are sockets the shim relays, and a write on
+  standard output by any process but the program is one more such failure
+  (ADR-062). The agent adapter runs claude with it.
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most

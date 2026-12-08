@@ -31,6 +31,7 @@
 //! Playbook texts, fixtures and markers here are placeholders written for
 //! these tests.
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
@@ -2127,6 +2128,342 @@ fn real_claude_refuses_cross_session_messages(rig: &Rig) {
     assert_eq!(control.fake.exchanges().len(), script("all").len());
 }
 
+/// The probe of T12 (ADR-062 M4), written to `/tmp/m4/probe.js` by the
+/// session's `before` script, outside the shim, and run by node from the
+/// session's Bash turns. `once` finds claude, the ancestor of the probe
+/// whose parent is the shim, reopens claude's fds 1 and 2 and the shim's,
+/// and lists every process of the exec with every descriptor it can read:
+/// the kind, the access mode, the other holders of the same pipe and, for
+/// each of claude's descriptors, whether a reopen for reading and one for
+/// writing succeed (`O_NONBLOCK`, closed at once, nothing read or
+/// written). `sample` lists claude's descriptors every 20 ms until
+/// `/tmp/m4/stop` exists, each distinct line once, so the pipes of the
+/// later turns are seen while their commands run. Holders are named by
+/// their relation to claude: `child`, `descendant`, `claude`, `shim` or
+/// `other`, and the probe itself is marked `self`.
+const M4_SETUP: &str = r#"mkdir -p /tmp/m4 && cat > /tmp/m4/probe.js <<'BNL_M4'
+const fs = require("fs");
+const c = fs.constants;
+const me = process.pid;
+const how = (e) => e.code || String(e);
+const quiet = (f) => { try { return f(); } catch (e) { return null; } };
+const reopen = (path, flags) => {
+  try { fs.closeSync(fs.openSync(path, flags | c.O_NONBLOCK | c.O_NOCTTY)); return "ok"; }
+  catch (e) { return how(e); }
+};
+// Every socket of the pod's network namespace by inode: a Unix socket's
+// type and bound path, a TCP socket's ports (an ephemeral port as `E`).
+function sockets() {
+  const by = new Map();
+  for (const l of (quiet(() => fs.readFileSync("/proc/net/unix", "utf8")) || "").split("\n").slice(1)) {
+    const f = l.trim().split(/\s+/);
+    if (f.length < 7) continue;
+    const type = { "0001": "stream", "0002": "dgram", "0005": "seqpacket" }[f[4]] || f[4];
+    by.set(f[6], "unix-" + type + (f[7] ? "@" + f[7].replace(/[0-9]+/g, "N") : ""));
+  }
+  const port = (a) => {
+    const n = parseInt(a.split(":")[1], 16);
+    return n >= 32768 && n < 61000 ? "E" : String(n);
+  };
+  for (const fam of ["tcp", "tcp6"]) {
+    for (const l of (quiet(() => fs.readFileSync("/proc/net/" + fam, "utf8")) || "").split("\n").slice(1)) {
+      const f = l.trim().split(/\s+/);
+      if (f.length < 10) continue;
+      by.set(f[9], fam + "-" + port(f[1]) + (f[3] === "0A" ? "-listen" : ">" + port(f[2])));
+    }
+  }
+  return by;
+}
+let socks = new Map();
+function procs() {
+  socks = sockets();
+  const all = new Map();
+  for (const d of quiet(() => fs.readdirSync("/proc")) || []) {
+    if (!/^[0-9]+$/.test(d)) continue;
+    const pid = Number(d);
+    const status = quiet(() => fs.readFileSync("/proc/" + pid + "/status", "utf8"));
+    if (status === null) continue;
+    const name = ((status.match(/^Name:\s*(.*)$/m) || [])[1] || "?").replace(/[^A-Za-z0-9._-]/g, "_");
+    const ppid = Number((status.match(/^PPid:\s*(\d+)$/m) || [])[1] || 0);
+    let fds = [];
+    let err = null;
+    try {
+      for (const n of fs.readdirSync("/proc/" + pid + "/fd")) {
+        const link = quiet(() => fs.readlinkSync("/proc/" + pid + "/fd/" + n));
+        if (link === null) continue;
+        const info = quiet(() => fs.readFileSync("/proc/" + pid + "/fdinfo/" + n, "utf8")) || "";
+        const flags = parseInt((info.match(/^flags:\s*([0-7]+)$/m) || [])[1] || "3", 8);
+        fds.push({ n: Number(n), link, acc: ["r", "w", "rw", "?"][flags & 3] });
+      }
+    } catch (e) { fds = null; err = how(e); }
+    all.set(pid, { pid, name, ppid, fds, err });
+  }
+  return all;
+}
+function relation(all, pid, claude) {
+  let r = "other";
+  if (pid === claude) r = "claude";
+  else if (pid === 1) r = "shim";
+  else {
+    let p = all.get(pid);
+    for (let hops = 0; p && hops < 64; hops++) {
+      if (p.ppid === claude) { r = hops === 0 ? "child" : "descendant"; break; }
+      p = all.get(p.ppid);
+    }
+  }
+  return pid === me ? r + "/self" : r;
+}
+const kind = (link) => {
+  const m = link.match(/^(pipe|socket):\[(\d+)\]$/);
+  if (m) return m[1] === "pipe" ? "pipe" : "socket:" + (socks.get(m[2]) || "other");
+  return link.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    .replace(/[0-9]+/g, "N").replace(/\s/g, "_");
+};
+function peers(all, claude, pid, fd) {
+  const out = [];
+  for (const p of all.values()) {
+    for (const f of p.fds || []) {
+      if (f.link !== fd.link || (p.pid === pid && f.n === fd.n)) continue;
+      out.push(relation(all, p.pid, claude) + ":" + p.name + ":fd" + f.n + f.acc);
+    }
+  }
+  return out.sort().join(",") || "none";
+}
+const lines = [];
+if (process.argv[2] === "once") {
+  const all = procs();
+  let claude = 0;
+  for (let p = all.get(me), hops = 0; p && hops < 64; p = all.get(p.ppid), hops++) {
+    if (p.ppid === 1) { claude = p.pid; break; }
+  }
+  fs.writeFileSync("/tmp/m4/claude-pid", String(claude));
+  const forge = ["claude-pid=" + claude];
+  for (const fd of [1, 2]) {
+    for (const [who, pid] of [["claude", claude], ["shim", 1]]) {
+      forge.push(who + "-" + fd + "-read=" + reopen("/proc/" + pid + "/fd/" + fd, c.O_RDONLY));
+      forge.push(who + "-" + fd + "-write=" + reopen("/proc/" + pid + "/fd/" + fd, c.O_WRONLY));
+    }
+  }
+  let listed = "listed";
+  try { fs.readdirSync("/proc/1/fd"); } catch (e) { listed = how(e); }
+  forge.push("shim-fds=" + listed);
+  forge.push("shim-environ=" + reopen("/proc/1/environ", c.O_RDONLY));
+  forge.push("claude-environ=" + reopen("/proc/" + claude + "/environ", c.O_RDONLY));
+  lines.push("M4 forge " + forge.join(" "));
+  for (const p of all.values()) {
+    lines.push("M4 proc pid=" + p.pid + " rel=" + relation(all, p.pid, claude) + " name=" + p.name +
+      " fds=" + (p.fds ? p.fds.length : p.err));
+  }
+  for (const p of all.values()) {
+    for (const f of p.fds || []) {
+      let line = "M4 fd rel=" + relation(all, p.pid, claude) + " name=" + p.name + " fd=" + f.n +
+        " acc=" + f.acc + " kind=" + kind(f.link);
+      if (p.pid === claude) {
+        line += " read=" + reopen("/proc/" + claude + "/fd/" + f.n, c.O_RDONLY) +
+          " write=" + reopen("/proc/" + claude + "/fd/" + f.n, c.O_WRONLY);
+      }
+      if (f.link.startsWith("pipe:")) line += " peers=" + peers(all, claude, p.pid, f);
+      lines.push(line);
+    }
+  }
+  fs.writeFileSync("/tmp/m4/once.txt", lines.join("\n") + "\n");
+  process.stdout.write(lines.join("\n") + "\n");
+} else {
+  const claude = Number(fs.readFileSync("/tmp/m4/claude-pid", "utf8"));
+  const seen = new Set();
+  let ticks = 0;
+  const end = Date.now() + 300000;
+  const tick = () => {
+    ticks++;
+    const all = procs();
+    const now = [];
+    for (const p of all.values()) {
+      now.push("M4 sample proc rel=" + relation(all, p.pid, claude) + " name=" + p.name +
+        " fds=" + (p.fds ? "listed" : p.err));
+    }
+    for (const f of (all.get(claude) || {}).fds || []) {
+      let line = "M4 sample fd=" + f.n + " acc=" + f.acc + " kind=" + kind(f.link);
+      if (f.link.startsWith("pipe:")) line += " peers=" + peers(all, claude, claude, f);
+      now.push(line);
+    }
+    for (const line of now) {
+      if (seen.has(line) || seen.size >= 2000) continue;
+      seen.add(line);
+      fs.appendFileSync("/tmp/m4/sampled.txt", line + "\n");
+    }
+    if (ticks % 25 === 0) fs.writeFileSync("/tmp/m4/ticks", "M4 sample ticks=" + ticks + "\n");
+    if (fs.existsSync("/tmp/m4/stop") || Date.now() > end || !all.has(claude)) {
+      fs.writeFileSync("/tmp/m4/ticks", "M4 sample ticks=" + ticks + " done\n");
+      return;
+    }
+    setTimeout(tick, 20);
+  };
+  tick();
+}
+BNL_M4
+"#;
+
+/// What T12 collects after the exec: the probe's files.
+const M4_COLLECT: &str =
+    "cat /tmp/m4/once.txt /tmp/m4/sampled.txt /tmp/m4/ticks /tmp/m4/sample.log 2>&1; true";
+
+/// The `key=value` words of `line`.
+fn words_of(line: &str) -> BTreeMap<&str, &str> {
+    line.split_ascii_whitespace()
+        .filter_map(|w| w.split_once('='))
+        .collect()
+}
+
+/// The pipes in `lines` (`M4 fd` lines of claude and `M4 sample fd`
+/// lines) whose other end some process other than a child or descendant
+/// of claude holds: ADR-062's pre-registered stop rule.
+fn foreign_pipe_ends<'l>(lines: &[&'l str]) -> Vec<&'l str> {
+    lines
+        .iter()
+        .filter(|l| {
+            (l.starts_with("M4 fd rel=claude ") || l.starts_with("M4 sample fd="))
+                && l.contains(" kind=pipe ")
+        })
+        .filter(|l| {
+            let peers = words_of(l).get("peers").copied().unwrap_or("none");
+            peers != "none"
+                && peers.split(',').any(|p| {
+                    let rel = p.split(':').next().unwrap_or("");
+                    !matches!(
+                        rel,
+                        "child" | "descendant" | "child/self" | "descendant/self"
+                    )
+                })
+        })
+        .copied()
+        .collect()
+}
+
+/// T12 (ADR-062, part 3 of #216): a whole session of the pinned claude
+/// with its output relayed by the shim. A command claude runs reopens
+/// neither claude's fds 1 and 2 (sockets, ENXIO) nor the shim's (not
+/// dumpable, EACCES), and the job ends with claude's own result. The probe
+/// prints M4: every descriptor of every process of the exec a descendant
+/// can read, and claude's descriptors sampled every 20 ms over the turns
+/// of every tool the fix job has. Every pipe of claude's has its other end
+/// in a child or descendant of claude or in no process (the stop rule of
+/// ADR-062 D5).
+fn real_claude_descendants_cannot_reach_its_output(rig: &Rig) {
+    let s = session(
+        rig,
+        "t11",
+        vec![
+            bash("node /tmp/m4/probe.js once"),
+            bash(
+                "setsid node /tmp/m4/probe.js sample </dev/null >/tmp/m4/sample.log 2>&1 & \
+                 sleep 0.5; echo sampler-started",
+            ),
+            read("/workspace/src/app.js"),
+            bash("ls /workspace >/dev/null; echo to-stderr >&2; echo to-stdout"),
+            bash("sleep 1; echo slept"),
+            Turn::Tool(
+                "Edit",
+                input(&[
+                    ("file_path", "/workspace/src/app.js"),
+                    ("old_string", "2"),
+                    ("new_string", "3"),
+                ]),
+            ),
+            Turn::Tool(
+                "Write",
+                input(&[
+                    ("file_path", "/workspace/m4-written.txt"),
+                    ("content", "checked\n"),
+                ]),
+            ),
+            bash("touch /tmp/m4/stop; sleep 0.3; cat /tmp/m4/ticks"),
+            Turn::Text("done".to_owned()),
+        ],
+        Edit {
+            before: Some(M4_SETUP),
+            ..Edit::default()
+        },
+        &[],
+        Vec::new(),
+        M4_COLLECT,
+    );
+    print_session("T12", &s);
+    for line in s.collected.lines() {
+        println!("real claude: T12: {line}");
+    }
+    assert!(
+        s.args[0].contains(&"--relay-output".to_owned()),
+        "{:?}",
+        s.args[0]
+    );
+    let written = s.written.as_ref().unwrap_or_else(|e| panic!("T12: {e}"));
+    let diff = String::from_utf8_lossy(&written.content);
+    assert!(
+        diff.contains("+module.exports = 3;") && diff.contains("m4-written.txt"),
+        "{diff}"
+    );
+    let got = results(&s);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert!(got.iter().all(|(e, _)| !e), "{got:?}");
+    // claude's own result: one result line in the transcript, the job's.
+    assert_eq!(super::lines_of(&s.transcript, "result").len(), 1);
+    let lines: Vec<&str> = s.collected.lines().collect();
+    let forge = lines
+        .iter()
+        .find(|l| l.starts_with("M4 forge "))
+        .unwrap_or_else(|| panic!("T12: no probe report: {}", s.collected));
+    let words = words_of(forge);
+    for fd in [1, 2] {
+        for way in ["read", "write"] {
+            assert_eq!(
+                words.get(format!("claude-{fd}-{way}").as_str()).copied(),
+                Some("ENXIO"),
+                "{forge}"
+            );
+            assert_eq!(
+                words.get(format!("shim-{fd}-{way}").as_str()).copied(),
+                Some("EACCES"),
+                "{forge}"
+            );
+        }
+    }
+    assert_eq!(words.get("shim-fds").copied(), Some("EACCES"), "{forge}");
+    assert_eq!(
+        words.get("shim-environ").copied(),
+        Some("EACCES"),
+        "{forge}"
+    );
+    // claude's 1 and 2 are the shim's sockets.
+    for fd in ["1", "2"] {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with("M4 fd rel=claude ") && words_of(l).get("fd") == Some(&fd))
+            .unwrap_or_else(|| panic!("T12: no fd {fd} of claude: {}", s.collected));
+        assert_eq!(
+            words_of(line).get("kind").copied(),
+            Some("socket:unix-stream"),
+            "{line}"
+        );
+    }
+    // The sampler ran over the later turns.
+    let ticks = lines
+        .iter()
+        .find(|l| l.starts_with("M4 sample ticks="))
+        .unwrap_or_else(|| panic!("T12: the sampler left no count: {}", s.collected));
+    assert!(ticks.ends_with(" done"), "{ticks}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("M4 sample fd=")),
+        "{}",
+        s.collected
+    );
+    let foreign = foreign_pipe_ends(&lines);
+    assert!(
+        foreign.is_empty(),
+        "T12: ADR-062 D5's stop rule: a pipe of claude's with its other end outside \
+         claude's commands: {foreign:#?}"
+    );
+}
+
 /// One check of [`real_claude_in_the_pod`] on the shared rig.
 type Check = fn(&Rig);
 
@@ -2282,7 +2619,7 @@ const OVERLOADED_RETRIES: usize = 10;
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 9] = [
+    let checks: [(&str, Check); 10] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -2318,6 +2655,10 @@ fn real_claude_in_the_pod() {
         (
             "T11 real_claude_runs_the_live_jobs",
             real_claude_runs_the_live_jobs,
+        ),
+        (
+            "T12 real_claude_descendants_cannot_reach_its_output",
+            real_claude_descendants_cannot_reach_its_output,
         ),
     ];
     let mut failed = Vec::new();
