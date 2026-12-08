@@ -2716,16 +2716,16 @@
    "title": "boneli-sys: two src/ unit tests fail under --include-ignored on a loaded host",
    "epic": null,
    "order": 106,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "317e893e",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T17:44:34+00:00",
+   "pr": 255,
+   "note": "PR #255 open",
+   "updated_at": "2026-12-08T19:54:45+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T08:34:36+00:00",
-   "issue": 198,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "3416f4ef",
-   "note": null
-  },
   {
    "at": "2026-12-08T08:41:45+00:00",
    "issue": 204,
@@ -3208,6 +3200,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-08T19:54:45+00:00",
+   "issue": 249,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #255 open"
   }
  ],
  "open": [
@@ -3237,7 +3237,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T19:07:36+00:00",
+ "updated_at": "2026-12-08T19:54:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
