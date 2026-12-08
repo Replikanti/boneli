@@ -2367,16 +2367,16 @@
    "title": "boneli-sandbox-linux: enforce a disk budget on a sealed dependency layer",
    "epic": null,
    "order": 92,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "bb4cba42",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T00:47:34+00:00",
+   "pr": 237,
+   "note": "PR #237 open",
+   "updated_at": "2026-12-08T03:42:23+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2687,14 +2687,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T20:50:21+00:00",
-   "issue": 49,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "8e6785b9",
-   "note": null
-  },
   {
    "at": "2026-12-07T21:01:01+00:00",
    "issue": 199,
@@ -3086,6 +3078,14 @@
    "to": "pr-review",
    "by": "2d373cf9",
    "note": null
+  },
+  {
+   "at": "2026-12-08T03:42:23+00:00",
+   "issue": 208,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #237 open"
   }
  ],
  "open": [
@@ -3120,7 +3120,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T03:41:39+00:00",
+ "updated_at": "2026-12-08T03:42:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
