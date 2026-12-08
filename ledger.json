@@ -2690,16 +2690,16 @@
    "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
    "epic": null,
    "order": 105,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "c7a9e1ca",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 256,
-   "note": "PR 2/3 merged (#256); PR 3 Documenso + re-measure next",
-   "updated_at": "2026-12-08T22:50:50+00:00",
+   "pr": 258,
+   "note": "PR #258 open",
+   "updated_at": "2026-12-08T23:49:48+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2831,14 +2831,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T11:50:16+00:00",
-   "issue": 224,
-   "from": "pr-review",
-   "to": "done",
-   "by": "74a5725d",
-   "note": null
-  },
   {
    "at": "2026-12-08T11:50:32+00:00",
    "issue": 196,
@@ -3230,6 +3222,14 @@
    "to": "plan-review",
    "by": "27123cff",
    "note": null
+  },
+  {
+   "at": "2026-12-08T23:49:48+00:00",
+   "issue": 243,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #258 open"
   }
  ],
  "open": [
@@ -3259,7 +3259,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-08T23:33:43+00:00",
+ "updated_at": "2026-12-08T23:49:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
