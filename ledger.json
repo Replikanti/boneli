@@ -2812,16 +2812,16 @@
    "title": "boneli-sys: IoLevel::holds reads /proc/self/fd, wrong table on a thread with its own descriptor table",
    "epic": null,
    "order": 110,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "27123cff",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T23:28:50+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T23:28:58+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2831,14 +2831,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T10:36:40+00:00",
-   "issue": 224,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "74a5725d",
-   "note": "PR 1 #236 merged bfb5d07; PR 2 (forge + TUF) in progress"
-  },
   {
    "at": "2026-12-08T11:22:09+00:00",
    "issue": 224,
@@ -3230,6 +3222,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-08T23:28:58+00:00",
+   "issue": 257,
+   "from": "ready",
+   "to": "claimed",
+   "by": "27123cff",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3259,7 +3259,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-08T23:28:50+00:00",
+ "updated_at": "2026-12-08T23:28:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
