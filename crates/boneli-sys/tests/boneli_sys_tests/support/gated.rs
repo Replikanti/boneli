@@ -710,9 +710,8 @@ fn setns_own_net() -> i32 {
 
 fn madvise_other() -> i32 {
     let addr = page();
-    // SAFETY: fork has no memory arguments; the child only pauses until
-    // it is killed.
-    let pid = unsafe { libc::fork() };
+    // SAFETY: the child only pauses until it is killed.
+    let pid = unsafe { super::probe::fork_tied() };
     if pid == 0 {
         loop {
             // SAFETY: pause takes no arguments.
