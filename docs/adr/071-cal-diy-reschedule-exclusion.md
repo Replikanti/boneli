@@ -1,6 +1,6 @@
 # ADR-071: Cal.diy's unit baseline excludes reschedule.test.ts
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 Amends ADR-058 D10: Cal.diy's exclusions (none → `reschedule.test.ts` on
@@ -103,7 +103,11 @@ the evidence is:
 
 Every run also checks that the glob keeps a file out (the driver's
 "keeps out no file" assertion of ADR-068) and that no case of the file is
-in the baseline's report (`Checks::unreported`).
+in the baseline's report (`Checks::unreported`). On Cal.diy the driver's
+static-parse listing counts no case at all ("0 of 0 listed case(s)"), so
+the 18 cases come from the run counts instead: the baseline passes
+4,128, the suite without its exclusions 4,146, and the file alone 18
+(Accept when).
 
 ### D3. The probe: a rejection elsewhere is still caught
 
@@ -129,11 +133,12 @@ passed, and the verdict of `verdict::baseline` on that suite alone to be
 fails that assertion; a report that was never written fails the case
 count before it. The file and the report are removed afterwards.
 
-The numbers: 50 ms is the shortest `vi.waitFor` timeout that still runs
-several intervals of 10 ms; 500 ms is 10 times that, so the rejection
-lands while the case still runs on any host that runs the suite at all,
-and costs half a second. The probe is one vitest run of one file per leg
-(the excluded file alone, 18 cases, took 6.3 s on x86_64).
+The numbers: a 50 ms timeout runs the callback about five times at the
+10 ms interval and rejects well inside the case; the case waits 500 ms,
+10 times that, so the rejection lands while the case still runs on any
+host that runs the suite at all, and the wait costs half a second. The
+probe is one vitest run of one file per leg: 1.2-2.7 s in the PR's runs
+(Accept when).
 
 Three unit tests in `boneli-replica-toml` pin the same on the shipped
 configuration with no pod: the exclusion is exactly those two arguments
@@ -186,6 +191,14 @@ minimums of D4 hold inclusively (`cal_diy_min_passed_is_99_percent_of_measured`)
   pointer sentence only on a known limit.
 - The probe adds one vitest run of one file per leg and a planted file in
   the pod's workspace, which runs last and goes away with the pod.
+- **Negative:** the exclusion removes this file's rejections, not every
+  unhandled error of the suite. In attempt 3 on arm64 (Accept when) the
+  suite without its exclusions exited 1 with 4,146 passed and an
+  unhandled error that vitest attributed to
+  `packages/ui/components/editor/Editor.test.tsx`, while the baseline of
+  the same attempt passed. Such an error in a baseline is still
+  `NoReport`, as the probe of D3 shows; excluding another file needs its
+  own evidence and is not decided here.
 
 ## Alternatives considered
 
@@ -222,3 +235,22 @@ minimums of D4 hold inclusively (`cal_diy_min_passed_is_99_percent_of_measured`)
 PR's head, each printing that the glob keeps out 1 file and 18 cases,
 the "on its own" and "without its exclusions" lines, and the probe's
 `NoReport`, and the passed counts confirm D4's 4,128.
+
+*Met:* `replica-acceptance` run 48149736999, attempts 1-3, on both legs
+at commit `ffb2a091`, 2026-12-08. Since then the PR changed only a loop
+in a unit test (for clippy 1.100) and this text. In each of the 6 legs:
+
+| Per leg | x86_64 (attempts 1, 2, 3) | arm64 (attempts 1, 2, 3) |
+| --- | --- | --- |
+| `--exclude` keeps out | 1 of 418 files | 1 of 418 files |
+| Unit baseline | exit 0, 4,128 passed, 0 failed; 158.9, 195.2, 191.3 s | exit 0, 4,128 passed, 0 failed; 168.3, 190.1, 277.5 s |
+| Without its exclusions | exit 0, 0, 0; 4,146 passed | exit 0, 0, 1; 4,146 passed (attempt 3: 1 unhandled error, attributed to `Editor.test.tsx`) |
+| The file on its own | exit 0, 18 of 18 passed | exit 0, 18 of 18 passed |
+| Probe | exit 1, 2 passed, 2 errors, `NoReport`; 1.2-1.4 s | exit 1, 2 passed, 2 errors, `NoReport`; 1.5-2.7 s |
+| `replica::cal_diy` total | 643.1, 820.2, 812.8 s | 801.6, 801.3, 998.8 s |
+
+Both legs passed 4,128, so `min_passed` is 4,128 × 99 / 100 rounded
+down = 4,086, as D4 expected. By vitest's attribution, no leg of the
+three attempts showed `reschedule.test.ts`'s rejection: the suite
+without its exclusions runs it once per leg, 6 runs in all, where 1 in
+41 is the measured rate.

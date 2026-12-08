@@ -2739,7 +2739,7 @@ fn cal_diy_min_passed_is_99_percent_of_measured() {
         baseline(&tests, outputs).expect("judged").green
     };
     assert!(run(None));
-    for i in 0..tests.suites.len() {
-        assert!(!run(Some(i)), "{} one below", tests.suites[i].name);
+    for (i, suite) in tests.suites.iter().enumerate() {
+        assert!(!run(Some(i)), "{} one below", suite.name);
     }
 }
