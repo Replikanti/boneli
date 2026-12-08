@@ -176,14 +176,17 @@ impl Table {
 
     /// The value of `key`.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.members.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.members
+            .iter()
+            .find(|(k, _)| same(k, key))
+            .map(|(_, v)| v)
     }
 
     /// Sets `key` to `value`. An existing key keeps its position and its
     /// old value is returned; a new key goes last.
     pub fn insert(&mut self, key: impl Into<String>, value: Value) -> Option<Value> {
         let key = key.into();
-        match self.members.iter_mut().find(|(k, _)| *k == key) {
+        match self.members.iter_mut().find(|(k, _)| same(k, &key)) {
             Some((_, slot)) => Some(std::mem::replace(slot, value)),
             None => {
                 self.members.push((key, value));
@@ -194,12 +197,12 @@ impl Table {
 
     /// The members in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Value)> + '_ {
-        self.members.iter().map(|(k, v)| (k.as_str(), v))
+        self.members.iter().map(|(k, v)| (handed_out(k), v))
     }
 
     /// The keys in order.
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
-        self.members.iter().map(|(k, _)| k.as_str())
+        self.members.iter().map(|(k, _)| handed_out(k))
     }
 }
 
@@ -212,7 +215,7 @@ impl<'a> IntoIterator for &'a Table {
 
     fn into_iter(self) -> Self::IntoIter {
         fn pair(member: &(String, Value)) -> (&str, &Value) {
-            (member.0.as_str(), &member.1)
+            (handed_out(&member.0), &member.1)
         }
         self.members.iter().map(pair)
     }
@@ -230,7 +233,7 @@ impl FromIterator<(String, Value)> for Table {
         let mut run = 0;
         while run < order.len() {
             let mut end = run + 1;
-            while end < order.len() && members[order[end]].0 == members[order[run]].0 {
+            while end < order.len() && same(&members[order[end]].0, &members[order[run]].0) {
                 end += 1;
             }
             if end - run > 1 {
@@ -252,13 +255,176 @@ impl FromIterator<(String, Value)> for Table {
 
 /// Orders member indices by key, then by position.
 fn by_key_then_index(members: &[(String, Value)], a: usize, b: usize) -> Ordering {
-    members[a].0.cmp(&members[b].0).then(a.cmp(&b))
+    order_keys(&members[a].0, &members[b].0).then(a.cmp(&b))
+}
+
+/// Whether two keys of a finished table are equal. Every key comparison
+/// of `Table` goes through this or `order_keys`, which count it under
+/// `cfg(test)` (`count`).
+fn same(a: &str, b: &str) -> bool {
+    #[cfg(test)]
+    count::bump();
+    a == b
+}
+
+/// How two keys of a finished table order, byte by byte; counted as
+/// `same` is.
+fn order_keys(a: &str, b: &str) -> Ordering {
+    #[cfg(test)]
+    count::bump();
+    a.cmp(b)
+}
+
+/// A key that `iter`, `keys` or the iterator of `&Table` hands out,
+/// counted under `cfg(test)` as it is handed out: a comparison made
+/// through such a key needs the key first, so none of them goes unseen.
+fn handed_out(key: &str) -> &str {
+    #[cfg(test)]
+    count::bump();
+    key
+}
+
+/// The reads of a finished table's keys made on this thread (tests only):
+/// every key comparison of `get`, `insert` and `collect`, and every key
+/// that `iter`, `keys` or the iterator of `&Table` hands out. The parser
+/// makes none, which the scale tests check. Not counted: the derived `==`
+/// and `Clone`, which go through the members position by position, linear
+/// by construction, and `Debug`, which reads the members directly.
+#[cfg(test)]
+pub(crate) mod count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        READS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The reads since the last `take` on this thread; the count starts
+    /// again from zero.
+    pub(crate) fn take() -> usize {
+        READS.with(|c| c.replace(0))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Table, Value};
+    use super::{Table, Value, count};
     use crate::{Limits, MAX_DEPTH, parse};
+
+    fn members(pairs: &[(&str, i64)]) -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), Value::Integer(v)))
+            .collect()
+    }
+
+    fn abc() -> Table {
+        Table::from_distinct(members(&[("a", 1), ("b", 2), ("c", 3)]))
+    }
+
+    /// Every key comparison on a finished table counts once. A lookup or
+    /// an insert scans the members up to its key, so a missing key costs
+    /// as many as the last one, and an empty table compares nothing.
+    #[test]
+    fn table_comparisons_are_counted() {
+        count::take();
+        let empty = Table::new();
+        assert_eq!(empty.get("a"), None);
+        assert_eq!(count::take(), 0);
+
+        let mut t = abc();
+        assert_eq!(count::take(), 0);
+        assert_eq!(t.get("c"), Some(&Value::Integer(3)));
+        assert_eq!(count::take(), 3);
+        assert_eq!(t.get("d"), None);
+        assert_eq!(count::take(), 3);
+        assert_eq!(t.get("a"), Some(&Value::Integer(1)));
+        assert_eq!(count::take(), 1);
+        assert_eq!(t.insert("d", Value::Integer(4)), None);
+        assert_eq!(count::take(), 3);
+        assert_eq!(t.insert("a", Value::Integer(5)), Some(Value::Integer(1)));
+        assert_eq!(count::take(), 1);
+        assert_eq!(count::take(), 0);
+    }
+
+    /// Every key that `iter`, `keys` or `&Table`'s `into_iter` hands out
+    /// counts once, when it is handed out, so a comparison made through
+    /// such a key is never unseen. A length, `Debug` and a lookup's value
+    /// read no key through them.
+    #[test]
+    fn handed_out_keys_are_counted() {
+        let t = abc();
+        count::take();
+        assert_eq!(t.keys().len(), 3);
+        assert_eq!(t.iter().len(), 3);
+        assert_eq!((&t).into_iter().len(), 3);
+        assert_eq!(
+            format!("{t:?}"),
+            r#"{"a": Integer(1), "b": Integer(2), "c": Integer(3)}"#
+        );
+        assert_eq!(count::take(), 0);
+
+        assert_eq!(t.keys().next(), Some("a"));
+        assert_eq!(count::take(), 1);
+        assert_eq!(t.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(count::take(), 3);
+        let keys: Vec<&str> = t.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        assert_eq!(count::take(), 3);
+        let mut seen = Vec::new();
+        for (k, v) in &t {
+            seen.push((k, v.as_integer()));
+        }
+        assert_eq!(seen, [("a", Some(1)), ("b", Some(2)), ("c", Some(3))]);
+        assert_eq!(count::take(), 3);
+        assert!(Table::new().keys().next().is_none());
+        assert_eq!(count::take(), 0);
+    }
+
+    /// The derived `==` compares members position by position, linear by
+    /// construction, and is not counted: the stated limit of
+    /// `value::count`.
+    #[test]
+    fn derived_equality_is_not_counted() {
+        let (a, b) = (abc(), abc());
+        count::take();
+        assert!(a == b);
+        assert!(Value::Table(a) == Value::Table(b));
+        assert_eq!(count::take(), 0);
+    }
+
+    /// `collect` keeps the semantics of `insert`: a repeated key keeps the
+    /// position of its first occurrence and the value of its last. Empty
+    /// and single-member inputs compare no key.
+    #[test]
+    fn collect_keeps_first_position_and_last_value() {
+        count::take();
+        let t: Table = members(&[("a", 1), ("b", 2), ("a", 3)])
+            .into_iter()
+            .collect();
+        assert!(count::take() > 0);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(t.get("a"), Some(&Value::Integer(3)));
+        assert_eq!(t.get("b"), Some(&Value::Integer(2)));
+
+        count::take();
+        let t: Table = Vec::new().into_iter().collect();
+        assert_eq!(count::take(), 0);
+        assert!(t.is_empty());
+        let t: Table = members(&[("a", 1)]).into_iter().collect();
+        assert_eq!(count::take(), 0);
+        assert_eq!(t.get("a"), Some(&Value::Integer(1)));
+
+        let t: Table = members(&[("b", 1), ("a", 2), ("b", 3), ("c", 4), ("a", 5)])
+            .into_iter()
+            .collect();
+        let pairs: Vec<(&str, Option<i64>)> = t.iter().map(|(k, v)| (k, v.as_integer())).collect();
+        assert_eq!(pairs, [("b", Some(3)), ("a", Some(5)), ("c", Some(4))]);
+    }
 
     /// The per-value costs of ADR-011, D5 start from these sizes.
     #[test]

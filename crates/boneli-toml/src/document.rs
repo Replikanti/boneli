@@ -50,8 +50,8 @@ pub(crate) enum Node<'a> {
 /// has more than `SMALL` members, an index from key to member for
 /// O(log m) lookups (ADR-011, D11). Every comparison of its keys, in the
 /// scan, in the index and in the `finish` loop, goes through `Key`; that
-/// is what the scale tests count. Comparisons on the finished `Table` are
-/// not counted (`key.rs`).
+/// is what the scale tests count. The finished `Table` has its own count,
+/// `value::count`, which the scale tests require to stay 0.
 pub(crate) struct Builder<'a> {
     origin: Origin,
     nodes: Vec<(Key<'a>, Node<'a>)>,
@@ -143,7 +143,7 @@ impl<'a> Builder<'a> {
     /// costs two frames (ADR-011, D6). The keys stay `Key`s until
     /// `into_table`, so a comparison of them in this loop is counted as in
     /// the scan; one on the `Table` it returns, or on a child's finished
-    /// `Table`, is not.
+    /// `Table`, is counted by `value::count`.
     pub(crate) fn finish(self) -> Table {
         let Builder { nodes, index, .. } = self;
         drop(index);
