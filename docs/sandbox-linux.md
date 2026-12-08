@@ -11,7 +11,7 @@ reasons for every rule are in `docs/adr/042-linux-sandbox-pods.md` and
 `docs/adr/007-sandbox-runtime-id-mapping-and-seccomp-policy.md`.
 
 Until `boneli-runner` exists (#32), the adapter is the library call
-`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim })`,
+`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim, layer_disk_budget })`,
 and the host tests and the real-image pod (`boneli-acceptance`) are its
 callers.
 
@@ -286,9 +286,27 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   file system of the adapter's root, which must be on disk, and keep
   their disk until `release`. The seal's caps bound nodes (at most
   1,000,000, and fewer than the pod's `workspace_inodes`), names and the
-  bytes the walk counts (file data, link targets and paths), not the
-  blocks a layer takes, and the runner enforces no disk budget on a layer
-  (ADR-057, known limit). Plan with the largest allocation measured per
+  bytes the walk counts (file data, link targets and paths), and the
+  layer disk budget, `layer_disk_budget` (default
+  `DEFAULT_LAYER_DISK_BUDGET`, 12 GiB = 12,884,901,888 bytes), bounds the
+  disk one layer takes as the seal charges it (ADR-064): every node 4,096
+  bytes before it is created, and its blocks (`st_blocks` × 512) with
+  1/32 of them on top once it is complete (twice the widest btrfs
+  checksum, sha256 or blake2, as DUP metadata stores it), and a file of
+  more than one 4 KiB block 512 bytes for each extent past its first: a
+  btrfs whose unallocated space is gone splits files at its free holes,
+  down to one block an extent. A file whose blocks take up to 256 KiB
+  (`FIEMAP_ABOVE_BYTES`) is charged the most extents they can form, one
+  per 4 KiB block, without asking; a larger one is counted with FIEMAP,
+  which first writes that file back, so the seal waits for the write-back
+  of each such file in turn, while the pod is frozen. A seal past
+  the budget fails closed and leaves no layer;
+  `LinuxSandbox::layer_charge` reports a live layer's charge. The budget is per layer: the layers kept at once take
+  up to their number times it, plus one node's blocks per seal in
+  progress. On a file system with 64 KiB blocks a small file is charged
+  16 times what 4 KiB blocks give (Cal.diy's tree alone about 19.6 GB,
+  derived), so raise the budget there. The per-node figures below are
+  why the charge has its fixed share. The largest allocation measured per
   node beyond what the walk counted, on 2,000-node samples with 4 KiB
   blocks, names of 5 to 255 bytes and file sizes across each file
   system's inline limit and block boundaries: 4,091 bytes on ext4, 8,725
@@ -304,19 +322,28 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   cap). These are measurements, not a bound: other block sizes, file
   systems, mkfs options and security labels, and what the kernel
   allocates when the runner writes the layer, were not measured and can
-  cost more.
+  cost more; the budget bounds what the seal charges, not those figures.
   On ext4, whose inodes are fixed at mkfs time, count a free inode per
-  node as well. A seal ends with a `syncfs` of that file system
+  node as well: the budget is bytes, not inodes. A seal ends with a `syncfs` of that file system
   (ADR-046 D6), which also waits for everything else dirty on it; keep the
   root off a file system that other heavy writers share.
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
   past one a pod fails and keeps no worker thread longer. A `destroy`
-  during a seal stops the seal's copy at its next name or 64 KiB chunk
-  and waits at most for the read or the sort of one directory's names:
-  measured on the development host in a release build, about 1.1 s for
-  917,569 names of 255 bytes that share a 248-byte prefix and about
-  2.6 s for the sort of 2,000,000 of them, the name cap, whose read is
-  shorter (ADR-057 D4); the seal then
+  during a seal stops the seal's copy at its next name or 64 KiB chunk,
+  or before the extent count of a file over 256 KiB, and waits at most
+  for the read or the sort of one directory's names: measured on the
+  development host in a release build, about 1.1 s for 917,569 names of
+  255 bytes that share a 248-byte prefix and about 2.6 s for the sort of
+  2,000,000 of them, the name cap, whose read is shorter (ADR-057 D4);
+  or for the write-back of one file over 256 KiB whose count had begun
+  (ADR-064 D1): the part of it still dirty, at most what the kernel lets
+  the runner keep dirty (`vm.dirty_ratio` of the memory it may dirty, or
+  of its cgroup's limit under cgroup write-back), over the device's write
+  rate. On the development host (NVMe under dm-crypt, a cgroup limit of
+  12 GiB) after files of 2 and 6 GiB were written the host held 44 and
+  132 MB dirty or in write-back, and the count waited 0.04 and 0.08 s; a runner allowed gigabytes of dirty
+  data on a volume that writes 125 MB/s would wait tens of seconds
+  (derived, not measured). The seal then
   fails and leaves no layer. A `destroy` during an export still waits for
   the export's walk.
 - **The runner's process.** It is the parent of every anchor and every

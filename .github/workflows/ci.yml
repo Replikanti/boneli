@@ -116,19 +116,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
-      # The FIEMAP helper behind the adapter's name-file test (#180): its
-      # unit test reports a skip where the file system cannot show delayed
-      # allocation. The runner's ext4 can, so here it must run: a skip, a
+      # The FIEMAP helpers behind the adapter's name-file test (#180) and
+      # the seal's extent charge (ADR-064): their unit tests report a skip
+      # where the file system cannot show delayed allocation or has no
+      # FIEMAP. The runner's ext4 can, so here they must run: a skip, a
       # missing `ran` line or a renamed test turns the step red.
-      - name: boneli-sys delayed allocation runs (#180)
+      - name: boneli-sys FIEMAP helpers run (#180, ADR-064)
         run: |
           out="$RUNNER_TEMP/fiemap.out"
           code=0
-          cargo test -p boneli-sys --lib -- --exact fs::tests::delayed_allocation_follows_the_write_back --nocapture > "$out" 2>&1 || code=$?
+          cargo test -p boneli-sys --lib -- --exact fs::tests::delayed_allocation_follows_the_write_back fs::tests::extent_count_writes_back_and_counts --nocapture > "$out" 2>&1 || code=$?
           cat "$out"
           test "$code" = 0
-          grep -q '^test fs::tests::delayed_allocation_follows_the_write_back \.\.\. ok$' "$out"
-          grep -q 'delayed_allocation_follows_the_write_back: ran$' "$out"
+          for t in delayed_allocation_follows_the_write_back extent_count_writes_back_and_counts; do
+            grep -q "^test fs::tests::$t \\.\\.\\. ok\$" "$out"
+            grep -q "$t: ran\$" "$out"
+          done
           if grep -q 'skipped' "$out"; then exit 1; fi
       # The CPU backstop of boneli-toml's scale tests (#228): libtest hides
       # the output of a passing test, so this run prints each shape's
@@ -366,6 +369,13 @@ jobs:
             # the host-setup block. Yama's scope measured 1 on both legs
             # (ADR-060), so yama-ptrace-scope passes.
             expect-refused: supplementary-groups
+            # The disk fixtures of ADR-064 (BONELI_SANDBOX_LINUX_DISK_EXPECT):
+            # the file systems ADR-057 measured, xfs with parent pointers
+            # on and off; btrfs also with the widest data checksum
+            # (sha256), and with it under compress-force, which splits a
+            # file into many extents; and btrfs-frag, a sha256 btrfs with no
+            # unallocated space left and its free space in 4 KiB holes.
+            disk-fixtures: ext4,xfs-parent,xfs,btrfs,btrfs-sha256,btrfs-force,btrfs-frag
             # The target the shim is built for natively (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
           - arch: arm64
@@ -373,6 +383,10 @@ jobs:
             expect-missing: userns-apparmor,cgroup-not-delegated
             host-gaps: syslog,shmget-hugetlb,alarm-rtc
             expect-refused: supplementary-groups
+            # No xfs-parent: xfsprogs 6.6 of Ubuntu 24.04 predates parent
+            # pointers (`-n parent=1`, xfsprogs 6.10); the x86_64 leg
+            # measures them.
+            disk-fixtures: ext4,xfs,btrfs,btrfs-sha256,btrfs-force,btrfs-frag
             musl: aarch64-unknown-linux-musl
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -491,15 +505,125 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored host::
+      # The disk fixtures of ADR-064, made as root on this throwaway
+      # runner as the floor guest makes its stacked ones: a 2 GiB sparse
+      # image per fixture, loop-mounted at /mnt/boneli-disk/<name>, with a
+      # runner-owned 0700 directory `runner` for adapter roots, listed in
+      # /mnt/boneli-disk/fixtures (name, mount, kind, btrfs fsid). ext4
+      # without fast commits, or ADR-049's preflight refuses the root.
+      # btrfs-sha256 has 32-byte data checksums, the widest `--csum`;
+      # btrfs-force has them too and is mounted compress-force=zstd.
+      # btrfs-frag is btrfs-sha256 on a 1,280 MiB image aged as a
+      # long-lived host is: filled with 4 KiB files until ENOSPC, so no
+      # unallocated space is left, then every other file deleted, so its
+      # free space is 4 KiB holes and a file written there is split into
+      # 4 KiB extents. A listed fixture that cannot be made fails the
+      # step.
+      - name: Disk fixtures
+        env:
+          DISK_FIXTURES: ${{ matrix.disk-fixtures }}
+        run: |
+          set -eu
+          missing=
+          command -v mkfs.xfs >/dev/null || missing="$missing xfsprogs"
+          command -v mkfs.btrfs >/dev/null || missing="$missing btrfs-progs"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends $missing
+          fi
+          if ! sudo modprobe -a loop xfs btrfs; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a loop xfs btrfs
+          fi
+          uname -r
+          mkfs.ext4 -V 2>&1 | head -n 1
+          mkfs.xfs -V
+          mkfs.btrfs --version
+          base=/mnt/boneli-disk
+          sudo mkdir -p "$base"
+          list="$RUNNER_TEMP/disk-fixtures"
+          : > "$list"
+          IFS=,
+          for name in $DISK_FIXTURES; do
+            unset IFS
+            img="$RUNNER_TEMP/disk-$name.img"
+            truncate -s 2G "$img"
+            opts=loop
+            case $name in
+              ext4) kind=ext4; sudo mkfs.ext4 -q -O ^fast_commit "$img" ;;
+              xfs-parent) kind=xfs; sudo mkfs.xfs -q -n parent=1 "$img" ;;
+              # xfsprogs before 6.10 has no parent pointers and no option
+              # for them.
+              xfs) kind=xfs; sudo mkfs.xfs -q -n parent=0 "$img" 2>/dev/null || sudo mkfs.xfs -q "$img" ;;
+              btrfs) kind=btrfs; sudo mkfs.btrfs -q "$img" ;;
+              btrfs-sha256) kind=btrfs; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
+              btrfs-force) kind=btrfs; opts=loop,compress-force=zstd; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
+              btrfs-frag) kind=btrfs; truncate -s 1280M "$img"; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
+              *) echo "unknown disk fixture $name"; exit 1 ;;
+            esac
+            mnt="$base/$name"
+            sudo mkdir -p "$mnt"
+            sudo mount -o "$opts" "$img" "$mnt"
+            sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$mnt/runner"
+            fsid=-
+            if [ "$kind" = btrfs ]; then
+              fsid=$(sudo blkid -s UUID -o value "$(findmnt -no SOURCE "$mnt")")
+              test -r "/sys/fs/btrfs/$fsid/allocation/data/disk_used"
+              echo "$name: checksum $(cat "/sys/fs/btrfs/$fsid/checksum")"
+            fi
+            if [ "$name" = btrfs-frag ]; then
+              sudo perl - "$mnt/fill" <<'PERL'
+          use Errno qw(ENOSPC);
+          my $d = shift;
+          my $block = "f" x 4096;
+          my $n = 0;
+          mkdir($d) or die "$d: $!";
+          FILL: for (my $s = 0; ; $s++) {
+            mkdir("$d/$s") or ($! == ENOSPC ? last FILL : die "$d/$s: $!");
+            for my $i (0 .. 999) {
+              my $p = "$d/$s/$i";
+              open(my $f, ">", $p) or ($! == ENOSPC ? last FILL : die "$p: $!");
+              my $w = syswrite($f, $block);
+              my $err = defined($w) && $w == 4096 ? 0 : ($! + 0 || -1);
+              close($f) or $err ||= $! + 0;
+              if ($err) {
+                unlink($p);
+                $err == ENOSPC ? last FILL : die "$p: errno $err";
+              }
+              $n++;
+            }
+          }
+          print "btrfs-frag: filled with $n files of 4096 bytes\n";
+          PERL
+              sudo sync -f "$mnt"
+              sudo find "$mnt/fill" -type f -name '*[13579]' -delete
+              sudo sync -f "$mnt"
+              sudo sync -f "$mnt"
+              sudo btrfs filesystem usage -b "$mnt"
+            fi
+            if [ "$kind" = xfs ]; then
+              xfs_info "$mnt" | grep -o 'parent=[01]' || true
+            fi
+            echo "$name $mnt $kind $fsid" >> "$list"
+            IFS=,
+          done
+          unset IFS
+          sudo install -m 0644 "$list" "$base/fixtures"
+          cat "$base/fixtures"
+          findmnt -t ext4,xfs,btrfs
       # The Sandbox adapter's host tests (#8, ADR-042): pods on the real
       # runtime, the contract suite, the fail-closed outcomes, and the
-      # host preflight's verdict on this runner (D9).
+      # host preflight's verdict on this runner (D9); the disk budget on
+      # the fixtures above (ADR-064).
       - name: boneli-sandbox-linux host tests
         env:
           BONELI_SANDBOX_LINUX_EXPECT_REFUSED: ${{ matrix.expect-refused }}
+          BONELI_SANDBOX_LINUX_DISK_EXPECT: ${{ matrix.disk-fixtures }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SANDBOX_LINUX_EXPECT_REFUSED="$BONELI_SANDBOX_LINUX_EXPECT_REFUSED" \
+            BONELI_SANDBOX_LINUX_DISK=/mnt/boneli-disk BONELI_SANDBOX_LINUX_DISK_EXPECT="$BONELI_SANDBOX_LINUX_DISK_EXPECT" \
             cargo test -p boneli-sandbox-linux -- --ignored
       # The shim's host tests (#9, ADR-050) on the static binary of the
       # step above: PID 1 of an exec, its signals and exit codes, its

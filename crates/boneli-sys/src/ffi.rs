@@ -183,13 +183,33 @@ const _: () = assert!(CMSG_LEN_0 == 16 && CMSG_LEN_1 == 20 && CMSG_SPACE_1 == 24
 // SAFETY: as above.
 const _: () = assert!(core::mem::size_of::<FdMessage>() == unsafe { libc::CMSG_SPACE(8) } as usize);
 
-// The FIEMAP items serve only `fs::delayed_allocation`, built for this
+// The FIEMAP items serve `fs::extent_count`, which the seal's disk
+// charge calls (ADR-064), and `fs::delayed_allocation`, built for this
 // crate's tests and the `test-seam` feature.
 
 /// `FS_IOC_FIEMAP`, `include/uapi/linux/fs.h`: `_IOWR('f', 11, struct
 /// fiemap)`, the header of 32 bytes.
-#[cfg(any(test, feature = "test-seam"))]
 pub(crate) const FS_IOC_FIEMAP: u32 = 0xC020_660B;
+
+/// `FIEMAP_FLAG_SYNC`, `include/uapi/linux/fiemap.h`: write the file's
+/// data back before mapping it.
+pub(crate) const FIEMAP_FLAG_SYNC: u32 = 0x1;
+
+/// `struct fiemap` without room for extents: the header that an
+/// `fm_extent_count` of 0 asks with, `include/uapi/linux/fiemap.h`. The
+/// kernel then only counts the extents into `mapped_extents`.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct FiemapHeader {
+    pub start: u64,
+    pub length: u64,
+    pub flags: u32,
+    pub mapped_extents: u32,
+    pub extent_count: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FiemapHeader>() == 32);
 
 /// `FIEMAP_EXTENT_LAST`, `include/uapi/linux/fiemap.h`: the file's last
 /// extent.

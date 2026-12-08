@@ -21,7 +21,8 @@ use boneli_app::{
 };
 use boneli_private_dir::remove_tree;
 use boneli_sandbox_linux::{
-    HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError, SHIM_PATH,
+    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig,
+    Rootfs, RootfsError, SHIM_PATH,
 };
 use boneli_sys::Parent;
 use boneli_workspace::MAGIC;
@@ -381,6 +382,7 @@ impl Host {
             rootfs: Box::new(TestRootfs { images }),
             host: overrides(),
             shim: Some(shim),
+            layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
         Host {

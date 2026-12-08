@@ -54,6 +54,9 @@ pub struct LinuxSandbox {
     host: HostOverrides,
     /// The shim bound into every container, checked by `new` (ADR-050).
     shim: Option<PathBuf>,
+    /// The most disk one sealed layer may take, as the seal charges it
+    /// (ADR-064).
+    layer_disk_budget: u64,
     /// Where the preflight reads the host.
     pub(crate) sources: Sources,
     /// The runner's swap, if overridden at `new`, then what the last
@@ -78,6 +81,7 @@ impl fmt::Debug for LinuxSandbox {
             .field("host", &self.host)
             .field("shim", &self.shim)
             .field("overridden", &self.overridden())
+            .field("layer_disk_budget", &self.layer_disk_budget)
             .finish_non_exhaustive()
     }
 }
@@ -157,6 +161,7 @@ impl LinuxSandbox {
             rootfs: config.rootfs,
             host: config.host,
             shim: config.shim,
+            layer_disk_budget: config.layer_disk_budget,
             sources,
             overridden: Mutex::new(overridden),
             prefix: prefix(),
@@ -173,6 +178,13 @@ impl LinuxSandbox {
     /// found them.
     pub fn overridden(&self) -> Vec<Overridden> {
         lock(&self.overridden).clone()
+    }
+
+    /// The disk charge of the live layer `layer` as its seal counted it
+    /// (ADR-064, D4); `None` once it is released, and for a handle this
+    /// adapter never issued.
+    pub fn layer_charge(&self, layer: &LayerRef) -> Option<u64> {
+        self.layers.charge(layer)
     }
 
     /// The host preflight of a `create` (ADR-042, D9): `Failed` with every
@@ -390,15 +402,25 @@ impl Sandbox for LinuxSandbox {
                 .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
             // Stops early once a destroy began (ADR-057); the destroy's
             // `Failed` then stands for the operation, as for an exec.
-            let copied = tree::copy_tree(root, paths, &dir, &caps, pod.destroying_flag());
+            let copied = tree::copy_tree(
+                root,
+                paths,
+                &dir,
+                &caps,
+                pod.destroying_flag(),
+                self.layer_disk_budget,
+            );
             self.faults.copied(&copied);
             Ok(copied?)
         });
-        // After the thaw: the pod waits for no disk.
-        let sealed = sealed.and_then(|()| durable(&dir));
+        // After the thaw, the rest of the layer reaches the disk: the pod
+        // waited only for the write-back of each file whose blocks take
+        // more than `tree::FIEMAP_ABOVE_BYTES`, which its extent count
+        // needs (ADR-064, D1).
+        let sealed = sealed.and_then(|charge| durable(&dir).map(|()| charge));
         match sealed {
-            Ok(()) => {
-                self.layers.add(layer.clone(), dir, paths.to_vec());
+            Ok(charge) => {
+                self.layers.add(layer.clone(), dir, paths.to_vec(), charge);
                 Ok(layer)
             }
             Err(error) => Err(match remove(&dir) {

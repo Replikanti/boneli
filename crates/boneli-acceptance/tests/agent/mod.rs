@@ -1437,6 +1437,7 @@ fn prepare_cost_child(parent_path: &Path) {
             allow_yama_ptrace_scope: true,
         },
         shim: None,
+        layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
     })
     .unwrap_or_else(|e| panic!("new: {e}"));
 
