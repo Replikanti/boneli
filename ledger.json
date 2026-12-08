@@ -2439,16 +2439,16 @@
    "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
    "epic": null,
    "order": 95,
-   "state": "pr-review",
-   "owner": "6ed11ffc",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 246,
    "note": "PR #246 open",
-   "updated_at": "2026-12-08T10:23:23+00:00",
+   "updated_at": "2026-12-08T16:06:41+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2710,41 +2710,57 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 249,
+   "title": "boneli-sys: two src/ unit tests fail under --include-ignored on a loaded host",
+   "epic": null,
+   "order": 106,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T16:06:47+00:00",
+   "priority": "P?",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
+  },
+  {
+   "issue": 248,
+   "title": "Cal.diy baseline: handleMarkNoShow flake on x86_64",
+   "epic": null,
+   "order": 107,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T16:06:47+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [
+    17
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T00:37:30+00:00",
-   "issue": 210,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "2d373cf9",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:38:14+00:00",
-   "issue": 208,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "bb4cba42",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:41:39+00:00",
-   "issue": 17,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "4a0c274a",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:45:17+00:00",
-   "issue": 210,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "2d373cf9",
-   "note": null
-  },
   {
    "at": "2026-12-08T00:45:21+00:00",
    "issue": 224,
@@ -3112,6 +3128,38 @@
    "to": "plan-review",
    "by": "edd48312",
    "note": null
+  },
+  {
+   "at": "2026-12-08T16:06:41+00:00",
+   "issue": 216,
+   "from": "pr-review",
+   "to": "done",
+   "by": "6ed11ffc",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T16:06:47+00:00",
+   "issue": 249,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T16:06:47+00:00",
+   "issue": 248,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T16:06:47+00:00",
+   "issue": 248,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3134,15 +3182,16 @@
   204,
   205,
   208,
-  216,
   221,
   232,
   233,
   234,
-  243
+  243,
+  248,
+  249
  ],
  "xopen": [],
- "updated_at": "2026-12-08T12:06:19+00:00",
+ "updated_at": "2026-12-08T16:06:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3152,7 +3201,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796712231,
+  "at": 1796746007,
   "private": false
  },
  "schema": 2,
