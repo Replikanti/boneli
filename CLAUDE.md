@@ -536,7 +536,8 @@ minutes there, so `oci-acceptance` skips it. Its
 (`tests/replica/driver.rs`): `npm ci` through the egress, a template
 from the migrations, the vitest suite of `packages/lib` with the two
 files that load the skia-canvas binary excluded and their evidence
-printed, single tests and the data copies. The
+printed, single tests and the data copies; `oci-acceptance` runs it too
+(about 3 to 4 minutes). The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`

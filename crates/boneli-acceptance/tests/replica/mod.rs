@@ -647,8 +647,8 @@ fn cal_diy() {
 /// `replicas/documenso.toml` (#204, ADR-068): the same sequence as
 /// `cal_diy`, with the two files that load the skia-canvas binary
 /// excluded and a template from the migrations (`documenso.rs`). The
-/// `replica-acceptance` workflow runs it on both architectures; the
-/// `oci-acceptance` workflow skips it.
+/// `replica-acceptance` workflow runs it on both architectures, and the
+/// `oci-acceptance` workflow runs it with the other pod tests.
 #[test]
 #[ignore = "network: GitHub, Docker Hub, registry.npmjs.org and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn documenso() {

@@ -1840,7 +1840,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   excluded files still fail. `replica::documenso` runs it end to end; the
   shipped replicas' acceptance now shares one driver
   (`tests/replica/driver.rs`), and the `replica-acceptance` workflow runs
-  every replica on both architectures, one job each.
+  every replica on both architectures, one job each, green only when
+  exactly one test ran and passed; `oci-acceptance` runs Documenso too.
 
 ### Changed
 

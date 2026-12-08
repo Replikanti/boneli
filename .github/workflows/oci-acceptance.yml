@@ -226,11 +226,11 @@ jobs:
       # print every request the fake API saw, the CONNECT hosts, the EROFS
       # paths and the plant results. ADR-058 (#13): the replica pod adapter
       # on the fixture project; the wall time of every step, the egress
-      # records and the Node version are printed. The shipped replicas,
-      # Cal.diy (`replica::cal_diy`, #13 part 4) and Documenso
-      # (`replica::documenso`, #204), are skipped here: they run in
-      # replica-acceptance.yml, which has the time and memory for them.
-      # PROBE (#204 fix round): Documenso runs here once more.
+      # records and the Node version are printed. The shipped Documenso
+      # replica (`replica::documenso`, #204) runs here too, about 3 to
+      # 4 minutes and a 4 GB prepare pod. Cal.diy (`replica::cal_diy`, #13
+      # part 4) is skipped: it needs about 14 GB and 10 minutes, which
+      # replica-acceptance.yml has.
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
