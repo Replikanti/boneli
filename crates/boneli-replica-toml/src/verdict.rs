@@ -117,17 +117,22 @@ fn of_selected_file(case: &TestCase, file: &RelativePath) -> bool {
 }
 
 /// Whether a case is the runner's own case for the file rather than a
-/// test of it: named after the file, as the runner was given it or under
-/// [`junit::WORKSPACE_PREFIX`] (ADR-065, D1). Node 22 writes one, passed,
-/// for a file that registers no test or calls `process.exit(0)` before its
-/// tests report, and one, failed, for a file that does not load; vitest
-/// 4.1.8 writes the failed one.
+/// test of it: named after the file (ADR-065, D1). Node 22 writes one,
+/// passed, for a file that registers no test or exits synchronously before
+/// its tests report, and one, failed, for a file that does not load;
+/// vitest 4.1.8 writes the failed one. Node names it as its working
+/// directory sees the file: as given, absolute (`/workspace/t/a.test.js`),
+/// relative from a subdirectory (`../t/a.test.js`) or relative to a
+/// package (`t/a.test.js` for `packages/api/t/a.test.js`). So the name is
+/// the file, or one of the two ends with the other after a `/`. A test
+/// really named like that is refused too: it fails closed.
 fn file_level(case: &TestCase, file: &RelativePath) -> bool {
-    case.name == file.as_str()
-        || case
-            .name
-            .strip_prefix(junit::WORKSPACE_PREFIX)
-            .is_some_and(|rest| rest == file.as_str())
+    let (name, file) = (case.name.as_str(), file.as_str());
+    let beneath = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    name == file || beneath(name, file) || (!name.is_empty() && beneath(file, name))
 }
 
 fn is_failure(case: &TestCase) -> bool {

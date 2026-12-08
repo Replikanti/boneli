@@ -83,14 +83,42 @@ checked against both diffs (decision 4).
   substring match, ADR-058 D7), and no report of it can say what the
   selected file did alone.
 - **A case named after the file is no test.** A case whose name is the
-  selected file, as given or under `/workspace/`, is the runner's own
-  case for the file: Node 22 writes it failed for a file that does not
-  load, and passed, with exit 0, for a file that registers no test or
-  calls `process.exit(0)` before its tests report (measured below). When
-  it did not fail, the report is `Selection`, alone or next to passed
-  cases: no test of the file passed, and a reproduction test that exits
-  early must not read as one that passed on the fix. A failed one stays
-  a failed case, for part 2's load-failure rule.
+  selected file, or a path that ends in `/` plus the file, or a path the
+  file ends in after a `/`, is the runner's own case for the file. Node
+  names it as its working directory sees the file: as given, absolute
+  (`/workspace/t/a.test.js`), from a subdirectory (`../t/a.test.js`) or
+  relative to a package (`t/a.test.js` for `packages/api/t/a.test.js`).
+  Node 22 writes it failed for a file that does not load, and passed,
+  with exit 0, for a file that registers no test or calls
+  `process.exit(0)` synchronously before its tests report (measured
+  below). When it did not fail, the report is `Selection`, alone or next
+  to passed cases: no test of the file passed. A test really named like
+  that is refused too, which fails closed. A failed one stays a failed
+  case, for part 2's load-failure rule.
+- **One report cannot prove that every test of the file ran.** A test
+  that never reports leaves no trace: when the second test of a file
+  calls `process.exit(0)` after an `await` (code that touches the
+  replica's database is async), Node 22.22.2 and 24.23.0 report the
+  first test alone, passed, write no case named after the file, and
+  exit 0, so the report is green (review of #17's part 1, both reports
+  pinned in `async_exit_is_green_alone_and_found_against_the_base`). The
+  same holds for a timer in imported code that exits while a later test
+  is pending, and for a fix that turns a test's registration off. So
+  `File` green means "every reported case passed", not "every test of
+  the file passed".
+- **Required of parts 2 and 3: the fix run reports every case of the base
+  run as passed.** The reproduction and fix gates run the same file on
+  base and on base plus fix. The run on base plus fix counts as passed
+  only when it is green and reports as passed every case (suite, file,
+  name) the run on base of the same file reported:
+  `TestReport::not_passed_from(base)` must be empty. Otherwise the run
+  is inconclusive (`Selection`), never `Passed`: the gate fails closed.
+  The comparison is a pure function of two `File` reports and sits on
+  the port's `TestReport` (`boneli_app::replica`), so the gate crate needs
+  no adapter; matching by suite, file and name keeps a case that moved
+  to another suite or file from standing in for the one that vanished.
+  Applying it, and its outcome in the run state machine, is part 2's
+  work (D3 to D8).
 - **Green** only on exit 0 with every case `Passed`: a skipped case
   (`.skip`, `.todo`) is no pass, and a failed or errored case anywhere in
   the file is never tolerated. `failure_exit` with no failed or errored
@@ -127,11 +155,13 @@ Node 22's `junit` reporter, on the fixture:
 | syntax error | 1 | one failed case named after the file | not green |
 | missing `require` | 1 | one failed case named after the file | not green |
 | registers no test | 0 | one passed case named after the file | `Selection` |
-| `process.exit(0)` inside its second test | 0 | one passed case named after the file, the passed first test not reported | `Selection` |
+| synchronous `process.exit(0)` inside its second test | 0 | one passed case named after the file, the passed first test not reported | `Selection` |
+| `process.exit(0)` after an `await` in its second test | 0 | the first test passed, nothing of the second | green; only the comparison with the base run finds it (above) |
 
-The pod test asserts the report and the verdict of the last two rows;
-their exit 0 was measured with Node 22 outside the pod (review of #17's
-part 1), and the verdict does not depend on it.
+The pod test asserts the report and the verdict of the two `Selection`
+rows; their exit 0, and the whole last row, were measured with Node 22
+outside the pod (review of #17's part 1), and the `Selection` verdict
+does not depend on the exit.
 
 A failure inside a case is that case failed, after the cases that
 passed; a file that does not load is one failed case named after the

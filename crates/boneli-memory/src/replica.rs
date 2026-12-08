@@ -330,8 +330,17 @@ impl Replica for MemoryReplica {
                 };
                 // The runner's own case for the file is no test (ADR-065,
                 // D1).
+                let named = |name: &str| {
+                    let beneath = |long: &str, short: &str| {
+                        long.strip_suffix(short)
+                            .is_some_and(|head| head.ends_with('/'))
+                    };
+                    name == file.as_str()
+                        || beneath(name, file.as_str())
+                        || (!name.is_empty() && beneath(file.as_str(), name))
+                };
                 if cases.iter().any(|c| {
-                    c.name == file.as_str()
+                    named(&c.name)
                         && !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
                 }) {
                     return Err(ReplicaError::Selection {

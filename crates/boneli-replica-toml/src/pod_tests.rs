@@ -1695,10 +1695,24 @@ fn file_level_case_is_no_pass() {
             "{cases}: {got:?}"
         );
     }
-    // Another file's name is a test name like any other.
-    let near = r#"<testcase name="t/a.test.jsx" time="0.1" classname="test"/>"#;
-    let got = judge(tests, &path("t/a.test.js"), node(near, 0)).expect("judged");
-    assert!(got.green, "{got:?}");
+    // Node names the file as its working directory sees it (review of
+    // #17's part 1, Node 22.22.2): from a subdirectory, from above, or
+    // relative to a package. Each is the runner's own case.
+    for name in ["../t/a.test.js", "../../p/t/a.test.js", "a.test.js"] {
+        let case = format!(r#"<testcase name="{name}" time="0.1" classname="test"/>"#);
+        let got = judge(tests, &path("t/a.test.js"), node(&case, 0));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{name}: {got:?}"
+        );
+    }
+    // Another file's name is a test name like any other, and so is one
+    // that shares the file's tail without a `/` before it.
+    for name in ["t/a.test.jsx", "xt/a.test.js", "ba.test.js"] {
+        let case = format!(r#"<testcase name="{name}" time="0.1" classname="test"/>"#);
+        let got = judge(tests, &path("t/a.test.js"), node(&case, 0)).expect("judged");
+        assert!(got.green, "{name}: {got:?}");
+    }
     // A file that does not load: one failed case named after it, judged.
     let failed = r#"<testcase name="t/a.test.js" time="1" classname="test"><failure message="test failed"/></testcase>"#;
     let got = judge(tests, &path("t/a.test.js"), node(failed, 1)).expect("judged");
@@ -1711,6 +1725,47 @@ fn file_level_case_is_no_pass() {
         matches!(&got, Err(ReplicaError::Selection { .. })),
         "{got:?}"
     );
+}
+
+/// A test that never reports is beyond one report (ADR-065, D1): Node
+/// 22.22.2 and 24.23.0 report a file whose second test calls
+/// `process.exit(0)` after an `await` as its first test alone, passed,
+/// with exit 0, so `verdict::file` is green. Compared with the base run of
+/// the same file through `TestReport::not_passed_from`, the vanished test
+/// is found. The reports are the review's, byte for byte.
+#[test]
+fn async_exit_is_green_alone_and_found_against_the_base() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let tests = &config.tests;
+    let out = |xml: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(xml.as_bytes().to_vec()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let a = path("t/a.test.js");
+    for (base, fix) in [
+        (
+            r#"<testsuites><testcase name="passes" classname="test"/><testcase name="repro" classname="test"><failure message="x"/></testcase></testsuites>"#,
+            r#"<testsuites><testcase name="passes" classname="test"/></testsuites>"#,
+        ),
+        (
+            r#"<testsuites><testcase name="passes" classname="test" file="/workspace/t/a.test.js"/><testcase name="repro" classname="test" file="/workspace/t/a.test.js"><failure message="x"/></testcase></testsuites>"#,
+            r#"<testsuites><testcase name="passes" classname="test" file="/workspace/t/a.test.js"/></testsuites>"#,
+        ),
+    ] {
+        let base = judge(tests, &a, out(base, 1)).expect("base judged");
+        assert!(!base.green, "{base:?}");
+        let fix = judge(tests, &a, out(fix, 0)).expect("fix judged");
+        assert!(
+            fix.green,
+            "one report cannot see the vanished test: {fix:?}"
+        );
+        let missing = fix.not_passed_from(&base);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!(missing[0].1.name, "repro");
+    }
 }
 
 /// A file no suite takes, or one that starts with `-`, is `Selection`

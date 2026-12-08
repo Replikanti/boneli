@@ -12,6 +12,7 @@
 //! `test` runs a selection and says whether it is green. Mapping a
 //! [`CaseOutcome`] to the domain's `TestStatus` is the verifier's (#17).
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -166,6 +167,38 @@ impl TestReport {
             .filter(|case| case.outcome == outcome)
             .count();
         u64::try_from(n).unwrap_or(u64::MAX)
+    }
+
+    /// The cases of `base` that this report does not hold as passed, by
+    /// suite, file and name, each once, in `base`'s order (ADR-065, D1).
+    ///
+    /// A single `File` report cannot show a test that never reported: a
+    /// file that calls `process.exit(0)` after an `await` in its second
+    /// test leaves Node with the first test passed, no trace of the
+    /// second, and exit 0, a green report. The gates compare the run on
+    /// base plus fix with the run on base of the same file through this:
+    /// a case the base run reported that the fix run does not report as
+    /// passed makes the fix run no pass.
+    pub fn not_passed_from<'a>(&self, base: &'a TestReport) -> Vec<(&'a str, &'a TestCase)> {
+        let passed: BTreeSet<(&str, &str, &str)> = self
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.cases
+                    .iter()
+                    .filter(|c| c.outcome == CaseOutcome::Passed)
+                    .map(move |c| (run.suite.as_str(), c.file.as_str(), c.name.as_str()))
+            })
+            .collect();
+        let mut seen: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+        base.runs
+            .iter()
+            .flat_map(|run| run.cases.iter().map(move |c| (run.suite.as_str(), c)))
+            .filter(|(suite, c)| {
+                let key = (*suite, c.file.as_str(), c.name.as_str());
+                seen.insert(key) && !passed.contains(&key)
+            })
+            .collect()
     }
 }
 
@@ -336,6 +369,72 @@ mod tests {
     use super::*;
     use alloc::format;
     use alloc::vec;
+
+    /// The review pair of #17's part 1, as the JUnit reader gives Node
+    /// 22's reports: on base the reproduction test fails after a passing
+    /// test; on base plus fix it calls `process.exit(0)` after an `await`,
+    /// so only the passing test is reported, with exit 0.
+    #[test]
+    fn a_vanished_case_is_not_passed() {
+        let node = |name: &str, outcome| TestCase {
+            file: String::new(),
+            name: String::from(name),
+            outcome,
+        };
+        let report = |suite: &str, cases: Vec<TestCase>, green| TestReport {
+            runs: vec![SuiteRun {
+                suite: String::from(suite),
+                status: ExitStatus::Code(if green { 0 } else { 1 }),
+                cases,
+                refusals: Refusals::none(),
+            }],
+            green,
+        };
+        let base = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Failed),
+                node("repro", CaseOutcome::Failed),
+            ],
+            false,
+        );
+        let vanished = report("unit", vec![node("passes", CaseOutcome::Passed)], true);
+        let got = vanished.not_passed_from(&base);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].0, got[0].1.name.as_str()), ("unit", "repro"));
+        let fixed = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert!(fixed.not_passed_from(&base).is_empty());
+        // Reported, but not passed: skipped or failed is no pass either.
+        for outcome in [CaseOutcome::Skipped, CaseOutcome::Failed] {
+            let other = report(
+                "unit",
+                vec![node("passes", CaseOutcome::Passed), node("repro", outcome)],
+                false,
+            );
+            assert_eq!(other.not_passed_from(&base).len(), 1, "{outcome:?}");
+        }
+        // The same names under another suite or file are other cases.
+        let elsewhere = report(
+            "integration",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert_eq!(elsewhere.not_passed_from(&base).len(), 2);
+        let mut moved = fixed.clone();
+        moved.runs[0].cases[1].file = String::from("t/a.test.js");
+        assert_eq!(moved.not_passed_from(&base).len(), 1);
+    }
 
     fn case(outcome: CaseOutcome) -> TestCase {
         TestCase {
