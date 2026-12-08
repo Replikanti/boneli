@@ -87,9 +87,12 @@ itself included:
   fixtures (Consequences). The other half, 1/64 of the blocks, is for
   the items of extents that FIEMAP (next item) maps as one: btrfs keeps
   extents apart that lie next to each other on the device, such as the
-  128 KiB pieces `compress-force` writes. Such an extent took at most
-  512 bytes raw with its checksum on D5's `btrfs-force` cells, so the
-  1/64 covers them while they average 32 KiB or more.
+  128 KiB extents `compress-force` writes for data zstd cannot shrink:
+  D5's `random` there is 512 extents that FIEMAP maps as 1, and took
+  65,536 (x86_64) and 98,304 (arm64) bytes more than on `btrfs-sha256`,
+  128 and 192 a piece (run 48014923295). At 512 bytes an extent, the most D5 measured for
+  one with its checksum, the 1/64 covers such extents while they average
+  32 KiB or more. Compressed extents FIEMAP counts one by one.
 - `EXTENT_CHARGE` = **512 bytes** for each extent of a file past its
   first, for a file whose blocks take more than 4,096 bytes
   (`ONE_EXTENT_BYTES`). The seal counts them with `FS_IOC_FIEMAP` and
@@ -97,15 +100,16 @@ itself included:
   first and its delayed allocation is counted as the extents it became.
   A btrfs with no unallocated space left places a file in the free holes
   of its block groups and halves an extent it cannot place until one
-  fits (`btrfs_reserve_extent`), down to one block. That is the usual
-  state of a long-lived btrfs, not an attack: D5's `btrfs-frag` fixture
-  wrote a 64 MiB file as 16,384 extents, which took 4.2 MB raw beyond its
-  blocks where the checksum share paid 2.1 MB. Why 512: on `btrfs-force`
-  an extent with its checksum took at most 512 bytes raw (arm64: 2,392,064
-  bytes used, less 2,097,152 of data and about 32 KiB of tree nodes, over
-  512 extents), so 448 beyond the 64-byte checksum the share pays; on
-  `btrfs-frag` 254 to 268 with the checksum, its items going into leaves
-  the deletes had half emptied. An extent of one block is charged 512 +
+  fits (`btrfs_reserve_extent`), down to one block. A long-lived btrfs
+  reaches that state in normal use, with no attacker: D5's `btrfs-frag` fixture
+  wrote a 64 MiB file as 16,384 extents, which took 4.06 to 4.39 MB raw
+  beyond its blocks where the checksum share paid 2.10 MB. Why 512: on `btrfs-force`
+  an extent with its checksum took at most 512 bytes raw (the `big`
+  file's 2,392,064 bytes used, the most of runs 48008836018 and
+  48014923295, less 2,097,152 of data and about 32 KiB of tree nodes,
+  over 512 extents), so 448 beyond the 64-byte checksum the share pays; on
+  `btrfs-frag` 248 to 268 with the checksum, less because its items went
+  into leaves the deletes had half emptied (reasoned, not measured). An extent of one block is charged 512 +
   128 = 640 against at most 512, 1.25 times. A file of one block has at
   most one extent on 4 KiB blocks, whose items the fixed charge covers
   (the table's 4,097-byte sample is one extent of two blocks), so it is
@@ -273,8 +277,11 @@ that CI's `sandbox` legs make as root on the throwaway runner:
 `mkfs.xfs -n parent=0`, `mkfs.btrfs`, `mkfs.btrfs --csum sha256`
 (`btrfs-sha256`, the widest checksum) and the same mounted
 `compress-force=zstd` (`btrfs-force`, which writes a file as many
-extents), each with a runner-owned directory for adapter roots. On each it seals 2,000-node samples, each
-as its own layer kept to the end (so xfs inode chunks are not reused):
+extents); and `btrfs-frag`, `btrfs-sha256` on a 1,280 MiB image aged as
+a long-lived host is: filled with 4 KiB files until ENOSPC (225,024 of
+them, 1 MiB of the device left unallocated), then every other file
+deleted, so its free space is 4 KiB holes. Each has a runner-owned directory for adapter roots. On each it seals
+2,000-node samples, each as its own layer kept to the end (so xfs inode chunks are not reused):
 1-byte, 2,048-, 4,095- and 4,097-byte files with 255-byte names; symlinks
 with 60- and 1,000-byte targets and 255-byte names (xfs refuses a target
 longer than 1,024 bytes with ENAMETOOLONG, so a seal of such a symlink
@@ -284,9 +291,8 @@ directories with 248-byte names down to a 1-byte file; 2,000 60-byte
 files with 5-byte names; one 64 MiB file of `x`; and one 64 MiB file
 from `/dev/urandom` (`random`), which compression cannot shrink, so
 `btrfs-force` stores it as uncompressed extents with every checksum. For
-`big` and `random` it prints the extents `filefrag` counts. For each it
-reads the used
-bytes before and after, after `sync -f` (`statfs` on ext4 and xfs; on
+every sample it prints the extents `filefrag` counts over its files and
+the seal's time. For each it reads the used bytes before and after, after `sync -f` (`statfs` on ext4 and xfs; on
 btrfs the sum of `disk_used` of data, metadata and system, raw), and
 asserts the charge is at least the growth.
 
@@ -332,6 +338,38 @@ review (47984519721) measured the four first fixtures with the 1/250
 share; the first run (47980667206) failed on symlink targets of 3,000
 bytes (above).
 
+The table predates the extent charge. Run 48014923295, with it, charged
+every cell above the same except two: `btrfs-force`'s `big`, whose 512
+compressed extents FIEMAP counts one by one, 261,632 bytes more (29.046
+/ 29.864), and ext4's, which moved by one to three directory blocks
+(4,224 bytes charged each) up or down between the runs. `btrfs-frag`, before the extent
+charge (run 48012244543) and with it (run 48014923295), the charge over
+the used-bytes growth, x86_64 first:
+
+| Sample | extents | without the extent charge | with it |
+|---|---|---|---|
+| f1 | 2,000 | 2.660 / 2.688 | 2.717 / 2.702 |
+| f2048 | 2,000 | 1.124 / 1.122 | 1.119 / 1.114 |
+| f4095 | 2,000 | 1.182 / 1.160 | 1.190 / 1.179 |
+| f4097 | 4,000 | 1.115 / 1.120 | 1.188 / 1.197 |
+| l60 | 0 | 3.024 / 3.042 | 3.024 / 3.079 |
+| l1000 | 0 | 1.789 / 1.764 | 1.776 / 1.795 |
+| chains | 200 | 1.919 / 1.901 | 1.919 / 1.928 |
+| short | 2,000 | 8.760 / 8.611 | 9.073 / 8.760 |
+| big | 16,384 | **0.971 / 0.971** | 1.087 / 1.090 |
+| random | 16,384 | **0.968 / 0.970** | 1.089 / 1.090 |
+
+Without the extent charge the 64 MiB files took 2.05 to 2.28 MB more
+than their charge on both legs, and the sweep failed; with it every cell is
+covered, the tightest at 1.087. Every 4,097-byte file there is two
+extents, where every other fixture has one. A seal of the 64 MiB file
+took 0.88 to 1.02 s on `btrfs-frag` against 0.32 to 0.76 s uncompressed
+on the other btrfs fixtures, and of the 2,000 files of 4,097 bytes,
+each asked for its extents, 0.32 to 0.35 s on ext4 against 0.16 to 0.18
+s for the 2,000 files of 4,095 bytes, which are not and hold half the
+data (run 48014923295; one run per leg on shared runners, so these
+bound the cost rather than measure it).
+
 Then AC 2 of #208: the 1-byte-file sample (2,001 nodes, 552,000 counted
 bytes, under every cap of ADR-057 D1) is sealed by an adapter whose
 budget is half its charge on that file system: refused, nothing left in
@@ -372,13 +410,24 @@ the layer directory, and `layer-1` unknown to a later `create`.
   bytes) and 5,469,637,504 on arm64 (299,004 nodes, 3,236,137,230
   counted), 1.68 and 1.69 times its counted bytes, 43 % and 42 % of the
   default budget and below every upper estimate of D2. With the 1/250
-  share (run 47980667226) it was 5,399,900,817 and 5,357,641,994.
+  share (run 47980667226) it was 5,399,900,817 and 5,357,641,994. With
+  the extent charge (run 48014923294) it is 5,513,047,552 and
+  5,469,674,880, 4,480 and 37,376 bytes more: a few dozen extents past a
+  file's first on the runners' ext4, whose directories also differ by a
+  block between runs (D5).
 - **Time.** One `lstat` per node more, about 1.3 million at the cap.
   `seal_beyond_the_export_cap` (200,001 files) took 4,763 ms on x86_64
   and 6,501 ms on arm64 here against 3,818 and 5,654 ms on main's run
   47953359808, and Cal.diy's seal 24.8 s and 19.3 s against 25.2 s and
   18.3 s on run 47965361491; each pair ran on different runner
-  instances, so these bound the cost rather than measure it.
+  instances, so these bound the cost rather than measure it. The extent
+  count adds a write-back and its wait to every file of more than one
+  block: Cal.diy's seal took 40.3 s (x86_64) and 33.5 s (arm64) with it
+  (run 48014923294) against 23.6 s and 18.3 s without it (run
+  48012238597), 1.7 and 1.8 times, on different runner instances too. The
+  copy's data must reach the disk before the layer is used anyway (ADR-046
+  D6's `syncfs` at the end of a seal); the count makes the seal wait for
+  it file by file instead of once.
 - **Security.** The meter is new code on the runner's side of the
   boundary. It uses `lstat` (no follow) inside the private 0700 layer
   directory, as `materialize`'s path-based writes do (ADR-010 D3), and
@@ -410,8 +459,13 @@ the layer directory, and `layer-1` unknown to a later `create`.
   charge of 0 already by the tests' build: their budgets underflow); the
   directory mutant survived the sum check alone on the dev host's btrfs
   (a btrfs directory shows no blocks), so the test also compares the charged nodes by name,
-  each once. Host tests: `seal_over_disk_budget_leaves_no_layer`
-  on the host's own file system, and D5's test on the fixtures.
+  each once. Four more for the extent charge (every file asked, files of
+  one block asked, the first extent charged, FIEMAP without
+  `FIEMAP_FLAG_SYNC`) are caught by the unit tests on the dev host's
+  btrfs; a fifth, no extent charge at all, is what run 48012244543 ran,
+  and D5's `btrfs-frag` cells caught it. Host tests:
+  `seal_over_disk_budget_leaves_no_layer` on the host's own file system,
+  and D5's test on the fixtures.
 
 ## Alternatives considered
 

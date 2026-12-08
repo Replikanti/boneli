@@ -517,9 +517,8 @@ jobs:
       # long-lived host is: filled with 4 KiB files until ENOSPC, so no
       # unallocated space is left, then every other file deleted, so its
       # free space is 4 KiB holes and a file written there is split into
-      # 4 KiB extents. 1,280 MiB, not 1 GiB: mkfs.btrfs makes a volume of
-      # 1 GiB or less with mixed block groups. A listed fixture that
-      # cannot be made fails the step.
+      # 4 KiB extents. A listed fixture that cannot be made fails the
+      # step.
       - name: Disk fixtures
         env:
           DISK_FIXTURES: ${{ matrix.disk-fixtures }}
