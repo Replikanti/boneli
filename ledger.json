@@ -668,8 +668,8 @@
    "state": "plan-review",
    "owner": "711cd172",
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T16:33:25+00:00",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
+   "updated_at": "2026-12-08T17:20:41+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -684,9 +684,9 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
-   "parked": null
+   "parked": true
   },
   {
    "issue": 31,
@@ -2810,14 +2810,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T06:06:56+00:00",
-   "issue": 210,
-   "from": "pr-review",
-   "to": "done",
-   "by": "2d373cf9",
-   "note": null
-  },
-  {
    "at": "2026-12-08T06:07:07+00:00",
    "issue": 198,
    "from": "ready",
@@ -3208,6 +3200,14 @@
    "to": "implementing",
    "by": "c7a9e1ca",
    "note": null
+  },
+  {
+   "at": "2026-12-08T17:20:41+00:00",
+   "issue": 32,
+   "from": "plan-review",
+   "to": "plan-review",
+   "by": "dispatch",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T17:20:36+00:00",
+ "updated_at": "2026-12-08T17:20:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
