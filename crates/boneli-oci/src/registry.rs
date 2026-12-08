@@ -26,8 +26,9 @@
 //! - One connection per attempt, no reuse, and a deadline per fetch:
 //!   `setup + size / min_rate`, its token request and redirects included.
 //!   A request gets a second attempt only when `boneli-http` refused it
-//!   before writing it, a `GET` without a body under the same deadline
-//!   (ADR-061, amending ADR-009 D11).
+//!   before writing it (input or the end of the stream, or a reset, on
+//!   the new connection), a `GET` without a body under the same deadline
+//!   (ADR-061, amending ADR-009 D11; ADR-066).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1181,12 +1182,13 @@ impl<'a> Client<'a> {
     /// written. `read` sees the response head and its body.
     ///
     /// When `boneli-http` refuses the request before writing it, because
-    /// the new connection showed input or its end ([`retry_allowed`]), the
-    /// same request is made once more on another new connection, under the
-    /// same deadline (ADR-061). Every other error ends the request. A
-    /// second attempt that ends without a response has [`SECOND_ATTEMPT`]
-    /// at the end of its error; once it has a response, what `read`
-    /// returns is returned as on a first attempt.
+    /// the new connection showed input or its end or was reset
+    /// ([`retry_allowed`]), the same request is made once more on another
+    /// new connection, under the same deadline (ADR-061, ADR-066). Every
+    /// other error ends the request. A second attempt that ends without a
+    /// response has [`second_attempt_note`] of the first error at the end
+    /// of its error; once it has a response, what `read` returns is
+    /// returned as on a first attempt.
     fn send<T>(
         &self,
         url: &Url,
@@ -1205,10 +1207,10 @@ impl<'a> Client<'a> {
             head.headers.append("Authorization", authorization);
         }
         let mut attempt = 1;
+        // Without the note a second attempt that fails in another way (a
+        // refused dial, the deadline) leaves no trace of the first.
+        let mut note = "";
         loop {
-            // Without the note a second attempt that fails in another way
-            // (a refused dial, the deadline) leaves no trace of the first.
-            let note = if attempt > 1 { SECOND_ATTEMPT } else { "" };
             let mut conn = self.connect(url, deadline, note)?;
             match conn.request(&head, RequestBody::None) {
                 Ok(mut response) => {
@@ -1225,6 +1227,7 @@ impl<'a> Client<'a> {
                         deadline,
                     ) =>
                 {
+                    note = second_attempt_note(&e);
                     attempt += 1;
                 }
                 Err(e) => {
@@ -1235,7 +1238,7 @@ impl<'a> Client<'a> {
     }
 
     /// A new connection to `url`'s host and port under `deadline`. Its
-    /// errors end with `note`: empty, or [`SECOND_ATTEMPT`].
+    /// errors end with `note`: empty, or a [`second_attempt_note`].
     fn connect(
         &self,
         url: &Url,
@@ -1262,18 +1265,26 @@ impl<'a> Client<'a> {
 const MAX_ATTEMPTS: usize = 2;
 
 /// What the error of a second attempt ends with when that attempt ends
-/// without a response (ADR-061, D1), so that a log shows the first
-/// connection was refused also when the second attempt failed in another
-/// way. An error that `read` returns for a response does not have it.
-const SECOND_ATTEMPT: &str =
-    " (second attempt; the first connection showed input or ended before the request)";
+/// without a response (ADR-061, D1; ADR-066, D2), naming why the first
+/// attempt was refused, so that a log shows it also when the second
+/// attempt failed in another way. `first` is the error that allowed the
+/// second attempt. An error that `read` returns for a response does not
+/// have it.
+fn second_attempt_note(first: &boneli_http::Error) -> &'static str {
+    if first.is_reset_before_request() {
+        " (second attempt; the first connection was reset before the request)"
+    } else {
+        " (second attempt; the first connection showed input or ended before the request)"
+    }
+}
 
 /// Whether a request whose attempt number `attempt` (1 for the first)
-/// failed with `err` is made once more on a new connection (ADR-061):
-/// only a `GET` without a body, only when `boneli-http` refused it before
-/// writing it (`Error::is_early_input`), only while fewer than
-/// `MAX_ATTEMPTS` were made, and only while `now` is before the request's
-/// `deadline`, which the next attempt keeps.
+/// failed with `err` is made once more on a new connection (ADR-061,
+/// ADR-066): only a `GET` without a body, only when `boneli-http` refused
+/// it before writing it (`Error::may_repeat_on_new_connection`: input or
+/// the end of the stream, or a reset, before the request), only while
+/// fewer than `MAX_ATTEMPTS` were made, and only while `now` is before the
+/// request's `deadline`, which the next attempt keeps.
 fn retry_allowed(
     method: &Method,
     body: &RequestBody<'_>,
@@ -1284,7 +1295,7 @@ fn retry_allowed(
 ) -> bool {
     method.as_str() == "GET"
         && matches!(body, RequestBody::None)
-        && err.is_early_input()
+        && err.may_repeat_on_new_connection()
         && attempt < MAX_ATTEMPTS
         && now < deadline
 }
@@ -1421,9 +1432,53 @@ mod tests {
         assert_eq!(SignatureTag::Att(digest).text().len(), 75);
     }
 
-    /// ADR-061: only a `GET` without a body, refused before it was
-    /// written, on its first attempt and before its deadline, is made once
-    /// more. Every other combination is not.
+    /// The error `boneli-http` returns when the idle check before a
+    /// request fails with `kind`: marked as coming before the request
+    /// (ADR-066). The mark is private to `boneli-http`, so the test takes
+    /// it from a real `Connection::request`.
+    fn idle_failure(kind: std::io::ErrorKind) -> boneli_http::Error {
+        use std::io;
+
+        use boneli_http::{
+            Connection, IdleCheck, Limits, Method, RequestBody, RequestHead, Target,
+        };
+
+        struct Failing(io::ErrorKind);
+        impl io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl io::Write for Failing {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl IdleCheck for Failing {
+            fn is_idle(&mut self) -> io::Result<Option<bool>> {
+                Err(io::Error::new(self.0, "idle check"))
+            }
+        }
+
+        let limits = Limits::new(1 << 16, 64, 1).expect("limits");
+        let mut conn = Connection::new(Failing(kind), "example.test", limits).expect("connection");
+        let head = RequestHead::new(
+            Method::new("GET").expect("method"),
+            Target::Origin("/".into()),
+        );
+        conn.request(&head, RequestBody::None)
+            .err()
+            .expect("the idle check fails")
+    }
+
+    /// ADR-061 and ADR-066: only a `GET` without a body, refused before it
+    /// was written (early input or a reset there), on its first attempt and
+    /// before its deadline, is made once more. Every other combination is
+    /// not: a reset not marked as before the request, and a TLS failure
+    /// that the idle check met, included.
     #[test]
     fn retry_rule() {
         use std::time::{Duration, Instant};
@@ -1431,6 +1486,14 @@ mod tests {
         use boneli_http::{EARLY_INPUT, Error, Method, RequestBody};
 
         use super::{MAX_ATTEMPTS, retry_allowed};
+
+        let reset = idle_failure(std::io::ErrorKind::ConnectionReset);
+        assert!(reset.is_reset_before_request(), "{reset:?}");
+        let tls = idle_failure(std::io::ErrorKind::InvalidData);
+        assert!(
+            tls.to_string()
+                .ends_with(", before the request was written")
+        );
 
         assert_eq!(MAX_ATTEMPTS, 2);
         let now = Instant::now();
@@ -1444,6 +1507,12 @@ mod tests {
                 ("Io", Error::Io(std::io::Error::other(EARLY_INPUT))),
                 ("Status", Error::Status(500)),
                 ("InvalidInput", Error::InvalidInput(EARLY_INPUT)),
+                ("reset", idle_failure(std::io::ErrorKind::ConnectionReset)),
+                (
+                    "plain reset",
+                    Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                ),
+                ("idle TLS", idle_failure(std::io::ErrorKind::InvalidData)),
             ]
         };
         let mut allowed = Vec::new();
@@ -1478,6 +1547,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(allowed, ["GET None early 1 before"]);
+        assert_eq!(
+            allowed,
+            ["GET None early 1 before", "GET None reset 1 before"]
+        );
     }
 }
