@@ -537,19 +537,24 @@ fn assert_no_new_fds_ignores_closed_descriptors() {
 
 /// A descriptor another thread opens after the table and closes a moment
 /// later passes once it is closed: the check waits instead of failing on
-/// its first look.
+/// its first look. The 50 ms start once this thread has seen the pipe
+/// open, so a starved test thread cannot find it closed already; one
+/// starved past them finds it closed at the check, which passes too.
 #[test]
 fn assert_no_new_fds_waits_out_a_transient_descriptor() {
     let before = fd_table();
     let (opened, at) = std::sync::mpsc::channel();
+    let (seen, saw) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
         let (r, w) = std::io::pipe().expect("pipe");
         opened.send(entry_of(&r)).expect("send");
+        saw.recv().expect("the test thread saw the pipe");
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop((r, w));
     });
     let held = at.recv().expect("the pipe is open");
     assert!(new_fds(&before).contains(&held), "{held:?} is new");
+    seen.send(()).expect("send");
     assert_no_new_fds(&before, FD_BOUND, "transient pipe");
     holder.join().expect("join");
 }
