@@ -2439,16 +2439,16 @@
    "title": "boneli-sandbox-linux: a descendant can reopen an exec's stdout and stderr pipes and read or forge its ancestor's output",
    "epic": null,
    "order": 95,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "6ed11ffc",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 242,
-   "note": "parts 1-2/3 merged (PR #230, #242); part 3 agent wiring + acceptance next",
-   "updated_at": "2026-12-08T08:19:49+00:00",
+   "pr": 246,
+   "note": "PR #246 open",
+   "updated_at": "2026-12-08T10:23:23+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -2713,14 +2713,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T23:01:02+00:00",
-   "issue": 224,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "74a5725d",
-   "note": null
-  },
   {
    "at": "2026-12-07T23:14:26+00:00",
    "issue": 228,
@@ -3112,6 +3104,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #245 open"
+  },
+  {
+   "at": "2026-12-08T10:23:23+00:00",
+   "issue": 216,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #246 open"
   }
  ],
  "open": [
@@ -3144,7 +3144,7 @@
   243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T08:41:45+00:00",
+ "updated_at": "2026-12-08T10:23:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
