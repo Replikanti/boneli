@@ -2315,16 +2315,16 @@
    "title": "Replica configuration for Documenso and a green baseline in the sandbox",
    "epic": 24,
    "order": 90,
-   "state": "pr-review",
-   "owner": "9b29f593",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 245,
    "note": "PR #245 open",
-   "updated_at": "2026-12-08T08:41:45+00:00",
+   "updated_at": "2026-12-08T16:31:21+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2690,7 +2690,7 @@
    "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
    "epic": null,
    "order": 105,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2699,7 +2699,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T07:10:04+00:00",
+   "updated_at": "2026-12-08T16:31:24+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2809,22 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T01:06:30+00:00",
-   "issue": 234,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-08T01:06:30+00:00",
-   "issue": 234,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e53b43c9",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T01:10:40+00:00",
    "issue": 234,
@@ -3208,6 +3192,22 @@
    "to": "stopped",
    "by": "5f020ad5",
    "note": "NO-GO: issue waits for a recurrence (full output + host load); no change until then"
+  },
+  {
+   "at": "2026-12-08T16:31:21+00:00",
+   "issue": 204,
+   "from": "pr-review",
+   "to": "done",
+   "by": "9b29f593",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T16:31:24+00:00",
+   "issue": 243,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3227,7 +3227,6 @@
   69,
   196,
   198,
-  204,
   205,
   208,
   221,
@@ -3240,7 +3239,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:15:38+00:00",
+ "updated_at": "2026-12-08T16:31:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
