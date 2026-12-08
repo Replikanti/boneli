@@ -46,8 +46,8 @@ bytes shows 4,096 (the planning check below), so a node's `st_blocks`
 beyond the count is at most 4,096 − (17 + path + 1): 4,075 for a 1-byte
 file `a/x`, the shortest path beneath a seal path (a 1-byte seal path,
 `/` and a 1-byte name). D5's `short` sample, 60-byte files with 11-byte
-paths, measured 4,008 (4,096 against 88 counted). ext4 (4,035) and xfs
-(4,053) stay below their rows on that sample.
+paths, shows 4,008 on btrfs (4,096 against 88 counted); ext4 and xfs
+stay below their rows on it.
 
 The planning check for #208 (development host, Linux 7.3, btrfs) found
 `st_blocks` 8 for files of 1, 2,048 and 4,095 bytes, before and after
@@ -233,37 +233,47 @@ bytes before and after, after `sync -f` (`statfs` on ext4 and xfs; on
 btrfs the sum of `disk_used` of data, metadata and system, raw), and
 asserts the charge is at least the growth.
 
-Measured on CI run 47983346465 (x86_64: Linux 7.0.0-1018-aws, mke2fs
-1.47.2, xfsprogs 6.18.0, btrfs-progs 6.17.1; arm64: Linux 7.0.0-1020-azure,
+Measured on CI run 48007088641 (both legs Linux 7.0.0-1020-azure;
+x86_64: mke2fs 1.47.2, xfsprogs 6.18.0, btrfs-progs 6.17.1; arm64:
 mke2fs 1.47.0, xfsprogs 6.6.0, btrfs-progs 6.6.3, no `parent=1`). Each
 cell is the charge over the used-bytes growth, then in brackets the
-growth beyond `st_blocks` per node; ext4 (but for `short`) and xfs gave
-the same figures on both legs, btrfs the x86_64 one first and arm64's
-second:
+growth beyond `st_blocks` per node; where two figures stand, x86_64's
+is first:
 
-| Sample | ext4 | xfs `parent=1` | xfs `parent=0` | btrfs |
-|---|---|---|---|---|
-| f1 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 2.785 / 2.724 (−1,145 / −1,080) |
-| f2048 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.090 / 1.102 (3,437 / 3,355) |
-| f4095 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.139 / 1.132 (3,109 / 3,158) |
-| f4097 | 1.482 (0) | 1.278 (507) | 1.402 (507) | 1.081 / 1.082 (3,208 / 3,191) |
-| l60 | 1.917 (0) | 1.735 (507) | 5.387 (507) | 3.057 / 3.002 (−1,407 / −1,358) |
-| l1000 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.759 / 1.759 (572 / 572) |
-| chains | 1.998 (0) | 1.822 (523) | 1.822 (523) | 1.689 / 1.718 (2,314 / 2,270) |
-| short | 1.998 / 1.999 (0) | 1.776 (507) | 1.776 (507) | 6.962 / 7.265 (−2,913 / −2,962) |
-| big | 1.004 (0) | 1.004 (0) | 1.004 (0) | 1.002 / 1.002 (54,613) |
+| Sample | ext4 | xfs `parent=1` | xfs `parent=0` | btrfs | btrfs `sha256` | btrfs `sha256` + `compress-force` |
+|---|---|---|---|---|---|---|
+| f1 | 1.943 / 1.945 (0) | 1.428 (507) | 1.759 (507) | 2.823 / 2.776 (−1,145 / −1,096) | 2.732 / 2.746 (−1,047 / −1,063) | 2.838 / 2.761 (−1,162 / −1,080) |
+| f2048 | 1.943 / 1.945 (0) | 1.428 (507) | 1.759 (507) | 1.122 / 1.114 (3,322 / 3,371) | 1.112 / 1.104 (3,388 / 3,437) | 2.776 / 2.792 (−1,096 / −1,112) |
+| f4095 | 1.943 / 1.945 (0) | 1.428 (507) | 1.759 (507) | 1.142 / 1.163 (3,191 / 3,060) | 1.137 / 1.144 (3,224 / 3,175) | 2.823 / 2.870 (−1,145 / −1,194) |
+| f4097 | 1.508 / 1.509 (0) | 1.304 (507) | 1.428 (507) | 1.100 / 1.104 (3,208 / 3,175) | 1.102 / 1.094 (3,191 / 3,273) | 1.741 / 1.733 (−982 / −949) |
+| l60 | 1.943 / 1.945 (0) | 1.759 (507) | 5.397 (507) | 3.061 / 3.079 (−1,374 / −1,391) | 3.061 / 3.042 (−1,374 / −1,358) | 3.079 / 3.098 (−1,391 / −1,407) |
+| l1000 | 1.943 / 1.945 (0) | 1.428 (507) | 1.759 (507) | 1.776 / 1.783 (589 / 572) | 1.776 (589) | 1.783 (572) |
+| chains | 2.025 / 2.024 (0) | 1.846 (523) | 1.846 (523) | 1.767 / 1.736 (2,204 / 2,248) | 1.736 / 1.774 (2,248 / 2,193) | 1.736 / 1.782 (2,248 / 2,183) |
+| short | 2.026 (0) | 1.801 (507) | 1.801 (507) | 6.960 / 7.258 (−2,897 / −2,946) | 7.363 / 7.156 (−2,962 / −2,929) | 7.698 / 7.816 (−3,011 / −3,028) |
+| big | 1.031 (0) | 1.031 (0) | 1.031 (0) | 1.029 (54,613) | 1.015 (360,448) | 29.339 (−21,583,189) |
+| random | 1.031 (0) | 1.031 (0) | 1.031 (0) | 1.029 (43,690) | 1.016 (349,525) | 1.015 (371,370) |
 
 Every charge covered its growth, so the rule of D1 stands. The tightest
 cells are on btrfs: small files whose data `st_blocks` counts once while
 the default metadata profile writes their items twice, up to 3,437 bytes
-a node beyond `st_blocks`, which the fixed 4,096 covers with 19 % to
-spare (a ratio of 1.090 over the whole sample); and the 64 MiB file,
-whose 163,840 bytes of checksums and extent items beyond `st_blocks` the
-checksum share (268,436 bytes) covers at a ratio of 1.002. Negative
-cells are btrfs inline files and symlinks, whose `st_blocks` exceeds
-what they take. The first run (47980667206) measured the same figures on
-ext4 and up to `l60` on both xfs fixtures, then failed on the 3,000-byte
-targets (above).
+a node beyond `st_blocks` (sha256, 2,048-byte files), which the fixed
+4,096 covers with 19 % to spare (a ratio of 1.094 over the tightest
+sample); and the 64 MiB files under sha256, whose 1,048,576 bytes of
+checksums beyond `st_blocks` (32 bytes per block, twice) the checksum
+share of 2,097,152 bytes covers at a ratio of 1.015. At the earlier 1/250
+(268,436 bytes) or at 1/128 (524,288) that file would have been charged
+less than it took: 1/128 is the widest checksum logical, not raw.
+Under `compress-force` the `x` file was written as 512 compressed
+extents of 128 KiB and took 2,359,296 bytes, its `st_blocks` the
+uncompressed size; the random one, which zstd cannot shrink, took
+1,114,112 bytes beyond `st_blocks`, 65,536 more than on `btrfs-sha256`
+for the items of its extents (`filefrag` merges them into 1), and was
+charged 995,328 bytes more than that. Every other 64 MiB file was 1
+extent. Negative cells are btrfs inline and compressed files and
+symlinks, whose `st_blocks` exceeds what they take. The run before the
+review (47984519721) measured the four first fixtures with the 1/250
+share; the first run (47980667206) failed on symlink targets of 3,000
+bytes (above).
 
 Then AC 2 of #208: the 1-byte-file sample (2,001 nodes, 552,000 counted
 bytes, under every cap of ADR-057 D1) is sealed by an adapter whose
@@ -304,10 +314,12 @@ the layer directory, and `layer-1` unknown to a later `create`.
   cover, and D5 is where that was measured.
 - **ext4 inodes.** The charge is bytes; ext4's inodes are fixed at mkfs
   time, and a layer still takes a free inode per node, as ADR-057 notes.
-- **Cal.diy.** `replica-acceptance` run 47980667226 charged its one layer
-  5,399,900,817 bytes on x86_64 and 5,357,641,994 on arm64, 1.65 and
-  1.63 times its 3,278,224,334 counted bytes, 42 % of the default budget
-  and below every upper estimate of D2.
+- **Cal.diy.** `replica-acceptance` run 48007088739 charged its one layer
+  5,513,043,072 bytes on x86_64 (299,006 nodes, 3,278,224,334 counted
+  bytes) and 5,469,637,504 on arm64 (299,004 nodes, 3,236,137,230
+  counted), 1.68 and 1.69 times its counted bytes, 43 % and 42 % of the
+  default budget and below every upper estimate of D2. With the 1/250
+  share (run 47980667226) it was 5,399,900,817 and 5,357,641,994.
 - **Time.** One `lstat` per node more, about 1.3 million at the cap.
   `seal_beyond_the_export_cap` (200,001 files) took 4,763 ms on x86_64
   and 6,501 ms on arm64 here against 3,818 and 5,654 ms on main's run
