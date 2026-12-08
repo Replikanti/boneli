@@ -2514,7 +2514,7 @@
    "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
    "epic": null,
    "order": 98,
-   "state": "implementing",
+   "state": "plan-review",
    "owner": "ce449bf7",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2523,7 +2523,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T17:49:55+00:00",
+   "updated_at": "2026-12-08T20:10:57+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T08:41:45+00:00",
-   "issue": 204,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #245 open"
-  },
   {
    "at": "2026-12-08T10:23:23+00:00",
    "issue": 216,
@@ -3208,6 +3200,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #255 open"
+  },
+  {
+   "at": "2026-12-08T20:10:57+00:00",
+   "issue": 221,
+   "from": "implementing",
+   "to": "plan-review",
+   "by": "ce449bf7",
+   "note": null
   }
  ],
  "open": [
@@ -3237,7 +3237,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T19:54:45+00:00",
+ "updated_at": "2026-12-08T20:10:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
