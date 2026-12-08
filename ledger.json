@@ -2565,7 +2565,7 @@
    "title": "boneli-toml: scale tests miss costs the key counter does not see (finished tables, [[a]] array passes)",
    "epic": null,
    "order": 100,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "292b0de9",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2574,7 +2574,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-07T23:14:26+00:00",
+   "updated_at": "2026-12-08T00:17:40+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -2589,14 +2589,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T01:24:54+00:00",
-   "issue": 207,
-   "from": "pr-review",
-   "to": "done",
-   "by": "bae09120",
-   "note": null
-  },
   {
    "at": "2026-12-04T01:39:59+00:00",
    "issue": 49,
@@ -2988,6 +2980,14 @@
    "to": "pr-review",
    "by": "6ed11ffc",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:17:40+00:00",
+   "issue": 228,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "292b0de9",
+   "note": null
   }
  ],
  "open": [
@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-07T23:31:19+00:00",
+ "updated_at": "2026-12-08T00:17:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3029,7 +3029,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796665040,
+  "at": 1796689060,
   "private": false
  },
  "schema": 2,
