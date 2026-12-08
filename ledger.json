@@ -2592,16 +2592,16 @@
    "title": "boneli-sys: host test notify::notification_cost exceeds its 30 s probe bound under load",
    "epic": null,
    "order": 101,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "7b702468",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 240,
    "note": "",
-   "updated_at": "2026-12-08T01:01:07+00:00",
+   "updated_at": "2026-12-08T04:08:56+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2687,14 +2687,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T21:32:36+00:00",
-   "issue": 49,
-   "from": "pr-review",
-   "to": "done",
-   "by": "sync",
-   "note": "closed on GitHub"
-  },
   {
    "at": "2026-12-07T21:32:36+00:00",
    "issue": 216,
@@ -3086,6 +3078,14 @@
    "to": "pr-review",
    "by": "e53b43c9",
    "note": null
+  },
+  {
+   "at": "2026-12-08T04:08:56+00:00",
+   "issue": 231,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "7b702468",
+   "note": null
   }
  ],
  "open": [
@@ -3120,7 +3120,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T04:07:56+00:00",
+ "updated_at": "2026-12-08T04:08:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
