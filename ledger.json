@@ -2367,16 +2367,16 @@
    "title": "boneli-sandbox-linux: enforce a disk budget on a sealed dependency layer",
    "epic": null,
    "order": 92,
-   "state": "pr-review",
-   "owner": "bb4cba42",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 237,
    "note": "PR #237 open",
-   "updated_at": "2026-12-08T03:42:23+00:00",
+   "updated_at": "2026-12-08T19:07:33+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2642,7 +2642,7 @@
    "title": "boneli-sandbox-linux: total disk budget over all sealed layers",
    "epic": null,
    "order": 103,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2651,7 +2651,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T00:54:58+00:00",
+   "updated_at": "2026-12-08T19:07:36+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -2809,22 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T07:45:02+00:00",
-   "issue": 228,
-   "from": "pr-review",
-   "to": "done",
-   "by": "292b0de9",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T08:19:49+00:00",
-   "issue": 216,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "6ed11ffc",
-   "note": "parts 1-2/3 merged (PR #230, #242); part 3 agent wiring + acceptance next"
-  },
   {
    "at": "2026-12-08T08:34:36+00:00",
    "issue": 198,
@@ -3208,6 +3192,22 @@
    "to": "pr-review",
    "by": "c7a9e1ca",
    "note": null
+  },
+  {
+   "at": "2026-12-08T19:07:33+00:00",
+   "issue": 208,
+   "from": "pr-review",
+   "to": "done",
+   "by": "bb4cba42",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T19:07:36+00:00",
+   "issue": 232,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3227,7 +3227,6 @@
   69,
   196,
   205,
-  208,
   221,
   232,
   233,
@@ -3238,7 +3237,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T18:55:19+00:00",
+ "updated_at": "2026-12-08T19:07:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
