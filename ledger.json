@@ -2764,16 +2764,16 @@
    "title": "boneli-data-postgres: restores_keep_their_output_small lost the last error in the kill case under load",
    "epic": null,
    "order": 108,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "5f020ad5",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T16:14:10+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T16:14:34+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2788,16 +2788,16 @@
    "title": "replica(cal-diy): unit baseline NoReport from unhandled vi.waitFor rejections in reschedule.test.ts",
    "epic": null,
    "order": 109,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "e15a24db",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T16:14:10+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T16:14:34+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2809,22 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T00:54:58+00:00",
-   "issue": 232,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-08T00:54:58+00:00",
-   "issue": 233,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-08T00:54:58+00:00",
    "issue": 232,
@@ -3208,6 +3192,22 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-08T16:14:34+00:00",
+   "issue": 250,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e15a24db",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T16:14:34+00:00",
+   "issue": 251,
+   "from": "ready",
+   "to": "claimed",
+   "by": "5f020ad5",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3240,7 +3240,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:14:10+00:00",
+ "updated_at": "2026-12-08T16:14:34+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
