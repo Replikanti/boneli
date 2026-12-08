@@ -372,15 +372,7 @@ pub fn run_with(
     start_secs: u64,
     timeouts: boneli_tuf::Timeouts,
 ) -> Result<boneli_tuf::Outcome, boneli_tuf::RefreshError> {
-    let repository = repository();
-    boneli_tuf::refresh_trusted_root(&boneli_tuf::Refresh {
-        repository: &repository,
-        initial_root: initial,
-        dir,
-        dial: server,
-        timeouts,
-        start_secs,
-    })
+    run_via(server, dir, initial, start_secs, timeouts)
 }
 
 /// A server publishing version 1 of everything with the real trusted root
@@ -450,4 +442,195 @@ pub fn tree(dir: &Path) -> BTreeMap<PathBuf, Entry> {
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out);
     out
+}
+
+// --- Connections refused before the request (#224) -------------------------
+
+/// What a [`Scripted`] dial gives back.
+#[derive(Clone, Debug)]
+pub enum Act {
+    /// The fake's own connection.
+    Pass,
+    /// A connection whose peer has already sent a byte.
+    Byte,
+    /// A connection whose peer has already closed.
+    Eof,
+    /// A connection whose peer has already sent these bytes (a whole
+    /// response, say) and keeps it open.
+    Early(Vec<u8>),
+    /// Sleeps this long inside the dial, then as `Byte`.
+    LateByte(Duration),
+    /// The dial fails.
+    Fail(fn() -> io::Error),
+    /// A connection the kernel resets: the client end wrote a byte that
+    /// the peer never read, then the peer closed, so the client's next
+    /// read gives `ECONNRESET`.
+    Reset,
+    /// The fake's own connection, whose idle check fails with this kind:
+    /// `InvalidData` stands in for a record rustls refuses there.
+    IdleError(io::ErrorKind),
+    /// The fake's own connection, whose request reaches the fake and
+    /// whose read of the response fails with `ConnectionReset` once the
+    /// fake has answered.
+    ResetAfterWrite,
+}
+
+/// How a [`Wrapped`] stream fails.
+#[derive(Clone, Copy, Debug)]
+enum Wrap {
+    /// Its idle check fails with this kind.
+    Idle(io::ErrorKind),
+    /// Its reads wait for the fake's answer, then fail with
+    /// `ConnectionReset`.
+    ResetReads,
+}
+
+/// One of the fake's streams that fails as its [`Wrap`] says.
+struct Wrapped {
+    inner: Box<dyn Stream>,
+    wrap: Wrap,
+}
+
+impl Read for Wrapped {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Wrap::ResetReads = self.wrap {
+            // The fake records the request before it answers, so once an
+            // answer byte (or the end) is here, the request is in its log.
+            let _ = self.inner.read(buf)?;
+            return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for Wrapped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl boneli_http::Transport for Wrapped {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+}
+
+impl boneli_http::IdleCheck for Wrapped {
+    fn is_idle(&mut self) -> io::Result<Option<bool>> {
+        if let Wrap::Idle(kind) = self.wrap {
+            return Err(io::Error::new(kind, "the idle check failed"));
+        }
+        self.inner.is_idle()
+    }
+}
+
+/// What a [`Scripted`] dial does on dial number `n` (from 0).
+type Script = dyn Fn(usize) -> Act + Send + Sync;
+
+/// A `Dial` in front of a [`Server`] that records every dial with its
+/// deadline and, by a script over the dial's number, hands out a
+/// connection whose peer already sent input, closed or reset before
+/// `dial` returns, so the client's idle check sees it with no race. Such
+/// a connection reaches no handler, so it adds nothing to
+/// `server.seen()` or `server.dials()`.
+pub struct Scripted {
+    server: Server,
+    script: Box<Script>,
+    dials: Mutex<Vec<Instant>>,
+    peers: Mutex<Vec<UnixStream>>,
+}
+
+impl Scripted {
+    pub fn new(server: &Server, script: impl Fn(usize) -> Act + Send + Sync + 'static) -> Scripted {
+        Scripted {
+            server: server.clone(),
+            script: Box::new(script),
+            dials: Mutex::default(),
+            peers: Mutex::default(),
+        }
+    }
+
+    /// How many dials were made.
+    pub fn dials(&self) -> usize {
+        self.dials.lock().expect("dials").len()
+    }
+
+    /// The deadline each dial was given, in order.
+    pub fn deadlines(&self) -> Vec<Instant> {
+        self.dials.lock().expect("dials").clone()
+    }
+
+    fn early(&self, bytes: Option<&[u8]>) -> io::Result<Box<dyn Stream>> {
+        let (client, mut server) = UnixStream::pair()?;
+        match bytes {
+            None => drop(server),
+            Some(bytes) => {
+                server.write_all(bytes)?;
+                self.peers.lock().expect("peers").push(server);
+            }
+        }
+        Ok(Box::new(client))
+    }
+}
+
+impl Dial for Scripted {
+    fn dial(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        let n = {
+            let mut dials = self.dials.lock().expect("dials");
+            dials.push(deadline);
+            dials.len() - 1
+        };
+        match (self.script)(n) {
+            Act::Pass => self.server.dial(host, port, deadline),
+            Act::Byte => self.early(Some(b"H")),
+            Act::Eof => self.early(None),
+            Act::Early(bytes) => self.early(Some(&bytes)),
+            Act::LateByte(sleep) => {
+                thread::sleep(sleep);
+                self.early(Some(b"H"))
+            }
+            Act::Fail(error) => Err(error()),
+            Act::Reset => {
+                let (mut client, server) = UnixStream::pair()?;
+                client.write_all(b"x")?;
+                drop(server);
+                Ok(Box::new(client))
+            }
+            Act::IdleError(kind) => Ok(Box::new(Wrapped {
+                inner: self.server.dial(host, port, deadline)?,
+                wrap: Wrap::Idle(kind),
+            })),
+            Act::ResetAfterWrite => Ok(Box::new(Wrapped {
+                inner: self.server.dial(host, port, deadline)?,
+                wrap: Wrap::ResetReads,
+            })),
+        }
+    }
+}
+
+/// [`run_with`] over `dial` instead of the server itself.
+pub fn run_via(
+    dial: &dyn Dial,
+    dir: &std::path::Path,
+    initial: &InitialRoot,
+    start_secs: u64,
+    timeouts: boneli_tuf::Timeouts,
+) -> Result<boneli_tuf::Outcome, boneli_tuf::RefreshError> {
+    let repository = repository();
+    boneli_tuf::refresh_trusted_root(&boneli_tuf::Refresh {
+        repository: &repository,
+        initial_root: initial,
+        dir,
+        dial,
+        timeouts,
+        start_secs,
+    })
 }

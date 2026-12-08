@@ -1,14 +1,14 @@
 # ADR-066: A reset before the request, and one repeat in every client
 
-- Status: proposed
+- Status: accepted (2026-12-08, with part 2 of #224)
 - Date: 2026-12-08
 
 Amends ADR-061 (D1 condition 3 and D2): a connection reset that
 `boneli-http`'s idle check meets before a request is written becomes
 repeatable in `boneli-oci`, under the same rule as the early input.
 Amends ADR-014 (the forge module's rule that nothing retries) and ADR-033
-item 7 (one `GET` per file) once part 2 lands: the forge and TUF clients
-make the same one repeat (D3).
+item 7 (one `GET` per file): the forge and TUF clients make the same one
+repeat (D3), worded in D6.
 
 ## Context
 
@@ -119,16 +119,23 @@ marker is what will tell it next time.
 A reset during the write or the response read is not marked and is not
 repeated: the server may have seen the request.
 
-### D3. The forge and TUF clients (part 2 of #224)
+### D3. The forge and TUF clients
 
 Each client keeps its own loop, with `boneli-oci`'s names
 (`MAX_ATTEMPTS = 2`, `retry_allowed`, the note) and the same condition:
 `may_repeat_on_new_connection`, the first attempt, before the request's
 deadline. The second attempt is a new dial under the same deadline with
-the same head and body bytes, built once before the first.
+the same head and body bytes, built once before the first. As in
+`boneli-oci`, the note goes on every error of the second attempt that
+ends without a response (its dial, its `Connection::new`, its
+`request`); once a response is there, a status, a head check or a body
+that is too long while it is read fails with the text a first attempt
+would give.
 
 - **Forge:** every method of its closed set (`GET`, `POST`; ADR-014 D7)
-  and every body, which is a `&[u8]` and sent again whole. The refusal
+  and every body, which is a `&[u8]` and sent again whole. So the forge's
+  `retry_allowed` has no method or body condition, unlike `boneli-oci`'s,
+  which admits only a `GET` without a body (ADR-061 D1). The refusal
   comes before any byte is written, so a repeated `POST` is the first
   send of a request GitHub never received, not a duplicate. A *second
   attempt* (transport, inside `send`, only for a request never written)
@@ -164,7 +171,7 @@ the same head and body bytes, built once before the first.
   document fetch, 13 per blob fetch through the longest redirect chain,
   derived in ADR-061 D4) times two attempts. A second cause adds no
   attempt: both causes share `MAX_ATTEMPTS`.
-- **Forge (part 2):** a call makes at most 4 sends (a token exchange when
+- **Forge:** a call makes at most 4 sends (a token exchange when
   the cache is not fresh, the request, and after a 401 one more exchange
   and the request again), so at most 8 dials. `open_pull_request` makes
   at most 3 calls (the repository read when no base is configured, the
@@ -173,7 +180,7 @@ the same head and body bytes, built once before the first.
   so rate limits are unaffected; the time stays at most 30 s per send
   (the forge's request deadline, which both attempts share), so at most
   360 s of REST time per `open_pull_request`, as today.
-- **TUF (part 2):** at most 37 requests per run (33 root probes, as
+- **TUF:** at most 37 requests per run (33 root probes, as
   `MAX_ROOT_ROTATIONS` is 32 and one more ends the chain, then timestamp,
   snapshot, targets and the target), so at most 74 dials. An honest run
   makes 5 requests and at most 10 dials. The worst-case time is unchanged
@@ -194,11 +201,43 @@ TLS failure repeatable: that reaches the check as `InvalidData`. And it
 cannot forge the marker: the type is private to `boneli-http`, so no
 stream or caller outside it can build one, whatever text its error has.
 
+Bytes a host sends before the request, a whole forged response included
+(a `201` with another pull-request number, a `200` with an older signed
+timestamp), are never parsed: the idle check sees that input, no
+response is read from that connection, and it is dropped.
+
+### D6. The amendments, as worded
+
+Accepted ADRs keep their text (ADR README); these are the rules as they
+now read, stated here once.
+
+- **ADR-014, the REST client** (its module rule, "nothing here retries or
+  follows a redirect"): a *second attempt* is made at the transport level
+  inside `Http::send`, only for a request `boneli-http` refused before
+  writing it (`may_repeat_on_new_connection`), on a new connection under
+  the same 30 s deadline with the same head and body bytes, `POST`
+  included, at most once per send. A *retry* repeats a request GitHub
+  answered; the adapter makes only the two of D5 and D9 (the `401`
+  refresh and the ambiguous-creation lookup), follows no redirect and
+  retries no rate limit or 5xx (#33). D9's failure mapping applies to
+  whatever `send` returns after its attempts.
+- **ADR-033, item 7** ("one `GET` per file"): one `GET` *seen* per file,
+  on at most two connections: a fetch dials a second time only when
+  `boneli-http` refused the first `GET` before writing it, inside the
+  fetch's one deadline, and the second connection gets the same `GET`.
+  Every other rule of item 7 (statuses, coding, caps, the one host) holds
+  for the one response that is read.
+
 ## Consequences
 
 - A new connection reset before the request no longer fails a pull on its
   own in `boneli-oci`; two in a row on one request still do, with the
   reset's text and the second-attempt note naming the first cause.
+- One refused connection no longer loses a run's pull request or comment
+  at its very end, or a trust-root refresh; a host that refuses every new
+  connection doubles the dials of the forge (at most 24 per
+  `open_pull_request`) and of TUF (at most 74 per refresh), within the
+  same deadlines (D4).
 - Every I/O error of the idle check now says so in its text, in all four
   callers of `Connection::request` (`boneli-oci`, the forge, TUF, and
   `boneli-https`'s revocation fetches, which do not repeat anything).
@@ -214,7 +253,7 @@ stream or caller outside it can build one, whatever text its error has.
   `boneli-http`: the idle check runs before any write. If a later change
   writes first, a repeated `POST` becomes a real duplicate. The
   `boneli-http` tests assert that nothing was written on both refusals.
-- The loop exists in three copies (part 2). They share names and test
+- The loop exists in three copies. They share names and test
   sets, and this ADR states the rule once.
 
 ## Alternatives considered
@@ -278,6 +317,55 @@ stream or caller outside it can build one, whatever text its error has.
   `reset_then_early_input_fails_after_two_dials` (both orders, the note
   names the first cause) and `a_failed_second_attempt_names_the_first`,
   extended to a reset.
+- `crates/boneli-forge-github/src/api.rs` and
+  `crates/boneli-tuf/src/fetch.rs`: `retry_rule`, a table of ten errors
+  (early input, a marked reset, `Timeout`, `UnexpectedEof`, a status,
+  another `Malformed`, `InvalidInput`, `BodyTooLarge`, a plain reset, a
+  marked TLS failure) by attempts 1 to 3 by `now` 1 ns before, at and
+  1 ns after the deadline: only the first two, on attempt 1, before the
+  deadline.
+- `crates/boneli-forge-github/tests/attempts.rs`:
+  `early_input_on_a_new_connection_is_sent_once_more` (input and the end
+  of the stream on each send of a pull request, the token exchange
+  first, and of a comment: the control's result and requests byte for
+  byte, `Authorization` and body included, each `POST` once, one more
+  dial with the same deadline, no extra exchange),
+  `reset_before_the_request_is_sent_once_more`,
+  `early_response_is_never_the_answer` (a forged `201` before the
+  create), `early_input_twice_fails_after_two_dials` (on the exchange,
+  the repository read and the create, where the D9 lookup still runs
+  once), `a_failed_second_attempt_names_the_first`,
+  `second_attempt_past_the_deadline_dials_nothing`,
+  `only_unsent_requests_are_sent_once_more` (failed dials, a TLS failure
+  of the idle check, a reset after the create was written, statuses, a
+  `401`, broken responses and a stall: no extra dial, each `POST` once;
+  a response on a second attempt fails letter for letter as on a first),
+  `early_input_on_every_request_doubles_the_dials` (3 requests in 6
+  dials, and 5 in 10 with a `401`), `no_input_no_extra_dial` and
+  `concurrent_callers_share_a_repeated_exchange`;
+  `crates/boneli-forge-github/tests/api.rs`:
+  `failure_details_never_carry_secrets`, extended to early input twice
+  on every send.
+- `crates/boneli-tuf/tests/refresh.rs`:
+  `early_input_on_each_fetch_is_sent_once_more` (each of the 5 fetches,
+  the root probe that ends in `404` first and the target last: the
+  control's outcome, file and requests, 6 dials, the same deadline for
+  both dials of the fetch), `reset_before_the_request_is_sent_once_more`,
+  `early_response_is_never_the_answer` (a `200` with an older signed
+  timestamp before the request), `early_input_twice_fails_after_two_dials`,
+  `a_failed_second_attempt_names_the_first`,
+  `second_attempt_past_the_deadline_dials_nothing`,
+  `only_unsent_requests_are_sent_once_more` (statuses, codings, lengths,
+  caps, a trickle and transport failures keep their step and detail
+  letter for letter and add no dial) and
+  `early_input_on_every_request_doubles_the_dials` (5 requests in 10
+  dials, an unchanged run 4 in 8).
+- Hand-applied mutants (the PR of part 2 lists each with the tests that
+  fail): the deadline check dropped or made inclusive, `attempt <=
+  MAX_ATTEMPTS`, `||` made `&&` and the marker taken on any kind in
+  `boneli-http`, any `Io` repeated, the note dropped or added to errors
+  after the response, the forge's `POST` excluded, and the repeat moved
+  above `send` with a fresh token exchange.
 
 ## Accept when
 

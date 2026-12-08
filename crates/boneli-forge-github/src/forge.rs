@@ -118,7 +118,10 @@ impl GitHubForge {
     }
 
     /// A request with an installation token; a `401` drops the token and
-    /// the request is sent once more with a new one (ADR-014, D5).
+    /// the request is sent once more with a new one (ADR-014, D5). Each
+    /// send, the token exchanges included, may make its own second
+    /// attempt for a request GitHub never received (ADR-066, D3); a `401`
+    /// is an answer and never makes one.
     fn call(&self, endpoint: &Endpoint, body: Option<&[u8]>) -> Result<Reply, Failure> {
         let http = self.tokens.http();
         let repository = self.tokens.repository();
@@ -228,7 +231,10 @@ impl GitHubForge {
     /// Creates the pull request. An ambiguous answer (a 5xx, a network
     /// error or deadline, a 2xx that is not a usable 201) gets one lookup
     /// by the head branch, which is unique per call: exactly one pull
-    /// request found is success (ADR-014, D9).
+    /// request found is success (ADR-014, D9). A create that `boneli-http`
+    /// refused before writing it was already sent once more inside the
+    /// send (ADR-066, D3), so GitHub received it at most once; the lookup
+    /// applies, unchanged, to whatever the send returned.
     fn create(
         &self,
         title: &str,
