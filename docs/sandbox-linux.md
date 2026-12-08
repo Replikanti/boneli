@@ -289,11 +289,12 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   bytes the walk counts (file data, link targets and paths), and the
   layer disk budget, `layer_disk_budget` (default
   `DEFAULT_LAYER_DISK_BUDGET`, 12 GiB = 12,884,901,888 bytes), bounds the
-  disk one layer takes as the seal charges it (ADR-063): every node 4,096
+  disk one layer takes as the seal charges it (ADR-064): every node 4,096
   bytes before it is created, and its blocks (`st_blocks` × 512) with
-  1/250 of them on top once it is complete. A seal past the budget fails
-  closed and leaves no layer; `LinuxSandbox::layer_charge` reports a live
-  layer's charge. The budget is per layer: the layers kept at once take
+  1/32 of them on top once it is complete (twice the widest btrfs
+  checksum, sha256 or blake2, as DUP metadata stores it). A seal past
+  the budget fails closed and leaves no layer;
+  `LinuxSandbox::layer_charge` reports a live layer's charge. The budget is per layer: the layers kept at once take
   up to their number times it, plus one node's blocks per seal in
   progress. On a file system with 64 KiB blocks a small file is charged
   16 times what 4 KiB blocks give (Cal.diy's tree alone about 19.6 GB,

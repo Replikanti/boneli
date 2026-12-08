@@ -366,10 +366,12 @@ jobs:
             # the host-setup block. Yama's scope measured 1 on both legs
             # (ADR-060), so yama-ptrace-scope passes.
             expect-refused: supplementary-groups
-            # The disk fixtures of ADR-063 (BONELI_SANDBOX_LINUX_DISK_EXPECT):
+            # The disk fixtures of ADR-064 (BONELI_SANDBOX_LINUX_DISK_EXPECT):
             # the file systems ADR-057 measured, xfs with parent pointers
-            # on and off.
-            disk-fixtures: ext4,xfs-parent,xfs,btrfs
+            # on and off; btrfs also with the widest data checksum
+            # (sha256), and with it under compress-force, which splits a
+            # file into many extents.
+            disk-fixtures: ext4,xfs-parent,xfs,btrfs,btrfs-sha256,btrfs-force
             # The target the shim is built for natively (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
           - arch: arm64
@@ -380,7 +382,7 @@ jobs:
             # No xfs-parent: xfsprogs 6.6 of Ubuntu 24.04 predates parent
             # pointers (`-n parent=1`, xfsprogs 6.10); the x86_64 leg
             # measures them.
-            disk-fixtures: ext4,xfs,btrfs
+            disk-fixtures: ext4,xfs,btrfs,btrfs-sha256,btrfs-force
             musl: aarch64-unknown-linux-musl
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -499,12 +501,14 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored host::
-      # The disk fixtures of ADR-063, made as root on this throwaway
+      # The disk fixtures of ADR-064, made as root on this throwaway
       # runner as the floor guest makes its stacked ones: a 2 GiB sparse
       # image per fixture, loop-mounted at /mnt/boneli-disk/<name>, with a
       # runner-owned 0700 directory `runner` for adapter roots, listed in
       # /mnt/boneli-disk/fixtures (name, mount, kind, btrfs fsid). ext4
-      # without fast commits, or ADR-049's preflight refuses the root. A
+      # without fast commits, or ADR-049's preflight refuses the root.
+      # btrfs-sha256 has 32-byte data checksums, the widest `--csum`;
+      # btrfs-force has them too and is mounted compress-force=zstd. A
       # listed fixture that cannot be made fails the step.
       - name: Disk fixtures
         env:
@@ -536,6 +540,7 @@ jobs:
             unset IFS
             img="$RUNNER_TEMP/disk-$name.img"
             truncate -s 2G "$img"
+            opts=loop
             case $name in
               ext4) kind=ext4; sudo mkfs.ext4 -q -O ^fast_commit "$img" ;;
               xfs-parent) kind=xfs; sudo mkfs.xfs -q -n parent=1 "$img" ;;
@@ -543,16 +548,19 @@ jobs:
               # for them.
               xfs) kind=xfs; sudo mkfs.xfs -q -n parent=0 "$img" 2>/dev/null || sudo mkfs.xfs -q "$img" ;;
               btrfs) kind=btrfs; sudo mkfs.btrfs -q "$img" ;;
+              btrfs-sha256) kind=btrfs; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
+              btrfs-force) kind=btrfs; opts=loop,compress-force=zstd; sudo mkfs.btrfs -q --csum sha256 "$img" ;;
               *) echo "unknown disk fixture $name"; exit 1 ;;
             esac
             mnt="$base/$name"
             sudo mkdir -p "$mnt"
-            sudo mount -o loop "$img" "$mnt"
+            sudo mount -o "$opts" "$img" "$mnt"
             sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$mnt/runner"
             fsid=-
             if [ "$kind" = btrfs ]; then
               fsid=$(sudo blkid -s UUID -o value "$(findmnt -no SOURCE "$mnt")")
               test -r "/sys/fs/btrfs/$fsid/allocation/data/disk_used"
+              echo "$name: checksum $(cat "/sys/fs/btrfs/$fsid/checksum")"
             fi
             if [ "$kind" = xfs ]; then
               xfs_info "$mnt" | grep -o 'parent=[01]' || true
@@ -567,7 +575,7 @@ jobs:
       # The Sandbox adapter's host tests (#8, ADR-042): pods on the real
       # runtime, the contract suite, the fail-closed outcomes, and the
       # host preflight's verdict on this runner (D9); the disk budget on
-      # the fixtures above (ADR-063).
+      # the fixtures above (ADR-064).
       - name: boneli-sandbox-linux host tests
         env:
           BONELI_SANDBOX_LINUX_EXPECT_REFUSED: ${{ matrix.expect-refused }}

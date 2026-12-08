@@ -385,7 +385,7 @@ impl Host {
     }
 
     /// An adapter whose sealed layers have the disk budget `budget`
-    /// (ADR-063), with its root at `root`, a path that does not exist yet,
+    /// (ADR-064), with its root at `root`, a path that does not exist yet,
     /// or in the scratch directory.
     fn with_disk(tag: &str, root: Option<PathBuf>, budget: u64) -> Host {
         Host::build_at(

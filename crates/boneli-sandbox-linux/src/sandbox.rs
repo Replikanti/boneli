@@ -55,7 +55,7 @@ pub struct LinuxSandbox {
     /// The shim bound into every container, checked by `new` (ADR-050).
     shim: Option<PathBuf>,
     /// The most disk one sealed layer may take, as the seal charges it
-    /// (ADR-063).
+    /// (ADR-064).
     layer_disk_budget: u64,
     /// Where the preflight reads the host.
     pub(crate) sources: Sources,
@@ -181,7 +181,7 @@ impl LinuxSandbox {
     }
 
     /// The disk charge of the live layer `layer` as its seal counted it
-    /// (ADR-063, D4); `None` once it is released, and for a handle this
+    /// (ADR-064, D4); `None` once it is released, and for a handle this
     /// adapter never issued.
     pub fn layer_charge(&self, layer: &LayerRef) -> Option<u64> {
         self.layers.charge(layer)

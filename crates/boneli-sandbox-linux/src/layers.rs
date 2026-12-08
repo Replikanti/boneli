@@ -23,7 +23,7 @@ pub(crate) struct Dependency {
 struct Layer {
     dir: PathBuf,
     paths: Vec<RelativePath>,
-    /// Its disk charge as its seal counted it (ADR-063).
+    /// Its disk charge as its seal counted it (ADR-064).
     charge: u64,
     /// The live pods that mount it.
     mounts: usize,

@@ -1748,7 +1748,7 @@ fn export_skips_dependency_mounts() {
 /// What the seal charges for the tree under `target`, recomputed from
 /// `lstat` of every node in it, the target itself included: the fixed
 /// [`NODE_METADATA_CHARGE`] and the node's blocks with their checksum
-/// share (ADR-063, D1). Independent of the file system: no block count is
+/// share (ADR-064, D1). Independent of the file system: no block count is
 /// written down.
 fn recomputed(target: &Path) -> u64 {
     let mut total = 0u64;
@@ -1765,30 +1765,30 @@ fn recomputed(target: &Path) -> u64 {
     total
 }
 
-/// ADR-063: the budget's default and the two constants of the charge.
+/// ADR-064: the budget's default and the two constants of the charge.
 #[test]
 fn default_layer_disk_budget() {
     assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12_884_901_888);
     assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12 << 30);
     assert_eq!(NODE_METADATA_CHARGE, 4_096);
-    assert_eq!(DATA_CHECKSUM_DIVISOR, 250);
+    assert_eq!(DATA_CHECKSUM_DIVISOR, 32);
 }
 
-/// ADR-063 D1: the charge of one node, by the worked values.
+/// ADR-064 D1: the charge of one node, by the worked values.
 #[test]
 fn disk_charge_arithmetic() {
     let node = |bytes: u64| NODE_METADATA_CHARGE + data_charge(bytes).expect("no overflow");
     assert_eq!(node(0), 4_096, "an empty file or a btrfs directory");
-    assert_eq!(node(4_096), 8_209, "a 1-byte file on 4 KiB blocks");
-    assert_eq!(node(8_192), 12_321, "a 4,097-byte file on 4 KiB blocks");
-    assert_eq!(data_charge(250), Some(251));
-    assert_eq!(data_charge(251), Some(253));
+    assert_eq!(node(4_096), 8_320, "a 1-byte file on 4 KiB blocks");
+    assert_eq!(node(8_192), 12_544, "a 4,097-byte file on 4 KiB blocks");
+    assert_eq!(data_charge(32), Some(33));
+    assert_eq!(data_charge(33), Some(35));
     assert_eq!(data_charge(1), Some(2));
     // The meter: a node and its 8 blocks of 512 bytes.
     let mut meter = DiskMeter::new(u64::MAX);
     meter.node().expect("a node");
     meter.blocks(8).expect("its blocks");
-    assert_eq!(meter.charged(), 8_209);
+    assert_eq!(meter.charged(), 8_320);
 }
 
 /// Sums near 2^64 are refused as over the budget, never wrapped.

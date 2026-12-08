@@ -122,7 +122,7 @@ pub const MAX_SEAL_NODES: usize = 1_000_000;
 pub const SEAL_METADATA_BUDGET: u64 = MAX_SEAL_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
 
 /// What the seal charges every node it creates beyond the blocks the file
-/// system reports for it (ADR-063, D1): one 4 KiB block. It covers what
+/// system reports for it (ADR-064, D1): one 4 KiB block. It covers what
 /// `st_blocks` does not show, the inode and, on btrfs, the metadata items
 /// of a node. Derived from ADR-057's samples of 255-byte names: btrfs's
 /// largest such share is 3,440 bytes raw (1,720 logical, twice in DUP
@@ -133,20 +133,22 @@ pub const SEAL_METADATA_BUDGET: u64 = MAX_SEAL_NODES as u64 * (ENTRY_BYTES + LON
 pub const NODE_METADATA_CHARGE: u64 = 4_096;
 
 /// The seal charges one byte per this many bytes of a node's blocks on
-/// top of them (ADR-063, D1), for btrfs's data checksums, whose items grow
-/// with a file and so cannot come out of [`NODE_METADATA_CHARGE`]. crc32c
-/// stores 4 bytes per 4,096-byte block, 0.098 % logical and 0.195 % raw
-/// with DUP metadata; 1/250 = 0.4 % is ADR-057's raw `k`, twice that.
-pub const DATA_CHECKSUM_DIVISOR: u64 = 250;
+/// top of them (ADR-064, D1), for btrfs's data checksums, whose items grow
+/// with a file and so cannot come out of [`NODE_METADATA_CHARGE`]. The
+/// widest checksum `mkfs.btrfs --csum` offers, sha256 or blake2, stores 32
+/// bytes per 4,096-byte block, 64 raw with DUP metadata, 1/64; 1/32 is
+/// twice that, the rest for the items of a file's extents. So no checksum
+/// choice under-charges (crc32c's 4 bytes would be 1/512).
+pub const DATA_CHECKSUM_DIVISOR: u64 = 32;
 
 /// The charge of `bytes` bytes of a node's blocks: those bytes and
-/// 1/[`DATA_CHECKSUM_DIVISOR`] of them, rounded up (ADR-063, D1); `None`
+/// 1/[`DATA_CHECKSUM_DIVISOR`] of them, rounded up (ADR-064, D1); `None`
 /// past 2^64.
 pub fn data_charge(bytes: u64) -> Option<u64> {
     bytes.checked_add(bytes.div_ceil(DATA_CHECKSUM_DIVISOR))
 }
 
-/// A seal's disk charge against its budget (ADR-063): every node's fixed
+/// A seal's disk charge against its budget (ADR-064): every node's fixed
 /// [`NODE_METADATA_CHARGE`] and the [`data_charge`] of its blocks. The
 /// running total never passes the budget: a charge that would is refused,
 /// and so is one past 2^64.
@@ -293,7 +295,7 @@ pub enum Problem {
         max: usize,
     },
     /// The layer would take more disk than its budget, as the seal
-    /// charges it (ADR-063).
+    /// charges it (ADR-064).
     DiskBudget {
         /// The budget.
         max: u64,
@@ -592,7 +594,7 @@ pub(crate) fn export_measured(
 /// walk opens or lists and before every [`COPY_CHUNK`] of a file.
 ///
 /// Every node the copy creates, `target` included, is charged against
-/// `budget` (ADR-063): [`NODE_METADATA_CHARGE`] before it is created and
+/// `budget` (ADR-064): [`NODE_METADATA_CHARGE`] before it is created and
 /// the [`data_charge`] of its `st_blocks` once it is complete, a file or a
 /// symlink when it is written and closed, a directory when no later entry
 /// lies beneath it. A node whose fixed charge does not fit is not
@@ -817,7 +819,7 @@ pub(crate) fn copy_chunks(
 }
 
 /// The seal's sink: every entry written into `target` as it comes, each
-/// node charged against the seal's disk budget (ADR-063, D1).
+/// node charged against the seal's disk budget (ADR-064, D1).
 struct CopyInto<'s> {
     target: PathBuf,
     /// The previous entry's path, whose parents exist already.
@@ -947,7 +949,7 @@ impl Sink for CopyInto<'_> {
             .open(&at)
             .map_err(io)?;
         // No more data than the budget leaves room for: a sparse file
-        // reads as zeros of its full size (ADR-063, D3).
+        // reads as zeros of its full size (ADR-064, D3).
         let room = self.meter.room();
         let most = limit.min(room);
         let n = copy_chunks(&mut file, &mut out, most, self.stop)

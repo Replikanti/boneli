@@ -364,7 +364,7 @@ the code, not measured unless the line says so:
   sweep did not cover, and the layer keeps that disk until `release`. A
   hard bound would have to measure what the runner actually wrote, for
   example the allocated blocks of the written tree, and fail the seal
-  closed above a budget; this ADR does not do that. ADR-063 closes this
+  closed above a budget; this ADR does not do that. ADR-064 closes this
   limit: every seal charges the blocks it wrote and fails closed above
   the operator's per-layer budget, `layer_disk_budget`.
 - **Memory.** The seal's copier holds no file data (it writes each entry

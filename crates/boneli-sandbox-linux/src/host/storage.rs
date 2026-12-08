@@ -972,7 +972,7 @@ fn export_is_consistent_while_a_service_writes() {
     report(&format!("exports of the two contents: {seen:?}"));
 }
 
-/// ADR-063: a seal past the layer disk budget fails closed. With a budget
+/// ADR-064: a seal past the layer disk budget fails closed. With a budget
 /// of 64 KiB, the seal of a 64 KiB file is refused as over it, no layer
 /// directory is left, the pod is thawed and not failed, and a smaller seal
 /// of the same pod passes with its charge at most the budget, which
@@ -1015,7 +1015,7 @@ fn seal_over_disk_budget_leaves_no_layer() {
     assert_eq!(host.layer_dirs(), 0);
 }
 
-/// The directory of the disk fixtures of CI's `sandbox` legs (ADR-063):
+/// The directory of the disk fixtures of CI's `sandbox` legs (ADR-064):
 /// file systems loop-mounted as root on the throwaway runner, listed in
 /// its file `fixtures`. Unset or empty, `seal_disk_budget_on_real_file_systems`
 /// skips.
@@ -1105,7 +1105,9 @@ impl DiskFixture {
 /// ones have 1,000);
 /// `chains`, 200 chains of 14 directories with 248-byte names down to a
 /// 1-byte file; `short`, 2,000 files of 60 bytes with 5-byte names; `big`,
-/// one file of 64 MiB.
+/// one file of 64 MiB; `random`, one file of 64 MiB from `/dev/urandom`,
+/// which a compressing mount cannot shrink, so it is written as many
+/// extents there.
 const DISK_SAMPLE: &str = r#"
 my $s = shift;
 my $n = 2000;
@@ -1123,12 +1125,18 @@ elsif ($s eq "chains") {
 }
 elsif ($s eq "short") { put(sprintf("%s/%05d", $s, $_), 60) for 0 .. $n - 1; }
 elsif ($s eq "big") { open(my $f, ">", "big/f") or die "$!"; print $f "x" x (1 << 20) for 1 .. 64; close($f) or die "$!"; }
+elsif ($s eq "random") {
+    open(my $r, "<", "/dev/urandom") or die "$!";
+    open(my $f, ">", "random/f") or die "$!";
+    for (1 .. 64) { read($r, my $b, 1 << 20) == 1 << 20 or die "short read"; print $f $b; }
+    close($f) or die "$!";
+}
 else { die "no sample $s"; }
 "#;
 
 /// The samples of the sweep and their nodes, the sample's own directory
 /// included.
-const DISK_SAMPLES: [(&str, u64); 9] = [
+const DISK_SAMPLES: [(&str, u64); 10] = [
     ("f1", 2_001),
     ("f2048", 2_001),
     ("f4095", 2_001),
@@ -1138,9 +1146,10 @@ const DISK_SAMPLES: [(&str, u64); 9] = [
     ("chains", 3_001),
     ("short", 2_001),
     ("big", 2),
+    ("random", 2),
 ];
 
-/// A Prepare pod for the samples: about 130 MiB of tmpfs pages and 17,000
+/// A Prepare pod for the samples: about 195 MiB of tmpfs pages and 17,000
 /// inodes, with the dentries in its memory.
 fn disk_pod(host: &Host) -> SandboxId {
     let mut spec = prepare();
@@ -1152,6 +1161,25 @@ fn disk_pod(host: &Host) -> SandboxId {
 
 fn disk_sample(host: &Host, id: &SandboxId, sample: &str) {
     host.sh(id, &format!("perl - {sample} <<'EOF'\n{DISK_SAMPLE}\nEOF"));
+}
+
+/// The extents of the one file of the `big` and `random` samples in the
+/// layer directory `layer`, as `filefrag` counts them (FIEMAP), for the
+/// report; empty for the other samples, and a note where `filefrag` is
+/// not there.
+fn extents(layer: &Path, sample: &str) -> String {
+    if sample != "big" && sample != "random" {
+        return String::new();
+    }
+    let file = layer.join(sample).join("f");
+    match std::process::Command::new("filefrag").arg(&file).output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let found = text.rsplit(": ").next().unwrap_or("").trim().to_string();
+            format!(", {found}")
+        }
+        _ => String::from(", extents not counted (no filefrag)"),
+    }
 }
 
 /// The bytes of `st_blocks` of every node under `dir`, itself included.
@@ -1170,7 +1198,7 @@ fn block_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// ADR-063 on the file systems ADR-057 measured: ext4, xfs with parent
+/// ADR-064 on the file systems ADR-057 measured: ext4, xfs with parent
 /// pointers on and off, and btrfs, loop-mounted by CI's `sandbox` legs.
 ///
 /// (a) The sweep: every sample sealed as its own layer with the default
@@ -1234,8 +1262,9 @@ fn seal_disk_budget_on_real_file_systems() {
             report(&format!(
                 "seal_disk_budget_on_real_file_systems: {name}: {sample}: {nodes} nodes, \
                  charge {charge} B, used {used} B, st_blocks {blocks} B, used beyond st_blocks \
-                 {beyond} B a node, charge over used {:.3}",
-                charge as f64 / used.max(1) as f64
+                 {beyond} B a node, charge over used {:.3}{}",
+                charge as f64 / used.max(1) as f64,
+                extents(&host.root.join("layers").join(number), sample)
             ));
             assert!(
                 charge >= used,
