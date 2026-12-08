@@ -203,7 +203,37 @@ bytes before and after, after `sync -f` (`statfs` on ext4 and xfs; on
 btrfs the sum of `disk_used` of data, metadata and system, raw), and
 asserts the charge is at least the growth.
 
-The measured table follows from this PR's CI runs.
+Measured on CI run 47983346465 (x86_64: Linux 7.0.0-1018-aws, mke2fs
+1.47.2, xfsprogs 6.18.0, btrfs-progs 6.17.1; arm64: Linux 7.0.0-1020-azure,
+mke2fs 1.47.0, xfsprogs 6.6.0, btrfs-progs 6.6.3, no `parent=1`). Each
+cell is the charge over the used-bytes growth, then in brackets the
+growth beyond `st_blocks` per node; ext4 (but for `short`) and xfs gave
+the same figures on both legs, btrfs the x86_64 one first and arm64's
+second:
+
+| Sample | ext4 | xfs `parent=1` | xfs `parent=0` | btrfs |
+|---|---|---|---|---|
+| f1 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 2.785 / 2.724 (−1,145 / −1,080) |
+| f2048 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.090 / 1.102 (3,437 / 3,355) |
+| f4095 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.139 / 1.132 (3,109 / 3,158) |
+| f4097 | 1.482 (0) | 1.278 (507) | 1.402 (507) | 1.081 / 1.082 (3,208 / 3,191) |
+| l60 | 1.917 (0) | 1.735 (507) | 5.387 (507) | 3.057 / 3.002 (−1,407 / −1,358) |
+| l1000 | 1.917 (0) | 1.402 (507) | 1.735 (507) | 1.759 / 1.759 (572 / 572) |
+| chains | 1.998 (0) | 1.822 (523) | 1.822 (523) | 1.689 / 1.718 (2,314 / 2,270) |
+| short | 1.998 / 1.999 (0) | 1.776 (507) | 1.776 (507) | 6.962 / 7.265 (−2,913 / −2,962) |
+| big | 1.004 (0) | 1.004 (0) | 1.004 (0) | 1.002 / 1.002 (54,613) |
+
+Every charge covered its growth, so the rule of D1 stands. The tightest
+cells are on btrfs: small files whose data `st_blocks` counts once while
+the default metadata profile writes their items twice, up to 3,437 bytes
+a node beyond `st_blocks`, which the fixed 4,096 covers with 19 % to
+spare (a ratio of 1.090 over the whole sample); and the 64 MiB file,
+whose 163,840 bytes of checksums and extent items beyond `st_blocks` the
+checksum share (268,436 bytes) covers at a ratio of 1.002. Negative
+cells are btrfs inline files and symlinks, whose `st_blocks` exceeds
+what they take. The first run (47980667206) measured the same figures on
+ext4 and up to `l60` on both xfs fixtures, then failed on the 3,000-byte
+targets (above).
 
 Then AC 2 of #208: the 1-byte-file sample (2,001 nodes, 552,000 counted
 bytes, under every cap of ADR-057 D1) is sealed by an adapter whose
@@ -232,8 +262,16 @@ the layer directory, and `layer-1` unknown to a later `create`.
   cover, and D5 is where that was measured.
 - **ext4 inodes.** The charge is bytes; ext4's inodes are fixed at mkfs
   time, and a layer still takes a free inode per node, as ADR-057 notes.
-- **Cal.diy.** Its charge on both legs of `replica-acceptance` follows from this PR's runs.
+- **Cal.diy.** `replica-acceptance` run 47980667226 charged its one layer
+  5,399,900,817 bytes on x86_64 and 5,357,641,994 on arm64, 1.65 and
+  1.63 times its 3,278,224,334 counted bytes, 42 % of the default budget
+  and below every upper estimate of D2.
 - **Time.** One `lstat` per node more, about 1.3 million at the cap.
+  `seal_beyond_the_export_cap` (200,001 files) took 4,763 ms on x86_64
+  and 6,501 ms on arm64 here against 3,818 and 5,654 ms on main's run
+  47953359808, and Cal.diy's seal 24.8 s and 19.3 s against 25.2 s and
+  18.3 s on run 47965361491; each pair ran on different runner
+  instances, so these bound the cost rather than measure it.
 - **Security.** The meter is new code on the runner's side of the
   boundary. It uses `lstat` (no follow) inside the private 0700 layer
   directory, as `materialize`'s path-based writes do (ADR-010 D3), adds
@@ -250,7 +288,13 @@ the layer directory, and `layer-1` unknown to a later `create`.
   budget; `byte_cap_and_disk_room_precedence` the three orders of limit
   and room; `disk_charge_counts_every_node_once` the charge against a
   recomputation by `lstat` of every node; `disk_budget_holds_across_paths`
-  one budget over two paths. Host tests: `seal_over_disk_budget_leaves_no_layer`
+  one budget over two paths. Six hand-applied mutants (no check before a
+  node is created, a copy past the room, no directory charges, `>=` for
+  `>`, a fixed charge of 0, no checksum share) are all caught (the fixed
+  charge of 0 already by the tests' build: their budgets underflow); the
+  directory mutant survived the sum check alone on the dev host's btrfs
+  (a btrfs directory shows no blocks), so the test also compares the charged nodes by name,
+  each once. Host tests: `seal_over_disk_budget_leaves_no_layer`
   on the host's own file system, and D5's test on the fixtures.
 
 ## Alternatives considered
