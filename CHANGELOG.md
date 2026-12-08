@@ -2140,6 +2140,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
+  `/proc/self/mountinfo` and `/proc/1/mountinfo` as bytes. A host with a
+  mount point that is not UTF-8, anywhere, is no longer refused: before,
+  the fast commit check refused every adapter root as "cannot be told"
+  and the module autoload and binfmt checks refused the host as outside
+  its mount namespace. Only the lines of the devices the fast commit
+  check looks up must parse, and they still must, whatever their bytes.
+  An upper or lower directory on OrangeFS, which the kernel registers as
+  `pvfs2`, is refused as "cannot be told" like one on another network
+  file system; the list named `orangefs`, which no kernel registers.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and

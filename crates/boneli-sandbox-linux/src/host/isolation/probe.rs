@@ -377,20 +377,21 @@ fn loopback() -> bool {
 /// One line of `/proc/self/mountinfo`.
 pub(super) struct MountInfo {
     pub(super) point: Vec<u8>,
-    pub(super) fs_type: String,
+    pub(super) fs_type: Vec<u8>,
     pub(super) mount_rw: bool,
     pub(super) super_rw: bool,
 }
 
 impl MountInfo {
     fn pseudo(&self) -> bool {
-        suite::PSEUDO_FILE_SYSTEMS.contains(&self.fs_type.as_str())
+        suite::PSEUDO_FILE_SYSTEMS
+            .iter()
+            .any(|t| t.as_bytes() == self.fs_type)
     }
 }
 
-/// A mountinfo path, its `\ooo` escapes undone.
-fn unescape(field: &str) -> Vec<u8> {
-    let bytes = field.as_bytes();
+/// A mountinfo field, its `\ooo` escapes undone.
+fn unescape(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut k = 0;
     while k < bytes.len() {
@@ -411,23 +412,27 @@ fn unescape(field: &str) -> Vec<u8> {
     out
 }
 
-pub(super) fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+/// The mounts of a mountinfo text, read as bytes (ADR-063): a mount point
+/// is any byte string. The survey's witness, not a judge: a line it cannot
+/// read is left out.
+pub(super) fn parse_mountinfo(text: &[u8]) -> Vec<MountInfo> {
     let mut mounts = Vec::new();
-    for line in text.lines() {
-        let Some((before, after)) = line.split_once(" - ") else {
+    for line in text.split(|b| *b == b'\n') {
+        let Some(at) = line.windows(3).position(|w| w == b" - ") else {
             continue;
         };
-        let fields: Vec<&str> = before.split(' ').collect();
-        let tail: Vec<&str> = after.split(' ').collect();
+        let (before, after) = (&line[..at], &line[at + 3..]);
+        let fields: Vec<&[u8]> = before.split(|b| *b == b' ').collect();
+        let tail: Vec<&[u8]> = after.split(|b| *b == b' ').collect();
         let (Some(point), Some(options), Some(fs_type), Some(super_options)) =
             (fields.get(4), fields.get(5), tail.first(), tail.get(2))
         else {
             continue;
         };
-        let rw = |options: &str| options.split(',').any(|o| o == "rw");
+        let rw = |options: &[u8]| options.split(|b| *b == b',').any(|o| o == b"rw");
         mounts.push(MountInfo {
             point: unescape(point),
-            fs_type: fs_type.to_string(),
+            fs_type: fs_type.to_vec(),
             mount_rw: rw(options),
             super_rw: rw(super_options),
         });
@@ -436,7 +441,7 @@ pub(super) fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 }
 
 fn mountinfo() -> Vec<MountInfo> {
-    parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo"))
+    parse_mountinfo(&fs::read("/proc/self/mountinfo").expect("read mountinfo"))
 }
 
 /// Linux's `dev_t` as (major, minor), glibc's encoding.
@@ -609,7 +614,7 @@ fn survey(out: &mut Out, control: &[u8], fds: &[(u64, &'static str, (u64, u64))]
             "mount",
             &[
                 b(&m.point),
-                b(m.fs_type.as_bytes()),
+                b(&m.fs_type),
                 flag(m.mount_rw),
                 flag(m.super_rw),
                 n(dev),
@@ -734,7 +739,7 @@ fn survey(out: &mut Out, control: &[u8], fds: &[(u64, &'static str, (u64, u64))]
     // is read once.
     let proc_points: BTreeSet<&Vec<u8>> = mounts
         .iter()
-        .filter(|m| m.fs_type == "proc")
+        .filter(|m| m.fs_type == b"proc")
         .map(|m| &m.point)
         .collect();
     for point_bytes in proc_points {
@@ -1172,20 +1177,31 @@ mod tests {
 
     #[test]
     fn mountinfo_and_device_numbers() {
-        let text = "36 35 0:31 / /dev rw,nosuid - tmpfs tmpfs ro,size=64k\n\
-                    37 36 0:5 /null /dev/null ro,nosuid master:2 - devtmpfs devtmpfs rw\n\
-                    38 35 8:1 / /a\\040b ro - ext4 /dev/sda1 rw\n";
+        // A mount point and a FUSE subtype with raw bytes above 0x7f, as
+        // the kernel prints them (ADR-063).
+        let text = b"36 35 0:31 / /dev rw,nosuid - tmpfs tmpfs ro,size=64k\n\
+                     37 36 0:5 /null /dev/null ro,nosuid master:2 - devtmpfs devtmpfs rw\n\
+                     38 35 8:1 / /a\\040b ro - ext4 /dev/sda1 rw\n\
+                     39 35 0:90 / /m\xffnt rw - fuse.s\xff h:/ rw,user_id=1000\n";
         let mounts = parse_mountinfo(text);
-        let summary: Vec<(Vec<u8>, &str, bool, bool)> = mounts
+        let summary: Vec<(Vec<u8>, &[u8], bool, bool)> = mounts
             .iter()
-            .map(|m| (m.point.clone(), m.fs_type.as_str(), m.mount_rw, m.super_rw))
+            .map(|m| {
+                (
+                    m.point.clone(),
+                    m.fs_type.as_slice(),
+                    m.mount_rw,
+                    m.super_rw,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             [
-                (b"/dev".to_vec(), "tmpfs", true, false),
-                (b"/dev/null".to_vec(), "devtmpfs", false, true),
-                (b"/a b".to_vec(), "ext4", false, true),
+                (b"/dev".to_vec(), b"tmpfs".as_slice(), true, false),
+                (b"/dev/null".to_vec(), b"devtmpfs", false, true),
+                (b"/a b".to_vec(), b"ext4", false, true),
+                (b"/m\xffnt".to_vec(), b"fuse.s\xff", true, true),
             ]
         );
         // glibc's makedev of (1, 3), (136, 0) and (259, 70000).

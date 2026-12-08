@@ -5,7 +5,9 @@ use crate::preflight::{self, Sources};
 use crate::{HostGap, OpenError, Overridden};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
 /// The checks this host is expected to refuse without overrides, by id,
@@ -100,6 +102,14 @@ fn preflight_matches_this_host() {
     }
 }
 
+/// The lines of a mountinfo text as bytes (ADR-063), the empty one after
+/// the last `\n` left out.
+fn lines(mountinfo: &[u8]) -> impl Iterator<Item = &[u8]> {
+    mountinfo
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
 /// A procfs and sysfs for the preflight: this host's status and mountinfo,
 /// modules disabled, no binfmt_misc, Yama's scope at 1, and the file
 /// system of the tests' scratch directories as ext4 without fast commits on
@@ -133,7 +143,7 @@ impl FakeProc {
         fake
     }
 
-    fn write(&self, rel: &str, content: &str) {
+    fn write(&self, rel: &str, content: impl AsRef<[u8]>) {
         let path = self.0.path(rel);
         fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir -p");
         fs::write(&path, content).expect("write");
@@ -199,14 +209,19 @@ fn create_runs_the_preflight() {
     };
     assert_eq!(host_gaps(&host), 0);
 
-    let mountinfo = fs::read_to_string(fake.0.path("proc/self/mountinfo")).expect("read");
-    let without: String = mountinfo
-        .lines()
-        .map(|l| {
-            format!(
-                "{}\n",
-                l.replace(",nsdelegate", "").replace("nsdelegate,", "")
-            )
+    let mountinfo = fs::read(fake.0.path("proc/self/mountinfo")).expect("read");
+    let without: Vec<u8> = lines(&mountinfo)
+        .flat_map(|l| {
+            let mut line = match std::str::from_utf8(l) {
+                Ok(text) => text
+                    .replace(",nsdelegate", "")
+                    .replace("nsdelegate,", "")
+                    .into_bytes(),
+                // A mount point that is not UTF-8 (ADR-063): as it is.
+                Err(_) => l.to_vec(),
+            };
+            line.push(b'\n');
+            line
         })
         .collect();
     fake.write("proc/self/mountinfo", &without);
@@ -393,8 +408,9 @@ fn root_file_system_matches_this_host() {
     fs::create_dir(&root).expect("mkdir root");
     let sources = Sources::host();
     let (major, minor) = preflight::dev_numbers(fs::metadata(&root).expect("stat").dev());
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
-    let kind = preflight::mount_type(&mountinfo, major, minor);
+    let mountinfo = fs::read("/proc/self/mountinfo").expect("mountinfo");
+    let kind = preflight::mount_type(&mountinfo, major, minor)
+        .map(|k| k.map(|k| k.escape_ascii().to_string()));
     let device = fs::read_link(format!("/sys/dev/block/{major}:{minor}"))
         .ok()
         .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -433,6 +449,109 @@ fn root_file_system_matches_this_host() {
         expected_ids().contains(ROOT_ID),
         "{EXPECT_VAR}: {ROOT_ID}"
     );
+}
+
+/// The variable that tells a re-run of this binary that it runs inside
+/// `unshare -Urm`.
+const IN_USERNS: &str = "BONELI_SANDBOX_LINUX_TEST_IN_USERNS";
+
+/// The bytes of the mount point `root_check_ignores_a_non_utf8_mount_point`
+/// makes: two bytes above 0x7f, which the kernel prints raw, a `#`, also
+/// raw, and a blank, a backslash, a tab and a newline, which it escapes.
+const ODD_NAME: &[u8] = b"m\xff\x80 \\#\t\nz";
+
+/// ADR-063: a mount point that is not UTF-8 changes nothing in the root's
+/// check. In a user and mount namespace of its own, the test mounts a
+/// tmpfs at [`ODD_NAME`], reads the kernel's line for it back through the
+/// preflight's parser (the round trip from the kernel's printer), and
+/// requires the verdict on a fresh root to be the one before the mount.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn root_check_ignores_a_non_utf8_mount_point() {
+    if std::env::var_os(IN_USERNS).is_none() {
+        let run = std::process::Command::new("unshare")
+            .args(["-Urm", "--"])
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "host::preflight::root_check_ignores_a_non_utf8_mount_point",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(IN_USERNS, "1")
+            .output()
+            .expect("run unshare");
+        // Captured, so that the run's own summary line does not stand
+        // beside this binary's (the floor leg checks every one), and
+        // checked to have run the test.
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            run.status.success() && text.contains("1 passed"),
+            "the run in the namespace failed: {}\n{text}",
+            run.status
+        );
+        // The child's report lines, for the job log.
+        for line in text.lines().filter_map(|l| l.strip_prefix(REPORT)) {
+            report(line);
+        }
+        return;
+    }
+    let scratch = Scratch::new("non-utf8-mount");
+    let root = scratch.path("root");
+    fs::create_dir(&root).expect("mkdir root");
+    let verdict = |when: &str| {
+        let found = preflight::root_file_system(
+            &Sources::host(),
+            &root,
+            HostOverrides::default(),
+            preflight::FAST_COMMIT_PROBES,
+        );
+        report(&format!(
+            "root_check_ignores_a_non_utf8_mount_point: {when}: {found:?}"
+        ));
+        found
+    };
+    let before = verdict("before the mount");
+    let point = scratch.0.join(OsStr::from_bytes(ODD_NAME));
+    fs::create_dir(&point).expect("mkdir the mount point");
+    let status = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "none"])
+        .arg(&point)
+        .status()
+        .expect("run mount");
+    assert!(status.success(), "mount at {}", point.display());
+    let (major, minor) = preflight::dev_numbers(fs::metadata(&point).expect("stat").dev());
+    let mountinfo = fs::read("/proc/self/mountinfo").expect("mountinfo");
+    let printed: Vec<&[u8]> = lines(&mountinfo)
+        .filter(|l| l.split(|b| *b == b' ').nth(2) == Some(format!("{major}:{minor}").as_bytes()))
+        .collect();
+    let found = preflight::mount_lines(&mountinfo, major, minor);
+    let after = verdict("after the mount");
+    let unmounted = std::process::Command::new("umount").arg(&point).status();
+    let found = found.expect("the tmpfs line parses");
+    assert_eq!(found.len(), 1, "{printed:?}");
+    assert_eq!(
+        found[0].point.as_os_str().as_bytes(),
+        point.as_os_str().as_bytes(),
+        "the kernel printed {:?}",
+        printed
+            .iter()
+            .map(|l| l.escape_ascii().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(found[0].kind, b"tmpfs");
+    let id = |v: &Result<Option<Overridden>, HostGap>| match v {
+        Ok(None) => String::from("passed"),
+        Ok(Some(o)) => panic!("overridden without an override: {o}"),
+        Err(gap) => gap.id().to_string(),
+    };
+    assert_eq!(id(&after), id(&before), "{after:?} / {before:?}");
+    assert!(!format!("{after:?}").contains("UTF-8"), "{after:?}");
+    assert!(unmounted.is_ok_and(|s| s.success()), "umount");
 }
 
 /// The probe seam of the tests below, per test thread: `new` and `create`
@@ -488,26 +607,25 @@ impl FakeProc {
     fn ext4_at(&self, dir: &Path, counters: (u64, u64)) -> PathBuf {
         let (major, minor) = preflight::dev_numbers(fs::metadata(dir).expect("stat").dev());
         let dev = format!("{major}:{minor}");
-        let mountinfo = fs::read_to_string(self.0.path("proc/self/mountinfo")).expect("read");
+        let mountinfo = fs::read(self.0.path("proc/self/mountinfo")).expect("read");
         let mut named = false;
-        let mut text: String = mountinfo
-            .lines()
-            .map(|l| {
-                let fields: Vec<&str> = l.split(' ').collect();
-                let Some(sep) = fields.iter().position(|f| *f == "-") else {
-                    return format!("{l}\n");
-                };
-                if fields.get(2) != Some(&dev.as_str()) || sep + 1 >= fields.len() {
-                    return format!("{l}\n");
+        let mut text: Vec<u8> = Vec::new();
+        for l in lines(&mountinfo) {
+            let mut fields: Vec<&[u8]> = l.split(|b| *b == b' ').collect();
+            match fields.iter().position(|f| *f == b"-") {
+                Some(sep)
+                    if fields.get(2).copied() == Some(dev.as_bytes()) && sep + 1 < fields.len() =>
+                {
+                    named = true;
+                    fields[sep + 1] = b"ext4";
+                    text.extend(fields.join(&b' '));
                 }
-                named = true;
-                let mut fields = fields;
-                fields[sep + 1] = "ext4";
-                format!("{}\n", fields.join(" "))
-            })
-            .collect();
+                _ => text.extend_from_slice(l),
+            }
+            text.push(b'\n');
+        }
         if !named {
-            text.push_str(&format!("999 1 {dev} / /fake-ext4 rw - ext4 /dev/vdz rw\n"));
+            text.extend(format!("999 1 {dev} / /fake-ext4 rw - ext4 /dev/vdz rw\n").into_bytes());
         }
         self.write("proc/self/mountinfo", &text);
         let link = self.0.path(&format!("sys/dev/block/{dev}"));
@@ -518,7 +636,7 @@ impl FakeProc {
     }
 
     fn counters(&self, (commits, ineligible): (u64, u64)) -> PathBuf {
-        self.write("proc/fs/ext4/vdz/fc_info", &fc_info(commits, ineligible));
+        self.write("proc/fs/ext4/vdz/fc_info", fc_info(commits, ineligible));
         self.0.path("proc/fs/ext4/vdz/fc_info")
     }
 }

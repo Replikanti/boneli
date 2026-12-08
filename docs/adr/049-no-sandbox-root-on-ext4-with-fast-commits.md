@@ -457,7 +457,8 @@ floor guest has no FUSE tools.
     network file system, are refused as "cannot be told", also where the
     file system at the bottom has no fast commits (the override). Types
     that can mirror a directory but are not listed in D7 step 5 pass on
-    their own type.
+    their own type. OrangeFS registers as `pvfs2`, not the `orangefs` of
+    D7 step 5; ADR-063 lists it (#210).
   - Two file systems with one file system id (ext4 images cloned with one
     UUID) and one source inode number cannot be told apart by the ecryptfs
     proof.
