@@ -328,13 +328,18 @@ pub enum Error {
     /// process (ADR-050); nothing was sent.
     ForwardTarget(i32),
     /// The program of [`crate::init::Init::spawn`] could not be executed:
-    /// the errno of its `execve`. The child exited and was reaped.
+    /// the errno of its `execve`, or of putting its output on 1 and 2
+    /// (ADR-062). The child exited and was reaped.
     Exec {
         /// The `errno`.
         errno: i32,
     },
     /// A Unix socket path that cannot be addressed.
     SocketPath(&'static str),
+    /// The output of a [`crate::init::Program`] was handed to an earlier
+    /// [`crate::init::Init::spawn`]: a program with output starts once
+    /// (ADR-062). Nothing was started.
+    OutputSpent,
 }
 
 impl Error {
@@ -539,6 +544,10 @@ impl fmt::Display for Error {
                 write!(f, "the program could not be executed: {}", strerror(*errno))
             }
             Error::SocketPath(why) => write!(f, "the Unix socket path {why}"),
+            Error::OutputSpent => write!(
+                f,
+                "the program's output was handed to an earlier spawn; it starts once"
+            ),
         }
     }
 }
