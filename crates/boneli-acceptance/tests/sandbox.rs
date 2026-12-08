@@ -39,14 +39,14 @@
 
 mod agent;
 mod replica;
+mod support;
 
 use std::fs;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use boneli_app::contract;
@@ -54,25 +54,23 @@ use boneli_app::{
     Command, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, ExecResult,
     ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase,
     PodLimits, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, SnapshotId, SnapshotSource, TreePath, TreePathProblem, WorkspaceBytes,
+    ServiceRefusals, SnapshotId, SnapshotSource, TreePath, WorkspaceBytes,
 };
 use boneli_data_postgres::{DumpFormat, PostgresConfig, PostgresData, RegisteredDump};
 use boneli_domain::RunId;
-use boneli_https::{ConnectOptions, Roots, Sha256, TlsConfig};
-use boneli_oci::{
-    AgentExemption, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore, SignaturePolicy,
-    StoreConfig, TlsDial,
-};
+use boneli_https::Sha256;
+use boneli_oci::{AgentExemption, OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_sandbox_linux::{
     HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
 };
 use boneli_sys::Parent;
-use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, PathRule, Workspace};
+use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, Workspace};
+use support::{
+    NODE, OciRootfs, Scratch, TreeRule, dial, environment, name, parent, platform, print_refusals,
+};
 
-/// `library/node:22`, the index boneli-oci's acceptance pins (measured
-/// 2026-11-16, ADR-009).
-const NODE: &str = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb";
-/// `library/postgres:17`, likewise.
+/// `library/postgres:17`, the index boneli-oci's acceptance pins (measured
+/// 2026-11-16, ADR-009); `NODE` is in `support`.
 const POSTGRES: &str = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac";
 
 /// The image's `postgres` user, and the pod's (ADR-007 D1: one id).
@@ -85,120 +83,6 @@ const WALL_MS: u64 = 120_000;
 /// first start on a loaded runner take seconds (a hang bound, not a
 /// target).
 const READY: Duration = Duration::from_secs(120);
-
-/// The image store as the adapter's `Rootfs` seam: an adapter cannot
-/// depend on another adapter, so a composition root wires them (ADR-042,
-/// D4).
-struct OciRootfs(Arc<OciImageStore>);
-
-struct OciLease(boneli_oci::Lease);
-
-impl Rootfs for OciRootfs {
-    fn lease(&self, rootfs: &RootfsRef) -> Result<Box<dyn LeasedRootfs>, RootfsError> {
-        Ok(Box::new(OciLease(self.0.lease(rootfs)?)))
-    }
-}
-
-impl LeasedRootfs for OciLease {
-    fn layers(&self) -> &[PathBuf] {
-        self.0.layers()
-    }
-
-    fn pin_descriptors(&self) -> Result<Vec<OwnedFd>, RootfsError> {
-        Ok(self.0.pin_descriptors()?)
-    }
-}
-
-/// A directory next to the test binary, on the target directory's disk,
-/// of mode 0700, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let exe = std::env::current_exe().expect("current_exe");
-        let dir = exe
-            .parent()
-            .expect("the test binary's directory")
-            .canonicalize()
-            .expect("resolve it")
-            .join(format!("bacc-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).expect("create the scratch directory");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Scratch(dir)
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The delegated parent of the pods' cgroups, as the host tests of
-/// `boneli-sys` and `boneli-sandbox-linux` make it: only with
-/// `BONELI_SYS_TEST_CGROUP=self`, so a terminal's cgroup is never
-/// reorganized. The first caller vacates and delegates the run's own
-/// cgroup; every later one opens the same path, because a second vacate
-/// would move the test process into `leaf/leaf`.
-fn parent() -> Parent {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    let path = PATH.get_or_init(|| {
-        let mode = std::env::var("BONELI_SYS_TEST_CGROUP").unwrap_or_default();
-        assert_eq!(
-            mode, "self",
-            "this test needs BONELI_SYS_TEST_CGROUP=self in a delegated scope of its own \
-             (systemd-run --user --scope -p Delegate=yes, CLAUDE.md \"Host tests\")"
-        );
-        let text = fs::read_to_string("/proc/self/cgroup").expect("/proc/self/cgroup");
-        let own = text
-            .lines()
-            .find_map(|l| l.strip_prefix("0::"))
-            .expect("a cgroup v2 line");
-        let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
-        let parent = Parent::vacate_and_delegate(&own)
-            .unwrap_or_else(|e| panic!("delegate {}: {e}", own.display()));
-        parent.path().to_path_buf()
-    });
-    Parent::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
-}
-
-/// The registry dial of every store here.
-fn dial() -> Box<TlsDial> {
-    let tls = TlsConfig::new(Roots::mozilla()).expect("tls");
-    let options =
-        ConnectOptions::new(CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT).expect("options");
-    Box::new(TlsDial::new(tls, options))
-}
-
-fn platform() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "linux/amd64",
-        "aarch64" => "linux/arm64",
-        other => panic!("no first-stack platform for {other}"),
-    }
-}
-
-fn name(text: &str) -> ContainerName {
-    ContainerName::parse(text).expect("a valid name")
-}
-
-/// An image's `Env` as a command's environment.
-fn environment(store: &OciImageStore, rootfs: &RootfsRef) -> Vec<(String, String)> {
-    let config = store
-        .config(rootfs)
-        .unwrap_or_else(|e| panic!("config of {}: {e}", rootfs.as_str()));
-    config
-        .env
-        .iter()
-        .filter_map(|e| e.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
 
 fn command(container: &str, env: &[(String, String)], script: &str) -> Command {
     Command {
@@ -223,20 +107,6 @@ fn shown(out: &ExecResult) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
-}
-
-fn print_refusals(what: &str, refusals: &Refusals) {
-    println!(
-        "sandbox acceptance: refusals of {what}: {} kind(s), complete {}",
-        refusals.entries.len(),
-        refusals.complete
-    );
-    for r in &refusals.entries {
-        println!(
-            "sandbox acceptance:   {} {} {} -> {} x{} (pid {:?}, comm {:?})",
-            r.row, r.syscall, r.arguments, r.errno, r.count, r.pid, r.comm
-        );
-    }
 }
 
 /// `node:22` and `postgres:17` as one pod: PostgreSQL as a service with its
@@ -492,27 +362,6 @@ fn seed_sql() -> Vec<u8> {
     out.push_str(&format!("-- {}\n", "x".repeat(pad)));
     assert_eq!(out.len(), SEED_BYTES);
     out.into_bytes()
-}
-
-/// The tree path rule of the sandbox's workspace (ADR-018), for building
-/// a workspace that holds one file.
-struct TreeRule;
-
-impl PathRule for TreeRule {
-    type Path = TreePath;
-    type Problem = TreePathProblem;
-
-    fn check(path: &[u8]) -> Result<TreePath, TreePathProblem> {
-        TreePath::parse(path)
-    }
-
-    fn is_metadata(path: &[u8]) -> bool {
-        TreePath::parse(path).map_or(true, |p| p.is_repository_metadata())
-    }
-
-    fn bytes(path: &TreePath) -> &[u8] {
-        path.as_bytes()
-    }
 }
 
 /// A workspace that holds one file.

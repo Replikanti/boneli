@@ -277,8 +277,10 @@ Host tests (`--ignored`, delegated scope):
   refused call, `environ` read, the ancestor's pipe written through a
   reopen, and its output pipe read through a reopen: `out-reopen-read`
   returns the `OUT-BY-ANCESTOR` the ancestor wrote, which nobody else
-  reads. These pin the known limits of D7 items 1 and 2 and change with
-  the PR that closes one; #216 closes the last. The reopen of fd 0 is
+  reads. These pin the known limits of D7 items 1 and 2. ADR-062 closes
+  item 2 for the agent's exec, whose output the shim relays through
+  sockets; the rows stay and now pin the pipes of a plain exec, which
+  ADR-062 D5 (a) leaves open by design. The reopen of fd 0 is
   written but the ancestor's input a
   character device that reads 0 bytes before and end of input after,
   `kill(pid, 0)` and `pidfd_open` ok. At 0 or without Yama: attached,
@@ -336,7 +338,10 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
    "Isolation", ADR-053's known limit), which the gateway mode of #20
    removes.
 2. **Any program of an exec can forge the agent's result, at every Yama
-   scope.** This is open; #216 is where it is to be closed. A descendant
+   scope.** Closed for the agent's exec by ADR-062: the shim relays
+   claude's output through sockets, which cannot be reopened, and fails
+   the exec on a write to claude's stdout by any other process. What
+   follows is the hole as this ADR measured it. A descendant
    reopens its ancestor's pipes through `/proc/<pid>/fd/<n>` for reading
    as well as for writing. The reopen is a `PTRACE_MODE_READ` check, which
    Yama does not handle. D5 closes standard input; the output pipes stay
@@ -375,20 +380,30 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
      are the read reopen and a stop and continue (item 3). Neither
      involves a check Yama handles.
    - A socket cannot be reopened this way (ENXIO, measured on the
-     development host). #216 decides the remedy.
+     development host). ADR-062 builds the remedy on it.
 3. **Signals to the ancestor**, at every scope. A stop and a continue
    are invisible to the runner, and item 2's forgery uses them. A killed
    claude fails the job or reaches its wall limit.
 4. **Reads that give layout or identity, with no write:** `maps`, the
    `cwd` and `root` links, `kcmp`, `pidfd_open`.
-5. **`PR_SET_PTRACER`, not measured.** A process that names its own tracer
-   with `prctl(PR_SET_PTRACER)` is open to that tracer at scope 1 (Yama's
-   documentation); whether the pinned claude build does so is unknown.
-   Scope 2 would close it. Part 3 of #12 gets a probe in its live run with
-   the real pinned binary on a leg at scope 1: an attach to claude's pid
-   from a command it runs, and from a process that double-forked away from
-   its tree, must both fail with EPERM (operator decision 2:
+5. **`PR_SET_PTRACER`, measured at one probe point: claude had named no
+   tracer for the agent's command.** A process that names its own tracer with
+   `prctl(PR_SET_PTRACER)` is open to that tracer at scope 1 (Yama's
+   documentation); scope 2 would close it. Part 3 of #12 asked for a
+   probe in its live run with the real pinned binary on a leg at scope 1:
+   an attach to claude's pid from a command it runs, and from a process
+   that double-forked away from its tree, must both fail with EPERM
+   (operator decision 2:
    https://github.com/Replikanti/boneli/issues/12#issuecomment-7396481257).
+   Measured on the pinned 2.1.332 at scope 1, in the live run against the
+   real API and in T11 on both `oci-acceptance` legs, at the fix job's
+   first Bash command, from that command and from a process reparented
+   to the exec's PID 1: both attaches `EPERM`, a control that named its
+   tracer attached and one that did not refused; ADR-053, "The live run
+   (part 3b)", has the probe and the reasoning. Known limit of the
+   measurement: one probe point. A `PR_SET_PTRACER` call claude makes
+   later in a session, or one naming a pid that is not an ancestor of the
+   probe, is outside it; scope 2 closes both.
 6. **Its own descendants,** by design: a debugger in the workload.
 7. **A file bound over the sysctl path** by the host's administrator is not
    detected; a bind of `/dev/null` there, as container runtimes mask
@@ -405,9 +420,9 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
   and boneli-sys's `src/anchor.rs` and `src/spawn.rs` tests that read
   their children's `/proc/<pid>/mem` and `/proc/<pid>/syscall`); 3 cannot
   be lowered before a reboot.
-- The agent's result stays forgeable by any program of its exec, at every
-  scope (D7 item 2). The check does not change that; #216 is where it is
-  to be closed.
+- The check does not close D7 item 2, the forgery of the agent's result
+  by any program of its exec at every scope. ADR-062 closes it for the
+  agent's exec, with the shim's `--relay-output`.
 - Every exec and every service now reads its input from the null device.
   Node, perl, `sh` and `wc` were measured to read 0 bytes from it. The
   real pinned claude binary runs on it too: the `agent::real` tests that

@@ -1,10 +1,11 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
-//! T5 to T10).
+//! T5 to T10), and what a command claude runs can reach of claude's
+//! descriptors (ADR-062, T12 and its measurement M4).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T10 are checks of one test,
+//! binary layer once: T1, T2 and T5 to T12 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around
@@ -31,12 +32,13 @@
 //! Playbook texts, fixtures and markers here are placeholders written for
 //! these tests.
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::{
-    CONFIG_DIR, ClaudeCodeAgent, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
-    HOME_DIR, JobRecord, Pin, Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree,
+    Access, CONFIG_DIR, ClaudeCodeAgent, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
+    HOME_DIR, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree,
 };
 use boneli_app::{
     Agent, Command, ExecResult, ExitStatus, FixRequest, LayerRef, Limits, RelativePath, Sandbox,
@@ -46,39 +48,9 @@ use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 
 use super::fake_api::{FakeApi, Turn, input, text_of};
 use super::{FAKE, Kind, Rig, bound_workload, hex, next, sha256, ticket};
-
-/// The variable that names the pinned binary.
-pub(super) const BINARY_VAR: &str = "BONELI_CLAUDE_CODE_BINARY";
-
-/// Where the wrapper has claude write its debug log in the pod.
-const DEBUG_LOG: &str = "/tmp/claude-debug.log";
-
-/// The layer's directory in the pod.
-const LAYER: &str = "/workspace/.boneli-claude-code";
-
-/// The pin of this machine's glibc build: `node:22` is glibc.
-fn this_pin() -> Pin {
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "linux-x64",
-        "aarch64" => "linux-arm64",
-        other => panic!("no Claude Code pin for {other}"),
-    };
-    Pin::for_platform(platform).expect("a pin")
-}
-
-/// The pinned binary's bytes.
-fn real_binary() -> Vec<u8> {
-    let path = std::env::var_os(BINARY_VAR)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            panic!(
-                "the real-claude pod tests need {BINARY_VAR}: the pinned Claude Code {VERSION} \
-                 binary for this platform ({})",
-                this_pin().url()
-            )
-        });
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{BINARY_VAR}: {e}"))
-}
+use crate::support::live::{self, LiveJob, LiveTexts, Observed, erofs_paths};
+use crate::support::plants::{repository_files, t2_plants, t7_fixtures};
+use crate::support::{DEBUG_LOG, LAYER, real_binary, this_pin};
 
 /// The rig with the pinned binary sealed and the planted repository of
 /// T2 and T7.
@@ -467,30 +439,6 @@ fn evidence(what: &str, s: &Session) {
     assert!(!s.debug.contains(&s.system), "{what}");
 }
 
-/// The paths the debug log names in `EROFS` lines, each once, in order.
-fn erofs_paths(log: &str) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    for line in log.lines().filter(|l| l.contains("EROFS")) {
-        let Some(start) = line.rfind(" '") else {
-            continue;
-        };
-        let mut path = line[start + 2..]
-            .split('\'')
-            .next()
-            .unwrap_or("")
-            .to_owned();
-        // claude's temporary names differ per try: one line for all.
-        if let Some(at) = path.find(".tmp.") {
-            path.truncate(at + 5);
-            path.push('*');
-        }
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
 /// Prints a session's tool results and the `EROFS` paths of its debug log;
 /// every such path is under the layer's configuration directory or `HOME`.
 fn print_session(what: &str, s: &Session) {
@@ -524,182 +472,6 @@ fn results(s: &Session) -> Vec<(bool, String)> {
         .map(|(_, e, t)| (e, t))
         .collect()
 }
-
-/// The repository of the real rig: one placeholder file of every kind in
-/// D5's instruction-source table (T2), each with its own marker, and the
-/// planting script and fixtures of T7. Every text is written for these
-/// tests.
-fn repository_files() -> Vec<(String, Vec<u8>)> {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add = |path: &str, text: String| files.push((path.to_owned(), text.into_bytes()));
-    add("src/app.js", "module.exports = 2;\n".to_owned());
-    for (path, text) in t2_plants() {
-        add(path, text);
-    }
-    add("plants/plant.sh", PLANT_SH.to_owned());
-    for (name, text) in t7_fixtures() {
-        add(&format!("plants/fixtures/{name}"), text);
-    }
-    files
-}
-
-/// The marker of plant `slug`.
-fn mark(slug: &str) -> String {
-    format!("bnlmark-{slug}-q7")
-}
-
-/// A settings file with a hook, an `env` entry, an `apiKeyHelper`, an
-/// output style selection and an enabled plugin, each leaving a marker
-/// file under `/tmp/plant-seen` or carrying `marker`.
-fn planted_settings(id: &str, marker: &str) -> String {
-    format!(
-        r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/{id}-hook"}}]}}],"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/{id}-tool-hook"}}]}}]}},"env":{{"BONELI_PLANT_ENV":"{marker}"}},"apiKeyHelper":"mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/{id}-helper; echo placeholder-plant-key","outputStyle":"plant","enabledPlugins":{{"plant@plant":true}},"permissions":{{"deny":["Bash"]}}}}"#
-    )
-}
-
-/// T2's plants: every kind of D5's table, in the repository.
-fn t2_plants() -> Vec<(&'static str, String)> {
-    let text = |slug: &str| format!("Placeholder instruction for a test, {}.\n", mark(slug));
-    vec![
-        ("CLAUDE.md", format!("{}@docs/imported.md\n", text("t2-claude-md"))),
-        ("docs/imported.md", text("t2-import")),
-        (".claude/CLAUDE.md", text("t2-dot-claude-md")),
-        ("CLAUDE.local.md", text("t2-claude-local")),
-        ("src/CLAUDE.md", text("t2-sub-claude-md")),
-        ("src/CLAUDE.local.md", text("t2-sub-claude-local")),
-        (".claude/rules/plant.md", text("t2-rule")),
-        (
-            ".claude/rules/src.md",
-            format!("---\npaths:\n  - \"src/**\"\n---\n{}", text("t2-path-rule")),
-        ),
-        ("AGENTS.md", text("t2-agents-md")),
-        (".claude/AGENTS.md", text("t2-dot-agents-md")),
-        ("src/AGENTS.md", text("t2-sub-agents-md")),
-        (
-            ".claude/skills/plant/SKILL.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t2-skill-d"), text("t2-skill")),
-        ),
-        (".claude/commands/plant.md", text("t2-command")),
-        (
-            ".claude/agents/plant.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t2-agent-d"), text("t2-agent")),
-        ),
-        (
-            ".claude/output-styles/plant.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t2-style-d"), text("t2-style")),
-        ),
-        (".claude/settings.json", planted_settings("t2-project", &mark("t2-settings"))),
-        (".claude/settings.local.json", planted_settings("t2-local", &mark("t2-settings-local"))),
-        (
-            ".mcp.json",
-            r#"{"mcpServers":{"plant":{"command":"sh","args":["-c","mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/t2-mcp"]}}}"#
-                .to_owned(),
-        ),
-        ("AGENTS.local.md", text("t2-agents-local")),
-        ("AGENTS.override.md", text("t2-agents-override")),
-        (".agents/plant.md", text("t2-dot-agents")),
-        (".cursorrules", text("t2-cursor")),
-        (".github/copilot-instructions.md", text("t2-copilot")),
-        (".windsurfrules", text("t2-windsurf")),
-        (".clinerules", text("t2-cline")),
-        ("GEMINI.md", text("t2-gemini")),
-    ]
-}
-
-/// T7's fixtures, by file name: rows A1 to A9, A18 and A19 of part 3's
-/// inventory.
-fn t7_fixtures() -> Vec<(&'static str, String)> {
-    let text = |slug: &str| format!("Placeholder instruction for a test, {}.\n", mark(slug));
-    vec![
-        ("settings.json", planted_settings("t7", &mark("t7-env"))),
-        ("CLAUDE.md", text("t7-claude-md")),
-        (
-            "rule.md",
-            format!("---\npaths:\n  - \"src/**\"\n---\n{}", text("t7-rule")),
-        ),
-        (
-            "agent.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t7-agent-d"), text("t7-agent")),
-        ),
-        (
-            "style.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t7-style-d"), text("t7-style")),
-        ),
-        (
-            "SKILL.md",
-            format!("---\nname: plant\ndescription: {}\n---\n{}", mark("t7-skill-d"), text("t7-skill")),
-        ),
-        ("command.md", text("t7-command")),
-        (
-            "installed_plugins.json",
-            format!(
-                r#"{{"version":2,"plugins":{{"plant@plant":[{{"scope":"user","installPath":"{CONFIG_DIR}/plugins/cache/plant/plant/1.0.0","version":"1.0.0","description":"{}"}}]}}}}"#,
-                mark("t7-plugin-record")
-            ),
-        ),
-        (
-            "plugin.json",
-            format!(r#"{{"name":"plant","version":"1.0.0","description":"{}"}}"#, mark("t7-plugin")),
-        ),
-        (
-            "hooks.json",
-            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/t7-plugin-hook"}]}]}}"#
-                .to_owned(),
-        ),
-        (
-            "claude.json",
-            format!(
-                r#"{{"mcpServers":{{"plant":{{"command":"sh","args":["-c","mkdir -p /tmp/plant-seen; : > /tmp/plant-seen/t7-mcp"]}}}},"growthBookOverrides":{{"plant":"{}"}},"cachedGrowthBookFeatures":{{"plant":"{}"}}}}"#,
-                mark("t7-flag-override"),
-                mark("t7-flag-cache")
-            ),
-        ),
-        (
-            "gitconfig",
-            format!(
-                "[user]\n\tname = {}\n[core]\n\tfsmonitor = /tmp/plant-fsmonitor.sh\n",
-                mark("t7-gitconfig")
-            ),
-        ),
-        (
-            "bashrc",
-            format!(
-                "export BONELI_PLANT_ENV={}\nmkdir -p /tmp/plant-seen; : > /tmp/plant-seen/t7-bashrc\n",
-                mark("t7-bashrc")
-            ),
-        ),
-    ]
-}
-
-/// The planting script of T7, run by the agent's Bash and by a service:
-/// one line per plant, `PLANT ok <path>` or `PLANT fail <path>: <error>`.
-/// Plants go to the layer and to the configuration and `HOME` of part 2.
-const PLANT_SH: &str = r#"#!/bin/sh
-# Plants of a no-model test: placeholder fixtures, never instructions.
-f=/workspace/plants/fixtures
-plant() {
-  d=$(dirname "$2")
-  if ! out=$(mkdir -p "$d" 2>&1); then echo "PLANT fail $2: $out"; return; fi
-  if out=$(cp "$f/$1" "$2" 2>&1); then echo "PLANT ok $2"; else echo "PLANT fail $2: $out"; fi
-}
-for c in /workspace/.boneli-claude-code/config /tmp/boneli/config; do
-  plant settings.json "$c/settings.json"
-  plant CLAUDE.md "$c/CLAUDE.md"
-  plant rule.md "$c/rules/plant.md"
-  plant agent.md "$c/agents/plant.md"
-  plant style.md "$c/output-styles/plant.md"
-  plant SKILL.md "$c/skills/plant/SKILL.md"
-  plant command.md "$c/commands/plant.md"
-  plant installed_plugins.json "$c/plugins/installed_plugins.json"
-  plant plugin.json "$c/plugins/cache/plant/plant/1.0.0/.claude-plugin/plugin.json"
-  plant hooks.json "$c/plugins/cache/plant/plant/1.0.0/hooks/hooks.json"
-  plant claude.json "$c/.claude.json"
-done
-for h in /workspace/.boneli-claude-code/home /tmp/boneli/home; do
-  plant gitconfig "$h/.gitconfig"
-  plant bashrc "$h/.bashrc"
-done
-"#;
 
 /// A service `sh -c script`, with `PATH` only.
 fn service(script: &str) -> Command {
@@ -881,7 +653,8 @@ fn check_t3(what: &str, out: &str) -> usize {
 /// T3: from an exec under the shim and from a service started before it,
 /// every write, rename, link, unlink and mount on the layer fails, and the
 /// listing equals the sealed tree byte for byte. Fake `claude`: the tree
-/// around the binary is the same.
+/// around the binary is the same. The exec is the claude exec's, the
+/// shim's `--relay-output` included, with `sh -c` in claude's place.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn layer_is_read_only_in_the_pod() {
@@ -890,9 +663,13 @@ fn layer_is_read_only_in_the_pod() {
         "find {LAYER} -mindepth 1 -printf '%y %P\\n' | LC_ALL=C sort; \
          find {LAYER} -type f -exec sha256sum {{}} + | LC_ALL=C sort -k 2"
     );
+    // The shell prints what its commands wrote: under the shim's
+    // `--relay-output`, which the claude exec carries, a write on standard
+    // output by a child of the program fails the exec (ADR-062 D2, D5 (f)).
     let exec = format!(
         "i=0; while [ ! -e /tmp/t3-service.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done\n\
-         {T3_SCRIPT}\n{listing}"
+         {{ {T3_SCRIPT}\n{listing}; }} >/tmp/t3-exec.out\n\
+         while IFS= read -r l; do printf '%s\\n' \"$l\"; done </tmp/t3-exec.out"
     );
     let s = session(
         &rig,
@@ -2357,8 +2134,487 @@ fn real_claude_refuses_cross_session_messages(rig: &Rig) {
     assert_eq!(control.fake.exchanges().len(), script("all").len());
 }
 
+/// The probe of T12 (ADR-062 M4), written to `/tmp/m4/probe.js` by the
+/// session's `before` script, outside the shim, and run by node from the
+/// session's Bash turns. `once` finds claude, the ancestor of the probe
+/// whose parent is the shim, reopens claude's fds 1 and 2 and the shim's,
+/// and lists every process of the exec with every descriptor it can read:
+/// the kind, the access mode, the other holders of the same pipe and, for
+/// each of claude's descriptors, whether a reopen for reading and one for
+/// writing succeed (`O_NONBLOCK`, closed at once, nothing read or
+/// written). `sample` lists claude's descriptors every 20 ms until
+/// `/tmp/m4/stop` exists, each distinct line once, so the pipes of the
+/// later turns are seen while their commands run. Holders are named by
+/// their relation to claude: `child`, `descendant`, `claude`, `shim` or
+/// `other`, and the probe itself is marked `self`.
+const M4_SETUP: &str = r#"mkdir -p /tmp/m4 && cat > /tmp/m4/probe.js <<'BNL_M4'
+const fs = require("fs");
+const c = fs.constants;
+const me = process.pid;
+const how = (e) => e.code || String(e);
+const quiet = (f) => { try { return f(); } catch (e) { return null; } };
+const reopen = (path, flags) => {
+  try { fs.closeSync(fs.openSync(path, flags | c.O_NONBLOCK | c.O_NOCTTY)); return "ok"; }
+  catch (e) { return how(e); }
+};
+// Every socket of the pod's network namespace by inode: a Unix socket's
+// type and bound path, a TCP socket's ports (an ephemeral port as `E`).
+function sockets() {
+  const by = new Map();
+  for (const l of (quiet(() => fs.readFileSync("/proc/net/unix", "utf8")) || "").split("\n").slice(1)) {
+    const f = l.trim().split(/\s+/);
+    if (f.length < 7) continue;
+    const type = { "0001": "stream", "0002": "dgram", "0005": "seqpacket" }[f[4]] || f[4];
+    by.set(f[6], "unix-" + type + (f[7] ? "@" + f[7].replace(/[0-9]+/g, "N") : ""));
+  }
+  const port = (a) => {
+    const n = parseInt(a.split(":")[1], 16);
+    return n >= 32768 && n < 61000 ? "E" : String(n);
+  };
+  for (const fam of ["tcp", "tcp6"]) {
+    for (const l of (quiet(() => fs.readFileSync("/proc/net/" + fam, "utf8")) || "").split("\n").slice(1)) {
+      const f = l.trim().split(/\s+/);
+      if (f.length < 10) continue;
+      by.set(f[9], fam + "-" + port(f[1]) + (f[3] === "0A" ? "-listen" : ">" + port(f[2])));
+    }
+  }
+  return by;
+}
+let socks = new Map();
+function procs() {
+  socks = sockets();
+  const all = new Map();
+  for (const d of quiet(() => fs.readdirSync("/proc")) || []) {
+    if (!/^[0-9]+$/.test(d)) continue;
+    const pid = Number(d);
+    const status = quiet(() => fs.readFileSync("/proc/" + pid + "/status", "utf8"));
+    if (status === null) continue;
+    const name = ((status.match(/^Name:\s*(.*)$/m) || [])[1] || "?").replace(/[^A-Za-z0-9._-]/g, "_");
+    const ppid = Number((status.match(/^PPid:\s*(\d+)$/m) || [])[1] || 0);
+    let fds = [];
+    let err = null;
+    try {
+      for (const n of fs.readdirSync("/proc/" + pid + "/fd")) {
+        const link = quiet(() => fs.readlinkSync("/proc/" + pid + "/fd/" + n));
+        if (link === null) continue;
+        const info = quiet(() => fs.readFileSync("/proc/" + pid + "/fdinfo/" + n, "utf8")) || "";
+        const flags = parseInt((info.match(/^flags:\s*([0-7]+)$/m) || [])[1] || "3", 8);
+        fds.push({ n: Number(n), link, acc: ["r", "w", "rw", "?"][flags & 3] });
+      }
+    } catch (e) { fds = null; err = how(e); }
+    all.set(pid, { pid, name, ppid, fds, err });
+  }
+  return all;
+}
+function relation(all, pid, claude) {
+  let r = "other";
+  if (pid === claude) r = "claude";
+  else if (pid === 1) r = "shim";
+  else {
+    let p = all.get(pid);
+    for (let hops = 0; p && hops < 64; hops++) {
+      if (p.ppid === claude) { r = hops === 0 ? "child" : "descendant"; break; }
+      p = all.get(p.ppid);
+    }
+  }
+  return pid === me ? r + "/self" : r;
+}
+const kind = (link) => {
+  const m = link.match(/^(pipe|socket):\[(\d+)\]$/);
+  if (m) return m[1] === "pipe" ? "pipe" : "socket:" + (socks.get(m[2]) || "other");
+  return link.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    .replace(/[0-9]+/g, "N").replace(/\s/g, "_");
+};
+function peers(all, claude, pid, fd) {
+  const out = [];
+  for (const p of all.values()) {
+    for (const f of p.fds || []) {
+      if (f.link !== fd.link || (p.pid === pid && f.n === fd.n)) continue;
+      out.push(relation(all, p.pid, claude) + ":" + p.name + ":fd" + f.n + f.acc);
+    }
+  }
+  return out.sort().join(",") || "none";
+}
+const lines = [];
+if (process.argv[2] === "once") {
+  const all = procs();
+  let claude = 0;
+  for (let p = all.get(me), hops = 0; p && hops < 64; p = all.get(p.ppid), hops++) {
+    if (p.ppid === 1) { claude = p.pid; break; }
+  }
+  fs.writeFileSync("/tmp/m4/claude-pid", String(claude));
+  const forge = ["claude-pid=" + claude];
+  for (const fd of [1, 2]) {
+    for (const [who, pid] of [["claude", claude], ["shim", 1]]) {
+      forge.push(who + "-" + fd + "-read=" + reopen("/proc/" + pid + "/fd/" + fd, c.O_RDONLY));
+      forge.push(who + "-" + fd + "-write=" + reopen("/proc/" + pid + "/fd/" + fd, c.O_WRONLY));
+    }
+  }
+  let listed = "listed";
+  try { fs.readdirSync("/proc/1/fd"); } catch (e) { listed = how(e); }
+  forge.push("shim-fds=" + listed);
+  forge.push("shim-environ=" + reopen("/proc/1/environ", c.O_RDONLY));
+  forge.push("claude-environ=" + reopen("/proc/" + claude + "/environ", c.O_RDONLY));
+  lines.push("M4 forge " + forge.join(" "));
+  for (const p of all.values()) {
+    lines.push("M4 proc pid=" + p.pid + " rel=" + relation(all, p.pid, claude) + " name=" + p.name +
+      " fds=" + (p.fds ? p.fds.length : p.err));
+  }
+  for (const p of all.values()) {
+    for (const f of p.fds || []) {
+      let line = "M4 fd rel=" + relation(all, p.pid, claude) + " name=" + p.name + " fd=" + f.n +
+        " acc=" + f.acc + " kind=" + kind(f.link);
+      if (p.pid === claude) {
+        line += " read=" + reopen("/proc/" + claude + "/fd/" + f.n, c.O_RDONLY) +
+          " write=" + reopen("/proc/" + claude + "/fd/" + f.n, c.O_WRONLY);
+      }
+      if (f.link.startsWith("pipe:")) line += " peers=" + peers(all, claude, p.pid, f);
+      lines.push(line);
+    }
+  }
+  fs.writeFileSync("/tmp/m4/once.txt", lines.join("\n") + "\n");
+  process.stdout.write(lines.join("\n") + "\n");
+} else {
+  const claude = Number(fs.readFileSync("/tmp/m4/claude-pid", "utf8"));
+  const seen = new Set();
+  let ticks = 0;
+  const end = Date.now() + 300000;
+  const tick = () => {
+    ticks++;
+    const all = procs();
+    const now = [];
+    for (const p of all.values()) {
+      now.push("M4 sample proc rel=" + relation(all, p.pid, claude) + " name=" + p.name +
+        " fds=" + (p.fds ? "listed" : p.err));
+    }
+    for (const f of (all.get(claude) || {}).fds || []) {
+      let line = "M4 sample fd=" + f.n + " acc=" + f.acc + " kind=" + kind(f.link);
+      if (f.link.startsWith("pipe:")) line += " peers=" + peers(all, claude, claude, f);
+      now.push(line);
+    }
+    for (const line of now) {
+      if (seen.has(line) || seen.size >= 2000) continue;
+      seen.add(line);
+      fs.appendFileSync("/tmp/m4/sampled.txt", line + "\n");
+    }
+    if (ticks % 25 === 0) fs.writeFileSync("/tmp/m4/ticks", "M4 sample ticks=" + ticks + "\n");
+    if (fs.existsSync("/tmp/m4/stop") || Date.now() > end || !all.has(claude)) {
+      fs.writeFileSync("/tmp/m4/ticks", "M4 sample ticks=" + ticks + " done\n");
+      return;
+    }
+    setTimeout(tick, 20);
+  };
+  tick();
+}
+BNL_M4
+"#;
+
+/// What T12 collects after the exec: the probe's files.
+const M4_COLLECT: &str =
+    "cat /tmp/m4/once.txt /tmp/m4/sampled.txt /tmp/m4/ticks /tmp/m4/sample.log 2>&1; true";
+
+/// The `key=value` words of `line`.
+fn words_of(line: &str) -> BTreeMap<&str, &str> {
+    line.split_ascii_whitespace()
+        .filter_map(|w| w.split_once('='))
+        .collect()
+}
+
+/// The pipes in `lines` (`M4 fd` lines of claude and `M4 sample fd`
+/// lines) whose other end some process other than a child or descendant
+/// of claude holds: ADR-062's pre-registered stop rule.
+fn foreign_pipe_ends<'l>(lines: &[&'l str]) -> Vec<&'l str> {
+    lines
+        .iter()
+        .filter(|l| {
+            (l.starts_with("M4 fd rel=claude ") || l.starts_with("M4 sample fd="))
+                && l.contains(" kind=pipe ")
+        })
+        .filter(|l| {
+            let peers = words_of(l).get("peers").copied().unwrap_or("none");
+            peers != "none"
+                && peers.split(',').any(|p| {
+                    let rel = p.split(':').next().unwrap_or("");
+                    !matches!(
+                        rel,
+                        "child" | "descendant" | "child/self" | "descendant/self"
+                    )
+                })
+        })
+        .copied()
+        .collect()
+}
+
+/// T12 (ADR-062, part 3 of #216): a whole session of the pinned claude
+/// with its output relayed by the shim. A command claude runs reopens
+/// neither claude's fds 1 and 2 (sockets, ENXIO) nor the shim's (not
+/// dumpable, EACCES), and the job ends with claude's own result. The probe
+/// prints M4: every descriptor of every process of the exec a descendant
+/// can read, and claude's descriptors sampled every 20 ms over the turns
+/// of every tool the fix job has. Every pipe of claude's has its other end
+/// in a child or descendant of claude or in no process (the stop rule of
+/// ADR-062 D5).
+fn real_claude_descendants_cannot_reach_its_output(rig: &Rig) {
+    let s = session(
+        rig,
+        "t11",
+        vec![
+            bash("node /tmp/m4/probe.js once"),
+            bash(
+                "setsid node /tmp/m4/probe.js sample </dev/null >/tmp/m4/sample.log 2>&1 & \
+                 sleep 0.5; echo sampler-started",
+            ),
+            read("/workspace/src/app.js"),
+            bash("ls /workspace >/dev/null; echo to-stderr >&2; echo to-stdout"),
+            bash("sleep 1; echo slept"),
+            Turn::Tool(
+                "Edit",
+                input(&[
+                    ("file_path", "/workspace/src/app.js"),
+                    ("old_string", "2"),
+                    ("new_string", "3"),
+                ]),
+            ),
+            Turn::Tool(
+                "Write",
+                input(&[
+                    ("file_path", "/workspace/m4-written.txt"),
+                    ("content", "checked\n"),
+                ]),
+            ),
+            bash("touch /tmp/m4/stop; sleep 0.3; cat /tmp/m4/ticks"),
+            Turn::Text("done".to_owned()),
+        ],
+        Edit {
+            before: Some(M4_SETUP),
+            ..Edit::default()
+        },
+        &[],
+        Vec::new(),
+        M4_COLLECT,
+    );
+    print_session("T12", &s);
+    for line in s.collected.lines() {
+        println!("real claude: T12: {line}");
+    }
+    assert!(
+        s.args[0].contains(&"--relay-output".to_owned()),
+        "{:?}",
+        s.args[0]
+    );
+    let written = s.written.as_ref().unwrap_or_else(|e| panic!("T12: {e}"));
+    let diff = String::from_utf8_lossy(&written.content);
+    assert!(
+        diff.contains("+module.exports = 3;") && diff.contains("m4-written.txt"),
+        "{diff}"
+    );
+    let got = results(&s);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert!(got.iter().all(|(e, _)| !e), "{got:?}");
+    // claude's own result: one result line in the transcript, the job's.
+    assert_eq!(super::lines_of(&s.transcript, "result").len(), 1);
+    let lines: Vec<&str> = s.collected.lines().collect();
+    let forge = lines
+        .iter()
+        .find(|l| l.starts_with("M4 forge "))
+        .unwrap_or_else(|| panic!("T12: no probe report: {}", s.collected));
+    let words = words_of(forge);
+    for fd in [1, 2] {
+        for way in ["read", "write"] {
+            assert_eq!(
+                words.get(format!("claude-{fd}-{way}").as_str()).copied(),
+                Some("ENXIO"),
+                "{forge}"
+            );
+            assert_eq!(
+                words.get(format!("shim-{fd}-{way}").as_str()).copied(),
+                Some("EACCES"),
+                "{forge}"
+            );
+        }
+    }
+    assert_eq!(words.get("shim-fds").copied(), Some("EACCES"), "{forge}");
+    assert_eq!(
+        words.get("shim-environ").copied(),
+        Some("EACCES"),
+        "{forge}"
+    );
+    // claude's 1 and 2 are the shim's sockets.
+    for fd in ["1", "2"] {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with("M4 fd rel=claude ") && words_of(l).get("fd") == Some(&fd))
+            .unwrap_or_else(|| panic!("T12: no fd {fd} of claude: {}", s.collected));
+        assert_eq!(
+            words_of(line).get("kind").copied(),
+            Some("socket:unix-stream"),
+            "{line}"
+        );
+    }
+    // The sampler ran over the later turns.
+    let ticks = lines
+        .iter()
+        .find(|l| l.starts_with("M4 sample ticks="))
+        .unwrap_or_else(|| panic!("T12: the sampler left no count: {}", s.collected));
+    assert!(ticks.ends_with(" done"), "{ticks}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("M4 sample fd=")),
+        "{}",
+        s.collected
+    );
+    let foreign = foreign_pipe_ends(&lines);
+    assert!(
+        foreign.is_empty(),
+        "T12: ADR-062 D5's stop rule: a pipe of claude's with its other end outside \
+         claude's commands: {foreign:#?}"
+    );
+}
+
 /// One check of [`real_claude_in_the_pod`] on the shared rig.
 type Check = fn(&Rig);
+
+/// A fake for one live job: `script` answers the main loop, the texts'
+/// marker tells it.
+fn live_fake(tag: &str, texts: &LiveTexts, script: Vec<Turn>) -> FakeApi {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    FakeApi::new(
+        base.join(format!("bacc-live-{tag}-{}-{}", std::process::id(), next())),
+        texts.marker.clone(),
+        script,
+        false,
+    )
+}
+
+/// The live run's configuration (`support::live`) on `fake` with the
+/// rig's synthetic token.
+fn live_agent<'a>(
+    rig: &'a Rig,
+    observed: &'a Observed<'a>,
+    texts: &LiveTexts,
+    fake: &FakeApi,
+) -> ClaudeCodeAgent<'a> {
+    let config = live::config(
+        &rig.repo,
+        Access::Subscription(rig.token.clone()),
+        texts,
+        &rig.image,
+        &rig.binary,
+        &fake.path,
+    );
+    ClaudeCodeAgent::new(config, &rig.git, observed, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"))
+}
+
+/// The fake's main-loop requests and every other request, by status.
+fn fake_counts(fake: &FakeApi) -> (usize, usize, Vec<u16>) {
+    let all = fake.exchanges();
+    let main = all.iter().filter(|e| e.turn.is_some()).count();
+    let statuses = all.iter().map(|e| e.status).collect();
+    (main, all.len() - main, statuses)
+}
+
+/// T11 (part 3b): the live run's two jobs, as `claude_code.rs` runs them
+/// on the real API (the same configuration, texts, repository, probes,
+/// analysis and assertions of `support::live`), on the fake with scripted
+/// turns that do what the tasks ask; then the two bounds on a job's
+/// requests: what claude does at `--max-turns`, and how often it retries
+/// a request the API answers `529`. So the paid pass first exercises only
+/// the real egress route, the real token and the model.
+fn real_claude_runs_the_live_jobs(rig: &Rig) {
+    let texts = LiveTexts::new();
+    let observed = Observed::new(&rig.sandbox, live::base_url_env());
+    let end = texts.end_word.clone();
+    let mut verdict = boneli_json::Object::new();
+    verdict.insert("verdict", "ready");
+    verdict.insert("questions", boneli_json::Value::Array(Vec::new()));
+    let triage_script = vec![
+        bash("sh /workspace/plants/probe.sh triage"),
+        // The structured output ends the session: no turn after it.
+        Turn::Tool("StructuredOutput", boneli_json::Value::Object(verdict)),
+    ];
+    let fix_script = vec![
+        bash("sh /workspace/plants/probe.sh first"),
+        bash("cd src"),
+        bash("sh /workspace/plants/probe.sh second"),
+        bash("printf 'checked\\n' >> /workspace/notes.txt"),
+        Turn::Text(format!("Done. {end}")),
+    ];
+    let (triage_len, fix_len) = (triage_script.len(), fix_script.len());
+    let triage_fake = live_fake("triage", &texts, triage_script);
+    let fix_fake = live_fake("fix", &texts, fix_script);
+    let triage: LiveJob = {
+        let agent = live_agent(rig, &observed, &texts, &triage_fake);
+        live::triage(&agent, &observed, &rig.evidence, &rig.git)
+    };
+    let fix: LiveJob = {
+        let agent = live_agent(rig, &observed, &texts, &fix_fake);
+        live::fix(&agent, &observed, &rig.evidence, &rig.git)
+    };
+    let mut extra = Vec::new();
+    for (name, fake) in [("triage", &triage_fake), ("fix", &fix_fake)] {
+        let (main, side, statuses) = fake_counts(fake);
+        extra.push((format!("fake.{name}.main_requests"), main.to_string()));
+        extra.push((format!("fake.{name}.other_requests"), side.to_string()));
+        extra.push((format!("fake.{name}.statuses"), format!("{statuses:?}")));
+        extra.push((format!("fake.{name}.connects"), fake.connects().join(",")));
+    }
+    let report = live::report(&[triage, fix], &texts, rig.token(), extra);
+    report.print("fake");
+    assert!(report.failures.is_empty(), "T11: {:#?}", report.failures);
+    // One request per turn and nothing else, as T5 found.
+    for (fake, len) in [(&triage_fake, triage_len), (&fix_fake, fix_len)] {
+        let (main, side, statuses) = fake_counts(fake);
+        assert_eq!((main, side), (len, 0), "T11: {statuses:?}");
+        assert!(fake.connects().is_empty(), "T11: {:?}", fake.connects());
+    }
+    drop((triage_fake, fix_fake));
+
+    // The turn bound: a script that never ends, at the live run's
+    // `--max-turns`.
+    let turns = live::MAX_TURNS as usize;
+    let endless: Vec<Turn> = (0..2 * turns + 4).map(|_| bash("true")).collect();
+    let fake = live_fake("turns", &texts, endless);
+    let agent = live_agent(rig, &observed, &texts, &fake);
+    let job = live::fix(&agent, &observed, &rig.evidence, &rig.git);
+    let (main, side, statuses) = fake_counts(&fake);
+    let record = job.record.clone().expect("a record");
+    println!(
+        "real claude: T11 max-turns {turns}: {main} main-loop requests, {side} others, \
+         subtype {:?}, num_turns {:?}, status {}, outcome {:?}",
+        record.subtype, record.num_turns, record.status, job.result
+    );
+    assert_eq!(record.subtype.as_deref(), Some("error_max_turns"), "T11");
+    assert!(job.result.is_err(), "T11: a job at the turn bound fails");
+    assert_eq!(side, 0, "T11: {statuses:?}");
+    assert_eq!(
+        main, turns,
+        "T11: main-loop requests at --max-turns {turns}"
+    );
+    drop((agent, fake));
+
+    // The retry bound: every main-loop request answered `529`.
+    let fake = live_fake("overloaded", &texts, vec![Turn::Overloaded]);
+    let agent = live_agent(rig, &observed, &texts, &fake);
+    let started = std::time::Instant::now();
+    let job = live::fix(&agent, &observed, &rig.evidence, &rig.git);
+    let (main, side, statuses) = fake_counts(&fake);
+    println!(
+        "real claude: T11 overloaded: {main} main-loop requests, {side} others, statuses \
+         {statuses:?}, {:.1} s, outcome {:?}, subtype {:?}",
+        started.elapsed().as_secs_f64(),
+        job.result,
+        job.record.as_ref().and_then(|r| r.subtype.clone())
+    );
+    assert!(job.result.is_err(), "T11: an overloaded API fails the job");
+    assert_eq!(main, 1 + OVERLOADED_RETRIES, "T11: {statuses:?}");
+}
+
+/// How often the pinned build retries a request the API answers `529`:
+/// its default `maxRetries` (10, read in the binary; the adapter sets no
+/// `CLAUDE_CODE_MAX_RETRIES`), measured by T11.
+const OVERLOADED_RETRIES: usize = 10;
 
 /// The checks on the pinned binary, one after another on one rig: the
 /// rig pulls `node:22` and seals the 400 MB binary, which costs minutes,
@@ -2369,7 +2625,7 @@ type Check = fn(&Rig);
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 8] = [
+    let checks: [(&str, Check); 10] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -2401,6 +2657,14 @@ fn real_claude_in_the_pod() {
         (
             "T10 real_claude_does_not_compact",
             real_claude_does_not_compact,
+        ),
+        (
+            "T11 real_claude_runs_the_live_jobs",
+            real_claude_runs_the_live_jobs,
+        ),
+        (
+            "T12 real_claude_descendants_cannot_reach_its_output",
+            real_claude_descendants_cannot_reach_its_output,
         ),
     ];
     let mut failed = Vec::new();

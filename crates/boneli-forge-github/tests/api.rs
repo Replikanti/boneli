@@ -633,6 +633,35 @@ fn failure_details_never_carry_secrets() {
             check(&failure, &fake);
         }
     }
+    // Early input on both attempts of every send (ADR-066): the failure
+    // with the second-attempt note carries no secret either. Dial `k` is
+    // the exchange (0), the repository read (1), the create (2) and, for a
+    // comment, the comment (1).
+    for (k, comment) in [(0, false), (1, false), (2, false), (1, true)] {
+        let clock = FakeClock::at(T0);
+        let hub = Hub::new(clock.clone());
+        let fake = hub.fake(|_| None);
+        let dial = Scripted::new(&fake, move |n| {
+            if n == k || n == k + 1 {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let github = forge(
+            tokens_via(dial, &clock, Limits::GITHUB),
+            Arc::new(FakeGit::default()),
+        );
+        let failure = if comment {
+            github.post_questions(&ticket(KEY), &["q".to_owned()])
+        } else {
+            github.open_pull_request(&request())
+        }
+        .expect_err("refused twice");
+        assert!(failure.detail().contains("second attempt"), "{failure:?}");
+        assert!(!failure.detail().contains("Bearer"), "{failure:?}");
+        check(&failure, &fake);
+    }
 }
 
 #[test]

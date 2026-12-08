@@ -1568,6 +1568,77 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symlinks and FIFOs at `/tmp/boneli` and at the workload file;
   `oci-acceptance` downloads the pinned binary for both architectures.
 
+- `boneli-agent-claude-code`, part 3b of #12, the live run (ADR-053
+  accepted): four passes by hand, three on 2026-12-07 at Yama scope 0
+  and the fourth, on the committed test, on 2026-12-08 at scope 1;
+  passes 3 and 4 passed, the first two failed only because the model
+  read the fix task's argument words `first` and `second` as ordinals,
+  so the fix task now numbers its commands in code spans. ADR-053 gains "The live run (part 3b)":
+  egress to `api.anthropic.com:443` only (6 connections, 0 refused),
+  peak input tokens 4,856 and 5,812 of a 1,000,000 window (the
+  compaction decision of part 3a stands), no token in a transcript,
+  debug log or command, no role fallback, `clone3` refused with
+  `ENOSYS`, two more `EROFS` paths under `config/`
+  (`remote-settings.json`, `policy-limits.json.stamp.json.tmp.*`), what
+  TLS hides and its stand-ins, 9,663 µUSD reported for all four
+  passes, and the ptrace probe at scope 1 (pass 4 and T11 on both
+  `oci-acceptance` legs): both attaches to claude `EPERM`, only the
+  named control attached, so at the fix job's first Bash command claude
+  had named no tracer for the agent's commands (one probe point, a
+  known limit of the measurement); ADR-060 D7 item 5 records it. The probe's arms follow the
+  scope: `measurement` at 1, `admin_only` at 2 and `no_attach` at 3
+  (all four refused), `positive_control` at 0. The token-file test's
+  socket moves to a short directory when its path would pass the
+  socket address limit. The guide gains the measured summary and the rule for
+  commands in playbook texts. The Cal.diy replica test starts its egress
+  through the shared helper of `tests/support/`.
+
+- `boneli-agent-claude-code`, part 3b of #12, round 1 (ADR-053): the
+  live run and the operator guide. `boneli-acceptance`
+  gets the target `boneli_acceptance_claude_code` (`tests/claude_code.rs`,
+  test `live_jobs_edit_and_store_transcripts`, ignored, in no workflow):
+  two jobs, triage and then the fix, on the pinned binary in `node:22`
+  pods through the static shim and the real `boneli-egress` with
+  `api.anthropic.com:443` as its only allowed host, against the real API
+  with the operator's subscription token (`haiku`, `--max-turns 10`,
+  1 USD, 600 s and 16 MiB per job, pods of 4 GiB). The four variables
+  `BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`, `BONELI_CLAUDE_CODE_BINARY`,
+  `BONELI_EGRESS_BINARY` and `BONELI_SHIM_BINARY` are required, every
+  missing one named; the token is read from a file (absolute, regular,
+  owned by the test's uid, mode 0600 or 0400, the same inode opened as
+  inspected, one trailing newline removed), never from the environment,
+  and nothing prints it; the file rules run in every `cargo test`
+  (`token_file::`). The run prints one block of measurements between two
+  marker lines (egress hosts, refusals and bytes; per job the record, the
+  stored transcript, `modelUsage` and the peak input tokens against the
+  context window, the debug log's `EROFS` paths, role fallback and
+  workload channel loads, the plant round, the probes of the workload
+  variables, `PGPASSWORD`, the token, the planted variables and claude's
+  own environment names, and the working directory after a `cd`), then
+  fails naming every assertion that did not hold. The jobs, texts,
+  probes and assertions live in `tests/support/live.rs` and run first on
+  the fake Messages API in a new no-model check, T11 of
+  `agent::real::real_claude_in_the_pod`, with two bounds measured on the
+  pin: at `--max-turns 10` a session that never ends makes 10 main-loop
+  requests and ends `error_max_turns`, and a request the API answers
+  `529` is sent 11 times in all, the pinned build's default of 10
+  retries (the adapter sets no `CLAUDE_CODE_MAX_RETRIES`), before the job
+  fails (the fake gains an overloaded arm). So a job has at most 10
+  answered main-loop requests (20 per pass) and sends at most
+  10 × 11 + 1 = 111 (the 1: a refused `system`-role message, D5), 222
+  per pass. The fix job's first probe also runs a ptrace probe
+  (ADR-060 D7 item 5): `PTRACE_SEIZE` on claude from the command and
+  from a double-forked process, with a `PR_SET_PTRACER` control and an
+  unnamed one; at Yama scope 1 (the `oci-acceptance` legs) both attaches
+  must fail with `EPERM`, at scope 0 the run records the positive
+  control. `config/.last-cleanup` joins ADR-053 D5's logged `EROFS`
+  paths. The agent, replica and sandbox tests share their pod helpers,
+  plants and egress through `tests/support/` instead of copies;
+  `oci-acceptance` also runs on pull requests that touch
+  `crates/boneli-acceptance/**`. The host-setup AppArmor glob names
+  `boneli_acceptance_claude_code`. Operator guide:
+  `docs/agent-claude-code.md`.
+
 - `boneli-data-postgres` (#182, ADR-056): registered dumps. The source
   `registered:<name>` loads a dump the operator registered in
   `PostgresConfig::dumps` (name, absolute host path, exact size up to
@@ -2158,6 +2229,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-agent-claude-code` (part 3 of #216, ADR-062 accepted): claude's
+  exec runs under the shim's `--relay-output`. A command claude runs, or
+  code that command runs, could reopen claude's standard output pipe
+  through `/proc/<pid>/fd/1`, take its result line, write a forged one
+  and have the runner accept it, at every Yama scope (ADR-060 D7 item 2).
+  Claude's 1 and 2 are now sockets the shim relays: a reopen gives ENXIO,
+  the shim's own descriptors EACCES, and a write on claude's standard
+  output by any other process fails the job with the shim's 125. The
+  fake claude's `mode-proxy` prints node's line itself, and T3's shell
+  prints what its commands wrote, since under the flag a child of the
+  program may not write the program's stdout. New pod tests
+  `agent::forged_result_never_reaches_the_runner`,
+  `agent::inherited_writer_fails_the_job` and the real-binary check T12
+  `real_claude_descendants_cannot_reach_its_output`, which prints every
+  descriptor of claude's exec (ADR-062 M4).
 - `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
   `/proc/self/mountinfo` and `/proc/1/mountinfo` as bytes. A host with a
   mount point that is not UTF-8, anywhere, is no longer refused: before,
@@ -2246,6 +2332,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error, so the refused first connection stays visible in a log.
   `boneli-http` names the error with `EARLY_INPUT` and
   `Error::is_early_input`.
+- `boneli-oci` (part 1 of #224, ADR-066, proposed; amends ADR-061): a
+  registry request whose new connection is reset before the request is
+  written is made once more on another new connection, under ADR-061's
+  rule and its one repeat, instead of failing the pull with "Connection
+  reset by peer". `boneli-http` now marks every I/O error of the idle
+  check that `Connection::request` runs before it writes: such an error
+  keeps its kind and ends its text with ", before the request was
+  written", so a log tells it from an error of the write or of the
+  response. Only a marked `ConnectionReset` is repeatable; a TLS failure
+  there (`InvalidData`) and a reset after the write are not.
+  `Error::is_reset_before_request` names the reset, and
+  `Error::may_repeat_on_new_connection` is the one check of what a client
+  may repeat (early input or that reset); only the idle check makes such
+  an error: an error after the request began to be written, of a
+  response body read or of a CONNECT never carries either mark, also when
+  a body reader or the stream hands back another request's marked error,
+  at any depth of wrapping.
+  The second-attempt note names the first cause. Marked errors no longer carry `raw_os_error()`; the OS
+  text stays in the message and the OS error is their `source()`.
+- `boneli-forge-github` and `boneli-tuf` (part 2 of #224, ADR-066,
+  accepted; amends ADR-014 and ADR-033 item 7): a request that
+  `boneli-http` refused before writing it, because its new connection
+  showed input, ended or was reset, is sent once more on another new
+  connection under the same deadline, with the same head and body bytes,
+  instead of failing the pull request, the comment or the trust-root
+  refresh. The forge's `POST`s qualify too: GitHub never received the
+  first, so the second is its first delivery. At most two dials per send
+  or fetch; the `401` refresh and the ambiguous-creation lookup keep
+  their meaning and each of their sends has its own second attempt.
+  Every other error ends the request as before, and a second attempt
+  that ends without a response names the first cause at the end of its
+  error.
 - `boneli-toml` tests (#217): `many_keys_not_quadratic` and
   `many_tables_not_quadratic` no longer fail on a loaded host. They count
   the key comparisons of the tables a parse is still building instead of

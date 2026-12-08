@@ -214,7 +214,7 @@ at start and after creates.
 | `allow_supplementary_groups` | a runner user with more groups | every pod holds those groups (shown as `overflowgid`) and can open what they can |
 | `allow_binfmt_interpreters` | an `F` interpreter a sandbox could change | a sandbox can `chmod`, touch or set `user.*` attributes on that host file through `/proc/self/exe`, or write it where it is writable |
 | `allow_ext4_fast_commit` | a root on ext4 with fast commits, or on overlayfs or ecryptfs over one, or one where that cannot be told (an overlay whose upper directory the runner cannot look up or that a mark does not prove, an ecryptfs whose source a file system id does not prove, an upper or lower directory on a stacking, FUSE or network file system, aufs, shiftfs) | on Linux before 6.18 a pod can hold every write to that file system for seconds through `fsync` of host files it read: 11.6 s measured on 6.1, nothing on 7.2 (ADR-049) |
-| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060). What stays open at every scope, with or without the override: reading their environment, and forging the agent's result through claude's output pipe (#216) |
+| `allow_yama_ptrace_scope` | `kernel.yama.ptrace_scope` 0, no Yama, or a value that cannot be read or told | any program of an exec can write the memory of, and take descriptors from, every other process of that exec, the claude process included (ADR-060). What stays open at every scope, with or without the override: reading their environment. The agent's result cannot be forged through a reopen of claude's output at any scope, because the shim relays it through sockets (ADR-062) |
 
 `boneli-sys`'s own probe (kernel, user namespaces, Landlock, cgroups,
 seccomp) and `nsdelegate` have no override: the runtime refuses such a host
@@ -252,13 +252,17 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   release ships it (#32), build it from the repository with `cargo build
   --release --locked -p boneli-shim --target <arch>-unknown-linux-musl`
   (x86_64 or aarch64; `rustup target add` the target once). A command
-  runs through it as `/run/boneli/shim [--forward <broker>=<port>]...
-  -- <program> [<arg>...]`; it exits 125 for its own failure (not PID 1
-  of the exec, a missing broker socket, a mount that is not the pod's, too
-  few descriptors, a forwarded port taken on `127.0.0.1` or `[::1]`, and on
-  kernels whose Landlock lacks ABI 3 (Linux 6.1, 6.2) a descriptor that is
-  a file or directory or a writable mount outside the pod's memory), with a line on stderr that starts `boneli-shim: `
-  (ADR-050 D5 to D7).
+  runs through it as `/run/boneli/shim [--relay-output] [--forward
+  <broker>=<port>]... -- <program> [<arg>...]`; it exits 125 for its own
+  failure (not PID 1 of the exec, a missing broker socket, a mount that is
+  not the pod's, too few descriptors, a forwarded port taken on
+  `127.0.0.1` or `[::1]`, and on kernels whose Landlock lacks ABI 3 (Linux
+  6.1, 6.2) a descriptor that is a file or directory or a writable mount
+  outside the pod's memory), with a line on stderr that starts
+  `boneli-shim: ` (ADR-050 D5 to D7). With `--relay-output` the program's
+  standard output and error are sockets the shim relays, and a write on
+  standard output by any process but the program is one more such failure
+  (ADR-062). The agent adapter runs claude with it.
 - **Descriptors.** A pod at rest holds `8 + 3n + 4s` for n containers and s
   services, a running exec 6 more, and a lease what the image store holds
   (`boneli-oci`: one per distinct layer). Size `RLIMIT_NOFILE` for the most
@@ -345,20 +349,37 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
   miss fast commits on a file system that a neighbour makes commit many
   times a second; the first `create`'s own name files then move the
   counters, and the next one refuses (ADR-049, D6).
-- **Any program of an exec can forge the agent's result, at every Yama
-  scope** (ADR-060, D7 item 2). This is open; #216 is where it is to be
-  closed. A descendant reopens an ancestor's pipes through
-  `/proc/<pid>/fd/<n>` for reading as well as for writing, which Yama does
-  not restrict. A program the agent runs can read claude's result line
-  off claude's standard output before the runner does, stop claude, write
-  a result of its own and continue claude. The runner then sees one
-  result, the forged one, with exit 0. Its structured output becomes the
-  triage verdict and the root cause, and its cost is what the job is
-  charged. The stream parser's rules against a second result do not catch
-  it. Measured in a pod at scope 0: 13 of 20 execs forged. The read
-  reopen itself is pinned at every scope by `ancestor_memory_by_yama_scope`.
-  Claude's other pipes (tool output, MCP stdio) can be read and written the
-  same way.
+- **The agent's output is relayed by the shim** (ADR-062). Claude's exec
+  runs under the shim's `--relay-output`, so claude's standard output and
+  error are Unix sockets the shim relays to the runner. A descendant of
+  claude gets ENXIO when it reopens them through `/proc/<pid>/fd/<n>` and
+  EACCES for the shim's own descriptors (the shim is not dumpable), at
+  every Yama scope, and a write on claude's standard output by any other
+  process ends the exec with 125. That closes the forgery of the agent's
+  result through a reopen of claude's output (ADR-060, D7 item 2). What
+  it leaves open (ADR-062, D5):
+  - a plain exec's standard output and error are still pipes, which its
+    descendants can reopen for reading and writing; the runner's own
+    execs and services have no trusted program with untrusted
+    descendants (`ancestor_memory_by_yama_scope` pins the reopen);
+  - a process that inherited claude's fd 2 can add text to its error
+    output, which can only fail a job or add detail to a failed one;
+  - signals to claude: a stop or a kill fails the job or runs it into its
+    wall limit; so does a descendant that passes the shim a socket with a
+    lingering close;
+  - the output of claude's commands: claude holds no pipe (measured with
+    the pinned binary, ADR-062 M4). Each Bash command writes its standard
+    output and error to a file under `/tmp/claude-<uid>/`, which claude
+    reads back, and which any process of the pod's uid can write. Those
+    bytes are tool results: they reach the runner only as string values
+    inside claude's own transcript lines, where they can fail a job (a
+    credential in them, or enough of them to pass the exec's output cap),
+    and never become a result, a verdict or a cost;
+  - claude's `/proc/<pid>/environ`, which holds the token (the MVP
+    exception, until the gateway mode of #20);
+  - a program that has to let its own child write its standard output
+    cannot run with the flag, and a program under it cannot write to
+    `/dev/stdout` or `/dev/stderr` by path (ENXIO).
 - Yama's scope 1 also leaves open, between the processes of one exec
   (ADR-060, D7):
   - reading an ancestor's `/proc/<pid>/environ`, which for the agent
