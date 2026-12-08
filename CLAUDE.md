@@ -530,8 +530,15 @@ the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and
 bytes and `memory.peak`; it needs about 14 GB of memory (13.4-13.6 GB
 measured on the hosted runners) and 10 GB of disk and takes about 10
-minutes there, so `oci-acceptance` skips it and the
-`replica-acceptance` workflow runs it on both architectures, weekly and
+minutes there, so `oci-acceptance` skips it. Its
+`replica::documenso` runs the shipped `replicas/documenso.toml`
+(Documenso at a pinned commit, ADR-068) on the same driver
+(`tests/replica/driver.rs`): `npm ci` through the egress, a template
+from the migrations, the vitest suite of `packages/lib` with the two
+files that load the skia-canvas binary excluded and their evidence
+printed, single tests and the data copies; `oci-acceptance` runs it too
+(about 3 to 4 minutes). The
+`replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
 of `boneli-acceptance`. The other tests of the target need the

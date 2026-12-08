@@ -1,0 +1,195 @@
+# Documenso as a replica (#204, ADR-068). Written by hand from the
+# repository's own files at the pinned commit: the root `package.json`
+# (`packageManager`, `engines`, `postinstall`), the lockfile,
+# `packages/lib/vitest.config.ts` and the Prisma package. No file of the
+# repository is copied here: no `packages/ee` file and no AGPL code. The
+# commit is main on 2026-12-06, the commit #204 was planned on, not a
+# bug's base.
+format = 1
+name = "documenso"
+
+[repository]
+url = "https://github.com/documenso/documenso"
+commit = "17e302a100de3316c796c695c25382371cd573c2"
+
+# node:24 (the `engines` floor, >= 24) and postgres:15 (the data
+# adapter's floor, ADR-052), by index digest.
+[[container]]
+name = "app"
+image = "library/node"
+digest = "sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc"
+
+[[container]]
+name = "db"
+image = "library/postgres"
+digest = "sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd"
+
+# The Prepare pod (one container): the install's tree on the workspace's
+# tmpfs, npm's cache and npm 11.19.1 under /tmp. Measured (ADR-068, D5):
+# the pod's memory.peak 3.94-4.04 GB, the sealed tree 153,869-153,876
+# nodes and 1.84-1.89 GB, 495-506 MB downloaded. Derived in ADR-068 D4.
+[limits.prepare]
+memory_bytes = 6442450944
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 4294967296
+workspace_inodes = 400000
+tmp_bytes = 1073741824
+shm_bytes = 67108864
+
+# The run pods (two containers): the dependency layers are mounted, not
+# copied, so the workspace holds the checkout and the generated Prisma
+# client (176-177 MB exported after setup). The pod peaked at 0.76-0.79 GB
+# (ADR-068, D5); 4 GiB is the smallest whole GiB that holds its memory
+# file systems (1 GiB + 2 x (1 GiB + 64 MiB)).
+[limits.run]
+memory_bytes = 4294967296
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 1073741824
+workspace_inodes = 100000
+tmp_bytes = 1073741824
+shm_bytes = 67108864
+
+[[service]]
+name = "postgres"
+container = "db"
+start = ["/bin/sh", "-c", "/usr/lib/postgresql/15/bin/initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && exec /usr/lib/postgresql/15/bin/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB >/tmp/postgres.log 2>&1"]
+health = ["/usr/lib/postgresql/15/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+health_ms = 120000
+environment = { PGDATA = "/tmp/pgdata" }
+
+# Every package the lockfile resolves is on registry.npmjs.org; Prisma
+# fetches its engines from binaries.prisma.sh. Nothing else: the
+# `@documenso/skia-canvas` binary, which only GitHub serves, stays out
+# (ADR-068, D2).
+[prepare]
+egress = ["registry.npmjs.org:443", "binaries.prisma.sh:443"]
+egress_port = 61000
+
+# The npm `packageManager` names; the image bundles a newer one.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", "install", "--prefix", "/tmp/npm", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", "npm@11.19.1"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", npm_config_cache = "/tmp/npm-cache", npm_config_update_notifier = "false" }
+
+# The lockfile as is, with no install script: neither the dependencies'
+# (skia-canvas's would ask GitHub for its binary) nor the repository's
+# own `postinstall` and `prepare`, which the next step runs by hand.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/tmp/npm/node_modules/npm/bin/npm-cli.js", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+wall_ms = 1800000
+output_bytes = 16777216
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", npm_config_cache = "/tmp/npm-cache", npm_config_update_notifier = "false", HUSKY = "0", CHECKPOINT_DISABLE = "1" }
+
+# The root `postinstall`: patch-package applies the repository's patches
+# to the installed tree, offline.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/patch-package/index.js"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# The Prisma client's default output is `node_modules/.prisma/client`,
+# and the sealed `node_modules` is read-only in a run pod, so the name
+# points into the workspace's `tmp/`, which the checkout's `.gitignore`
+# ignores.
+[[prepare.step]]
+container = "app"
+run = ["/bin/ln", "-s", "../tmp/.prisma", "node_modules/.prisma"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[[prepare.step]]
+container = "app"
+run = ["/bin/mkdir", "-p", "/workspace/tmp/.prisma", "/tmp/home"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+# A Prisma command that needs the engines, so they are fetched now and
+# sealed with `node_modules`. What it generates lands in this pod's
+# workspace, which is not sealed; setup generates it again.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "generate", "--schema", "packages/prisma/schema.prisma"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
+
+[prepare.seal]
+paths = []
+discover = "node_modules"
+
+# Offline in every run pod: the client, the Kysely and the Zod types from
+# the checkout's own schema, through the link above.
+[[setup.step]]
+container = "app"
+run = ["/bin/mkdir", "-p", "/workspace/tmp/.prisma", "/tmp/home"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "generate", "--schema", "packages/prisma/schema.prisma"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
+
+# The template: the schema from its migrations, with no seed (ADR-068,
+# D3: the seed loads skia-canvas and exits 1 without it).
+[data]
+container = "db"
+environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
+maintenance_database = "postgres"
+seed_database = "documenso_seed"
+url = "postgresql://postgres@127.0.0.1:5432/{database}"
+max_live_copies = 2
+
+[[data.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "migrate", "deploy", "--schema", "packages/prisma/schema.prisma"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
+
+# The report measured 132,890-132,926 B (ADR-068, D5).
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 2097152
+failure_exit = 1
+
+# The vitest suite of `packages/lib` (its config's `include` is
+# `**/*.test.ts`), run from the workspace root so that the report's
+# `classname`, the single test's file and a diff's paths are all paths
+# from the root; `--dir` keeps the run to the package. As in Cal.diy's
+# configuration: `--maxWorkers=4`, the pod's CPUs, and `--no-cache`,
+# because vitest's cache lives in the sealed `node_modules`.
+# Exclusions (ADR-058, D5; ADR-068, D2): the two files that load the
+# skia-canvas binary, which the replica does not carry, on both legs.
+# Their globs are relative to `--dir`: written from the root they
+# exclude nothing.
+# A single test: Cal.diy's command (ADR-058, D10), which turns each ` > `
+# of the pattern into `(?: | > )`, with the same `--config` and `--dir`.
+# `CI` turns vitest's `allowOnly` off and its snapshot update to `none`;
+# no file of `packages/lib` reads it.
+# `min_passed`: the exact passed count, the same on both legs (578;
+# ADR-068, D4), so a case that stops passing or starts to skip fails the
+# baseline.
+[[tests.suite]]
+name = "lib"
+suffixes = [".test.ts"]
+baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--config", "packages/lib/vitest.config.ts", "--dir", "packages/lib", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
+exclude_amd64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
+exclude_arm64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
+single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --config packages/lib/vitest.config.ts --dir packages/lib --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+wall_ms = 600000
+output_bytes = 1048576
+min_passed = 578
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true", NEXT_PRIVATE_DATABASE_URL = "{database_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{database_url}" }

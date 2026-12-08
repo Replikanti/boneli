@@ -37,12 +37,17 @@ use boneli_replica_toml::{
 use boneli_sandbox_linux::{HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH};
 
 mod cal;
+mod documenso;
+mod driver;
 
 use super::{NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform};
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 
 /// The variable that names the static shim, as in the agent tests.
 const SHIM_VAR: &str = "BONELI_SHIM_BINARY";
+
+/// `psql` of the fixture's `postgres:17`.
+const PSQL: &str = "/usr/lib/postgresql/17/bin/psql";
 
 /// The prefix of the data adapter's databases in these pods.
 const PREFIX: &str = "replica";
@@ -217,9 +222,11 @@ fn exec<S: Sandbox>(
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// `sql` on `url` through the database image's `psql` at `program`.
 fn psql<S: Sandbox>(
     pods: &ReplicaPods<OciImageStore, S, PostgresData<LinuxSandbox>>,
     pod: &ReplicaPodId,
+    program: &str,
     url: &str,
     sql: &str,
 ) -> String {
@@ -227,7 +234,7 @@ fn psql<S: Sandbox>(
         pods,
         pod,
         "db",
-        "/usr/lib/postgresql/17/bin/psql",
+        program,
         &[
             "-X",
             "-q",
@@ -268,9 +275,9 @@ fn image_store(scratch: &Scratch) -> Arc<OciImageStore> {
     Arc::new(OciImageStore::open(&scratch.path("store"), store_config).expect("open"))
 }
 
-/// Pulls `node:22` and `postgres:17` by the pinned digests, timed.
-fn pull_images(store: &OciImageStore) {
-    for (image, digest) in [("library/node", NODE), ("library/postgres", POSTGRES)] {
+/// Pulls each image by its pinned digest, timed.
+fn pull_images<'a>(store: &OciImageStore, images: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    for (image, digest) in images {
         timed(&format!("pull {image}"), || {
             store
                 .pull(&ImageRef {
@@ -309,24 +316,20 @@ fn linux_sandbox(
 }
 
 /// The parts of a replica adapter over `sandbox`, its data adapters on the
-/// plain Linux sandbox: the database image's `Env` (PATH) next to the
+/// plain Linux sandbox: the database image `db`'s `Env` (PATH) next to the
 /// configuration's libpq variables.
 fn parts<S: Sandbox>(
     sandbox: Arc<S>,
     linux: &Arc<LinuxSandbox>,
     store: &Arc<OciImageStore>,
+    db: ImageRef,
 ) -> Parts<OciImageStore, S, PostgresData<LinuxSandbox>> {
     let data = {
         let sandbox = Arc::clone(linux);
         let store = Arc::clone(store);
         Box::new(move |plan: &DataPlan| {
             let pulled = store
-                .pull(&ImageRef {
-                    name: "library/postgres".to_owned(),
-                    digest: POSTGRES.to_owned(),
-                    platform: platform().to_owned(),
-                    origin: ImageOrigin::Operator,
-                })
+                .pull(&db)
                 .map_err(|e| format!("the database image: {e}"))?;
             let mut env = environment(&store, &pulled.rootfs);
             env.retain(|(k, _)| !plan.environment.iter().any(|(p, _)| p == k));
@@ -394,10 +397,19 @@ fn node_fixture_end_to_end() {
     let scratch = Scratch::new("replica");
     let shim = shim_copy(&scratch);
     let store = image_store(&scratch);
-    pull_images(&store);
+    pull_images(
+        &store,
+        [("library/node", NODE), ("library/postgres", POSTGRES)],
+    );
     let sandbox = linux_sandbox(&scratch, &store, shim);
+    let db = ImageRef {
+        name: "library/postgres".to_owned(),
+        digest: POSTGRES.to_owned(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
     let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
+        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -474,15 +486,22 @@ fn node_fixture_end_to_end() {
             "{url}"
         );
     }
-    psql(&pods, &pod, &u1, "INSERT INTO fixture_rows VALUES ('r1')");
+    psql(
+        &pods,
+        &pod,
+        PSQL,
+        &u1,
+        "INSERT INTO fixture_rows VALUES ('r1')",
+    );
     assert_eq!(
-        psql(&pods, &pod, &u1, "SELECT count(*) FROM fixture_rows"),
+        psql(&pods, &pod, PSQL, &u1, "SELECT count(*) FROM fixture_rows"),
         "2"
     );
     assert_eq!(
         psql(
             &pods,
             &pod,
+            PSQL,
             &u2,
             "SELECT string_agg(v, ',') FROM fixture_rows"
         ),
@@ -622,4 +641,16 @@ fn node_fixture_end_to_end() {
 #[ignore = "network: GitHub, Docker Hub, registry.yarnpkg.com and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation, about 10 GiB of memory; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn cal_diy() {
     cal::cal_diy();
+}
+
+/// Documenso at its pinned commit through the shipped configuration
+/// `replicas/documenso.toml` (#204, ADR-068): the same sequence as
+/// `cal_diy`, with the two files that load the skia-canvas binary
+/// excluded and a template from the migrations (`documenso.rs`). The
+/// `replica-acceptance` workflow runs it on both architectures, and the
+/// `oci-acceptance` workflow runs it with the other pod tests.
+#[test]
+#[ignore = "network: GitHub, Docker Hub, registry.npmjs.org and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn documenso() {
+    documenso::documenso();
 }
