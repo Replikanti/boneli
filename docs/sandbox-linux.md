@@ -205,7 +205,8 @@ file system stores its files on its own block device, while any other
 type mounted over that path can show the files of the real directory, so
 the mark proves nothing about it. Where the directory's device has no
 mountinfo line (a btrfs subvolume), the deepest mount that holds its
-resolved path decides. A check that fails refuses: `new` with
+resolved path decides, and that path must be the directory itself (a
+path through `/proc/<pid>/root` into another mount namespace refuses). A check that fails refuses: `new` with
 `OpenError::Host`, `create` with `SandboxError::Failed`; the text names the
 fix and the override. A host changed while the runner lives (a remount, a
 new binfmt entry, a module configuration removed) refuses the next `create`.

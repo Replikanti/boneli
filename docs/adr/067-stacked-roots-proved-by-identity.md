@@ -126,13 +126,20 @@ directory whose type is unknown. Where the backing device has no line
 mount holding the directory: its path resolved (`realpath`), the deepest
 mount point of all mountinfo lines that holds it component by component
 (`/bf` does not hold `/bfx`), and every line at that mount point must name
-one type, which D1 then judges. No such line, lines that disagree, a path
-that cannot be resolved, or any mountinfo line that does not parse (each
-line could be that mount) cannot be told. A covering ext2, ext3 or ext4
+one type, which D1 then judges. The resolved path must be the directory
+itself: its `stat` must give the device and inode number the directory's
+gives, else it cannot be told. A device mounted only in another mount
+namespace has no line here either, and a path through `/proc/<pid>/root`
+resolves into the runner's namespace, where another mount (the host's
+btrfs `/`, say) holds that path (found at review of #198). No such line,
+lines that disagree, a path that cannot be resolved or looked at, or any
+mountinfo line that does not parse (each line could be that mount)
+cannot be told. A covering ext2, ext3 or ext4
 mount cannot be told either: ext4 names its block device in `st_dev` and
 in mountinfo alike, so a directory on a device without a line beneath it
-is not on that file system. A mirror cannot hide here: its own device has
-a line. A plain root on a btrfs subvolume keeps passing by D2 step 2.
+is not on that file system. A mirror mounted in the runner's namespace
+cannot hide here: its own device has a line; one from another namespace
+is refused by the identity check above. A plain root on a btrfs subvolume keeps passing by D2 step 2.
 
 ### D3. The overlay mark compares inode numbers
 
@@ -235,7 +242,8 @@ refuses the same way below ecryptfs), `backing_type_memory_list`,
 an empty name, an unknown first field, a non-UTF-8 name, a conflicting
 duplicate, no final newline, an empty line),
 `ext_types_never_read_filesystems`, `network_types_are_the_kernels`,
-`backing_without_mountinfo_line_uses_covering_mount` (17 rows),
+`backing_without_mountinfo_line_uses_covering_mount` (20 rows and an
+ecryptfs source that resolves onto another directory),
 `stacked_overlay_mirror_renumbering_inodes_refuses`,
 `stacked_overlay_matching_inode_passes`, `mark_reports_both_inodes`
 (real directories), and for D4 on the proof seam
@@ -279,7 +287,7 @@ a wrong reading costs availability, not safety. No rootless real-overlay
 host test: `boneli-sys` has no mount helper with an upper layer, and
 `unsafe` stays there.
 
-Thirty-six hand-applied mutants, each failing the named test (all 36
+Thirty-nine hand-applied mutants, each failing the named test (all 39
 killed, none by a build failure). D1: `nodev` read as listed, the
 `fuseblk` exception dropped, a dotted type stripped to its base
 (`backing_type_rule_by_filesystems_list`); an unreadable
@@ -315,7 +323,9 @@ first check, and a probe added at `create`
 device check dropped (`lower_walk_level_on_another_device_refuses`), the
 lower file device check dropped (`lower_mark_on_another_device_refuses`),
 the source's device taken from the ecryptfs mount instead
-(`stacked_ecryptfs_proved_passes`).
+(`stacked_ecryptfs_proved_passes`); D2's identity check of the resolved
+path dropped, compared by device only, by inode only
+(`backing_without_mountinfo_line_uses_covering_mount`).
 
 ### D7. Known limits
 
@@ -332,7 +342,12 @@ the source's device taken from the ecryptfs mount instead
   does not), NFS, CIFS, 9p, virtiofs, Ceph and FUSE (refused before as
   well), an ecryptfs whose lower directory the runner cannot list, and
   one with another mount (such as a btrfs subvolume) inside the root's
-  lower path.
+  lower path, and an upper directory or ecryptfs source given through
+  `/proc/<pid>/root` into another mount namespace on a device without a
+  line here (D2's identity check).
+- A plain root given through `/proc/<pid>/root` on a device without a
+  line here still passes by ADR-049 D2 step 2, as before; D2 above is
+  about backing directories only.
 - An overlay that reports another inode number for a fresh upper file (an
   xino overflow on a 64-bit-inode upper was not measured) refuses.
 - The first stacked bullet of ADR-049 D6 stays: a root directly on an

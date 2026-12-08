@@ -3462,6 +3462,7 @@ fn backing_without_mountinfo_line_uses_covering_mount() {
             "the resolved path, on btrfs",
             |f| {
                 set_canonical(UPPER_ROOT, Ok("/bf-fixture/real/pods/root"));
+                set_stat("/bf-fixture/real/pods/root", BACK_DEV, 12);
                 cover(f, "/bf-fixture/disk", "nfs");
                 cover(f, "/bf-fixture/real", "btrfs");
             },
@@ -3471,10 +3472,50 @@ fn backing_without_mountinfo_line_uses_covering_mount() {
             "the resolved path, on nfs",
             |f| {
                 set_canonical(UPPER_ROOT, Ok("/bf-fixture/real/pods/root"));
+                set_stat("/bf-fixture/real/pods/root", BACK_DEV, 12);
                 cover(f, "/bf-fixture/disk", "btrfs");
                 cover(f, "/bf-fixture/real", "nfs");
             },
             Some("lists it as nodev"),
+        ),
+        // A device mounted only in another mount namespace, reached through
+        // `/proc/<pid>/root`: the path resolves into this namespace, onto
+        // another directory, whose covering mount (btrfs) would pass.
+        (
+            "a resolved path that is another inode",
+            |f| {
+                set_canonical(UPPER_ROOT, Ok("/bf-fixture/real/pods/root"));
+                set_stat("/bf-fixture/real/pods/root", BACK_DEV, 13);
+                cover(f, "/bf-fixture/real", "btrfs");
+            },
+            Some(
+                "its resolved path /bf-fixture/real/pods/root is inode 13 on device 253:9, not \
+                 the directory (inode 12 on 253:9): the path leaves this mount namespace",
+            ),
+        ),
+        (
+            "a resolved path on another device",
+            |f| {
+                set_canonical(UPPER_ROOT, Ok("/bf-fixture/real/pods/root"));
+                set_stat("/bf-fixture/real/pods/root", (0, 143), 12);
+                cover(f, "/bf-fixture/real", "btrfs");
+            },
+            Some(
+                "its resolved path /bf-fixture/real/pods/root is inode 12 on device 0:143, not \
+                 the directory (inode 12 on 253:9)",
+            ),
+        ),
+        (
+            "a resolved path that cannot be looked at",
+            |f| {
+                set_canonical(UPPER_ROOT, Ok("/bf-fixture/real/pods/root"));
+                fail_stat("/bf-fixture/real/pods/root", ErrorKind::NotFound);
+                cover(f, "/bf-fixture/real", "btrfs");
+            },
+            Some(
+                "/bf-fixture/real/pods/root, the resolved path of \
+                 /bf-fixture/disk/upper/pods/root, cannot be looked at",
+            ),
         ),
         (
             "a path that cannot be resolved",
@@ -3534,6 +3575,18 @@ fn backing_without_mountinfo_line_uses_covering_mount() {
             assert!(text.contains("lists it as nodev"), "{kind}: {text}");
         }
     }
+    // And a source that resolves onto another directory refuses.
+    let f = Fixture::new("st-cover-ecr-ns");
+    f.on_ecryptfs(LOWER, None, None);
+    set_canonical(LOWER, Ok("/bf-fixture/real/.private"));
+    set_stat("/bf-fixture/real/.private", BACK_DEV, 4243);
+    cover(&f, "/bf-fixture/real", "btrfs");
+    let text = ext4_gap_text(f.stack_check(ECR_ROOT, HostOverrides::default(), 0));
+    assert!(
+        text.contains("is inode 4243 on device 253:9, not the directory (inode 4242 on 253:9)"),
+        "{text}"
+    );
+    CANONICAL.with(|c| c.borrow_mut().clear());
 }
 
 // --- The overlay mark by inode number (#198, ADR-067 D3) ----------------

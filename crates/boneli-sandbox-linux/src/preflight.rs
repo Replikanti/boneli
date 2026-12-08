@@ -594,7 +594,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         backing.role,
         backing.named.display()
     );
-    let (back_dev, _) = (sources.stat)(&backing.dir).map_err(|e| {
+    let (back_dev, back_ino) = (sources.stat)(&backing.dir).map_err(|e| {
         unknown(format!(
             "{chain}: {} cannot be looked at: {e}",
             backing.dir.display()
@@ -611,7 +611,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
     let covered = agreed.is_none();
     let back_found = match agreed {
         Some(found) => found,
-        None => covering_type(sources, &mountinfo, &backing.dir, (back_major, back_minor))
+        None => covering_type(sources, &mountinfo, &backing.dir, (back_dev, back_ino))
             .map_err(|e| unknown(format!("{chain}: {e}")))?,
     };
     let back_kind = back_found.escape_ascii().to_string();
@@ -1515,15 +1515,39 @@ fn mount_line(line: &[u8], fields: &[&[u8]], dev: &str) -> Result<MountLine, Str
 /// every line, the deepest mount point that holds the directory's resolved
 /// path component by component (`/srv/a` does not hold `/srv/ab`), and
 /// every line at that mount point must name one type. Every line must
-/// parse, since any of them could be that mount (ADR-067, D2).
+/// parse, since any of them could be that mount. The resolved path must
+/// be the directory itself, `id` (device and inode): a device mounted only
+/// in another mount namespace has no line here either, and a path through
+/// `/proc/<pid>/root` resolves into this namespace, where another mount
+/// holds the path (ADR-067, D2).
 fn covering_type(
     sources: &Sources,
     mountinfo: &[u8],
     dir: &Path,
-    (major, minor): (u32, u32),
+    id: (u64, u64),
 ) -> Result<Vec<u8>, String> {
+    let (major, minor) = dev_numbers(id.0);
     let resolved = (sources.canonical)(dir)
         .map_err(|e| format!("{} cannot be resolved: {e}", dir.display()))?;
+    let again = (sources.stat)(&resolved).map_err(|e| {
+        format!(
+            "{}, the resolved path of {}, cannot be looked at: {e}",
+            resolved.display(),
+            dir.display()
+        )
+    })?;
+    if again != id {
+        let (again_major, again_minor) = dev_numbers(again.0);
+        return Err(format!(
+            "its device {major}:{minor} has no mountinfo line, and its resolved path {} is \
+             inode {} on device {again_major}:{again_minor}, not the directory (inode {} on \
+             {major}:{minor}): the path leaves this mount namespace (through /proc/<pid>/root) \
+             or changed while it was read, so no mount here is shown to hold it (ADR-067)",
+            resolved.display(),
+            again.1,
+            id.1
+        ));
+    }
     let lines = all_mount_lines(mountinfo)?;
     let mut deepest: Option<&Path> = None;
     for line in &lines {

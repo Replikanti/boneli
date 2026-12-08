@@ -2252,7 +2252,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without `nodev` other than `fuseblk`; every other type, a FUSE subtype
   and a list that cannot be read or parsed is "cannot be told" (the
   override). Where the directory's device has no mountinfo line (a btrfs
-  subvolume), the deepest mount holding its resolved path decides. The
+  subvolume), the deepest mount holding its resolved path decides, and
+  that path must be the directory itself, so a path through
+  `/proc/<pid>/root` into another mount namespace refuses. The
   overlay mark also compares inode numbers, so a decoy of its name does
   not pass. An ecryptfs root is also proved by a file made in the root
   that must appear in the root's lower directory, found by inode numbers
