@@ -2514,16 +2514,16 @@
    "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
    "epic": null,
    "order": 98,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "ce449bf7",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-04T08:13:06+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T16:39:52+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T03:41:39+00:00",
-   "issue": 210,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "2d373cf9",
-   "note": null
-  },
   {
    "at": "2026-12-08T03:42:23+00:00",
    "issue": 208,
@@ -3208,6 +3200,14 @@
    "to": "done",
    "by": "3416f4ef",
    "note": null
+  },
+  {
+   "at": "2026-12-08T16:39:52+00:00",
+   "issue": 221,
+   "from": "ready",
+   "to": "claimed",
+   "by": "ce449bf7",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:39:44+00:00",
+ "updated_at": "2026-12-08T16:39:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
