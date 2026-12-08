@@ -60,6 +60,15 @@ fn script(min_passed: u64) -> ReplicaScript {
         suites: suites(),
         no_report: Vec::new(),
         runner_paths: runner_paths(),
+        artifacts: false,
+    }
+}
+
+/// [`script`] with operator artifacts (ADR-070, D2).
+fn artifact_script() -> ReplicaScript {
+    ReplicaScript {
+        artifacts: true,
+        ..script(3)
     }
 }
 
@@ -150,6 +159,7 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         ),
         (b"replica-failing".to_vec(), failing_script()),
         (b"replica-nonzero".to_vec(), nonzero_script()),
+        (b"replica-artifact".to_vec(), artifact_script()),
     ]
 }
 
@@ -160,6 +170,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         refused: config(b"format = 2"),
         above: config(b"replica-above"),
         egress_hosts: vec![String::from("registry.npmjs.org:443")],
+        with_artifact: config(b"replica-artifact"),
         silent: config(b"replica-silent"),
         silent_single: Selection::Single {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
@@ -262,7 +273,10 @@ fn per_run_fixture_needs_data() {
         let mut s = script(3);
         s.max_live_copies = 0;
         contract::replica::Replicas {
-            adapter: MemoryReplica::new(vec![(b"replica".to_vec(), s)]),
+            adapter: MemoryReplica::new(vec![
+                (b"replica".to_vec(), s),
+                (b"replica-artifact".to_vec(), artifact_script()),
+            ]),
             ..replicas()
         }
     };
@@ -560,4 +574,63 @@ fn memory_replica_rules() {
         a.egress(&r.refused),
         Err(ReplicaError::Config { .. })
     ));
+}
+
+/// The artifact clause needs the operator's configuration, one `check`
+/// accepts; and the in-memory adapter refuses an agent's configuration
+/// with artifacts in `check`, `egress` and `prepare` without a pod, while
+/// an agent's configuration without them is served as before (ADR-070,
+/// D2).
+#[test]
+fn agent_artifact_fixture_and_memory_rule() {
+    let agent = || contract::replica::Replicas {
+        with_artifact: ReplicaConfig {
+            bytes: b"replica-artifact".to_vec(),
+            origin: ImageOrigin::Agent,
+        },
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(agent, &Pods),
+        "agent-config-declares-no-artifact",
+    );
+    let unknown = || contract::replica::Replicas {
+        with_artifact: config(b"no such configuration"),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(unknown, &Pods),
+        "agent-config-declares-no-artifact",
+    );
+    // A fixture that declares no artifact is a violation, not a pass.
+    let plain = || contract::replica::Replicas {
+        with_artifact: config(b"replica"),
+        ..replicas()
+    };
+    let violation = contract::replica::run(plain, &Pods).expect_err("not vacuous");
+    assert_eq!(violation.clause, "agent-config-declares-no-artifact");
+    let r = replicas();
+    let of_agent = |bytes: &[u8]| ReplicaConfig {
+        bytes: bytes.to_vec(),
+        origin: ImageOrigin::Agent,
+    };
+    let a = &r.adapter;
+    assert!(a.check(&of_agent(b"replica")).is_ok());
+    assert!(matches!(
+        a.check(&of_agent(b"replica-artifact")),
+        Err(ReplicaError::Config { .. })
+    ));
+    assert!(matches!(
+        a.egress(&of_agent(b"replica-artifact")),
+        Err(ReplicaError::Config { .. })
+    ));
+    assert!(matches!(
+        a.prepare(
+            &of_agent(b"replica-artifact"),
+            &r.workspace,
+            r.egress.clone()
+        ),
+        Err(ReplicaError::Config { .. })
+    ));
+    assert_eq!(a.pods_created(), 0);
 }

@@ -1916,6 +1916,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   never show a query or body bytes. `ArtifactUrl` is the configuration
   form of a source. No caller yet: the format, the operator-only rule and
   the placement come in part 2.
+- Replica artifacts, part 2 of 3 (#243, ADR-070 D1, D2 and D4): the
+  format gains `[[prepare.artifact]]` (`name`, `destination` under
+  `/tmp/`, per architecture `amd64`/`arm64` a `url`, `sha256` and exact
+  `bytes`, optional `redirect_hosts`), 1 to 8 entries, at most
+  268,435,456 bytes per artifact and per architecture's sum, and each
+  architecture's artifacts, every one charged in whole 64 KiB pages (the
+  largest Linux page size), within the Prepare pod's `tmp_bytes`; the
+  loader checks these bounds
+  before anything is fetched. A configuration an agent wrote is refused
+  for the key alone. `ReplicaPods::prepare` fetches the artifacts of its
+  platform before any pull or pod (`Parts::artifacts`, the composition
+  root's `Dial`; without one a configuration with artifacts is
+  `Config`), places each into the Prepare pod's `/tmp` right after
+  `create` with two fixed shell lines and base64 chunks of 98,301 bytes,
+  and reads it back with `cat` to check its length and SHA-256 again;
+  each of these execs is bounded by what is left of the placement
+  deadline. New contract clause
+  `agent-config-declares-no-artifact`, failed by a mutant: 116 clauses
+  and 144 mutant cases over all ports. `MemoryReplica`'s scripts gain
+  `artifacts`. `replica::artifact_placement` places a 200,000-byte
+  artifact in a real `node:22` Prepare pod of 4 processes.
 
 ### Changed
 

@@ -2096,3 +2096,493 @@ fn runner_paths_add_workspace_command_paths() {
         ]
     );
 }
+
+// ------------------------------------------------------ artifacts (ADR-070)
+
+/// The SHA-256 pins of the two Documenso assets ADR-070 measured.
+const PIN_AMD64: &str = "7c499a27924ce92ff3f695a18657fc99a31538cf6edff788ed51666e3fcdb38e";
+const PIN_ARM64: &str = "89d25afaef3809cd128c171948eb3db199401d5f35c85f1e48ecdd3f99660aeb";
+
+/// One `[[prepare.artifact]]` named `name` at `destination`, with both
+/// sources inline and `extra` lines after them.
+fn artifact_entry(name: &str, destination: &str, extra: &str) -> String {
+    format!(
+        "[[prepare.artifact]]\nname = \"{name}\"\ndestination = \"{destination}\"\n\
+         amd64 = {{ url = \"https://example.com/a/{name}-x64.gz\", sha256 = \"{PIN_AMD64}\", bytes = 1000 }}\n\
+         arm64 = {{ url = \"https://example.com/a/{name}-arm64.gz\", sha256 = \"{PIN_ARM64}\", bytes = 1000 }}\n\
+         {extra}\n"
+    )
+}
+
+/// [`VALID`] with `entries` before `[prepare.seal]`.
+fn with_artifacts(entries: &str) -> String {
+    valid_with("[prepare.seal]", &format!("{entries}\n[prepare.seal]"))
+}
+
+fn one_artifact() -> String {
+    with_artifacts(&artifact_entry("skia", "/tmp/a.gz", ""))
+}
+
+/// Without the key a configuration loads as before, with no artifact;
+/// so do the shipped ones, which declare none.
+#[test]
+fn artifact_key_absent_loads_as_before() {
+    assert!(accepted(VALID).prepare.artifacts.is_empty());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas");
+    for name in ["cal-diy.toml", "documenso.toml"] {
+        let text = std::fs::read_to_string(dir.join(name)).expect("a shipped replica");
+        assert!(accepted(&text).prepare.artifacts.is_empty(), "{name}");
+    }
+    let c = accepted(&one_artifact());
+    assert_eq!(c.prepare.artifacts.len(), 1);
+    let a = &c.prepare.artifacts[0];
+    assert_eq!(a.name, "skia");
+    assert_eq!(a.destination, "/tmp/a.gz");
+    assert!(a.redirect_hosts.is_empty());
+    let amd64 = a.source_on(Arch::Amd64).expect("amd64");
+    assert_eq!(amd64.url.to_string(), "https://example.com/a/skia-x64.gz");
+    assert_eq!(amd64.bytes, 1000);
+    assert_eq!(amd64.sha256[0], 0x7c);
+    assert_eq!(amd64.sha256[31], 0x8e);
+    assert_eq!(a.source_on(Arch::Arm64).expect("arm64").sha256[0], 0x89);
+}
+
+/// 1 to 8 entries: an empty array and a ninth entry are refused.
+#[test]
+fn artifact_count_bounds() {
+    let empty = valid_with(
+        "egress_port = 3128\n",
+        "egress_port = 3128\nartifact = []\n",
+    );
+    let detail = refused_at(&empty, "prepare.artifact");
+    assert!(detail.contains("0 entries"), "{detail}");
+    let many = |n: usize| {
+        with_artifacts(
+            &(0..n)
+                .map(|k| artifact_entry(&format!("a{k}"), &format!("/tmp/a{k}"), ""))
+                .collect::<String>(),
+        )
+    };
+    assert_eq!(accepted(&many(1)).prepare.artifacts.len(), 1);
+    assert_eq!(accepted(&many(8)).prepare.artifacts.len(), 8);
+    let detail = refused_at(&many(9), "prepare.artifact");
+    assert!(detail.contains("9 entries"), "{detail}");
+}
+
+/// Every key of an entry and of a source is listed, and every required
+/// one is there; the refusal names the key.
+#[test]
+fn artifact_keys_are_exact() {
+    refused_at(
+        &with_artifacts(&artifact_entry("a", "/tmp/a", "mode = \"0755\"")),
+        "prepare.artifact[0].mode",
+    );
+    let text = one_artifact().replacen(
+        "bytes = 1000 }",
+        &format!("bytes = 1000, sha512 = \"{PIN_AMD64}\" }}"),
+        1,
+    );
+    refused_at(&text, "prepare.artifact[0].amd64.sha512");
+    let entry = artifact_entry("a", "/tmp/a", "");
+    for (from, to, at) in [
+        ("name = \"a\"\n", "", "prepare.artifact[0].name"),
+        (
+            "destination = \"/tmp/a\"\n",
+            "",
+            "prepare.artifact[0].destination",
+        ),
+        (
+            "url = \"https://example.com/a/a-x64.gz\", ",
+            "",
+            "prepare.artifact[0].amd64.url",
+        ),
+        (
+            &format!("sha256 = \"{PIN_AMD64}\", "),
+            "",
+            "prepare.artifact[0].amd64.sha256",
+        ),
+        (", bytes = 1000 }", " }", "prepare.artifact[0].amd64.bytes"),
+    ] {
+        let text = with_artifacts(&edit(&entry, from, to));
+        let detail = refused_at(&text, at);
+        assert!(detail.ends_with("missing"), "{detail}");
+    }
+}
+
+/// An entry with neither architecture is refused; one with a single
+/// architecture loads and has no source on the other.
+#[test]
+fn artifact_needs_a_source() {
+    let entry = artifact_entry("a", "/tmp/a", "");
+    let amd64 = entry
+        .lines()
+        .find(|l| l.starts_with("amd64"))
+        .expect("amd64");
+    let arm64 = entry
+        .lines()
+        .find(|l| l.starts_with("arm64"))
+        .expect("arm64");
+    let neither = edit(&edit(&entry, amd64, ""), arm64, "");
+    let detail = refused_at(&with_artifacts(&neither), "prepare.artifact[0]");
+    assert!(detail.contains("no source"), "{detail}");
+    let only_amd64 = accepted(&with_artifacts(&edit(&entry, arm64, "")));
+    let a = &only_amd64.prepare.artifacts[0];
+    assert!(a.source_on(Arch::Amd64).is_some());
+    assert!(a.source_on(Arch::Arm64).is_none());
+    let only_arm64 = accepted(&with_artifacts(&edit(&entry, amd64, "")));
+    assert!(
+        only_arm64.prepare.artifacts[0]
+            .source_on(Arch::Amd64)
+            .is_none()
+    );
+}
+
+/// Names are unique, and no two destinations are equal or one beneath
+/// the other.
+#[test]
+fn artifact_names_and_destinations_unique() {
+    let names = artifact_entry("a", "/tmp/a", "") + &artifact_entry("a", "/tmp/b", "");
+    let detail = refused_at(&with_artifacts(&names), "prepare.artifact");
+    assert!(detail.contains("two artifacts are named"), "{detail}");
+    for (one, two) in [
+        ("/tmp/a", "/tmp/a"),
+        ("/tmp/a", "/tmp/a/b"),
+        ("/tmp/a/b", "/tmp/a"),
+    ] {
+        let both = artifact_entry("a", one, "") + &artifact_entry("b", two, "");
+        let detail = refused_at(&with_artifacts(&both), "prepare.artifact");
+        assert!(detail.contains("equal or one"), "{one} {two}: {detail}");
+    }
+    let apart = artifact_entry("a", "/tmp/a/b", "") + &artifact_entry("b", "/tmp/a/c", "");
+    accepted(&with_artifacts(&apart));
+    let near = artifact_entry("a", "/tmp/a", "") + &artifact_entry("b", "/tmp/ab", "");
+    accepted(&with_artifacts(&near));
+}
+
+/// A destination is `/tmp/` and a canonical relative path in visible
+/// ASCII, at most 4,096 bytes; `~` is a literal name.
+#[test]
+fn artifact_destination_forms() {
+    let at = |dest: &str| with_artifacts(&artifact_entry("a", dest, ""));
+    for dest in ["/tmp/a.gz", "/tmp/~/x", "/tmp/a-b_c.d/e+f"] {
+        assert_eq!(accepted(&at(dest)).prepare.artifacts[0].destination, dest);
+    }
+    let longest = format!("/tmp/{}", "a/".repeat(2_045) + "b");
+    assert_eq!(longest.len(), 4_096);
+    accepted(&at(&longest));
+    let over = format!("{longest}c");
+    for dest in [
+        "/tmp",
+        "/tmp/",
+        "/tmpx/a",
+        "/var/tmp/a",
+        "tmp/a",
+        "~/x",
+        "file:/tmp/x",
+        "/tmp/./a",
+        "/tmp/../etc/x",
+        "/tmp//a",
+        "/tmp/a/",
+        over.as_str(),
+        "/tmp/a b",
+        "/tmp/a\\tb",
+        "/tmp/a\\u00A0",
+        "/tmp/a\\u200B",
+        "/tmp/a\\uFF0Fb",
+        "/tmp/a\\u2215b",
+        "/tmp/a\\\\b",
+    ] {
+        refused_at(&at(dest), "prepare.artifact[0].destination");
+    }
+    // NUL never reaches the rule: the TOML subset refuses the escape, or
+    // the rule does.
+    assert!(matches!(
+        load_str(&at("/tmp/a\\u0000")),
+        Err(ReplicaError::Config { .. })
+    ));
+}
+
+/// A URL is the canonical `https` form of `ArtifactUrl`; GitHub's hosts
+/// are allowed here, while `[prepare] egress` still refuses them.
+#[test]
+fn artifact_url_forms() {
+    let github = "https://github.com/o/r/releases/download/v1/a.gz";
+    let with_url = |url: &str| one_artifact().replacen("https://example.com/a/skia-x64.gz", url, 1);
+    let c = accepted(&with_url(github));
+    assert_eq!(
+        c.prepare.artifacts[0]
+            .source_on(Arch::Amd64)
+            .expect("amd64")
+            .url
+            .to_string(),
+        github
+    );
+    refused_at(
+        &valid_with(
+            "egress = [\"registry.npmjs.org:443\"]",
+            "egress = [\"github.com:443\"]",
+        ),
+        "prepare.egress[0]",
+    );
+    let long = format!("https://example.com/{}", "a".repeat(2_049 - 20));
+    assert_eq!(long.len(), 2_049);
+    for url in [
+        "https://GitHub.com/o/r/a.gz",
+        "http://example.com/a.gz",
+        "HTTPS://example.com/a.gz",
+        "https://example.com/a.gz?x=1",
+        "https://example.com/a.gz#f",
+        "https://example.com/a%20b.gz",
+        "https://user@example.com/a.gz",
+        "https://example.com:443/a.gz",
+        "https://example.com:8443/a.gz",
+        "https://1.2.3.4/a.gz",
+        "https://[::1]/a.gz",
+        "https://example.com./a.gz",
+        "https://example.com/a//b.gz",
+        "https://example.com/a/../b.gz",
+        long.as_str(),
+    ] {
+        let detail = refused_at(&with_url(url), "prepare.artifact[0].amd64.url");
+        assert!(detail.contains("the artifact URL"), "{url}: {detail}");
+    }
+}
+
+/// `sha256` is exactly 64 lowercase hex digits; `bytes` is 1 to
+/// 268,435,456.
+#[test]
+fn artifact_pin_forms() {
+    let with_pin = |pin: &str| one_artifact().replacen(PIN_AMD64, pin, 1);
+    let upper = PIN_AMD64.to_uppercase();
+    let short = &PIN_AMD64[..63];
+    let long = format!("{PIN_AMD64}0");
+    let prefixed = format!("sha256:{PIN_AMD64}");
+    let g = format!("g{}", &PIN_AMD64[1..]);
+    for pin in [upper.as_str(), short, &long, &prefixed, &g] {
+        refused_at(&with_pin(pin), "prepare.artifact[0].amd64.sha256");
+    }
+    let with_bytes = |bytes: &str| {
+        // One artifact on amd64 only, so the per-architecture sum is the
+        // entry's own.
+        let entry = artifact_entry("a", "/tmp/a", "");
+        let arm64 = entry
+            .lines()
+            .find(|l| l.starts_with("arm64"))
+            .expect("arm64");
+        with_artifacts(&edit(
+            &edit(&entry, arm64, ""),
+            "bytes = 1000",
+            &format!("bytes = {bytes}"),
+        ))
+    };
+    for bytes in ["0", "268435457", "-1", "\"1000\"", "1.5"] {
+        assert!(
+            matches!(
+                load_str(&with_bytes(bytes)),
+                Err(ReplicaError::Config { .. })
+            ),
+            "{bytes}"
+        );
+    }
+    for bytes in ["0", "268435457", "-1", "\"1000\""] {
+        refused_at(&with_bytes(bytes), "prepare.artifact[0].amd64.bytes");
+    }
+    for (bytes, n) in [("1", 1), ("268435456", 268_435_456)] {
+        let c = accepted(&with_bytes(bytes));
+        assert_eq!(
+            c.prepare.artifacts[0]
+                .source_on(Arch::Amd64)
+                .expect("amd64")
+                .bytes,
+            n
+        );
+    }
+}
+
+/// Per architecture the pinned lengths together are at most
+/// 268,435,456; an entry on one architecture counts only there.
+#[test]
+fn artifact_sum_per_arch() {
+    let half = |name: &str, a: u64, b: u64| {
+        artifact_entry(name, &format!("/tmp/{name}"), "")
+            .replacen("bytes = 1000", &format!("bytes = {a}"), 1)
+            .replacen("bytes = 1000", &format!("bytes = {b}"), 1)
+    };
+    let fits = half("a", 134_217_728, 1) + &half("b", 134_217_728, 1);
+    accepted(&with_artifacts(&fits));
+    let over = half("a", 134_217_728, 1) + &half("b", 134_217_729, 1);
+    let detail = refused_at(&with_artifacts(&over), "prepare.artifact");
+    assert!(
+        detail.contains("amd64 artifacts hold 268435457 bytes"),
+        "{detail}"
+    );
+    let over_arm = half("a", 1, 134_217_728) + &half("b", 1, 134_217_729);
+    let detail = refused_at(&with_artifacts(&over_arm), "prepare.artifact");
+    assert!(
+        detail.contains("arm64 artifacts hold 268435457 bytes"),
+        "{detail}"
+    );
+    // An amd64-only entry does not count on arm64, nor the other way.
+    let entry = half("b", 134_217_729, 1);
+    let arm64 = entry
+        .lines()
+        .find(|l| l.starts_with("arm64"))
+        .expect("arm64");
+    let amd64_only = edit(&entry, arm64, "");
+    let mixed = half("a", 1, 134_217_728) + &amd64_only;
+    let c = accepted(&with_artifacts(&mixed));
+    assert!(c.prepare.artifacts[1].source_on(Arch::Arm64).is_none());
+}
+
+/// The pinned lengths of an architecture fit the Prepare pod's `/tmp`,
+/// where the destinations are, on any page size up to 64 KiB: each length
+/// is charged in whole pages of 65,536 B, and the charges together are at
+/// most `tmp_bytes`.
+#[test]
+fn artifact_fits_prepare_tmp() {
+    let text = |tmp: u64, sizes: &[u64]| {
+        let entries: String = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, bytes)| {
+                artifact_entry(&format!("a{n}"), &format!("/tmp/a{n}"), "")
+                    .replace("bytes = 1000", &format!("bytes = {bytes}"))
+            })
+            .collect();
+        edit(
+            &with_artifacts(&entries),
+            "tmp_bytes = 2147483648",
+            &format!("tmp_bytes = {tmp}"),
+        )
+    };
+    accepted(&text(65_536, &[65_536]));
+    let detail = refused_at(&text(65_536, &[65_537]), "prepare.artifact");
+    assert!(
+        detail.contains("limits.prepare.tmp_bytes 65536"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("amd64 artifacts take 131072 bytes in whole pages of 65536 bytes"),
+        "{detail}"
+    );
+    // The review's set: 5,000 bytes in all at `tmp_bytes` 5,000, which a
+    // 4 KiB-page tmpfs of 2 pages cannot hold.
+    let detail = refused_at(&text(5_000, &[1_667, 1_667, 1_666]), "prepare.artifact");
+    assert!(detail.contains("take 196608 bytes"), "{detail}");
+    // Two pages of 4 KiB fit 16 of them, but not two of 64 KiB.
+    let detail = refused_at(&text(65_536, &[4_096, 4_096]), "prepare.artifact");
+    assert!(detail.contains("take 131072 bytes"), "{detail}");
+    // Charges that end exactly on `tmp_bytes` fit; one byte less does not.
+    accepted(&text(131_072, &[65_536, 1]));
+    refused_at(&text(131_071, &[65_536, 1]), "prepare.artifact");
+}
+
+/// `redirect_hosts` holds 1 to 4 host names without a port or an
+/// address, canonical and unique; upper case is folded.
+#[test]
+fn redirect_host_forms() {
+    let with_hosts = |hosts: &str| {
+        with_artifacts(&artifact_entry(
+            "a",
+            "/tmp/a",
+            &format!("redirect_hosts = {hosts}"),
+        ))
+    };
+    let c = accepted(&with_hosts(
+        "[\"release-assets.githubusercontent.com\", \"Mirror.Example\"]",
+    ));
+    assert_eq!(
+        c.prepare.artifacts[0].redirect_hosts,
+        ["release-assets.githubusercontent.com", "mirror.example"]
+    );
+    accepted(&with_hosts(
+        "[\"a.example\", \"b.example\", \"c.example\", \"d.example\"]",
+    ));
+    for (hosts, at) in [
+        ("[]", "prepare.artifact[0].redirect_hosts"),
+        (
+            "[\"a.example\", \"b.example\", \"c.example\", \"d.example\", \"e.example\"]",
+            "prepare.artifact[0].redirect_hosts",
+        ),
+        (
+            "[\"a.example:443\"]",
+            "prepare.artifact[0].redirect_hosts[0]",
+        ),
+        ("[\"1.2.3.4\"]", "prepare.artifact[0].redirect_hosts[0]"),
+        ("[\"[::1]\"]", "prepare.artifact[0].redirect_hosts[0]"),
+        (
+            "[\"*.githubusercontent.com\"]",
+            "prepare.artifact[0].redirect_hosts[0]",
+        ),
+        ("[\"a example\"]", "prepare.artifact[0].redirect_hosts[0]"),
+        (
+            "[\"A.example\", \"a.example\"]",
+            "prepare.artifact[0].redirect_hosts[1]",
+        ),
+        ("\"a.example\"", "prepare.artifact[0].redirect_hosts"),
+    ] {
+        refused_at(&with_hosts(hosts), at);
+    }
+}
+
+/// An agent's configuration with the key is refused for the key alone,
+/// before any entry is read: valid entries, malformed ones and an empty
+/// array give the same refusal. The same bytes load as the operator's.
+#[test]
+fn agent_artifact_refused_before_its_entries() {
+    let policy = LoadPolicy::new(&["registry.npmjs.org:443"]).expect("a policy");
+    let agent = |text: &str| ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Agent,
+    };
+    let valid = one_artifact();
+    let malformed = with_artifacts("[[prepare.artifact]]\nname = \"A B\"\nsha512 = 1\n");
+    let empty = valid_with(
+        "egress_port = 3128\n",
+        "egress_port = 3128\nartifact = []\n",
+    );
+    let mut details = Vec::new();
+    for text in [&valid, &malformed, &empty] {
+        match load(&agent(text), &policy) {
+            Err(ReplicaError::Config { detail }) => details.push(detail),
+            other => panic!("expected Config, got {other:?}"),
+        }
+    }
+    assert!(
+        details[0].starts_with("prepare.artifact: "),
+        "{}",
+        details[0]
+    );
+    assert!(details[0].contains("agent"), "{}", details[0]);
+    assert!(details.iter().all(|d| *d == details[0]), "{details:?}");
+    for f in [crate::check, |c: &ReplicaConfig, p: &LoadPolicy| {
+        crate::egress(c, p).map(|_| ())
+    }] {
+        assert!(matches!(
+            f(&agent(&valid), &policy),
+            Err(ReplicaError::Config { .. })
+        ));
+    }
+    assert!(load(&agent(VALID), &policy).is_ok());
+    assert!(load(&operator(&valid), &policy).is_ok());
+}
+
+/// A source as an inline table and as a sub-table of the entry load to
+/// the same configuration: the TOML depth stays within 5.
+#[test]
+fn artifact_table_forms_agree() {
+    let inline = with_artifacts(&artifact_entry(
+        "a",
+        "/tmp/a",
+        "redirect_hosts = [\"release-assets.githubusercontent.com\"]",
+    ));
+    let sub = with_artifacts(&format!(
+        "[[prepare.artifact]]\nname = \"a\"\ndestination = \"/tmp/a\"\n\
+         redirect_hosts = [\"release-assets.githubusercontent.com\"]\n\n\
+         [prepare.artifact.amd64]\nurl = \"https://example.com/a/a-x64.gz\"\n\
+         sha256 = \"{PIN_AMD64}\"\nbytes = 1000\n\n\
+         [prepare.artifact.arm64]\nurl = \"https://example.com/a/a-arm64.gz\"\n\
+         sha256 = \"{PIN_ARM64}\"\nbytes = 1000\n"
+    ));
+    assert_eq!(accepted(&inline), accepted(&sub));
+}

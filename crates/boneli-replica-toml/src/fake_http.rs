@@ -298,3 +298,12 @@ fn head(status: u16, headers: &[(String, String)], framing: &str, value: &str) -
     response.headers = fields;
     response.encode().expect("encode")
 }
+
+/// A [`FakeHttp`] a test keeps while the adapter holds its `Dial`.
+pub(crate) struct Shared(pub(crate) Arc<FakeHttp>);
+
+impl Dial for Shared {
+    fn dial(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        self.0.dial(host, port, deadline)
+    }
+}
