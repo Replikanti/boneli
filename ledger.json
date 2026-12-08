@@ -2391,16 +2391,16 @@
    "title": "boneli-sandbox-linux: read mountinfo as bytes in the host preflight and fix the OrangeFS type name",
    "epic": null,
    "order": 93,
-   "state": "pr-review",
-   "owner": "2d373cf9",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 238,
    "note": "",
-   "updated_at": "2026-12-08T03:41:39+00:00",
+   "updated_at": "2026-12-08T06:06:56+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2687,14 +2687,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T22:42:23+00:00",
-   "issue": 216,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "6ed11ffc",
-   "note": null
-  },
   {
    "at": "2026-12-07T22:43:51+00:00",
    "issue": 228,
@@ -3086,6 +3078,14 @@
    "to": "pr-review",
    "by": "6ed11ffc",
    "note": null
+  },
+  {
+   "at": "2026-12-08T06:06:56+00:00",
+   "issue": 210,
+   "from": "pr-review",
+   "to": "done",
+   "by": "2d373cf9",
+   "note": null
   }
  ],
  "open": [
@@ -3109,7 +3109,6 @@
   204,
   205,
   208,
-  210,
   216,
   221,
   224,
@@ -3120,7 +3119,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T06:04:02+00:00",
+ "updated_at": "2026-12-08T06:06:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
