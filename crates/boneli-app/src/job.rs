@@ -10,8 +10,8 @@
 //! A failure also carries the job's [`Transcript`] (ADR-069, D3).
 //! [`JobFailure::new`] sets [`Transcript::NotRun`], which is true for every
 //! `Verifier` and `Forge` failure and for an agent failure before the model
-//! started; an agent adapter whose model ran adds the transcript with
-//! [`JobFailure::with_transcript`].
+//! started; an agent adapter whose model ran, or may have run, adds the
+//! transcript with [`JobFailure::with_transcript`].
 
 use alloc::format;
 use alloc::string::String;
@@ -89,8 +89,8 @@ impl JobFailure {
         }
     }
 
-    /// The same failure naming the job's transcript: the model ran
-    /// (ADR-069, D3).
+    /// The same failure naming the job's transcript: the model ran or may
+    /// have run (ADR-069, D3).
     pub fn with_transcript(self, transcript: Transcript) -> JobFailure {
         JobFailure { transcript, ..self }
     }
