@@ -32,7 +32,10 @@
 //!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
-//! With [`Knobs::exec_ms`] every exec moves the fake clock.
+//! With [`Knobs::exec_ms`] every exec moves the fake clock. As in a real
+//! sandbox, an exec that would run past its wall limit is ended there:
+//! the clock moves by the wall limit, the command does not run, and the
+//! exec ends `TimedOut`.
 //!
 //! The image store keeps the root filesystems it handed out until a test
 //! makes it forget them, and the sandbox, given the store, refuses to
@@ -156,7 +159,8 @@ pub(crate) struct Knobs {
     pub(crate) place_corrupt_at: Option<usize>,
     /// The first placement append writes one byte more.
     pub(crate) place_extra_byte: bool,
-    /// What every exec costs on the fake clock, in milliseconds.
+    /// What every exec costs on the fake clock, in milliseconds; one that
+    /// costs more than its wall limit times out at that limit.
     pub(crate) exec_ms: u64,
 }
 
@@ -536,7 +540,16 @@ impl Sandbox for FakeSandbox {
             limits: *limits,
         });
         if let Some(clock) = &self.clock {
-            clock.sleep_ms(inner.knobs.exec_ms);
+            let ms = inner.knobs.exec_ms;
+            clock.sleep_ms(ms.min(limits.wall_ms));
+            if ms > limits.wall_ms {
+                return Ok(ExecResult {
+                    status: ExitStatus::TimedOut,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    refusals: Refusals::none(),
+                });
+            }
         }
         if let Some(pod) = inner.pods.get(id.as_str())
             && !pod

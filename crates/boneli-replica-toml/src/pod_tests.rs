@@ -18,7 +18,7 @@ use crate::fake::{
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
     ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, Parts,
-    PartsProblem, RM, ReplicaPods, TOOL_WALL_MS,
+    PartsProblem, RM, ReplicaPods,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -2081,7 +2081,9 @@ fn artifacts_are_placed_before_the_first_step() {
     assert_eq!(cat.0.args, ["--", "/tmp/art/skia.gz"]);
     assert_eq!(cat.0.container.as_str(), "app");
     assert_eq!(cat.1.output_bytes, 200_000);
-    assert_eq!(cat.1.wall_ms, TOOL_WALL_MS);
+    // No time has passed on the fake clock: the whole placement deadline,
+    // 30,000 + 190 ms for 200,000 bytes.
+    assert_eq!(cat.1.wall_ms, 30_190);
     let start = calls
         .iter()
         .find_map(|c| match c {
@@ -2171,10 +2173,21 @@ fn placement_failures_abandon_the_pod() {
     assert_eq!(rig.sandbox.live_pods(), 0);
 }
 
-/// Each append's wall limit is the time left of the placement deadline,
-/// `connection + bytes / min_rate` from the start (30,000 + 187 ms for
-/// 196,602 bytes), and a deadline that passed after chunk 0 of 2 stops
-/// the placement with `Prepare`.
+/// The read-back's wall limit, when it ran.
+fn readback_wall(calls: &[Call]) -> Option<u64> {
+    calls.iter().find_map(|c| match c {
+        Call::Exec {
+            command, limits, ..
+        } if command.program == CAT => Some(limits.wall_ms),
+        _ => None,
+    })
+}
+
+/// Each line's wall limit, the read-back's included, is the time left of
+/// the placement deadline, `connection + bytes / min_rate` from the start
+/// (30,000 + 187 ms for 196,602 bytes). The fake ends an exec at its wall
+/// limit as a sandbox does, so a line handed less than it needs times out,
+/// and a deadline that has passed stops the placement with `Prepare`.
 #[test]
 fn placement_deadline() {
     let rig = Rig::knobs(|k| k.exec_ms = 7);
@@ -2195,26 +2208,27 @@ fn placement_deadline() {
         .expect("the start");
     assert_eq!(start_wall, 30_187);
     assert_eq!(appended(&calls).1, [30_180, 30_173]);
-    // 20 s per exec: the start leaves 10,187 ms for chunk 0, and chunk 1
-    // finds the deadline passed.
+    assert_eq!(readback_wall(&calls), Some(30_166));
+    // 20 s per exec: the start leaves 10,187 ms for chunk 0, which is
+    // ended there; chunk 1 is never sent.
     let rig = Rig::knobs(|k| k.exec_ms = 20_000);
     serving(&rig, "/a/x64.gz", &bytes);
-    let detail = prepare_refused(&rig.prepare(&config), "placement deadline of 30187 ms");
-    assert!(detail.contains("before chunk 1"), "{detail}");
+    let detail = prepare_refused(&rig.prepare(&config), "chunk 0: TimedOut");
+    assert!(!detail.contains("chunk 1"), "{detail}");
     let calls = rig.sandbox.calls();
     assert_eq!(appended(&calls).1, [10_187]);
+    assert_eq!(readback_wall(&calls), None);
     assert_eq!(rig.sandbox.live_pods(), 0);
-    // 1 ms left is still a try, with a wall of 1; none left stops it.
+    // 1 ms left is still a try, with a wall of 1, and an exec of 15,093 ms
+    // does not fit it.
     let rig = Rig::knobs(|k| k.exec_ms = 15_093);
     serving(&rig, "/a/x64.gz", &bytes);
-    rig.prepare(&config).expect("1 ms left");
-    assert_eq!(appended(&rig.sandbox.calls()).1, [15_094, 1]);
-    let rig = Rig::knobs(|k| k.exec_ms = 15_094);
-    serving(&rig, "/a/x64.gz", &bytes);
-    prepare_refused(&rig.prepare(&config), "before chunk 1");
-    assert_eq!(appended(&rig.sandbox.calls()).1, [15_093]);
+    prepare_refused(&rig.prepare(&config), "chunk 1: TimedOut");
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [15_094, 1]);
+    assert_eq!(readback_wall(&calls), None);
     // A deadline reached exactly is passed: 197,133 bytes give 30,188 ms,
-    // and two execs of 15,094 ms end on it.
+    // and two execs of 15,094 ms (the second exactly its wall) end on it.
     let bytes = asset(197_133, 7);
     let config = with_artifact_entries(&artifact_entry(
         "skia",
@@ -2224,8 +2238,32 @@ fn placement_deadline() {
     ));
     let rig = Rig::knobs(|k| k.exec_ms = 15_094);
     serving(&rig, "/a/x64.gz", &bytes);
-    prepare_refused(&rig.prepare(&config), "placement deadline of 30188 ms");
+    let detail = prepare_refused(&rig.prepare(&config), "placement deadline of 30188 ms");
+    assert!(detail.contains("before chunk 1"), "{detail}");
     assert_eq!(appended(&rig.sandbox.calls()).1, [15_094]);
+    // The read-back is bounded by the same deadline. 197,133 bytes are 3
+    // chunks, so 4 lines of 7,547 ms end exactly on 30,188 ms and the
+    // read-back never runs.
+    let rig = Rig::knobs(|k| k.exec_ms = 7_547);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let detail = prepare_refused(&rig.prepare(&config), "placement deadline of 30188 ms");
+    assert!(detail.contains("before the read-back"), "{detail}");
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [22_641, 15_094, 7_547]);
+    assert_eq!(readback_wall(&calls), None);
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    // With 7,546 ms per line, 4 ms are left for the read-back, which is
+    // ended there.
+    let rig = Rig::knobs(|k| k.exec_ms = 7_546);
+    serving(&rig, "/a/x64.gz", &bytes);
+    prepare_refused(
+        &rig.prepare(&config),
+        "reading /tmp/art/skia.gz back: TimedOut",
+    );
+    let calls = rig.sandbox.calls();
+    assert_eq!(appended(&calls).1, [22_642, 15_096, 7_550]);
+    assert_eq!(readback_wall(&calls), Some(4));
+    assert_eq!(rig.sandbox.live_pods(), 0);
 }
 
 /// Any fetch failure of the first or the second artifact (another body

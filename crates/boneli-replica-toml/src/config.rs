@@ -78,6 +78,11 @@ pub const MAX_ARTIFACTS: usize = 8;
 /// takes any pin, so this bound holds only because the loader checks it
 /// before anything is fetched.
 pub const MAX_ARTIFACT_BYTES: u64 = 268_435_456;
+/// What the Prepare pod's `/tmp` tmpfs charges a file against its size:
+/// whole pages of 4,096 B, the page size of both targets' usual kernels.
+/// Its size is rounded up to whole pages too; directories, names and
+/// inodes take none of them (ADR-070, D5).
+const TMPFS_PAGE_BYTES: u64 = 4_096;
 /// Redirect hosts of one artifact, inclusive (ADR-070, D5).
 pub const MAX_REDIRECT_HOSTS: usize = 4;
 /// The prefix of every artifact destination: the Prepare pod's `/tmp`.
@@ -1022,10 +1027,11 @@ const ARTIFACT_KEYS: &[&str] = &["name", "destination", "amd64", "arm64", "redir
 
 /// `prepare.artifact`: 1 to [`MAX_ARTIFACTS`] entries, unique names,
 /// destinations neither equal nor one beneath another, and per
-/// architecture a sum of pinned lengths within [`MAX_ARTIFACT_BYTES`] and
-/// the Prepare pod's `tmp_bytes`, where the destinations lie (ADR-070, D1
-/// and D5). These bounds are what keeps the fetch, which takes any pin,
-/// and the read-back within their memory.
+/// architecture a sum of pinned lengths within [`MAX_ARTIFACT_BYTES`] and,
+/// each length rounded up to whole tmpfs pages, within the Prepare pod's
+/// `tmp_bytes` rounded up the same way, where the destinations lie
+/// (ADR-070, D1 and D5). These bounds are what keeps the fetch, which
+/// takes any pin, and the read-back within their memory.
 fn artifacts(at: &str, value: &Value, tmp_bytes: u64) -> Res<Vec<Artifact>> {
     let items = as_array(at, value)?;
     count(at, items.len(), 1, MAX_ARTIFACTS)?;
@@ -1072,12 +1078,20 @@ fn artifacts(at: &str, value: &Value, tmp_bytes: u64) -> Res<Vec<Artifact>> {
                 ),
             ));
         }
-        if sum > tmp_bytes {
+        let pages = artifacts
+            .iter()
+            .filter_map(|a| a.source_on(arch))
+            .fold(0u64, |sum, s| {
+                sum.saturating_add(s.bytes.div_ceil(TMPFS_PAGE_BYTES))
+            });
+        let room = tmp_bytes.div_ceil(TMPFS_PAGE_BYTES);
+        if pages > room {
             return Err(refuse(
                 at,
                 format!(
-                    "the {} artifacts hold {sum} bytes together, more than the Prepare pod's \
-                     /tmp of limits.prepare.tmp_bytes {tmp_bytes}",
+                    "the {} artifacts take {pages} pages of {TMPFS_PAGE_BYTES} bytes in the \
+                     Prepare pod's /tmp, which has {room} for limits.prepare.tmp_bytes \
+                     {tmp_bytes}",
                     arch.key()
                 ),
             ));

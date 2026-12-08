@@ -71,7 +71,9 @@ entry has exactly the keys:
   GitHub hosts are allowed here.
 
 Per architecture, the sum of its sources' `bytes` is at most
-`MAX_ARTIFACT_BYTES` and at most the Prepare pod's `tmp_bytes`.
+`MAX_ARTIFACT_BYTES`, and their pages (each `bytes` rounded up to
+4,096 B) are at most the Prepare pod's `tmp_bytes` rounded up the same
+way (D5).
 
 An `ArtifactUrl` is `https://`, a host name in ADR-003's grammar with no
 port, IP address or userinfo, then a path of `/`-separated segments of
@@ -178,9 +180,9 @@ then read back with `cat -- <destination>` (output limit: the pinned
 length, so a longer file fails the exec) and hashed again on the runner;
 a different length or hash is `Prepare` and the pod is abandoned, with no
 step run and nothing sealed. The placement has its own deadline from
-the start line on (D5); each line's wall limit is the time left of it,
-and a deadline that has passed stops the placement before the next
-line. The configuration's
+the start line on (D5); the wall limit of each line and of the
+read-back is the time left of it, and a deadline that has passed stops
+the placement before the next line or the read-back. The configuration's
 own offline step turns the file into what the install needs, and the
 result is sealed with the dependency tree (ADR-058 D9). The first
 container must have `/bin/sh`, `/bin/mkdir` and `/usr/bin/base64` when
@@ -196,7 +198,7 @@ but costs more; see Alternatives.
 |-------|--------|------|------|
 | `MAX_ARTIFACTS` | 8 | chosen | 8 × the one artifact the first consumer needs. More entries only widen what a configuration fetches; fewer could not take a second native binary. |
 | `MAX_ARTIFACT_BYTES` | 268,435,456 per artifact and per architecture's sum | derived | The read-back of D4 is one exec output, which ADR-058 D8 caps at 256 MiB, so a larger artifact could not be checked again. The runner holds one architecture's artifacts plus one read-back, at most 512 MiB. It is 21.5 × the largest measured asset (12,479,848 B). |
-| Sum within `tmp_bytes` | per architecture | derived | The destinations are in the Prepare pod's `/tmp`; a sum above it would fail the placement after the fetch. |
+| Sum within `tmp_bytes` | per architecture, in pages: Σ ⌈`bytes` / 4,096⌉ ≤ ⌈`tmp_bytes` / 4,096⌉ | derived + measured | The destinations are in the Prepare pod's `/tmp`, a tmpfs of `size=tmp_bytes`; artifacts that do not fit would fail the placement after the fetch. tmpfs charges each file whole pages and rounds `size=` up to whole pages; directories, names and inodes take none (inodes count against `nr_inodes`, which the pod leaves at its default). Measured on Linux 7.3.6 x86_64 with an unprivileged tmpfs (`unshare -rm`): `size=5000` is 8,192 B; 1,667 + 1,667 B fit, a third file of 1,666 B gets ENOSPC; one file of 8,192 B fits and 8,193 B does not; at `size=8192`, 400 directories, or a 6-deep path with 200-character names, still leave room for two 4,096-B files, and a third file of 1 B gets ENOSPC. An exact byte sum would load the 1,667 / 1,667 / 1,666 set at `tmp_bytes = 5000` and refuse the 8,192-B file. 4,096 B is the page of x86_64 and of the usual arm64 kernels; on an arm64 kernel with 16 or 64 KiB pages the pod charges more than this bound counts, so a set near the bound can still fail the placement there. |
 | `MAX_REDIRECTS` | 2 | measured + 1 | GitHub makes one hop for both assets; one more absorbs an added hop on its side. At 1 such a change fails every fetch; each further hop widens where the first server can send the runner. |
 | `redirect_hosts` | 1 to 4 per artifact | chosen | 1 needed (`release-assets.githubusercontent.com`). 4 leaves room for a host move with the old and new names side by side; more turns the list into a suffix by other means. An empty list is refused because the key's absence already means "own host only". |
 | `MAX_HEAD_BYTES` | 16,384 | measured × 2.9 | The largest measured head, the 5,738-B `302`, which carries the 919-B `Location`. Too small fails a release host whose head grows; larger only lets a hostile server hold more runner memory per hop. |
@@ -209,7 +211,7 @@ but costs more; see Alternatives.
 | Attempts per request | 2 | ADR-066 D3 | One repeat when the request was never written; at most 6 dials per artifact. |
 | `CHUNK_BYTES` | 98,301 | derived | `MAX_ARG_STRLEN` is 131,072 bytes with its NUL; `4·⌈k/3⌉ ≤ 131,071` gives `k ≤ 98,301` (ADR-048, D3). Either measured asset is 127 chunks (98,301 × 126 = 12,385,926 < 12,395,685). At ADR-056 D7's 3.5 to 6.6 ms per append that is 0.44 to 0.84 s; at the 9.8 to 31.9 ms measured in part 2 (below), 1.2 to 4.1 s. |
 | Peak tasks of an append | 4 | derived | Anchor, `sh`, the `printf` subshell and `base64`; equal to the loader's minimum for a one-container pod (containers + 3), so artifacts need no larger `processes` limit. |
-| Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 4.1 s of appends. Each line gets what is left, at least 1 ms; with none left the placement stops. Lower fails a loaded runner's placement that would finish; higher only delays the failure of a hung exec, which each line's wall limit bounds anyway. |
+| Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 4.1 s of appends. Each line and the read-back get what is left, at least 1 ms; with none left the placement stops. Lower fails a loaded runner's placement that would finish; higher only delays the failure of a hung exec, which each line's wall limit bounds anyway. |
 
 Measured in part 2, `replica::artifact_placement` (dev host, x86_64,
 `node:22`, a Prepare pod of 4 processes, 2026-12-08): 200,000 bytes in

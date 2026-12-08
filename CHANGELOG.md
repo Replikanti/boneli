@@ -1920,16 +1920,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   format gains `[[prepare.artifact]]` (`name`, `destination` under
   `/tmp/`, per architecture `amd64`/`arm64` a `url`, `sha256` and exact
   `bytes`, optional `redirect_hosts`), 1 to 8 entries, at most
-  268,435,456 bytes per artifact and per architecture's sum, the sum also
-  within the Prepare pod's `tmp_bytes`; the loader checks these bounds
+  268,435,456 bytes per artifact and per architecture's sum, and each
+  architecture's artifacts in whole 4,096-B tmpfs pages within the Prepare
+  pod's `tmp_bytes` rounded up to pages; the loader checks these bounds
   before anything is fetched. A configuration an agent wrote is refused
   for the key alone. `ReplicaPods::prepare` fetches the artifacts of its
   platform before any pull or pod (`Parts::artifacts`, the composition
   root's `Dial`; without one a configuration with artifacts is
   `Config`), places each into the Prepare pod's `/tmp` right after
   `create` with two fixed shell lines and base64 chunks of 98,301 bytes,
-  each append bounded by the placement deadline, and reads it back with
-  `cat` to check its length and SHA-256 again. New contract clause
+  and reads it back with `cat` to check its length and SHA-256 again;
+  each of these execs is bounded by what is left of the placement
+  deadline. New contract clause
   `agent-config-declares-no-artifact`, failed by a mutant: 116 clauses
   and 144 mutant cases over all ports. `MemoryReplica`'s scripts gain
   `artifacts`. `replica::artifact_placement` places a 200,000-byte

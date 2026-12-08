@@ -705,9 +705,11 @@ where
 
     /// Places one fetched artifact into the first container's `/tmp` and
     /// checks it there again (ADR-070, D4): the start line, one append per
-    /// chunk, each with the time left of the placement deadline as its
-    /// wall limit, then `cat` of the destination, whose output must be the
-    /// pinned length with the pinned SHA-256 on the runner.
+    /// chunk, then `cat` of the destination, whose output must be the
+    /// pinned length with the pinned SHA-256 on the runner. Each of these
+    /// execs has the time left of the placement deadline as its wall
+    /// limit, and a deadline that has passed stops the placement before
+    /// the next one.
     fn place(
         &self,
         id: &SandboxId,
@@ -767,7 +769,7 @@ where
             run(PLACE_APPEND, vec![placement::encode(chunk)], wall_ms, &what)?;
         }
         let limits = Limits {
-            wall_ms: TOOL_WALL_MS,
+            wall_ms: left("the read-back")?,
             output_bytes: source.bytes,
         };
         let args = vec![String::from("--"), destination.clone()];
