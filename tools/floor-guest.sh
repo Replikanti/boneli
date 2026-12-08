@@ -247,8 +247,10 @@ step_tests() {
 
 # The fixtures of stacked_roots_on_real_overlays (ADR-049 D7): two ext4
 # images of 128 MiB, one with fast commits, loop-mounted, a tmpfs, and
-# overlays over each, as root inside the throwaway guest. The test binaries
-# stay unprivileged. `ready` is written last; `tests` refuses without it.
+# overlays over each, as root inside the throwaway guest, and one overlay
+# whose upper directory another overlay is mounted over (ADR-067). The
+# test binaries stay unprivileged. `ready` is written last; `tests`
+# refuses without it.
 step_stacked() {
   # Variables for tools/test-floor.sh only.
   d=${FLOOR_STACKED_DIR-/mnt/boneli-stacked}
@@ -258,7 +260,7 @@ step_stacked() {
   echo "mke2fs: $(sudo mke2fs -V 2>&1 | head -n 1)"
   dir=$(mktemp -d)
   sudo mkdir -p "$img" "$d/fc" "$d/nofc" "$d/tmp" "$d/lower" "$d/stale" \
-    "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale"
+    "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale" "$d/ovl-mirror"
   # ADR-049's mkfs flags: no lazy init, so no background writes.
   sudo mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 -O fast_commit "$img/fc.img" 128M
   sudo mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$img/nofc.img" 128M
@@ -292,8 +294,18 @@ step_stacked() {
   sudo mount --no-canonicalize -t overlay overlay \
     -o "lowerdir=$d/lower,upperdir=$d/stale/upper,workdir=$d/stale/work" "$d/ovl-stale"
   sudo mount --bind "$d/nofc/s" "$d/stale"
-  sudo chown runner:runner "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale" "$d/fc/plain"
-  for m in fc nofc tmp ovl-fc ovl-nofc ovl-tmpfs ovl-stale stale; do
+  # ovl-mirror: an overlay with its upper directory on nofc, then a
+  # read-only overlay of that directory and an empty one mounted over the
+  # directory's path: the mark shows through it, and its type, overlay,
+  # is listed nodev (ADR-067). An overlay without an upper layer needs two
+  # lower ones; index=off, since its first lower is in use as an upper.
+  sudo mkdir -p "$d/nofc/m/upper" "$d/nofc/m/work" "$d/nofc/m/empty"
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "lowerdir=$d/lower,upperdir=$d/nofc/m/upper,workdir=$d/nofc/m/work" "$d/ovl-mirror"
+  sudo mount --no-canonicalize -t overlay overlay \
+    -o "ro,index=off,lowerdir=$d/nofc/m/upper:$d/nofc/m/empty" "$d/nofc/m/upper"
+  sudo chown runner:runner "$d/ovl-fc" "$d/ovl-nofc" "$d/ovl-tmpfs" "$d/ovl-stale" "$d/ovl-mirror" "$d/fc/plain"
+  for m in fc nofc tmp ovl-fc ovl-nofc ovl-tmpfs ovl-stale stale ovl-mirror nofc/m/upper; do
     findmnt -n -o TARGET,FSTYPE,SOURCE,OPTIONS "$d/$m"
   done
   rm -rf "$dir"

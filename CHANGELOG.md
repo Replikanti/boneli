@@ -2244,6 +2244,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `agent::inherited_writer_fails_the_job` and the real-binary check T12
   `real_claude_descendants_cannot_reach_its_output`, which prints every
   descriptor of claude's exec (ADR-062 M4).
+- `boneli-sandbox-linux` (#198, ADR-067): the stacked-root check of the
+  fast commit preflight proves identity instead of trusting a list of
+  types. An overlay's upper or an ecryptfs root's lower directory passes
+  on its own type only where that is ext2, ext3 or ext4 (judged as
+  before), tmpfs, ramfs or rootfs, or a type `/proc/filesystems` lists
+  without `nodev` other than `fuseblk`; every other type, a FUSE subtype
+  and a list that cannot be read or parsed is "cannot be told" (the
+  override). Where the directory's device has no mountinfo line (a btrfs
+  subvolume), the deepest mount holding its resolved path decides. The
+  overlay mark also compares inode numbers, so a decoy of its name does
+  not pass. An ecryptfs root is also proved by a file made in the root
+  that must appear in the root's lower directory, found by inode numbers
+  within 2^20 directory entries, and be gone there once removed, so a
+  clone with the source's file system id over its path refuses. The floor
+  guest's stacked step adds an overlay whose upper directory a read-only
+  overlay covers, refused as `nodev` (`8 of 8 verdicts`).
 - `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
   `/proc/self/mountinfo` and `/proc/1/mountinfo` as bytes. A host with a
   mount point that is not UTF-8, anywhere, is no longer refused: before,

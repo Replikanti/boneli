@@ -418,7 +418,7 @@ printf "Filesystem features:      %s\nTotal journal size:       16M\nFast commit
               "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/fc-link/ovl/upper,workdir=$d/fc/ovl/work $d/ovl-fc" \
               "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/nofc/ovl/upper,workdir=$d/nofc/ovl/work $d/ovl-nofc" \
               "mount --no-canonicalize -t overlay overlay -o lowerdir=$d/lower,upperdir=$d/tmp/ovl/upper,workdir=$d/tmp/ovl/work $d/ovl-tmpfs" \
-              "chown runner:runner $d/ovl-fc $d/ovl-nofc $d/ovl-tmpfs $d/ovl-stale $d/fc/plain"; do
+              "chown runner:runner $d/ovl-fc $d/ovl-nofc $d/ovl-tmpfs $d/ovl-stale $d/ovl-mirror $d/fc/plain"; do
     grep -qxF -- "$line" "$fakes/calls" || fail_msg "calls lack: $line" || return 1
   done
   # ovl-stale between the two binds at stale.
@@ -428,6 +428,13 @@ printf "Filesystem features:      %s\nTotal journal size:       16M\nFast commit
     'mount --no-canonicalize -t overlay overlay -o lowerdir=lower,upperdir=stale/upper,workdir=stale/work ovl-stale' \
     'mount --bind nofc/s stale' > "$tmp/stale.want"
   cmp -s "$tmp/stale" "$tmp/stale.want" || fail_msg "stale mounts: $(cat "$tmp/stale")" || return 1
+  # ovl-mirror, then a read-only overlay of its upper directory over that
+  # directory's path (ADR-067).
+  grep -E '^mount .*(ovl-mirror|nofc/m/upper)$' "$fakes/calls" | sed "s|$d/||g" > "$tmp/mirror"
+  printf '%s\n' \
+    'mount --no-canonicalize -t overlay overlay -o lowerdir=lower,upperdir=nofc/m/upper,workdir=nofc/m/work ovl-mirror' \
+    'mount --no-canonicalize -t overlay overlay -o ro,index=off,lowerdir=nofc/m/upper:nofc/m/empty nofc/m/upper' > "$tmp/mirror.want"
+  cmp -s "$tmp/mirror" "$tmp/mirror.want" || fail_msg "mirror mounts: $(cat "$tmp/mirror")" || return 1
   [ "$(readlink "$d/fc-link")" = fc ] || fail_msg "fc-link: $(readlink "$d/fc-link")" || return 1
   [ "$(tail -n 1 "$fakes/calls")" = "sudo touch $d/ready" ] ||
     fail_msg "ready is not written last: $(tail -n 1 "$fakes/calls")" || return 1
@@ -451,7 +458,7 @@ printf "Filesystem features:      %s\nTotal journal size:       16M\nFast commit
   # floor.yml runs the step before the host tests and looks for the
   # host test's summary line.
   has "$root/.github/workflows/floor.yml" 'run: sh tools/floor-vm.sh run stacked' || return 1
-  has "$root/.github/workflows/floor.yml" 'stacked_roots_on_real_overlays: 7 of 7 verdicts as expected'
+  has "$root/.github/workflows/floor.yml" 'stacked_roots_on_real_overlays: 8 of 8 verdicts as expected'
 }
 
 glibc_version_order() {

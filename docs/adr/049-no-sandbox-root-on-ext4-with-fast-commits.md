@@ -458,10 +458,13 @@ floor guest has no FUSE tools.
     file system at the bottom has no fast commits (the override). Types
     that can mirror a directory but are not listed in D7 step 5 pass on
     their own type. OrangeFS registers as `pvfs2`, not the `orangefs` of
-    D7 step 5; ADR-063 lists it (#210).
+    D7 step 5; ADR-063 lists it (#210). Closed by ADR-067 (#198): a
+    backing directory passes only on a type the kernel stores on a device
+    of its own.
   - Two file systems with one file system id (ext4 images cloned with one
     UUID) and one source inode number cannot be told apart by the ecryptfs
-    proof.
+    proof. Closed by ADR-067 (#198): a file made in the root must appear
+    in the root's lower directory.
   - ecryptfs is tested on fixtures built from the source lines of Context
     only: a real ecryptfs mount needs an auth token in the kernel keyring
     (`ecryptfs_sig=`), and the offline floor guest has nothing to make one

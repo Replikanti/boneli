@@ -787,7 +787,8 @@ enum Verdict {
 }
 
 /// The stacked-root check of ADR-049 D7 on real overlays over loop-mounted
-/// ext4 with and without fast commits, and a tmpfs (made by the floor
+/// ext4 with and without fast commits, and a tmpfs, and on one whose upper
+/// directory a read-only overlay covers (ADR-067) (made by the floor
 /// guest's `stacked` step): each fresh root gets the verdict of its
 /// fixture, by kind, with the real stat, mark and probes. Prints every
 /// verdict and a summary line `floor.yml` looks for.
@@ -805,7 +806,7 @@ fn stacked_roots_on_real_overlays() {
     let base = PathBuf::from(base);
     // In this order: the first `ovl-fc` check probes, so its counters have
     // moved by the last one.
-    let cases: [(&str, u32, Verdict); 7] = [
+    let cases: [(&str, u32, Verdict); 8] = [
         (
             "ovl-fc",
             preflight::FAST_COMMIT_PROBES,
@@ -820,6 +821,11 @@ fn stacked_roots_on_real_overlays() {
         ),
         (
             "ovl-stale",
+            preflight::FAST_COMMIT_PROBES,
+            Verdict::CannotTell,
+        ),
+        (
+            "ovl-mirror",
             preflight::FAST_COMMIT_PROBES,
             Verdict::CannotTell,
         ),
@@ -870,6 +876,14 @@ fn stacked_roots_on_real_overlays() {
                 "{text}"
             ),
             ("ovl-stale", _) => assert!(text.contains("did not appear"), "{text}"),
+            // The mark showed through the read-only overlay over the upper
+            // directory's path; its type is listed nodev (ADR-067).
+            ("ovl-mirror", _) => assert!(
+                text.contains("is on overlay, whose upper directory")
+                    && text.contains("/nofc/m/upper is on overlay, which is not shown to keep")
+                    && text.contains("lists it as nodev"),
+                "{text}"
+            ),
             ("ovl-nofc", 3) => {
                 // Three real probes through the overlay left the upper's
                 // counters at 0.
