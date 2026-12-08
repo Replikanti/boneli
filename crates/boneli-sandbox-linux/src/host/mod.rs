@@ -33,7 +33,10 @@ use boneli_sys::Parent;
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC};
 
 use crate::tree::Workspace;
-use crate::{HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError};
+use crate::{
+    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig,
+    Rootfs, RootfsError,
+};
 
 mod contract;
 mod isolation;
@@ -335,8 +338,11 @@ fn base_layer(dir: &Path) {
 struct Host {
     adapter: LinuxSandbox,
     leases: SharedLeases,
-    /// After the adapter, whose root lies in it.
+    /// After the adapter, whose root lies in it unless the test chose
+    /// another.
     scratch: Scratch,
+    /// The adapter's root.
+    root: PathBuf,
     broker: OnceLock<(SocketDir, UnixListener)>,
 }
 
@@ -375,6 +381,33 @@ impl Host {
         change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
         shim: impl FnOnce(&Scratch) -> PathBuf,
     ) -> Host {
+        Host::build_at(tag, parent, change, shim, None, DEFAULT_LAYER_DISK_BUDGET)
+    }
+
+    /// An adapter whose sealed layers have the disk budget `budget`
+    /// (ADR-064), with its root at `root`, a path that does not exist yet,
+    /// or in the scratch directory.
+    fn with_disk(tag: &str, root: Option<PathBuf>, budget: u64) -> Host {
+        Host::build_at(
+            tag,
+            parent(),
+            |_, images| images,
+            |_| PathBuf::new(),
+            root,
+            budget,
+        )
+    }
+
+    /// [`Host::build`] with the root at `root`, or in the scratch directory,
+    /// and the layer disk budget `budget`.
+    fn build_at(
+        tag: &str,
+        parent: Parent,
+        change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
+        shim: impl FnOnce(&Scratch) -> PathBuf,
+        root: Option<PathBuf>,
+        budget: u64,
+    ) -> Host {
         let scratch = Scratch::new(tag);
         let base = scratch.path("base");
         fs::create_dir(&base).expect("mkdir base");
@@ -392,21 +425,24 @@ impl Host {
         let images = change(&scratch, images);
         let shim = Some(shim(&scratch)).filter(|p| !p.as_os_str().is_empty());
         let shared = SharedLeases::default();
+        let root = root.unwrap_or_else(|| scratch.path("root"));
         let adapter = LinuxSandbox::new(LinuxSandboxConfig {
             parent,
-            root: scratch.path("root"),
+            root: root.clone(),
             rootfs: Box::new(TestRootfs {
                 images,
                 leases: Arc::clone(&shared),
             }),
             host: overrides(),
             shim,
+            layer_disk_budget: budget,
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
         Host {
             adapter,
             leases: shared,
             scratch,
+            root,
             broker: OnceLock::new(),
         }
     }
@@ -474,14 +510,14 @@ impl Host {
 
     /// The entries of the adapter's pod directory.
     fn pod_dirs(&self) -> usize {
-        fs::read_dir(self.scratch.path("root/pods"))
+        fs::read_dir(self.root.join("pods"))
             .expect("list the pod directories")
             .count()
     }
 
     /// The entries of the adapter's layer directory.
     fn layer_dirs(&self) -> usize {
-        fs::read_dir(self.scratch.path("root/layers"))
+        fs::read_dir(self.root.join("layers"))
             .expect("list the layer directories")
             .count()
     }

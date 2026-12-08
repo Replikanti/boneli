@@ -185,6 +185,9 @@ run deadline, or drops the adapter, would wait with it.
   look splits the read or the sort; the per-name opens between them are
   looked at, so a flag lands in one of the two, and the wait is the
   longer one, not their sum. The sort is the longer one for long names.
+  ADR-064 D1 adds one item: the write-back of one file whose blocks take
+  more than 256 KiB, which its extent count waits for after the file's
+  last chunk; the flag is looked at before it, not during it.
 - The sort compares two names' common length as one slice, a `memcmp`,
   and then at most three bytes one at a time (`Child::tree_order`). It
   first compared the keys byte by byte through a chained iterator, and
@@ -364,7 +367,9 @@ the code, not measured unless the line says so:
   sweep did not cover, and the layer keeps that disk until `release`. A
   hard bound would have to measure what the runner actually wrote, for
   example the allocated blocks of the written tree, and fail the seal
-  closed above a budget; this ADR does not do that.
+  closed above a budget; this ADR does not do that. ADR-064 closes this
+  limit: every seal charges the blocks it wrote and fails closed above
+  the operator's per-layer budget, `layer_disk_budget`.
 - **Memory.** The seal's copier holds no file data (it writes each entry
   as it comes); its memory is the walk's name lists, which the name cap
   bounds. Per name the walk holds, at most: 24 bytes in the listing's

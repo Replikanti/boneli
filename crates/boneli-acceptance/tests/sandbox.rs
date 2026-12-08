@@ -61,7 +61,8 @@ use boneli_domain::RunId;
 use boneli_https::Sha256;
 use boneli_oci::{AgentExemption, OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_sandbox_linux::{
-    HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
+    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig,
+    Rootfs, RootfsError,
 };
 use boneli_sys::Parent;
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, Workspace};
@@ -173,6 +174,7 @@ fn pod_of_node_and_postgres() {
             allow_yama_ptrace_scope: true,
         },
         shim: None,
+        layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
     })
     .unwrap_or_else(|e| panic!("new: {e}"));
     let spec = SandboxSpec {
@@ -511,6 +513,7 @@ impl DbPod {
                     allow_yama_ptrace_scope: true,
                 },
                 shim: None,
+                layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
             })
             .unwrap_or_else(|e| panic!("new: {e}")),
         );

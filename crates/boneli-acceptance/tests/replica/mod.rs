@@ -37,7 +37,9 @@ use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_replica_toml::{
     DataAdapter, DataPlan, EGRESS_BROKER, LoadPolicy, Parts, ReplicaPods, load,
 };
-use boneli_sandbox_linux::{HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH};
+use boneli_sandbox_linux::{
+    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH,
+};
 
 mod cal;
 mod documenso;
@@ -357,6 +359,7 @@ fn linux_sandbox(
                 allow_yama_ptrace_scope: true,
             },
             shim: Some(shim),
+            layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
         })
         .unwrap_or_else(|e| panic!("new: {e}")),
     )

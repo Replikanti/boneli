@@ -70,7 +70,7 @@ pub(crate) struct Faults {
     unwritten: Mutex<Vec<(PathBuf, bool)>>,
     /// What every seal's copier gave, in order.
     #[cfg(test)]
-    copies: Mutex<Vec<Result<(), TreeError>>>,
+    copies: Mutex<Vec<Result<u64, TreeError>>>,
 }
 
 #[cfg(test)]
@@ -204,7 +204,7 @@ impl Faults {
     }
 
     /// Records what a seal's copier gave.
-    pub(crate) fn copied(&self, copied: &Result<(), TreeError>) {
+    pub(crate) fn copied(&self, copied: &Result<u64, TreeError>) {
         self.copies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -212,7 +212,7 @@ impl Faults {
     }
 
     /// Takes what [`Faults::copied`] recorded, in order.
-    pub(crate) fn take_copies(&self) -> Vec<Result<(), TreeError>> {
+    pub(crate) fn take_copies(&self) -> Vec<Result<u64, TreeError>> {
         std::mem::take(&mut self.copies.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -232,7 +232,7 @@ impl Faults {
 
 #[cfg(not(test))]
 impl Faults {
-    pub(crate) fn copied(&self, _: &Result<(), TreeError>) {}
+    pub(crate) fn copied(&self, _: &Result<u64, TreeError>) {}
 
     pub(crate) fn exec_started(&self, _: &mut Child, _: &AtomicBool) {}
 

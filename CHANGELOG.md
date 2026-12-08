@@ -1880,6 +1880,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   four that fail in four ways, one with no test and one whose test
   name holds a line break. A configuration without `runner_paths` is
   now refused.
+- `boneli-sandbox-linux` (#208, ADR-064): a disk budget for sealed
+  layers. The seal charges every node it creates 4,096 bytes before it
+  is created, its blocks (`st_blocks` × 512) with 1/32 of them on top
+  once it is complete and, for a file of more than one 4 KiB block,
+  512 bytes for each extent past its first: for a file whose blocks take
+  up to 256 KiB (`tree::FIEMAP_ABOVE_BYTES`) the most extents they can
+  form, one per 4 KiB block (`tree::most_extents`), for a larger one
+  those FIEMAP counts after writing the file back
+  (`boneli_sys::fs::extent_count`, new); and it fails closed past
+  `LinuxSandboxConfig::layer_disk_budget` (new field; default
+  `DEFAULT_LAYER_DISK_BUDGET`, 12 GiB): a node whose fixed charge does
+  not fit is not created, a file's data is copied only up to the room
+  left, and the partial layer is removed (`Problem::DiskBudget`).
+  `LinuxSandbox::layer_charge` reports a live layer's charge, and
+  `tree::copy_tree` takes the budget and returns the charge. The `sandbox`
+  legs of CI make loop-mounted ext4, xfs (with parent pointers on
+  x86_64, without on both) and btrfs fixtures (crc32c, sha256, and sha256
+  under `compress-force=zstd`, and `btrfs-frag`, whose free space is
+  4 KiB holes, so a file is split into 4 KiB extents), and
+  `seal_disk_budget_on_real_file_systems` checks the charge against what
+  each file system used and refuses a tree under every seal cap over a
+  budget of half its charge. The replica acceptance prints each layer's
+  charge and its files by the bytes of their blocks. ADR-057's known
+  limit "no disk budget" points to ADR-064.
 
 ### Changed
 

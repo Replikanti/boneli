@@ -1264,15 +1264,27 @@ fn layer(tag: &str) -> Scratch {
     Scratch::new(tag)
 }
 
-/// The seal's copier with a stop flag nothing sets.
+/// The seal's copier with a stop flag nothing sets and no disk budget.
 fn copy_tree(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
-) -> Result<(), TreeError> {
+) -> Result<u64, TreeError> {
+    budgeted(root, paths, target, caps, u64::MAX)
+}
+
+/// The seal's copier with a stop flag nothing sets and the disk budget
+/// `budget`.
+fn budgeted(
+    root: BorrowedFd<'_>,
+    paths: &[RelativePath],
+    target: &Path,
+    caps: &Caps,
+    budget: u64,
+) -> Result<u64, TreeError> {
     static GO: AtomicBool = AtomicBool::new(false);
-    super::copy_tree(root, paths, target, caps, &GO)
+    super::copy_tree(root, paths, target, caps, &GO, budget)
 }
 
 #[test]
@@ -1641,6 +1653,7 @@ fn seal_stopped_writes_nothing() {
         &target.0,
         &caps(),
         &stop,
+        u64::MAX,
     ));
     assert_eq!(problem, Problem::Stopped);
     assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
@@ -1730,4 +1743,468 @@ fn export_skips_dependency_mounts() {
     for d in [dir, covered.to_str().expect("UTF-8")] {
         let _ = std::process::Command::new("umount").arg(d).status();
     }
+}
+
+/// What the seal charges for the tree under `target`, recomputed from
+/// `lstat` of every node in it, the target itself included: the fixed
+/// [`NODE_METADATA_CHARGE`], the node's blocks with their checksum share
+/// and, for a file whose blocks take more than [`ONE_EXTENT_BYTES`],
+/// [`EXTENT_CHARGE`] for each extent past its first: [`most_extents`] of
+/// its blocks up to [`FIEMAP_ABOVE_BYTES`], the extents FIEMAP counts
+/// above (ADR-064, D1). Independent of the file system: no block or
+/// extent count is written down.
+fn recomputed(target: &Path) -> u64 {
+    charged_as(target, |bytes, file| {
+        if bytes <= FIEMAP_ABOVE_BYTES {
+            Some(most_extents(bytes))
+        } else {
+            boneli_sys::fs::extent_count(file.as_fd()).expect("fiemap")
+        }
+    })
+}
+
+/// The charge of the tree under `target` were every file of more than one
+/// block charged the extents FIEMAP counts, as the seal charged before
+/// [`FIEMAP_ABOVE_BYTES`]: what the seal's charge must never be below.
+fn fiemap_recomputed(target: &Path) -> u64 {
+    charged_as(target, |_, file| {
+        boneli_sys::fs::extent_count(file.as_fd()).expect("fiemap")
+    })
+}
+
+/// The charge of the tree under `target` by `lstat` of every node, with
+/// `extents` asked for the extents of a file whose blocks take more than
+/// [`ONE_EXTENT_BYTES`], given those bytes and the open file.
+fn charged_as(target: &Path, extents: impl Fn(u64, &File) -> Option<u64>) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![target.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        let meta = fs::symlink_metadata(&at).expect("lstat");
+        total += NODE_METADATA_CHARGE + data_charge(meta.blocks() * 512).expect("no overflow");
+        if meta.is_file() && meta.blocks() * 512 > ONE_EXTENT_BYTES {
+            let file = File::open(&at).expect("open");
+            if let Some(extents) = extents(meta.blocks() * 512, &file) {
+                total += extents.saturating_sub(1) * EXTENT_CHARGE;
+            }
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+    }
+    total
+}
+
+/// ADR-064: the budget's default and the constants of the charge.
+#[test]
+fn default_layer_disk_budget() {
+    assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12_884_901_888);
+    assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12 << 30);
+    assert_eq!(NODE_METADATA_CHARGE, 4_096);
+    assert_eq!(DATA_CHECKSUM_DIVISOR, 32);
+    assert_eq!(EXTENT_CHARGE, 512);
+    assert_eq!(ONE_EXTENT_BYTES, 4_096);
+    assert_eq!(FIEMAP_ABOVE_BYTES, 262_144);
+}
+
+/// ADR-064 D1: the charge of one node, by the worked values.
+#[test]
+fn disk_charge_arithmetic() {
+    let node = |bytes: u64| NODE_METADATA_CHARGE + data_charge(bytes).expect("no overflow");
+    assert_eq!(node(0), 4_096, "an empty file or a btrfs directory");
+    assert_eq!(node(4_096), 8_320, "a 1-byte file on 4 KiB blocks");
+    assert_eq!(node(8_192), 12_544, "a 4,097-byte file on 4 KiB blocks");
+    assert_eq!(data_charge(32), Some(33));
+    assert_eq!(data_charge(33), Some(35));
+    assert_eq!(data_charge(1), Some(2));
+    // The meter: a node and its 8 blocks of 512 bytes.
+    let mut meter = DiskMeter::new(u64::MAX);
+    meter.node().expect("a node");
+    meter.blocks(8).expect("its blocks");
+    assert_eq!(meter.charged(), 8_320);
+    // A file's extents: none and the first are not charged, each one past
+    // the first is.
+    meter.extents(0).expect("no extents");
+    meter.extents(1).expect("one extent");
+    assert_eq!(meter.charged(), 8_320);
+    meter.extents(3).expect("three extents");
+    assert_eq!(meter.charged(), 8_320 + 2 * 512);
+    // The extents a file's blocks can form, one per 4 KiB block.
+    assert_eq!(most_extents(0), 0);
+    assert_eq!(most_extents(512), 1);
+    assert_eq!(most_extents(4_096), 1, "one block: no extent charged");
+    assert_eq!(most_extents(4_608), 2);
+    assert_eq!(most_extents(8_192), 2, "a 4,097-byte file on 4 KiB blocks");
+    assert_eq!(most_extents(FIEMAP_ABOVE_BYTES), 64);
+    assert_eq!(most_extents(u64::MAX), u64::MAX / 4_096 + 1, "no overflow");
+    // The most a file at the threshold is charged for its extents: 63 ×
+    // 512, an eighth of its blocks less 512.
+    let mut meter = DiskMeter::new(u64::MAX);
+    meter
+        .extents(most_extents(FIEMAP_ABOVE_BYTES))
+        .expect("the threshold's extents");
+    assert_eq!(meter.charged(), 32_256);
+    assert_eq!(meter.charged(), FIEMAP_ABOVE_BYTES / 8 - EXTENT_CHARGE);
+}
+
+/// Sums near 2^64 are refused as over the budget, never wrapped.
+#[test]
+fn disk_meter_refuses_on_overflow() {
+    let over = Problem::DiskBudget { max: u64::MAX };
+    let mut meter = DiskMeter::new(u64::MAX);
+    assert_eq!(meter.blocks(u64::MAX), Err(over.clone()), "st_blocks × 512");
+    assert_eq!(
+        meter.blocks(u64::MAX / 512),
+        Err(over.clone()),
+        "the checksum share on top"
+    );
+    assert_eq!(data_charge(u64::MAX), None);
+    assert_eq!(
+        meter.extents(u64::MAX),
+        Err(over.clone()),
+        "extents × EXTENT_CHARGE"
+    );
+    meter.blocks(u64::MAX / 1_024).expect("half of the range");
+    assert_eq!(meter.blocks(u64::MAX / 1_024), Err(over), "the running sum");
+}
+
+/// The budget is inclusive: a seal whose charge is exactly the budget
+/// passes, one byte less is refused.
+#[test]
+fn disk_budget_inclusive() {
+    let s = Scratch::new("disk-inclusive");
+    s.write("d/f", b"1");
+    s.write("d/e/g", &[7; 5_000]);
+    let first = layer("layer-disk-measure");
+    let charge = copy_tree(s.fd().as_fd(), &[rel("d")], &first.0, &caps()).expect("seal");
+    assert_eq!(charge, recomputed(&first.0));
+    let exact = layer("layer-disk-exact");
+    assert_eq!(
+        budgeted(s.fd().as_fd(), &[rel("d")], &exact.0, &caps(), charge),
+        Ok(charge)
+    );
+    let short = layer("layer-disk-short");
+    let (_, problem) = refused(budgeted(
+        s.fd().as_fd(),
+        &[rel("d")],
+        &short.0,
+        &caps(),
+        charge - 1,
+    ));
+    assert_eq!(problem, Problem::DiskBudget { max: charge - 1 });
+}
+
+/// A budget below one node's fixed charge refuses the target itself, the
+/// layer's first node, and one below two nodes the first directory; either
+/// way before anything is created in the target.
+#[test]
+fn disk_budget_below_one_node() {
+    let s = Scratch::new("disk-none");
+    s.write("d/f", b"1");
+    for (budget, at) in [
+        (0, &b""[..]),
+        (NODE_METADATA_CHARGE - 1, b""),
+        (NODE_METADATA_CHARGE, b"d"),
+        (2 * NODE_METADATA_CHARGE - 1, b"d"),
+    ] {
+        let target = layer("layer-disk-none");
+        assert_eq!(
+            refused(budgeted(
+                s.fd().as_fd(),
+                &[rel("d")],
+                &target.0,
+                &caps(),
+                budget
+            )),
+            (at.to_vec(), Problem::DiskBudget { max: budget }),
+            "{budget}"
+        );
+        assert_eq!(
+            fs::read_dir(&target.0).expect("list").count(),
+            0,
+            "nothing created under {budget}"
+        );
+    }
+}
+
+/// A file's data is copied only up to the room the budget leaves: a sparse
+/// source of 1 GiB, which reads as zeros of its full size, under a byte
+/// cap of 2 GiB and a budget of 1 MiB leaves a partial file of the room
+/// and one byte, and the seal is refused.
+#[test]
+fn disk_budget_limits_the_data_copy() {
+    let s = Scratch::new("disk-sparse");
+    s.mkdir("d");
+    File::create(s.path("d/big"))
+        .expect("create")
+        .set_len(1 << 30)
+        .expect("a sparse 1 GiB");
+    let target = layer("layer-disk-sparse");
+    let budget = 1 << 20;
+    assert_eq!(
+        refused(budgeted(
+            s.fd().as_fd(),
+            &[rel("d")],
+            &target.0,
+            &small(100, 100, 2 << 30),
+            budget
+        )),
+        (b"d/big".to_vec(), Problem::DiskBudget { max: budget })
+    );
+    // The room after the target, `d` and `d/big` were charged their fixed
+    // share.
+    let room = budget - 3 * NODE_METADATA_CHARGE;
+    let partial = fs::symlink_metadata(target.path("d/big")).expect("the partial file");
+    assert_eq!(partial.len(), room + 1, "the room and one byte");
+}
+
+/// Which cap a file past both names: the byte cap where its limit is at or
+/// below the room, the disk budget where the room is below the limit.
+#[test]
+fn byte_cap_and_disk_room_precedence() {
+    let s = Scratch::new("disk-precedence");
+    s.write("d/f", &[1; 10_000]);
+    // `d/f`: 17 + 3 bytes before its data; the target, `d` and `d/f` take
+    // 12,288 of the budget before the copy.
+    let need = ENTRY_BYTES + 3;
+    let fixed = 3 * NODE_METADATA_CHARGE;
+    for (limit, room, want) in [
+        (
+            5_000,
+            u64::MAX - fixed,
+            Problem::TooManyBytes { max: need + 5_000 },
+        ),
+        (
+            (1 << 30) - need,
+            5_000,
+            Problem::DiskBudget { max: fixed + 5_000 },
+        ),
+        (5_000, 5_000, Problem::TooManyBytes { max: need + 5_000 }),
+    ] {
+        let target = layer("layer-disk-precedence");
+        assert_eq!(
+            refused(budgeted(
+                s.fd().as_fd(),
+                &[rel("d")],
+                &target.0,
+                &small(100, 100, need + limit),
+                fixed + room
+            )),
+            (b"d/f".to_vec(), want),
+            "limit {limit}, room {room}"
+        );
+    }
+}
+
+/// Every node is charged exactly once: two seal paths that share their
+/// parent `a`, an empty file, a 1-byte and a 4,097-byte file, a short and a
+/// 3,000-byte symlink, a hardlinked pair (a file per name), directories
+/// that end inside a path and the target itself.
+#[test]
+fn disk_charge_counts_every_node_once() {
+    let s = Scratch::new("disk-once");
+    s.write("a/b/empty", b"");
+    s.write("a/b/one", b"1");
+    s.write("a/b/sub/deep/four", &[4; 4_097]);
+    s.write("a/b/sub/later", b"later");
+    symlink("x", s.path("a/b/fast")).expect("symlink");
+    symlink("t".repeat(3_000), s.path("a/b/long")).expect("symlink");
+    s.write("a/c/hard1", &[2; 3_000]);
+    fs::hard_link(s.path("a/c/hard1"), s.path("a/c/hard2")).expect("hardlink");
+    s.write("a/c/z/last", b"z");
+    let target = layer("layer-disk-once");
+    take_charged();
+    let charge = copy_tree(
+        s.fd().as_fd(),
+        &[rel("a/b"), rel("a/c")],
+        &target.0,
+        &caps(),
+    )
+    .expect("seal");
+    // Every node's blocks were charged once, by name: on btrfs, where a
+    // directory shows no blocks, the sums alone cannot tell.
+    let mut charged = take_charged();
+    charged.sort();
+    // 16 nodes: the target, a, a/b, a/b/sub, a/b/sub/deep, a/c, a/c/z and
+    // nine entries.
+    let mut nodes = Vec::new();
+    let mut pending = vec![target.0.clone()];
+    while let Some(at) = pending.pop() {
+        let rel = at.strip_prefix(&target.0).expect("beneath the target");
+        nodes.push(rel.as_os_str().as_bytes().to_vec());
+        if fs::symlink_metadata(&at).expect("lstat").is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+    }
+    nodes.sort();
+    assert_eq!(nodes.len(), 16);
+    assert_eq!(charged, nodes, "each node charged once");
+    assert_eq!(charge, recomputed(&target.0));
+}
+
+/// ADR-064 D1: exactly the files whose blocks take more than
+/// [`FIEMAP_ABOVE_BYTES`] are asked for their extents, each once, after it
+/// is written back; a file of more blocks up to it is charged
+/// [`most_extents`] of them unasked, which is never below what FIEMAP
+/// counts. Where the target's file system has no FIEMAP nothing is asked.
+#[test]
+fn disk_charge_counts_extents_past_one_block() {
+    let s = Scratch::new("disk-extents");
+    s.write("d/one", b"1");
+    s.write("d/block", &[3; 4_096]);
+    s.write("d/two", &[4; 4_097]);
+    s.write("d/edge", &[6; FIEMAP_ABOVE_BYTES as usize]);
+    s.write("d/above", &[7; FIEMAP_ABOVE_BYTES as usize + 1]);
+    s.write("d/e/big", &[5; 1 << 20]);
+    let target = layer("layer-disk-extents");
+    let probe = File::open(s.path("d/two")).expect("open");
+    let fiemap = boneli_sys::fs::extent_count(probe.as_fd())
+        .expect("fiemap")
+        .is_some();
+    take_extents();
+    let charge = copy_tree(s.fd().as_fd(), &[rel("d")], &target.0, &caps()).expect("seal");
+    let mut counted = take_extents();
+    counted.sort();
+    let names: Vec<&[u8]> = counted.iter().map(|(p, _)| p.as_slice()).collect();
+    // Which files take more than the threshold on this file system: on 4
+    // KiB blocks `d/above` and `d/e/big`, not `d/edge`.
+    let over = |name: &str| {
+        fs::symlink_metadata(target.path(name))
+            .expect("lstat")
+            .blocks()
+            * 512
+            > FIEMAP_ABOVE_BYTES
+    };
+    let mut want: Vec<&[u8]> = ["d/above", "d/e/big", "d/edge", "d/two"]
+        .into_iter()
+        .filter(|n| over(n))
+        .map(str::as_bytes)
+        .collect();
+    want.sort();
+    if fiemap {
+        assert_eq!(names, want);
+        assert!(!over("d/edge"), "d/edge has at most the threshold's blocks");
+        assert!(counted.iter().all(|(_, n)| *n >= 1), "{counted:?}");
+    } else {
+        assert!(names.is_empty(), "{counted:?}");
+    }
+    assert_eq!(charge, recomputed(&target.0));
+    assert!(charge >= fiemap_recomputed(&target.0), "{charge}");
+}
+
+/// ADR-064 D1: a file of up to [`FIEMAP_ABOVE_BYTES`] has at most
+/// [`most_extents`] of the blocks `fstat` shows once it is closed, before
+/// its write-back, as the seal reads them: each file is written block by
+/// block between the blocks of a sibling, each block forced to the device
+/// before the next, so the file system places it apart where it can, and
+/// FIEMAP then counts at most one extent per block.
+#[test]
+fn most_extents_covers_fiemap() {
+    let s = Scratch::new("disk-most-extents");
+    s.mkdir("d");
+    let mut worst = Vec::new();
+    for size in [
+        4_097,
+        8_192,
+        65_537,
+        200_000,
+        FIEMAP_ABOVE_BYTES as usize - 1,
+        FIEMAP_ABOVE_BYTES as usize,
+    ] {
+        for split in [false, true] {
+            let name = format!("d/f{size}-{split}");
+            let mut file = File::create(s.path(&name)).expect("create");
+            if split {
+                let mut sibling = File::create(s.path(&format!("{name}-sibling"))).expect("create");
+                for chunk in vec![9u8; size].chunks(4_096) {
+                    file.write_all(chunk).expect("a block");
+                    file.sync_data().expect("to the device");
+                    sibling.write_all(&[1; 4_096]).expect("a sibling block");
+                    sibling.sync_data().expect("to the device");
+                }
+            } else {
+                file.write_all(&vec![9u8; size]).expect("write");
+            }
+            drop(file);
+            let file = File::open(s.path(&name)).expect("open");
+            let bytes = file.metadata().expect("fstat").blocks() * 512;
+            let Some(extents) = boneli_sys::fs::extent_count(file.as_fd()).expect("fiemap") else {
+                return;
+            };
+            assert!(
+                extents <= most_extents(bytes),
+                "{name}: {extents} extents, {bytes} bytes of blocks"
+            );
+            worst.push((name, extents, most_extents(bytes)));
+        }
+    }
+    eprintln!("most_extents_covers_fiemap: {worst:?}");
+}
+
+/// ADR-064 D1 and ADR-057 D4: the extent count of a file over
+/// [`FIEMAP_ABOVE_BYTES`], which waits for its write-back, looks at the
+/// stop flag first: with the flag set after the file's last chunk it fails
+/// with `Stopped` and asks nothing, while a file up to the threshold,
+/// which waits for nothing, is still charged.
+#[test]
+fn extent_count_looks_at_the_stop_flag() {
+    let target = layer("layer-disk-stop");
+    fs::write(target.path("small"), vec![1u8; 8_192]).expect("small");
+    fs::write(
+        target.path("large"),
+        vec![2u8; FIEMAP_ABOVE_BYTES as usize + 1],
+    )
+    .expect("large");
+    let stop = AtomicBool::new(true);
+    let mut sink = CopyInto {
+        target: target.0.clone(),
+        dir: File::open(&target.0).expect("open the target").into(),
+        previous: None,
+        stop: &stop,
+        meter: DiskMeter::new(u64::MAX),
+        prefix: Vec::new(),
+        open: Vec::new(),
+        above: Vec::new(),
+    };
+    take_extents();
+    sink.charge_file(b"small").expect("a small file is charged");
+    let charged = sink.meter.charged();
+    assert!(charged > 0);
+    assert_eq!(
+        refused(sink.charge_file(b"large")),
+        (b"large".to_vec(), Problem::Stopped)
+    );
+    assert_eq!(take_extents(), Vec::new(), "no FIEMAP asked");
+    stop.store(false, Ordering::SeqCst);
+    sink.charge_file(b"large")
+        .expect("charged once the flag is clear");
+}
+
+/// One budget for all paths of a seal: the first path fits alone, the
+/// second takes the seal past the budget and is refused inside it.
+#[test]
+fn disk_budget_holds_across_paths() {
+    let s = Scratch::new("disk-paths");
+    s.write("a/f", b"1");
+    s.write("b/f", b"2");
+    let alone = layer("layer-disk-alone");
+    let first = copy_tree(s.fd().as_fd(), &[rel("a")], &alone.0, &caps()).expect("seal a");
+    let fits = layer("layer-disk-fits");
+    assert_eq!(
+        budgeted(s.fd().as_fd(), &[rel("a")], &fits.0, &caps(), first),
+        Ok(first)
+    );
+    let both = layer("layer-disk-both");
+    let (at, problem) = refused(budgeted(
+        s.fd().as_fd(),
+        &[rel("a"), rel("b")],
+        &both.0,
+        &caps(),
+        first,
+    ));
+    assert_eq!(problem, Problem::DiskBudget { max: first });
+    assert!(at.starts_with(b"b"), "{}", at.escape_ascii());
 }
