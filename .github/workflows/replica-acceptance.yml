@@ -2,8 +2,8 @@ name: replica-acceptance
 
 # The acceptance of the shipped replicas, each at the commit its
 # configuration under `replicas/` pins, through that configuration, on
-# both architectures (`replica::<test>` in the `boneli_acceptance_sandbox`
-# target): one job per replica and architecture.
+# both architectures: one job per replica and architecture, each running
+# `replica::<name>` (`-` as `_`) in the `boneli_acceptance_sandbox` target.
 #
 # - Cal.diy (#13, part 4; ADR-058, ADR-057), `replica::cal_diy`:
 #   node:22 and postgres:17, `yarn install` and a Prisma engine command
@@ -83,16 +83,12 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             musl: aarch64-unknown-linux-musl
-          - replica: cal-diy
-            test: cal_diy
-          - replica: documenso
-            test: documenso
     env:
       # As in ci.yml: the installed toolchain outranks any toolchain file
       # in the checkout (ADR-001).
       RUSTUP_TOOLCHAIN: stable
       SHIM_TARGET: ${{ matrix.musl }}
-      TEST: ${{ matrix.test }}
+      REPLICA: ${{ matrix.replica }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -130,9 +126,22 @@ jobs:
           nproc
           free -b
           df -h "$GITHUB_WORKSPACE" /tmp
+      # The test is `replica::<name>` with `-` as `_`. It fails closed: a
+      # filter that matches no test makes libtest exit 0 with nothing run,
+      # so the step is green only when exactly one test ran and passed.
       - name: ${{ matrix.replica }} through replicas/${{ matrix.replica }}.toml
         run: |
+          set -o pipefail
+          name=$(printf '%s' "$REPLICA" | tr - _)
+          case $name in
+            '' | *[!a-z0-9_]*) echo "the replica name '$REPLICA' names no test"; exit 1 ;;
+          esac
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
-            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture --exact "replica::${TEST}"
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture --exact "replica::$name" \
+            2>&1 | tee "$RUNNER_TEMP/replica-test.log"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/replica-test.log"; then
+            echo "replica::$name: not exactly one test ran and passed"
+            exit 1
+          fi

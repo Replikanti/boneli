@@ -230,6 +230,7 @@ jobs:
       # Cal.diy (`replica::cal_diy`, #13 part 4) and Documenso
       # (`replica::documenso`, #204), are skipped here: they run in
       # replica-acceptance.yml, which has the time and memory for them.
+      # PROBE (#204 fix round): Documenso runs here once more.
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
@@ -239,7 +240,7 @@ jobs:
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            --skip replica::cal_diy --skip replica::documenso
+            --skip replica::cal_diy
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

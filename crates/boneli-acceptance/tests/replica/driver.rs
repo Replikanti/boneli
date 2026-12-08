@@ -773,13 +773,25 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let egress = Egress::start(
         &named_binary(EGRESS_VAR, EGRESS_BUILD),
         &scratch,
-        "replica",
+        // Its own runtime-directory name, apart from the fixture's
+        // `replica` when both run in one process.
+        &format!("replica-{}", loaded.name),
         &allow,
     );
     let prepared = timed("prepare (install through the egress, seal)", || {
         pods.prepare(&config, &workspace, Some(egress.broker()))
     })
-    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    .unwrap_or_else(|e| {
+        // The egress's side of a failed install: its connection log and
+        // its stderr, whole.
+        for file in ["egress.log", "egress.err"] {
+            println!(
+                "replica acceptance: --- {file}\n{}",
+                fs::read_to_string(scratch.path(file)).unwrap_or_default()
+            );
+        }
+        panic!("prepare: {e}")
+    });
     held.prepared.push(prepared.clone());
     let allowed = egress.records("allowed");
     let refused = egress.records("refused");
