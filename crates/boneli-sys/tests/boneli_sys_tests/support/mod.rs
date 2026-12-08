@@ -319,44 +319,57 @@ pub fn own_wait_ceiling(bound: Duration) -> Duration {
 /// that a test throttles on purpose: a throttled thread's wait for its
 /// quota counts as run delay, so that child would get a longer bound.
 pub fn wait_own(child: &mut Child, bound: Duration) -> (ExitStatus, OwnWait) {
+    let pidfd = child.pidfd().as_raw_fd();
+    let own = judge_own(child.pid(), bound, |step| {
+        let mut pfd = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(step.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: pfd is one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        assert!(
+            rc >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+            "poll on the pidfd failed"
+        );
+        // The child has exited; what is left of it can still be read
+        // until it is reaped.
+        rc > 0
+    });
+    let status = child.wait().expect("wait for the child");
+    (status, own)
+}
+
+/// The judgement of [`wait_own`] for the process `pid`: samples its run
+/// delay, fails once [`own_wait_over`] says so, and between samples calls
+/// `ended` with the longest it may block, which says whether the process
+/// has ended. Shared by [`wait_own`] and the probe runs ([`run_in`],
+/// [`run_probe_host`]), whose pipes are drained on other threads meanwhile
+/// (#234).
+fn judge_own(pid: i32, bound: Duration, mut ended: impl FnMut(Duration) -> bool) -> OwnWait {
     let start = Instant::now();
-    let mut delay = run_delay::ProcessDelay::start(child.pid());
+    let mut delay = run_delay::ProcessDelay::start(pid);
     loop {
         delay.sample();
         let (wall, most) = (start.elapsed(), delay.most());
         let own = run_delay::own_time(wall, most);
         assert!(
             !own_wait_over(wall, most, bound),
-            "child {} still running after {own:?} of its own time ({wall:?} of wall time, run \
+            "child {pid} still running after {own:?} of its own time ({wall:?} of wall time, run \
              delay {}; bound {bound:?} of own time, ceiling {:?} of wall time)",
-            child.pid(),
             most.map_or("unknown".to_string(), |d| format!("{d:?}")),
             own_wait_ceiling(bound)
         );
-        let mut pfd = libc::pollfd {
-            fd: child.pidfd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         // At most 100 ms between samples, so a thread that exits leaves
         // little of its delay unread.
         let step = bound.saturating_sub(own).min(Duration::from_millis(100));
-        let ms = i32::try_from(step.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: pfd is one valid pollfd for the duration of the call.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
-        if rc > 0 {
-            // The child has exited; what is left of it can still be read
-            // until it is reaped.
+        if ended(step) {
             delay.sample();
             let (wall, delay) = (start.elapsed(), delay.most());
             let own = run_delay::own_time(wall, delay);
-            let status = child.wait().expect("wait for the child");
-            return (status, OwnWait { wall, own, delay });
+            return OwnWait { wall, own, delay };
         }
-        assert!(
-            rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
-            "poll on the pidfd failed"
-        );
     }
 }
 
@@ -480,7 +493,9 @@ pub fn shared() -> Option<RunsGuard> {
     })
 }
 
-/// [`run_on`] in the given cgroup, which stays.
+/// [`run_on`] in the given cgroup, which stays. The probe's whole run is
+/// bounded by [`PROBE_HANG_BOUND`] of its own time ([`wait_own`]), so one
+/// that neither writes nor exits fails by assertion (#234).
 pub fn run_in(
     program: &Path,
     args: &[&str],
@@ -488,6 +503,19 @@ pub fn run_in(
     env: &[(&str, &str)],
     root: Root,
     cgroup: &Cgroup,
+) -> Output {
+    run_in_with(program, args, ids, env, root, cgroup, PROBE_HANG_BOUND)
+}
+
+/// [`run_in`] with the given bound.
+fn run_in_with(
+    program: &Path,
+    args: &[&str],
+    ids: Ids,
+    env: &[(&str, &str)],
+    root: Root,
+    cgroup: &Cgroup,
+    bound: Duration,
 ) -> Output {
     let _runs = shared();
     let (out_r, out_w) = pipe();
@@ -513,24 +541,37 @@ pub fn run_in(
     // The write ends live in the spec; dropping it leaves the child as the
     // only writer, so the reads below end when it exits.
     drop(spec);
-    let err_reader = std::thread::spawn(move || read_all(err_r));
-    let stdout = read_all(out_r);
-    let status = wait_bounded(&mut child, PROBE_HANG_BOUND);
-    let stderr = err_reader.join().expect("stderr reader");
+    let (stdout, stderr) = (drain(File::from(out_r)), drain(File::from(err_r)));
+    // A panic here drops `child`, which kills and reaps the probe and so
+    // closes the pipes: the readers end.
+    let (status, _) = wait_own(&mut child, bound);
     Output {
         status,
-        stdout,
-        stderr,
+        stdout: drained(&stdout, bound, "stdout"),
+        stderr: drained(&stderr, bound, "stderr"),
         denials: child.denials(),
     }
 }
 
-fn read_all(fd: OwnedFd) -> String {
-    let mut buf = Vec::new();
-    File::from(fd)
-        .read_to_end(&mut buf)
-        .expect("read a pipe from the child");
-    String::from_utf8_lossy(&buf).into_owned()
+/// Reads `pipe` to its end on a thread of its own and sends the text.
+fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf)
+            .expect("read a pipe from the child");
+        // The receiver is gone only when the run failed already.
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    rx
+}
+
+/// What [`drain`] read, once the probe has ended. A descendant that keeps
+/// the pipe open after it fails the test after `bound`.
+fn drained(rx: &std::sync::mpsc::Receiver<String>, bound: Duration, name: &str) -> String {
+    rx.recv_timeout(bound).unwrap_or_else(|e| {
+        panic!("the probe's {name} pipe still open {bound:?} after the probe ended: {e}")
+    })
 }
 
 /// The parsed result of a probe run.
@@ -659,24 +700,65 @@ pub fn read_number(path: &str) -> u64 {
 /// seccomp rows and the Landlock tests, which apply to the calling
 /// process.
 pub fn run_probe_host(action: &str, env: &[(&str, &str)]) -> Probe {
+    run_probe_host_with(action, env, PROBE_HANG_BOUND)
+}
+
+/// Kills and reaps a host probe that is still running when it drops.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// [`run_probe_host`] with the given bound on the probe's whole run, in its
+/// own time as [`wait_own`] (#234).
+fn run_probe_host_with(action: &str, env: &[(&str, &str)], bound: Duration) -> Probe {
     let _runs = shared();
-    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-        .args(["--exact", "probe", "--nocapture", "--quiet"])
-        .env_clear()
-        .env(probe::ACTION_VAR, action)
-        .envs(env.iter().copied())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run the probe on the host");
+    let mut child = KillOnDrop(
+        std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", "probe", "--nocapture", "--quiet"])
+            .env_clear()
+            .env(probe::ACTION_VAR, action)
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the probe on the host"),
+    );
+    let stdout = drain(child.0.stdout.take().expect("the probe's stdout"));
+    let stderr = drain(child.0.stderr.take().expect("the probe's stderr"));
+    let pid = i32::try_from(child.0.id()).expect("a pid fits an i32");
+    let mut status = None;
+    // A panic in the judgement drops the guard, which kills and reaps the
+    // probe and so closes the pipes: the readers end.
+    judge_own(pid, bound, |step| {
+        let until = Instant::now() + step;
+        loop {
+            if let Some(s) = child.0.try_wait().expect("wait for the probe") {
+                status = Some(s);
+                return true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    });
+    let status = status.expect("the judgement ends only with the probe");
     parse_probe(Output {
-        status: match out.status.code() {
+        status: match status.code() {
             Some(code) => ExitStatus::Exited(code),
             None => ExitStatus::Signaled(
-                std::os::unix::process::ExitStatusExt::signal(&out.status).unwrap_or(0),
+                std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0),
             ),
         },
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stdout: drained(&stdout, bound, "stdout"),
+        stderr: drained(&stderr, bound, "stderr"),
         denials: Denials::default(),
     })
 }
@@ -724,4 +806,151 @@ pub fn parse_gaps(raw: &str) -> Result<std::collections::BTreeSet<String>, Strin
 pub fn host_gaps() -> std::collections::BTreeSet<String> {
     let raw = std::env::var("BONELI_SYS_HOST_GAPS").unwrap_or_default();
     parse_gaps(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The message of a caught panic, or an empty string for a payload that is
+/// not text.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default()
+}
+
+/// A tag no other run of a `hang` probe carries: this process and a
+/// counter.
+fn hang_tag() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
+/// Whether a process whose environment holds `var=value` is left, by
+/// `/proc/*/environ`; processes that cannot be read are skipped.
+fn process_with_env(var: &str, value: &str) -> Option<i32> {
+    let want = format!("{var}={value}");
+    let entries = std::fs::read_dir("/proc").expect("read /proc");
+    entries.filter_map(Result::ok).find_map(|entry| {
+        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+        let environ = std::fs::read(entry.path().join("environ")).ok()?;
+        environ
+            .split(|b| *b == 0)
+            .any(|e| e == want.as_bytes())
+            .then_some(pid)
+    })
+}
+
+/// A short bound for the hang tests below: the test runs to it on purpose.
+const SHORT_BOUND: Duration = Duration::from_secs(1);
+
+/// Runs a `hang` probe on the host with [`SHORT_BOUND`] and returns the
+/// panic's message and how long the run took.
+fn host_hang(tag: &str) -> (String, Duration) {
+    let start = Instant::now();
+    let caught = std::panic::catch_unwind(|| {
+        run_probe_host_with("hang", &[(probe::HANG_TAG_VAR, tag)], SHORT_BOUND)
+    });
+    let took = start.elapsed();
+    match caught {
+        Ok(p) => panic!("a hanging probe returned; output:\n{}", p.raw),
+        Err(payload) => (panic_text(payload.as_ref()), took),
+    }
+}
+
+#[test]
+fn host_probe_hang_fails_by_assertion() {
+    // #234: `Command::output()` waited for the end of the pipes with no
+    // bound, so a silent probe held the test until the CI job's timeout.
+    let (msg, took) = host_hang(&hang_tag());
+    assert!(
+        msg.contains("still running after") && msg.contains("of its own time"),
+        "not the harness's hang assertion: {msg:?}"
+    );
+    assert!(
+        took < own_wait_ceiling(SHORT_BOUND) + Duration::from_secs(5),
+        "the hang took {took:?} to fail"
+    );
+}
+
+#[test]
+fn host_probe_hang_is_killed() {
+    // The failed run leaves no probe behind: its guard kills and reaps it.
+    let tag = hang_tag();
+    let (msg, _) = host_hang(&tag);
+    assert!(msg.contains("still running after"), "{msg:?}");
+    assert_eq!(
+        process_with_env(probe::HANG_TAG_VAR, &tag),
+        None,
+        "the hanging probe outlived its failed run"
+    );
+}
+
+#[test]
+fn host_probe_drains_both_pipes() {
+    // Four pipes' worth on each stream: a run that read one pipe only after
+    // the probe ended would leave it blocked and fail on the bound instead.
+    let p = run_probe_host_with("flood", &[], PROBE_HANG_BOUND);
+    p.assert_ok();
+    let (_, streams) = p
+        .raw
+        .split_once("--- stdout\n")
+        .expect("the raw output has a stdout section");
+    let (stdout, stderr) = streams
+        .split_once("--- stderr\n")
+        .expect("the raw output has a stderr section");
+    assert_eq!(
+        stdout.bytes().filter(|b| *b == b'x').count(),
+        probe::FLOOD_BYTES,
+        "stdout"
+    );
+    assert_eq!(
+        stderr.bytes().filter(|b| *b == b'y').count(),
+        probe::FLOOD_BYTES,
+        "stderr"
+    );
+}
+
+#[test]
+fn host_probe_normal_path_is_unchanged() {
+    let p = run_probe_host("ids", &[]);
+    p.assert_ok();
+    assert_eq!(p.get("uid"), host_ids().0.to_string(), "{}", p.raw);
+    assert_eq!(p.get("gid"), host_ids().1.to_string(), "{}", p.raw);
+    assert_eq!(p.denials, Denials::default(), "{}", p.raw);
+}
+
+#[test]
+#[ignore = "host: user namespaces, cgroup v2 delegation, Linux 6.1"]
+fn run_in_hang_fails_by_assertion() {
+    // #234: `run_in` read the probe's stdout to its end before its bound
+    // began, so a silent probe in a sandbox held the test without one.
+    let fixture = rootfs::Fixture::new("hang");
+    let cg = cgroup::sandbox("hang");
+    let start = Instant::now();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_in_with(
+            Path::new(rootfs::PROBE),
+            &["--exact", "probe", "--nocapture", "--quiet"],
+            ids(0, 0),
+            &[(probe::ACTION_VAR, "hang")],
+            fixture.root(),
+            &cg,
+            SHORT_BOUND,
+        )
+    }));
+    let took = start.elapsed();
+    cg.destroy().expect("destroy the run's cgroup");
+    let msg = match caught {
+        Ok(out) => panic!("a hanging probe returned: {:?}", out.status),
+        Err(payload) => panic_text(payload.as_ref()),
+    };
+    assert!(
+        msg.contains("still running after") && msg.contains("of its own time"),
+        "not the harness's hang assertion: {msg:?}"
+    );
+    assert!(
+        took < own_wait_ceiling(SHORT_BOUND) + Duration::from_secs(5),
+        "the hang took {took:?} to fail"
+    );
 }

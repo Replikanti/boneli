@@ -2184,6 +2184,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Command::output`. The report line prints the wall time, own time and
   both run delays. Test-only: the supervisor and the probe are
   unchanged.
+- `boneli-sys` host tests (#234): a probe that neither writes nor exits
+  now fails its test by assertion instead of holding it until the CI
+  job's timeout. `support::run_in` read the probe's stdout to its end
+  before its 30 s bound began, and `support::run_probe_host` waited on
+  `Command::output()` with no bound at all. Both now drain stdout and
+  stderr on threads of their own while the test thread judges the probe's
+  whole run in its own time, as `support::wait_own` does (#178): 30 s
+  (`PROBE_HANG_BOUND`) of wall time less the run delay of the probe's
+  most delayed thread, with the wall-clock ceiling of 2.5 times the bound
+  (75 s). A host probe that fails the bound is killed and reaped, as a
+  sandboxed one already was, and a descendant that keeps a pipe open
+  after the probe ended fails the test 30 s later instead of hanging it.
+  The probe actions `hang` and `flood` and four tests pin it: a silent
+  probe fails both helpers by assertion and leaves no process, and
+  256 KiB on each stream arrive whole.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and

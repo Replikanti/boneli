@@ -17,6 +17,13 @@ pub const MODULE_PACKET_VAR: &str = "BONELI_SYS_PROBE_PACKET";
 /// Set to 1 by `seccomp_rows` when the host has the bridge module, so
 /// `SIOCGIFBR` asks for no module.
 pub const MODULE_BRIDGE_VAR: &str = "BONELI_SYS_PROBE_BRIDGE";
+/// Names a `hang` probe in its environment, so a test can look for it in
+/// `/proc/*/environ` after the run (#234).
+pub const HANG_TAG_VAR: &str = "BONELI_PROBE_HANG_TAG";
+/// What `flood` writes to stdout and to stderr each: four times a pipe's
+/// default 64 KiB, so a run that does not drain both pipes while it waits
+/// for the probe blocks it (#234).
+pub const FLOOD_BYTES: usize = 4 * 65_536;
 /// The value of a kernel row the probe did not try.
 pub const UNTRIED: &str = "untried";
 /// `SOCK_PACKET`, `include/linux/net.h`; libc 0.2.191 lacks it for Linux.
@@ -138,9 +145,41 @@ pub fn main(action: &str) -> ! {
         "tcp-serve" => tcp_serve(),
         "tcp-connect" => tcp_connect(),
         "anchor-runner" => crate::anchors::runner(),
+        "hang" => hang(),
+        "flood" => flood(),
         _ => fail(1, &format!("unknown action {action}")),
     }
     exit(0)
+}
+
+/// Neither writes nor exits: the silent hang a probe run must fail by
+/// assertion, not by the CI job's timeout (#234).
+fn hang() -> ! {
+    // A killed test binary must not leave the hang behind, as in `spin`.
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        fail(3, "prctl(PR_SET_PDEATHSIG)");
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Writes [`FLOOD_BYTES`] of `x` to stdout, then as many `y` to stderr.
+fn flood() {
+    let chunk = [b'x'; 4096];
+    let mut out = std::io::stdout();
+    for _ in 0..FLOOD_BYTES / chunk.len() {
+        out.write_all(&chunk)
+            .unwrap_or_else(|e| fail(3, &format!("write stdout: {e}")));
+    }
+    let _ = out.flush();
+    let chunk = [b'y'; 4096];
+    let mut err = std::io::stderr();
+    for _ in 0..FLOOD_BYTES / chunk.len() {
+        err.write_all(&chunk)
+            .unwrap_or_else(|e| fail(3, &format!("write stderr: {e}")));
+    }
 }
 
 fn ids() {
