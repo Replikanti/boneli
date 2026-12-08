@@ -207,6 +207,28 @@ case whose `classname` and `name` are both the file, with the
 transform's or resolver's error as its message. So the load-failure rule
 holds for both runners. A run of one file took 0.7 to 1.0 s in the pod.
 
+vitest 4.1.12 on Documenso (ADR-068; the same shared driver, the
+scratch files under `packages/lib/boneli-scratch/`, `replica-acceptance`
+x86_64 and arm64, the same on both):
+
+| File | Exit | Cases | Verdict |
+| --- | --- | --- | --- |
+| `packages/lib/utils/sanitize-branding-css.test.ts` (the name with `"`) | 0 | 76 passed, the baseline's 76 | green |
+| `packages/lib/server-only/pdf/insert-page-overlay.test.ts` (excluded: loads the skia-canvas binary) | 1 | one failed case named after the file | not green |
+| `apps/remix/app/boneli-absent.test.ts` (outside `--dir packages/lib`) | 1 | none | `Selection` (no case) |
+| failed assertion after a passing case | 1 | `passes first` passed, `fails an assertion` failed | not green |
+| thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
+| syntax error | 1 | one failed case named after the file (Babel's `Unexpected token`: the macros plugin parses first) | not green |
+| missing import | 1 | one failed case named after the file (`Cannot find module`) | not green |
+| a test named by a template literal over two lines | 0 | 1 passed; alone by name not green | green |
+| registers no test | 1 | one failed case named after the file (`No test suite found in file`) | not green |
+
+The one shape that differs from vitest 4.1.8 is the file with no test:
+4.1.12 fails it as a load failure, where 4.1.8 exited 0 with an empty
+suite. Either way it never passes, and both are caught: by the load-
+failure rule here, by the no-case rule there. No passed name of
+Documenso's baseline holds two spaces in a row.
+
 ### D2. Runner paths
 
 `Replica::runner_paths(&PreparedId) -> Result<Vec<RelativePath>,

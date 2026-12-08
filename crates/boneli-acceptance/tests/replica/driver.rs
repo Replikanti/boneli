@@ -1440,8 +1440,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         let name = path.rsplit('/').next().unwrap_or(path);
         if name == "none.test.ts" {
             // Whatever vitest writes for a file with no test, it is no
-            // pass (measured on Cal.diy: exit 0 and an empty suite, so
-            // `Selection`).
+            // pass: 4.1.8 (Cal.diy) exits 0 with an empty suite, so
+            // `Selection`; 4.1.12 (Documenso) fails one case named
+            // after the file (ADR-065, D1).
             assert!(!got.as_ref().is_ok_and(|r| r.green), "{path}: {got:?}");
             continue;
         }
