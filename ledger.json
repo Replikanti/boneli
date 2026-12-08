@@ -3019,7 +3019,7 @@
   228
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:17:40+00:00",
+ "updated_at": "2026-12-08T00:18:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3035,10 +3035,10 @@
  "schema": 2,
  "profiles": {
   "ylohnitram": {
-   "profile": "hard",
-   "large": 1,
-   "medium": 3,
-   "small": 6
+   "profile": "nightmare",
+   "large": 2,
+   "medium": 5,
+   "small": 10
   }
  }
 }
