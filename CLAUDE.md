@@ -568,11 +568,13 @@ measured on the hosted runners) and 10 GB of disk and takes about 10
 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
-(`tests/replica/driver.rs`): `npm ci` through the egress, a template
-from the migrations, the vitest suite of `packages/lib` with the two
-files that load the skia-canvas binary excluded and their evidence
-printed, single tests and the data copies; `oci-acceptance` runs it too
-(about 3 to 4 minutes). The
+(`tests/replica/driver.rs`): the skia-canvas binary fetched on the
+runner as an operator artifact and placed into the Prepare pod (ADR-070),
+`npm ci` through the egress, a template from the migrations and
+Documenso's own seed (its guard checked on the real image), the whole
+vitest suite of `packages/lib` with no exclusion, single tests and the
+data copies; it prints the fetch, the placement and the data-step time
+of every `open`; `oci-acceptance` runs it too. The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`

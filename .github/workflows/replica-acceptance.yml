@@ -9,9 +9,12 @@ name: replica-acceptance
 #   node:22 and postgres:17, `yarn install` and a Prisma engine command
 #   through registry.yarnpkg.com and binaries.prisma.sh, Cal.diy's vitest
 #   suites (timezone, integration, unit).
-# - Documenso (#204, ADR-068), `replica::documenso`: node:24 and
-#   postgres:15, npm 11.19.1, `npm ci` and a Prisma engine command through
-#   registry.npmjs.org and binaries.prisma.sh, the vitest suite of
+# - Documenso (#204, ADR-068; #243, ADR-070), `replica::documenso`:
+#   node:24 and postgres:15, the skia-canvas binary fetched on the runner
+#   from GitHub's release assets as an operator artifact (the pod still
+#   never reaches GitHub), npm 11.19.1, `npm ci` and a Prisma engine
+#   command through registry.npmjs.org and binaries.prisma.sh, the
+#   migrations and Documenso's seed in every pod, the vitest suite of
 #   `packages/lib`.
 #
 # Each test fetches the repository from GitHub with boneli-git-cli, pulls

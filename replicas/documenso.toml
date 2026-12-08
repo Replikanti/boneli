@@ -1,7 +1,9 @@
-# Documenso as a replica (#204, ADR-068). Written by hand from the
+# Documenso as a replica (#204, ADR-068; #243, ADR-070). Written by
+# hand from the
 # repository's own files at the pinned commit: the root `package.json`
 # (`packageManager`, `engines`, `postinstall`), the lockfile,
-# `packages/lib/vitest.config.ts` and the Prisma package. No file of the
+# `packages/lib/vitest.config.ts`, the Prisma package and the
+# `@documenso/skia-canvas` package. No file of the
 # repository is copied here: no `packages/ee` file and no AGPL code. The
 # commit is main on 2026-12-06, the commit #204 was planned on, not a
 # bug's base.
@@ -60,12 +62,28 @@ health_ms = 120000
 environment = { PGDATA = "/tmp/pgdata" }
 
 # Every package the lockfile resolves is on registry.npmjs.org; Prisma
-# fetches its engines from binaries.prisma.sh. Nothing else: the
-# `@documenso/skia-canvas` binary, which only GitHub serves, stays out
-# (ADR-068, D2).
+# fetches its engines from binaries.prisma.sh. Nothing else: GitHub stays
+# refused to the pod (ADR-058, D3), and the one file only GitHub serves
+# comes as an artifact below.
 [prepare]
 egress = ["registry.npmjs.org:443", "binaries.prisma.sh:443"]
 egress_port = 61000
+
+# The `@documenso/skia-canvas` binary (3.0.8-documenso.3, the lockfile's
+# only copy), which the runner fetches, not the pod (ADR-070, D3): the
+# release asset the package's own `lib/prebuild.mjs download` would fetch
+# for this platform, pinned by the SHA-256 the package's `package.json`
+# (`prebuild`) gives for it, which is also GitHub's asset digest and that
+# of the measured download (ADR-070, Context). github.com answers with
+# one redirect to the asset host. The file lands gzipped in the Prepare
+# pod's /tmp before the first step (ADR-070, D4); the step after
+# patch-package unpacks it where the package looks for it.
+[[prepare.artifact]]
+name = "skia-canvas"
+destination = "/tmp/boneli-artifacts/skia-canvas.gz"
+amd64 = { url = "https://github.com/documenso/skia-canvas/releases/download/v3.0.8-documenso.3/linux-x64-glibc.gz", sha256 = "7c499a27924ce92ff3f695a18657fc99a31538cf6edff788ed51666e3fcdb38e", bytes = 12395685 }
+arm64 = { url = "https://github.com/documenso/skia-canvas/releases/download/v3.0.8-documenso.3/linux-arm64-glibc.gz", sha256 = "89d25afaef3809cd128c171948eb3db199401d5f35c85f1e48ecdd3f99660aeb", bytes = 12479848 }
+redirect_hosts = ["release-assets.githubusercontent.com"]
 
 # The npm `packageManager` names; the image bundles a newer one.
 [[prepare.step]]
@@ -76,8 +94,9 @@ output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", npm_config_cache = "/tmp/npm-cache", npm_config_update_notifier = "false" }
 
 # The lockfile as is, with no install script: neither the dependencies'
-# (skia-canvas's would ask GitHub for its binary) nor the repository's
-# own `postinstall` and `prepare`, which the next step runs by hand.
+# (skia-canvas's would ask GitHub for its binary, which the artifact
+# above brings instead) nor the repository's own `postinstall` and
+# `prepare`, which the next step runs by hand.
 [[prepare.step]]
 container = "app"
 run = ["/usr/local/bin/node", "/tmp/npm/node_modules/npm/bin/npm-cli.js", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
@@ -93,6 +112,17 @@ run = ["/usr/local/bin/node", "/workspace/node_modules/patch-package/index.js"]
 wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# What skia-canvas's `prebuild.mjs download` does after its fetch: the
+# asset gunzipped to `lib/skia.node`, the file the package loads (and
+# with which `download` would do nothing). Sealed with `node_modules`.
+# `npm ci` is over, so nothing removes it again.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "exec /bin/gzip -dc -- \"$1\" > \"$2\"", "gunzip", "/tmp/boneli-artifacts/skia-canvas.gz", "node_modules/@documenso/skia-canvas/lib/skia.node"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
 
 # The Prisma client's default output is `node_modules/.prisma/client`,
 # and the sealed `node_modules` is read-only in a run pod, so the name
@@ -142,8 +172,8 @@ wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1" }
 
-# The template: the schema from its migrations, with no seed (ADR-068,
-# D3: the seed loads skia-canvas and exits 1 without it).
+# The template: the schema from its migrations, then Documenso's own seed
+# (ADR-070, D7).
 [data]
 container = "db"
 environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
@@ -158,6 +188,21 @@ run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "
 wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
+
+# The seed program `prisma db seed` runs (the Prisma package's
+# `prisma.seed`, `tsx ./seed-database.ts`), without npm, from the
+# package's directory as npm's workspace run would. `seed-database.ts`
+# catches a failure inside a seed file, logs `[SEEDING]: Seed failed for
+# <file>` and still exits 0, so the guard turns that line into exit 1: a
+# partial seed fails the open instead of passing as a template.
+# Both database URLs are the seed database's and equal, so the Prisma
+# package's `getDatabaseUrl` adds no `pgbouncer` parameter.
+[[data.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/prisma && /usr/local/bin/node /workspace/node_modules/tsx/dist/cli.mjs ./seed-database.ts > /tmp/boneli-seed.log 2>&1; s=$?; /bin/cat /tmp/boneli-seed.log; [ \"$s\" -eq 0 ] || exit \"$s\"; if /bin/grep -qF '[SEEDING]: Seed failed for' /tmp/boneli-seed.log; then echo 'a seed file failed' >&2; exit 1; fi", "seed"]
+wall_ms = 1800000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
 
 # The report measured 132,890-132,926 B (ADR-068, D5).
 [tests]
@@ -196,25 +241,21 @@ runner_paths = ["packages/lib/vitest.config.ts", "lingui.config.js", "lingui.con
 # from the root; `--dir` keeps the run to the package. As in Cal.diy's
 # configuration: `--maxWorkers=4`, the pod's CPUs, and `--no-cache`,
 # because vitest's cache lives in the sealed `node_modules`.
-# Exclusions (ADR-058, D5; ADR-068, D2): the two files that load the
-# skia-canvas binary, which the replica does not carry, on both legs.
-# Their globs are relative to `--dir`: written from the root they
-# exclude nothing.
+# No exclusion: the two files that load the skia-canvas binary, which
+# ADR-068 D2 excluded, run with the artifact in place (ADR-070).
 # A single test: Cal.diy's command (ADR-058, D10), which turns each ` > `
 # of the pattern into `(?: | > )`, with the same `--config` and `--dir`.
 # `CI` turns vitest's `allowOnly` off and its snapshot update to `none`;
 # no file of `packages/lib` reads it.
-# `min_passed`: the exact passed count, the same on both legs (578;
-# ADR-068, D4), so a case that stops passing or starts to skip fails the
-# baseline.
+# `min_passed`: the exact passed count, the same on both legs (586 of
+# 590 report cases, the other 4 `it.skip`; ADR-070, D5), so a case that
+# stops passing or starts to skip fails the baseline (ADR-068, D4).
 [[tests.suite]]
 name = "lib"
 suffixes = [".test.ts"]
 baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--config", "packages/lib/vitest.config.ts", "--dir", "packages/lib", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
-exclude_amd64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
-exclude_arm64 = ["--exclude", "server-only/pdf/insert-page-overlay.test.ts", "--exclude", "server-only/pdf/generate-partial-signed-pdf.test.ts"]
 single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --config packages/lib/vitest.config.ts --dir packages/lib --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
 wall_ms = 600000
 output_bytes = 1048576
-min_passed = 578
+min_passed = 586
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true", NEXT_PRIVATE_DATABASE_URL = "{database_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{database_url}" }

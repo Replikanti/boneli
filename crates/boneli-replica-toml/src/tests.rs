@@ -2124,14 +2124,45 @@ fn one_artifact() -> String {
 }
 
 /// Without the key a configuration loads as before, with no artifact;
-/// so do the shipped ones, which declare none.
+/// so does the shipped Cal.diy, which declares none. The shipped
+/// Documenso declares the skia-canvas asset of each platform (ADR-070).
 #[test]
 fn artifact_key_absent_loads_as_before() {
     assert!(accepted(VALID).prepare.artifacts.is_empty());
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas");
-    for name in ["cal-diy.toml", "documenso.toml"] {
-        let text = std::fs::read_to_string(dir.join(name)).expect("a shipped replica");
-        assert!(accepted(&text).prepare.artifacts.is_empty(), "{name}");
+    let shipped =
+        |name: &str| accepted(&std::fs::read_to_string(dir.join(name)).expect("a shipped replica"));
+    assert!(shipped("cal-diy.toml").prepare.artifacts.is_empty());
+    let documenso = shipped("documenso.toml");
+    let [skia] = documenso.prepare.artifacts.as_slice() else {
+        panic!("{:?}", documenso.prepare.artifacts);
+    };
+    assert_eq!(skia.name, "skia-canvas");
+    assert_eq!(skia.destination, "/tmp/boneli-artifacts/skia-canvas.gz");
+    assert_eq!(
+        skia.redirect_hosts,
+        ["release-assets.githubusercontent.com"]
+    );
+    let release = "https://github.com/documenso/skia-canvas/releases/download/v3.0.8-documenso.3";
+    for (arch, asset, sha256, bytes) in [
+        (
+            Arch::Amd64,
+            "linux-x64-glibc.gz",
+            "7c499a27924ce92ff3f695a18657fc99a31538cf6edff788ed51666e3fcdb38e",
+            12_395_685,
+        ),
+        (
+            Arch::Arm64,
+            "linux-arm64-glibc.gz",
+            "89d25afaef3809cd128c171948eb3db199401d5f35c85f1e48ecdd3f99660aeb",
+            12_479_848,
+        ),
+    ] {
+        let s = skia.source_on(arch).expect("a source on both platforms");
+        assert_eq!(s.url.to_string(), format!("{release}/{asset}"));
+        let hex: String = s.sha256.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, sha256);
+        assert_eq!(s.bytes, bytes);
     }
     let c = accepted(&one_artifact());
     assert_eq!(c.prepare.artifacts.len(), 1);
