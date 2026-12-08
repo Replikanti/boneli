@@ -257,6 +257,16 @@ pub fn name_pattern(name: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The pattern a `File` selection hands to `{test_name_pattern}` (#17,
+/// ADR-065 D1): it matches every name, one with a line break included, in
+/// vitest's `-t` and in Node's `--test-name-pattern`, which both read it
+/// as a JavaScript regular expression (`[\s\S]` is any character, line
+/// terminators too, where `.` is not). It holds no ` > `, so Cal.diy's
+/// command, which rewrites every ` > ` of the pattern, passes it on as it
+/// is, and [`name_from_pattern`] reads no name from it, so it is never the
+/// pattern of a single test.
+pub const MATCH_ALL: &str = "^[\\s\\S]*$";
+
 /// The name a pattern of [`name_pattern`] matches; `None` for anything
 /// that function does not produce.
 pub fn name_from_pattern(pattern: &str) -> Option<String> {
@@ -423,6 +433,17 @@ mod tests {
         for not_ours in ["a", "^a", "a$", "^a.b$", "^a\\b$", "^$", "^a\\$"] {
             assert_eq!(name_from_pattern(not_ours), None, "{not_ours:?}");
         }
+    }
+
+    /// The match-all pattern is one argument no single test's pattern
+    /// equals, and the ` > ` rewrite of a configuration's command leaves
+    /// it as it is.
+    #[test]
+    fn match_all_is_no_single_pattern() {
+        assert_eq!(MATCH_ALL, r"^[\s\S]*$");
+        assert_eq!(name_from_pattern(MATCH_ALL), None);
+        assert!(!MATCH_ALL.contains(" > "));
+        assert!(!MATCH_ALL.contains(['\0', '\n', '\r']));
     }
 
     #[test]

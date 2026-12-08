@@ -5043,6 +5043,7 @@ pub mod data {
 /// The `Replica` suite (#13, ADR-058).
 pub mod replica {
     use super::*;
+    use crate::path::RelativePath;
     use crate::replica::{
         CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
         TestCase, TestReport,
@@ -5056,6 +5057,7 @@ pub mod replica {
         "check-agrees-with-prepare",
         "egress-of-refused-is-config",
         "egress-is-declared-hosts",
+        "runner-paths-are-declared",
         "run-data-is-per-run",
         "live-copies-are-bounded",
         "empty-selection-is-never-green",
@@ -5065,6 +5067,11 @@ pub mod replica {
         "nonzero-exit-is-never-green",
         "failed-single-is-never-green",
         "skipped-single-is-never-green",
+        "failed-file-is-never-green",
+        "skipped-file-is-never-green",
+        "empty-file-is-never-green",
+        "file-report-holds-only-its-file",
+        "file-named-case-is-no-pass",
         "missing-report-is-no-report",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
@@ -5146,6 +5153,29 @@ pub mod replica {
         pub broker: Broker,
         /// A single test whose report holds no case.
         pub empty: Selection,
+        /// A `File` selection of [`Replicas::failing`] whose report holds
+        /// a failed or errored case that is not the first case of the file
+        /// (ADR-065, D1).
+        pub failing_file: Selection,
+        /// A `File` selection of [`Replicas::skipped_suite`] whose report
+        /// holds a skipped case and no failed or errored one.
+        pub skipped_file: Selection,
+        /// A `File` selection of [`Replicas::config`] whose report holds no
+        /// case.
+        pub empty_file: Selection,
+        /// A `File` selection of [`Replicas::failing`] whose path is part
+        /// of another test file's path in that configuration (`a.test.ts`
+        /// next to `a.test.tsx`), so a runner's substring file filter runs
+        /// both (ADR-065, D1).
+        pub foreign_file: Selection,
+        /// A `File` selection of [`Replicas::failing`] whose runner writes
+        /// one passed case named after the file and exits 0: Node's case
+        /// for a file that registers no test (ADR-065, D1).
+        pub file_named: Selection,
+        /// What `runner_paths` of [`Replicas::config`] gives: the paths it
+        /// declares, then those its suite commands name, as the adapter
+        /// orders them; not empty (ADR-065, D2).
+        pub runner_paths: Vec<RelativePath>,
     }
 
     /// What only the adapter's own test can see.
@@ -5163,6 +5193,7 @@ pub mod replica {
         check_agrees_with_prepare(&make(), probe)?;
         egress_of_refused_is_config(&make())?;
         egress_is_declared_hosts(&make())?;
+        runner_paths_are_declared(&make())?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
         empty_selection_is_never_green(&make())?;
@@ -5172,6 +5203,11 @@ pub mod replica {
         nonzero_exit_is_never_green(&make())?;
         failed_single_is_never_green(&make())?;
         skipped_single_is_never_green(&make())?;
+        failed_file_is_never_green(&make())?;
+        skipped_file_is_never_green(&make())?;
+        empty_file_is_never_green(&make())?;
+        file_report_holds_only_its_file(&make())?;
+        file_named_case_is_no_pass(&make())?;
         missing_report_is_no_report(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
@@ -5319,6 +5355,34 @@ pub mod replica {
                 r.egress_hosts
             )
         })
+    }
+
+    /// `runner_paths` of a prepared configuration is exactly what it
+    /// declares and what its suite commands name, no path more and none
+    /// dropped: the gates refuse a diff at these paths (ADR-065, D2), so
+    /// a dropped one lets a diff change what writes the report. A
+    /// released handle is `UnknownPrepared`.
+    fn runner_paths_are_declared<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "runner-paths-are-declared";
+        ensure(!r.runner_paths.is_empty(), PORT, clause, || {
+            String::from("fixture: the configuration declares no runner path; the clause needs one")
+        })?;
+        let prepared = prepare(r, clause, &r.config)?;
+        let got = r.adapter.runner_paths(&prepared);
+        ensure(got.as_ref() == Ok(&r.runner_paths), PORT, clause, || {
+            format!(
+                "runner_paths of the configuration gave {got:?}, expected {:?}",
+                r.runner_paths
+            )
+        })?;
+        call(clause, "release", r.adapter.release(&prepared))?;
+        let gone = r.adapter.runner_paths(&prepared);
+        ensure(
+            gone == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || format!("runner_paths of a released layer gave {gone:?}, expected UnknownPrepared"),
+        )
     }
 
     /// Every run has its own data, and the same run gets the same data
@@ -5616,6 +5680,162 @@ pub mod replica {
         ensure(!report.green, PORT, clause, || {
             format!("a single test whose case was skipped is green: {report:?}")
         })
+    }
+
+    fn file_fixture(
+        clause: &'static str,
+        what: &str,
+        selection: &Selection,
+    ) -> Result<(), Violation> {
+        match selection {
+            Selection::File { .. } => Ok(()),
+            other => Err(violation(
+                PORT,
+                clause,
+                format!("fixture: the {what} selection {other:?} is not a File selection"),
+            )),
+        }
+    }
+
+    /// A `File` selection with a failed or errored case is never green,
+    /// wherever the case stands in the file: the fixture's failing case is
+    /// not the first, so an adapter that judges a file by its first case
+    /// fails here (ADR-065, D1).
+    fn failed_file_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "failed-file-is-never-green";
+        file_fixture(clause, "failing file", &r.failing_file)?;
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("failing-file"), &r.failing_file),
+        )?;
+        // Every case of the report is of the file, or it is `Selection`.
+        let first_fails = report
+            .runs
+            .iter()
+            .flat_map(|run| run.cases.iter())
+            .next()
+            .is_some_and(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored));
+        ensure(failures(&report) > 0 && !first_fails, PORT, clause, || {
+            format!(
+                "fixture: the failing file needs a failed or errored case after a first case \
+                     that did not fail: {report:?}"
+            )
+        })?;
+        ensure(!report.green, PORT, clause, || {
+            format!("a file with a failed or errored case is green: {report:?}")
+        })
+    }
+
+    /// A `File` selection with a skipped case is never green: a skip
+    /// (`.skip`, `.todo`) is no pass, and the gates read a green file as
+    /// "every test of it passed" (ADR-065, D1).
+    fn skipped_file_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "skipped-file-is-never-green";
+        file_fixture(clause, "skipped file", &r.skipped_file)?;
+        let (_, pod) = opened(r, clause, &r.skipped_suite)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("skipped-file"), &r.skipped_file),
+        )?;
+        ensure(
+            report.count(CaseOutcome::Skipped) > 0 && failures(&report) == 0,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the skipped file needs a skipped case and no failed or errored \
+                     one: {report:?}"
+                )
+            },
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!("a file with a skipped case is green: {report:?}")
+        })
+    }
+
+    /// A `File` selection whose report holds no case is `Selection`, never
+    /// green: a runner that exits 0 when its file or name filter matches
+    /// nothing would otherwise make a file that never ran a pass.
+    fn empty_file_is_never_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "empty-file-is-never-green";
+        file_fixture(clause, "empty file", &r.empty_file)?;
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let got = r.adapter.test(&pod, &run_id("empty-file"), &r.empty_file);
+        ensure(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || format!("a file whose report holds no case gave {got:?}, expected Selection"),
+        )
+    }
+
+    /// A `File` selection judges the selected file alone: its report holds
+    /// no case that names another file, or it is `Selection`. An adapter
+    /// that keeps what a substring file filter ran (`a.test.ts` matching
+    /// `a.test.tsx`) fails here (ADR-065, D1). A case that names no file
+    /// (Node's reporter) is the adapter's to place.
+    fn file_report_holds_only_its_file<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "file-report-holds-only-its-file";
+        file_fixture(clause, "foreign file", &r.foreign_file)?;
+        let Selection::File { file } = &r.foreign_file else {
+            return Err(violation(PORT, clause, String::from("fixture: not a File")));
+        };
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let got = r
+            .adapter
+            .test(&pod, &run_id("foreign-file"), &r.foreign_file);
+        match &got {
+            Err(ReplicaError::Selection { detail }) if !is_blank(detail) => Ok(()),
+            Ok(report) => {
+                let other = report
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.cases.iter())
+                    .find(|c| !c.file.is_empty() && c.file != file.as_str());
+                ensure(other.is_none(), PORT, clause, || {
+                    format!(
+                        "the file {:?} gave a report with the case {other:?} of another file: \
+                         {report:?}",
+                        file.as_str()
+                    )
+                })
+            }
+            Err(_) => Err(violation(
+                PORT,
+                clause,
+                format!(
+                    "the file {:?} gave {got:?}, expected its own cases or Selection",
+                    file.as_str()
+                ),
+            )),
+        }
+    }
+
+    /// A passed case named after the selected file is the runner's own
+    /// case, no test of it: Node 22 writes one and exits 0 for a file that
+    /// registers no test or calls `process.exit(0)` before its tests
+    /// report. The file is `Selection`, never green (ADR-065, D1).
+    fn file_named_case_is_no_pass<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "file-named-case-is-no-pass";
+        file_fixture(clause, "file-named", &r.file_named)?;
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let got = r.adapter.test(&pod, &run_id("file-named"), &r.file_named);
+        ensure(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "a file whose report holds only a passed case named after it gave {got:?}, \
+                     expected Selection"
+                )
+            },
+        )
     }
 
     /// A suite whose command writes no report is `NoReport`, and so is a

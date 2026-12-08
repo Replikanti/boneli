@@ -40,6 +40,18 @@ fn suites() -> Vec<SuiteRun> {
     )]
 }
 
+fn path(text: &str) -> RelativePath {
+    RelativePath::parse(text).expect("a valid path")
+}
+
+/// A declared runner path and one a suite command names.
+fn runner_paths() -> Vec<RelativePath> {
+    vec![
+        path("vitest.config.mts"),
+        path("node_modules/vitest/vitest.mjs"),
+    ]
+}
+
 fn script(min_passed: u64) -> ReplicaScript {
     ReplicaScript {
         min_passed: vec![min_passed],
@@ -47,6 +59,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         egress: vec![String::from("registry.npmjs.org:443")],
         suites: suites(),
         no_report: Vec::new(),
+        runner_paths: runner_paths(),
     }
 }
 
@@ -70,13 +83,26 @@ fn silent_script() -> ReplicaScript {
 }
 
 /// The unit suite with one failure, exiting with the failure code: green
-/// but for the failure.
+/// but for the failure. The failing case is the second of its file.
 fn failing_script() -> ReplicaScript {
     let mut s = script(3);
     s.suites[0].status = ExitStatus::Code(1);
     s.suites[0]
         .cases
+        .push(case("src/flaky.test.ts", "steady", CaseOutcome::Passed));
+    s.suites[0]
+        .cases
         .push(case("src/flaky.test.ts", "flaky", CaseOutcome::Failed));
+    // A file whose path holds `src/flaky.test.ts` (ADR-065, D1).
+    s.suites[0]
+        .cases
+        .push(case("src/flaky.test.tsx", "near", CaseOutcome::Passed));
+    // Node's own case for a file that registers no test.
+    s.suites[0].cases.push(case(
+        "src/none.test.ts",
+        "src/none.test.ts",
+        CaseOutcome::Passed,
+    ));
     s
 }
 
@@ -102,29 +128,34 @@ fn broker(name: &str) -> Broker {
     }
 }
 
+/// The configurations the fixture's adapter knows.
+fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
+    vec![
+        (b"replica".to_vec(), script(3)),
+        (b"replica-above".to_vec(), script(4)),
+        (b"replica-silent".to_vec(), silent_script()),
+        (
+            b"replica-empty-suite".to_vec(),
+            second_suite("integration", Vec::new()),
+        ),
+        (
+            b"replica-skipped-suite".to_vec(),
+            second_suite(
+                "timezone",
+                vec![
+                    case("src/t.timezone.test.ts", "dst", CaseOutcome::Skipped),
+                    case("src/t.timezone.test.ts", "utc", CaseOutcome::Skipped),
+                ],
+            ),
+        ),
+        (b"replica-failing".to_vec(), failing_script()),
+        (b"replica-nonzero".to_vec(), nonzero_script()),
+    ]
+}
+
 fn replicas() -> contract::replica::Replicas<MemoryReplica> {
     contract::replica::Replicas {
-        adapter: MemoryReplica::new(vec![
-            (b"replica".to_vec(), script(3)),
-            (b"replica-above".to_vec(), script(4)),
-            (b"replica-silent".to_vec(), silent_script()),
-            (
-                b"replica-empty-suite".to_vec(),
-                second_suite("integration", Vec::new()),
-            ),
-            (
-                b"replica-skipped-suite".to_vec(),
-                second_suite(
-                    "timezone",
-                    vec![
-                        case("src/t.timezone.test.ts", "dst", CaseOutcome::Skipped),
-                        case("src/t.timezone.test.ts", "utc", CaseOutcome::Skipped),
-                    ],
-                ),
-            ),
-            (b"replica-failing".to_vec(), failing_script()),
-            (b"replica-nonzero".to_vec(), nonzero_script()),
-        ]),
+        adapter: MemoryReplica::new(configs()),
         config: config(b"replica"),
         refused: config(b"format = 2"),
         above: config(b"replica-above"),
@@ -155,6 +186,22 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
             file: RelativePath::parse("src/c.test.ts").expect("a valid path"),
             name: String::from("adds"),
         },
+        failing_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        skipped_file: Selection::File {
+            file: path("src/b.test.ts"),
+        },
+        empty_file: Selection::File {
+            file: path("src/c.test.ts"),
+        },
+        foreign_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        file_named: Selection::File {
+            file: path("src/none.test.ts"),
+        },
+        runner_paths: runner_paths(),
     }
 }
 
@@ -304,6 +351,127 @@ fn new_clause_fixtures_are_not_vacuous() {
     assert_fixture(
         contract::replica::run(ran, &Pods),
         "skipped-single-is-never-green",
+    );
+}
+
+/// Fixtures that would make the four clauses of `File` and runner paths
+/// vacuous (ADR-065): a failing file whose failure is its first case, a
+/// file with no skip, selections of another kind, no runner path.
+#[test]
+fn file_and_runner_path_fixtures_are_not_vacuous() {
+    let first_fails = || {
+        let mut s = failing_script();
+        s.suites[0].cases.retain(|c| c.name != "steady");
+        let mut all = configs();
+        for (bytes, script) in &mut all {
+            if bytes.as_slice() == b"replica-failing" {
+                *script = s.clone();
+            }
+        }
+        contract::replica::Replicas {
+            adapter: MemoryReplica::new(all),
+            ..replicas()
+        }
+    };
+    assert_fixture(
+        contract::replica::run(first_fails, &Pods),
+        "failed-file-is-never-green",
+    );
+    let passing_file = || contract::replica::Replicas {
+        failing_file: Selection::File {
+            file: path("src/a.test.ts"),
+        },
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(passing_file, &Pods),
+        "failed-file-is-never-green",
+    );
+    let unskipped = || contract::replica::Replicas {
+        skipped_file: Selection::File {
+            file: path("src/a.test.ts"),
+        },
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(unskipped, &Pods),
+        "skipped-file-is-never-green",
+    );
+    for (clause, change) in [
+        (
+            "failed-file-is-never-green",
+            (|r: &mut contract::replica::Replicas<MemoryReplica>| {
+                r.failing_file = Selection::Baseline;
+            }) as fn(&mut contract::replica::Replicas<MemoryReplica>),
+        ),
+        ("skipped-file-is-never-green", |r| {
+            r.skipped_file = Selection::Baseline;
+        }),
+        ("empty-file-is-never-green", |r| {
+            r.empty_file = Selection::Single {
+                file: path("src/c.test.ts"),
+                name: String::from("adds"),
+            };
+        }),
+        ("runner-paths-are-declared", |r| r.runner_paths.clear()),
+        ("file-report-holds-only-its-file", |r| {
+            r.foreign_file = Selection::Baseline;
+        }),
+        ("file-named-case-is-no-pass", |r| {
+            r.file_named = Selection::Baseline;
+        }),
+    ] {
+        let fixture = || {
+            let mut r = replicas();
+            change(&mut r);
+            r
+        };
+        assert_fixture(contract::replica::run(fixture, &Pods), clause);
+    }
+}
+
+/// A file is every case of it in the first suite that has one: a failed
+/// case anywhere in it is no pass, a skipped one neither, and a file with
+/// no case is `Selection` before any copy is made.
+#[test]
+fn memory_file_selection() {
+    let r = replicas();
+    let a = &r.adapter;
+    let ws = &r.workspace;
+    let prepared = a
+        .prepare(&r.failing, ws, Some(broker("egress")))
+        .expect("prepared");
+    assert_eq!(a.runner_paths(&prepared), Ok(runner_paths()));
+    let pod = a
+        .open(&prepared, Phase::Verify, ws, vec![])
+        .expect("opened");
+    let file = |f: &str| Selection::File { file: path(f) };
+    let run = |name: &str| RunId::new(String::from(name));
+    let whole = a.test(&pod, &run("r1"), &file("src/a.test.ts")).expect("a");
+    assert!(whole.green, "{whole:?}");
+    assert_eq!(whole.count(CaseOutcome::Passed), 2);
+    let flaky = a
+        .test(&pod, &run("r1"), &file("src/flaky.test.ts"))
+        .expect("flaky");
+    assert!(!flaky.green);
+    assert_eq!(flaky.runs[0].status, ExitStatus::Code(1));
+    assert_eq!(flaky.runs[0].cases.len(), 2);
+    let skipped = a.test(&pod, &run("r1"), &file("src/b.test.ts")).expect("b");
+    assert!(!skipped.green);
+    assert_eq!(skipped.runs[0].status, ExitStatus::Code(0));
+    let none = a.test(&pod, &run("r2"), &file("src/c.test.ts"));
+    assert!(
+        matches!(none, Err(ReplicaError::Selection { .. })),
+        "{none:?}"
+    );
+    // The second run was refused before its copy: a third run still fits.
+    a.test(&pod, &run("r3"), &Selection::Baseline)
+        .expect("a second copy");
+    a.close(&pod).expect("closed");
+    a.release(&prepared).expect("released");
+    assert_eq!(
+        a.runner_paths(&prepared),
+        Err(ReplicaError::UnknownPrepared)
     );
 }
 

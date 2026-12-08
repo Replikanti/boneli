@@ -12,6 +12,7 @@
 //! `test` runs a selection and says whether it is green. Mapping a
 //! [`CaseOutcome`] to the domain's `TestStatus` is the verifier's (#17).
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -93,6 +94,17 @@ pub enum Selection {
         /// The case's full name as the report writes it.
         name: String,
     },
+    /// Every case of one test file (#17, ADR-065 D1), routed as a single
+    /// test is: the first suite with a suffix the file ends with runs its
+    /// single command, with a name pattern that matches every name. The
+    /// report must hold at least one case, and only cases of exactly this
+    /// file: a case of another file is `Selection`, whatever its outcome.
+    /// Green only on exit 0 with every case passed, so a skipped case is
+    /// no pass.
+    File {
+        /// The test file, relative to the workspace.
+        file: RelativePath,
+    },
 }
 
 /// How one test case ended, as its report says.
@@ -155,6 +167,49 @@ impl TestReport {
             .filter(|case| case.outcome == outcome)
             .count();
         u64::try_from(n).unwrap_or(u64::MAX)
+    }
+
+    /// The cases of `base` that this report does not hold as passed as
+    /// many times, by suite, file and name, in `base`'s order (ADR-065,
+    /// D1): one entry per occurrence this report lacks. A key `base`
+    /// reported `n` times (any outcome) and this report passed `k < n`
+    /// times gives its last `n - k` occurrences in `base`.
+    ///
+    /// A single `File` report cannot show a test that never reported: a
+    /// file that calls `process.exit(0)` after an `await` in its second
+    /// test leaves Node with the first test passed, no trace of the
+    /// second, and exit 0, a green report. The gates compare the run on
+    /// base plus fix with the run on base of the same file through this:
+    /// a case the base run reported that the fix run does not report as
+    /// passed as often makes the fix run no pass. Counts, not a set: Node's
+    /// report drops describe titles, so `it('x')` under two describe
+    /// blocks is one key twice, and the fix run may report only one.
+    pub fn not_passed_from<'a>(&self, base: &'a TestReport) -> Vec<(&'a str, &'a TestCase)> {
+        let mut passed: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+        for run in &self.runs {
+            for c in run
+                .cases
+                .iter()
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+            {
+                *passed
+                    .entry((run.suite.as_str(), c.file.as_str(), c.name.as_str()))
+                    .or_default() += 1;
+            }
+        }
+        base.runs
+            .iter()
+            .flat_map(|run| run.cases.iter().map(move |c| (run.suite.as_str(), c)))
+            .filter(|(suite, c)| {
+                match passed.get_mut(&(*suite, c.file.as_str(), c.name.as_str())) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        false
+                    }
+                    _ => true,
+                }
+            })
+            .collect()
     }
 }
 
@@ -270,6 +325,14 @@ pub trait Replica {
         egress: Option<Broker>,
     ) -> Result<PreparedId, ReplicaError>;
 
+    /// The workspace paths the test runner loads besides the tests, from
+    /// the configuration the layer was prepared from: the paths it
+    /// declares and those its suite commands name (#17, ADR-065 D2). The
+    /// gates refuse a diff that changes one of them, a path above one or
+    /// one beneath one, because the code there writes the report they
+    /// judge. An unknown handle is `UnknownPrepared`.
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError>;
+
     /// Opens an `Agent` or `Verify` pod from the prepared layer with
     /// `workspace` copied in: starts the services and waits for them,
     /// runs the setup steps and builds the template database. A `Verify`
@@ -317,6 +380,87 @@ mod tests {
     use super::*;
     use alloc::format;
     use alloc::vec;
+
+    /// The review pair of #17's part 1, as the JUnit reader gives Node
+    /// 22's reports: on base the reproduction test fails after a passing
+    /// test; on base plus fix it calls `process.exit(0)` after an `await`,
+    /// so only the passing test is reported, with exit 0.
+    #[test]
+    fn a_vanished_case_is_not_passed() {
+        let node = |name: &str, outcome| TestCase {
+            file: String::new(),
+            name: String::from(name),
+            outcome,
+        };
+        let report = |suite: &str, cases: Vec<TestCase>, green| TestReport {
+            runs: vec![SuiteRun {
+                suite: String::from(suite),
+                status: ExitStatus::Code(if green { 0 } else { 1 }),
+                cases,
+                refusals: Refusals::none(),
+            }],
+            green,
+        };
+        let base = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Failed),
+                node("repro", CaseOutcome::Failed),
+            ],
+            false,
+        );
+        // `repro` twice in base (one key under two describe blocks, as
+        // Node writes it): each occurrence the later run lacks is listed.
+        let vanished = report("unit", vec![node("passes", CaseOutcome::Passed)], true);
+        let got = vanished.not_passed_from(&base);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got.iter()
+                .all(|(s, c)| (*s, c.name.as_str()) == ("unit", "repro"))
+        );
+        let once = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert_eq!(once.not_passed_from(&base).len(), 1, "passed once of twice");
+        let fixed = report(
+            "unit",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert!(fixed.not_passed_from(&base).is_empty());
+        // Reported, but not passed: skipped or failed is no pass either.
+        for outcome in [CaseOutcome::Skipped, CaseOutcome::Failed] {
+            let other = report(
+                "unit",
+                vec![node("passes", CaseOutcome::Passed), node("repro", outcome)],
+                false,
+            );
+            assert_eq!(other.not_passed_from(&base).len(), 2, "{outcome:?}");
+        }
+        // The same names under another suite or file are other cases.
+        let elsewhere = report(
+            "integration",
+            vec![
+                node("passes", CaseOutcome::Passed),
+                node("repro", CaseOutcome::Passed),
+            ],
+            true,
+        );
+        assert_eq!(elsewhere.not_passed_from(&base).len(), 3);
+        let mut moved = fixed.clone();
+        moved.runs[0].cases[1].file = String::from("t/a.test.js");
+        assert_eq!(moved.not_passed_from(&base).len(), 1);
+    }
 
     fn case(outcome: CaseOutcome) -> TestCase {
         TestCase {

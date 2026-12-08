@@ -1,0 +1,391 @@
+# ADR-065: Gates on the replica: one test file run whole, and the runner's paths
+
+- Status: proposed
+- Date: 2026-12-08
+
+Part 1 of #17 (the gates). The reproduction, citation and fix gates of
+ADR-002 D2 run on a replica of the application (ADR-058), through a
+`Verifier` adapter over the `Git` and `Replica` ports (ADR-004 D3). This
+ADR fixes what the `Replica` port gives those gates: D1, a selection
+that runs every case of one test file, with the report shapes measured
+in pods; D2, the workspace paths the test runner loads besides the
+tests, which a diff under verification must not change. D3 to D8 (the
+citation rule, the reproduction test's shape, the runner-path rule on a
+diff, the outcome mapping, "previously green" and the numbers) come with
+parts 2 and 3 of #17, and part 3 accepts this ADR.
+
+## Context
+
+The reproduction gate runs the agent's reproduction test on the base
+commit, and the fix gate runs it again on the base with the fix. ADR-058
+gave the port two selections: the baseline (every suite) and one case by
+file and full name (`Selection::Single`). A single case needs its name
+exactly as the report writes it, and that is not always a name a runner
+can be asked for:
+
+- vitest joins describe blocks and the title by ` > ` in its report, and
+  a title can hold ` > ` itself (ADR-058 D6);
+- vitest writes a line break of a name raw into the XML attribute, XML
+  reads it as a space, and ADR-058 D4 refuses a line break in a selected
+  name, so such a case can never be run alone (28 of Cal.diy's 4,178
+  unit cases, ADR-058 D10).
+
+A gate that needs the case name from the agent would also need a change
+to the Agent port, its adapter (#12) and the playbook. At #17's STOP 1
+the operator decided that the reproduction test is exactly one new test
+file, run whole (decision 1). That needs a selection by file.
+
+ADR-058 D7 ends: "The report is only as trustworthy as the code that
+writes it ... under #17 an agent's diff could change the reporter or the
+test runner's configuration, and #17's diff rules carry that." ADR-013's
+patch policy refuses changes to runner configurations by name
+(`TestConfigChanged`: `vitest.config.*`, `jest.config.*`, ...), to
+manifests and to lockfiles. It does not know a repository's setup files,
+its own reporters, the files its configuration imports or the
+environment files it reads. At STOP 1 the operator chose a required list
+in the replica configuration plus the paths the suite commands name,
+checked against both diffs (decision 4).
+
+## Decision
+
+### D1. `Selection::File`: every case of one test file
+
+`Selection::File { file: RelativePath }` runs every case of one file.
+
+- **Routing** is that of a single test (ADR-058 D7): the first suite in
+  file order with a suffix the file ends with runs its `single` command,
+  with `{test_file}` = the file and `{test_name_pattern}` = `MATCH_ALL`.
+  A file no suite takes, or one that starts with `-`, is `Selection`
+  before the run's data copy is made and before anything runs.
+- **`MATCH_ALL` = `^[\s\S]*$`.** vitest 4.1.8 builds `new
+  RegExp(pattern)` from `-t`, and Node 22 `new RegExp(pattern, flags)`
+  from `--test-name-pattern` (flags only for the `/.../flags` form), so
+  both read it as a JavaScript regular expression without flags.
+  `[\s\S]` is any character, line terminators included; `.` without the
+  `s` flag is not, so `.*` would leave a name with a line break
+  unmatched, and vitest marks an unmatched case `<skipped/>` (ADR-058
+  D6): the file would never be green. The pattern holds no ` > `, so
+  Cal.diy's command, which rewrites every ` > ` of the pattern into
+  `(?: | > )`, passes it on unchanged, and it is no pattern
+  `name_pattern` produces (it holds an unescaped `[`), so it never
+  selects one case by name. An empty pattern was not taken: vitest reads
+  an empty `-t` as no filter at all (`pattern ? new RegExp(pattern) :
+  undefined`), which works today by accident of that code, while an
+  explicit pattern means the same in both runners.
+- **The report** must hold at least one case, and every case must be of
+  exactly that file, by `junit::case_file` and Node's no-file rule of
+  ADR-058 D6 (a case that names no file counts as the selected file's
+  only when the file holds no glob character). A case of another file is
+  `Selection` whatever its outcome, skipped included. This is stricter
+  than `Single`, which takes skipped cases of other names and files:
+  under `MATCH_ALL` nothing is left out by name, so a case of another
+  file means the runner ran another file (vitest's file filter is a
+  substring match, ADR-058 D7), and no report of it can say what the
+  selected file did alone.
+- **A case named after the file is no test.** A case whose name is the
+  selected file, or a path that ends in `/` plus the file, or a path the
+  file ends in after a `/`, is the runner's own case for the file. Node
+  names it as its working directory sees the file: as given, absolute
+  (`/workspace/t/a.test.js`), from a subdirectory (`../t/a.test.js`) or
+  relative to a package (`t/a.test.js` for `packages/api/t/a.test.js`).
+  Node 22 writes it failed for a file that does not load, and passed,
+  with exit 0, for a file that registers no test or calls
+  `process.exit(0)` synchronously before its tests report (measured
+  below). When it did not fail, the report is `Selection`, alone or next
+  to passed cases: no test of the file passed. A test really named like
+  that is refused too, which fails closed. A failed one stays a failed
+  case, for part 2's load-failure rule.
+- **One report cannot prove that every test of the file ran.** A test
+  that never reports leaves no trace: when the second test of a file
+  calls `process.exit(0)` after an `await` (code that touches the
+  replica's database is async), Node 22.22.2 and 24.23.0 report the
+  first test alone, passed, write no case named after the file, and
+  exit 0, so the report is green (review of #17's part 1, both reports
+  pinned in `async_exit_is_green_alone_and_found_against_the_base`). The
+  same holds for a timer in imported code that exits while a later test
+  is pending, and for a fix that turns a test's registration off. So
+  `File` green means "every reported case passed", not "every test of
+  the file passed".
+- **Required of parts 2 and 3: the fix run reports every case of the base
+  run as passed.** The reproduction and fix gates run the same file on
+  base and on base plus fix. The run on base plus fix counts as passed
+  only when it is green and reports as passed every case (suite, file,
+  name) the run on base of the same file reported, as many times as the
+  base run reported it: `TestReport::not_passed_from(base)` must be
+  empty. Counts, not a set: Node's report drops describe titles, so
+  `it('handles input')` under two describe blocks is one name twice, and
+  a fix run that reports it once lost one (review of #17's part 1, Node
+  22.22.2, pinned in `a_vanished_duplicate_name_is_found_by_count`). Otherwise the run
+  is inconclusive (`Selection`), never `Passed`: the gate fails closed.
+  The comparison is a pure function of two `File` reports and sits on
+  the port's `TestReport` (`boneli_app::replica`), so the gate crate needs
+  no adapter; matching by suite, file and name keeps a case that moved
+  to another suite or file from standing in for the one that vanished.
+  Applying it, and its outcome in the run state machine, is part 2's
+  work (D3 to D8).
+- **Green** only on exit 0 with every case `Passed`: a skipped case
+  (`.skip`, `.todo`) is no pass, and a failed or errored case anywhere in
+  the file is never tolerated. `failure_exit` with no failed or errored
+  case is `NoReport` ("disagree"), and an exit outside 0 and
+  `failure_exit` with no readable report is a report with no case, not
+  green (ADR-058 D7).
+- `verdict::file` is a function of its own, beside `verdict::single`, so
+  the rules of a single test do not change.
+
+The port's contract gains five clauses, each failed by a mutant in
+`boneli-replay-check`: `failed-file-is-never-green` (the fixture's
+failing case is not the first of its file, so an adapter that judges a
+file by its first case fails it), `skipped-file-is-never-green`,
+`empty-file-is-never-green` (a report with no case is `Selection`),
+`file-report-holds-only-its-file` (the fixture's file is part of another
+test file's path, `src/flaky.test.ts` next to `src/flaky.test.tsx`; an
+adapter that keeps what a substring file filter ran fails it) and
+`file-named-case-is-no-pass` (a file whose only case is a passed one
+named after it is `Selection`). `MemoryReplica` serves a file from
+every case of exactly that file in the first suite that has one.
+
+**Measured report shapes** (`replica::node_fixture_end_to_end` and
+`replica::cal_diy`, real pods; the reports printed whole by the tests).
+Node 22's `junit` reporter, on the fixture:
+
+| File | Exit | Cases | Verdict |
+| --- | --- | --- | --- |
+| `test/db.test.js` | 0 | 2 passed | green |
+| `test/unit.test.js` | 0 | `top level`, `deep case`, `sibling` passed, `skipped one` skipped | not green |
+| `hidden/throws.test.js` | 1 | none failed | `NoReport` (disagree) |
+| `hidden/late.test.js` | 1 | 1 passed, one failed case named after the file | not green |
+| failed `assert` after a passing case | 1 | `passes first` passed, `fails an assert` failed | not green |
+| thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
+| syntax error | 1 | one failed case named after the file | not green |
+| missing `require` | 1 | one failed case named after the file | not green |
+| registers no test | 0 | one passed case named after the file | `Selection` |
+| synchronous `process.exit(0)` inside its second test | 0 | one passed case named after the file, the passed first test not reported | `Selection` |
+| `process.exit(0)` after an `await` in its second test | 0 | the first test passed, nothing of the second | green; only the comparison with the base run finds it (above) |
+
+The pod test asserts the report and the verdict of the two `Selection`
+rows; their exit 0, and the whole last row, were measured with Node 22
+outside the pod (review of #17's part 1), and the `Selection` verdict
+does not depend on the exit.
+
+A failure inside a case is that case failed, after the cases that
+passed; a file that does not load is one failed case named after the
+file, with no stack in its message (`test failed`). So a reproduction
+test that fails because it cannot load (a missing import, a syntax
+error) reads as `Failed` like one that fails on the bug. This is the
+load-failure rule part 2's outcome mapping (D6) rests on: a failed case
+named after its own file is no failed test and maps to
+`FailedToBuild`, never to `FailedOnAssertion`; the rule only ever maps
+away from `FailedOnAssertion`.
+
+vitest 4.1.8 on Cal.diy (`replica-acceptance` of #17's part 1, x86_64
+and arm64, the same on both):
+
+| File | Exit | Cases | Verdict |
+| --- | --- | --- | --- |
+| `apps/web/lib/withEmbedSsr.test.ts` (names with two spaces in a row: a describe title that ends in a space) | 0 | 8 passed, the baseline's 8 | green |
+| `packages/features/calendars/lib/timezone-conversion.test.ts` (the title with ` > `) | 0 | 22 passed, the baseline's 22 | green |
+| failed assertion after a passing case | 1 | `passes first` passed, `fails an assertion` failed | not green |
+| thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
+| syntax error | 1 | one failed case named after the file (`Transform failed`) | not green |
+| missing import | 1 | one failed case named after the file (`Failed to resolve import`) | not green |
+| a test named by a template literal over two lines | 0 | 1 passed | green |
+| registers no test | 0 | none: an empty `testsuite` of the file | `Selection` (no case) |
+
+A whole file runs exactly the cases the baseline ran of it, with the same
+names and outcomes, none skipped by the pattern. A test whose name holds
+a real line break passes by its file, while the same test selected alone
+by the name the report gives (`spans two lines`) is one skipped case,
+not green (ADR-058 D10). vitest exits 0 for a file with no test, so the
+rule that a report with no case is `Selection` is what keeps it from
+passing. The test's count
+of passed names with two spaces in a row (47 at the pinned commit) is no
+count of line breaks: it also takes describe titles that end in a space,
+which vitest's ` > ` join turns into two spaces (`withEmbedSsr.test.ts`
+holds one), while ADR-058's 28 counts unit names that hold a line
+break. vitest writes a load failure the way Node does: one failed
+case whose `classname` and `name` are both the file, with the
+transform's or resolver's error as its message. So the load-failure rule
+holds for both runners. A run of one file took 0.7 to 1.0 s in the pod.
+
+vitest 4.1.12 on Documenso (ADR-068; the same shared driver, the
+scratch files under `packages/lib/boneli-scratch/`, `replica-acceptance`
+x86_64 and arm64, the same on both):
+
+| File | Exit | Cases | Verdict |
+| --- | --- | --- | --- |
+| `packages/lib/utils/sanitize-branding-css.test.ts` (the name with `"`) | 0 | 76 passed, the baseline's 76 | green |
+| `packages/lib/server-only/pdf/insert-page-overlay.test.ts` (excluded: loads the skia-canvas binary) | 1 | one failed case named after the file | not green |
+| `apps/remix/app/boneli-absent.test.ts` (outside `--dir packages/lib`) | 1 | none | `Selection` (no case) |
+| failed assertion after a passing case | 1 | `passes first` passed, `fails an assertion` failed | not green |
+| thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
+| syntax error | 1 | one failed case named after the file (Babel's `Unexpected token`: the macros plugin parses first) | not green |
+| missing import | 1 | one failed case named after the file (`Cannot find module`) | not green |
+| a test named by a template literal over two lines | 0 | 1 passed; alone by name not green | green |
+| registers no test | 1 | one failed case named after the file (`No test suite found in file`) | not green |
+
+The one shape that differs from vitest 4.1.8 is the file with no test:
+4.1.12 fails it as a load failure, where 4.1.8 exited 0 with an empty
+suite. Either way it never passes, and both are caught: by the load-
+failure rule here, by the no-case rule there. No passed name of
+Documenso's baseline holds two spaces in a row.
+
+### D2. Runner paths
+
+`Replica::runner_paths(&PreparedId) -> Result<Vec<RelativePath>,
+ReplicaError>` gives the workspace paths the test runner loads besides
+the tests, from the configuration the layer was prepared from; an
+unknown handle is `UnknownPrepared`. The gates (part 2, D5) refuse a
+diff that changes one of them, a path above one or one beneath one,
+before any pod exists.
+
+- **The format** gains the required key `[tests] runner_paths`: an
+  array, possibly empty, of canonical relative paths by the
+  `RelativePath` rule (no leading `/`, no empty, `.` or `..` component,
+  no backslash, NUL or blank path), each listed once. Every refusal names
+  the key's path (`tests.runner_paths[2]: ...`), as every rule of
+  ADR-058 D2 does. A look-alike (`vіtest.config.ts` with a Cyrillic `і`,
+  a trailing space) is another path and is taken as written: the runner
+  loads the exact one.
+- **Required, with no default.** A configuration that says nothing about
+  what its runner loads would silently protect nothing; an empty list is
+  a statement. A configuration an agent proposes (#14) must carry the
+  key too.
+- **The paths the commands name** are added to the list: for every
+  suite, the program and every whole literal argument of `baseline`, then
+  of `single`, that starts with `/workspace/`, the prefix removed, when
+  the rest is a canonical relative path; each path once, at its first
+  place, after the declared ones. For Cal.diy that adds
+  `node_modules/vitest/vitest.mjs`. Not taken: `/workspace` and
+  `/workspace/` alone, an option that holds a path (`--x=/workspace/a`),
+  an argument with a placeholder, a path that is not canonical
+  (`/workspace/a//b`), the exclusion arguments and the environment. The
+  operator lists such files; the derivation is a convenience over the
+  commands, and the list is what the rule rests on.
+- **What to list**: the runner's configuration and the files that would
+  replace it, every setup and global-setup file, repository-local
+  reporters, the repository files the configuration imports and the
+  environment files it or its setup reads. Files that only the code under
+  test loads (mocks, fixtures, the code's own configuration) are not
+  runner paths: they change what a test does, not what the report says
+  about it.
+
+**Cal.diy** (`replicas/cal-diy.toml`), read from the repository at the
+pinned commit and from the sources of the versions its lockfile pins
+(vitest 4.1.8, vite 6.4.2):
+
+| Path | Why |
+| --- | --- |
+| `vitest.config.ts` | absent at the commit; vitest 4.1.8 looks for `vitest.config.{ts,mts,cts,js,mjs,cjs}` in that order in the root (`find.any(configFiles)` in `createVitest`), so an added `.ts` would replace the configuration |
+| `vitest.config.mts` | the configuration |
+| `packages/testing/src/setupVitest.ts` | its `setupFiles`; its imports are packages, and the two modules it imports at test time are mocks |
+| `.env`, `.env.local`, `.env.`, `.env..local` | the configuration calls `loadEnv("", process.cwd(), "")`; vite 6.4.2 reads `.env`, `.env.local`, `.env.<mode>` and `.env.<mode>.local`, and with the empty prefix every variable of them that is not set yet is copied into `process.env` |
+| `.env.test`, `.env.test.local` | vite reads vitest's mode files `test` with the two above, and vitest 4.1.8 copies their `VITE_` variables into `process.env` (`process.env[name] ??= envs[name]`) |
+
+No `globalSetup`, no repository-local reporter (`dot` and `junit` are
+vitest's own), and the configuration imports no repository file.
+`vitest.workspace.ts` is not listed: vitest 4.1.8 discovers no workspace
+file (`workspaceConfigPath` is always undefined, and a `test.workspace`
+option is an error), and ADR-013 refuses changes to it by name anyway.
+The aliases of the configuration (`vitest-mocks/...`, the platform
+packages' sources) are loaded by the code under test. The fixture of
+`boneli-acceptance` lists nothing: its runner is the image's `node` with
+a relative glob, and Node 22 reads no configuration file without a flag.
+
+**Documenso** (`replicas/documenso.toml`, ADR-068), read the same way
+(vitest 4.1.12, vite 7.3.7, vite-plugin-babel-macros 1.0.6,
+babel-plugin-macros 3.1.0, `@lingui/conf` 5.9.5):
+
+| Path | Why |
+| --- | --- |
+| `packages/lib/vitest.config.ts` | the configuration; the suite commands name it with `--config`, so vitest looks for no other name (`createVitest` resolves `options.config` and searches `configFiles` only without it) |
+| `lingui.config.js`, `lingui.config.cjs`, `lingui.config.ts` | the configuration's only plugin compiles Lingui's macros with Babel inside the runner's own process; the macro loads the Lingui configuration that `@lingui/conf` finds from the working directory, the workspace root, through jiti, trying `lingui.config.js`, `.cjs`, `.ts` in that order. `.ts` is there, and an added `.js` or `.cjs` would replace it |
+| `packages/lib/constants/locales.ts` | the one repository file `lingui.config.ts` imports; it imports only `zod` |
+| `.env`, `.env.local`, `.env.test`, `.env.test.local` | vite 7.3.7 reads them for vitest's mode `test` from the root (`getEnvFilesForMode`), and vitest copies their `VITE_` variables into `process.env` |
+
+No `setupFiles`, no `globalSetup`, no repository-local reporter, and the
+configuration imports no repository file. Lingui's later search places
+(`.mjs`, the `lingui` key of `package.json`, `.linguirc*`) are never
+read while `lingui.config.ts` exists, and removing it is a change of a
+listed path; `package.json` is a dependency file ADR-013 refuses anyway.
+
+**Not listed, and no fixed list can hold it:** babel-plugin-macros runs
+in the runner's process too. For every file that uses a macro it looks
+for its own configuration (`.babel-plugin-macrosrc`, `.json`, `.yaml`,
+`.yml`, `.js` and `babel-plugin-macros.config.js`, and the `babelMacros`
+key of `package.json`) in that file's directory and in every directory
+above it, and it loads every import whose source ends in `macro` or
+`.macro` (`.js`, `.ts` and the other resolved extensions) as a macro. A
+diff that adds such a file beside code a test loads runs its code where
+the report is written. 166 files of the commit use a Lingui macro, in
+`apps/remix`, `packages/lib`, `packages/ui`, `packages/email` and
+`packages/ee`, so the directories are many and grow with the code. Part
+2's runner-path rule (D5) must therefore also refuse, by name, a diff
+that adds or changes a file of those configuration names anywhere, or a
+file whose name without its extension ends in `macro`, on a replica
+whose runner compiles macros; this ADR states the requirement, and part
+2 decides its form.
+
+`runner-paths-are-declared` is the sixth new clause: the fixture's declared
+paths plus those its commands name, exactly; a list without a path fails
+the fixture, as `egress-is-declared-hosts` does. Its mutant drops the
+last path. The contract then counts 115 clauses and 143 mutant cases
+over all ports (109 and 137 before; `mutant_table_covers_every_clause`
+prints them).
+
+**No count bound of its own.** A configuration is at most 262,144 B
+(ADR-058 D8), and the shortest entry, `"a",`, takes 4 B, so a list holds
+at most 65,536 entries; the commands add at most 16 suites × 2 commands
+× 64 elements = 2,048. A bound of its own would need a number with a
+reason, and any number below what a real repository lists refuses its
+configuration. Duplicates are found through a set, so an agent's
+configuration of 65,536 entries costs O(n log n) comparisons, where a
+scan of the list would make about 2.1 × 10⁹.
+
+## Consequences
+
+- The `Replica` port gains a selection and a method; `MemoryReplica`,
+  `ReplicaPods` and the mutant adapter implement both. Both shipped
+  configurations change, and every configuration written before this ADR
+  is refused until it carries `runner_paths`.
+- A test whose name holds a line break can be run, by its file.
+- **Negative:** the reproduction test must be one new file run whole: a
+  reproduction that needs a helper or a fixture file must inline it, and
+  a new case cannot go into an existing test file (#17 STOP 1, decision
+  1).
+- **Negative:** vitest's file filter is a substring match, so a file
+  whose path is part of another test file's path (`a.test.ts` next to
+  `a.test.tsx`) runs both, and its run is `Selection`, never green. The
+  agent has to name a new file so that no other path contains it.
+- **Negative:** the runner paths are as complete as the configuration
+  says. It is trusted as far as its origin (ADR-058 D5); what an
+  operator forgets, the rule does not protect, and ADR-013's names are
+  the only layer under it. #14's proposals must carry the key.
+- **Negative:** a diff that must change a runner path (a fix in a setup
+  file) is refused, though it may be correct (part 2, D5).
+
+## Alternatives considered
+
+- **The agent declares file and case name, run as `Single`.** Rejected:
+  it needs an Agent port change, #12's adapter and the playbook, the
+  declared name must match the report's ` > `-joined form exactly, and a
+  name with a line break can never be selected.
+- **A third command per suite (`file = [...]`).** Rejected: a new
+  required command on every configuration for what `single` already does
+  with a pattern, and one more command an agent's configuration could
+  bend.
+- **`.*` or an empty pattern.** Rejected, see `MATCH_ALL` in D1.
+- **`Single`'s rule for other files (skipped ones taken).** Rejected: no
+  case is filtered out by name under `MATCH_ALL`, so a skipped case of
+  another file is a file that ran, not a filtered neighbour.
+- **ADR-013's runner configuration names alone.** Rejected at STOP 1: they
+  do not cover setup files, reporters, imported files or environment
+  files.
+- **An optional key defaulting to an empty list.** Rejected: a
+  configuration written without thinking about it would protect nothing
+  and say nothing.
+
+## Accept when
+
+Part 3 of #17 runs the gates end to end on the fixture in real pods
+(`verifier::gates_end_to_end`), with D3 to D8 written and D8's numbers
+measured.

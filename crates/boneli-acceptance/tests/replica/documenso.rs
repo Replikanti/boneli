@@ -3,7 +3,9 @@
 //! `driver.rs`. The `@documenso/skia-canvas` binary stays out of the
 //! replica (ADR-068, D2): the two test files that load it are excluded on
 //! both legs, the sealed layer must not hold it, and the template is the
-//! schema from the migrations, with no seed (D3).
+//! schema from the migrations, with no seed (D3). The file of the name
+//! with `"` runs whole, and each selection below that must not be green
+//! is no pass as a file either (ADR-065, D1).
 
 use boneli_app::TestCase;
 
@@ -59,6 +61,18 @@ pub(super) fn documenso() {
                 "packages/lib/server-only/pdf/generate-partial-signed-pdf.test.ts",
             ],
             not_sealed: Some("skia.node"),
+            // Printed, not required: whether a name holds two spaces.
+            two_spaces: false,
+            // The present files of the derivation in `documenso.toml`
+            // (ADR-065, D2) and the runner the suite commands name.
+            runner_present: &[
+                "packages/lib/vitest.config.ts",
+                "lingui.config.ts",
+                "packages/lib/constants/locales.ts",
+                "node_modules/vitest/vitest.mjs",
+            ],
+            // Within `--dir packages/lib`, in no directory of the checkout.
+            scratch_dir: "packages/lib/boneli-scratch",
         },
     );
 }

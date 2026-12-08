@@ -100,6 +100,7 @@ environment = { DATABASE_URL = "{seed_url}" }
 junit = "/tmp/junit.xml"
 report_bytes = 33554432
 failure_exit = 1
+runner_paths = ["vitest.config.ts"]
 
 [[tests.suite]]
 name = "unit"
@@ -1976,5 +1977,122 @@ fn config_size_and_depth_bounds() {
             "environment = { X = { Y = \"z\" }, TZ = \"UTC\",",
         ),
         "format",
+    );
+}
+
+// ------------------------------------------- runner paths (ADR-065, D2)
+
+fn runner_paths_of(text: &str) -> Vec<String> {
+    accepted(text)
+        .tests
+        .runner_paths()
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect()
+}
+
+/// `[tests] runner_paths` is required, may be empty, and holds canonical
+/// relative paths by the `RelativePath` rule, each once; a look-alike of
+/// a path is another path and is taken as written. Every refusal names
+/// the key's path.
+#[test]
+fn runner_paths_loader_rules() {
+    let declared = "runner_paths = [\"vitest.config.ts\"]\n";
+    refused_at(&valid_with(declared, ""), "tests.runner_paths: missing");
+    refused_at(
+        &valid_with(declared, "runner_paths = \"vitest.config.ts\"\n"),
+        "tests.runner_paths",
+    );
+    for (entries, at) in [
+        ("\"a\", \"a\"", "tests.runner_paths[1]"),
+        ("\"a\", \"b\", \"a\"", "tests.runner_paths[2]"),
+        ("\"../a\"", "tests.runner_paths[0]"),
+        ("\"a/../b\"", "tests.runner_paths[0]"),
+        ("\"/workspace/a\"", "tests.runner_paths[0]"),
+        ("\"\"", "tests.runner_paths[0]"),
+        ("\" \"", "tests.runner_paths[0]"),
+        ("\"a\\\\b\"", "tests.runner_paths[0]"),
+        ("\"a/\"", "tests.runner_paths[0]"),
+        ("\"./a\"", "tests.runner_paths[0]"),
+        ("\"a//b\"", "tests.runner_paths[0]"),
+        ("1", "tests.runner_paths[0]"),
+    ] {
+        let text = valid_with(declared, &format!("runner_paths = [{entries}]\n"));
+        refused_at(&text, at);
+    }
+    // Empty is a list too: the operator says the runner loads nothing
+    // of the workspace but what the commands name.
+    assert_eq!(
+        runner_paths_of(&valid_with(declared, "runner_paths = []\n")),
+        ["node_modules/.bin/vitest"]
+    );
+    // Look-alikes are other paths: the runner loads the exact one.
+    let alike = valid_with(
+        declared,
+        "runner_paths = [\"vіtest.config.ts\", \"Vitest.config.ts\", \"setup/vitest.ts \", \"~/x\", \"a\\u200b\"]\n",
+    );
+    assert_eq!(
+        runner_paths_of(&alike),
+        [
+            "vіtest.config.ts",
+            "Vitest.config.ts",
+            "setup/vitest.ts ",
+            "~/x",
+            "a\u{200b}",
+            "node_modules/.bin/vitest"
+        ]
+    );
+}
+
+/// The paths a suite command names are runner paths too: the program and
+/// every whole literal argument under `/workspace/` with something after
+/// the prefix that is a canonical relative path, the prefix removed, in
+/// suite order (program, then arguments; baseline, then single), after
+/// the declared ones and each once. `/workspace` alone, an option that
+/// holds the path (`--x=/workspace/a`), a path that is not canonical and
+/// a look-alike prefix are not: the operator lists such files.
+#[test]
+fn runner_paths_add_workspace_command_paths() {
+    assert_eq!(
+        runner_paths_of(VALID),
+        ["vitest.config.ts", "node_modules/.bin/vitest"]
+    );
+    let text = valid_with(
+        "baseline = [\"/workspace/node_modules/.bin/vitest\", \"run\",",
+        "baseline = [\"/workspace/node_modules/.bin/vitest\", \"run\", \"/workspace/node_modules/vitest/vitest.mjs\", \"/workspace\", \"/workspace/\", \"--x=/workspace/a\", \"/workspace/a//b\", \"/workspace/./c\", \"/workspacex/d\", \"workspace/e\", \"/workspace/vitest.config.ts\", \"/workspace/setup/e2e.ts\",",
+    );
+    let text = edit(
+        &text,
+        "single = [\"/workspace/node_modules/.bin/vitest\", \"run\",",
+        "single = [\"/usr/local/bin/node\", \"/workspace/node_modules/vitest/vitest.mjs\", \"/workspace/single.setup.ts\", \"run\",",
+    );
+    assert_eq!(
+        runner_paths_of(&text),
+        [
+            "vitest.config.ts",
+            "node_modules/.bin/vitest",
+            "node_modules/vitest/vitest.mjs",
+            "setup/e2e.ts",
+            "single.setup.ts",
+        ]
+    );
+    // A later suite's paths come after an earlier one's.
+    let two = valid_with(
+        "[[tests.suite]]",
+        &format!(
+            "{}[[tests.suite]]",
+            TIMEZONE_SUITE.replace(
+                "\"/workspace/node_modules/.bin/vitest\", \"run\", \"--reporter=junit\"",
+                "\"/workspace/node_modules/.bin/vitest\", \"run\", \"/workspace/tz.setup.ts\", \"--reporter=junit\""
+            )
+        ),
+    );
+    assert_eq!(
+        runner_paths_of(&two),
+        [
+            "vitest.config.ts",
+            "node_modules/.bin/vitest",
+            "tz.setup.ts"
+        ]
     );
 }

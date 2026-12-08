@@ -3250,6 +3250,8 @@ enum ReplicaBug {
     EgressEmptyForRefused,
     /// `egress` drops the last declared host.
     EgressDropsHost,
+    /// `runner_paths` drops the last path.
+    RunnerPathsDropLast,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -3273,6 +3275,18 @@ enum ReplicaBug {
     ToleratesFailedSingle,
     /// A single test counts a skipped case as a pass.
     SkippedSinglePasses,
+    /// A file is judged by its first case only.
+    FileFirstCaseOnly,
+    /// A file counts a skipped case as a pass.
+    SkippedFilePasses,
+    /// A file whose report holds no case is green.
+    EmptyFileIsGreen,
+    /// A file keeps every case whose file holds the selected path, as a
+    /// runner's substring file filter runs them.
+    FileBySubstring,
+    /// A file counts the runner's own passed case named after it as a
+    /// test.
+    FileNamedPassIsGreen,
     /// `open` turns a `Prepare` pod into an `Agent` pod.
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
@@ -3328,6 +3342,16 @@ impl Replica for ReplicaMutant {
         }
     }
 
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        match (self.bug, self.inner.runner_paths(prepared)) {
+            (ReplicaBug::RunnerPathsDropLast, Ok(mut paths)) => {
+                paths.pop();
+                Ok(paths)
+            }
+            (_, got) => got,
+        }
+    }
+
     fn open(
         &self,
         prepared: &PreparedId,
@@ -3364,6 +3388,17 @@ impl Replica for ReplicaMutant {
         run: &RunId,
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError> {
+        if let Selection::File { file } = selection {
+            match self.bug {
+                ReplicaBug::FileBySubstring => {
+                    return self.file_by(pod, run, |c| c.file.contains(file.as_str()));
+                }
+                ReplicaBug::FileNamedPassIsGreen => {
+                    return self.file_by(pod, run, |c| c.file == file.as_str());
+                }
+                _ => {}
+            }
+        }
         let got = self.inner.test(pod, run, selection);
         match (self.bug, got) {
             (ReplicaBug::EmptyIsGreen, Err(ReplicaError::Selection { .. })) => Ok(TestReport {
@@ -3452,6 +3487,39 @@ impl Replica for ReplicaMutant {
                     ..report
                 })
             }
+            (ReplicaBug::FileFirstCaseOnly, Ok(report))
+                if matches!(selection, Selection::File { .. }) =>
+            {
+                let green = report
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.cases.iter())
+                    .next()
+                    .is_some_and(|c| c.outcome == CaseOutcome::Passed);
+                Ok(TestReport { green, ..report })
+            }
+            (ReplicaBug::SkippedFilePasses, Ok(report))
+                if matches!(selection, Selection::File { .. })
+                    && report.runs.iter().all(|run| {
+                        run.status == ExitStatus::Code(0)
+                            && run.cases.iter().all(|c| {
+                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
+                            })
+                    }) =>
+            {
+                Ok(TestReport {
+                    green: true,
+                    ..report
+                })
+            }
+            (ReplicaBug::EmptyFileIsGreen, Err(ReplicaError::Selection { .. }))
+                if matches!(selection, Selection::File { .. }) =>
+            {
+                Ok(TestReport {
+                    runs: Vec::new(),
+                    green: true,
+                })
+            }
             (_, got) => got,
         }
     }
@@ -3472,6 +3540,41 @@ impl Replica for ReplicaMutant {
             (ReplicaBug::ReleasesOpen, Err(ReplicaError::Failed { .. })) => Ok(()),
             (_, got) => got,
         }
+    }
+}
+
+impl ReplicaMutant {
+    /// A file judged on the baseline's cases that `keep` takes, every one
+    /// passed for green, with no other rule.
+    fn file_by(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        keep: impl Fn(&TestCase) -> bool,
+    ) -> Result<TestReport, ReplicaError> {
+        let baseline = self.inner.test(pod, run, &Selection::Baseline)?;
+        let Some(first) = baseline.runs.iter().find(|r| r.cases.iter().any(&keep)) else {
+            return Err(ReplicaError::Selection {
+                detail: String::from("no case of the file"),
+            });
+        };
+        let cases: Vec<TestCase> = baseline
+            .runs
+            .iter()
+            .flat_map(|r| r.cases.iter())
+            .filter(|c| keep(c))
+            .cloned()
+            .collect();
+        let green = cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
+        Ok(TestReport {
+            runs: vec![SuiteRun {
+                suite: first.suite.clone(),
+                status: ExitStatus::Code(0),
+                cases,
+                refusals: first.refusals.clone(),
+            }],
+            green,
+        })
     }
 }
 
@@ -3527,7 +3630,16 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
             ],
         )],
         no_report: Vec::new(),
+        runner_paths: replica_runner_paths(),
     }
+}
+
+/// A declared runner path and one a suite command names.
+fn replica_runner_paths() -> Vec<RelativePath> {
+    vec![
+        path("vitest.config.mts"),
+        path("node_modules/vitest/vitest.mjs"),
+    ]
 }
 
 /// The unit suite, then a second suite with a minimum of 1 that exits 0
@@ -3551,14 +3663,31 @@ fn replica_silent_script() -> ReplicaScript {
 }
 
 /// The unit suite with one failure, exiting with the failure code: green
-/// but for the failure.
+/// but for the failure. The failing case is the second of its file.
 fn replica_failing_script() -> ReplicaScript {
     let mut s = replica_script(3);
     s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
     s.suites[0].cases.push(replica_case(
         "src/flaky.test.ts",
+        "steady",
+        CaseOutcome::Passed,
+    ));
+    s.suites[0].cases.push(replica_case(
+        "src/flaky.test.ts",
         "flaky",
         CaseOutcome::Failed,
+    ));
+    // A file whose path holds `src/flaky.test.ts`, and Node's own case
+    // for a file that registers no test (ADR-065, D1).
+    s.suites[0].cases.push(replica_case(
+        "src/flaky.test.tsx",
+        "near",
+        CaseOutcome::Passed,
+    ));
+    s.suites[0].cases.push(replica_case(
+        "src/none.test.ts",
+        "src/none.test.ts",
+        CaseOutcome::Passed,
     ));
     s
 }
@@ -3647,6 +3776,22 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             file: path("src/c.test.ts"),
             name: String::from("adds"),
         },
+        failing_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        skipped_file: Selection::File {
+            file: path("src/b.test.ts"),
+        },
+        empty_file: Selection::File {
+            file: path("src/c.test.ts"),
+        },
+        foreign_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        file_named: Selection::File {
+            file: path("src/none.test.ts"),
+        },
+        runner_paths: replica_runner_paths(),
     }
 }
 
@@ -4111,6 +4256,7 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::EgressEmptyForRefused,
         ),
         replica("egress-is-declared-hosts", ReplicaBug::EgressDropsHost),
+        replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
         replica("empty-selection-is-never-green", ReplicaBug::EmptyIsGreen),
@@ -4134,6 +4280,17 @@ pub fn mutants() -> Vec<Mutant> {
         replica(
             "skipped-single-is-never-green",
             ReplicaBug::SkippedSinglePasses,
+        ),
+        replica("failed-file-is-never-green", ReplicaBug::FileFirstCaseOnly),
+        replica("skipped-file-is-never-green", ReplicaBug::SkippedFilePasses),
+        replica("empty-file-is-never-green", ReplicaBug::EmptyFileIsGreen),
+        replica(
+            "file-report-holds-only-its-file",
+            ReplicaBug::FileBySubstring,
+        ),
+        replica(
+            "file-named-case-is-no-pass",
+            ReplicaBug::FileNamedPassIsGreen,
         ),
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),

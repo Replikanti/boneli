@@ -1842,6 +1842,44 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`tests/replica/driver.rs`), and the `replica-acceptance` workflow runs
   every replica on both architectures, one job each, green only when
   exactly one test ran and passed; `oci-acceptance` runs Documenso too.
+- `Replica` port (part 1 of #17, ADR-065 proposed): `Selection::File`
+  runs every case of one test file through its suite's `single` command
+  with the name pattern `^[\s\S]*$` (any name, line breaks included,
+  and no ` > `). The report must hold at least one case and only cases
+  of that file, else `Selection`; it is green only on exit 0 with every
+  case passed. A vitest test whose name holds a line break can now be
+  run, by its file. `Replica::runner_paths` gives the workspace paths
+  the test runner loads besides the tests: the new required key
+  `[tests] runner_paths` plus every `/workspace/...` path a suite
+  command names. `replicas/cal-diy.toml` lists the vitest
+  configuration, the `.ts` name that would replace it, the setup file
+  and the six environment files vite reads; `replicas/documenso.toml`
+  lists its vitest configuration, the Lingui configuration its macros
+  load in the runner's process with the `.js` and `.cjs` names that
+  would replace it, the one repository file that configuration imports
+  and the four environment files vite reads; the Node fixture lists
+  none. A passed case named after the selected file (Node's own case
+  for a file that registers no test or calls `process.exit(0)`
+  synchronously, also under `/workspace/`, from a subdirectory or
+  relative to a package) is `Selection`, never a pass.
+  `TestReport::not_passed_from` lists the cases of a base run that a
+  later run does not report as passed as many times: a test that exits the process
+  after an `await` leaves a green report behind, and ADR-065 D1 requires
+  parts 2 and 3 to count a fix run as passed only when this is empty.
+  Six contract clauses (`runner-paths-are-declared`,
+  `failed-file-is-never-green`,
+  `skipped-file-is-never-green`, `empty-file-is-never-green`,
+  `file-report-holds-only-its-file`, `file-named-case-is-no-pass`), each
+  failed by a mutant: 115 clauses and 143 mutant cases over all ports.
+  `replica::node_fixture_end_to_end` runs whole files and prints the
+  reports of scratch files that fail in four ways, register no test or
+  exit 0 early. The shared replica driver runs whole files on Cal.diy
+  and Documenso (the file of each replica's own single test, of a name
+  with two spaces in a row, and, as no pass, of each selection that
+  must not be green) and, in a pod of their own, vitest scratch files:
+  four that fail in four ways, one with no test and one whose test
+  name holds a line break. A configuration without `runner_paths` is
+  now refused.
 
 ### Changed
 

@@ -18,6 +18,7 @@ use crate::pod::{
     CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, Parts, PartsProblem, RM,
     ReplicaPods,
 };
+use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
 
 type Pods = ReplicaPods<FakeImages, FakeSandbox, FakeData>;
@@ -119,6 +120,7 @@ environment = {}
 junit = "/tmp/junit.xml"
 report_bytes = 65536
 failure_exit = 1
+runner_paths = ["setup/fake.js"]
 "#;
 
 /// One suite: its name, suffix, the extra arguments of its baseline and of
@@ -145,17 +147,24 @@ fn suite(name: &str, suffix: &str, baseline: &str, single: &str, min: u64, repor
 }
 
 /// The suites of the green fixture: `unit` at its minimum of 2 and
-/// `integration` at 1.
+/// `integration` at 1. The unit baseline names a workspace file, which
+/// is a runner path (ADR-065, D2).
 fn green_suites() -> String {
-    suite("unit", ".test.js", r#", "--pass=2""#, "", 2, true)
-        + &suite(
-            "integration",
-            ".int.js",
-            r#", "--pass=1", "--file=b.int.js""#,
-            "",
-            1,
-            true,
-        )
+    suite(
+        "unit",
+        ".test.js",
+        r#", "--pass=2", "/workspace/fake.config.js""#,
+        "",
+        2,
+        true,
+    ) + &suite(
+        "integration",
+        ".int.js",
+        r#", "--pass=1", "--file=b.int.js""#,
+        "",
+        1,
+        true,
+    )
 }
 
 fn operator(text: &str) -> ReplicaConfig {
@@ -299,6 +308,16 @@ fn single(file: &str, name: &str) -> Selection {
     }
 }
 
+fn file(file: &str) -> Selection {
+    Selection::File {
+        file: RelativePath::parse(file).expect("a path"),
+    }
+}
+
+fn path(text: &str) -> RelativePath {
+    RelativePath::parse(text).expect("a path")
+}
+
 // --------------------------------------------------------------- contract
 
 struct Probe;
@@ -344,12 +363,17 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         ),
         skipped_suite: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
-                + &integration(r#", "--skip=2""#, r#", "--outcome=skip""#, 1, true)),
+                + &integration(
+                    r#", "--skip=2""#,
+                    r#", "--outcome=skip", "--cases=ps""#,
+                    1,
+                    true,
+                )),
         ),
         failing: with_suites(
             &(unit(
                 r#", "--exit=1", "--pass=2", "--fail=1""#,
-                r#", "--exit=1", "--outcome=fail""#,
+                r#", "--exit=1", "--outcome=fail", "--cases=pf", "--named-for=n.test.js", "--near-for=c.test.js""#,
                 2,
             ) + &integration(r#", "--pass=1""#, "", 1, true)),
         ),
@@ -365,6 +389,12 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         egress: Some(broker(EGRESS_BROKER)),
         broker: broker("gateway"),
         empty: single("a.test.js", "absent"),
+        failing_file: file("a.test.js"),
+        skipped_file: file("b.int.js"),
+        empty_file: file("a.test.js"),
+        foreign_file: file("c.test.js"),
+        file_named: file("n.test.js"),
+        runner_paths: vec![path("setup/fake.js"), path("fake.config.js")],
     }
 }
 
@@ -373,6 +403,26 @@ fn replicas() -> contract::replica::Replicas<Pods> {
 #[test]
 fn pod_adapter_passes_the_contract() {
     assert_eq!(contract::replica::run(replicas, &Probe), Ok(()));
+}
+
+/// The fixture's foreign and file-named selections fail for the reason
+/// their clauses name, not for want of a case: the first holds a case of
+/// `c.test.jsx`, the second only the runner's case named after the file.
+#[test]
+fn file_contract_fixtures_are_not_vacuous() {
+    let r = replicas();
+    let rig = Rig::new();
+    let pod = rig.open(&r.failing).expect("open");
+    for (selection, why) in [
+        (&r.foreign_file, "another file"),
+        (&r.file_named, "named after the file"),
+    ] {
+        let got = rig.pods.test(&pod, &run("r1"), selection);
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains(why)),
+            "{selection:?}: {got:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------- the commands
@@ -1403,4 +1453,451 @@ fn discovery_leaves_out_what_the_workspace_carried() {
             .any(|c| c.program == SHIM || c.program == "/fake/step")
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+// --------------------------------------------------- File (ADR-065, D1)
+
+/// The `File` selection's command and report: the suite's single command
+/// with the file and the match-all pattern of a configuration whose
+/// single command sets `extra`.
+fn file_rig(extra: &str) -> (Rig, ReplicaPodId) {
+    let config = with_suites(&suite(
+        "unit",
+        ".test.js",
+        r#", "--pass=2""#,
+        extra,
+        2,
+        true,
+    ));
+    let rig = Rig::new();
+    let pod = rig.open(&config).expect("open");
+    (rig, pod)
+}
+
+/// A file runs the first matching suite's single command with the file
+/// and [`MATCH_ALL`] as one whole argument each, and is green when every
+/// case of it passed.
+#[test]
+fn file_selection_pattern_is_one_argument() {
+    let (rig, pod) = file_rig(r#", "--cases=ppp""#);
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &file("t/a.test.js"))
+        .expect("file");
+    assert!(report.green, "{report:?}");
+    assert_eq!(report.count(CaseOutcome::Passed), 3);
+    assert_eq!(report.runs[0].suite, "unit");
+    let runner = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .find(|c| c.program == "/fake/runner")
+        .expect("ran");
+    assert_eq!(
+        runner.args,
+        [
+            "--cases=ppp",
+            "--single",
+            "t/a.test.js",
+            MATCH_ALL,
+            "--report=/tmp/junit.xml"
+        ]
+    );
+    // Cal.diy's command rewrites every ` > ` of the pattern; the
+    // match-all pattern holds none, so it reaches vitest as it is.
+    let cal = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/cal-diy.toml"),
+    )
+    .expect("the shipped configuration");
+    let cal = crate::load(&operator(&cal), &LoadPolicy::default()).expect("loads");
+    let (suite, values) =
+        crate::verdict::file_test(&cal.tests, &path("packages/lib/a.test.ts")).expect("routed");
+    assert_eq!(suite.name, "unit");
+    let args: Vec<String> = suite
+        .single
+        .args
+        .iter()
+        .map(|a| a.render(&values).expect("rendered"))
+        .collect();
+    assert_eq!(args[3..5], ["packages/lib/a.test.ts", MATCH_ALL]);
+    assert!(!MATCH_ALL.contains(" > "));
+}
+
+/// A failed or errored case anywhere in the file is no pass, the second
+/// as much as the first, and neither is a skipped one.
+#[test]
+fn file_selection_failed_or_skipped_case_is_not_green() {
+    for (cases, exit) in [
+        ("pf", 1),
+        ("fp", 1),
+        ("ppe", 1),
+        ("ps", 0),
+        ("sp", 0),
+        ("s", 0),
+    ] {
+        let (rig, pod) = file_rig(&format!(r#", "--cases={cases}", "--exit={exit}""#));
+        let report = rig
+            .pods
+            .test(&pod, &run("r1"), &file("t/a.test.js"))
+            .unwrap_or_else(|e| panic!("{cases}: {e}"));
+        assert!(!report.green, "{cases}: {report:?}");
+        assert_eq!(report.runs[0].cases.len(), cases.len(), "{cases}");
+    }
+    // Every case passed, and the runner still exited non-zero: no pass.
+    let (rig, pod) = file_rig(r#", "--cases=pp", "--exit=2""#);
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &file("t/a.test.js"))
+        .expect("file");
+    assert!(!report.green, "{report:?}");
+    // The failure code with no failed case: the exit and the report
+    // disagree (ADR-058, D7).
+    let (rig, pod) = file_rig(r#", "--cases=pp", "--exit=1""#);
+    let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
+    assert!(
+        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "{got:?}"
+    );
+}
+
+/// A report with no case is `Selection`, and so is one with a case of
+/// another file: vitest's file filter is a substring match, so
+/// `t/a.test.js` also runs `t/a.test.js.orig.test.js`.
+#[test]
+fn file_selection_needs_cases_of_the_file_only() {
+    let (rig, pod) = file_rig("");
+    let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("no case")),
+        "{got:?}"
+    );
+    let (rig, pod) = file_rig(r#", "--cases=p", "--also=t/xa.test.js""#);
+    let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("xa.test.js")),
+        "{got:?}"
+    );
+}
+
+/// A case of another file is `Selection` whatever its outcome, a skipped
+/// one too; a case that names no file (Node's reporter) is the file's
+/// only when the file holds no glob character (ADR-058, D6).
+#[test]
+fn file_selection_refuses_other_files_and_globbed_file_less_cases() {
+    use crate::verdict::{GLOB_CHARACTERS, SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let tests = &config.tests;
+    let vitest = |cases: &[(&str, &str, CaseOutcome)], exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(
+            crate::junit::write_vitest_shape(
+                &cases
+                    .iter()
+                    .map(|(f, n, o)| boneli_app::TestCase {
+                        file: String::from(*f),
+                        name: String::from(*n),
+                        outcome: *o,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .into_bytes(),
+        ),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let mine = ("t/a.test.js", "x", CaseOutcome::Passed);
+    for (other, exit) in [
+        (("t/a.test.jsx", "x", CaseOutcome::Passed), 0),
+        (("t/a.test.jsx", "x", CaseOutcome::Skipped), 0),
+        (("other/t/a.test.js", "x", CaseOutcome::Failed), 1),
+        (("T/a.test.js", "x", CaseOutcome::Errored), 1),
+    ] {
+        let got = judge(tests, &path("t/a.test.js"), vitest(&[mine, other], exit));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{other:?}: {got:?}"
+        );
+    }
+    let ok = judge(tests, &path("t/a.test.js"), vitest(&[mine, mine], 0)).expect("judged");
+    assert!(ok.green, "{ok:?}");
+    let node = SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(0),
+        report: Some(
+            b"<testsuites><testcase name=\"x\" time=\"0.1\" classname=\"test\"/></testsuites>"
+                .to_vec(),
+        ),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let got = judge(tests, &path("t/a.test.js"), node.clone()).expect("judged");
+    assert!(got.green, "{got:?}");
+    for c in GLOB_CHARACTERS.into_iter().filter(|c| *c != '\\') {
+        let f = format!("t/a{c}.test.js");
+        let got = judge(tests, &path(&f), node.clone());
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{f}: {got:?}"
+        );
+    }
+}
+
+/// A case named after the selected file that did not fail is the
+/// runner's own case, no test (ADR-065, D1): Node 22 writes it, passed,
+/// with exit 0, for a file that registers no test and for one that calls
+/// `process.exit(0)` before its tests report. Such a report is
+/// `Selection`, alone or next to passed cases, under the file's name as
+/// given or under `/workspace/`. A failed case named after the file (a
+/// file that does not load) stays a failed case.
+#[test]
+fn file_level_case_is_no_pass() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let tests = &config.tests;
+    let node = |cases: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(format!("<testsuites>{cases}</testsuites>").into_bytes()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    // Node 22's report of `process.exit(0)` inside the second of three
+    // tests, as written (the first passed case is not reported).
+    let exit0 = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>\n\t\
+                 <testcase name=\"t/exit.test.js\" time=\"0.325813\" classname=\"test\"/>\n\t\
+                 <!-- tests 1 -->\n\t<!-- pass 1 -->\n\t<!-- fail 0 -->\n</testsuites>\n";
+    let got = judge(
+        tests,
+        &path("t/exit.test.js"),
+        SuiteOutput {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(0),
+            report: Some(exit0.as_bytes().to_vec()),
+            refusals: boneli_app::Refusals::none(),
+        },
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("named after the file")),
+        "{got:?}"
+    );
+    let own = r#"<testcase name="t/a.test.js" time="0.1" classname="test"/>"#;
+    let at = r#"<testcase name="/workspace/t/a.test.js" time="0.1" classname="test"/>"#;
+    let test = r#"<testcase name="x" time="0.1" classname="test"/>"#;
+    let skipped = r#"<testcase name="t/a.test.js" time="0" classname="test"><skipped/></testcase>"#;
+    for cases in [
+        own.to_owned(),
+        at.to_owned(),
+        format!("{test}{own}"),
+        format!("{own}{test}"),
+        skipped.to_owned(),
+    ] {
+        let got = judge(tests, &path("t/a.test.js"), node(&cases, 0));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{cases}: {got:?}"
+        );
+    }
+    // Node names the file as its working directory sees it (review of
+    // #17's part 1, Node 22.22.2): from a subdirectory, from above, or
+    // relative to a package. Each is the runner's own case.
+    for name in ["../t/a.test.js", "../../p/t/a.test.js", "a.test.js"] {
+        let case = format!(r#"<testcase name="{name}" time="0.1" classname="test"/>"#);
+        let got = judge(tests, &path("t/a.test.js"), node(&case, 0));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{name}: {got:?}"
+        );
+    }
+    // Another file's name is a test name like any other, and so is one
+    // that shares the file's tail without a `/` before it.
+    for name in ["t/a.test.jsx", "xt/a.test.js", "ba.test.js"] {
+        let case = format!(r#"<testcase name="{name}" time="0.1" classname="test"/>"#);
+        let got = judge(tests, &path("t/a.test.js"), node(&case, 0)).expect("judged");
+        assert!(got.green, "{name}: {got:?}");
+    }
+    // A file that does not load: one failed case named after it, judged.
+    let failed = r#"<testcase name="t/a.test.js" time="1" classname="test"><failure message="test failed"/></testcase>"#;
+    let got = judge(tests, &path("t/a.test.js"), node(failed, 1)).expect("judged");
+    assert!(!got.green, "{got:?}");
+    assert_eq!(got.count(CaseOutcome::Failed), 1, "{got:?}");
+    // Through the pod: the fake runner's `n` case.
+    let (rig, pod) = file_rig(r#", "--cases=pn""#);
+    let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { .. })),
+        "{got:?}"
+    );
+}
+
+/// A test that never reports is beyond one report (ADR-065, D1): Node
+/// 22.22.2 and 24.23.0 report a file whose second test calls
+/// `process.exit(0)` after an `await` as its first test alone, passed,
+/// with exit 0, so `verdict::file` is green. Compared with the base run of
+/// the same file through `TestReport::not_passed_from`, the vanished test
+/// is found. The reports are the review's, byte for byte.
+#[test]
+fn async_exit_is_green_alone_and_found_against_the_base() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let tests = &config.tests;
+    let out = |xml: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(xml.as_bytes().to_vec()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let a = path("t/a.test.js");
+    for (base, fix) in [
+        (
+            r#"<testsuites><testcase name="passes" classname="test"/><testcase name="repro" classname="test"><failure message="x"/></testcase></testsuites>"#,
+            r#"<testsuites><testcase name="passes" classname="test"/></testsuites>"#,
+        ),
+        (
+            r#"<testsuites><testcase name="passes" classname="test" file="/workspace/t/a.test.js"/><testcase name="repro" classname="test" file="/workspace/t/a.test.js"><failure message="x"/></testcase></testsuites>"#,
+            r#"<testsuites><testcase name="passes" classname="test" file="/workspace/t/a.test.js"/></testsuites>"#,
+        ),
+    ] {
+        let base = judge(tests, &a, out(base, 1)).expect("base judged");
+        assert!(!base.green, "{base:?}");
+        let fix = judge(tests, &a, out(fix, 0)).expect("fix judged");
+        assert!(
+            fix.green,
+            "one report cannot see the vanished test: {fix:?}"
+        );
+        let missing = fix.not_passed_from(&base);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!(missing[0].1.name, "repro");
+    }
+}
+
+/// Node's report drops describe titles (review of #17's part 1, Node
+/// 22.22.2): `it('handles input')` under the describe blocks `parser` and
+/// `writer` is one name twice. On base the second fails; on base plus fix
+/// it exits after an `await`, and only the first reports. `verdict::file`
+/// is green, and only a count of each name finds the vanished one. The
+/// reports are the review's, with the stack's path and the host name
+/// replaced.
+#[test]
+fn a_vanished_duplicate_name_is_found_by_count() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let out = |xml: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(xml.as_bytes().to_vec()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    let a = path("t/a.test.js");
+    let base = judge(&config.tests, &a, out(BASE, 1)).expect("base judged");
+    assert!(!base.green, "{base:?}");
+    assert_eq!(base.runs[0].cases.len(), 2, "{base:?}");
+    let fix = judge(&config.tests, &a, out(FIX, 0)).expect("fix judged");
+    assert!(
+        fix.green,
+        "one report cannot see the vanished test: {fix:?}"
+    );
+    let missing = fix.not_passed_from(&base);
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].1.name, "handles input");
+    assert_eq!(
+        missing[0].1.outcome,
+        CaseOutcome::Failed,
+        "the second occurrence"
+    );
+    const BASE: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="parser" time="0.003123" disabled="0" errors="0" tests="1" failures="0" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.001291" classname="test"/>
+	</testsuite>
+	<testsuite name="writer" time="0.002507" disabled="0" errors="0" tests="1" failures="1" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.002209" classname="test" failure="Expected values to be strictly equal:1 !== 2">
+			<failure type="testCodeFailure" message="Expected values to be strictly equal:1 !== 2">
+Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+1 !== 2
+
+    at async Promise.all (index 0) {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  1 !== 2
+  
+      at TestContext.&lt;anonymous> (/workspace/t/a.test.js:4:81)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async Promise.all (index 0)
+      at async Suite.run (node:internal/test_runner/test:1442:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+			</failure>
+		</testcase>
+	</testsuite>
+	<!-- tests 2 -->
+	<!-- suites 2 -->
+	<!-- pass 1 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 348.594729 -->
+</testsuites>
+"##;
+    const FIX: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="parser" time="0.003131" disabled="0" errors="0" tests="1" failures="0" skipped="0" hostname="app">
+		<testcase name="handles input" time="0.001250" classname="test"/>
+	</testsuite>
+	<!-- tests 1 -->
+	<!-- suites 1 -->
+	<!-- pass 1 -->
+	<!-- fail 0 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 398.231539 -->
+</testsuites>
+"##;
+}
+
+/// A file no suite takes, or one that starts with `-`, is `Selection`
+/// before anything runs: no command and no copy of the data.
+#[test]
+fn file_selection_checked_before_the_copy() {
+    let (rig, pod) = file_rig(r#", "--cases=p""#);
+    for f in ["t/a.py", "-a.test.js", "t/a.test.js.bak"] {
+        let got = rig.pods.test(&pod, &run("r1"), &file(f));
+        assert!(
+            matches!(got, Err(ReplicaError::Selection { .. })),
+            "{f}: {got:?}"
+        );
+    }
+    assert!(
+        !rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.program == "/fake/runner")
+    );
+    assert_eq!(rig.data().copies.len(), 0);
+}
+
+/// `runner_paths` of a prepared layer: the declared paths, then those its
+/// suite commands name; unknown once released.
+#[test]
+fn runner_paths_of_a_prepared_layer() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    assert_eq!(
+        rig.pods.runner_paths(&prepared),
+        Ok(vec![path("setup/fake.js"), path("fake.config.js")])
+    );
+    rig.pods.release(&prepared).expect("release");
+    assert_eq!(
+        rig.pods.runner_paths(&prepared),
+        Err(ReplicaError::UnknownPrepared)
+    );
 }

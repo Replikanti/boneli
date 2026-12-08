@@ -380,6 +380,25 @@ fn workspace_of(files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
     WorkspaceBytes::new(workspace.encode())
 }
 
+/// `base` with these files added (#17, ADR-065): the scratch test files
+/// the replica tests measure report shapes on.
+fn workspace_plus(base: &WorkspaceBytes, files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
+    let base = Workspace::<TreeRule>::decode(base.as_bytes(), DEFAULT_MAX_NODES)
+        .expect("the base workspace");
+    let mut entries: Vec<(TreePath, Kind, Vec<u8>)> = base
+        .iter()
+        .map(|(path, kind, data)| (path.clone(), kind, data.to_vec()))
+        .collect();
+    for (path, data) in files {
+        let path = TreePath::parse(path.as_bytes()).expect("a tree path");
+        entries.push((path, Kind::File, data));
+    }
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let workspace =
+        Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES).expect("the files");
+    WorkspaceBytes::new(workspace.encode())
+}
+
 /// A seed that prints far more than the 1 MiB of `output_bytes` (#188
 /// review): 3,000,000 bytes of query results, 2,000 large objects made the
 /// way a plain `pg_dump` makes them, 1,000 "does not exist, skipping"

@@ -1,5 +1,6 @@
-//! Picking the suite of a single test and judging a run green
-//! (ADR-058, D7): the rules of the format that need a report but no pod.
+//! Picking the suite of a single test or a file and judging a run green
+//! (ADR-058, D7; ADR-065, D1): the rules of the format that need a report
+//! but no pod.
 //!
 //! The pod adapter (#13, part 3) runs the commands and reads the reports
 //! with `cat`; it hands each suite's exit status and report bytes here and
@@ -11,7 +12,7 @@ use boneli_app::{
 
 use crate::config::{Suite, Tests};
 use crate::junit;
-use crate::template::{Values, escape_for_detail, name_pattern};
+use crate::template::{MATCH_ALL, Values, escape_for_detail, name_pattern};
 
 /// What one suite's command left: how it ended and the report it wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,24 @@ pub fn single_test<'a>(
     file: &RelativePath,
     name: &str,
 ) -> Result<(&'a Suite, Values), ReplicaError> {
+    refuse_option(file)?;
+    let pattern = name_pattern(name).map_err(selection)?;
+    route(tests, file, pattern)
+}
+
+/// The suite that runs every case of `file` and the values its `single`
+/// command takes (ADR-065, D1): routed as [`single_test`] routes, with
+/// [`MATCH_ALL`] as the name pattern. A file that starts with `-` and a
+/// file no suite takes are `Selection`, before anything runs.
+pub fn file_test<'a>(
+    tests: &'a Tests,
+    file: &RelativePath,
+) -> Result<(&'a Suite, Values), ReplicaError> {
+    refuse_option(file)?;
+    route(tests, file, String::from(MATCH_ALL))
+}
+
+fn refuse_option(file: &RelativePath) -> Result<(), ReplicaError> {
     let path = file.as_str();
     if path.starts_with('-') {
         return Err(selection(format!(
@@ -47,7 +66,15 @@ pub fn single_test<'a>(
             escape_for_detail(path)
         )));
     }
-    let pattern = name_pattern(name).map_err(selection)?;
+    Ok(())
+}
+
+fn route<'a>(
+    tests: &'a Tests,
+    file: &RelativePath,
+    pattern: String,
+) -> Result<(&'a Suite, Values), ReplicaError> {
+    let path = file.as_str();
     let suite = tests
         .suites
         .iter()
@@ -87,6 +114,25 @@ fn of_selected_file(case: &TestCase, file: &RelativePath) -> bool {
         return !file.as_str().contains(GLOB_CHARACTERS);
     }
     case.file == file.as_str()
+}
+
+/// Whether a case is the runner's own case for the file rather than a
+/// test of it: named after the file (ADR-065, D1). Node 22 writes one,
+/// passed, for a file that registers no test or exits synchronously before
+/// its tests report, and one, failed, for a file that does not load;
+/// vitest 4.1.8 writes the failed one. Node names it as its working
+/// directory sees the file: as given, absolute (`/workspace/t/a.test.js`),
+/// relative from a subdirectory (`../t/a.test.js`) or relative to a
+/// package (`t/a.test.js` for `packages/api/t/a.test.js`). So the name is
+/// the file, or one of the two ends with the other after a `/`. A test
+/// really named like that is refused too: it fails closed.
+fn file_level(case: &TestCase, file: &RelativePath) -> bool {
+    let (name, file) = (case.name.as_str(), file.as_str());
+    let beneath = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    name == file || beneath(name, file) || (!name.is_empty() && beneath(file, name))
 }
 
 fn is_failure(case: &TestCase) -> bool {
@@ -241,6 +287,75 @@ pub fn single(
             .iter()
             .filter(|c| selected(c))
             .all(|c| c.outcome == CaseOutcome::Passed);
+    Ok(TestReport {
+        runs: vec![SuiteRun {
+            suite: output.suite,
+            status: output.status,
+            cases,
+            refusals: output.refusals,
+        }],
+        green,
+    })
+}
+
+/// A file's report (ADR-065, D1). The report must hold at least one case,
+/// and every case must be of `file` ([`of_selected_file`], Node's no-file
+/// rule included): vitest's file filter is a substring match, so a case of
+/// another file may have run, and it makes the report `Selection` whatever
+/// its outcome, skipped included. A case named after the file that did not
+/// fail ([`file_level`]) makes it `Selection` too: no test of the file
+/// passed. Green only when the suite exited 0 and every case passed: a
+/// skipped case (`.skip`, `.todo`) is no pass, and a failed one is never
+/// tolerated, wherever it stands in the file.
+pub fn file(
+    tests: &Tests,
+    file: &RelativePath,
+    output: SuiteOutput,
+) -> Result<TestReport, ReplicaError> {
+    let Some(cases) = cases_of(tests, &output)? else {
+        return Ok(TestReport {
+            runs: vec![SuiteRun {
+                suite: output.suite,
+                status: output.status,
+                cases: Vec::new(),
+                refusals: output.refusals,
+            }],
+            green: false,
+        });
+    };
+    if cases.is_empty() {
+        return Err(selection(format!(
+            "the report of the file {:?} holds no case",
+            file.as_str()
+        )));
+    }
+    if let Some(other) = cases.iter().find(|c| !of_selected_file(c, file)) {
+        let whose = if other.file == junit::NO_FILE {
+            String::from(
+                "which names no file, and the selected file holds a glob character the runner \
+                 may have matched other files with",
+            )
+        } else {
+            format!("of {:?}, another file", escape_for_detail(&other.file))
+        };
+        return Err(selection(format!(
+            "the report of the file {:?} holds the case {:?}, {whose}",
+            file.as_str(),
+            escape_for_detail(&other.name),
+        )));
+    }
+    if let Some(own) = cases.iter().find(|c| file_level(c, file) && !is_failure(c)) {
+        return Err(selection(format!(
+            "the report of the file {:?} holds a case named after the file that did not fail \
+             ({:?}): the runner's own case for a file that registered no test or ended before \
+             its tests reported, no test of it",
+            file.as_str(),
+            own.outcome
+        )));
+    }
+    agree(tests, &output, &cases)?;
+    let green = output.status == ExitStatus::Code(0)
+        && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
     Ok(TestReport {
         runs: vec![SuiteRun {
             suite: output.suite,
