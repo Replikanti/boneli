@@ -2788,16 +2788,16 @@
    "title": "replica(cal-diy): unit baseline NoReport from unhandled vi.waitFor rejections in reschedule.test.ts",
    "epic": null,
    "order": 109,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e15a24db",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T17:10:12+00:00",
+   "pr": 253,
+   "note": "PR #253 open",
+   "updated_at": "2026-12-08T18:01:22+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T07:10:04+00:00",
-   "issue": 243,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-08T07:10:04+00:00",
    "issue": 243,
@@ -3208,6 +3200,14 @@
    "to": "implementing",
    "by": "ce449bf7",
    "note": null
+  },
+  {
+   "at": "2026-12-08T18:01:22+00:00",
+   "issue": 250,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #253 open"
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T17:49:55+00:00",
+ "updated_at": "2026-12-08T18:01:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
