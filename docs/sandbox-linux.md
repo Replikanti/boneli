@@ -371,7 +371,10 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
     the pinned binary, ADR-062 M4). Each Bash command writes its standard
     output and error to a file under `/tmp/claude-<uid>/`, which claude
     reads back, and which any process of the pod's uid can write. Those
-    bytes are tool results, which the runner never acts on;
+    bytes are tool results: they reach the runner only as string values
+    inside claude's own transcript lines, where they can fail a job (a
+    credential, a line limit), and never become a result, a verdict or a
+    cost;
   - claude's `/proc/<pid>/environ`, which holds the token (the MVP
     exception, until the gateway mode of #20);
   - a program that has to let its own child write its standard output

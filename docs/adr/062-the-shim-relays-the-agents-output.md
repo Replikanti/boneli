@@ -89,8 +89,8 @@ adapter's own scripts never open these paths: there is no `/dev/std*` or
 (`crates/boneli-sys/src/mount.rs`, `DEV_LINKS`). 2.1.339 is a release
 close to the pin 2.1.332. Part 3 ran the pin itself on a socket standard
 output and error over whole sessions: every check of
-`real_claude_in_the_pod` (T1, T2, T5 to T11) passed with the flag (the
-runs are under M4).
+`real_claude_in_the_pod` (T1, T2, T5 to T10 and T12) passed with the
+flag (the runs are under M4).
 
 **M2. Reopen from another process of the same uid without capabilities.**
 Errno 6 is ENXIO, 13 is EACCES.
@@ -140,7 +140,7 @@ Part 1 repeats M3 as the unit test `receive_names_each_writer`, with a
 second thread of the writing process added, whose writes carry the
 process's pid.
 
-**M4. The descriptors of claude's exec** (part 3). The check T11 of
+**M4. The descriptors of claude's exec** (part 3). The check T12 of
 `real_claude_in_the_pod`, `real_claude_descendants_cannot_reach_its_output`
 in `crates/boneli-acceptance/tests/agent/real.rs`, runs one session of
 the pinned 2.1.332 with the flag against the fake Messages API of
@@ -195,9 +195,11 @@ sockets there were not yet named by type) and both legs of
   those in the table.
 
 The pre-registered stop rule of D5 did not trigger: claude holds no pipe;
-the only channel whose bytes the runner acts on is claude's standard
-output, the relay's socket; and no session failed with 125 (T1, T2 and T5
-to T11 passed on all three runs).
+the only channel the runner takes values from is claude's standard
+output, the relay's socket (a command's output reaches the runner only as
+string values inside claude's own lines there, which can fail a job and
+never become a value, D5 (d)); and no session failed with 125 (T1, T2,
+T5 to T10 and T12 passed on all three runs).
 
 ## Decision
 
@@ -398,10 +400,18 @@ These go to `docs/sandbox-linux.md` in part 3.
   Bash tool gives each command one file under
   `/tmp/claude-<uid>/-workspace/<session>/tasks/` as standard output and
   error, and claude reads the result back from it. Any process of the
-  pod's uid can write that file, and no choice of claude's own stdio
-  changes that. Its bytes are tool results, which reach the model and
-  never the runner: the runner acts on claude's result, and every claim in
-  it passes the gates (CLAUDE.md invariant 6). Claude's other descriptors
+  pod's uid can write that file, a process left running by an earlier
+  command included, and no choice of claude's own stdio changes that. Its
+  bytes are tool results. They reach the model, and the runner only as
+  JSON string values inside the `user` lines claude itself serializes on
+  its relayed stdout. There they can fail a job: `read_transcript` fails
+  it on the credential or on its line limits, the job is charged, and the
+  lines are stored redacted (the unit test
+  `token_in_transcript_is_redacted_and_fails_the_job`). They never become
+  a result, a verdict or a cost: the runner takes those only from
+  claude's `result` line, and every claim in it passes the gates
+  (CLAUDE.md invariant 6). A command can already fail a job the same way
+  by printing its own environment. Claude's other descriptors
   are sockets (ENXIO) and anonymous inodes (EACCES). No MCP channel
   exists: the adapter passes `{}` with `--strict-mcp-config` (ADR-053 row
   A8), and M4 found none.
@@ -415,7 +425,8 @@ operator, without a patch around it, if any of these happens:
 
 - M4 shows a pipe of claude's whose other end is not a command or tool
   child;
-- M4 shows a channel whose bytes the runner acts on;
+- M4 shows a channel the runner takes values from (a result, a verdict
+  or a cost), beyond claude's own standard output;
 - claude itself lets a child write its stdout, so the real sessions fail
   with 125.
 
@@ -544,7 +555,7 @@ host (scope 0):
   own failure)` and the shim's line (`206 bytes on standard output from
   pid 6, not the program` on the development host), the fake's earlier
   lines are in the transcript and the forged one is not;
-- T11 of `real_claude_in_the_pod` (M4);
+- T12 of `real_claude_in_the_pod` (M4);
 - every other test of `agent::` and `agent::real` runs with the flag. The
   fake's `mode-proxy` now prints node's line itself, and T3 has its shell
   print what its commands wrote: under the flag a child of the program
@@ -567,7 +578,8 @@ Mutant applied by hand to part 3's code, run against the named tests:
   `maps` and `pidfd_getfd` on PID 1.
 - A program under the flag cannot write to `/dev/stdout` or
   `/dev/stderr` by path (M1). Claude does not, neither at start-up (M1)
-  nor over whole sessions of the pinned 2.1.332 (part 3, T1 to T11).
+  nor over whole sessions of the pinned 2.1.332 (part 3, T1, T2 and T5
+  to T12).
 - The output passes through one more process, with one more copy of
   every byte. At the agent's output sizes this is not measurable against
   a model turn (inferred).

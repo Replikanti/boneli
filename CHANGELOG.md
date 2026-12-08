@@ -2241,7 +2241,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prints what its commands wrote, since under the flag a child of the
   program may not write the program's stdout. New pod tests
   `agent::forged_result_never_reaches_the_runner`,
-  `agent::inherited_writer_fails_the_job` and the real-binary check T11
+  `agent::inherited_writer_fails_the_job` and the real-binary check T12
   `real_claude_descendants_cannot_reach_its_output`, which prints every
   descriptor of claude's exec (ADR-062 M4).
 - `boneli-sandbox-linux` (#210, ADR-063): the host preflight reads
