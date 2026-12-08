@@ -89,17 +89,45 @@ pub struct HostGuard {
 /// guard drops; a test that failed while holding them does not fail the
 /// others. Never call it while holding [`share_children`]'s guard: the
 /// write would wait for that read forever.
+///
+/// Once it holds both, no child of this process may exist: a plain test
+/// that starts one without [`share_children`] would otherwise be the child
+/// a host test takes for its own, so the first host test beside it fails
+/// here, naming the child. After a host test failed while holding the lock
+/// (poisoned), the check is skipped: its child may be left behind, and the
+/// run has already failed.
 pub fn host_lock() -> HostGuard {
+    let failed_before = HOST.is_poisoned();
     let host = HOST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let children = CHILDREN
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    HostGuard {
+    let guard = HostGuard {
         _children: children,
         _host: host,
+    };
+    if !failed_before {
+        assert_no_children();
     }
+    guard
+}
+
+/// Fails, naming each child and its command, if this process has one.
+fn assert_no_children() {
+    let kids: Vec<String> = children()
+        .into_iter()
+        .map(|pid| {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            format!("{pid} ({})", comm.trim_end())
+        })
+        .collect();
+    assert!(
+        kids.is_empty(),
+        "a child of another test is alive as a host test starts: {kids:?}; a plain test that \
+         starts a child holds test_guard::share_children() for its whole run (#249)"
+    );
 }
 
 std::thread_local! {
@@ -141,22 +169,64 @@ pub fn assert_children_shared() {
     );
 }
 
-/// This process's open descriptors, as (number, link target), from
-/// `/proc/self/fd`. The listing's own descriptor (target `/proc/<pid>/fd`)
-/// is left out, and so is an entry closed before its link is read.
-pub fn fd_table() -> std::collections::BTreeSet<(i32, String)> {
-    let listing = format!("/proc/{}/fd", std::process::id());
+/// A descriptor table entry: number and link target.
+pub type FdEntry = (i32, String);
+
+/// Runs `f` on a new thread with a descriptor table of its own, so the leak
+/// checks see what `f` and the threads it starts open and close, exactly
+/// and at once, and nothing of other tests (#249). The thread unshares the
+/// table (`unshare(CLONE_FILES)`) and closes every descriptor from 3 up in
+/// its copy but [`cgroup_parent`]'s, so it holds no copy of another test's
+/// pipe that would keep that test from seeing its end, and no descriptor
+/// whose target another test renames or deletes. So `f` creates what it
+/// uses itself (cgroups, pods), and the parent is opened before the call:
+/// what `f` opens lives in its table only.
+pub fn on_private_table<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    use std::os::fd::AsRawFd;
+    let keep = PARENT
+        .get()
+        .and_then(|p| u32::try_from(p.dir_fd().as_raw_fd()).ok());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: unshare takes a flag; CLONE_FILES gives this thread a
+            // copy of the descriptor table and touches no memory.
+            let rc = unsafe { libc::unshare(libc::CLONE_FILES) };
+            assert_eq!(rc, 0, "unshare: {}", std::io::Error::last_os_error());
+            let ranges = match keep {
+                Some(k) if k >= 3 => [(3, k - 1), (k + 1, u32::MAX)],
+                _ => [(3, u32::MAX), (1, 0)],
+            };
+            for (first, last) in ranges {
+                if first > last {
+                    continue;
+                }
+                // SAFETY: close_range takes plain integers and closes
+                // descriptors of this thread's own table, which nothing
+                // else in the process uses.
+                let rc = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) };
+                assert_eq!(rc, 0, "close_range: {}", std::io::Error::last_os_error());
+            }
+            f()
+        })
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// This thread's descriptor table, from `/proc/thread-self/fd`, without
+/// the listing's own descriptor.
+pub fn own_fds() -> std::collections::BTreeSet<FdEntry> {
+    let me = std::fs::read_link("/proc/thread-self").expect("read /proc/thread-self");
+    let listing = format!("/proc/{}/fd", me.display());
     let mut table = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir("/proc/self/fd")
-        .expect("list /proc/self/fd")
-        .flatten()
-    {
-        let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        let Ok(target) = std::fs::read_link(entry.path()) else {
-            continue;
-        };
+    for entry in std::fs::read_dir("/proc/thread-self/fd").expect("list /proc/thread-self/fd") {
+        let entry = entry.expect("an fd entry");
+        let fd = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse().ok())
+            .expect("a descriptor number");
+        let target = std::fs::read_link(entry.path()).expect("read an fd link");
         let target = target.to_string_lossy().into_owned();
         if target != listing {
             table.insert((fd, target));
@@ -165,40 +235,28 @@ pub fn fd_table() -> std::collections::BTreeSet<(i32, String)> {
     table
 }
 
-/// The entries of [`fd_table`] that `before` does not hold: a descriptor
-/// opened since, also at a number `before` had for another target.
-pub fn new_fds(before: &std::collections::BTreeSet<(i32, String)>) -> Vec<(i32, String)> {
-    fd_table().difference(before).cloned().collect()
+/// What changed in this thread's table since `before`: the entries opened
+/// and the entries closed (a reused number with another target is both).
+pub fn own_fd_changes(
+    before: &std::collections::BTreeSet<FdEntry>,
+) -> (Vec<FdEntry>, Vec<FdEntry>) {
+    let now = own_fds();
+    (
+        now.difference(before).cloned().collect(),
+        before.difference(&now).cloned().collect(),
+    )
 }
 
-/// Fails, naming `what` and the descriptors, when a descriptor that
-/// `before` does not hold is still open after `bound` (a hang bound).
-/// Other tests' threads open and close descriptors while a test runs, so
-/// what they closed since `before` is ignored and what they opened only
-/// has to be closed again within the bound; a leaked descriptor stays.
-pub fn assert_no_new_fds(
-    before: &std::collections::BTreeSet<(i32, String)>,
-    bound: std::time::Duration,
-    what: &str,
-) {
-    let deadline = std::time::Instant::now() + bound;
-    loop {
-        let new = new_fds(before);
-        if new.is_empty() {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what}: descriptors still open after {bound:?}: {new:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+/// Fails, naming `what` and the entries, unless this thread's table is
+/// `before` again: no descriptor left open, none closed that the call did
+/// not open. Meant for [`on_private_table`], where nothing else changes it.
+pub fn assert_own_fds(before: &std::collections::BTreeSet<FdEntry>, what: &str) {
+    let (opened, closed) = own_fd_changes(before);
+    assert!(
+        opened.is_empty() && closed.is_empty(),
+        "{what}: the descriptor table changed: left open {opened:?}, closed {closed:?}"
+    );
 }
-
-/// The hang bound of [`assert_no_new_fds`] in the leak checks: a
-/// descriptor another test's thread holds for a moment is closed long
-/// before it, also on a starved host (ADR-051), and a leaked one is never.
-pub const FD_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The pids of this process's children, from every thread's list.
 pub fn children() -> Vec<i32> {
@@ -399,13 +457,15 @@ pub fn remove_tree(dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// [`cgroup_parent`], once opened.
+static PARENT: std::sync::OnceLock<crate::Parent> = std::sync::OnceLock::new();
+
 /// The delegated parent of the unit tests' sandbox cgroups, the same as
 /// the integration tests' `support::cgroup::parent` (ADR-007, D5 and D8):
 /// only with `BONELI_SYS_TEST_CGROUP=self`, it vacates the run's own
 /// cgroup into `leaf/` once, or uses the parent of a `leaf/` an earlier
 /// test binary of the run left this one in.
 pub fn cgroup_parent() -> &'static crate::Parent {
-    static PARENT: std::sync::OnceLock<crate::Parent> = std::sync::OnceLock::new();
     PARENT.get_or_init(|| {
         let mode = std::env::var("BONELI_SYS_TEST_CGROUP").unwrap_or_default();
         assert_eq!(
@@ -494,99 +554,125 @@ fn before_overlay_splits_the_sequence() {
     assert_eq!([with, without].concat(), Step::SEQUENCE);
 }
 
-/// The number and link target of `fd`, as [`fd_table`] lists it.
-fn entry_of(fd: &impl std::os::fd::AsRawFd) -> (i32, String) {
+/// The number and link target of `fd`, as [`own_fds`] lists it.
+fn entry_of(fd: &impl std::os::fd::AsRawFd) -> FdEntry {
     let n = fd.as_raw_fd();
-    let target = std::fs::read_link(format!("/proc/self/fd/{n}")).expect("read the link");
+    let target = std::fs::read_link(format!("/proc/thread-self/fd/{n}")).expect("read the link");
     (n, target.to_string_lossy().into_owned())
 }
 
-/// A descriptor opened after the table and kept open fails the check
-/// once the bound has passed, and the message names it.
+/// A descriptor that a thread of the call keeps open after the call has
+/// returned is found at once, with no grace: review run 1 of #249's case,
+/// a report pipe a lingering thread closes 3 s after the failed call.
 #[test]
-#[should_panic(expected = "descriptors still open after")]
-fn assert_no_new_fds_reports_a_leaked_descriptor() {
-    let before = fd_table();
-    // A pipe, not a file: its target names its own inode, so no table
-    // entry another thread left behind can match it.
-    let (r, _w) = std::io::pipe().expect("pipe");
-    let (n, target) = entry_of(&r);
-    assert!(
-        new_fds(&before).contains(&(n, target.clone())),
-        "{n} {target} is new"
-    );
-    assert_no_new_fds(
-        &before,
-        std::time::Duration::from_millis(100),
-        "leaked pipe",
-    );
+fn private_table_sees_a_late_close() {
+    on_private_table(|| {
+        let before = own_fds();
+        let (opened, at) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let lingering = std::thread::spawn(move || {
+            let (r, w) = std::io::pipe().expect("pipe");
+            opened.send(entry_of(&r)).expect("send");
+            released.recv().expect("released");
+            drop((r, w));
+        });
+        let held = at.recv().expect("the pipe is open");
+        let (left, closed) = own_fd_changes(&before);
+        assert!(left.contains(&held), "{held:?} in {left:?}");
+        assert!(closed.is_empty(), "{closed:?}");
+        let failed = std::panic::catch_unwind(|| assert_own_fds(&before, "late close"));
+        assert!(failed.is_err(), "the check fails while the thread holds it");
+        release.send(()).expect("release");
+        lingering.join().expect("join");
+        assert_own_fds(&before, "after the close");
+    });
 }
 
-/// A descriptor open at the table and closed since does not count: the
-/// table held another thread's descriptor that the call it watches did
-/// not close (#249: 14 counted before, 12 after).
+/// A descriptor of the table closed by the call is found too.
 #[test]
-fn assert_no_new_fds_ignores_closed_descriptors() {
-    let (r, w) = std::io::pipe().expect("pipe");
-    let gone = [entry_of(&r), entry_of(&w)];
-    let before = fd_table();
-    assert!(gone.iter().all(|e| before.contains(e)), "{gone:?} listed");
-    drop((r, w));
-    assert_no_new_fds(&before, FD_BOUND, "closed pipe");
-}
-
-/// A descriptor another thread opens after the table and closes a moment
-/// later passes once it is closed: the check waits instead of failing on
-/// its first look. The 50 ms start once this thread has seen the pipe
-/// open, so a starved test thread cannot find it closed already; one
-/// starved past them finds it closed at the check, which passes too.
-#[test]
-fn assert_no_new_fds_waits_out_a_transient_descriptor() {
-    let before = fd_table();
-    let (opened, at) = std::sync::mpsc::channel();
-    let (seen, saw) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
+fn private_table_sees_a_closed_descriptor() {
+    on_private_table(|| {
         let (r, w) = std::io::pipe().expect("pipe");
-        opened.send(entry_of(&r)).expect("send");
-        saw.recv().expect("the test thread saw the pipe");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let gone = entry_of(&r);
+        let before = own_fds();
+        drop((r, w));
+        let (left, closed) = own_fd_changes(&before);
+        assert!(left.is_empty(), "{left:?}");
+        assert!(closed.contains(&gone), "{gone:?} in {closed:?}");
+    });
+}
+
+/// A number closed and taken again by another descriptor is a change: it
+/// is listed as closed with its old target and opened with the new one.
+#[test]
+fn private_table_sees_a_reused_number() {
+    on_private_table(|| {
+        let (r, w) = std::io::pipe().expect("pipe");
+        let old = entry_of(&r);
+        let before = own_fds();
+        drop((r, w));
+        // The lowest free numbers again, in a table nobody else changes.
+        let (r, _w) = std::io::pipe().expect("pipe");
+        let new = entry_of(&r);
+        assert_eq!(new.0, old.0, "the number was taken again");
+        let (left, closed) = own_fd_changes(&before);
+        assert!(left.contains(&new), "{new:?} in {left:?}");
+        assert!(closed.contains(&old), "{old:?} in {closed:?}");
+    });
+}
+
+/// The private table holds no copy of another test's descriptors, and what
+/// other threads open meanwhile is not in it: a stream whose other end
+/// another thread drops ends while the private thread runs, and the
+/// check that fails on any change passes while that thread holds a new
+/// pipe.
+#[test]
+fn private_table_hides_other_threads() {
+    use std::io::Read;
+    let (mine, their_end) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+    let (go, went) = std::sync::mpsc::channel::<()>();
+    let (opened, at) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        went.recv().expect("go");
+        drop(their_end);
+        // Another test's child between its fork and its exec holds a copy
+        // for a moment too, so the end is awaited within a hang bound.
+        mine.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .expect("read timeout");
+        let ended = matches!((&mine).read(&mut [0u8; 1]), Ok(0));
+        let (r, w) = std::io::pipe().expect("pipe");
+        opened.send((ended, entry_of(&r))).expect("send");
+        released.recv().expect("released");
         drop((r, w));
     });
-    let held = at.recv().expect("the pipe is open");
-    assert!(new_fds(&before).contains(&held), "{held:?} is new");
-    seen.send(()).expect("send");
-    assert_no_new_fds(&before, FD_BOUND, "transient pipe");
-    holder.join().expect("join");
-}
-
-/// A number the table had for another target is new: a leaked descriptor
-/// that took the number of one closed since the table is still found.
-#[test]
-fn assert_no_new_fds_flags_a_reused_number() {
-    let (r, _w) = std::io::pipe().expect("pipe");
-    let (n, target) = entry_of(&r);
-    let mut before = fd_table();
-    assert!(before.remove(&(n, target.clone())), "{n} {target} listed");
-    before.insert((n, "pipe:[1]".to_owned()));
-    assert!(
-        new_fds(&before).contains(&(n, target.clone())),
-        "{n} {target} is new under another target"
-    );
+    on_private_table(move || {
+        let before = own_fds();
+        go.send(()).expect("go");
+        let (ended, theirs) = at.recv().expect("the other thread is done");
+        assert!(ended, "the private table kept a copy of the other end");
+        assert!(!own_fds().contains(&theirs), "{theirs:?} is not ours");
+        assert_own_fds(&before, "other threads");
+    });
+    release.send(()).expect("release");
+    other.join().expect("join");
 }
 
 /// The table never lists the descriptor it reads the directory through,
-/// whose number differs from one listing to the next.
+/// and lists the others.
 #[test]
-fn fd_table_excludes_its_own_listing() {
-    let listing = format!("/proc/{}/fd", std::process::id());
-    let table = fd_table();
-    assert!(
-        table.iter().all(|(_, target)| *target != listing),
-        "{table:?}"
-    );
-    // And it lists the others: a pipe opened before it is there.
-    let (r, _w) = std::io::pipe().expect("pipe");
-    assert!(fd_table().contains(&entry_of(&r)));
+fn own_fds_excludes_its_own_listing() {
+    on_private_table(|| {
+        let me = std::fs::read_link("/proc/thread-self").expect("thread-self");
+        let listing = format!("/proc/{}/fd", me.display());
+        let table = own_fds();
+        assert!(table.iter().all(|(_, t)| *t != listing), "{table:?}");
+        let (r, _w) = std::io::pipe().expect("pipe");
+        assert!(own_fds().contains(&entry_of(&r)));
+        // Two listings in a row agree.
+        let again = own_fds();
+        assert_eq!(own_fds(), again);
+    });
 }
 
 /// The guard check passes only while this thread holds a guard of
@@ -602,4 +688,31 @@ fn children_shared_only_while_held() {
     assert!(held.is_ok(), "passes while held");
     let dropped = std::panic::catch_unwind(assert_children_shared);
     assert!(dropped.is_err(), "fails once the guard is dropped");
+}
+
+/// [`host_lock`]'s backstop fails while a child of this process lives and
+/// names it; once reaped, the child is no longer listed.
+#[test]
+fn assert_no_children_names_a_live_child() {
+    let _kids = share_children();
+    assert_children_shared();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    let named =
+        std::panic::catch_unwind(assert_no_children).expect_err("fails while the child lives");
+    let message = named.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        // The pid only: its command can still be the test thread's name
+        // for a moment after the spawn returns.
+        message.contains(&format!("\"{} (", child.id())),
+        "{message}"
+    );
+    child.kill().expect("kill");
+    child.wait().expect("reap");
+    // Other plain tests that share the guard may hold children of their
+    // own, so only this one is checked.
+    let pid = i32::try_from(child.id()).expect("a pid");
+    assert!(!children().contains(&pid), "{pid} reaped");
 }

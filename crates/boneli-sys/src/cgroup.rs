@@ -711,6 +711,13 @@ impl Parent {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The directory's descriptor, for the unit tests' private descriptor
+    /// tables (`test_guard::on_private_table`), which keep it open.
+    #[cfg(test)]
+    pub(crate) fn dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.dir)
+    }
 }
 
 // ---------------------------------------------------------------------------

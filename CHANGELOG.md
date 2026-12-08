@@ -2422,13 +2422,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `probe_filter_child_installs_a_filter`. The plain tests that start a
   child (`collect::tests`, four in `init::tests`) share a lock that
   `test_guard::host_lock` takes exclusively, so a host test that looks
-  for its own child among the process's children finds no other test's.
-  The seven leak checks in `spawn::tests` and `anchor::tests` compare the
-  descriptor table, as number and link target, with the one before the
-  call (`test_guard::assert_no_new_fds`) instead of counting it: a
-  descriptor another thread closed meanwhile no longer counts, one it
-  opened has 30 s to close again, and a leaked one fails the test naming
-  its number and target. Test-only.
+  for its own child among the process's children finds no other test's,
+  and fails, naming the child, if one is alive once it holds the lock.
+  The seven leak checks in `spawn::tests` and `anchor::tests` run the
+  call on a thread with a descriptor table of its own
+  (`test_guard::on_private_table`: `unshare(CLONE_FILES)`, then every
+  descriptor from 3 up closed in that copy but the cgroup parent's) and
+  compare that table with the one before the call, as number and link
+  target, exactly (`test_guard::assert_own_fds`) instead of counting the
+  whole process's: other tests' descriptors never appear in it, and a
+  descriptor the call leaves open, also one a thread of the call closes
+  later, or closes, fails the test at once, naming it. Test-only.
+
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and

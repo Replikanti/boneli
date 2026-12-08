@@ -169,10 +169,14 @@ The unit tests also run in the mixed form `cargo test -p boneli-sys --lib
 -- --include-ignored` in the same scope, which CI does not run (#249): a
 host unit test holds `test_guard::host_lock`, which keeps out the other
 host tests and the plain tests that start a child (they hold
-`test_guard::share_children`, shared among themselves), and its leak
-checks fail only on a descriptor that is new and still open after 30 s
-(`test_guard::assert_no_new_fds`), so descriptors other tests' threads
-open and close do not count.
+`test_guard::share_children`, shared among themselves) and fails, naming
+it, if a child of the process is alive once it holds them. Its leak checks
+run the call on a thread with a descriptor table of its own
+(`test_guard::on_private_table`: `unshare(CLONE_FILES)`, then every
+descriptor from 3 up closed in that copy but the cgroup parent's) and
+compare that table before and after, exactly (`test_guard::assert_own_fds`),
+so other tests' descriptors never count and a descriptor the call leaves
+open or closes fails at once.
 
 Every sandbox these tests start runs without capabilities, with
 `no_new_privs`, in a Landlock domain that allows execution beneath its

@@ -1413,22 +1413,20 @@ mod tests {
         let unit = UnitRoot::with_overlay();
         cgroup_parent();
         for step in Step::ANCHOR_SEQUENCE {
-            let before = crate::test_guard::fd_table();
-            let cg = sandbox_cgroup("anchor-step");
-            let s = spec(&unit, &cg, Duration::from_secs(10));
-            let result = match Anchor::create_inner(&s, Fault::Fail(step)) {
-                Err(e) => Err(e),
-                Ok(mut anchor) => anchor.fill().expect("at the fill point").resume(),
-            };
-            expect_setup(result, step);
-            assert_eq!(children(), Vec::<i32>::new(), "{step:?}: reaped");
-            drop(s);
-            cg.destroy().expect("destroy the cgroup");
-            crate::test_guard::assert_no_new_fds(
-                &before,
-                crate::test_guard::FD_BOUND,
-                &format!("{step:?}: leak check"),
-            );
+            crate::test_guard::on_private_table(|| {
+                let before = crate::test_guard::own_fds();
+                let cg = sandbox_cgroup("anchor-step");
+                let s = spec(&unit, &cg, Duration::from_secs(10));
+                let result = match Anchor::create_inner(&s, Fault::Fail(step)) {
+                    Err(e) => Err(e),
+                    Ok(mut anchor) => anchor.fill().expect("at the fill point").resume(),
+                };
+                expect_setup(result, step);
+                assert_eq!(children(), Vec::<i32>::new(), "{step:?}: reaped");
+                drop(s);
+                cg.destroy().expect("destroy the cgroup");
+                crate::test_guard::assert_own_fds(&before, &format!("{step:?}: leak check"));
+            });
         }
     }
 
@@ -1443,103 +1441,103 @@ mod tests {
         let _host = host_lock();
         let unit = UnitRoot::new();
         cgroup_parent();
-        let before = crate::test_guard::fd_table();
-        let cg = sandbox_cgroup("join-fails");
-        let s = spec(&unit, &cg, Duration::from_secs(10));
-        let pod = holding(&s);
-        // A later anchor's first stage may have cloned the second before
-        // it is killed: `JoinFailsAfterExit` makes that certain (CI showed
-        // the second stage left unreaped where the race went that way).
-        for (later, fault) in [
-            (false, Fault::JoinFails),
-            (true, Fault::JoinFails),
-            (true, Fault::JoinFailsAfterExit),
-        ] {
-            FRESH.with(|f| f.set((0, 0)));
-            let result = if later {
-                pod.join_inner(&s, fault).map(|_| ())
-            } else {
-                Anchor::create_inner(&s, fault).map(|_| ())
-            };
-            match result {
-                Err(Error::Sys {
-                    call: "pthread_join(anchor stack)",
-                    errno: libc::EINVAL,
-                }) => {}
-                other => panic!("{fault:?}, later {later}: {other:?}"),
+        crate::test_guard::on_private_table(|| {
+            let before = crate::test_guard::own_fds();
+            let cg = sandbox_cgroup("join-fails");
+            let s = spec(&unit, &cg, Duration::from_secs(10));
+            let pod = holding(&s);
+            // A later anchor's first stage may have cloned the second before
+            // it is killed: `JoinFailsAfterExit` makes that certain (CI showed
+            // the second stage left unreaped where the race went that way).
+            for (later, fault) in [
+                (false, Fault::JoinFails),
+                (true, Fault::JoinFails),
+                (true, Fault::JoinFailsAfterExit),
+            ] {
+                FRESH.with(|f| f.set((0, 0)));
+                let result = if later {
+                    pod.join_inner(&s, fault).map(|_| ())
+                } else {
+                    Anchor::create_inner(&s, fault).map(|_| ())
+                };
+                match result {
+                    Err(Error::Sys {
+                        call: "pthread_join(anchor stack)",
+                        errno: libc::EINVAL,
+                    }) => {}
+                    other => panic!("{fault:?}, later {later}: {other:?}"),
+                }
+                let (mapped, unmapped) = FRESH.with(std::cell::Cell::get);
+                assert_ne!(mapped, 0, "{fault:?}: a fresh stack was mapped");
+                assert_eq!(unmapped, mapped, "{fault:?}: and unmapped");
+                assert_eq!(
+                    children(),
+                    vec![pod.pid()],
+                    "{fault:?}, later {later}: reaped"
+                );
             }
-            let (mapped, unmapped) = FRESH.with(std::cell::Cell::get);
-            assert_ne!(mapped, 0, "{fault:?}: a fresh stack was mapped");
-            assert_eq!(unmapped, mapped, "{fault:?}: and unmapped");
-            assert_eq!(
-                children(),
-                vec![pod.pid()],
-                "{fault:?}, later {later}: reaped"
-            );
-        }
-        drop(pod);
-        drop(s);
-        cg.destroy().expect("destroy the cgroup");
-        assert_eq!(children(), Vec::<i32>::new());
-        crate::test_guard::assert_no_new_fds(&before, crate::test_guard::FD_BOUND, "leak check");
+            drop(pod);
+            drop(s);
+            cg.destroy().expect("destroy the cgroup");
+            assert_eq!(children(), Vec::<i32>::new());
+            crate::test_guard::assert_own_fds(&before, "leak check");
+        });
     }
 
     #[test]
     #[ignore = "host: unprivileged user namespaces"]
     fn every_join_step_failure_is_reported() {
         let _host = host_lock();
-        let unit = UnitRoot::with_overlay();
-        let cg = sandbox_cgroup("join-step");
-        let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
-        for step in Step::JOIN_SEQUENCE {
-            let before = crate::test_guard::fd_table();
-            let s = spec(&unit, &cg, Duration::from_secs(10));
-            let result = match pod.join_inner(&s, Fault::Fail(step)) {
-                Err(e) => Err(e),
-                Ok(mut anchor) => anchor.fill().expect("at the fill point").resume(),
-            };
-            expect_setup(result, step);
-            assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
-            drop(s);
-            crate::test_guard::assert_no_new_fds(
-                &before,
-                crate::test_guard::FD_BOUND,
-                &format!("{step:?}: leak check"),
-            );
-        }
-        drop(pod);
-        cg.destroy().expect("destroy the cgroup");
+        cgroup_parent();
+        crate::test_guard::on_private_table(|| {
+            let unit = UnitRoot::with_overlay();
+            let cg = sandbox_cgroup("join-step");
+            let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
+            for step in Step::JOIN_SEQUENCE {
+                let before = crate::test_guard::own_fds();
+                let s = spec(&unit, &cg, Duration::from_secs(10));
+                let result = match pod.join_inner(&s, Fault::Fail(step)) {
+                    Err(e) => Err(e),
+                    Ok(mut anchor) => anchor.fill().expect("at the fill point").resume(),
+                };
+                expect_setup(result, step);
+                assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
+                drop(s);
+                crate::test_guard::assert_own_fds(&before, &format!("{step:?}: leak check"));
+            }
+            drop(pod);
+            cg.destroy().expect("destroy the cgroup");
+        });
     }
 
     #[test]
     #[ignore = "host: unprivileged user namespaces"]
     fn every_exec_step_failure_is_reported() {
         let _host = host_lock();
-        let unit = UnitRoot::new();
-        let cg = sandbox_cgroup("exec-step");
-        let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
-        for step in Step::EXEC_SEQUENCE {
-            let before = crate::test_guard::fd_table();
-            let e = exec_spec("/bin/true", Duration::from_secs(10));
-            let result = pod
-                .exec_inner(&e, stdio(), Fault::Fail(step), Seam::None)
-                .map(|_| ());
-            expect_setup(result, step);
-            assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
-            crate::test_guard::assert_no_new_fds(
-                &before,
-                crate::test_guard::FD_BOUND,
-                &format!("{step:?}: leak check"),
-            );
-        }
-        // And a run that fails nothing.
-        let mut child = pod
-            .exec(&exec_spec("/bin/true", Duration::from_secs(10)), stdio())
-            .expect("exec /bin/true");
-        assert_eq!(child.wait().expect("wait"), spawn::ExitStatus::Exited(0));
-        assert_eq!(child.denials().failed(), None);
-        drop(pod);
-        cg.destroy().expect("destroy the cgroup");
+        cgroup_parent();
+        crate::test_guard::on_private_table(|| {
+            let unit = UnitRoot::new();
+            let cg = sandbox_cgroup("exec-step");
+            let pod = holding(&spec(&unit, &cg, Duration::from_secs(10)));
+            for step in Step::EXEC_SEQUENCE {
+                let before = crate::test_guard::own_fds();
+                let e = exec_spec("/bin/true", Duration::from_secs(10));
+                let result = pod
+                    .exec_inner(&e, stdio(), Fault::Fail(step), Seam::None)
+                    .map(|_| ());
+                expect_setup(result, step);
+                assert_eq!(children(), vec![pod.pid()], "{step:?}: both stages reaped");
+                crate::test_guard::assert_own_fds(&before, &format!("{step:?}: leak check"));
+            }
+            // And a run that fails nothing.
+            let mut child = pod
+                .exec(&exec_spec("/bin/true", Duration::from_secs(10)), stdio())
+                .expect("exec /bin/true");
+            assert_eq!(child.wait().expect("wait"), spawn::ExitStatus::Exited(0));
+            assert_eq!(child.denials().failed(), None);
+            drop(pod);
+            cg.destroy().expect("destroy the cgroup");
+        });
     }
 
     #[test]

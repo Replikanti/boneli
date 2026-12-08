@@ -1147,41 +1147,39 @@ mod tests {
         // open it before the first table.
         crate::test_guard::cgroup_parent();
         for step in Step::SEQUENCE {
-            let before = crate::test_guard::fd_table();
-            let mut pid = 0;
-            let cg = crate::test_guard::sandbox_cgroup("every-step");
-            let unit = if crate::test_guard::before_overlay(step) {
-                &overlay
-            } else {
-                &plain
-            };
-            // The root that reaches this step holds no writable overlay.
-            if !crate::test_guard::before_overlay(step) {
-                assert!(
-                    !crate::test_guard::has_writable_overlay(&unit.root),
-                    "{step:?}: a writable overlay"
-                );
-            }
-            let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
-            match spawn_inner(&s, Fault::Fail(step), &mut pid) {
-                Err(Error::Setup {
-                    step: got,
-                    index: 0,
-                    errno,
-                }) => {
-                    assert_eq!(got, step);
-                    assert_eq!(errno, libc::EIO, "{step:?}");
+            crate::test_guard::on_private_table(|| {
+                let before = crate::test_guard::own_fds();
+                let mut pid = 0;
+                let cg = crate::test_guard::sandbox_cgroup("every-step");
+                let unit = if crate::test_guard::before_overlay(step) {
+                    &overlay
+                } else {
+                    &plain
+                };
+                // The root that reaches this step holds no writable overlay.
+                if !crate::test_guard::before_overlay(step) {
+                    assert!(
+                        !crate::test_guard::has_writable_overlay(&unit.root),
+                        "{step:?}: a writable overlay"
+                    );
                 }
-                other => panic!("{step:?}: {other:?}"),
-            }
-            drop(s);
-            cg.destroy().expect("destroy the cgroup");
-            assert!(pid > 0 && reaped(pid), "{step:?}: child {pid} reaped");
-            crate::test_guard::assert_no_new_fds(
-                &before,
-                crate::test_guard::FD_BOUND,
-                &format!("{step:?}: leak check"),
-            );
+                let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
+                match spawn_inner(&s, Fault::Fail(step), &mut pid) {
+                    Err(Error::Setup {
+                        step: got,
+                        index: 0,
+                        errno,
+                    }) => {
+                        assert_eq!(got, step);
+                        assert_eq!(errno, libc::EIO, "{step:?}");
+                    }
+                    other => panic!("{step:?}: {other:?}"),
+                }
+                drop(s);
+                cg.destroy().expect("destroy the cgroup");
+                assert!(pid > 0 && reaped(pid), "{step:?}: child {pid} reaped");
+                crate::test_guard::assert_own_fds(&before, &format!("{step:?}: leak check"));
+            });
         }
     }
 
@@ -1210,22 +1208,20 @@ mod tests {
             (Fault::EmptyListener, listener(ListenerError::Missing)),
         ];
         for (fault, want) in cases {
-            let before = crate::test_guard::fd_table();
-            let mut pid = 0;
-            let cg = crate::test_guard::sandbox_cgroup("hand-off");
-            let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
-            match spawn_inner(&s, fault, &mut pid) {
-                Err(got) => assert_eq!(got.to_string(), want.to_string(), "{fault:?}"),
-                Ok(_) => panic!("{fault:?}: spawned"),
-            }
-            drop(s);
-            cg.destroy().expect("destroy the cgroup");
-            assert!(pid > 0 && reaped(pid), "{fault:?}: child {pid} reaped");
-            crate::test_guard::assert_no_new_fds(
-                &before,
-                crate::test_guard::FD_BOUND,
-                &format!("{fault:?}: leak check"),
-            );
+            crate::test_guard::on_private_table(|| {
+                let before = crate::test_guard::own_fds();
+                let mut pid = 0;
+                let cg = crate::test_guard::sandbox_cgroup("hand-off");
+                let s = spec_on("/bin/true", Duration::from_secs(10), &unit.root, &cg);
+                match spawn_inner(&s, fault, &mut pid) {
+                    Err(got) => assert_eq!(got.to_string(), want.to_string(), "{fault:?}"),
+                    Ok(_) => panic!("{fault:?}: spawned"),
+                }
+                drop(s);
+                cg.destroy().expect("destroy the cgroup");
+                assert!(pid > 0 && reaped(pid), "{fault:?}: child {pid} reaped");
+                crate::test_guard::assert_own_fds(&before, &format!("{fault:?}: leak check"));
+            });
         }
     }
 
@@ -1285,25 +1281,28 @@ mod tests {
     fn setup_timeout_kills_hung_child() {
         let _host = crate::test_guard::host_lock();
         let unit = crate::test_guard::UnitRoot::new();
-        let cg = crate::test_guard::sandbox_cgroup("timeout");
-        let before = crate::test_guard::fd_table();
-        let s = spec_on("/bin/true", Duration::from_millis(200), &unit.root, &cg);
-        let mut pid = 0;
-        let start = Instant::now();
-        let result = spawn_inner(&s, Fault::Hang(Step::Setsid), &mut pid);
-        let took = start.elapsed();
-        assert!(
-            matches!(result, Err(Error::SetupTimeout(t)) if t == Duration::from_millis(200)),
-            "{result:?}"
-        );
-        assert!(
-            took >= Duration::from_millis(200),
-            "returned after {took:?}"
-        );
-        assert!(took < Duration::from_secs(5), "returned after {took:?}");
-        drop(s);
-        assert!(pid > 0 && reaped(pid), "child {pid} reaped");
-        crate::test_guard::assert_no_new_fds(&before, crate::test_guard::FD_BOUND, "leak check");
+        crate::test_guard::cgroup_parent();
+        crate::test_guard::on_private_table(|| {
+            let cg = crate::test_guard::sandbox_cgroup("timeout");
+            let before = crate::test_guard::own_fds();
+            let s = spec_on("/bin/true", Duration::from_millis(200), &unit.root, &cg);
+            let mut pid = 0;
+            let start = Instant::now();
+            let result = spawn_inner(&s, Fault::Hang(Step::Setsid), &mut pid);
+            let took = start.elapsed();
+            assert!(
+                matches!(result, Err(Error::SetupTimeout(t)) if t == Duration::from_millis(200)),
+                "{result:?}"
+            );
+            assert!(
+                took >= Duration::from_millis(200),
+                "returned after {took:?}"
+            );
+            assert!(took < Duration::from_secs(5), "returned after {took:?}");
+            drop(s);
+            assert!(pid > 0 && reaped(pid), "child {pid} reaped");
+            crate::test_guard::assert_own_fds(&before, "leak check");
+        });
     }
 
     /// The calls `libc::pause` blocks in, as `/proc/<pid>/syscall` names
