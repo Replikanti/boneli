@@ -274,6 +274,11 @@ systemd-run --user --scope -q -p Delegate=yes \
   under `unshare -Urm`; the rest of the reader's tests need no host and run
   in every `cargo test`, and so do the preflight's fixtures
   (`preflight::tests`).
+- `root_check_ignores_a_non_utf8_mount_point` (ADR-063) runs itself again
+  under `unshare -Urm` too: it mounts a tmpfs at a name with bytes that
+  are not UTF-8, reads the kernel's line for it back through the
+  preflight's parser, and requires the fast commit verdict on a fresh
+  root to be the one before the mount.
 
 The kernel-floor leg (`floor.yml`) runs this crate's host tests in its 6.1
 guest too.

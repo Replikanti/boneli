@@ -3,6 +3,7 @@
 
 use super::*;
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,7 +80,7 @@ impl Fixture {
             f.ns(kind, &format!("{kind}:[{ino}]"));
         }
         f.write("proc/sys/kernel/modules_disabled", "0\n");
-        f.write("proc/sys/kernel/osrelease", &format!("{RELEASE}\n"));
+        f.write("proc/sys/kernel/osrelease", format!("{RELEASE}\n"));
         f.write(
             &format!("modules/{RELEASE}/modules.alias"),
             "alias net-cls-u32 cls_u32\nalias net-cls-basic cls_basic\n\
@@ -106,7 +107,7 @@ impl Fixture {
         self.0.join(rel)
     }
 
-    fn write(&self, rel: &str, content: &str) {
+    fn write(&self, rel: &str, content: impl AsRef<[u8]>) {
         let path = self.path(rel);
         fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir -p");
         fs::write(&path, content).expect("write");
@@ -124,7 +125,7 @@ impl Fixture {
     fn status(&self, uid: u32, gid: u32, groups: &str) {
         self.write(
             "proc/self/status",
-            &format!(
+            format!(
                 "Name:\ttest\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
                  Gid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups} \n"
             ),
@@ -359,7 +360,7 @@ fn preflight_module_switches() {
             "{odd:?}"
         );
     }
-    f.write("proc/sys/kernel/osrelease", &format!("{RELEASE}\n"));
+    f.write("proc/sys/kernel/osrelease", format!("{RELEASE}\n"));
 
     // A tree in the second base counts as well, and the same tree reached
     // through both bases is read once.
@@ -448,7 +449,7 @@ fn preflight_binfmt() {
     f.status(uid, 1000, "");
     assert_eq!(binfmt(&proc), Ok(()));
     // An entry with F whose interpreter the runner owns.
-    f.write("proc/sys/fs/binfmt_misc/qemu-x", &entry("enabled", "POCF"));
+    f.write("proc/sys/fs/binfmt_misc/qemu-x", entry("enabled", "POCF"));
     let why = match binfmt(&proc) {
         Err(HostGap::BinfmtInterpreter { why }) => why,
         other => panic!("an owned interpreter: {other:?}"),
@@ -463,11 +464,11 @@ fn preflight_binfmt() {
         "{text}"
     );
     // Without F, disabled, or all of binfmt_misc disabled: not a gap.
-    f.write("proc/sys/fs/binfmt_misc/qemu-x", &entry("enabled", "POC"));
+    f.write("proc/sys/fs/binfmt_misc/qemu-x", entry("enabled", "POC"));
     assert_eq!(binfmt(&proc), Ok(()));
-    f.write("proc/sys/fs/binfmt_misc/qemu-x", &entry("disabled", "F"));
+    f.write("proc/sys/fs/binfmt_misc/qemu-x", entry("disabled", "F"));
     assert_eq!(binfmt(&proc), Ok(()));
-    f.write("proc/sys/fs/binfmt_misc/qemu-x", &entry("enabled", "F"));
+    f.write("proc/sys/fs/binfmt_misc/qemu-x", entry("enabled", "F"));
     f.write("proc/sys/fs/binfmt_misc/status", "disabled\n");
     assert_eq!(binfmt(&proc), Ok(()));
     f.write("proc/sys/fs/binfmt_misc/status", "enabled\n");
@@ -721,7 +722,7 @@ fn preflight_overrides_are_reported() {
     fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o777)).expect("chmod");
     f.write(
         "proc/sys/fs/binfmt_misc/qemu-x",
-        &format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
+        format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
     );
     f.write(YAMA, "0\n");
     let refused = check(&f.sources(), HostOverrides::default()).expect_err("refused");
@@ -888,7 +889,7 @@ fn preflight_host_mount_namespace() {
     );
     f.write(
         "proc/sys/fs/binfmt_misc/qemu-x",
-        &format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
+        format!("enabled\ninterpreter {}\nflags: F\n", interpreter.display()),
     );
     let both = |f: &Fixture| (f.modules(), binfmt(&proc));
     let passed = |f: &Fixture, case: &str| assert_eq!(both(f), (Ok(()), Ok(())), "{case}");
@@ -906,7 +907,7 @@ fn preflight_host_mount_namespace() {
     for release in ["6.16.9", "6.17.0", "7.2.10-200.fc44.x86_64", "x"] {
         symlink(RELEASE, f.path(&format!("modules/{release}"))).expect("symlink");
     }
-    let release = |r: &str| f.write("proc/sys/kernel/osrelease", &format!("{r}\n"));
+    let release = |r: &str| f.write("proc/sys/kernel/osrelease", format!("{r}\n"));
     passed(&f, "all initial on the floor");
     release("7.2.10-200.fc44.x86_64");
     passed(&f, "all initial on 7.2");
@@ -940,12 +941,12 @@ fn preflight_host_mount_namespace() {
         // Before 6.17 the initial mount namespace has a boot-time inode, so
         // the same mount at `/` as init's is the host's view.
         passed(&f, rel);
-        f.write("proc/self/mountinfo", &root("77", "/root"));
+        f.write("proc/self/mountinfo", root("77", "/root"));
         refused(
             &f,
             "/ is mount 77 (root /root), the host init's is mount 46",
         );
-        f.write("proc/self/mountinfo", &root("46", "/srv/jail"));
+        f.write("proc/self/mountinfo", root("46", "/srv/jail"));
         refused(&f, "/ is mount 46 (root /srv/jail)");
         f.write(
             "proc/self/mountinfo",
@@ -960,6 +961,27 @@ fn preflight_host_mount_namespace() {
         refused(&f, "1/mountinfo has no mount at /");
         f.write("proc/1/mountinfo", WITH_NSDELEGATE);
         passed(&f, rel);
+        // A root field that is not UTF-8 is compared byte for byte, and a
+        // refusal shows it escaped (ADR-063).
+        let raw_root = |byte: u8| {
+            let mut text = b"46 1 0:37 /r".to_vec();
+            text.push(byte);
+            text.extend_from_slice(
+                b" / rw,relatime shared:1 - btrfs /dev/vda3 rw\n\
+                  30 46 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate\n",
+            );
+            text
+        };
+        f.write("proc/self/mountinfo", raw_root(0xff));
+        f.write("proc/1/mountinfo", raw_root(0xff));
+        passed(&f, "a root field with 0xff in both");
+        f.write("proc/self/mountinfo", raw_root(0xfe));
+        refused(
+            &f,
+            "/ is mount 46 (root /r\\xfe), the host init's is mount 46 (root /r\\xff)",
+        );
+        f.write("proc/self/mountinfo", WITH_NSDELEGATE);
+        f.write("proc/1/mountinfo", WITH_NSDELEGATE);
     }
     // init's mountinfo unreadable (hidepid): from 6.17 the initial mount
     // inode decides, before it nothing can.
@@ -989,6 +1011,41 @@ fn preflight_host_mount_namespace() {
     passed(&f, "nothing to load or run");
 }
 
+/// A host whose only oddity is a FUSE mount at a point that is not UTF-8
+/// needs no override (ADR-063): in the runner's and in init's mountinfo,
+/// with the initial mount inode (where an unreadable init's file would
+/// pass) and before 6.17 with another one (where init's file decides).
+#[test]
+fn preflight_non_utf8_mount_point_needs_no_override() {
+    let fuse: &[u8] = b"90 46 0:95 / /home/u/m\xffnt rw,nosuid,nodev,relatime shared:60 - \
+                        fuse.sshfs h:/\xff rw,user_id=1000,group_id=1000";
+    for (release, mnt) in [(RELEASE, MNT_INIT), ("6.16.9", OTHER)] {
+        let f = Fixture::new("non-utf8-host");
+        f.cover_all();
+        if release != RELEASE {
+            symlink(RELEASE, f.path(&format!("modules/{release}"))).expect("symlink");
+        }
+        f.write("proc/sys/kernel/osrelease", format!("{release}\n"));
+        f.ns("mnt", &format!("mnt:[{mnt}]"));
+        assert_eq!(
+            check(&f.sources(), HostOverrides::default()),
+            Ok(vec![]),
+            "{release}: without the line"
+        );
+        for file in ["proc/self/mountinfo", "proc/1/mountinfo"] {
+            let mut text = fs::read(f.path(file)).expect("read");
+            text.extend_from_slice(fuse);
+            text.push(b'\n');
+            f.write(file, &text);
+        }
+        assert_eq!(
+            check(&f.sources(), HostOverrides::default()),
+            Ok(vec![]),
+            "{release}"
+        );
+    }
+}
+
 #[test]
 fn kernel_release_forms() {
     assert_eq!(release_of("7.2.10-200.fc44.x86_64"), Some((7, 2)));
@@ -1002,20 +1059,39 @@ fn kernel_release_forms() {
 
 #[test]
 fn root_mount_forms() {
+    let found = |id: &'static [u8], root: &'static [u8]| Some((id, root));
     assert_eq!(
-        root_mount("46 1 0:37 /root / rw - btrfs x rw\n30 46 0:26 / /sys rw - sysfs x rw\n"),
-        Some((String::from("46"), String::from("/root")))
+        root_mount(b"46 1 0:37 /root / rw - btrfs x rw\n30 46 0:26 / /sys rw - sysfs x rw\n"),
+        found(b"46", b"/root")
     );
     // The last mount on `/` hides the earlier ones.
     assert_eq!(
-        root_mount("46 1 0:37 /root / rw - btrfs x rw\n90 46 0:50 / / rw - tmpfs x rw\n"),
-        Some((String::from("90"), String::from("/")))
+        root_mount(b"46 1 0:37 /root / rw - btrfs x rw\n90 46 0:50 / / rw - tmpfs x rw\n"),
+        found(b"90", b"/")
+    );
+    // Bytes that are not UTF-8 (ADR-063): in another line they change
+    // nothing, in the root field they are the field, and an earlier `/`
+    // line that holds them is still hidden by a later one.
+    assert_eq!(
+        root_mount(
+            b"40 1 0:90 / /m\xffnt rw - fuse.s\xff h rw\n46 1 0:37 /root / rw - btrfs x rw\n"
+        ),
+        found(b"46", b"/root")
+    );
+    assert_eq!(
+        root_mount(b"46 1 0:37 /r\xff / rw - btrfs x\xff rw\n"),
+        found(b"46", b"/r\xff")
+    );
+    assert_eq!(
+        root_mount(b"46 1 0:37 /r\xff / rw - btrfs x rw\n90 46 0:50 / / rw - tmpfs x rw"),
+        found(b"90", b"/")
     );
     for none in [
-        "",
-        "30 1 0:26 / /sys rw - sysfs x rw\n",
-        "46 1 0:37 /root",
-        "46 1 0:37 / /x\\040y rw",
+        b"".as_slice(),
+        b"30 1 0:26 / /sys rw - sysfs x rw\n",
+        b"46 1 0:37 /root",
+        b"46 1 0:37 / /x\\040y rw",
+        b"46 1 0:37 / /\xff rw",
     ] {
         assert_eq!(root_mount(none), None, "{none:?}");
     }
@@ -1108,7 +1184,7 @@ impl Fixture {
         let dev = self.root_dev();
         self.write(
             "proc/self/mountinfo",
-            &format!(
+            format!(
                 "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n\
                  61 1 {dev} / /srv rw,relatime shared:7 - {kind} /dev/{DEVICE} rw\n"
             ),
@@ -1120,7 +1196,7 @@ impl Fixture {
         if let Some((commits, ineligible)) = counters {
             self.write(
                 &format!("proc/fs/ext4/{DEVICE}/fc_info"),
-                &fc_info(commits, ineligible),
+                fc_info(commits, ineligible),
             );
         }
     }
@@ -1200,6 +1276,78 @@ fn fast_commit_absent_after_three_probes() {
     assert_eq!(probe_calls(), 0);
 }
 
+/// Devices of the lines that are no fixture's root: far from any device
+/// number a scratch directory gets.
+const ELSEWHERE: [&str; 4] = ["4093:1", "4093:2", "4093:3", "4093:4"];
+
+/// Lines of other devices that are not UTF-8 change nothing (ADR-063 D2):
+/// raw bytes above 0x7f in a mount point, a root, a source and a FUSE
+/// subtype, a line cut short, a malformed escape, first in the file and
+/// last without a newline. The root's own line is judged: it passes after
+/// the probes, and refuses on counters that moved.
+#[test]
+fn fast_commit_ignores_non_utf8_lines_elsewhere() {
+    for (counters, refused) in [((0, 0), false), ((1, 0), true)] {
+        let f = Fixture::new("fc-elsewhere");
+        f.on("ext4", Some(counters));
+        assert!(!ELSEWHERE.contains(&f.root_dev().as_str()));
+        let [a, b, c, d] = ELSEWHERE;
+        let mut text = format!("40 1 {a} / /home/u/m").into_bytes();
+        text.extend_from_slice(
+            b"\xffnt rw,nosuid shared:3 - fuse.sshfs\xff h:/\xff rw,user_id=1000,group_id=1000\n",
+        );
+        text.extend(fs::read(f.path("proc/self/mountinfo")).expect("read"));
+        for (dev, rest) in [
+            (b, b"/\xfe /mnt/\x80x rw - tmpfs t\xff rw\n".as_slice()),
+            (c, b"/ /cut/\xff rw\n"),
+            (c, b"/ /bad/\xff\\400 rw - tmpfs t rw\n"),
+            (d, b"/ /z\xff rw - fuse.a\xffb s\xff rw"),
+        ] {
+            text.extend_from_slice(format!("41 1 {dev} ").as_bytes());
+            text.extend_from_slice(rest);
+        }
+        f.write("proc/self/mountinfo", &text);
+        reset_probe(None, None, false);
+        let found = f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES);
+        if refused {
+            let text = ext4_gap_text(found);
+            assert!(text.contains("is on ext4 with fast commits"), "{text}");
+            assert_eq!(probe_calls(), 0);
+        } else {
+            assert_eq!(found, Ok(None));
+            assert_eq!(probe_calls(), FAST_COMMIT_PROBES);
+        }
+    }
+}
+
+/// A root whose device's only line has a mount point that is not UTF-8 is
+/// judged, never skipped as "no line" (which would pass): it refuses on
+/// counters that moved and passes after the probes.
+#[test]
+fn fast_commit_judges_a_root_at_a_non_utf8_mount_point() {
+    for (counters, refused) in [((1, 0), true), ((0, 0), false)] {
+        let f = Fixture::new("fc-non-utf8");
+        f.on("ext4", Some(counters));
+        let mut text = format!(
+            "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n61 1 {} / /srv",
+            f.root_dev()
+        )
+        .into_bytes();
+        text.extend_from_slice(b"\xff rw,relatime shared:7 - ext4 /dev/");
+        text.extend_from_slice(format!("{DEVICE} rw\n").as_bytes());
+        f.write("proc/self/mountinfo", &text);
+        reset_probe(None, None, false);
+        let found = f.root_check(HostOverrides::default(), FAST_COMMIT_PROBES);
+        if refused {
+            let text = ext4_gap_text(found);
+            assert!(text.contains("is on ext4 with fast commits"), "{text}");
+        } else {
+            assert_eq!(found, Ok(None));
+            assert_eq!(probe_calls(), FAST_COMMIT_PROBES);
+        }
+    }
+}
+
 /// Whatever cannot be read or parsed refuses ("cannot be told"), and the
 /// override lets each through, reported.
 #[test]
@@ -1244,7 +1392,7 @@ fn fast_commit_cannot_tell_refuses() {
             let dev = f.root_dev();
             f.write(
                 "proc/self/mountinfo",
-                &format!(
+                format!(
                     "61 1 {dev} / /srv rw - ext4 /dev/{DEVICE} rw\n\
                      62 1 {dev} / /mnt rw - xfs /dev/{DEVICE} rw\n"
                 ),
@@ -1252,10 +1400,32 @@ fn fast_commit_cannot_tell_refuses() {
         }),
         ("a device line without a type", |f| {
             let dev = f.root_dev();
-            f.write("proc/self/mountinfo", &format!("61 1 {dev} / /srv rw\n"));
+            f.write("proc/self/mountinfo", format!("61 1 {dev} / /srv rw\n"));
         }),
         ("no mountinfo", |f| {
             fs::remove_file(f.path("proc/self/mountinfo")).expect("rm");
+        }),
+        // The root device's lines are parsed strictly also where they are
+        // not UTF-8 (ADR-063 D2).
+        (
+            "the root's line cut short at a non-UTF-8 mount point",
+            |f| {
+                let mut text = format!("61 1 {} / /srv", f.root_dev()).into_bytes();
+                text.extend_from_slice(b"\xff rw\n");
+                f.write("proc/self/mountinfo", &text);
+            },
+        ),
+        ("the root's line with \\400 beside 0xff", |f| {
+            let mut text = format!("61 1 {} / /srv", f.root_dev()).into_bytes();
+            text.extend_from_slice(b"\xff\\400 rw - ext4 /dev/vdz rw\n");
+            f.write("proc/self/mountinfo", &text);
+        }),
+        ("lines that disagree, one not UTF-8", |f| {
+            let dev = f.root_dev();
+            let mut text = format!("61 1 {dev} / /srv rw - ext4 /dev/{DEVICE} rw\n62 1 {dev} / /m")
+                .into_bytes();
+            text.extend_from_slice(b"\xff rw - xfs /dev/vdz rw\n");
+            f.write("proc/self/mountinfo", &text);
         }),
     ];
     for (what, setup) in cases {
@@ -1350,48 +1520,60 @@ fn mountinfo_type_of_device() {
     // Optional fields before the separator.
     assert_eq!(
         mount_type(
-            "61 1 8:1 / /srv rw,relatime shared:1 master:2 - ext4 /dev/sda1 rw\n",
+            b"61 1 8:1 / /srv rw,relatime shared:1 master:2 - ext4 /dev/sda1 rw\n",
             8,
             1
         ),
-        Ok(Some(String::from("ext4")))
+        Ok(Some(b"ext4".to_vec()))
     );
     // A mount point with an escaped blank, and a line without optional
     // fields.
     assert_eq!(
-        mount_type("61 1 8:1 / /srv\\040x rw - ext4 /dev/sda1 rw\n", 8, 1),
-        Ok(Some(String::from("ext4")))
+        mount_type(b"61 1 8:1 / /srv\\040x rw - ext4 /dev/sda1 rw\n", 8, 1),
+        Ok(Some(b"ext4".to_vec()))
     );
     // Bind mounts of the same device agree: one verdict.
     assert_eq!(
         mount_type(
-            "61 1 253:300 / /srv rw - ext4 /dev/dm-3 rw\n\
+            b"61 1 253:300 / /srv rw - ext4 /dev/dm-3 rw\n\
              70 61 253:300 /pods /var/lib/x rw shared:4 - ext4 /dev/dm-3 rw\n",
             253,
             300
         ),
-        Ok(Some(String::from("ext4")))
+        Ok(Some(b"ext4".to_vec()))
     );
     // Same minor, another major, and the other way round: not the device.
-    let text = "61 1 9:1 / /a rw - xfs /dev/md1 rw\n\
+    let text = b"61 1 9:1 / /a rw - xfs /dev/md1 rw\n\
                 62 1 8:10 / /b rw - btrfs /dev/sda10 rw\n\
                 63 1 8:1 / /c rw - ext4 /dev/sda1 rw\n";
-    assert_eq!(mount_type(text, 8, 1), Ok(Some(String::from("ext4"))));
-    assert_eq!(mount_type(text, 9, 1), Ok(Some(String::from("xfs"))));
+    assert_eq!(mount_type(text, 8, 1), Ok(Some(b"ext4".to_vec())));
+    assert_eq!(mount_type(text, 9, 1), Ok(Some(b"xfs".to_vec())));
     assert_eq!(mount_type(text, 1, 8), Ok(None));
     // No line: not a file system on a block device.
-    assert_eq!(mount_type("", 8, 1), Ok(None));
+    assert_eq!(mount_type(b"", 8, 1), Ok(None));
     // Lines that disagree, and a line without a type.
     assert!(
         mount_type(
-            "61 1 8:1 / /a rw - ext4 x rw\n62 1 8:1 / /b rw - xfs x rw\n",
+            b"61 1 8:1 / /a rw - ext4 x rw\n62 1 8:1 / /b rw - xfs x rw\n",
             8,
             1
         )
         .is_err()
     );
-    assert!(mount_type("61 1 8:1 / /a rw -\n", 8, 1).is_err());
-    assert!(mount_type("61 1 8:1 / /a rw\n", 8, 1).is_err());
+    assert!(mount_type(b"61 1 8:1 / /a rw -\n", 8, 1).is_err());
+    assert!(mount_type(b"61 1 8:1 / /a rw\n", 8, 1).is_err());
+    // The type is decoded like the other fields: a FUSE subtype is the
+    // mounter's string (ADR-063 D3). Raw bytes stay, a malformed escape is
+    // an error.
+    assert_eq!(
+        mount_type(b"61 1 0:90 / /m rw - fuse.a\\040b s rw\n", 0, 90),
+        Ok(Some(b"fuse.a b".to_vec()))
+    );
+    assert_eq!(
+        mount_type(b"61 1 0:90 / /m rw - fuse.\xff s rw\n", 0, 90),
+        Ok(Some(b"fuse.\xff".to_vec()))
+    );
+    assert!(mount_type(b"61 1 0:90 / /m rw - fuse.\\400 s rw\n", 0, 90).is_err());
 }
 
 #[test]
@@ -1464,6 +1646,17 @@ fn fast_commit_override_is_reported() {
     assert_eq!(f.root_check(over, FAST_COMMIT_PROBES), Ok(None));
 }
 
+/// The network types are the names the kernel registers: OrangeFS is
+/// `pvfs2` (`fs/orangefs/orangefs-mod.c`, `orangefs_fs_type`, `.name =
+/// "pvfs2"`, line 48 on v6.1 and on master), and no kernel registers
+/// `orangefs` (ADR-063 D4).
+#[test]
+fn network_types_are_the_kernels() {
+    assert_eq!(mirror(b"pvfs2"), Some("a network file system"));
+    assert_eq!(mirror(b"orangefs"), None);
+    assert!(!NETWORK.contains(&"orangefs"));
+}
+
 // --- Stacked roots (#190, ADR-049 D7) ------------------------------------
 
 /// The anonymous device of the fixtures' overlay or ecryptfs mount, and
@@ -1515,8 +1708,8 @@ fn fixture_fs_id(path: &Path) -> io::Result<u64> {
     }
 }
 
-fn set_fs_id(path: &str, id: Result<u64, ErrorKind>) {
-    FS_IDS.with(|s| s.borrow_mut().insert(PathBuf::from(path), id));
+fn set_fs_id(path: impl AsRef<Path>, id: Result<u64, ErrorKind>) {
+    FS_IDS.with(|s| s.borrow_mut().insert(path.as_ref().to_path_buf(), id));
 }
 
 /// The file system id of the fixtures' lower file system.
@@ -1530,15 +1723,18 @@ fn fixture_stat(path: &Path) -> io::Result<(u64, u64)> {
     }
 }
 
-fn set_stat(path: &str, dev: (u32, u32), ino: u64) {
+fn set_stat(path: impl AsRef<Path>, dev: (u32, u32), ino: u64) {
     STATS.with(|s| {
         s.borrow_mut()
-            .insert(PathBuf::from(path), Ok((makedev(dev), ino)))
+            .insert(path.as_ref().to_path_buf(), Ok((makedev(dev), ino)))
     });
 }
 
-fn fail_stat(path: &str, kind: ErrorKind) {
-    STATS.with(|s| s.borrow_mut().insert(PathBuf::from(path), Err(kind)));
+fn fail_stat(path: impl AsRef<Path>, kind: ErrorKind) {
+    STATS.with(|s| {
+        s.borrow_mut()
+            .insert(path.as_ref().to_path_buf(), Err(kind))
+    });
 }
 
 /// The mark seam: a file made in the root appears in one directory, the
@@ -1562,10 +1758,10 @@ fn fixture_mark(root: &Path, backing: &Path) -> io::Result<bool> {
     })
 }
 
-fn reset_mark(seen_in: Option<&str>, fails: Option<ErrorKind>) {
+fn reset_mark(seen_in: Option<&Path>, fails: Option<ErrorKind>) {
     MARK.with(|m| {
         *m.borrow_mut() = Mark {
-            seen_in: seen_in.map(PathBuf::from),
+            seen_in: seen_in.map(Path::to_path_buf),
             fails,
             calls: Vec::new(),
         };
@@ -1580,18 +1776,18 @@ fn probe_roots() -> Vec<PathBuf> {
     PROBE.with(|p| p.borrow().roots.clone())
 }
 
-/// A value as `seq_escape` prints it: the bytes of `set` as `\ooo`.
-fn kernel_escape(value: &[u8], set: &[u8]) -> String {
-    value
-        .iter()
-        .map(|b| {
-            if set.contains(b) {
-                format!("\\{b:03o}")
-            } else {
-                char::from(*b).to_string()
-            }
-        })
-        .collect()
+/// A value as `seq_escape` prints it: the bytes of `set` as `\ooo`, every
+/// other byte as itself.
+fn kernel_escape(value: &[u8], set: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for b in value {
+        if set.contains(b) {
+            out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        } else {
+            out.push(*b);
+        }
+    }
+    out
 }
 
 impl Fixture {
@@ -1599,16 +1795,23 @@ impl Fixture {
     /// [`STACK_DEV`]), and a line of `backing` type for [`BACK_DEV`] at
     /// `/bf-fixture/disk` (none: no line), with its sysfs link and an
     /// `fc_info` of `counters` (none: no file).
-    fn stacked(&self, stacked: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
+    fn stacked<B: AsRef<[u8]>>(
+        &self,
+        stacked: impl AsRef<[u8]>,
+        backing: Option<B>,
+        counters: Option<(u64, u64)>,
+    ) {
         let (major, minor) = BACK_DEV;
-        let mut text =
-            String::from("30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n");
+        let mut text = b"30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw,nsdelegate\n".to_vec();
         if let Some(kind) = backing {
-            text.push_str(&format!(
-                "61 1 {major}:{minor} / /bf-fixture/disk rw,relatime shared:7 - {kind} /dev/{DEVICE} rw\n"
-            ));
+            text.extend_from_slice(
+                format!("61 1 {major}:{minor} / /bf-fixture/disk rw,relatime shared:7 - ")
+                    .as_bytes(),
+            );
+            text.extend_from_slice(kind.as_ref());
+            text.extend_from_slice(format!(" /dev/{DEVICE} rw\n").as_bytes());
         }
-        text.push_str(stacked);
+        text.extend_from_slice(stacked.as_ref());
         self.write("proc/self/mountinfo", &text);
         let link = self.path(&format!("sys/dev/block/{major}:{minor}"));
         fs::create_dir_all(link.parent().expect("a parent")).expect("mkdir -p");
@@ -1617,7 +1820,7 @@ impl Fixture {
         if let Some((commits, ineligible)) = counters {
             self.write(
                 &format!("proc/fs/ext4/{DEVICE}/fc_info"),
-                &fc_info(commits, ineligible),
+                fc_info(commits, ineligible),
             );
         }
     }
@@ -1628,7 +1831,7 @@ impl Fixture {
     fn on_overlay(&self, options: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
         let (major, minor) = STACK_DEV;
         self.stacked(
-            &format!(
+            format!(
                 "70 1 {major}:{minor} / {OVL_POINT} rw,relatime shared:9 - overlay overlay {options}\n"
             ),
             backing,
@@ -1636,7 +1839,7 @@ impl Fixture {
         );
         set_stat(OVL_ROOT, STACK_DEV, 11);
         set_stat(UPPER_ROOT, BACK_DEV, 12);
-        reset_mark(Some(UPPER_ROOT), None);
+        reset_mark(Some(Path::new(UPPER_ROOT)), None);
     }
 
     /// [`ECR_ROOT`] on ecryptfs at [`ECR_POINT`] with the source `source`;
@@ -1645,7 +1848,7 @@ impl Fixture {
     fn on_ecryptfs(&self, source: &str, backing: Option<&str>, counters: Option<(u64, u64)>) {
         let (major, minor) = STACK_DEV;
         self.stacked(
-            &format!(
+            format!(
                 "72 1 {major}:{minor} / {ECR_POINT} rw,relatime shared:11 - ecryptfs {source} \
                  rw,ecryptfs_sig=0123456789abcdef,ecryptfs_cipher=aes,ecryptfs_key_bytes=16\n"
             ),
@@ -1690,18 +1893,18 @@ fn overridden_text(result: Result<Option<Overridden>, HostGap>) -> String {
 fn mountinfo_lines_decode() {
     // Escapes in the mount root, the mount point and the source; the
     // options stay as printed; optional fields before the separator.
-    let text = "70 1 0:77 /a\\040b /mnt/x\\134y rw,relatime shared:9 master:3 - overlay \
-                over\\043lay rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w\n\
-                71 1 8:1 / /srv rw - ext4 /dev/sda1 rw";
+    let text: &[u8] = b"70 1 0:77 /a\\040b /mnt/x\\134y rw,relatime shared:9 master:3 - overlay \
+                        over\\043lay rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w\n\
+                        71 1 8:1 / /srv rw - ext4 /dev/sda1 rw";
     let lines = mount_lines(text, 0, 77).expect("decoded");
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].root, Path::new("/a b"));
     assert_eq!(lines[0].point, Path::new("/mnt/x\\y"));
-    assert_eq!(lines[0].kind, "overlay");
+    assert_eq!(lines[0].kind, b"overlay");
     assert_eq!(lines[0].source, b"over#lay");
     assert_eq!(
         lines[0].options,
-        "rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w"
+        b"rw,lowerdir=/l,upperdir=/u\\054v,workdir=/w"
     );
     // A last line without a newline.
     let lines = mount_lines(text, 8, 1).expect("decoded");
@@ -1710,39 +1913,106 @@ fn mountinfo_lines_decode() {
     assert_eq!(lines[0].source, b"/dev/sda1");
     // No line of the device.
     assert!(mount_lines(text, 8, 2).expect("decoded").is_empty());
-    // A byte above 0x7f stays a byte.
-    let lines = mount_lines("70 1 0:77 / /m\\377 rw - overlay s rw\n", 0, 77).expect("decoded");
+    // A byte above 0x7f stays a byte, escaped or raw (ADR-063): the kernel
+    // prints it raw, in every field of the asked device.
+    let lines = mount_lines(b"70 1 0:77 / /m\\377 rw - overlay s rw\n", 0, 77).expect("decoded");
     assert_eq!(lines[0].point.as_os_str().as_bytes(), b"/m\xff");
+    let lines = mount_lines(
+        b"70 1 0:77 /r\xff /m\x80 rw - fuse.s\xff src\xfe rw,user_id=1000,x=\xff\n",
+        0,
+        77,
+    )
+    .expect("decoded");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].root.as_os_str().as_bytes(), b"/r\xff");
+    assert_eq!(lines[0].point.as_os_str().as_bytes(), b"/m\x80");
+    assert_eq!(lines[0].kind, b"fuse.s\xff");
+    assert_eq!(lines[0].source, b"src\xfe");
+    assert_eq!(lines[0].options, b"rw,user_id=1000,x=\xff");
+    // Lines end at `\n` only: a `\r` before it stays a byte of the last
+    // field, and one inside a field stays where it is.
+    let lines = mount_lines(b"70 1 0:77 / /m\rn rw - tmpfs s rw\r\n", 0, 77).expect("decoded");
+    assert_eq!(lines[0].point.as_os_str().as_bytes(), b"/m\rn");
+    assert_eq!(lines[0].options, b"rw\r");
+    // Lines of other devices that are not UTF-8, cut short or hold a
+    // malformed escape are not looked at, first, inside and last, the
+    // last one without a newline; the asked device's line still is.
+    let mixed: &[u8] = b"20 1 0:20 /\xff /a\xff rw - tmpfs\xff s rw\n\
+                         21 1 0:21 / /cut\xff rw\n\
+                         70 1 0:77 / /m\xff rw - tmpfs s rw\n\
+                         22 1 0:22 / /bad\\400\xff rw - tmpfs s rw\n\
+                         23 1 0:23 / /z\xff rw - fuse.\xff s\xff rw";
+    let lines = mount_lines(mixed, 0, 77).expect("decoded");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].point.as_os_str().as_bytes(), b"/m\xff");
+    // The last line, not UTF-8 and without a newline, of the asked device.
+    let lines = mount_lines(mixed, 0, 23).expect("decoded");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].kind, b"fuse.\xff");
     // Every malformed escape is an error, never a panic: in the middle, at
-    // the end of a line, and at the end of the text.
+    // the end of a line, and at the end of the text, also beside a byte
+    // that is not UTF-8.
     for bad in [
-        "\\400", "\\9", "\\0", "\\04", "\\", "\\000", "\\0a1", "\\x41", "\\8000",
+        b"\\400".as_slice(),
+        b"\\9",
+        b"\\0",
+        b"\\04",
+        b"\\",
+        b"\\000",
+        b"\\0a1",
+        b"\\x41",
+        b"\\8000",
+        b"\xff\\400",
+        b"\\\xff",
+        b"\\0\xff",
     ] {
+        let fill = |before: &[u8], after: &[u8]| {
+            let mut text = before.to_vec();
+            text.extend_from_slice(bad);
+            text.extend_from_slice(after);
+            text
+        };
         for text in [
-            format!("70 1 0:77 / /m{bad} rw - overlay s rw\n"),
-            format!("70 1 0:77 / /m rw - overlay s{bad} rw\n"),
-            format!("70 1 0:77 /r{bad} /m rw - overlay s rw"),
-            format!("70 1 0:77 / /m rw - overlay s{bad}"),
+            fill(b"70 1 0:77 / /m", b" rw - overlay s rw\n"),
+            fill(b"70 1 0:77 / /m rw - overlay s", b" rw\n"),
+            fill(b"70 1 0:77 /r", b" /m rw - overlay s rw"),
+            fill(b"70 1 0:77 / /m rw - overlay s", b""),
+            fill(b"70 1 0:77 / /m rw - fuse.x", b" s rw"),
         ] {
-            assert!(mount_lines(&text, 0, 77).is_err(), "{text:?}");
+            assert!(
+                mount_lines(&text, 0, 77).is_err(),
+                "{:?}",
+                text.escape_ascii()
+            );
         }
-        assert!(unescape(&format!("a{bad}")).is_err(), "{bad:?}");
+        assert!(
+            unescape(&fill(b"a", b"")).is_err(),
+            "{:?}",
+            bad.escape_ascii()
+        );
     }
-    // Lines cut short: no type, no source, no options.
+    // Lines cut short: no type, no source, no options; also where the
+    // line is not UTF-8.
     for short in [
-        "70 1 0:77 / /m rw -\n",
-        "70 1 0:77 / /m rw\n",
-        "70 1 0:77 / /m rw - overlay\n",
-        "70 1 0:77 / /m rw - overlay overlay\n",
-        "70 1 0:77\n",
+        b"70 1 0:77 / /m rw -\n".as_slice(),
+        b"70 1 0:77 / /m rw\n",
+        b"70 1 0:77 / /m rw - overlay\n",
+        b"70 1 0:77 / /m rw - overlay overlay\n",
+        b"70 1 0:77\n",
+        b"70 1 0:77 / /m\xff rw\n",
+        b"70 1 0:77 / /m rw - fuse.\xff",
     ] {
-        assert!(mount_lines(short, 0, 77).is_err(), "{short:?}");
+        assert!(
+            mount_lines(short, 0, 77).is_err(),
+            "{:?}",
+            short.escape_ascii()
+        );
     }
     assert_eq!(
-        unescape("a\\054b\\040c\\134d\\043e"),
+        unescape(b"a\\054b\\040c\\134d\\043e"),
         Ok(b"a,b c\\d#e".to_vec())
     );
-    assert_eq!(unescape(""), Ok(Vec::new()));
+    assert_eq!(unescape(b""), Ok(Vec::new()));
 }
 
 #[test]
@@ -1751,42 +2021,55 @@ fn octal_unescape_round_trips_every_byte() {
     // in a source, and seq_path/seq_dentry in a root and a mount point.
     let sets: [&[u8]; 4] = [b",= \t\n\\", b", \t\n\\", b" \t\n\\#", b" \t\n\\"];
     for b in 1..=255u8 {
-        assert_eq!(unescape(&format!("\\{b:03o}")), Ok(vec![b]), "{b}");
-        if b.is_ascii() {
-            for set in sets {
-                let printed = kernel_escape(&[b'/', b, b'x'], set);
-                assert_eq!(
-                    unescape(&printed),
-                    Ok(vec![b'/', b, b'x']),
-                    "{b} as {printed:?}"
-                );
-            }
+        assert_eq!(
+            unescape(format!("\\{b:03o}").as_bytes()),
+            Ok(vec![b]),
+            "{b}"
+        );
+        // Every byte as the kernel prints it, raw or escaped, 0x80 to
+        // 0xff included (ADR-063).
+        for set in sets {
+            let printed = kernel_escape(&[b'/', b, b'x'], set);
+            assert_eq!(
+                unescape(&printed),
+                Ok(vec![b'/', b, b'x']),
+                "{b} as {:?}",
+                printed.escape_ascii()
+            );
         }
     }
     let all: Vec<u8> = (1..=255u8).collect();
     let printed = kernel_escape(&all, &all);
-    assert_eq!(unescape(&printed), Ok(all));
-    assert!(unescape("\\000").is_err());
+    assert_eq!(unescape(&printed), Ok(all.clone()));
+    // Raw, every byte but `\`, which the kernel always escapes.
+    let raw: Vec<u8> = all.iter().copied().filter(|b| *b != b'\\').collect();
+    assert_eq!(unescape(&raw), Ok(raw.clone()));
+    assert!(unescape(b"\\000").is_err());
 }
 
 #[test]
 fn overlay_upperdir_option() {
     assert_eq!(
-        overlay_upper("rw,lowerdir=/l,upperdir=/u,workdir=/w"),
+        overlay_upper(b"rw,lowerdir=/l,upperdir=/u,workdir=/w"),
         Ok(Some(b"/u".to_vec()))
     );
     // The value decoded: an escaped comma and blank, and `=` kept.
     assert_eq!(
-        overlay_upper("rw,upperdir=/a\\054b\\040c=d,workdir=/w"),
+        overlay_upper(b"rw,upperdir=/a\\054b\\040c=d,workdir=/w"),
         Ok(Some(b"/a,b c=d".to_vec()))
     );
     // The key compared after decoding.
     assert_eq!(
-        overlay_upper("rw,upper\\144ir=/u"),
+        overlay_upper(b"rw,upper\\144ir=/u"),
         Ok(Some(b"/u".to_vec()))
     );
+    // A value that is not UTF-8 stays bytes (ADR-063).
+    assert_eq!(
+        overlay_upper(b"rw,upperdir=/u\xff,workdir=/w\xfe"),
+        Ok(Some(b"/u\xff".to_vec()))
+    );
     // An empty value is a value (refused later: not absolute).
-    assert_eq!(overlay_upper("rw,upperdir="), Ok(Some(Vec::new())));
+    assert_eq!(overlay_upper(b"rw,upperdir="), Ok(Some(Vec::new())));
     // None, and look-alike keys, are not the option.
     for options in [
         "rw,lowerdir=/l",
@@ -1798,8 +2081,9 @@ fn overlay_upperdir_option() {
         "rw,upperdir+=/u",
         "rw,UPPERDIR=/u",
     ] {
-        assert_eq!(overlay_upper(options), Ok(None), "{options:?}");
+        assert_eq!(overlay_upper(options.as_bytes()), Ok(None), "{options:?}");
     }
+    assert_eq!(overlay_upper(b"rw,upperdir\xff=/u"), Ok(None));
     // Twice, without a value, or with a malformed escape.
     for options in [
         "rw,upperdir=/u,upperdir=/u",
@@ -1808,7 +2092,7 @@ fn overlay_upperdir_option() {
         "rw,upperdir=/u\\400",
         "rw,upperdir=/u\\",
     ] {
-        assert!(overlay_upper(options).is_err(), "{options:?}");
+        assert!(overlay_upper(options.as_bytes()).is_err(), "{options:?}");
     }
 }
 
@@ -1902,6 +2186,71 @@ fn stacked_overlay_without_fast_commit_passes() {
         );
         assert_eq!(probe_calls(), 0, "{backing:?}");
         assert_eq!(mark_calls().len(), 1, "{backing:?}");
+    }
+}
+
+/// A path from raw bytes.
+fn raw_path(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
+}
+
+/// An overlay at a mount point that is not UTF-8, with an upper directory
+/// that is not UTF-8 either, on `backing`: the root is found below the
+/// mount point and mapped into the upper directory byte for byte, and the
+/// file system there is judged (ADR-063).
+#[test]
+fn stacked_root_at_a_non_utf8_mount_point() {
+    let root = raw_path(b"/bf-fixture/s\xffrv/pods/root");
+    let upper = raw_path(b"/bf-fixture/disk/up\xffper");
+    let upper_root = raw_path(b"/bf-fixture/disk/up\xffper/pods/root");
+    let setup = |f: &Fixture, backing: &[u8], counters| {
+        let (major, minor) = STACK_DEV;
+        let mut line = format!("70 1 {major}:{minor} / ").into_bytes();
+        line.extend_from_slice(
+            b"/bf-fixture/s\xffrv rw,relatime shared:9 - overlay overlay \
+              rw,lowerdir=/bf-fixture/lower,upperdir=/bf-fixture/disk/up\xffper,\
+              workdir=/bf-fixture/disk/work\n",
+        );
+        f.stacked(&line, Some(backing), counters);
+        set_stat(root, STACK_DEV, 11);
+        set_stat(upper_root, BACK_DEV, 12);
+        reset_mark(Some(upper_root), None);
+        reset_probe(None, None, false);
+        root_file_system(
+            &f.sources(),
+            root,
+            HostOverrides::default(),
+            FAST_COMMIT_PROBES,
+        )
+    };
+    let chain = format!(
+        "the adapter root {} is on overlay, whose upper directory {}",
+        root.display(),
+        upper.display()
+    );
+    let f = Fixture::new("st-non-utf8");
+    let text = ext4_gap_text(setup(&f, b"ext4", Some((1, 0))));
+    assert!(
+        text.contains(&chain) && text.contains("is on ext4 with fast commits"),
+        "{text}"
+    );
+    let f = Fixture::new("st-non-utf8");
+    assert_eq!(setup(&f, b"ext4", Some((0, 0))), Ok(None));
+    assert_eq!(
+        mark_calls(),
+        vec![(root.to_path_buf(), upper_root.to_path_buf())]
+    );
+    assert_eq!(probe_calls(), FAST_COMMIT_PROBES);
+    for (backing, class) in [
+        (b"nfs4".as_slice(), "a network file system"),
+        (b"fuse.\xff", "a FUSE file system"),
+    ] {
+        let f = Fixture::new("st-non-utf8");
+        let text = ext4_gap_text(setup(&f, backing, None));
+        assert!(
+            text.contains("cannot be told") && text.contains(class),
+            "{backing:?}: {text}"
+        );
     }
 }
 
@@ -2180,7 +2529,10 @@ fn stacked_cannot_tell_refuses() {
             "a file made in the root to find in",
             |f| {
                 let root = overlay(f, OVL_OPTS);
-                reset_mark(Some(UPPER_ROOT), Some(ErrorKind::PermissionDenied));
+                reset_mark(
+                    Some(Path::new(UPPER_ROOT)),
+                    Some(ErrorKind::PermissionDenied),
+                );
                 root
             },
         ),
@@ -2190,7 +2542,7 @@ fn stacked_cannot_tell_refuses() {
             "a file made in the root to find in",
             |f| {
                 let root = overlay(f, OVL_OPTS);
-                reset_mark(Some(UPPER_ROOT), Some(ErrorKind::StorageFull));
+                reset_mark(Some(Path::new(UPPER_ROOT)), Some(ErrorKind::StorageFull));
                 root
             },
         ),
@@ -2213,7 +2565,7 @@ fn stacked_cannot_tell_refuses() {
                 let (major, minor) = STACK_DEV;
                 append_line(
                     f,
-                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - aufs none rw"),
+                    format!("80 1 {major}:{minor} / /bf-fixture/b rw - aufs none rw"),
                 );
                 root
             },
@@ -2227,7 +2579,7 @@ fn stacked_cannot_tell_refuses() {
                 let (major, minor) = STACK_DEV;
                 append_line(
                     f,
-                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - overlay other {OVL_OPTS}"),
+                    format!("80 1 {major}:{minor} / /bf-fixture/b rw - overlay other {OVL_OPTS}"),
                 );
                 root
             },
@@ -2241,7 +2593,7 @@ fn stacked_cannot_tell_refuses() {
                 let (major, minor) = STACK_DEV;
                 append_line(
                     f,
-                    &format!(
+                    format!(
                         "80 1 {major}:{minor} / /bf-fixture/b rw - overlay overlay \
                      rw,upperdir=/bf-fixture/disk/old"
                     ),
@@ -2268,7 +2620,7 @@ fn stacked_cannot_tell_refuses() {
                 let (major, minor) = STACK_DEV;
                 append_line(
                     f,
-                    &format!(
+                    format!(
                         "80 70 {major}:{minor} /sub {OVL_POINT} rw - overlay overlay {OVL_OPTS}"
                     ),
                 );
@@ -2309,7 +2661,7 @@ fn stacked_cannot_tell_refuses() {
             |f| {
                 let (major, minor) = STACK_DEV;
                 f.stacked(
-                    &format!("70 1 {major}:{minor} / {OVL_POINT} rw - aufs none rw,br:/a=rw\n"),
+                    format!("70 1 {major}:{minor} / {OVL_POINT} rw - aufs none rw,br:/a=rw\n"),
                     Some("ext4"),
                     Some((0, 0)),
                 );
@@ -2324,7 +2676,7 @@ fn stacked_cannot_tell_refuses() {
             |f| {
                 let (major, minor) = STACK_DEV;
                 f.stacked(
-                    &format!("70 1 {major}:{minor} / {OVL_POINT} rw - shiftfs /a rw\n"),
+                    format!("70 1 {major}:{minor} / {OVL_POINT} rw - shiftfs /a rw\n"),
                     Some("ext4"),
                     Some((0, 0)),
                 );
@@ -2357,7 +2709,7 @@ fn stacked_cannot_tell_refuses() {
             |f| {
                 let (major, minor) = STACK_DEV;
                 f.stacked(
-                    &format!("72 1 {major}:{minor} /sub {ECR_POINT} rw - ecryptfs {LOWER} rw\n"),
+                    format!("72 1 {major}:{minor} /sub {ECR_POINT} rw - ecryptfs {LOWER} rw\n"),
                     Some("ext4"),
                     Some((0, 0)),
                 );
@@ -2406,7 +2758,7 @@ fn stacked_cannot_tell_refuses() {
                 let (major, minor) = STACK_DEV;
                 append_line(
                     f,
-                    &format!("80 1 {major}:{minor} / /bf-fixture/b rw - ecryptfs /bf-fixture/x rw"),
+                    format!("80 1 {major}:{minor} / /bf-fixture/b rw - ecryptfs /bf-fixture/x rw"),
                 );
                 ECR_ROOT
             },
@@ -2512,6 +2864,25 @@ fn stacked_cannot_tell_refuses() {
                 ECR_ROOT
             },
         ),
+        // OrangeFS registers as `pvfs2` (ADR-063 D4).
+        (
+            "an upper directory on pvfs2",
+            "pvfs2",
+            "a network file system",
+            |f| {
+                f.on_overlay(OVL_OPTS, Some("pvfs2"), None);
+                OVL_ROOT
+            },
+        ),
+        (
+            "a lower directory on pvfs2",
+            "pvfs2",
+            "a network file system",
+            |f| {
+                f.on_ecryptfs(LOWER, Some("pvfs2"), None);
+                ECR_ROOT
+            },
+        ),
         // Another file system over the source path whose root has the
         // same inode number (review run 1 of #190): ext4 roots are 2.
         (
@@ -2601,10 +2972,10 @@ fn stacked_cannot_tell_refuses() {
     }
 }
 
-fn append_line(f: &Fixture, line: &str) {
-    let mut text = fs::read_to_string(f.path("proc/self/mountinfo")).expect("read");
-    text.push_str(line);
-    text.push('\n');
+fn append_line(f: &Fixture, line: impl AsRef<[u8]>) {
+    let mut text = fs::read(f.path("proc/self/mountinfo")).expect("read");
+    text.extend_from_slice(line.as_ref());
+    text.push(b'\n');
     f.write("proc/self/mountinfo", &text);
 }
 
@@ -2626,7 +2997,7 @@ fn stacked_create_marks_without_probe() {
     assert_eq!(probe_calls(), 0);
     assert_eq!(mark_calls().len(), 2, "one mark per check");
     fs::write(f.fc_info_path(), fc_info(1, 0)).expect("move the counters");
-    reset_mark(Some(UPPER_ROOT), None);
+    reset_mark(Some(Path::new(UPPER_ROOT)), None);
     ext4_gap_text(f.stack_check(OVL_ROOT, HostOverrides::default(), 0));
     assert_eq!(probe_calls(), 0);
     assert_eq!(mark_calls().len(), 1);
