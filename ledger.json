@@ -2666,16 +2666,16 @@
    "title": "boneli-sys: bound the probe output reads in run_in and run_probe_host so a silent hang fails by assertion",
    "epic": null,
    "order": 104,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e53b43c9",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 241,
    "note": "",
-   "updated_at": "2026-12-08T01:48:03+00:00",
+   "updated_at": "2026-12-08T04:07:56+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2687,14 +2687,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T21:03:22+00:00",
-   "issue": 49,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "8e6785b9",
-   "note": null
-  },
   {
    "at": "2026-12-07T21:32:36+00:00",
    "issue": 49,
@@ -3086,6 +3078,14 @@
    "to": "pr-review",
    "by": "74a5725d",
    "note": null
+  },
+  {
+   "at": "2026-12-08T04:07:56+00:00",
+   "issue": 234,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e53b43c9",
+   "note": null
   }
  ],
  "open": [
@@ -3120,7 +3120,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T03:47:50+00:00",
+ "updated_at": "2026-12-08T04:07:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
