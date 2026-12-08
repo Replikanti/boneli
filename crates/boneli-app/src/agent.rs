@@ -10,7 +10,7 @@
 //! model transcript (ADR-069, D3): [`Transcript::Stored`] with the
 //! reference the adapter got from the `Evidence` port the root shares with
 //! `DebugTicket`, [`Transcript::NotProduced`] from an adapter that keeps
-//! none, [`Transcript::NotStored`] when the model ran and nothing was
+//! none, [`Transcript::NotStored`] when the model may have run and nothing was
 //! stored, and on a failure [`Transcript::NotRun`] when the model never
 //! started. The contract clause `transcript-stored` checks it.
 
