@@ -429,6 +429,7 @@ mod tests {
 
     /// `/bin/sh -c script` as a [`Child`] and the read ends of its output.
     fn sh(script: &str) -> (Child, OwnedFd, OwnedFd) {
+        crate::test_guard::assert_children_shared();
         let (out_r, out_w) = std::io::pipe().expect("pipe");
         let (err_r, err_w) = std::io::pipe().expect("pipe");
         let mut command = Command::new("/bin/sh");
@@ -514,6 +515,7 @@ mod tests {
 
     #[test]
     fn poll_waits_are_rounded_up() {
+        let _kids = crate::test_guard::share_children();
         for (left, ms) in [
             (Duration::ZERO, 0),
             (Duration::from_nanos(1), 1),
@@ -531,6 +533,7 @@ mod tests {
 
     #[test]
     fn collect_returns_status_and_streams() {
+        let _kids = crate::test_guard::share_children();
         let (got, _) = run("printf out; printf err >&2; exit 3", HANG_BOUND, 1 << 20);
         assert_eq!(
             got,
@@ -552,6 +555,7 @@ mod tests {
     /// stream; a limit of 0 admits a silent program.
     #[test]
     fn collect_cap_inclusive() {
+        let _kids = crate::test_guard::share_children();
         let streams = [("", Stream::Stdout), (" >&2", Stream::Stderr)];
         for (redirect, stream) in streams {
             // The program sleeps on after its output, so it is the limit
@@ -584,6 +588,7 @@ mod tests {
     /// ended, is over the limit: its transcript is cut.
     #[test]
     fn collect_over_cap_outranks_the_end() {
+        let _kids = crate::test_guard::share_children();
         for wall in [Duration::ZERO, HANG_BOUND] {
             let (mut child, out, err) = sh("printf 123 >&2; exit 3");
             await_exit(&child);
@@ -608,6 +613,7 @@ mod tests {
     /// also where one read does not take it, and against the limit.
     #[test]
     fn collect_drains_after_the_exit() {
+        let _kids = crate::test_guard::share_children();
         for (redirect, stream) in [("", Stream::Stdout), (" >&2", Stream::Stderr)] {
             for (cap, over) in [(200_000, false), (199_999, true)] {
                 let (mut child, out, err) =
@@ -664,6 +670,7 @@ mod tests {
     /// was read, neither extends it nor grows the output.
     #[test]
     fn collect_drain_ends_under_a_refilled_pipe() {
+        let _kids = crate::test_guard::share_children();
         for (held, refill) in [(1000, 1), (1000, 1000), (1, 1)] {
             let (read, write) = leaked(held, false);
             let mut out = Reader::new(read, u64::MAX).expect("reader");
@@ -696,6 +703,7 @@ mod tests {
     /// bytes back: the reads are bounded by the pipe's slots.
     #[test]
     fn collect_drain_counts_its_reads() {
+        let _kids = crate::test_guard::share_children();
         let (read, write) = leaked(60_000, false);
         let mut out = Reader::new(read, u64::MAX).expect("reader");
         let thief = out.fd.as_ref().expect("open").try_clone().expect("dup");
@@ -722,6 +730,7 @@ mod tests {
     /// for a write end that nobody writes to.
     #[test]
     fn collect_drain_never_blocks() {
+        let _kids = crate::test_guard::share_children();
         let (read, write) = leaked(1000, false);
         let (returned, wait) = std::sync::mpsc::channel();
         let drain = std::thread::spawn(move || {
@@ -750,6 +759,7 @@ mod tests {
     /// program left are taken.
     #[test]
     fn collect_drains_every_packet() {
+        let _kids = crate::test_guard::share_children();
         let (read, _write) = leaked(16, true);
         let mut out = Reader::new(read, 16).expect("reader");
         out.drain().expect("drain");
@@ -760,6 +770,7 @@ mod tests {
     /// output.
     #[test]
     fn collect_exit_wins_over_the_deadline() {
+        let _kids = crate::test_guard::share_children();
         let (mut child, out, err) = sh("printf done; exit 7");
         await_exit(&child);
         let got = child
@@ -771,6 +782,7 @@ mod tests {
 
     #[test]
     fn collect_zero_wall_times_out() {
+        let _kids = crate::test_guard::share_children();
         let (got, turns) = run("sleep 600", Duration::ZERO, 16);
         assert_eq!(got.end, End::TimedOut);
         assert_eq!(turns, 1);
@@ -780,6 +792,7 @@ mod tests {
     /// then is returned.
     #[test]
     fn collect_times_out_with_the_output_so_far() {
+        let _kids = crate::test_guard::share_children();
         let (mut child, out, err) = sh("printf early; sleep 600");
         // Written, so that the deadline can pass at once.
         await_written(&out);
@@ -796,6 +809,7 @@ mod tests {
     /// passed by the fourth read of 65,536.
     #[test]
     fn collect_reads_a_stream_once_a_turn() {
+        let _kids = crate::test_guard::share_children();
         let (mut child, out, err) = sh("head -c 262144 /dev/zero; echo >&2; sleep 60");
         grow(&out);
         await_written(&err);
@@ -811,6 +825,7 @@ mod tests {
     /// limit back.
     #[test]
     fn collect_ends_a_flood() {
+        let _kids = crate::test_guard::share_children();
         // 256 MiB in 20 ms would be 12.8 GiB/s, more than a pipe carries in
         // reads of 64 KiB, so the deadline comes first.
         let flood = "exec head -c 1073741824 /dev/zero";
@@ -823,6 +838,7 @@ mod tests {
 
     #[test]
     fn collect_huge_wall_does_not_overflow() {
+        let _kids = crate::test_guard::share_children();
         for wall in [Duration::from_millis(u64::MAX), Duration::MAX] {
             let (got, _) = run("exit 5", wall, 16);
             assert_eq!(got.end, End::Exited(ExitStatus::Exited(5)), "{wall:?}");
@@ -839,6 +855,7 @@ mod tests {
     /// the exit ends the collection, with what was written by then.
     #[test]
     fn collect_does_not_wait_for_a_leaked_pipe() {
+        let _kids = crate::test_guard::share_children();
         // The background process runs until the fifo is opened for writing,
         // which the test does once the collection returned, or after the
         // hang bound: a collection that waits for the pipes to end fails
@@ -878,6 +895,7 @@ mod tests {
     /// one per event, not one per microsecond.
     #[test]
     fn collect_survives_an_early_eof() {
+        let _kids = crate::test_guard::share_children();
         let script = "exec >&- 2>&-; sleep 1; exit 6";
         let (got, turns) = run(script, HANG_BOUND, 16);
         assert_eq!(got.end, End::Exited(ExitStatus::Exited(6)));
@@ -891,6 +909,7 @@ mod tests {
     /// other in either order: neither blocks the program for good.
     #[test]
     fn collect_reads_both_streams() {
+        let _kids = crate::test_guard::share_children();
         let n = 1 << 20;
         for script in [
             format!("head -c {n} /dev/zero; head -c {n} /dev/zero >&2"),
@@ -908,6 +927,7 @@ mod tests {
     /// bound, and the child is kept, unreaped, for a later kill.
     #[test]
     fn collect_kill_bound_keeps_the_child() {
+        let _kids = crate::test_guard::share_children();
         for kill_bound in [Duration::ZERO, Duration::from_millis(50)] {
             let (mut child, out, err) = sh("sleep 60");
             let bounds = Bounds {
@@ -933,6 +953,7 @@ mod tests {
     /// kill does not end it either.
     #[test]
     fn collect_error_kills_the_program() {
+        let _kids = crate::test_guard::share_children();
         // Not readable: the write end of a pipe in place of a read end.
         let wrong = || {
             let (_, w) = std::io::pipe().expect("pipe");
@@ -962,6 +983,7 @@ mod tests {
 
     #[test]
     fn collect_after_wait_is_refused() {
+        let _kids = crate::test_guard::share_children();
         let (mut child, out, err) = sh("exit 0");
         child.wait().expect("wait");
         assert!(matches!(
