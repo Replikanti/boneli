@@ -12,6 +12,15 @@
 //! them (ADR-057, D1), the per-suite case counts and exclusions, the
 //! report layout of vitest's `junit` reporter (ADR-058, D6), the
 //! delegated cgroup's `memory.peak` and `df` before and after.
+//!
+//! Whole files run as `Selection::File` (ADR-065, D1): the file of each
+//! of the replica's own single tests and of a name with two spaces in a
+//! row must run every case the baseline ran of it, and each selection
+//! that must not be green must not be green as a file either; in a pod
+//! of their own, six vitest scratch files show the File shapes: four
+//! that fail in four ways, one whose test name holds a line break and
+//! one with no test. The runner paths (ADR-065, D2) come through the
+//! port, and the ones the replica names as present must be in the pod.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,15 +38,60 @@ use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
 use boneli_replica_toml::config::{Argv, Suite};
+use boneli_replica_toml::verdict::file_test;
 use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, load};
 use boneli_sandbox_linux::LinuxSandbox;
 use boneli_sandbox_linux::tree::{MAX_SEAL_NODES, SEAL_METADATA_BUDGET};
 
 use super::{
-    EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, image_store, linux_sandbox, named_binary,
-    operator, parts, psql, pull_images, run, shim_copy, single, timed,
+    EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
+    named_binary, operator, parts, psql, pull_images, run, shim_copy, single, timed,
 };
-use crate::{Scratch, parent, platform};
+use crate::{Scratch, parent, platform, workspace_plus};
+
+/// The scratch files of the File shapes (ADR-065, D1), by name within
+/// [`Checks::scratch_dir`]: a failed assertion after a passing case, a
+/// thrown `TypeError`, a syntax error and a missing import; a passing
+/// test whose name holds a line break (a template literal over two
+/// lines), and a file that registers no test.
+const VITEST_SCRATCH: [(&str, &str); 6] = [
+    (
+        "assert.test.ts",
+        "import { expect, test } from \"vitest\";\n\n\
+         test(\"passes first\", () => {\n  expect(1).toBe(1);\n});\n\n\
+         test(\"fails an assertion\", () => {\n  expect(1).toBe(2);\n});\n",
+    ),
+    (
+        "typeerror.test.ts",
+        "import { test } from \"vitest\";\n\n\
+         test(\"throws a TypeError\", () => {\n  const o = null as unknown as { x: number };\n  \
+         return o.x;\n});\n",
+    ),
+    (
+        "syntax.test.ts",
+        "import { test } from \"vitest\";\n\ntest(\"never parsed\", () => {\n",
+    ),
+    (
+        "import.test.ts",
+        "import \"./no-such-module\";\nimport { test } from \"vitest\";\n\n\
+         test(\"never runs\", () => {});\n",
+    ),
+    (
+        "linebreak.test.ts",
+        "import { expect, test } from \"vitest\";\n\n\
+         test(`spans\ntwo lines`, () => {\n  expect(1).toBe(1);\n});\n",
+    ),
+    ("none.test.ts", "// no test registered\n"),
+];
+
+/// Names and outcomes, sorted: what two reports of one file are compared
+/// by.
+fn named(cases: &[&TestCase]) -> Vec<(String, CaseOutcome)> {
+    let mut out: Vec<(String, CaseOutcome)> =
+        cases.iter().map(|c| (c.name.clone(), c.outcome)).collect();
+    out.sort();
+    out
+}
 
 /// A query a fresh copy of the template answers, what it counts, and
 /// whether an answer is the expected one.
@@ -69,6 +123,16 @@ pub(super) struct Checks {
     pub unreported: &'static [&'static str],
     /// A file name no sealed layer may hold.
     pub not_sealed: Option<&'static str>,
+    /// Whether the baseline must hold a passed case whose name has two
+    /// spaces in a row, whose file then runs whole (ADR-065, D1).
+    pub two_spaces: bool,
+    /// Runner paths (ADR-065, D2) the checkout must hold: the files the
+    /// configuration's derivation names as present.
+    pub runner_present: &'static [&'static str],
+    /// The directory, from the workspace root, the scratch files of the
+    /// File shapes go to: inside the suite's reach, outside every
+    /// directory of the checkout.
+    pub scratch_dir: &'static str,
 }
 
 /// The shipped configuration `file`, from the workspace root.
@@ -793,6 +857,23 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         panic!("prepare: {e}")
     });
     held.prepared.push(prepared.clone());
+    // The runner paths (ADR-065, D2) through the port: the declared ones
+    // and those the suite commands name.
+    let runner_paths: Vec<String> = pods
+        .runner_paths(&prepared)
+        .expect("the runner paths")
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        runner_paths,
+        loaded
+            .tests
+            .runner_paths()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect::<Vec<_>>()
+    );
     let allowed = egress.records("allowed");
     let refused = egress.records("refused");
     let down: u64 = egress
@@ -852,6 +933,26 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         version(&pods, &pod, "vitest"),
         version(&pods, &pod, "prisma"),
     );
+
+    // Which runner paths the pod's workspace holds: every one the
+    // replica names as present must be there (its derivation, ADR-065
+    // D2, against the pinned commit); the others are names that would
+    // replace or join the configuration, absent at the commit.
+    let mut args: Vec<&str> = vec![
+        "-c",
+        "for p; do [ -e \"/workspace/$p\" ] && echo \"$p\"; done; true",
+        "sh",
+    ];
+    args.extend(runner_paths.iter().map(String::as_str));
+    let held_paths = exec(&pods, &pod, "app", "/bin/sh", &args);
+    let held_paths: Vec<&str> = held_paths.lines().collect();
+    println!("replica acceptance: runner paths {runner_paths:?}, in the pod {held_paths:?}");
+    for path in checks.runner_present {
+        assert!(
+            held_paths.contains(path),
+            "runner path {path} is not in the pod: {held_paths:?}"
+        );
+    }
 
     // The setup left the tracked tree as it was: the generated client and
     // the other outputs are ignored files.
@@ -1192,7 +1293,210 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
     }
 
+    // Whole files (ADR-065, D1): the file of a name with two spaces in a
+    // row (on Cal.diy a describe title that ends in a space, not a line
+    // break; the scratch pod below measures a real one) and the file of
+    // each of the replica's own single tests. Each must run every case
+    // its suite's baseline ran of it, under the same names and with the
+    // same outcomes, and is green exactly when all of them passed.
+    let mut line_files: Vec<&str> = lines.iter().map(|c| c.file.as_str()).collect();
+    line_files.sort();
+    line_files.dedup();
+    println!(
+        "replica acceptance: files with two spaces in a row in a passed case's name: \
+         {line_files:?}"
+    );
+    assert!(
+        !checks.two_spaces || !line_files.is_empty(),
+        "no passed case's name holds two spaces in a row"
+    );
+    let all_passed = |f: &str| {
+        report
+            .runs
+            .iter()
+            .flat_map(|r| &r.cases)
+            .filter(|c| c.file == f)
+            .all(|c| c.outcome == CaseOutcome::Passed)
+    };
+    let mut files: Vec<(String, String)> = Vec::new();
+    // The first such file whose baseline cases all passed, so its run
+    // must be green; else the first.
+    if let Some(f) = line_files
+        .iter()
+        .find(|f| all_passed(f))
+        .or(line_files.first())
+    {
+        files.push(("two spaces in a name".to_owned(), (*f).to_owned()));
+    }
+    for (why, case) in &picks {
+        if checks.singles.iter().any(|(own, _)| own == why) {
+            files.push((why.clone(), case.file.clone()));
+        }
+    }
+    for (why, f) in &files {
+        let path = RelativePath::parse(f).expect("a path");
+        let suite = &file_test(&loaded.tests, &path)
+            .expect("a suite takes the file")
+            .0
+            .name;
+        let before: Vec<&TestCase> = report
+            .runs
+            .iter()
+            .filter(|r| &r.suite == suite)
+            .flat_map(|r| &r.cases)
+            .filter(|c| &c.file == f)
+            .collect();
+        let got = timed(&format!("file ({why}) {f}"), || {
+            pods.test(&pod, &run("r2"), &whole(f))
+        })
+        .unwrap_or_else(|e| panic!("file {f}: {e}"));
+        let after: Vec<&TestCase> = got.runs.iter().flat_map(|r| &r.cases).collect();
+        let [p, fl, e, sk] = got
+            .runs
+            .iter()
+            .map(|r| outcome_counts(&r.cases))
+            .fold([0; 4], |a, b| {
+                [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+            });
+        println!(
+            "replica acceptance: file ({why}) {f} in suite {suite}: green {}, {} case(s) \
+             (baseline {}): passed {p}, failed {fl}, errored {e}, skipped {sk}",
+            got.green,
+            after.len(),
+            before.len()
+        );
+        assert_eq!(named(&after), named(&before), "{}", summary(&got));
+        let every = before.iter().all(|c| c.outcome == CaseOutcome::Passed);
+        assert_eq!(got.green, every, "{}", summary(&got));
+    }
+    // What must not be green as a single test must not be green as a
+    // file either (a refusal counts).
+    for (why, f, _) in checks.not_green {
+        let got = timed(&format!("file ({why}) {f}"), || {
+            pods.test(&pod, &run("r2"), &whole(f))
+        });
+        println!(
+            "replica acceptance: file ({why}) {f}: {}",
+            match &got {
+                Ok(r) => summary(r),
+                Err(e) => e.to_string(),
+            }
+        );
+        assert!(
+            !got.as_ref().is_ok_and(|r| r.green),
+            "file ({why}) {f} was green"
+        );
+    }
+
     timed("close", || pods.close(&pod)).expect("close");
+    held.open.clear();
+
+    // The shapes a failing reproduction test can take, in a pod of their
+    // own: in the checkout's pod the baseline would run them too.
+    let scratch_files: Vec<(String, &str)> = VITEST_SCRATCH
+        .iter()
+        .map(|(name, text)| (format!("{}/{name}", checks.scratch_dir), *text))
+        .collect();
+    let scratch_workspace = workspace_plus(
+        &workspace,
+        scratch_files
+            .iter()
+            .map(|(p, text)| (p.as_str(), text.as_bytes().to_vec()))
+            .collect(),
+    );
+    let spod = timed("open (the scratch files' pod)", || {
+        pods.open(&prepared, Phase::Verify, &scratch_workspace, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open the scratch pod: {e}"));
+    held.open.push(spod.clone());
+    for (path, _) in &scratch_files {
+        let path = path.as_str();
+        let got = timed(&format!("file {path}"), || {
+            pods.test(&spod, &run("s"), &whole(path))
+        });
+        let xml = exec(
+            &pods,
+            &spod,
+            "app",
+            "/bin/sh",
+            &["-c", "head -c 6000 /tmp/junit.xml 2>&1 || true"],
+        );
+        let cases = match &got {
+            Ok(r) => r
+                .runs
+                .iter()
+                .flat_map(|r| &r.cases)
+                .map(|c| format!("\n    {:?} {:?} {:?}", c.outcome, c.file, c.name))
+                .collect::<String>(),
+            Err(_) => String::new(),
+        };
+        println!(
+            "replica acceptance: file {path}: {}{cases}\nits report:\n{xml}",
+            match &got {
+                Ok(r) => summary(r),
+                Err(e) => format!("{e:?}"),
+            }
+        );
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name == "none.test.ts" {
+            // Whatever vitest writes for a file with no test, it is no
+            // pass (measured on Cal.diy: exit 0 and an empty suite, so
+            // `Selection`).
+            assert!(!got.as_ref().is_ok_and(|r| r.green), "{path}: {got:?}");
+            continue;
+        }
+        let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
+        if name == "linebreak.test.ts" {
+            // A name with a real line break (ADR-065, D1): green by its
+            // file, one passed case, though no single test can select it.
+            let cases: Vec<&TestCase> = report.runs.iter().flat_map(|r| &r.cases).collect();
+            assert!(report.green, "{path}: {}", summary(&report));
+            assert_eq!(cases.len(), 1, "{path}: {}", summary(&report));
+            assert_eq!(cases[0].outcome, CaseOutcome::Passed);
+            let case = cases[0].name.clone();
+            let alone = timed(&format!("single (line break) {case:?}"), || {
+                pods.test(&spod, &run("s"), &single(path, &case))
+            });
+            println!(
+                "replica acceptance: single (line break) {case:?} in {path}: {}",
+                match &alone {
+                    Ok(r) => summary(r),
+                    Err(e) => format!("{e:?}"),
+                }
+            );
+            assert!(
+                !alone.as_ref().is_ok_and(|r| r.green),
+                "the line-break test {case:?} was green alone: {alone:?}"
+            );
+            continue;
+        }
+        let cases: Vec<(&str, &str, CaseOutcome)> = report
+            .runs
+            .iter()
+            .flat_map(|r| &r.cases)
+            .map(|c| (c.file.as_str(), c.name.as_str(), c.outcome))
+            .collect();
+        // Measured (ADR-065, D1), as with Node: a failure inside a case is
+        // that case failed, after the cases that passed; a file that does
+        // not load is one failed case named after the file. Every one
+        // exits 1.
+        let expected: &[(&str, &str, CaseOutcome)] = match name {
+            "assert.test.ts" => &[
+                (path, "passes first", CaseOutcome::Passed),
+                (path, "fails an assertion", CaseOutcome::Failed),
+            ],
+            "typeerror.test.ts" => &[(path, "throws a TypeError", CaseOutcome::Failed)],
+            _ => &[(path, path, CaseOutcome::Failed)],
+        };
+        assert_eq!(cases, expected, "{path}: {}", summary(&report));
+        assert!(
+            report.runs.iter().all(|r| r.status == ExitStatus::Code(1)),
+            "{path}: {}",
+            summary(&report)
+        );
+        assert!(!report.green, "{path}: {}", summary(&report));
+    }
+    timed("close (the scratch files' pod)", || pods.close(&spod)).expect("close");
     held.open.clear();
     timed("release", || pods.release(&prepared)).expect("release");
     held.prepared.clear();

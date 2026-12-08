@@ -269,6 +269,40 @@ packages' sources) are loaded by the code under test. The fixture of
 `boneli-acceptance` lists nothing: its runner is the image's `node` with
 a relative glob, and Node 22 reads no configuration file without a flag.
 
+**Documenso** (`replicas/documenso.toml`, ADR-068), read the same way
+(vitest 4.1.12, vite 7.3.7, vite-plugin-babel-macros 1.0.6,
+babel-plugin-macros 3.1.0, `@lingui/conf` 5.9.5):
+
+| Path | Why |
+| --- | --- |
+| `packages/lib/vitest.config.ts` | the configuration; the suite commands name it with `--config`, so vitest looks for no other name (`createVitest` resolves `options.config` and searches `configFiles` only without it) |
+| `lingui.config.js`, `lingui.config.cjs`, `lingui.config.ts` | the configuration's only plugin compiles Lingui's macros with Babel inside the runner's own process; the macro loads the Lingui configuration that `@lingui/conf` finds from the working directory, the workspace root, through jiti, trying `lingui.config.js`, `.cjs`, `.ts` in that order. `.ts` is there, and an added `.js` or `.cjs` would replace it |
+| `packages/lib/constants/locales.ts` | the one repository file `lingui.config.ts` imports; it imports only `zod` |
+| `.env`, `.env.local`, `.env.test`, `.env.test.local` | vite 7.3.7 reads them for vitest's mode `test` from the root (`getEnvFilesForMode`), and vitest copies their `VITE_` variables into `process.env` |
+
+No `setupFiles`, no `globalSetup`, no repository-local reporter, and the
+configuration imports no repository file. Lingui's later search places
+(`.mjs`, the `lingui` key of `package.json`, `.linguirc*`) are never
+read while `lingui.config.ts` exists, and removing it is a change of a
+listed path; `package.json` is a dependency file ADR-013 refuses anyway.
+
+**Not listed, and no fixed list can hold it:** babel-plugin-macros runs
+in the runner's process too. For every file that uses a macro it looks
+for its own configuration (`.babel-plugin-macrosrc`, `.json`, `.yaml`,
+`.yml`, `.js` and `babel-plugin-macros.config.js`, and the `babelMacros`
+key of `package.json`) in that file's directory and in every directory
+above it, and it loads every import whose source ends in `macro` or
+`.macro` (`.js`, `.ts` and the other resolved extensions) as a macro. A
+diff that adds such a file beside code a test loads runs its code where
+the report is written. 166 files of the commit use a Lingui macro, in
+`apps/remix`, `packages/lib`, `packages/ui`, `packages/email` and
+`packages/ee`, so the directories are many and grow with the code. Part
+2's runner-path rule (D5) must therefore also refuse, by name, a diff
+that adds or changes a file of those configuration names anywhere, or a
+file whose name without its extension ends in `macro`, on a replica
+whose runner compiles macros; this ADR states the requirement, and part
+2 decides its form.
+
 `runner-paths-are-declared` is the sixth new clause: the fixture's declared
 paths plus those its commands name, exactly; a list without a path fails
 the fixture, as `egress-is-declared-hosts` does. Its mutant drops the

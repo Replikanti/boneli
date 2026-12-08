@@ -164,6 +164,31 @@ environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/lo
 junit = "/tmp/junit.xml"
 report_bytes = 2097152
 failure_exit = 1
+# The paths the runner loads besides the tests (ADR-065, D2), read from
+# the repository at the pinned commit and from the sources of the
+# versions the lockfile pins (vitest 4.1.12, vite 7.3.7,
+# vite-plugin-babel-macros 1.0.6, babel-plugin-macros 3.1.0, @lingui/conf
+# 5.9.5):
+# - `packages/lib/vitest.config.ts`: the configuration, named by
+#   `--config`, so vitest looks for no other name;
+# - `lingui.config.js`, `lingui.config.cjs`, `lingui.config.ts`: the
+#   configuration's macros plugin compiles Lingui's macros in the
+#   runner's own process, and the macro loads the Lingui configuration
+#   found from the working directory, the workspace root, in that order:
+#   `.ts` is there, and an added `.js` or `.cjs` would replace it;
+# - `packages/lib/constants/locales.ts`: the one repository file
+#   `lingui.config.ts` imports (it imports only `zod` itself);
+# - `.env`, `.env.local`, `.env.test`, `.env.test.local`: vite reads
+#   them for vitest's mode `test` from the root, and vitest copies their
+#   `VITE_` variables into `process.env`.
+# No `setupFiles`, no `globalSetup`, no repository-local reporter, and the
+# configuration imports no repository file. Not listed: babel-plugin-
+# macros' own configuration, which it looks for in the directory of
+# every file that uses a macro and in each directory above it, and the
+# files a test may import as a macro, which run in the runner's process;
+# no fixed list holds them (ADR-065, D2). The runner itself,
+# `node_modules/vitest/vitest.mjs`, comes from the suite commands.
+runner_paths = ["packages/lib/vitest.config.ts", "lingui.config.js", "lingui.config.cjs", "lingui.config.ts", "packages/lib/constants/locales.ts", ".env", ".env.local", ".env.test", ".env.test.local"]
 
 # The vitest suite of `packages/lib` (its config's `include` is
 # `**/*.test.ts`), run from the workspace root so that the report's

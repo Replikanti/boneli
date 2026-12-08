@@ -1,6 +1,7 @@
 //! Cal.diy as a replica (#13, part 4; ADR-058, ADR-057): the configuration
 //! shipped in `replicas/cal-diy.toml` through the shared sequence of
-//! `driver.rs`, with Cal.diy's own checks.
+//! `driver.rs`, with Cal.diy's own checks; the file of the title with
+//! ` > ` also runs whole (ADR-065, D1).
 
 use boneli_app::TestCase;
 
@@ -30,6 +31,17 @@ pub(super) fn cal_diy() {
             not_green: &[],
             unreported: &[],
             not_sealed: None,
+            // A describe title that ends in a space at the pinned commit.
+            two_spaces: true,
+            // The present files of the derivation in `cal-diy.toml`
+            // (ADR-065, D2) and the runner the suite commands name.
+            runner_present: &[
+                "vitest.config.mts",
+                "packages/testing/src/setupVitest.ts",
+                "node_modules/vitest/vitest.mjs",
+            ],
+            // The default `include` takes every directory.
+            scratch_dir: "boneli-scratch",
         },
     );
 }
