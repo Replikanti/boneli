@@ -2684,25 +2684,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 243,
+   "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
+   "epic": null,
+   "order": 105,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T07:10:04+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    204
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T22:48:18+00:00",
-   "issue": 16,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-07T22:48:18+00:00",
-   "issue": 205,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-07T22:48:18+00:00",
    "issue": 204,
@@ -3086,6 +3096,22 @@
    "to": "implementing",
    "by": "9b29f593",
    "note": null
+  },
+  {
+   "at": "2026-12-08T07:10:04+00:00",
+   "issue": 243,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T07:10:04+00:00",
+   "issue": 243,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3115,10 +3141,11 @@
   228,
   232,
   233,
-  234
+  234,
+  243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T07:04:39+00:00",
+ "updated_at": "2026-12-08T07:10:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
