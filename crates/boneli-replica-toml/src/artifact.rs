@@ -430,9 +430,17 @@ fn check_head(head: &ResponseHead, bytes: u64) -> Result<(), String> {
 }
 
 /// Reads exactly the pinned length: that many bytes, then one more read
-/// must find the end.
+/// must find the end. The buffer is reserved once at the pin + 1, the most
+/// the read can hold, so `read_to_end` never grows it (it would reserve up
+/// to twice the pin); a reservation that fails is an error, not an abort.
 fn read_body(body: &mut dyn Read, bytes: u64) -> Result<Vec<u8>, String> {
+    let room = usize::try_from(bytes)
+        .ok()
+        .and_then(|b| b.checked_add(1))
+        .ok_or_else(|| format!("the pinned {bytes} bytes do not fit in memory"))?;
     let mut out = Vec::new();
+    out.try_reserve_exact(room)
+        .map_err(|_| format!("the pinned {bytes} bytes do not fit in memory"))?;
     body.take(bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| format!("reading the body failed: {}", boneli_http::Error::from(e)))?;
@@ -1001,6 +1009,27 @@ mod tests {
             hold: Duration::from_secs(20),
         });
         assert!(run(&fake, &assets(), short).is_err());
+    }
+
+    #[test]
+    fn fetch_times_out_between_reads() {
+        // Half the body, then nothing for 10 s, then the rest: well inside
+        // the fetch's deadline (180 s), far past `io` (100 ms). Only the
+        // outcome is asserted: a fetch that does not hold `io` per read
+        // gets the whole body and fails the test.
+        let fake = served(Reply::Then {
+            first: Box::new(Reply::raw(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nart",
+            )),
+            then: Box::new(Reply::Stall {
+                delay: Duration::from_secs(10),
+                then: Box::new(Reply::raw(b"ifact")),
+            }),
+        });
+        let per_read =
+            ArtifactTimeouts::new(Duration::from_millis(100), Duration::from_secs(60), 1 << 20)
+                .expect("timeouts");
+        assert!(run(&fake, &assets(), per_read).is_err());
     }
 
     #[test]

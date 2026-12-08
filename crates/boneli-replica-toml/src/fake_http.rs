@@ -37,6 +37,8 @@ pub(crate) enum Reply {
     Raw { bytes: Vec<u8>, hold: Duration },
     /// Nothing for `delay`, then `then`.
     Stall { delay: Duration, then: Box<Reply> },
+    /// `first`, then `then` on the same stream.
+    Then { first: Box<Reply>, then: Box<Reply> },
 }
 
 impl Reply {
@@ -276,6 +278,10 @@ fn send(stream: &mut UnixStream, reply: Reply) {
         }
         Reply::Stall { delay, then } => {
             thread::sleep(delay);
+            send(stream, *then);
+        }
+        Reply::Then { first, then } => {
+            send(stream, *first);
             send(stream, *then);
         }
     }
