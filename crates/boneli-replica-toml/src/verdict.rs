@@ -1,5 +1,5 @@
 //! Picking the suite of a single test or a file and judging a run green
-//! (ADR-058, D7; ADR-063, D1): the rules of the format that need a report
+//! (ADR-058, D7; ADR-065, D1): the rules of the format that need a report
 //! but no pod.
 //!
 //! The pod adapter (#13, part 3) runs the commands and reads the reports
@@ -47,7 +47,7 @@ pub fn single_test<'a>(
 }
 
 /// The suite that runs every case of `file` and the values its `single`
-/// command takes (ADR-063, D1): routed as [`single_test`] routes, with
+/// command takes (ADR-065, D1): routed as [`single_test`] routes, with
 /// [`MATCH_ALL`] as the name pattern. A file that starts with `-` and a
 /// file no suite takes are `Selection`, before anything runs.
 pub fn file_test<'a>(
@@ -114,6 +114,20 @@ fn of_selected_file(case: &TestCase, file: &RelativePath) -> bool {
         return !file.as_str().contains(GLOB_CHARACTERS);
     }
     case.file == file.as_str()
+}
+
+/// Whether a case is the runner's own case for the file rather than a
+/// test of it: named after the file, as the runner was given it or under
+/// [`junit::WORKSPACE_PREFIX`] (ADR-065, D1). Node 22 writes one, passed,
+/// for a file that registers no test or calls `process.exit(0)` before its
+/// tests report, and one, failed, for a file that does not load; vitest
+/// 4.1.8 writes the failed one.
+fn file_level(case: &TestCase, file: &RelativePath) -> bool {
+    case.name == file.as_str()
+        || case
+            .name
+            .strip_prefix(junit::WORKSPACE_PREFIX)
+            .is_some_and(|rest| rest == file.as_str())
 }
 
 fn is_failure(case: &TestCase) -> bool {
@@ -279,13 +293,15 @@ pub fn single(
     })
 }
 
-/// A file's report (ADR-063, D1). The report must hold at least one case,
+/// A file's report (ADR-065, D1). The report must hold at least one case,
 /// and every case must be of `file` ([`of_selected_file`], Node's no-file
 /// rule included): vitest's file filter is a substring match, so a case of
 /// another file may have run, and it makes the report `Selection` whatever
-/// its outcome, skipped included. Green only when the suite exited 0 and
-/// every case passed: a skipped case (`.skip`, `.todo`) is no pass, and a
-/// failed one is never tolerated, wherever it stands in the file.
+/// its outcome, skipped included. A case named after the file that did not
+/// fail ([`file_level`]) makes it `Selection` too: no test of the file
+/// passed. Green only when the suite exited 0 and every case passed: a
+/// skipped case (`.skip`, `.todo`) is no pass, and a failed one is never
+/// tolerated, wherever it stands in the file.
 pub fn file(
     tests: &Tests,
     file: &RelativePath,
@@ -321,6 +337,15 @@ pub fn file(
             "the report of the file {:?} holds the case {:?}, {whose}",
             file.as_str(),
             escape_for_detail(&other.name),
+        )));
+    }
+    if let Some(own) = cases.iter().find(|c| file_level(c, file) && !is_failure(c)) {
+        return Err(selection(format!(
+            "the report of the file {:?} holds a case named after the file that did not fail \
+             ({:?}): the runner's own case for a file that registered no test or ended before \
+             its tests reported, no test of it",
+            file.as_str(),
+            own.outcome
         )));
     }
     agree(tests, &output, &cases)?;

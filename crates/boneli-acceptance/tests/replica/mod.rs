@@ -13,8 +13,9 @@
 //! snapshot and the sizing), gives two runs their own database copies, runs
 //! the baseline and single tests with Node's `junit` reporter, and checks
 //! two hidden failure shapes Node can write (ADR-058, D7). It runs whole
-//! files (`Selection::File`, ADR-063 D1) and prints the reports of four
-//! scratch files that fail in four ways. It prints the
+//! files (`Selection::File`, ADR-065 D1) and prints the reports of six
+//! scratch files: four that fail in four ways, one with no test and one
+//! that exits 0 early. It prints the
 //! wall time of every step, what the egress let through and refused, and
 //! the Node version the reporter layout of `boneli_replica_toml::junit`
 //! was measured on.
@@ -187,10 +188,12 @@ fn file(file: &str) -> Selection {
     }
 }
 
-/// The scratch files of the File shapes (ADR-063, D1): a failed `assert`
+/// The scratch files of the File shapes (ADR-065, D1): a failed `assert`
 /// after a passing case, a thrown `TypeError`, a syntax error and a
-/// missing `require`, each in a file of its own.
-const NODE_SCRATCH: [(&str, &str); 4] = [
+/// missing `require`, each in a file of its own; and two that end with
+/// exit 0 and no test reported: one that registers no test and one that
+/// calls `process.exit(0)` inside its second test.
+const NODE_SCRATCH: [(&str, &str); 6] = [
     (
         "scratch/assert.test.js",
         "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
@@ -210,6 +213,14 @@ const NODE_SCRATCH: [(&str, &str); 4] = [
         "scratch/require.test.js",
         "require('./no-such-module');\nconst test = require('node:test');\n\n\
          test('never runs', () => {});\n",
+    ),
+    ("scratch/none.test.js", "// no test registered\n"),
+    (
+        "scratch/exit.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
+         test('passes first', () => {});\n\n\
+         test('exits', () => {\n  process.exit(0);\n  assert.equal(1, 2);\n});\n\n\
+         test('never reported', () => {\n  assert.equal(1, 2);\n});\n",
     ),
 ];
 
@@ -626,7 +637,7 @@ fn node_fixture_end_to_end() {
         "{absent:?}"
     );
 
-    // Whole files (ADR-063, D1): every case of the file runs under the
+    // Whole files (ADR-065, D1): every case of the file runs under the
     // match-all name pattern, the nested and the skipped one included.
     let db = timed("file test/db.test.js", || {
         pods.test(&pod, &run("r2"), &file("test/db.test.js"))
@@ -702,6 +713,16 @@ fn node_fixture_end_to_end() {
                 Err(e) => format!("{e:?}"),
             }
         );
+        // Exit 0 with one passed case named after the file, the runner's
+        // own case: no test of it, so `Selection` (ADR-065, D1).
+        if matches!(path, "scratch/none.test.js" | "scratch/exit.test.js") {
+            assert!(
+                matches!(&got, Err(ReplicaError::Selection { detail })
+                    if detail.contains("named after the file")),
+                "{path}: {got:?}"
+            );
+            continue;
+        }
         let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
         let cases: Vec<(&str, CaseOutcome)> = report
             .runs
@@ -709,7 +730,7 @@ fn node_fixture_end_to_end() {
             .flat_map(|r| &r.cases)
             .map(|c| (c.name.as_str(), c.outcome))
             .collect();
-        // Measured (ADR-063, D1): a failure inside a case is that case
+        // Measured (ADR-065, D1): a failure inside a case is that case
         // failed, after the cases that passed; a file that does not load
         // is one failed case named after the file. Every one exits 1.
         let expected: &[(&str, CaseOutcome)] = match path {

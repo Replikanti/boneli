@@ -29,7 +29,7 @@ pub struct ReplicaScript {
     /// The suites whose command writes no report: a baseline over one of
     /// them, and a single test or a file one of them runs, is `NoReport`.
     pub no_report: Vec<String>,
-    /// What `runner_paths` gives for a layer prepared from it (ADR-063,
+    /// What `runner_paths` gives for a layer prepared from it (ADR-065,
     /// D2).
     pub runner_paths: Vec<RelativePath>,
 }
@@ -76,7 +76,7 @@ impl State {
 /// exits with [`MEMORY_FAILURE_EXIT`] when a case failed or errored and 0
 /// otherwise, and is green when it has cases and every one passed: a
 /// skipped case exits 0 and is no pass. A file is served the same way from
-/// every case of that file in the first suite that has one (ADR-063, D1).
+/// every case of that file in the first suite that has one (ADR-065, D1).
 /// No failure is ever tolerated (ADR-058, D7).
 #[derive(Debug, Default)]
 pub struct MemoryReplica {
@@ -328,6 +328,19 @@ impl Replica for MemoryReplica {
                         detail: format!("no case in {:?}", file.as_str()),
                     });
                 };
+                // The runner's own case for the file is no test (ADR-065,
+                // D1).
+                if cases.iter().any(|c| {
+                    c.name == file.as_str()
+                        && !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+                }) {
+                    return Err(ReplicaError::Selection {
+                        detail: format!(
+                            "{:?} holds a case named after the file that did not fail",
+                            file.as_str()
+                        ),
+                    });
+                }
                 self.data_for(&mut state, pod, run)?;
                 if script.no_report.contains(&suite) {
                     return Err(no_report(&suite));

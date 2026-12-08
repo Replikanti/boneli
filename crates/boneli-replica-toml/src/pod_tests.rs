@@ -148,7 +148,7 @@ fn suite(name: &str, suffix: &str, baseline: &str, single: &str, min: u64, repor
 
 /// The suites of the green fixture: `unit` at its minimum of 2 and
 /// `integration` at 1. The unit baseline names a workspace file, which
-/// is a runner path (ADR-063, D2).
+/// is a runner path (ADR-065, D2).
 fn green_suites() -> String {
     suite(
         "unit",
@@ -373,7 +373,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         failing: with_suites(
             &(unit(
                 r#", "--exit=1", "--pass=2", "--fail=1""#,
-                r#", "--exit=1", "--outcome=fail", "--cases=pf""#,
+                r#", "--exit=1", "--outcome=fail", "--cases=pf", "--named-for=n.test.js", "--near-for=c.test.js""#,
                 2,
             ) + &integration(r#", "--pass=1""#, "", 1, true)),
         ),
@@ -392,6 +392,8 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         failing_file: file("a.test.js"),
         skipped_file: file("b.int.js"),
         empty_file: file("a.test.js"),
+        foreign_file: file("c.test.js"),
+        file_named: file("n.test.js"),
         runner_paths: vec![path("setup/fake.js"), path("fake.config.js")],
     }
 }
@@ -401,6 +403,26 @@ fn replicas() -> contract::replica::Replicas<Pods> {
 #[test]
 fn pod_adapter_passes_the_contract() {
     assert_eq!(contract::replica::run(replicas, &Probe), Ok(()));
+}
+
+/// The fixture's foreign and file-named selections fail for the reason
+/// their clauses name, not for want of a case: the first holds a case of
+/// `c.test.jsx`, the second only the runner's case named after the file.
+#[test]
+fn file_contract_fixtures_are_not_vacuous() {
+    let r = replicas();
+    let rig = Rig::new();
+    let pod = rig.open(&r.failing).expect("open");
+    for (selection, why) in [
+        (&r.foreign_file, "another file"),
+        (&r.file_named, "named after the file"),
+    ] {
+        let got = rig.pods.test(&pod, &run("r1"), selection);
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains(why)),
+            "{selection:?}: {got:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------- the commands
@@ -1433,7 +1455,7 @@ fn discovery_leaves_out_what_the_workspace_carried() {
     assert_eq!(rig.sandbox.live_pods(), 0);
 }
 
-// --------------------------------------------------- File (ADR-063, D1)
+// --------------------------------------------------- File (ADR-065, D1)
 
 /// The `File` selection's command and report: the suite's single command
 /// with the file and the match-all pattern of a configuration whose
@@ -1617,6 +1639,78 @@ fn file_selection_refuses_other_files_and_globbed_file_less_cases() {
             "{f}: {got:?}"
         );
     }
+}
+
+/// A case named after the selected file that did not fail is the
+/// runner's own case, no test (ADR-065, D1): Node 22 writes it, passed,
+/// with exit 0, for a file that registers no test and for one that calls
+/// `process.exit(0)` before its tests report. Such a report is
+/// `Selection`, alone or next to passed cases, under the file's name as
+/// given or under `/workspace/`. A failed case named after the file (a
+/// file that does not load) stays a failed case.
+#[test]
+fn file_level_case_is_no_pass() {
+    use crate::verdict::{SuiteOutput, file as judge};
+    let config = crate::load(&green(), &LoadPolicy::default()).expect("load");
+    let tests = &config.tests;
+    let node = |cases: &str, exit: i32| SuiteOutput {
+        suite: String::from("unit"),
+        status: ExitStatus::Code(exit),
+        report: Some(format!("<testsuites>{cases}</testsuites>").into_bytes()),
+        refusals: boneli_app::Refusals::none(),
+    };
+    // Node 22's report of `process.exit(0)` inside the second of three
+    // tests, as written (the first passed case is not reported).
+    let exit0 = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>\n\t\
+                 <testcase name=\"t/exit.test.js\" time=\"0.325813\" classname=\"test\"/>\n\t\
+                 <!-- tests 1 -->\n\t<!-- pass 1 -->\n\t<!-- fail 0 -->\n</testsuites>\n";
+    let got = judge(
+        tests,
+        &path("t/exit.test.js"),
+        SuiteOutput {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(0),
+            report: Some(exit0.as_bytes().to_vec()),
+            refusals: boneli_app::Refusals::none(),
+        },
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("named after the file")),
+        "{got:?}"
+    );
+    let own = r#"<testcase name="t/a.test.js" time="0.1" classname="test"/>"#;
+    let at = r#"<testcase name="/workspace/t/a.test.js" time="0.1" classname="test"/>"#;
+    let test = r#"<testcase name="x" time="0.1" classname="test"/>"#;
+    let skipped = r#"<testcase name="t/a.test.js" time="0" classname="test"><skipped/></testcase>"#;
+    for cases in [
+        own.to_owned(),
+        at.to_owned(),
+        format!("{test}{own}"),
+        format!("{own}{test}"),
+        skipped.to_owned(),
+    ] {
+        let got = judge(tests, &path("t/a.test.js"), node(&cases, 0));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { .. })),
+            "{cases}: {got:?}"
+        );
+    }
+    // Another file's name is a test name like any other.
+    let near = r#"<testcase name="t/a.test.jsx" time="0.1" classname="test"/>"#;
+    let got = judge(tests, &path("t/a.test.js"), node(near, 0)).expect("judged");
+    assert!(got.green, "{got:?}");
+    // A file that does not load: one failed case named after it, judged.
+    let failed = r#"<testcase name="t/a.test.js" time="1" classname="test"><failure message="test failed"/></testcase>"#;
+    let got = judge(tests, &path("t/a.test.js"), node(failed, 1)).expect("judged");
+    assert!(!got.green, "{got:?}");
+    assert_eq!(got.count(CaseOutcome::Failed), 1, "{got:?}");
+    // Through the pod: the fake runner's `n` case.
+    let (rig, pod) = file_rig(r#", "--cases=pn""#);
+    let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Selection { .. })),
+        "{got:?}"
+    );
 }
 
 /// A file no suite takes, or one that starts with `-`, is `Selection`

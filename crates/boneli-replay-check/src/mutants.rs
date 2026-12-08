@@ -3281,6 +3281,12 @@ enum ReplicaBug {
     SkippedFilePasses,
     /// A file whose report holds no case is green.
     EmptyFileIsGreen,
+    /// A file keeps every case whose file holds the selected path, as a
+    /// runner's substring file filter runs them.
+    FileBySubstring,
+    /// A file counts the runner's own passed case named after it as a
+    /// test.
+    FileNamedPassIsGreen,
     /// `open` turns a `Prepare` pod into an `Agent` pod.
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
@@ -3382,6 +3388,17 @@ impl Replica for ReplicaMutant {
         run: &RunId,
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError> {
+        if let Selection::File { file } = selection {
+            match self.bug {
+                ReplicaBug::FileBySubstring => {
+                    return self.file_by(pod, run, |c| c.file.contains(file.as_str()));
+                }
+                ReplicaBug::FileNamedPassIsGreen => {
+                    return self.file_by(pod, run, |c| c.file == file.as_str());
+                }
+                _ => {}
+            }
+        }
         let got = self.inner.test(pod, run, selection);
         match (self.bug, got) {
             (ReplicaBug::EmptyIsGreen, Err(ReplicaError::Selection { .. })) => Ok(TestReport {
@@ -3526,6 +3543,41 @@ impl Replica for ReplicaMutant {
     }
 }
 
+impl ReplicaMutant {
+    /// A file judged on the baseline's cases that `keep` takes, every one
+    /// passed for green, with no other rule.
+    fn file_by(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        keep: impl Fn(&TestCase) -> bool,
+    ) -> Result<TestReport, ReplicaError> {
+        let baseline = self.inner.test(pod, run, &Selection::Baseline)?;
+        let Some(first) = baseline.runs.iter().find(|r| r.cases.iter().any(&keep)) else {
+            return Err(ReplicaError::Selection {
+                detail: String::from("no case of the file"),
+            });
+        };
+        let cases: Vec<TestCase> = baseline
+            .runs
+            .iter()
+            .flat_map(|r| r.cases.iter())
+            .filter(|c| keep(c))
+            .cloned()
+            .collect();
+        let green = cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
+        Ok(TestReport {
+            runs: vec![SuiteRun {
+                suite: first.suite.clone(),
+                status: ExitStatus::Code(0),
+                cases,
+                refusals: first.refusals.clone(),
+            }],
+            green,
+        })
+    }
+}
+
 /// The pods the adapter and the mutant itself created.
 struct ReplicaPods;
 
@@ -3625,6 +3677,18 @@ fn replica_failing_script() -> ReplicaScript {
         "flaky",
         CaseOutcome::Failed,
     ));
+    // A file whose path holds `src/flaky.test.ts`, and Node's own case
+    // for a file that registers no test (ADR-065, D1).
+    s.suites[0].cases.push(replica_case(
+        "src/flaky.test.tsx",
+        "near",
+        CaseOutcome::Passed,
+    ));
+    s.suites[0].cases.push(replica_case(
+        "src/none.test.ts",
+        "src/none.test.ts",
+        CaseOutcome::Passed,
+    ));
     s
 }
 
@@ -3720,6 +3784,12 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         },
         empty_file: Selection::File {
             file: path("src/c.test.ts"),
+        },
+        foreign_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        file_named: Selection::File {
+            file: path("src/none.test.ts"),
         },
         runner_paths: replica_runner_paths(),
     }
@@ -4214,6 +4284,14 @@ pub fn mutants() -> Vec<Mutant> {
         replica("failed-file-is-never-green", ReplicaBug::FileFirstCaseOnly),
         replica("skipped-file-is-never-green", ReplicaBug::SkippedFilePasses),
         replica("empty-file-is-never-green", ReplicaBug::EmptyFileIsGreen),
+        replica(
+            "file-report-holds-only-its-file",
+            ReplicaBug::FileBySubstring,
+        ),
+        replica(
+            "file-named-case-is-no-pass",
+            ReplicaBug::FileNamedPassIsGreen,
+        ),
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),

@@ -380,7 +380,7 @@ fn workspace_of(files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
     WorkspaceBytes::new(workspace.encode())
 }
 
-/// `base` with these files added (#17, ADR-063): the scratch test files
+/// `base` with these files added (#17, ADR-065): the scratch test files
 /// the replica tests measure report shapes on.
 fn workspace_plus(base: &WorkspaceBytes, files: Vec<(&str, Vec<u8>)>) -> WorkspaceBytes {
     let base = Workspace::<TreeRule>::decode(base.as_bytes(), DEFAULT_MAX_NODES)

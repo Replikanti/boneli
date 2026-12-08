@@ -323,7 +323,7 @@ pub struct Tests {
 
 impl Tests {
     /// The workspace paths the test runner loads besides the tests
-    /// (ADR-063, D2): [`Tests::listed_runner_paths`], then, suite by suite,
+    /// (ADR-065, D2): [`Tests::listed_runner_paths`], then, suite by suite,
     /// the program and every whole literal argument of `baseline` and then
     /// of `single` that lies under `/workspace/`, the prefix removed, when
     /// the rest is a canonical relative path; each path once, at its first
@@ -1239,7 +1239,7 @@ fn tests(value: &Value) -> Res<Tests> {
 
 /// `tests.runner_paths`: required, possibly empty, every entry a
 /// canonical relative path by the `RelativePath` rule and listed once. No
-/// count bound of its own: the configuration's size bounds it (ADR-063,
+/// count bound of its own: the configuration's size bounds it (ADR-065,
 /// D2).
 fn runner_paths(k: &Keys<'_>) -> Res<Vec<RelativePath>> {
     let key = k.path("runner_paths");

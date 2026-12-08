@@ -1,4 +1,4 @@
-# ADR-063: Gates on the replica: one test file run whole, and the runner's paths
+# ADR-065: Gates on the replica: one test file run whole, and the runner's paths
 
 - Status: proposed
 - Date: 2026-12-08
@@ -82,6 +82,15 @@ checked against both diffs (decision 4).
   file means the runner ran another file (vitest's file filter is a
   substring match, ADR-058 D7), and no report of it can say what the
   selected file did alone.
+- **A case named after the file is no test.** A case whose name is the
+  selected file, as given or under `/workspace/`, is the runner's own
+  case for the file: Node 22 writes it failed for a file that does not
+  load, and passed, with exit 0, for a file that registers no test or
+  calls `process.exit(0)` before its tests report (measured below). When
+  it did not fail, the report is `Selection`, alone or next to passed
+  cases: no test of the file passed, and a reproduction test that exits
+  early must not read as one that passed on the fix. A failed one stays
+  a failed case, for part 2's load-failure rule.
 - **Green** only on exit 0 with every case `Passed`: a skipped case
   (`.skip`, `.todo`) is no pass, and a failed or errored case anywhere in
   the file is never tolerated. `failure_exit` with no failed or errored
@@ -91,13 +100,17 @@ checked against both diffs (decision 4).
 - `verdict::file` is a function of its own, beside `verdict::single`, so
   the rules of a single test do not change.
 
-The port's contract gains three clauses, each failed by a mutant in
+The port's contract gains five clauses, each failed by a mutant in
 `boneli-replay-check`: `failed-file-is-never-green` (the fixture's
 failing case is not the first of its file, so an adapter that judges a
-file by its first case fails it), `skipped-file-is-never-green` and
-`empty-file-is-never-green` (a report with no case is `Selection`).
-`MemoryReplica` serves a file from every case of it in the first suite
-that has one.
+file by its first case fails it), `skipped-file-is-never-green`,
+`empty-file-is-never-green` (a report with no case is `Selection`),
+`file-report-holds-only-its-file` (the fixture's file is part of another
+test file's path, `src/flaky.test.ts` next to `src/flaky.test.tsx`; an
+adapter that keeps what a substring file filter ran fails it) and
+`file-named-case-is-no-pass` (a file whose only case is a passed one
+named after it is `Selection`). `MemoryReplica` serves a file from
+every case of exactly that file in the first suite that has one.
 
 **Measured report shapes** (`replica::node_fixture_end_to_end` and
 `replica::cal_diy`, real pods; the reports printed whole by the tests).
@@ -113,6 +126,8 @@ Node 22's `junit` reporter, on the fixture:
 | thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
 | syntax error | 1 | one failed case named after the file | not green |
 | missing `require` | 1 | one failed case named after the file | not green |
+| registers no test | 0 | one passed case named after the file | `Selection` |
+| `process.exit(0)` inside its second test | 0 | one passed case named after the file, the passed first test not reported | `Selection` |
 
 A failure inside a case is that case failed, after the cases that
 passed; a file that does not load is one failed case named after the
@@ -129,17 +144,24 @@ and arm64, the same on both):
 
 | File | Exit | Cases | Verdict |
 | --- | --- | --- | --- |
-| `apps/web/lib/withEmbedSsr.test.ts` (names with a line break) | 0 | 8 passed, the baseline's 8 | green |
+| `apps/web/lib/withEmbedSsr.test.ts` (names with two spaces in a row: a describe title that ends in a space) | 0 | 8 passed, the baseline's 8 | green |
 | `packages/features/calendars/lib/timezone-conversion.test.ts` (the title with ` > `) | 0 | 22 passed, the baseline's 22 | green |
 | failed assertion after a passing case | 1 | `passes first` passed, `fails an assertion` failed | not green |
 | thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
 | syntax error | 1 | one failed case named after the file (`Transform failed`) | not green |
 | missing import | 1 | one failed case named after the file (`Failed to resolve import`) | not green |
+| a test named by a template literal over two lines | 0 | 1 passed | green |
+| registers no test | VITEST_NONE_EXIT | VITEST_NONE_CASES | VITEST_NONE_VERDICT |
 
 A whole file runs exactly the cases the baseline ran of it, with the same
-names and outcomes, none skipped by the pattern, and the case whose name
-holds a line break, which `Single` cannot select (ADR-058 D10), passes
-by its file. vitest writes a load failure the way Node does: one failed
+names and outcomes, none skipped by the pattern. A test whose name holds
+a real line break passes by its file, while the same test selected alone
+by the name the report gives is not green (ADR-058 D10). The test's count
+of passed names with two spaces in a row (47 at the pinned commit) is no
+count of line breaks: it also takes describe titles that end in a space,
+which vitest's ` > ` join turns into two spaces (`withEmbedSsr.test.ts`
+holds one), while ADR-058's 28 counts unit names that hold a line
+break. vitest writes a load failure the way Node does: one failed
 case whose `classname` and `name` are both the file, with the
 transform's or resolver's error as its message. So the load-failure rule
 holds for both runners. A run of one file took 0.7 to 1.0 s in the pod.
@@ -206,10 +228,10 @@ packages' sources) are loaded by the code under test. The fixture of
 `boneli-acceptance` lists nothing: its runner is the image's `node` with
 a relative glob, and Node 22 reads no configuration file without a flag.
 
-`runner-paths-are-declared` is the fourth clause: the fixture's declared
+`runner-paths-are-declared` is the sixth new clause: the fixture's declared
 paths plus those its commands name, exactly; a list without a path fails
 the fixture, as `egress-is-declared-hosts` does. Its mutant drops the
-last path. The contract then counts 113 clauses and 141 mutant cases
+last path. The contract then counts 115 clauses and 143 mutant cases
 over all ports (109 and 137 before; `mutant_table_covers_every_clause`
 prints them).
 

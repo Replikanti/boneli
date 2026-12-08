@@ -184,7 +184,7 @@ junit = "/tmp/junit.xml"
 report_bytes = 33554432
 failure_exit = 1
 # The workspace files vitest loads besides the tests, read from
-# `vitest.config.mts` at the pinned commit (ADR-063, D2). A fix under
+# `vitest.config.mts` at the pinned commit (ADR-065, D2). A fix under
 # verification that changes, adds or removes one of them, or a path above
 # or beneath one, is refused: the code there decides what the report says.
 # - `vitest.config.ts`: absent here, but vitest 4.1.8 looks for

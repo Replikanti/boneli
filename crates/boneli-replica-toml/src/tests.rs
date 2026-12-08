@@ -1980,7 +1980,7 @@ fn config_size_and_depth_bounds() {
     );
 }
 
-// ------------------------------------------- runner paths (ADR-063, D2)
+// ------------------------------------------- runner paths (ADR-065, D2)
 
 fn runner_paths_of(text: &str) -> Vec<String> {
     accepted(text)

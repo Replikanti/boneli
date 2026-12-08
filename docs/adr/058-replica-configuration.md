@@ -838,7 +838,7 @@ passed count, the same on both legs (62, 114 and 4,146), rounded down:
   the file; a vitest test whose name holds a line break cannot be run as
   a single test, and a configuration whose command maps ` > ` to a space
   cannot run one whose title holds ` > ` (D6). Such tests run by file
-  (`Selection::File`, ADR-063 D1).
+  (`Selection::File`, ADR-065 D1).
 - **Negative:** the bounds marked estimated or chosen may be wrong for a
   repository nobody read yet; each refusal names the key and the bound.
 - **Negative:** no failure is tolerated, so a flaky test fails the

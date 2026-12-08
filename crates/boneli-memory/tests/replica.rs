@@ -93,6 +93,16 @@ fn failing_script() -> ReplicaScript {
     s.suites[0]
         .cases
         .push(case("src/flaky.test.ts", "flaky", CaseOutcome::Failed));
+    // A file whose path holds `src/flaky.test.ts` (ADR-065, D1).
+    s.suites[0]
+        .cases
+        .push(case("src/flaky.test.tsx", "near", CaseOutcome::Passed));
+    // Node's own case for a file that registers no test.
+    s.suites[0].cases.push(case(
+        "src/none.test.ts",
+        "src/none.test.ts",
+        CaseOutcome::Passed,
+    ));
     s
 }
 
@@ -184,6 +194,12 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         },
         empty_file: Selection::File {
             file: path("src/c.test.ts"),
+        },
+        foreign_file: Selection::File {
+            file: path("src/flaky.test.ts"),
+        },
+        file_named: Selection::File {
+            file: path("src/none.test.ts"),
         },
         runner_paths: runner_paths(),
     }
@@ -339,7 +355,7 @@ fn new_clause_fixtures_are_not_vacuous() {
 }
 
 /// Fixtures that would make the four clauses of `File` and runner paths
-/// vacuous (ADR-063): a failing file whose failure is its first case, a
+/// vacuous (ADR-065): a failing file whose failure is its first case, a
 /// file with no skip, selections of another kind, no runner path.
 #[test]
 fn file_and_runner_path_fixtures_are_not_vacuous() {
@@ -398,6 +414,12 @@ fn file_and_runner_path_fixtures_are_not_vacuous() {
             };
         }),
         ("runner-paths-are-declared", |r| r.runner_paths.clear()),
+        ("file-report-holds-only-its-file", |r| {
+            r.foreign_file = Selection::Baseline;
+        }),
+        ("file-named-case-is-no-pass", |r| {
+            r.file_named = Selection::Baseline;
+        }),
     ] {
         let fixture = || {
             let mut r = replicas();

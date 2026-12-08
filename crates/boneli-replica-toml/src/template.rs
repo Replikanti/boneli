@@ -258,7 +258,7 @@ pub fn name_pattern(name: &str) -> Result<String, String> {
 }
 
 /// The pattern a `File` selection hands to `{test_name_pattern}` (#17,
-/// ADR-063 D1): it matches every name, one with a line break included, in
+/// ADR-065 D1): it matches every name, one with a line break included, in
 /// vitest's `-t` and in Node's `--test-name-pattern`, which both read it
 /// as a JavaScript regular expression (`[\s\S]` is any character, line
 /// terminators too, where `.` is not). It holds no ` > `, so Cal.diy's

@@ -15,8 +15,11 @@
 //!   `fail` or `skip`; the name `absent` writes no case. With the pattern
 //!   [`MATCH_ALL`] (a `File` selection) it writes one case of that file per
 //!   letter of `--cases=` (`p` passed, `f` failed, `e` errored, `s`
-//!   skipped), named `case <k>`, none without it, and one passed case of
-//!   the file `--also=<f>`.
+//!   skipped), named `case <k>`, or for `n` one passed case named after
+//!   the file (Node's case for a file with no test), none without it, and
+//!   one passed case of the file `--also=<f>`. For the file
+//!   `--named-for=<f>` it writes only a passed case named after the file,
+//!   and for the file `--near-for=<f>` one passed case of `<f>x` more.
 //! - `/fake/step`: exits with `--exit=<n>` and says so on stderr.
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
@@ -249,8 +252,17 @@ impl FakeSandbox {
             let (Some(test_file), Some(pattern)) = (args.get(at + 1), args.get(at + 2)) else {
                 return result(2, Vec::new(), "--single needs a file and a pattern");
             };
-            if pattern == MATCH_ALL {
+            if pattern == MATCH_ALL && flag(args, "--named-for=") == Some(test_file.as_str()) {
+                cases.push(case(test_file, test_file, CaseOutcome::Passed));
+            } else if pattern == MATCH_ALL {
+                if flag(args, "--near-for=") == Some(test_file.as_str()) {
+                    cases.push(case(&format!("{test_file}x"), "near", CaseOutcome::Passed));
+                }
                 for (k, letter) in flag(args, "--cases=").unwrap_or("").chars().enumerate() {
+                    if letter == 'n' {
+                        cases.push(case(test_file, test_file, CaseOutcome::Passed));
+                        continue;
+                    }
                     let outcome = match letter {
                         'f' => CaseOutcome::Failed,
                         'e' => CaseOutcome::Errored,
