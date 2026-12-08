@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "4a0c274a",
    "pr": 239,
-   "note": "",
-   "updated_at": "2026-12-08T04:17:56+00:00",
+   "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate",
+   "updated_at": "2026-12-08T17:21:15+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2810,14 +2810,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T06:07:07+00:00",
-   "issue": 198,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3416f4ef",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-08T06:08:26+00:00",
    "issue": 198,
    "from": "claimed",
@@ -3208,6 +3200,14 @@
    "to": "plan-review",
    "by": "dispatch",
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-08T17:21:15+00:00",
+   "issue": 17,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "4a0c274a",
+   "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate"
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T17:20:41+00:00",
+ "updated_at": "2026-12-08T17:21:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
