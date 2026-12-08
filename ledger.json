@@ -2215,7 +2215,7 @@
    "title": "Run log names the transcript evidence reference of every agent job",
    "epic": null,
    "order": 86,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "edd48312",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2224,7 +2224,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T11:50:32+00:00",
+   "updated_at": "2026-12-08T12:06:19+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2714,14 +2714,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T00:24:19+00:00",
-   "issue": 210,
-   "from": "ready",
-   "to": "claimed",
-   "by": "2d373cf9",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-08T00:37:30+00:00",
    "issue": 210,
    "from": "claimed",
@@ -3112,6 +3104,14 @@
    "to": "claimed",
    "by": "edd48312",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T12:06:19+00:00",
+   "issue": 196,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "edd48312",
+   "note": null
   }
  ],
  "open": [
@@ -3142,7 +3142,7 @@
   243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T11:50:57+00:00",
+ "updated_at": "2026-12-08T12:06:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
