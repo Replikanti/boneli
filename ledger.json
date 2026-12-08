@@ -2716,16 +2716,16 @@
    "title": "boneli-sys: two src/ unit tests fail under --include-ignored on a loaded host",
    "epic": null,
    "order": 106,
-   "state": "pr-review",
-   "owner": "317e893e",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 255,
    "note": "PR #255 open",
-   "updated_at": "2026-12-08T19:54:45+00:00",
+   "updated_at": "2026-12-08T23:28:44+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2806,25 +2806,31 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 257,
+   "title": "boneli-sys: IoLevel::holds reads /proc/self/fd, wrong table on a thread with its own descriptor table",
+   "epic": null,
+   "order": 110,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T23:28:50+00:00",
+   "priority": "P?",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T10:25:52+00:00",
-   "issue": 196,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T10:26:00+00:00",
-   "issue": 32,
-   "from": "ready",
-   "to": "claimed",
-   "by": "711cd172",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T10:36:40+00:00",
    "issue": 224,
@@ -3208,6 +3214,22 @@
    "to": "implementing",
    "by": "ce449bf7",
    "note": null
+  },
+  {
+   "at": "2026-12-08T23:28:44+00:00",
+   "issue": 249,
+   "from": "pr-review",
+   "to": "done",
+   "by": "317e893e",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T23:28:50+00:00",
+   "issue": 257,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -3232,12 +3254,12 @@
   233,
   243,
   248,
-  249,
   250,
-  251
+  251,
+  257
  ],
  "xopen": [],
- "updated_at": "2026-12-08T23:20:22+00:00",
+ "updated_at": "2026-12-08T23:28:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
