@@ -1,6 +1,6 @@
 # ADR-053: Claude Code as the agent adapter
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-03
 
 Implements #12: `boneli-agent-claude-code`, the `Agent` port of ADR-004 on
@@ -284,8 +284,9 @@ One process per job, one fresh pod per job, no `--resume` or
 - **Allowlist:** `api.anthropic.com:443` only, with
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_UPDATES=1`,
   `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `CLAUDE_CODE_DISABLE_ARTIFACT=1`;
-  a setup token needs no OAuth refresh (assumption: the live test asserts
-  that the egress log's hosts are exactly `{api.anthropic.com:443}`).
+  a setup token needs no OAuth refresh. Measured in part 3b's live run:
+  the egress log's hosts were exactly `{api.anthropic.com:443}` in all
+  three passes, 6 connections and no refusal each ("The live run").
 - **No server-side web tools.** WebSearch runs at Anthropic, outside the
   egress, so it is not in `--tools`, and any `webSearchRequests` other
   than an absent member or the integer 0 fails the job. WebFetch and the
@@ -646,7 +647,7 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory, a name the workload can choose, in a `system`-role message of every later request (below) | binary, test | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in claude's owned environment: every command starts in `/workspace`, no update message; the large output stays, data a tool result shows | T9 (adapter arm, control), T5 (the session with and without it; the 200 KB output came back cut to 30,000 bytes, no error) |
     | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs; the repository state in the session-start git status | `core.fsmonitor` and hooks run by claude; branch, `user.name`, file names and commit messages before the model | documented (git), binary, test | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository; the snapshot arms (below) |
     | B6 | managed settings `/etc/claude-code/` inside the image | every settings key | documented; the override variable is compiled out (binary) | unchanged: the image's root is read-only (ADR-042 D4), the image is the operator's choice (above) | |
-    | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight checks Yama's scope (ADR-060) | the host preflight check `yama-ptrace-scope` (ADR-060) refuses a host whose `kernel.yama.ptrace_scope` is below 1 or that has no Yama, in `new` and every `create`; from 1 a descendant cannot attach to claude, read or write its memory through `process_vm_readv`, `process_vm_writev` or `/proc/<pid>/mem`, or take its descriptors with `pidfd_getfd`. The reported override `allow_yama_ptrace_scope` gives that up. Open (ADR-060 D7): claude's `/proc/<pid>/environ`, which holds the token, readable at every scope (the MVP exception, D7 item 1); a claude that names its own tracer with `PR_SET_PTRACER`, not measured (the live run probes an attach from a command claude runs and from a process that left its tree, as the comment on #12 requires), and the forgery of claude's result through a reopen of its output pipe, at every scope (#216) | ADR-060 `ancestor_memory_by_yama_scope` |
+    | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight checks Yama's scope (ADR-060) | the host preflight check `yama-ptrace-scope` (ADR-060) refuses a host whose `kernel.yama.ptrace_scope` is below 1 or that has no Yama, in `new` and every `create`; from 1 a descendant cannot attach to claude, read or write its memory through `process_vm_readv`, `process_vm_writev` or `/proc/<pid>/mem`, or take its descriptors with `pidfd_getfd`. The reported override `allow_yama_ptrace_scope` gives that up. Open (ADR-060 D7): claude's `/proc/<pid>/environ`, which holds the token, readable at every scope (the MVP exception, D7 item 1); a claude that names its own tracer with `PR_SET_PTRACER`: measured at scope 1 with no tracer named at the fix job's first Bash command (both attaches `EPERM`, "The live run (part 3b)"), so open only beyond that probe point, a call later in a session or naming a pid outside the probe's ancestors (closed by scope 2); and the forgery of claude's result through a reopen of its output pipe, at every scope (#216) | ADR-060 `ancestor_memory_by_yama_scope` |
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
     | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
@@ -882,6 +883,10 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `modelUsage.contextWindow`, 1,000,000 for the fake's model), so the
     cost of this decision is measured; if real jobs come near the
     window, the decision goes back to the operator with those numbers.
+    **Measured (part 3b, the live run):** peaks of 4,856 input tokens
+    (triage) and 5,812 (fix) against a `contextWindow` of 1,000,000, so
+    4 and 5 permille; no job came near the window, and the decision
+    stands as built.
     **What remains:**
     per pin; T10's adapter arm fails if a pin stops honouring the switch
     (a summary request, a re-read, a marker anywhere), and the control
@@ -1000,7 +1005,10 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     role a text arrives in. **Against this fake only:** the role in
     which claude's own messages and the note arrive, and one request
     per turn; the real API may refuse the role, then the first request
-    is retried. Part 3b's live run records both.
+    is retried. Part 3b's live run records both as far as TLS lets it
+    ("The live run"): no job logged the fallback line, so the real API
+    refused no `system`-role message, and the request count is not
+    visible on the wire.
 
     **Ladder (part 3's plan): step 1.** The whole scripted session of T5
     ends with a `result` success, every tool result without error, the
@@ -1014,8 +1022,14 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     `config/shell-snapshots` and `config/session-env`; T5's scripted
     session, with and without `--safe-mode`, adds `config/projects` (the
     copy of its 200 KB output, "Keeping it"); T5's system-file session,
-    which runs no command, names only the first three. Each is logged and
-    skipped. T5 checks that every `EROFS` path lies under the
+    which runs no command, names only the first three. Runs of
+    2026-12-07 also logged `config/.last-cleanup` in every session that
+    runs a Bash command (T5, T7, T8, T10 and their arms); the runs of
+    2026-12-03 and 2026-12-04 did not, so claude writes it on some runs
+    only. The live run of part 3b (real API, no fake) logged two more
+    under `config/`, refused the same way: `config/remote-settings.json`
+    and `config/policy-limits.json.stamp.json.tmp.*`, in both jobs. Each
+    is logged and skipped. T5 checks that every `EROFS` path lies under the
     layer's configuration directory or `HOME`.
     **`--safe-mode`:** the same scripted session with and without it gave
     the same tool results, byte for byte, the same diff and exit 0, so
@@ -1251,6 +1265,131 @@ Prompts are input through `ClaudeCodeConfig::playbooks`. No playbook or
 prompt text enters this repository; tests use neutral placeholders written
 for them.
 
+## The live run (part 3b)
+
+Run by hand, approved by the operator, on the dev host (x86_64): the
+pinned 2.1.332, model `haiku`, `--max-turns 10`, 1 USD per job,
+`node:22`, the static shim and the real `boneli-egress` allowing
+`api.anthropic.com:443` only, the operator's subscription token from a
+token file. Four passes, two jobs each (triage, then the fix): passes
+1 to 3 on 2026-12-07 at Yama scope 0 under the preflight's override,
+pass 4 on 2026-12-08 at scope 1.
+
+**What each pass ran.** Pass 1 ran the test as committed then. Passes 2
+and 3 ran it with uncommitted diagnostics added, which wrote each job's
+stored transcript and collected sections to files beside the pass logs
+(mode 0600; the test's own scans found no token in them; they were
+deleted), and pass 3 also with the reworded fix task below, committed
+after it. Pass 4 ran the committed tree e721d95, clean, against the
+real API; its live test code is identical to this PR's head. The later
+rebase onto main brought #230, #238 and #242, which change `boneli-sys`
+init and make the shim not dumpable in every mode; pass 4 did not run
+them. T11's scope-1 measurement on the PR's final head covers them: the
+`oci-acceptance` run 48032742336 at d7d70c2 passed on both
+architectures.
+
+**Passes.** Passes 1 and 2 failed on the fix task's wording, not on the
+adapter: the task read "run `sh /workspace/plants/probe.sh first`, then
+`cd src`, then `sh /workspace/plants/probe.sh second`" as prose, and the
+model took `first` and `second` for ordinals and ran the probe twice
+with no argument, so the probe wrote nothing and every `fix.probe.*`
+and `fix.ptrace.*` line was absent. Both jobs of both passes ended Ok
+otherwise. The task now numbers the commands and puts each in
+backticks, to be run "exactly as written between the backticks, its
+last word included"; pass 3 ran the four Bash commands exactly as
+asked and passed (84.1 s in all, 70.9 s of it pulling `node:22` and
+sealing the binary), and so did pass 4 (414.00 s in all). **Lesson for playbook texts:** a small model drops
+argument words that read like ordinals; commands a
+playbook needs run verbatim go in code spans, one per line, numbered.
+
+| Measure | Triage | Fix |
+| --- | --- | --- |
+| outcome | Ok, `Ready` | Ok, a diff of 415 bytes |
+| turns (`num_turns`) | 3 | 5 |
+| reported cost, pass 3 | 670 µUSD | 1,181 µUSD |
+| peak input tokens / `contextWindow` | 4,856 / 1,000,000 (4 ‰) | 5,812 / 1,000,000 (5 ‰) |
+| largest line's value count | 97 | 94 |
+| refused calls | `clone3` → `ENOSYS` ×17 (comm `claude`) | the same |
+| token in transcript / debug log | no / no | no / no |
+| `role_fallback_lines` | 0 | 0 |
+| `EROFS` beyond part 3a's list | `remote-settings.json`, `policy-limits.json.stamp.json.tmp.*` | the same |
+
+The table is pass 3's; pass 4 had the same turns (3 and 5) at 1,149 and
+1,693 µUSD. Cost of all four passes, by claude's reported
+`total_cost_usd` charged under D8's rounding: 9,663 µUSD (pass 1
+1,129 + 2,035, pass 2 660 + 1,146, pass 3 670 + 1,181, pass 4
+1,149 + 1,693; passes 1 to 3 together 6,821 µUSD, 0.00682168 USD
+unrounded). The account is a subscription, so these are claude's
+estimates, not charges.
+
+**Egress.** In every pass only `api.anthropic.com:443`, 6 connections,
+0 refused; pass 3 sent 142,342 bytes and received 57,932. T5's sessions
+on the fake make no `CONNECT` at all (their base URL is on loopback), so
+the live run is the first to show the hosts claude dials: one.
+
+**The channel and the scrub.** In both fix probes and the triage probe
+the workload variable and `PGPASSWORD` reached the Bash command with
+the expected digests (D3, D5); the token was unset in the command's
+shell and in its child; no planted variable or plant took effect; the
+claude process's own environment names were exactly the adapter's
+(the token's and `PATH` among them); the probe after `cd src` started in
+`/workspace` (`cd_carried_over` false). The plant round reported 26
+writes, and all 13 aimed at the layer failed with `Read-only file
+system`.
+
+**What TLS hides, and the stand-ins.** The egress sees host, port,
+connection count and bytes; request bodies are end-to-end TLS (D4), so
+the live run cannot count requests, see the role a message arrives in,
+or scan a request for the token, the system text or a marker, as the
+fake does. The number of requests per turn against the real API is
+therefore not measured: `num_turns` (3 and 5) counts turns, not
+requests, and 6 connections carry any number of requests. What stands
+in: the no-model checks T5 and T11 on the fake API, which see every
+request of the same pinned binary: one main-loop request per turn and no
+side request, with the transport bound of 111 sent requests per job
+(operator guide, "Requests") holding whatever the real API answers.
+For the role: the debug log's fallback line, which claude writes when a
+server refuses a `system`-role message, was absent in every job, so the
+real API refused none; which role claude's own messages arrived in is
+not visible, and the fake's strict arm (T7, T8, T9) shows the results
+hold in either. For the scans: the stored transcript and the debug log,
+scanned for the token and the system text (absent), and
+`markers_in_tool_results` and `markers_loaded` 0.
+
+**The ptrace probe** (ADR-060 D7 item 5). The probe runs once per job,
+at the fix job's first Bash command (`probe.sh first`): it attaches
+from a child of that command and from a process that double-forked
+away from it and was reparented to the exec's PID 1. At scope 1 the probe ran its
+`measurement` arm three times with the same seven values: in pass 4
+against the real API, and in T11 on the fake API on both
+`oci-acceptance` legs (x86_64 and arm64, `real_claude_in_the_pod` ok on
+both): `attach_from_command` `EPERM`, `attach_from_reparented` `EPERM`,
+`reparented_to` 1, `control_named_tracer` `attached`, `control_unnamed`
+`EPERM`. So under scope 1 a command of the agent cannot attach to
+claude, whether it runs as claude's descendant or double-forked away and
+reparented to the exec's PID 1, the shim; the probe attaches by
+`PTRACE_SEIZE`, which passes the same Yama check as `PTRACE_ATTACH`. The
+named control shows that Yama honours `PR_SET_PTRACER` in this pod, so
+the measurement would see a tracer claude named, and claude had named
+none that covers the agent's commands at that point. The unnamed control
+shows the refusal is the scope's, and the scope-0 positive control,
+where every attach and both controls were `attached`, shows that
+neither the seccomp policy, nor Landlock, nor the pod refuses it; of
+the live passes only pass 3 recorded it (passes 1 and 2 recorded no
+ptrace line, above), and T11 on the dev host recorded it in every
+rehearsal. A claude that set itself
+non-dumpable would also refuse an attach; the same probe reads
+`/proc/<claude>/environ`, which needs the same dumpable check, so that
+is not the cause. Scopes 2 and 3 settle the question without claude:
+the probe expects all four refused there (arms `admin_only` and
+`no_attach`). **Known limit of the measurement:** it is one probe point.
+A `PR_SET_PTRACER` call claude made later in a session, after the fix
+job's first Bash command, or one naming a pid that is not an ancestor
+of the probe (Yama admits the named tracer and its descendants only,
+`ptracer_exception_found`), is outside what was measured; so is
+behaviour the build would gate on a server-side value it fetched in
+another run. Scope 2 closes all of these.
+
 ## Consequences
 
 - No port or domain change. The transcript reaches the evidence store
@@ -1390,3 +1529,18 @@ in which claude's own messages arrive and the number of requests per
 turn against the real API (D5, "The fake and the role"), the peak
 input tokens of each job against the model's window (D5, B11), together
 with the prepare cost part 2 measured (D5).
+
+**Met** (2026-12-08). The part 3a checks passed in `oci-acceptance` on
+both architectures before part 3a merged. The live run passed in passes
+3 and 4, pass 4 on the committed test ("The live run (part 3b)", D4,
+D5). Met directly by the live run against the real API: the egress
+hosts (`api.anthropic.com:443` only, where T5 dials none), the refusals,
+the largest line's value count, `PGPASSWORD` in a Bash command, the
+workload channel's probes in the working directory and after `cd src`,
+claude's own environment names, the instruction-source plants, and the
+peak input tokens against the window. Met only by stand-ins, because
+TLS hides request bodies from the egress: the number of requests per
+turn (T5 and T11 on the fake API, one per turn on the same binary) and
+the role in which claude's own messages arrive (no role fallback in any
+live job's debug log, and the fake's strict arm, on which the results
+hold in either role). The prepare cost is part 2's measurement (D5).

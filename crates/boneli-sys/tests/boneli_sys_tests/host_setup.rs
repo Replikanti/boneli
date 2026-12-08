@@ -175,7 +175,7 @@ impl Harness {
 
 fn golden_profile(target: &Path) -> String {
     format!(
-        "abi <abi/4.0>,\ninclude <tunables/global>\nprofile boneli-sys-tests {}/*/{{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}}/boneli_{{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,shim_tests}}-[0-9a-f]* flags=(unconfined) {{\n  userns,\n}}\n",
+        "abi <abi/4.0>,\ninclude <tunables/global>\nprofile boneli-sys-tests {}/*/{{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}}/boneli_{{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,acceptance_claude_code,shim_tests}}-[0-9a-f]* flags=(unconfined) {{\n  userns,\n}}\n",
         target.display()
     )
 }

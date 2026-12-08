@@ -20,9 +20,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use boneli_app::{
     Broker, BrokerName, CaseOutcome, Command, ExitStatus, ImageOrigin, ImageRef, ImageStore,
@@ -40,18 +39,13 @@ use boneli_sandbox_linux::{HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM
 mod cal;
 
 use super::{NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform};
-
-/// The variable that names the egress proxy's binary.
-const EGRESS_VAR: &str = "BONELI_EGRESS_BINARY";
+use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 
 /// The variable that names the static shim, as in the agent tests.
 const SHIM_VAR: &str = "BONELI_SHIM_BINARY";
 
 /// The prefix of the data adapter's databases in these pods.
 const PREFIX: &str = "replica";
-
-/// How long the egress may take to bind its socket (a hang bound).
-const EGRESS_READY: Duration = Duration::from_secs(10);
 
 type Pods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
 
@@ -124,96 +118,13 @@ fn named_binary(var: &str, build: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("{var} {}: {e}", path.display()))
 }
 
-/// The real egress proxy on a socket of its own, its log in a file.
-struct Egress {
-    child: Child,
-    socket: PathBuf,
-    log: PathBuf,
-    dir: PathBuf,
-}
-
+/// The real egress's socket as the broker `egress` of the prepare pod.
 impl Egress {
-    fn start(scratch: &Scratch, allow: &[String]) -> Egress {
-        let binary = named_binary(
-            EGRESS_VAR,
-            "the egress proxy (cargo build --release --locked -p boneli-egress)",
-        );
-        // A socket address holds 107 bytes; a deep target directory passes
-        // it, so the socket then lies in the runtime directory.
-        let mut dir = scratch.path("egress");
-        if dir.as_os_str().len() > 90 {
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            dir = base.join(format!("bacc-replica-{}", std::process::id()));
-        }
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).expect("the egress directory");
-        let socket = dir.join("egress.sock");
-        let log = scratch.path("egress.log");
-        let mut command = std::process::Command::new(&binary);
-        command.arg("--socket").arg(&socket);
-        for entry in allow {
-            command.arg("--allow").arg(entry);
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(&log).expect("the egress log"))
-            .stderr(fs::File::create(scratch.path("egress.err")).expect("the egress stderr"))
-            .spawn()
-            .unwrap_or_else(|e| panic!("start {}: {e}", binary.display()));
-        let mut egress = Egress {
-            child,
-            socket,
-            log,
-            dir,
-        };
-        let started = Instant::now();
-        while !egress.socket.exists() {
-            if let Ok(Some(status)) = egress.child.try_wait() {
-                panic!(
-                    "the egress exited with {status}: {}",
-                    fs::read_to_string(scratch.path("egress.err")).unwrap_or_default()
-                );
-            }
-            assert!(
-                started.elapsed() < EGRESS_READY,
-                "the egress did not bind within {EGRESS_READY:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        egress
-    }
-
     fn broker(&self) -> Broker {
         Broker {
             name: BrokerName::parse(EGRESS_BROKER).expect("the broker name"),
-            socket: self.socket.to_str().expect("a UTF-8 path").to_owned(),
+            socket: self.socket_str().to_owned(),
         }
-    }
-
-    /// The records of one kind in the connection log, as their fields.
-    fn records(&self, kind: &str) -> Vec<String> {
-        fs::read_to_string(&self.log)
-            .expect("the egress log")
-            .lines()
-            .filter_map(|l| l.strip_prefix(kind)?.strip_prefix(' ').map(str::to_owned))
-            .collect()
-    }
-
-    fn field<'a>(record: &'a str, key: &str) -> &'a str {
-        record
-            .split(' ')
-            .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
-            .unwrap_or("")
-    }
-}
-
-impl Drop for Egress {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -495,7 +406,12 @@ fn node_fixture_end_to_end() {
 
     let config = operator(&fixture_config());
     let allow = pods.egress(&config).expect("the egress allowlist");
-    let egress = Egress::start(&scratch, &allow);
+    let egress = Egress::start(
+        &named_binary(EGRESS_VAR, EGRESS_BUILD),
+        &scratch,
+        "replica",
+        &allow,
+    );
     let workspace = fixture_workspace();
 
     // Prepare: pulls (cached now), `npm ci` through the shim and the

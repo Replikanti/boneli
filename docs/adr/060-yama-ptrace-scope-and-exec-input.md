@@ -381,14 +381,24 @@ Measured at scope 1 in the guest with no capabilities, unless marked:
    claude fails the job or reaches its wall limit.
 4. **Reads that give layout or identity, with no write:** `maps`, the
    `cwd` and `root` links, `kcmp`, `pidfd_open`.
-5. **`PR_SET_PTRACER`, not measured.** A process that names its own tracer
-   with `prctl(PR_SET_PTRACER)` is open to that tracer at scope 1 (Yama's
-   documentation); whether the pinned claude build does so is unknown.
-   Scope 2 would close it. Part 3 of #12 gets a probe in its live run with
-   the real pinned binary on a leg at scope 1: an attach to claude's pid
-   from a command it runs, and from a process that double-forked away from
-   its tree, must both fail with EPERM (operator decision 2:
+5. **`PR_SET_PTRACER`, measured at one probe point: claude had named no
+   tracer for the agent's command.** A process that names its own tracer with
+   `prctl(PR_SET_PTRACER)` is open to that tracer at scope 1 (Yama's
+   documentation); scope 2 would close it. Part 3 of #12 asked for a
+   probe in its live run with the real pinned binary on a leg at scope 1:
+   an attach to claude's pid from a command it runs, and from a process
+   that double-forked away from its tree, must both fail with EPERM
+   (operator decision 2:
    https://github.com/Replikanti/boneli/issues/12#issuecomment-7396481257).
+   Measured on the pinned 2.1.332 at scope 1, in the live run against the
+   real API and in T11 on both `oci-acceptance` legs, at the fix job's
+   first Bash command, from that command and from a process reparented
+   to the exec's PID 1: both attaches `EPERM`, a control that named its
+   tracer attached and one that did not refused; ADR-053, "The live run
+   (part 3b)", has the probe and the reasoning. Known limit of the
+   measurement: one probe point. A `PR_SET_PTRACER` call claude makes
+   later in a session, or one naming a pid that is not an ancestor of the
+   probe, is outside it; scope 2 closes both.
 6. **Its own descendants,** by design: a debugger in the workload.
 7. **A file bound over the sysctl path** by the host's administrator is not
    detected; a bind of `/dev/null` there, as container runtimes mask
