@@ -1823,7 +1823,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `signals_reach_the_program_as_on_a_host` and `wall_limit_ends_the_tree`
   also run with the flag. `oci-acceptance` runs on PRs that touch
   `crates/boneli-shim/**`.
-- The second replica (#204, ADR-068 proposed): `replicas/documenso.toml`,
+- The second replica (#204, ADR-068): `replicas/documenso.toml`,
   written by hand for Documenso at a pinned commit; no file of Documenso
   is shipped. Prepare installs the `packageManager`'s npm 11.19.1 and runs
   `npm ci` with install scripts off through `boneli-egress`

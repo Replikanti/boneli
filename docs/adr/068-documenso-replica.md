@@ -1,6 +1,6 @@
 # ADR-068: Documenso as the second replica, without the skia-canvas binary
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 #204. Documenso becomes the second shipped replica,
@@ -171,30 +171,76 @@ Labels as in ADR-058 D8: **measured** is from the runs of D5,
 **derived** follows from a rule or another number, **chosen** is a
 judgement with its reason. The format's own bounds (ADR-058 D8) are not
 touched: every value below is far inside them (the configuration is
-9,153 B of 262,144; 6 prepare steps, 2 setup steps and 1 data step of 32
+9,237 B of 262,144; 6 prepare steps, 2 setup steps and 1 data step of 32
 each; 1 suite with 4 exclusion arguments).
 
 | Value | Setting | Label | Derivation, and what breaks at another value |
 | --- | --- | --- | --- |
-| Prepare `memory_bytes` | 6 GiB | derived | The larger of 1.4 × the prepare pod's measured `memory.peak` (3.99 GB, so 5.59 GB; 1.4 as Cal.diy's margin for an install whose size varies with the registry's tarballs) and the sum the format requires the pod's memory to hold (workspace + `/tmp` + shm = 5.06 GiB), rounded up to a whole GiB. Lower than the sum is refused by the loader; much lower than the peak is an OOM kill of `npm ci`. |
-| Prepare `workspace_bytes` | 4 GiB | derived | The tmpfs holds the checkout (152 MB as a workspace) and the install's tree: its file data in whole 4 KiB pages, as tmpfs keeps it, measured on the sealed copy (D5), plus directories. 4 GiB is about 1.8 × that sum. Smaller than the tree is ENOSPC during `npm ci`; it also caps the sealed bytes (ADR-057: workspace + metadata budget). |
+| Prepare `memory_bytes` | 6 GiB | derived | The larger of 1.4 × the prepare pod's largest measured `memory.peak` (4.04 GB, so 5.65 GB; 1.4 as Cal.diy's margin for an install whose size varies with the registry's tarballs) and the sum the format requires the pod's memory to hold (workspace + `/tmp` + shm = 5.06 GiB), rounded up to a whole GiB. Lower than the sum is refused by the loader; much lower than the peak is an OOM kill of `npm ci`. |
+| Prepare `workspace_bytes` | 4 GiB | derived | The tmpfs holds the checkout (152 MB as a workspace) and the install's tree: its file data in whole 4 KiB pages, as tmpfs keeps it, measured on the sealed copy (D5), 2.29 GB on x86_64, so 2.44 GB in all; 4 GiB is 1.76 × that. Smaller than the tree is ENOSPC during `npm ci`; it also caps the sealed bytes (ADR-057: workspace + metadata budget). |
 | Prepare `workspace_inodes` | 400,000 | derived | 2.6 × the sealed nodes (153,869-153,876) plus the checkout's 3,232 files; a re-pin whose lockfile grows by half still fits. |
 | Prepare `tmp_bytes` | 1 GiB | derived | npm's cache under `/tmp` holds the downloaded tarballs, 495-506 MB measured as egress bytes, and npm 11.19.1 itself: about 2 × that. Smaller is ENOSPC in npm's cache. |
-| Run `memory_bytes` | 4 GiB | derived | The smallest whole GiB above the memory file systems of two containers (1 GiB workspace + 2 × (1 GiB `/tmp` + 64 MiB shm) = 3.125 GiB, which the loader requires); 5.0-5.5 × the run pod's measured `memory.peak` (0.78-0.79 GB). |
+| Run `memory_bytes` | 4 GiB | derived | The smallest whole GiB above the memory file systems of two containers (1 GiB workspace + 2 × (1 GiB `/tmp` + 64 MiB shm) = 3.125 GiB, which the loader requires); 5.4-5.6 × the run pod's measured `memory.peak` (0.76-0.79 GB). |
 | Run `workspace_bytes`, `workspace_inodes`, `tmp_bytes` | 1 GiB, 100,000, 1 GiB | chosen | The workspace after setup is 176-177 MB exported (the checkout and the generated client, types and Zod schemas), so 1 GiB is 5.8 ×; the database container's `/tmp` holds PostgreSQL's data directory with the template and at most 2 copies of a schema with no rows. Lowering them saves nothing the memory rule does not already bound. |
 | `processes`, `cpu_millis`, shm | 1024, 4000, 64 MiB | chosen | The runners' 4 CPUs; 1024 processes and 64 MiB of shm as Cal.diy's pods ran with, unmeasured here and not near a bound (vitest runs 4 workers). |
-| `npm ci` `wall_ms` | 1,800,000 | chosen | 34-43 s on the runners, but 26 minutes in planning on the saturated dev host: the slowest place it has run, with room for a slow registry. A hang is cut after 30 minutes. |
-| Other step `wall_ms` | 600,000 (60,000 for `ln`, `mkdir`) | chosen | The slowest Prisma command measured 4.4 s, patch-package 0.2 s: hang bounds two orders of magnitude above the runners. |
-| `lib` `wall_ms` | 600,000 | chosen | The baseline took 4.1-4.3 s on the runners (D5), the slowest single 0.9 s; a host 100 × slower still finishes, and a hung suite is cut after 10 minutes. |
+| `npm ci` `wall_ms` | 1,800,000 | chosen | 34-45 s on the runners, but 26 minutes in planning on the saturated dev host: the slowest place it has run, with room for a slow registry. A hang is cut after 30 minutes. |
+| Other step `wall_ms` | 600,000 (60,000 for `ln`, `mkdir`) | chosen | The slowest Prisma command measured under 5 s, patch-package 0.2 s: hang bounds two orders of magnitude above the runners. |
+| `lib` `wall_ms` | 600,000 | chosen | The baseline took 3.9-5.3 s on the runners (D5), a single test under 1 s; a host 100 × slower still finishes, and a hung suite is cut after 10 minutes. |
 | `lib` `output_bytes` | 1 MiB | derived | 80 × the largest measured output (13,109 B, the baseline's dot reporter). |
-| `report_bytes` | 2 MiB | derived | 15.8 × the measured report (132,897-132,906 B); at least 10 × as for Cal.diy, so a report with long failure messages still fits. |
+| `report_bytes` | 2 MiB | derived | 15.8 × the largest measured report (132,926 B); at least 10 × as for Cal.diy, so a report with long failure messages still fits. |
 | Step `output_bytes` | 8 MiB (`npm ci` 16 MiB) | chosen | The largest measured step output is 24,313 B (`migrate deploy`); a failing install prints one or more lines per package (2,078), so the limits keep a failure's whole text. |
 | `min_passed` | 578 | measured | The passed count on both legs in every run (D5); the exact count, not 99 %, by STOP 1, decision 3 (Alternatives). |
 | `max_live_copies` | 2 | chosen | A run's copy and the acceptance's second run; the acceptance asserts that a third is refused. |
 
 ### D5. Measured on the runners
 
-(filled in from the runs)
+`replica::documenso` on the hosted runners of the `replica-acceptance`
+workflow (4 CPUs, 16 GB; x86_64 `ubuntu-latest`, arm64
+`ubuntu-24.04-arm`), 2026-12-08: run 48021085453 at `f8facd5` (the
+plan's starting limits), then runs 48030214784 and 48030220072 at
+`9638715` (the limits of D4; nothing else of the configuration
+changed). Each value is per run in that order, or a range over them,
+and the ranges also hold attempt 2 of run 48030220072 (the same commit),
+whose counts were the same on both legs.
+
+| Measured | x86_64 | arm64 |
+| --- | --- | --- |
+| Job wall time (build included) | 3 min 23 s, 3 min 29 s, 3 min 44 s | 4 min 30 s, 3 min 27 s, 3 min 47 s |
+| `replica::documenso` total | 159.3, 155.3, 167.2 s | 205.0, 168.1, 170.6 s |
+| Prepare (steps and seal) | 60.2, 67.9, 62.8 s | 64.2, 59.0, 61.1 s |
+| `npm ci` | 34.3, 45.3, 34.9 s | 42.5, 39.1, 40.6 s |
+| Prepare pod `memory.peak` | 4.00-4.04 GB | 3.94-4.02 GB |
+| Egress | 22 connections: registry.npmjs.org:443 16, binaries.prisma.sh:443 6; refused 0; 506 MB down | the same counts; refused 0; 495 MB down |
+| Sealed (ADR-057) | 153,876 nodes, 1,893,047,258 B; file data in pages 2,291,478,528 B | 153,869 nodes, 1,843,257,344 B; file data in pages 2,241,675,264 B |
+| `skia.node` in the sealed layer | none | none |
+| Open (PostgreSQL, setup, migrations, template) | 5.9, 7.2, 6.1 s | 6.6, 6.2, 6.4 s |
+| Fresh copy: finished migrations | 171 | 171 |
+| Baseline `lib` | 4.1, 5.3, 4.1 s | 4.3, 3.9, 4.1 s |
+| Cases (of the report) | 578 passed of 578, in 37 files | the same |
+| Excluded | each glob keeps out 1 of 39 files; 8 runnable cases (7 and 1 by vitest's static parse) of 586 with the reported ones (1.37 %) | the same |
+| Without the exclusions | exit 1: 2 files failed on `Cannot find module '../skia.node'`, 37 passed, 578 cases passed | the same |
+| Each excluded file alone | exit 1, the same error, no test collected | the same |
+| Run pod `memory.peak` | 0.78-0.79 GB | 0.76-0.78 GB |
+| Report | 132,890-132,926 B | 132,897-132,908 B |
+| Delegated cgroup `memory.peak` | 8.22 GB | 8.13 GB |
+| Data copy per run | 0.1-0.2 s | 0.1 s |
+| Single tests | nested, longest name, name with `"`: green; a case of an excluded file: refused (the report holds the file-level failure, not the case); a file outside `packages/lib`: refused (the report holds no case) | the same |
+
+The planning run of the suite without the binary reported 580 cases,
+the two failing files as one failed case each; the runs report 578,
+because an excluded file is not in the report at all. The excluded
+cases are counted by vitest's static parse of each file (7 and 1, both
+runnable: the file's 4 `it.skip` cases are not listed), so 8 of 586
+with the reported ones, the runnable count planning's `vitest list`
+gave. The static parse counts fewer cases in the whole suite (484) than
+a run reports; it is printed only to show what each glob keeps out, and
+the assertion rests on the file count.
+
+The same counts came in every run on both legs, so the exclusions name
+their evidence (D2) and `min_passed` is the passed count measured. In
+the same runs `replica::cal_diy`, now on the shared driver, printed
+ADR-058 D10's counts on both legs (62, 114 and 4,146 passed; 299,004 and
+299,006 sealed nodes; nothing refused).
 
 ## Consequences
 
@@ -243,4 +289,7 @@ each; 1 suite with 4 exclusion arguments).
 `replica::documenso` is green on x86_64 and arm64 three times, every
 exclusion names its evidence in each of those runs (D2), and the measured
 numbers are in D4 and D5 with the configuration's limits derived from
-them.
+them. *Met:* green on both legs in runs 48021085453, 48030214784 and
+48030220072 (attempts 1 and 2), each printing the evidence of both
+exclusions (D5); the limits of D4 come from the first run and held in
+the others.

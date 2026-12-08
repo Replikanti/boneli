@@ -26,7 +26,7 @@ digest = "sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011cc
 
 # The Prepare pod (one container): the install's tree on the workspace's
 # tmpfs, npm's cache and npm 11.19.1 under /tmp. Measured (ADR-068, D5):
-# the pod's memory.peak 3.94-3.99 GB, the sealed tree 153,869-153,876
+# the pod's memory.peak 3.94-4.04 GB, the sealed tree 153,869-153,876
 # nodes and 1.84-1.89 GB, 495-506 MB downloaded. Derived in ADR-068 D4.
 [limits.prepare]
 memory_bytes = 6442450944
@@ -39,7 +39,7 @@ shm_bytes = 67108864
 
 # The run pods (two containers): the dependency layers are mounted, not
 # copied, so the workspace holds the checkout and the generated Prisma
-# client (177 MB exported after setup). The pod peaked at 0.78-0.79 GB
+# client (176-177 MB exported after setup). The pod peaked at 0.76-0.79 GB
 # (ADR-068, D5); 4 GiB is the smallest whole GiB that holds its memory
 # file systems (1 GiB + 2 x (1 GiB + 64 MiB)).
 [limits.run]
@@ -159,7 +159,7 @@ wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE = "1", PRISMA_HIDE_UPDATE_MESSAGE = "1", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
 
-# The report measured 132,897-132,906 B (ADR-068, D5).
+# The report measured 132,890-132,926 B (ADR-068, D5).
 [tests]
 junit = "/tmp/junit.xml"
 report_bytes = 2097152
