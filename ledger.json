@@ -2690,7 +2690,7 @@
    "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
    "epic": null,
    "order": 105,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "c7a9e1ca",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2699,7 +2699,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T16:52:17+00:00",
+   "updated_at": "2026-12-08T17:19:38+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T06:04:02+00:00",
-   "issue": 216,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "6ed11ffc",
-   "note": null
-  },
   {
    "at": "2026-12-08T06:06:56+00:00",
    "issue": 210,
@@ -3208,6 +3200,14 @@
    "to": "plan-review",
    "by": "317e893e",
    "note": null
+  },
+  {
+   "at": "2026-12-08T17:19:38+00:00",
+   "issue": 243,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "c7a9e1ca",
+   "note": null
   }
  ],
  "open": [
@@ -3238,7 +3238,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T17:14:14+00:00",
+ "updated_at": "2026-12-08T17:19:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
