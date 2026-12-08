@@ -853,6 +853,48 @@ impl Drop for HostProbe {
     }
 }
 
+/// The command of a host probe for `action` with only `env` in its
+/// environment and both output pipes, as [`HostProbe`] runs it: in a
+/// process group of its own, so out of reach of a signal to the test
+/// binary's group (a terminal's Ctrl-C, `timeout`, `kill -- -pgid`). So it
+/// takes SIGKILL as its parent-death signal, which the kernel sends when
+/// the thread that spawned it ends, and every probe child that may hang
+/// takes one in turn ([`probe::fork_tied`]): a killed test binary leaves
+/// no probe tree behind (#241 review). The spawning thread is the test's,
+/// which [`HostProbe`] reaps the probe on before it returns, so an honest
+/// run never meets the signal.
+fn host_probe_command(action: &str, env: &[(&str, &str)]) -> std::process::Command {
+    let parent = i32::try_from(std::process::id()).expect("a pid fits an i32");
+    let mut command = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    command
+        .args(["--exact", "probe", "--nocapture", "--quiet"])
+        .env_clear()
+        .env(probe::ACTION_VAR, action)
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let tie = move || {
+        // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The test binary may have ended between the fork and the prctl,
+        // which then has nothing left to fire on.
+        // SAFETY: getppid has no preconditions.
+        if unsafe { libc::getppid() } != parent {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(())
+    };
+    // SAFETY: the hook runs in the forked child before its exec and makes
+    // two raw calls, neither of which allocates or takes a lock; the error
+    // it may return is built from a number.
+    unsafe { command.pre_exec(tie) };
+    command
+}
+
 /// [`run_probe_host`] with the given bound on the probe's whole run, in its
 /// own time as [`wait_own`] (#234).
 fn run_probe_host_with(action: &str, env: &[(&str, &str)], bound: Duration) -> Probe {
@@ -869,15 +911,7 @@ fn run_probe_host_readers(
 ) -> Probe {
     let _runs = shared();
     let mut child = HostProbe {
-        child: std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", "probe", "--nocapture", "--quiet"])
-            .env_clear()
-            .env(probe::ACTION_VAR, action)
-            .envs(env.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
+        child: host_probe_command(action, env)
             .spawn()
             .expect("run the probe on the host"),
         reaped: false,
@@ -1000,16 +1034,25 @@ fn hang_tag() -> String {
 /// Whether a process whose environment holds `var=value` is left, by
 /// `/proc/*/environ`; processes that cannot be read are skipped.
 fn process_with_env(var: &str, value: &str) -> Option<i32> {
+    processes_with_env(var, value).first().copied()
+}
+
+/// Every process whose environment holds `var=value`, as
+/// [`process_with_env`].
+fn processes_with_env(var: &str, value: &str) -> Vec<i32> {
     let want = format!("{var}={value}");
     let entries = std::fs::read_dir("/proc").expect("read /proc");
-    entries.filter_map(Result::ok).find_map(|entry| {
-        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
-        let environ = std::fs::read(entry.path().join("environ")).ok()?;
-        environ
-            .split(|b| *b == 0)
-            .any(|e| e == want.as_bytes())
-            .then_some(pid)
-    })
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let environ = std::fs::read(entry.path().join("environ")).ok()?;
+            environ
+                .split(|b| *b == 0)
+                .any(|e| e == want.as_bytes())
+                .then_some(pid)
+        })
+        .collect()
 }
 
 /// A short bound for the hang tests below: the test runs to it on purpose.
@@ -1106,7 +1149,9 @@ fn host_probe_hang_is_killed() {
 fn host_probe_forked_hang_is_killed() {
     // #241 review: the hang sits in a child the probe forked and waits for.
     // Killing the probe alone left that child running with both pipes, and
-    // both readers blocked for the rest of the test binary.
+    // both readers blocked for the rest of the test binary. The child now
+    // dies with the probe too (`probe::fork_tied`), so the group kill is
+    // pinned by the open-pipe test below, whose child is not tied.
     let (tag, readers) = (hang_tag(), Arc::new(()));
     let (msg, took) = host_fails("hang-fork", &tag, &readers);
     assert!(
@@ -1118,6 +1163,56 @@ fn host_probe_forked_hang_is_killed() {
         "the hang took {took:?} to fail"
     );
     assert_run_left_nothing(&tag, &readers);
+}
+
+#[test]
+fn host_probe_dies_with_its_thread() {
+    // #241 review: a host probe leads a process group of its own, so a
+    // signal to the test binary's group (Ctrl-C, `timeout`) no longer
+    // reaches it. Its parent-death signal stands in: here the thread that
+    // spawned a `hang-fork` probe ends without reaping it, as a killed test
+    // binary's would, and the probe and its forked child must go on their
+    // own, long before the child's sleep ends. Neither the guard's group
+    // kill nor a reap runs before the checks: the probe stays an unreaped
+    // child of this process, so it is seen as exited, not reused.
+    let _runs = shared();
+    let tag = hang_tag();
+    let env = [(probe::HANG_TAG_VAR, tag.as_str())];
+    let (spawned, forked) = std::thread::scope(|s| {
+        s.spawn(|| {
+            let spawned = host_probe_command("hang-fork", &env).spawn();
+            // The thread ends once the probe forked its child, so the
+            // child's tie is checked too, not only the probe's.
+            let forked = spawned.is_ok()
+                && within(GONE_WITHIN, || {
+                    processes_with_env(probe::HANG_TAG_VAR, &tag).len() >= 2
+                });
+            (spawned, forked)
+        })
+        .join()
+        .expect("the spawning thread")
+    });
+    let mut probe = HostProbe {
+        child: spawned.expect("run the probe on the host"),
+        reaped: false,
+    };
+    assert!(forked, "the probe forked no child within {GONE_WITHIN:?}");
+    assert!(
+        within(GONE_WITHIN, || probe.exited()),
+        "the probe outlived the thread that spawned it by {GONE_WITHIN:?}"
+    );
+    let left = || process_with_env(probe::HANG_TAG_VAR, &tag);
+    assert!(
+        within(GONE_WITHIN, || left().is_none()),
+        "process {:?} of the probe is still there {GONE_WITHIN:?} after the probe died",
+        left()
+    );
+    let status = probe.finish();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGKILL),
+        "{status:?}"
+    );
 }
 
 #[test]

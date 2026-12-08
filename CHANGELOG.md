@@ -2200,17 +2200,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   delay of the run's seccomp supervisor and that of each pipe reader. The
   probe's most delayed thread alone left `notify-threads`, whose work
   waits on its supervisor, 10.9 to 29.0 s of own time against the 30 s
-  bound at 100 % quota with 48 spinners; the path leaves it 1.1 to 3.1 s
-  (5 runs each). A host probe runs in a process group of its own; one
-  that fails the bound is killed with its whole group and reaped, as a
-  sandboxed one already was, so a hang in a forked child leaves no
-  process either, and a descendant that keeps a pipe open after the probe
-  ended fails the test 30 s later instead of hanging it. The probe
-  actions `hang`, `hang-fork`, `leave-child` and `flood` and six tests
-  pin it: a silent probe fails both helpers by assertion and leaves no
-  process, a forked hang and an open pipe fail by assertion and leave no
-  process and no reader thread, and 256 KiB on each stream arrive
-  whole.
+  bound at 100 % quota with 48 spinners (5 runs); the path leaves it 0.4
+  to 9.2 s of own time at 12.9 to 37.7 s of wall time (9 runs), so at
+  that load the 75 s wall ceiling, about twice the slowest run, binds
+  before the own-time bound does. A host probe runs in a process group of
+  its own; one that fails the bound is killed with its whole group and
+  reaped, as a sandboxed one already was, so a hang in a forked child
+  leaves no process either, and a descendant that keeps a pipe open after
+  the probe ended fails the test 30 s later instead of hanging it. Out of
+  the test binary's group, a Ctrl-C or a group kill no longer reaches the
+  probe, so it takes SIGKILL as its parent-death signal, and so does every
+  child that a host probe forks and that may hang (`probe::fork_tied`):
+  a killed test binary leaves no probe tree behind. The probe actions
+  `hang`, `hang-fork`, `leave-child` and `flood` and seven tests pin it:
+  a silent probe fails both helpers by assertion and leaves no process, a
+  forked hang and an open pipe fail by assertion and leave no process and
+  no reader thread, a probe whose spawning thread ends dies with its
+  forked child, and 256 KiB on each stream arrive whole.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and
