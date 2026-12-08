@@ -1,0 +1,274 @@
+# ADR-070: Replica artifacts: runner-fetched files pinned by SHA-256
+
+- Status: proposed
+- Date: 2026-12-08
+
+#243. A replica configuration may declare prebuilt files that the runner
+fetches over HTTPS, outside the sandbox and its egress allowlist, checks
+against a pinned length and SHA-256, and places into the Prepare pod
+before the first prepare step. Only the operator may declare one. Amends
+ADR-058 D2 (the format gains `[[prepare.artifact]]`) and D9 (the pod
+adapter places artifacts before step 0), and closes the two known limits
+of ADR-068 (D2, the excluded skia-canvas files; D3, no seed).
+
+The issue lands in three pull requests. Part 1 ships the fetch (D3) and
+its numbers in D5; part 2 the format, the operator-only rule, the
+contract clause and the placement (D1, D2, D4); part 3 the Documenso
+configuration and the measured rows of D5 and D7.
+
+## Context
+
+Some prepare steps need a native binary that exists only as a prebuilt
+download from GitHub release assets. Documenso's
+`@documenso/skia-canvas` (3.0.8-documenso.3, the lockfile's only copy at
+the commit ADR-068 pins) is one: its own `lib/prebuild.mjs download`
+fetches `https://github.com/documenso/skia-canvas/releases/download/v3.0.8-documenso.3/<platform>.gz`,
+hashes the `.gz` against the pin in its `package.json`, gunzips it to
+`lib/skia.node`, and does nothing when that file already exists. The npm
+package refuses to compile it, and prepare refuses every GitHub host
+(ADR-058, D3), so neither the sandbox nor a build step can produce it.
+ADR-068 therefore excludes the two test files that load it (12 of 590
+cases) and seeds nothing, because the seed imports it.
+
+Measured while planning #243 (2026-12-08, dev host, curl):
+
+- `linux-x64-glibc.gz`: 12,395,685 B, SHA-256
+  `7c499a27924ce92ff3f695a18657fc99a31538cf6edff788ed51666e3fcdb38e`;
+  it decompresses to 30,463,600 B.
+- `linux-arm64-glibc.gz`: 12,479,848 B, SHA-256
+  `89d25afaef3809cd128c171948eb3db199401d5f35c85f1e48ecdd3f99660aeb`;
+  it decompresses to 30,472,680 B.
+- For both assets the download, the package's pin and GitHub's asset
+  `digest` field agree. The release has no signature asset, and GitHub's
+  attestation API answers 404 for the x64 digest.
+- One `302` from `github.com` to `release-assets.githubusercontent.com`
+  for both assets, over HTTP/1.1 with no `User-Agent`. The `Location` is
+  919 B and carries a signed query. The `302` head is 5,738 B with about
+  15 fields, the `200` head 838 B with about 24 fields. No
+  `Content-Encoding`; the `Content-Length` is exact. The whole fetch took
+  1.8 to 4.2 s, so 3.0 to 7.0 MB/s.
+- Documenso's `packages/prisma/seed-database.ts` requires every file of
+  `seed/` and catches a failure inside a file: it logs
+  `[SEEDING]: Seed failed for <file>`, goes on and exits 0.
+
+## Decision
+
+### D1. The format
+
+`[prepare]` gains the optional array of tables `artifact`, singular like
+every array of tables of ADR-058, with 1 to `MAX_ARTIFACTS` entries. An
+entry has exactly the keys:
+
+- `name`: a plain name, unique among the entries;
+- `destination`: `/tmp/` plus a `RelativePath`, visible ASCII, at most
+  4,096 B; no two destinations equal or one beneath the other;
+- `amd64` and `arm64`, at least one: `{ url, sha256, bytes }`, inline or
+  as a sub-table. `url` is an `ArtifactUrl` (below), `sha256` 64
+  lower-case hex digits, `bytes` 1 to `MAX_ARTIFACT_BYTES`. An absent
+  architecture fetches and places nothing on that architecture;
+- `redirect_hosts`, optional: 1 to 4 host names in ADR-003's grammar
+  (`Target::parse_authority`, canonical, no port, no IP address), unique.
+  GitHub hosts are allowed here.
+
+Per architecture, the sum of its sources' `bytes` is at most
+`MAX_ARTIFACT_BYTES` and at most the Prepare pod's `tmp_bytes`.
+
+An `ArtifactUrl` is `https://`, a host name in ADR-003's grammar with no
+port, IP address or userinfo, then a path of `/`-separated segments of
+`[A-Za-z0-9._~+-]`, none empty, `.` or `..`; no query, fragment or `%`;
+at most 2,048 B; written back, it is the text it was parsed from, so a
+host in another case is refused rather than folded. GitHub hosts are
+allowed, because the runner fetches the file, not the sandbox (D3).
+
+### D2. Operator only
+
+A configuration whose origin is `Agent` (#14) is refused with `Config`
+as soon as `[prepare]` holds the `artifact` key, before its entries are
+read, in `check`, `egress` and `prepare`; nothing is fetched and no pod
+is created. The `Replica` contract gets the clause
+`agent-config-declares-no-artifact`, with a mutant that serves an
+`Agent` configuration as the operator's.
+
+There is no `LoadPolicy` allowance for agents, as there is for egress
+entries: an artifact is a pinned binary the install trusts and runs, and
+an agent's choice of one cannot be judged by the loader. Should #14 ever
+need it, judging that choice is #14's work.
+
+### D3. The fetch
+
+`boneli_replica_toml::artifact::fetch` runs on the runner, through the
+composition root's `boneli_https::Dial` (`TlsDial`), before any image
+pull or pod:
+
+- One deadline is fixed at the start,
+  `start + connection × (1 + MAX_REDIRECTS) + bytes / min_rate`, and kept
+  by every hop and every attempt; time a hop leaves unused goes to the
+  next. A deadline that does not fit an `Instant` is an error, never a
+  wrap.
+- Each hop is a new connection on port 443 and one `GET` with `Host`
+  only: no credentials, no `Accept-Encoding`, no `User-Agent` (GitHub
+  answered both measured fetches without one).
+- `200` only. `301`, `302`, `303`, `307` and `308` are followed through
+  exactly one `Location`, which must be an absolute `https` URL with a
+  host name (`:443` accepted, no other port, no IP address, no userinfo,
+  no fragment), and only to the URL's own host or a host on the entry's
+  `redirect_hosts`, compared whole after canonicalization; at most
+  `MAX_REDIRECTS` times. Every other status is an error.
+- Every `Content-Encoding` must be `identity`. A `Content-Length` other
+  than `bytes` is refused before the body is read. The body is read with
+  one byte to spare and must be exactly `bytes` long, whatever its
+  framing; then its SHA-256 must be the pin.
+- A request that `boneli-http` refused before writing it
+  (`Error::may_repeat_on_new_connection`: input, the end or a reset on
+  the new connection) is made once more on another new connection under
+  the same deadline. This is ADR-066 D3's rule with its reason, applied
+  to a new client: the server never saw the first request, and one
+  refused request would otherwise fail a whole prepare. So one artifact
+  dials at most 2 × 3 = 6 times.
+- An error names the host and the path of the request it ends, never a
+  query (GitHub's asset host signs its URLs in one) and never body bytes.
+
+Why the runner may reach GitHub while the sandbox may not: ADR-058 D3
+refuses GitHub hosts to prepare for two reasons, an install that could
+bypass the lockfile's registry pins, and the repository's own host
+reachable while code of the repository runs. Neither applies here: the
+file is one the operator pinned by length and SHA-256, it is checked on
+the runner before any byte of it enters a pod, and no code of the
+repository runs during the fetch. The fetch is not in the egress log;
+the configuration's pins are its record.
+
+Why redirects go only to listed hosts: `TlsDial` checks a host's grammar
+but does not refuse names that resolve to loopback or private addresses,
+so a redirect to any `https` host would let the first server choose
+where the runner connects next, with the runner's network position. The
+integrity of the file never depends on the list, because the pin holds
+whatever host serves it; the list bounds where the runner goes, as
+ADR-035 D3 bounds Docker Hub's blob redirects to one exact host. The
+operator chose an exact list per artifact at #243 STOP 1.
+
+No new external crate: `boneli-https` (the `Dial`, `Timed`, `Sha256`) and
+`boneli-http` are support crates the adapter may use.
+
+### D4. The placement
+
+`ReplicaPods::prepare` fetches every artifact of the platform, in file
+order, after the broker checks and before `pull_all`; any failure is
+`Prepare` naming `prepare.artifact[k] <name> (<arch>)`, with no pull and
+no pod. Right after the Prepare pod is created, and before the first
+discovery and step 0, each artifact is written into the first
+container's `/tmp` with ADR-048's transport: base64 chunks of
+`CHUNK_BYTES` as exec arguments of two fixed shell lines that take only
+positional arguments,
+
+- start: `umask 022 && /bin/mkdir -p -- "${1%/*}" && set -C && : > "$1"`
+  (with noclobber an existing file fails);
+- append: `printf '%s' "$2" | /usr/bin/base64 -d >> "$1"`,
+
+then read back with `cat` and hashed again on the runner; a different
+length or hash is `Prepare` and the pod is abandoned. The configuration's
+own offline step turns the file into what the install needs, and the
+result is sealed with the dependency tree (ADR-058 D9). The first
+container must have `/bin/sh`, `/bin/mkdir` and `/usr/bin/base64` when
+artifacts are declared; the loader cannot see that, and a missing tool
+fails the first placement exec with 127, named in the detail.
+
+A sealed layer or a workspace entry would avoid the image requirement
+but costs more; see Alternatives.
+
+### D5. Numbers
+
+| Value | Number | Kind | Where it comes from, and what breaks at another value |
+|-------|--------|------|------|
+| `MAX_ARTIFACTS` | 8 | chosen | 8 × the one artifact the first consumer needs. More entries only widen what a configuration fetches; fewer could not take a second native binary. |
+| `MAX_ARTIFACT_BYTES` | 268,435,456 per artifact and per architecture's sum | derived | The read-back of D4 is one exec output, which ADR-058 D8 caps at 256 MiB, so a larger artifact could not be checked again. The runner holds one architecture's artifacts plus one read-back, at most 512 MiB. It is 21.5 × the largest measured asset (12,479,848 B). |
+| Sum within `tmp_bytes` | per architecture | derived | The destinations are in the Prepare pod's `/tmp`; a sum above it would fail the placement after the fetch. |
+| `MAX_REDIRECTS` | 2 | measured + 1 | GitHub makes one hop for both assets; one more absorbs an added hop on its side. At 1 such a change fails every fetch; each further hop widens where the first server can send the runner. |
+| `redirect_hosts` | 1 to 4 per artifact | chosen | 1 needed (`release-assets.githubusercontent.com`). 4 leaves room for a host move with the old and new names side by side; more turns the list into a suffix by other means. An empty list is refused because the key's absence already means "own host only". |
+| `MAX_HEAD_BYTES` | 16,384 | measured × 2.9 | The largest measured head, the 5,738-B `302`, which carries the 919-B `Location`. Too small fails a release host whose head grows; larger only lets a hostile server hold more runner memory per hop. |
+| `MAX_HEADERS` | 64 | measured × 2.7 | 24 fields in the measured `200`. |
+| URL length | 2,048 B | chosen | The format's bound for its one other pinned URL (`MAX_URL_BYTES`, the repository's), so a configuration has one URL length rule; 20.9 × the 98-B asset URL. The `Location` has no own bound: the head bounds it. |
+| `connection` | 30 s per hop | derived | What one hop may spend besides its transfer: lookup, connect (`TlsDial`'s 10 s), TLS with its revocation checks inside the request (ADR-017, 020, 027, cut by the request deadline), the request and the response head. As ADR-033 measured for one connection, about 0.1 s of connect and TLS leaves about 29.9 s for a cold leaf revocation fetch, about 29.9 MiB at `min_rate`. With three hops in one deadline, a hop that needs more can use what earlier hops left. Lower risks failing a cold revocation check against a slow responder; higher only delays the failure of a hung server. |
+| `min_rate` | 1,048,576 B/s | measured ÷ 2.8 to 6.7 | The measured fetches ran at 3.0 to 7.0 MB/s. Lower lets a stalled transfer hold prepare longer; higher would fail a runner on a slower link. |
+| Deadline, arm64 asset | 90 + 11.90 = 101.90 s | derived | 3 × 30 s + 12,479,848 / 1,048,576 s, against 1.8 to 4.2 s measured: 24 to 57 × the measured fetch. |
+| `io` | 30 s | chosen | One read or write without progress. Equal to one hop's `connection`, so a single stalled read never outlasts what a hop may spend; 7 × the slowest whole measured fetch. |
+| Attempts per request | 2 | ADR-066 D3 | One repeat when the request was never written; at most 6 dials per artifact. |
+| `CHUNK_BYTES` | 98,301 | derived | `MAX_ARG_STRLEN` is 131,072 bytes with its NUL; `4·⌈k/3⌉ ≤ 131,071` gives `k ≤ 98,301` (ADR-048, D3). Either measured asset is 127 chunks (98,301 × 126 = 12,385,926 < 12,395,685). At ADR-056 D7's 3.5 to 6.6 ms per append that is 0.44 to 0.84 s. |
+| Peak tasks of an append | 4 | derived | Anchor, `sh`, the `printf` subshell and `base64`; equal to the loader's minimum for a one-container pod (containers + 3), so artifacts need no larger `processes` limit. |
+| Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 0.84 s of appends. Each append gets what is left, at least 1 ms. |
+
+Part 2 adds the measured placement time of the real-pod test, and part 3
+the fetch and placement times of the Documenso runs on both legs.
+
+### D6. Signatures: a known limit
+
+The pin is the only check: no signature or attestation is verified. For
+the one artifact needed there is nothing to verify: the release has no
+signature asset and GitHub's attestation API answers 404 for its digest
+(Context). The pin is the package's own (`prebuild` in its
+`package.json`), equal to GitHub's asset digest and to the measured
+download. So the pin is only as good as the package's publisher at the
+time it was pinned, which is the same trust the lockfile already places
+in the package. A future artifact that comes with Sigstore attestations
+would need work on ADR-029 and ADR-031 to check them. The operator chose
+this at #243 STOP 1, decision 3.
+
+### D7. The seed and its cost per open
+
+Part 3 restores Documenso's own seed (`tsx ./seed-database.ts` after
+`prisma migrate deploy`) in the data steps, with a guard that turns
+`[SEEDING]: Seed failed for` into a non-zero exit, because the seed
+itself exits 0 after a failed file (Context). Every pod `open` runs it
+(ADR-048's model), so its time is paid at least twice per run (agent and
+verify pods, ADR-056). Stop rule, chosen at #243 STOP 1, decision 4: if
+the median data-step time per `open` exceeds 300 s over three runs on
+either leg, part 3 stops for the operator with the numbers. 300 s is the
+slowest Documenso job of ADR-068 D5 (4 min 30 s) rounded up to whole
+minutes; past it the seed alone outweighs today's whole acceptance.
+Part 3 enters the measured times here.
+
+## Consequences
+
+- The Documenso replica can place the skia-canvas binary, bring back the
+  two excluded test files and seed its template (part 3).
+- The runner makes network requests outside the egress proxy and its
+  log. They go only to hosts the operator named in a configuration
+  (the URL's host and its `redirect_hosts`), on port 443, with verified
+  TLS and revocation checks, and the bytes are pinned.
+- Every `prepare` fetches again: there is no artifact cache. For the one
+  artifact needed that is about 12.4 MB and 1.8 to 4.2 s per prepare.
+- If GitHub moves its asset host, every fetch fails closed and names the
+  host until the operator edits `redirect_hosts`.
+- A distroless first container cannot take artifacts (D4).
+- `fetch` ships in part 1 with no caller until part 2.
+
+## Alternatives considered
+
+- **Deliver the file as a sealed layer**, as ADR-068 D2 sketched.
+  `copy_out` refuses paths under a dependency mount (ADR-042 D5), so the
+  re-check would need an exec anyway; it costs two more pod lifecycles
+  and a layer release; and a read-only mount protects nothing, because a
+  step must copy or decompress the file into the sealed tree in any case.
+- **Add the file to the workspace at `create`.** That re-encodes the
+  whole checkout (about 152 MB for Documenso), needs collision rules
+  against the checkout, the seal paths and `discover`, and a destination
+  inside `node_modules` would be wiped by `npm ci` and would turn
+  `node_modules` into carried content that is never sealed (ADR-058 D9).
+- **A shim mode that writes decoded chunks** (Rust, no image tool).
+  Rejected: it widens `boneli-shim`, PID 1 of every exec and on the
+  always-review list, with a file-writing command for one feature, while
+  the two shell lines are ADR-048's, already reviewed.
+- **Gunzip on the runner** (Rust, `miniz_oxide`). Rejected: a new
+  external edge into an always-review adapter for one format; the
+  configuration's own offline step decompresses with the image's tools.
+- **An on-disk artifact cache.** Rejected for now: one artifact of
+  12.4 MB per prepare does not pay for a store with its own root rules
+  (ADR-021) and eviction.
+- **Redirects to any `https` host.** Rejected in D3: the first server
+  would choose where the runner connects.
+- **Building skia-canvas from source, or an operator-built image** were
+  rejected at #204 STOP 1 (ADR-068, D2).
+
+## Accept when
+
+Part 3 is green three times on both legs of `replica-acceptance`, with
+the measured rows of D5 and D7 entered.

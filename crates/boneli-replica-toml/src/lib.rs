@@ -19,9 +19,13 @@
 //! - [`pod`]: [`ReplicaPods`], the port itself over the `ImageStore`,
 //!   `Sandbox` and `DataSnapshot` ports (part 3 of #13, ADR-058 D9), and
 //!   [`readback`], the strict readers of what it reads back from a pod
-//!   besides the report.
+//!   besides the report;
+//! - [`artifact`]: the fetch of an operator artifact on the runner, an
+//!   `https` file pinned by its length and SHA-256, through the
+//!   composition root's `Dial` (#243, ADR-070, D3).
 #![doc(test(attr(forbid(unsafe_code))))]
 
+pub mod artifact;
 pub mod config;
 pub mod junit;
 pub mod pod;
@@ -51,6 +55,8 @@ pub fn egress(config: &ReplicaConfig, policy: &LoadPolicy) -> Result<Vec<String>
 
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod fake_http;
 #[cfg(test)]
 mod pod_tests;
 #[cfg(test)]

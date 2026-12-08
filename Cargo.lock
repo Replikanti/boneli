@@ -176,6 +176,7 @@ dependencies = [
  "boneli-app",
  "boneli-domain",
  "boneli-http",
+ "boneli-https",
  "boneli-toml",
 ]
 
