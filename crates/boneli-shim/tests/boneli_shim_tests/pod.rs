@@ -413,13 +413,37 @@ fn signals_reach_the_program_as_on_a_host() {
     assert_eq!(text(&out.stdout), "got-term\n");
     // SIGKILL and SIGSTOP to the namespace's init are dropped by the
     // kernel: the shim runs on and relays.
+    //
+    // The program can run before the shim has reached the `poll` of its
+    // loop, and a sample of PID 1 taken then reads `R (running)` with no
+    // signal involved (#199: 12 of 400 samples under CPU load, each one
+    // `S` again 50 ms later with one more voluntary switch). So the script
+    // first waits until PID 1 sleeps, and only then sends the signals and
+    // takes the one sample: what it reads follows from the order of
+    // events, not from timing. The wait cannot hide a stop: a stopped PID 1
+    // reads `T`, never `S`. The control shows that this reader does report
+    // a stopped process as `T`. Both waits try every 5 ms until one
+    // deadline 60 s after the script starts, a clock and not a try count:
+    // under CPU load one try cost up to 243 ms (#199), so 2,000 tries would
+    // outlast the exec's 120 s wall limit and a shim that never sleeps
+    // would fail as a wall-limit kill instead of `idle-timeout`. 60 s leaves
+    // the other half of `WALL_MS` for the rest of the script.
     let served = echo(egress, 1);
     let mut relay = probe("relay", &[("PORT", "3128")]);
     relay.program = String::from("/bin/sh");
     relay.args = vec![
         String::from("-c"),
         String::from(
-            "kill -KILL 1; kill -STOP 1; grep '^State:' /proc/1/status; \
+            "d=$(($(date +%s) + 60)); \
+             until grep -q '^State:.S' /proc/1/status; do \
+               [ \"$(date +%s)\" -lt \"$d\" ] || { echo idle-timeout; exit 3; }; sleep 0.005; \
+             done; \
+             kill -KILL 1; kill -STOP 1; grep '^State:' /proc/1/status; \
+             sleep 30 & c=$!; kill -STOP $c; \
+             until grep -q '^State:.T' /proc/$c/status; do \
+               [ \"$(date +%s)\" -lt \"$d\" ] || break; sleep 0.005; \
+             done; \
+             sed -n 's/^State:/control:/p' /proc/$c/status; kill -KILL $c; wait $c; \
              exec /probe --exact probe::probe_mode --nocapture --quiet",
         ),
     ];
@@ -427,6 +451,7 @@ fn signals_reach_the_program_as_on_a_host() {
     assert_eq!(out.status, ExitStatus::Code(0), "{}", shown(&out));
     let stdout = text(&out.stdout);
     assert!(stdout.contains("State:\tS (sleeping)"), "{}", shown(&out));
+    assert!(stdout.contains("control:\tT (stopped)"), "{}", shown(&out));
     assert_eq!(
         findings(&out).get("reply").map(String::as_str),
         Some("pong:ping"),
