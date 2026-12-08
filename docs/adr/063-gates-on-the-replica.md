@@ -122,8 +122,27 @@ error) reads as `Failed` like one that fails on the bug. This is the
 load-failure rule part 2's outcome mapping (D6) rests on: a failed case
 named after its own file is no failed test and maps to
 `FailedToBuild`, never to `FailedOnAssertion`; the rule only ever maps
-away from `FailedOnAssertion`. vitest 4.1.8 on Cal.diy: [from the
-`replica-acceptance` run of this PR].
+away from `FailedOnAssertion`.
+
+vitest 4.1.8 on Cal.diy (`replica-acceptance` of #17's part 1, x86_64
+and arm64, the same on both):
+
+| File | Exit | Cases | Verdict |
+| --- | --- | --- | --- |
+| `apps/web/lib/withEmbedSsr.test.ts` (names with a line break) | 0 | 8 passed, the baseline's 8 | green |
+| `packages/features/calendars/lib/timezone-conversion.test.ts` (the title with ` > `) | 0 | 22 passed, the baseline's 22 | green |
+| failed assertion after a passing case | 1 | `passes first` passed, `fails an assertion` failed | not green |
+| thrown `TypeError` | 1 | `throws a TypeError` failed | not green |
+| syntax error | 1 | one failed case named after the file (`Transform failed`) | not green |
+| missing import | 1 | one failed case named after the file (`Failed to resolve import`) | not green |
+
+A whole file runs exactly the cases the baseline ran of it, with the same
+names and outcomes, none skipped by the pattern, and the case whose name
+holds a line break, which `Single` cannot select (ADR-058 D10), passes
+by its file. vitest writes a load failure the way Node does: one failed
+case whose `classname` and `name` are both the file, with the
+transform's or resolver's error as its message. So the load-failure rule
+holds for both runners. A run of one file took 0.7 to 1.0 s in the pod.
 
 ### D2. Runner paths
 
