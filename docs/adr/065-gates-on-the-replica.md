@@ -129,6 +129,10 @@ Node 22's `junit` reporter, on the fixture:
 | registers no test | 0 | one passed case named after the file | `Selection` |
 | `process.exit(0)` inside its second test | 0 | one passed case named after the file, the passed first test not reported | `Selection` |
 
+The pod test asserts the report and the verdict of the last two rows;
+their exit 0 was measured with Node 22 outside the pod (review of #17's
+part 1), and the verdict does not depend on it.
+
 A failure inside a case is that case failed, after the cases that
 passed; a file that does not load is one failed case named after the
 file, with no stack in its message (`test failed`). So a reproduction
@@ -151,12 +155,15 @@ and arm64, the same on both):
 | syntax error | 1 | one failed case named after the file (`Transform failed`) | not green |
 | missing import | 1 | one failed case named after the file (`Failed to resolve import`) | not green |
 | a test named by a template literal over two lines | 0 | 1 passed | green |
-| registers no test | VITEST_NONE_EXIT | VITEST_NONE_CASES | VITEST_NONE_VERDICT |
+| registers no test | 0 | none: an empty `testsuite` of the file | `Selection` (no case) |
 
 A whole file runs exactly the cases the baseline ran of it, with the same
 names and outcomes, none skipped by the pattern. A test whose name holds
 a real line break passes by its file, while the same test selected alone
-by the name the report gives is not green (ADR-058 D10). The test's count
+by the name the report gives (`spans two lines`) is one skipped case,
+not green (ADR-058 D10). vitest exits 0 for a file with no test, so the
+rule that a report with no case is `Selection` is what keeps it from
+passing. The test's count
 of passed names with two spaces in a row (47 at the pinned commit) is no
 count of line breaks: it also takes describe titles that end in a space,
 which vitest's ` > ` join turns into two spaces (`withEmbedSsr.test.ts`
