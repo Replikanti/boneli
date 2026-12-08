@@ -1,6 +1,6 @@
 //! `boneli-shim`: PID 1 of an exec in a sandbox (#9, ADR-050).
 //!
-//! `/run/boneli/shim [--forward <broker>=<port>]... -- <program> [<arg>...]`
+//! `/run/boneli/shim [--relay-output] [--forward <broker>=<port>]... -- <program> [<arg>...]`
 //!
 //! The caller names the shim as an exec's or a service's program, so it is
 //! PID 1 of that exec's own PID namespace (ADR-042, D3). [`run`] does, in
@@ -11,22 +11,35 @@
 //!    the shim is not PID 1;
 //! 2. reads its [`args`];
 //! 3. checks that each forwarded broker's socket is a socket ([`brokers`]);
-//! 4. checks the descriptor budget ([`limits`]);
+//! 4. checks the descriptor budget ([`limits`]), the relay's included;
 //! 5. below Landlock ABI 3, where its domain cannot refuse `truncate`,
 //!    checks that it holds no file a magic link could empty ([`fds`]);
 //! 6. checks the mounts its domain's write rules name ([`mounts`]);
 //! 7. binds listeners on `127.0.0.1:<port>` and `[::1]:<port>` per forward
 //!    ([`relay`]);
 //! 8. puts itself in its file-system Landlock domain ([`domain`]);
-//! 9. starts the program with a clean signal state;
-//! 10. runs one single-threaded `poll` loop that reaps every process of the
-//!     namespace, hands signals on to the program and relays the forwards,
-//!     and exits with the program's status ([`status`]) as soon as the
-//!     program ends; the kernel then ends the rest of the namespace.
+//! 9. makes itself not dumpable (`boneli_sys::init::set_not_dumpable`,
+//!    ADR-062 D3), in every mode, so no process of the exec can reopen its
+//!    descriptors through `/proc/1/fd`, read `/proc/1/environ` (the
+//!    program's whole environment) or take a descriptor of it with
+//!    `pidfd_getfd`; with `--relay-output`, makes the output's
+//!    socketpairs ([`output`]);
+//! 10. starts the program with a clean signal state, and with
+//!     `--relay-output` the sockets as its 1 and 2;
+//! 11. runs one single-threaded `poll` loop that reaps every process of the
+//!     namespace, hands signals on to the program, relays the forwards and,
+//!     with `--relay-output`, the program's output, and exits with the
+//!     program's status ([`status`]) as soon as the program ends; the
+//!     kernel then ends the rest of the namespace. With `--relay-output` it
+//!     first counts the bytes queued on both sockets, then reaps the
+//!     program, then relays exactly those bytes ([`output`]).
 //!
 //! Diagnostics, prefixed `boneli-shim: `, go to stderr only before the
-//! program starts and on the shim's own fatal exit; while the program runs
-//! stdout and stderr are the program's alone.
+//! program starts and on the shim's own fatal exit. Without
+//! `--relay-output` the program's stdout and stderr are the shim's own 1
+//! and 2, so while it runs they are the program's alone; with it, a write
+//! on stdout that is not the program's ends the exec with 125 and one line
+//! after the relayed error output (ADR-062, D2).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod args;
@@ -35,20 +48,22 @@ pub mod domain;
 pub mod fds;
 pub mod limits;
 pub mod mounts;
+pub mod output;
 pub mod relay;
 pub mod status;
 
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use boneli_sys::init::{FORWARDED, Init, NotInit, Program};
-use boneli_sys::{Abi, Error};
+use boneli_sys::init::{FORWARDED, Init, NotInit, Program, set_not_dumpable};
+use boneli_sys::{Abi, Error, ExitStatus};
 
 use crate::args::{Args, USAGE};
+use crate::output::{Foreign, Output};
 use crate::relay::Relay;
 use crate::status::SHIM_FAILED;
 
@@ -97,7 +112,7 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
     let soft = std::fs::read_to_string("/proc/self/limits")
         .map_err(|e| limits::BudgetError::Unreadable(e.to_string()))
         .and_then(|text| limits::soft_open_files(&text));
-    if let Err(e) = soft.and_then(|soft| limits::check(forwards.len(), soft)) {
+    if let Err(e) = soft.and_then(|soft| limits::check(forwards.len(), args.relay_output, soft)) {
         return failed(e);
     }
     let abi = match Abi::current() {
@@ -148,6 +163,17 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
         Ok(program) => program,
         Err(e) => return failed(format!("{}: {e}", args.program.display())),
     };
+    let (program, prepared) = if args.relay_output {
+        match relay_ends() {
+            Ok((prepared, stdout, stderr)) => (program.with_output(stdout, stderr), Some(prepared)),
+            Err(e) => return failed(format!("the output relay cannot be set up: {e}")),
+        }
+    } else {
+        (program, None)
+    };
+    if let Err(e) = set_not_dumpable() {
+        return failed(format!("cannot make the shim not dumpable: {e}"));
+    }
     let pid = match init.spawn(&program) {
         Ok(pid) => pid,
         Err(Error::Exec { errno }) => {
@@ -166,6 +192,9 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
         }
         Err(e) => return failed(format!("cannot start {}: {e}", args.program.display())),
     };
+    if let Some(prepared) = prepared {
+        relay.set_output(prepared.started(pid));
+    }
     match serve(&init, &mut relay, pid) {
         Ok(code) => code,
         Err(e) => {
@@ -176,11 +205,27 @@ pub fn run(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> i32 {
     }
 }
 
+/// The output relay's socketpairs, writing into copies of this process's
+/// descriptors 1 and 2, and the program's two ends. Neither copy nor socket can
+/// take the number 1 or 2: std's runtime opens `/dev/null` on a closed 0,
+/// 1 or 2 before `main`, so all three are open here, and a closed one is
+/// the null device.
+fn relay_ends() -> std::io::Result<(output::Prepared, OwnedFd, OwnedFd)> {
+    let stdout = std::io::stdout().as_fd().try_clone_to_owned()?;
+    let stderr = std::io::stderr().as_fd().try_clone_to_owned()?;
+    output::prepare(stdout, stderr)
+}
+
 /// The loop: relays until the program has ended, reaping every child and
 /// handing every forwarded signal on to `program`. Returns the exit code.
 fn serve(init: &Init, relay: &mut Relay, program: i32) -> Result<i32, Error> {
     loop {
         let stepped = relay.step(Some(init.as_fd()), None)?;
+        if let Some(foreign) = stepped.foreign
+            && let Some(output) = relay.output_mut()
+        {
+            return Ok(refuse(init, Some(program), output, foreign));
+        }
         if !stepped.extra_ready {
             continue;
         }
@@ -190,14 +235,22 @@ fn serve(init: &Init, relay: &mut Relay, program: i32) -> Result<i32, Error> {
         while let Some(signal) = init.next_signal()? {
             signals.push(signal.signo);
         }
-        let mut ended = None;
-        while let Some((pid, how)) = init.reap()? {
-            if pid == program {
-                ended = Some(how);
+        if let Some(output) = relay.output_mut() {
+            match reap_relayed(init, output, program)? {
+                Some(Ok(how)) => return Ok(status::code(how)),
+                Some(Err(foreign)) => return Ok(refuse(init, None, output, foreign)),
+                None => {}
             }
-        }
-        if let Some(how) = ended {
-            return Ok(status::code(how));
+        } else {
+            let mut ended = None;
+            while let Some((pid, how)) = init.reap()? {
+                if pid == program {
+                    ended = Some(how);
+                }
+            }
+            if let Some(how) = ended {
+                return Ok(status::code(how));
+            }
         }
         for signo in signals.into_iter().filter(|s| FORWARDED.contains(s)) {
             // The program is not reaped yet, so it exists; a failure here
@@ -205,6 +258,46 @@ fn serve(init: &Init, relay: &mut Relay, program: i32) -> Result<i32, Error> {
             let _ = init.forward(program, signo);
         }
     }
+}
+
+/// Reaps every child that has ended, under `--relay-output` (ADR-062, D1).
+/// When the program has ended, it counts the bytes queued on both sockets
+/// while the program is still a zombie, so its pid names no other process
+/// while those bytes are judged; then reaps it and relays exactly that
+/// many. Returns how the program ended, or the foreign write the relay
+/// stopped at; `None` while it runs.
+fn reap_relayed(
+    init: &Init,
+    output: &mut Output,
+    program: i32,
+) -> Result<Option<Result<ExitStatus, Foreign>>, Error> {
+    while let Some(pid) = init.peek()? {
+        if pid != program {
+            init.reap_pid(pid)?;
+            continue;
+        }
+        let counted = output.queued()?;
+        let how = init.reap_pid(pid)?;
+        return Ok(Some(match output.drain(counted)? {
+            Some(foreign) => Err(foreign),
+            None => Ok(how),
+        }));
+    }
+    Ok(None)
+}
+
+/// A foreign write on the program's stdout (ADR-062, D2): kills the
+/// program unless it is reaped already (`program` is then `None`, because
+/// its pid may name another process), writes out what was the program's
+/// before it, then the diagnostic line, and fails with [`SHIM_FAILED`].
+fn refuse(init: &Init, program: Option<i32>, output: &mut Output, foreign: Foreign) -> i32 {
+    if let Some(pid) = program {
+        // The shim's exit ends the namespace either way.
+        let _ = init.forward(pid, 9);
+    }
+    // What cannot be written out now is lost with an exec that fails.
+    let _ = output.settle();
+    failed(foreign)
 }
 
 /// A short directory for the unit tests' Unix sockets (`sun_path` holds

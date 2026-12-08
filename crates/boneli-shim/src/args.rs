@@ -1,6 +1,10 @@
-//! The command line (ADR-050, D1 and D6):
+//! The command line (ADR-050, D1 and D6; ADR-062, D1):
 //!
-//! `boneli-shim [--forward <broker>=<port>]... -- <program> [<arg>...]`
+//! `boneli-shim [--relay-output] [--forward <broker>=<port>]... -- <program> [<arg>...]`
+//!
+//! `--relay-output` takes no value and may be given once, before or after
+//! the forwards: the shim then relays the program's output through sockets
+//! of its own ([`crate::output`]).
 //!
 //! `<broker>` is a broker name (`boneli_app::BrokerName`), `<port>` the
 //! loopback port its socket is relayed on: ASCII decimal 1024 to 65535,
@@ -18,7 +22,8 @@ use std::path::PathBuf;
 use boneli_app::{BrokerName, NameProblem};
 
 /// The usage line, printed after an error in the arguments.
-pub const USAGE: &str = "usage: boneli-shim [--forward <broker>=<port>]... -- <program> [<arg>...]";
+pub const USAGE: &str =
+    "usage: boneli-shim [--relay-output] [--forward <broker>=<port>]... -- <program> [<arg>...]";
 
 /// The lowest port a forward may use.
 pub const MIN_PORT: u16 = 1024;
@@ -38,6 +43,9 @@ pub struct Forward {
 pub struct Args {
     /// The forwards, in the order given.
     pub forwards: Vec<Forward>,
+    /// `--relay-output`: the program's output goes through sockets the
+    /// shim relays (ADR-062, D1).
+    pub relay_output: bool,
     /// The program, an absolute path.
     pub program: PathBuf,
     /// Its arguments after `argv[0]`, verbatim.
@@ -53,7 +61,7 @@ pub enum ArgsError {
     NoProgram,
     /// The program is not an absolute path.
     RelativeProgram(String),
-    /// An argument before `--` that is not `--forward`.
+    /// An argument before `--` that is not `--forward` or `--relay-output`.
     UnknownOption(String),
     /// `--forward` is the last argument before `--`.
     MissingValue,
@@ -72,6 +80,8 @@ pub enum ArgsError {
     DuplicateBroker(String),
     /// The same port in two forwards.
     DuplicatePort(u16),
+    /// `--relay-output` given twice.
+    DuplicateRelay,
 }
 
 impl fmt::Display for ArgsError {
@@ -99,6 +109,7 @@ impl fmt::Display for ArgsError {
             ),
             ArgsError::DuplicateBroker(b) => write!(f, "the broker {b:?} is forwarded twice"),
             ArgsError::DuplicatePort(p) => write!(f, "the port {p} is forwarded twice"),
+            ArgsError::DuplicateRelay => write!(f, "--relay-output is given twice"),
         }
     }
 }
@@ -151,12 +162,19 @@ impl Args {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, ArgsError> {
         let mut args = args.into_iter();
         let mut forwards: Vec<Forward> = Vec::new();
+        let mut relay_output = false;
         loop {
             let Some(arg) = args.next() else {
                 return Err(ArgsError::NoSeparator);
             };
             match arg.as_bytes() {
                 b"--" => break,
+                b"--relay-output" => {
+                    if relay_output {
+                        return Err(ArgsError::DuplicateRelay);
+                    }
+                    relay_output = true;
+                }
                 b"--forward" => {
                     let value = args.next().ok_or(ArgsError::MissingValue)?;
                     if value.as_bytes() == b"--" {
@@ -180,6 +198,7 @@ impl Args {
         }
         Ok(Args {
             forwards,
+            relay_output,
             program: PathBuf::from(program),
             args: args.collect(),
         })
@@ -358,6 +377,86 @@ mod tests {
             ]),
             Err(ArgsError::DuplicatePort(3128))
         );
+    }
+
+    #[test]
+    fn args_relay_output() {
+        // Without the flag, off.
+        assert!(!parse(&["--", "/bin/true"]).expect("valid").relay_output);
+        // Before, between and after the forwards.
+        for args in [
+            &["--relay-output", "--", "/bin/true"][..],
+            &[
+                "--relay-output",
+                "--forward",
+                "egress=3128",
+                "--",
+                "/bin/true",
+            ][..],
+            &[
+                "--forward",
+                "egress=3128",
+                "--relay-output",
+                "--",
+                "/bin/true",
+            ][..],
+            &[
+                "--forward",
+                "egress=3128",
+                "--relay-output",
+                "--forward",
+                "gw=8080",
+                "--",
+                "/bin/true",
+            ][..],
+        ] {
+            let parsed = parse(args).expect("valid");
+            assert!(parsed.relay_output, "{args:?}");
+            assert_eq!(parsed.program, PathBuf::from("/bin/true"), "{args:?}");
+            assert!(parsed.args.is_empty(), "{args:?}");
+        }
+        // Twice, also with a forward between them.
+        for args in [
+            &["--relay-output", "--relay-output", "--", "/bin/true"][..],
+            &[
+                "--relay-output",
+                "--forward",
+                "egress=3128",
+                "--relay-output",
+                "--",
+                "/bin/true",
+            ][..],
+        ] {
+            assert_eq!(parse(args), Err(ArgsError::DuplicateRelay), "{args:?}");
+        }
+        // After `--` it is the program's.
+        let parsed = parse(&["--", "/bin/prog", "--relay-output"]).expect("valid");
+        assert!(!parsed.relay_output);
+        assert_eq!(parsed.args, os(&["--relay-output"]));
+        // Spellings that are not the flag are unknown options.
+        for odd in [
+            "--relay-output=1",
+            "--relay-output=",
+            "--relay_output",
+            "\u{2014}relay-output",
+            "--relay-output\u{200b}",
+            "--RELAY-OUTPUT",
+            "-relay-output",
+            "--relay-output ",
+        ] {
+            assert_eq!(
+                parse(&[odd, "--", "/bin/true"]),
+                Err(ArgsError::UnknownOption(odd.to_string())),
+                "{odd:?}"
+            );
+        }
+        // The flag does not take `--` as a value.
+        assert_eq!(parse(&["--relay-output"]), Err(ArgsError::NoSeparator));
+        assert_eq!(
+            ArgsError::DuplicateRelay.to_string(),
+            "--relay-output is given twice"
+        );
+        assert!(USAGE.contains("[--relay-output]"));
     }
 
     #[test]

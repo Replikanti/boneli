@@ -29,7 +29,11 @@
 //!   reports a hang-up whether asked or not and would wake the loop for
 //!   it on every turn.
 //!
-//! The relay writes nothing to stdout or stderr: both are the program's.
+//! - With `--relay-output` the program's output streams are polled in the
+//!   same call ([`crate::output`], ADR-062): one thread, as D6 asks.
+//!
+//! The relay of the forwards writes nothing to stdout or stderr: those are
+//! the program's, or under `--relay-output` the output relay's.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
@@ -39,6 +43,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use boneli_sys::init::{Events, PollFd, connect_unix, poll};
+
+use crate::output::{Foreign, Output, Which};
 
 /// The most connections one forward relays at once.
 pub const MAX_CONNECTIONS: usize = 64;
@@ -277,6 +283,7 @@ enum Slot {
     Extra,
     Listener(usize, usize),
     Pair(usize, usize),
+    Output(Which),
 }
 
 /// What one [`Relay::step`] found.
@@ -286,6 +293,9 @@ pub struct Stepped {
     pub extra_ready: bool,
     /// How many descriptors `poll` reported ready; 0 when it timed out.
     pub ready: usize,
+    /// A write on the program's stdout that is not the program's
+    /// (ADR-062, D2); the output relay stopped at it.
+    pub foreign: Option<Foreign>,
 }
 
 /// The relay of every forward.
@@ -300,6 +310,8 @@ pub struct Relay {
     /// An `accept` error to report in place of accepting (tests only).
     /// How long a forward rests after a failed `accept`: [`PAUSE`].
     pause: Duration,
+    /// The program's output, under `--relay-output`.
+    output: Option<Output>,
     #[cfg(test)]
     accept_fault: Option<i32>,
 }
@@ -358,9 +370,20 @@ impl Relay {
             wakeups: 0,
             peak: 0,
             pause: PAUSE,
+            output: None,
             #[cfg(test)]
             accept_fault: None,
         })
+    }
+
+    /// Relays the program's output from now on (ADR-062, D1).
+    pub fn set_output(&mut self, output: Output) {
+        self.output = Some(output);
+    }
+
+    /// The program's output, when it is relayed.
+    pub fn output_mut(&mut self) -> Option<&mut Output> {
+        self.output.as_mut()
     }
 
     /// The ports and addresses listened on, per forward.
@@ -415,8 +438,9 @@ impl Relay {
     /// Waits up to `timeout` (`None`: no limit) for the listeners, the
     /// connections and `extra`, then accepts and relays what is ready.
     /// Whether `extra` became readable is returned; reading it is the
-    /// caller's. An error of `poll` is the only error: the connection
-    /// that fails is closed, the others go on.
+    /// caller's. An error of `poll` is the only error of the forwards: the
+    /// connection that fails is closed, the others go on. The output relay
+    /// fails only where its own `poll` of a destination does.
     pub fn step(
         &mut self,
         extra: Option<BorrowedFd<'_>>,
@@ -462,12 +486,19 @@ impl Relay {
                     }
                 }
             }
+            if let Some(output) = &self.output {
+                for (which, fd, events) in output.wanted() {
+                    fds.push(PollFd::new(fd, events));
+                    slots.push(Slot::Output(which));
+                }
+            }
             let ready = poll(&mut fds, wait)?;
             self.wakeups += 1;
             if ready == 0 {
                 return Ok(Stepped {
                     extra_ready: false,
                     ready: 0,
+                    foreign: None,
                 });
             }
             slots
@@ -482,16 +513,31 @@ impl Relay {
         // Pairs to pump, with whether a hang-up or an error came with them.
         let mut touched: Vec<(usize, usize, bool)> = Vec::new();
         let mut listeners = Vec::new();
+        let mut streams: Vec<Which> = Vec::new();
         for (slot, events) in found {
             match slot {
                 Slot::Extra => extra_ready = true,
                 Slot::Listener(f, l) => listeners.push((f, l)),
+                Slot::Output(which) => {
+                    if !streams.contains(&which) {
+                        streams.push(which);
+                    }
+                }
                 Slot::Pair(f, p) => {
                     let hung = events.contains(Events::HANGUP) || events.contains(Events::ERROR);
                     match touched.iter_mut().find(|(tf, tp, _)| (*tf, *tp) == (f, p)) {
                         Some(entry) => entry.2 |= hung,
                         None => touched.push((f, p, hung)),
                     }
+                }
+            }
+        }
+        let mut foreign = None;
+        if let Some(output) = &mut self.output {
+            for which in streams {
+                foreign = output.pump(which)?;
+                if foreign.is_some() {
+                    break;
                 }
             }
         }
@@ -521,7 +567,11 @@ impl Relay {
         for (f, l) in listeners {
             self.accept(f, l);
         }
-        Ok(Stepped { extra_ready, ready })
+        Ok(Stepped {
+            extra_ready,
+            ready,
+            foreign,
+        })
     }
 
     /// Accepts on listener `l` of forward `f` until its backlog is empty or
