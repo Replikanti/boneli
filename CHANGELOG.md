@@ -2188,14 +2188,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   check over a finished table's keys fails at the first rung in under a
   second. A cost that compares no key, such as a pass over an array of
   tables per `[[a]]` header, is caught by a backstop on the parse's own
-  CPU time from `/proc/thread-self/schedstat`, at most 6,000 ns per input
-  byte (the largest legitimate cost measured is about 1.4 µs per byte
-  under load, such a pass about 30); a run queue wait never counts, so
-  host load does not decide it. Without schedstat the backstop is skipped
-  with a note, except under CI, where that fails. Still unseen: the
-  derived `==`, `Clone` and `Debug` of a table (position by position,
-  linear), and a cost that compares no key below the per-byte bound,
-  which a `--release` build, 2.5 to 10 times cheaper, meets more easily.
+  CPU time from `/proc/thread-self/schedstat`, each shape against itself:
+  on every rung above the first, the own CPU per input byte may grow at
+  most 7 times over the first rung's, which is the cheapest of five
+  groups of parses of at least 20 ms each. The host's speed cancels out
+  (legitimate growth 0.64 to 1.77 on the dev host, loaded or not, and on
+  GitHub's runners, such a pass 30 to 96), and a run queue wait never
+  counts, so host load does not decide it. Without schedstat the
+  backstop is skipped with a note, except under CI, where that fails; a
+  CI step prints each rung's growth. Still unseen: the derived `==`,
+  `Clone` and `Debug` of a table (position by position, linear), and a
+  cost that compares no key and grows less than 7 times by the top rung.
 - `boneli-data-postgres` (#207, ADR-059, amends ADR-056 D2, D3
   and D8): a registered dump's host side is bounded. The open with its
   checks, every chunk read and the end check run on a reader thread per

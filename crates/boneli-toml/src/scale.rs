@@ -27,47 +27,53 @@
 //!    about 525,000 reads at 2^10 keys).
 //! 3. A cost that compares no key, such as an extra pass over an array of
 //!    tables per `[[a]]` header (#217's M6), cannot be counted. A backstop
-//!    bounds the parse's own CPU time instead, the first field of
-//!    `/proc/thread-self/schedstat` read before and after it (as #178,
-//!    ADR-051): `CPU_NS_PER_BYTE` = 6,000 ns per input byte, with no floor.
-//!    Own CPU leaves out every run queue wait, so host load changes it
-//!    1.5 to 3 times (SMT, frequency) where it changed the wall clock 20
-//!    times. Without schedstat the backstop is skipped with a note, except
-//!    under CI (`GITHUB_ACTIONS`), where that fails.
+//!    compares own CPU instead, the first field of
+//!    `/proc/thread-self/schedstat` read before and after a parse (as
+//!    #178, ADR-051), and each shape with itself: its first rung is the
+//!    reference, and on every larger rung the own CPU per input byte may
+//!    grow at most `GROWTH_LIMIT` = 7 times over the reference's. A
+//!    linear parse keeps the factor near 1 at every size; M6 raises it with
+//!    the number of headers. Both sides run on one host, in one profile
+//!    and on one thread, so the host's speed cancels out: GitHub's hosted
+//!    runners parse 2 to 5 times faster than the unloaded dev host and
+//!    give the same factors (table below). Own CPU leaves out every run
+//!    queue wait. Without schedstat the backstop is skipped with a note,
+//!    except under CI (`GITHUB_ACTIONS`), where that fails.
 //!
-//! The budget, from the debug test profile that CI and the validation
-//! suite run: own CPU per input byte of each rung, lowest to highest over
-//! #228's runs (3 unloaded; 10 with 24 spinners in one scope at
-//! CPUQuota=300 %, 97-366 s of wall each), which agree with the planning
-//! runs on #225's tree (at most 1.3 µs):
+//! The reference is the cheapest of `REFERENCE_GROUPS` = 5 groups of
+//! parses of the first rung, each lasting at least `REFERENCE_GROUP_NS` =
+//! 20 ms. One such parse takes 1 to 8 ms on GitHub's runners, whose
+//! schedstat moves in steps of about 1 ms, so a single parse could read
+//! as half or twice its cost, or as 0; a group of 20 ms reads within 5 %.
+//! Taking the cheapest group leaves out moments of contention, which a
+//! parse of a few ms catches far more often than the seconds of a top
+//! rung.
 //!
-//! | shape, top rung | unloaded | 24 spinners |
-//! |---|---|---|
-//! | 2^18 flat / dotted / inline keys (3.3-4.2 MB) | 0.45-1.04 µs | 0.84-1.29 µs |
-//! | 2^16 `[[a]]` (0.79 MB) | 0.19-0.30 µs | 0.44-0.59 µs |
-//! | 2^16 `[tN]` (0.97 MB) | 0.68-0.73 µs | 1.08-1.37 µs |
-//! | 2^16 `[s.tN.u]` (1.55 MB) | 0.48-0.91 µs | 0.94-1.26 µs |
-//! | 2^10 to 2^14 rungs (10-224 kB) | 0.28-1.13 µs | 0.33-1.40 µs |
-//! | M6 on 2^16 `[[a]]` | 30.5 and 33.8 µs | not run |
+//! The limit, from the debug test profile that CI and the validation suite
+//! run: the growth of own CPU per byte over the shape's reference on the
+//! rungs above the first, lowest to highest, and the mutants' at the top
+//! rung, where they fail:
 //!
-//! 6 µs is about the geometric mean of the worst legitimate cost under
-//! load and M6's lower figure (sqrt(1.3 x 30.5) = 6.3 in planning,
-//! sqrt(1.4 x 30.5) = 6.5 here, rounded down): 4.3 times above the one
-//! and 5.1 times below the other. At 4 µs the margin to load would shrink
-//! to under 3 times, the spread between identical runs; at 12 µs a pass of
-//! half M6's cost would pass. The smallest rungs get 61-122 ms for 3-27 ms
-//! of use, so they need no floor. The bound is read after the parse, so M6
-//! fails after its 24-27 s of CPU, not early.
+//! | runs | legitimate | M6, 2^16 `[[a]]` | M6b, 2^16 `[tN]` |
+//! |---|---|---|---|
+//! | dev host, unloaded | 0.64-1.43 | 95.7 | 29.9 |
+//! | dev host, 24 spinners at CPUQuota=300 %, 10 runs | 0.80-1.77 | | |
+//! | 3 GitHub-hosted jobs (AMD EPYC 7763 and 9V45) | 0.96-1.17 | 49.3 | 31.6 |
+//!
+//! 7 is about the geometric mean of the worst legitimate growth under
+//! load and the lowest mutant growth (sqrt(1.77 x 29.9) = 7.3,
+//! rounded down): 4.0 times above the one and 4.3 times below the other.
+//! At the middle rung (2^13) M6 reached 6.6 to 7.9 and M6b 4.3 to 4.7, so
+//! M6 can fail there already; at the top rung both fail after their 10
+//! to 70 s of CPU.
 //!
 //! Seen by none of the three: the derived `==` and `Clone` and the
 //! `Debug` of a table (position by position, linear by construction); a
 //! comparison written on the members inside `value.rs` itself, which
-//! bypasses its counted helpers; and a cost that compares no key below
-//! 6 µs per byte (about a fifth of M6's). A `--release` build is held to
-//! the same bound; measured once unloaded, its parse took at most
-//! 0.25 µs per byte (2.5 to 10 times less than debug per rung) and M6
-//! 13.2 µs, so M6 still fails there, with a margin of 2.2 times instead
-//! of 5.
+//! bypasses its counted helpers; and a cost that compares no key and
+//! grows the per-byte cost less than 7 times by the top rung, under a
+//! quarter of M6b's growth. The factors were measured on the debug
+//! profile only.
 
 use crate::{Error, ErrorKind, Limits, MAX_DEPTH, Table, Value, parse};
 use crate::{key, value};
@@ -90,16 +96,33 @@ fn upper(keys: usize, segments: usize) -> usize {
     12 * segments * (keys.ilog2() as usize + 1)
 }
 
-/// Own CPU time a parse may take per input byte, in ns: the backstop for
-/// a cost that compares no key (see the module doc for its derivation).
-/// Derived on the debug test profile, which CI and the validation suite
-/// run; a `--release` parse is 2.5 to 10 times cheaper and M6 about 2.6
-/// times, so the bound is looser there (module doc).
-const CPU_NS_PER_BYTE: u64 = 6_000;
+/// How many groups of parses of a shape's first rung its reference is the
+/// cheapest of (module doc).
+const REFERENCE_GROUPS: usize = 5;
 
-/// The own CPU a parse of `bytes` input bytes may take, in ns.
-fn cpu_budget(bytes: usize) -> u64 {
-    CPU_NS_PER_BYTE.saturating_mul(u64::try_from(bytes).unwrap_or(u64::MAX))
+/// The own CPU, in ns, a group of reference parses lasts at least:
+/// schedstat moves in steps of about 1 ms on GitHub's hosted runners,
+/// where one parse of a first rung takes 1 to 8 ms, so a group of 20 ms
+/// reads within 5 % (module doc).
+const REFERENCE_GROUP_NS: u64 = 20_000_000;
+
+/// The most parses one reference group makes, a stop for a reading that
+/// never moves.
+const REFERENCE_GROUP_MAX_PARSES: usize = 10_000;
+
+/// The most a larger rung's own CPU per input byte may exceed its shape's
+/// reference per byte, as a factor (module doc for its derivation). Both
+/// sides run on the same host, profile and thread, so the bound does not
+/// depend on how fast the host is.
+const GROWTH_LIMIT: u64 = 7;
+
+/// The cost of a shape's first rung: own CPU per parse, in ns, of the
+/// cheapest of `REFERENCE_GROUPS` groups of parses of its `bytes` input
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reference {
+    used: u64,
+    bytes: usize,
 }
 
 /// The CPU time this thread has run so far, in ns, from the first field
@@ -119,13 +142,48 @@ fn parse_cpu_ns(text: &str) -> Option<u64> {
     field.parse().ok()
 }
 
+/// The own CPU between two readings; a second reading below the first
+/// counts as none. `None` when either is missing.
+fn cpu_used(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    Some(after?.saturating_sub(before?))
+}
+
+/// The own CPU per parse, in ns, of the cheapest of `groups`, each the
+/// own CPU of a group and its number of parses; groups without a parse
+/// count for nothing, and none at all is `None`.
+fn cheapest(groups: &[(u64, usize)]) -> Option<u64> {
+    groups
+        .iter()
+        .filter(|&&(_, parses)| parses > 0)
+        .min_by(|&&(a, m), &&(b, n)| (u128::from(a) * n as u128).cmp(&(u128::from(b) * m as u128)))
+        .map(|&(used, parses)| used / parses as u64)
+}
+
+/// A larger rung's own CPU per byte over its reference's, in thousandths:
+/// `used / bytes` against `reference.used / reference.bytes`, a reference
+/// of 0 ns taken as 1 so that nothing divides by zero.
+fn growth_milli(reference: Reference, used: u64, bytes: usize) -> u128 {
+    let (num, den) = growth_terms(reference, used, bytes);
+    num.saturating_mul(1000) / den
+}
+
+/// `used * reference.bytes` and `reference.used * bytes`, each at least 1
+/// in its divisor role, so that `num / den` is the growth factor and
+/// `num <= limit * den` compares it exactly; saturating, never a panic.
+fn growth_terms(reference: Reference, used: u64, bytes: usize) -> (u128, u128) {
+    let num = u128::from(used).saturating_mul(reference.bytes as u128);
+    let den = u128::from(reference.used.max(1)).saturating_mul(bytes.max(1) as u128);
+    (num, den)
+}
+
 /// The backstop's verdict on a parse.
 #[derive(Debug, PartialEq, Eq)]
 enum Cpu {
-    /// The parse took `used` ns of own CPU, at most `budget`.
-    Within { used: u64, budget: u64 },
-    /// The parse took `used` ns of own CPU, more than `budget`.
-    Over { used: u64, budget: u64 },
+    /// The rung's own CPU per byte grew `growth` thousandths over its
+    /// reference's, at most `GROWTH_LIMIT` times.
+    Within { used: u64, growth: u128 },
+    /// It grew more than `GROWTH_LIMIT` times.
+    Over { used: u64, growth: u128 },
     /// No reading, outside CI: the backstop did not run, and says so.
     Skipped,
     /// No reading under CI (`GITHUB_ACTIONS` set): a failure, so that a
@@ -133,17 +191,17 @@ enum Cpu {
     Unread,
 }
 
-/// Judges the readings `before` and `after` a parse of `bytes` input
-/// bytes. A second reading below the first counts as no CPU.
-fn cpu_verdict(before: Option<u64>, after: Option<u64>, bytes: usize, ci: bool) -> Cpu {
-    let budget = cpu_budget(bytes);
-    match (before, after) {
-        (Some(before), Some(after)) => {
-            let used = after.saturating_sub(before);
-            if used <= budget {
-                Cpu::Within { used, budget }
+/// Judges `used` ns of own CPU for a parse of `bytes` input bytes against
+/// its shape's `reference`; `None` for either is a missing reading.
+fn cpu_verdict(reference: Option<Reference>, used: Option<u64>, bytes: usize, ci: bool) -> Cpu {
+    match (reference, used) {
+        (Some(reference), Some(used)) => {
+            let growth = growth_milli(reference, used, bytes);
+            let (num, den) = growth_terms(reference, used, bytes);
+            if num <= den.saturating_mul(u128::from(GROWTH_LIMIT)) {
+                Cpu::Within { used, growth }
             } else {
-                Cpu::Over { used, budget }
+                Cpu::Over { used, growth }
             }
         }
         _ if ci => Cpu::Unread,
@@ -151,17 +209,26 @@ fn cpu_verdict(before: Option<u64>, after: Option<u64>, bytes: usize, ci: bool) 
     }
 }
 
-/// Parses `input` and checks, in this order: the `Key` comparisons it made,
-/// at least one for every key but the first, which leaves a counter that
-/// never ran no way to pass, and at most `upper(keys, segments)`; that it
-/// read no key of a finished `Table` (`value::count`); and that its own
-/// CPU time stayed within `cpu_budget` of the input's length.
-fn counted(what: &str, keys: usize, segments: usize, input: &str) -> Result<Table, Error> {
+/// Parses `input` and checks the `Key` comparisons it made, at least one
+/// for every key but the first, which leaves a counter that never ran no
+/// way to pass, and at most `upper(keys, segments)`, then that it read no
+/// key of a finished `Table` (`value::count`). On a shape's first rung
+/// (`reference` still `None`) it then measures the shape's reference,
+/// the cheapest of `REFERENCE_GROUPS` groups of parses; on a larger one
+/// it checks
+/// that the own CPU per byte grew at most `GROWTH_LIMIT` times over it.
+fn counted(
+    what: &str,
+    keys: usize,
+    segments: usize,
+    input: &str,
+    reference: &mut Option<Reference>,
+) -> Result<Table, Error> {
     key::count::take();
     value::count::take();
     let before = cpu_ns();
     let parsed = parse(input.as_bytes(), &limits());
-    let after = cpu_ns();
+    let used = cpu_used(before, cpu_ns());
     let comparisons = key::count::take();
     let finished = value::count::take();
     let (low, high) = (keys - 1, upper(keys, segments));
@@ -175,20 +242,57 @@ fn counted(what: &str, keys: usize, segments: usize, input: &str) -> Result<Tabl
          (value::count in value.rs counts them)"
     );
     let ci = std::env::var_os("GITHUB_ACTIONS").is_some();
-    let cpu = match cpu_verdict(before, after, input.len(), ci) {
-        Cpu::Within { used, budget } => format!(
-            "{used} ns own CPU ({} ns per byte of {}), at most {budget}",
-            used / u64::try_from(input.len().max(1)).unwrap_or(u64::MAX),
-            input.len()
-        ),
-        Cpu::Over { used, budget } => panic!(
-            "{what}: {used} ns own CPU for {} bytes, more than {budget} ({CPU_NS_PER_BYTE} ns per byte)",
-            input.len()
-        ),
-        Cpu::Skipped => String::from("own CPU not checked: /proc/thread-self/schedstat unread"),
-        Cpu::Unread => panic!(
-            "{what}: /proc/thread-self/schedstat unread under CI, so the CPU backstop cannot run"
-        ),
+    let bytes = input.len();
+    let cpu = match *reference {
+        None => {
+            let mut groups = Vec::with_capacity(REFERENCE_GROUPS);
+            for _ in 0..REFERENCE_GROUPS {
+                let Some(start) = cpu_ns() else { break };
+                let mut parses = 0;
+                let mut used = 0;
+                while used < REFERENCE_GROUP_NS && parses < REFERENCE_GROUP_MAX_PARSES {
+                    drop(parse(input.as_bytes(), &limits()));
+                    parses += 1;
+                    let Some(now) = cpu_ns() else { break };
+                    used = now.saturating_sub(start);
+                }
+                groups.push((used, parses));
+            }
+            key::count::take();
+            value::count::take();
+            let least = if groups.len() == REFERENCE_GROUPS {
+                cheapest(&groups)
+            } else {
+                None
+            };
+            match least {
+                Some(used) => {
+                    *reference = Some(Reference { used, bytes });
+                    format!("reference {used} ns own CPU for {bytes} bytes")
+                }
+                None if ci => panic!(
+                    "{what}: /proc/thread-self/schedstat unread under CI, so the CPU backstop cannot run"
+                ),
+                None => String::from("own CPU not checked: /proc/thread-self/schedstat unread"),
+            }
+        }
+        Some(_) => match cpu_verdict(*reference, used, bytes, ci) {
+            Cpu::Within { used, growth } => format!(
+                "{used} ns own CPU for {bytes} bytes, per byte {}.{:03} times the reference, at most {GROWTH_LIMIT}",
+                growth / 1000,
+                growth % 1000
+            ),
+            Cpu::Over { used, growth } => panic!(
+                "{what}: {used} ns own CPU for {bytes} bytes, per byte {}.{:03} times its \
+                 reference, more than {GROWTH_LIMIT}",
+                growth / 1000,
+                growth % 1000
+            ),
+            Cpu::Skipped => String::from("own CPU not checked: /proc/thread-self/schedstat unread"),
+            Cpu::Unread => panic!(
+                "{what}: /proc/thread-self/schedstat unread under CI, so the CPU backstop cannot run"
+            ),
+        },
     };
     eprintln!("{what}: {comparisons} key comparisons, at most {high}; {cpu}");
     parsed
@@ -209,16 +313,18 @@ fn lookup<'t>(t: &'t Table, path: &[&str]) -> Option<&'t Value> {
 
 #[test]
 fn many_keys_not_quadratic() {
+    let mut refs = [None; 4];
     for n in [1 << 10, 1 << 14, 1 << 18] {
         let last = format!("k{}", n - 1);
         let input: String = (0..n).map(|i| format!("k{i} = {i}\n")).collect();
-        let t = counted(&format!("{n} keys"), n, n, &input).expect("flat keys");
+        let t = counted(&format!("{n} keys"), n, n, &input, &mut refs[0]).expect("flat keys");
         assert_eq!(t.len(), n);
         let top = i64::try_from(n - 1).expect("small");
         assert_eq!(t.get(&last), Some(&Value::Integer(top)));
 
         let input: String = (0..n).map(|i| format!("a.k{i} = 0\n")).collect();
-        let t = counted(&format!("{n} dotted keys"), n, 2 * n, &input).expect("dotted keys");
+        let t = counted(&format!("{n} dotted keys"), n, 2 * n, &input, &mut refs[1])
+            .expect("dotted keys");
         assert_eq!(table_len(&t, "a"), Some(n));
 
         let mut input = String::from("a = {");
@@ -229,7 +335,8 @@ fn many_keys_not_quadratic() {
             input.push_str(&format!("k{i} = 0"));
         }
         input.push('}');
-        let t = counted(&format!("{n} inline keys"), n, n + 1, &input).expect("inline keys");
+        let t = counted(&format!("{n} inline keys"), n, n + 1, &input, &mut refs[2])
+            .expect("inline keys");
         assert_eq!(table_len(&t, "a"), Some(n));
 
         // The duplicate is found after the whole table was read.
@@ -240,6 +347,7 @@ fn many_keys_not_quadratic() {
             n,
             n + 2,
             &input,
+            &mut refs[3],
         )
         .expect_err("duplicate key");
         assert_eq!(e.kind(), ErrorKind::DuplicateKey);
@@ -248,20 +356,23 @@ fn many_keys_not_quadratic() {
 
 #[test]
 fn many_tables_not_quadratic() {
+    let mut refs = [None; 3];
     for n in [1 << 10, 1 << 13, 1 << 16] {
         let input = "[[a]]\nx = 1\n".repeat(n);
-        let t = counted(&format!("{n} [[a]]"), n, 2 * n, &input).expect("arrays of tables");
+        let t = counted(&format!("{n} [[a]]"), n, 2 * n, &input, &mut refs[0])
+            .expect("arrays of tables");
         assert_eq!(
             t.get("a").and_then(Value::as_array).map(<[Value]>::len),
             Some(n)
         );
 
         let input: String = (0..n).map(|i| format!("[t{i}]\nx = 1\n")).collect();
-        let t = counted(&format!("{n} [tN]"), n, 2 * n, &input).expect("tables");
+        let t = counted(&format!("{n} [tN]"), n, 2 * n, &input, &mut refs[1]).expect("tables");
         assert_eq!(t.len(), n);
 
         let input: String = (0..n).map(|i| format!("[s.t{i}]\n[s.t{i}.u]\n")).collect();
-        let t = counted(&format!("{n} [s.tN.u]"), n, 5 * n, &input).expect("nested tables");
+        let t = counted(&format!("{n} [s.tN.u]"), n, 5 * n, &input, &mut refs[2])
+            .expect("nested tables");
         let last = format!("t{}", n - 1);
         assert!(lookup(&t, &["s", &last, "u"]).is_some());
     }
@@ -328,57 +439,114 @@ fn schedstat_text_is_parsed_strictly() {
     }
 }
 
-/// 6,000 ns of own CPU per input byte, with no floor and no overflow.
+/// The growth factor is per byte on both sides, never divides by zero and
+/// never overflows.
 #[test]
-fn cpu_budget_is_six_microseconds_per_byte() {
-    assert_eq!(CPU_NS_PER_BYTE, 6_000);
-    assert_eq!(cpu_budget(786_432), 4_718_592_000);
-    assert_eq!(cpu_budget(11_000), 66_000_000);
-    assert_eq!(cpu_budget(0), 0);
-    assert_eq!(cpu_budget(usize::MAX), u64::MAX);
+fn growth_is_per_byte_on_both_sides() {
+    let reference = Reference {
+        used: 1_000_000,
+        bytes: 10_000,
+    };
+    assert_eq!(growth_milli(reference, 2_000_000, 20_000), 1_000);
+    assert_eq!(growth_milli(reference, 4_000_000, 20_000), 2_000);
+    assert_eq!(growth_milli(reference, 500_000, 20_000), 250);
+    let zero = Reference { used: 0, bytes: 10 };
+    assert_eq!(growth_milli(zero, 5, 10), 5_000);
+    assert_eq!(growth_milli(reference, 5, 0), 50);
+    let huge = Reference {
+        used: 1,
+        bytes: usize::MAX,
+    };
+    assert_eq!(growth_milli(huge, u64::MAX, 1), u128::MAX);
+    assert_eq!(REFERENCE_GROUPS, 5);
+    assert_eq!(REFERENCE_GROUP_NS, 20_000_000);
+    assert_eq!(GROWTH_LIMIT, 7);
 }
 
-/// The verdict on two readings: at the budget passes, one ns over fails, a
+/// The reference is the group with the least own CPU per parse, compared
+/// exactly, not the group with the least CPU; a group without a parse
+/// counts for nothing.
+#[test]
+fn reference_takes_the_cheapest_group() {
+    assert_eq!(cheapest(&[]), None);
+    assert_eq!(cheapest(&[(0, 0)]), None);
+    assert_eq!(cheapest(&[(21_000_000, 7)]), Some(3_000_000));
+    // 20 ms over 10 parses is cheaper than 21 ms over 7 or 2 ms over 1.
+    assert_eq!(
+        cheapest(&[(21_000_000, 7), (20_000_000, 10), (2_000_000, 1), (5, 0)]),
+        Some(2_000_000)
+    );
+    assert_eq!(
+        cheapest(&[(21_000_000, 7), (20_000_000, 10)]),
+        Some(2_000_000)
+    );
+    // 2,000,001 ns per parse against 2,000,000.1: the second is cheaper.
+    assert_eq!(
+        cheapest(&[(2_000_001, 1), (20_000_001, 10)]),
+        Some(2_000_000)
+    );
+    assert_eq!(cheapest(&[(u64::MAX, usize::MAX), (1, 1)]), Some(1));
+}
+
+/// The verdict on a larger rung: exactly at the limit passes, the least
+/// excess fails even where the printed factor rounds down to the limit, a
 /// second reading below the first counts as no CPU, and a missing reading
 /// skips locally but fails under CI.
 #[test]
 fn cpu_backstop_verdicts() {
-    let budget = cpu_budget(1_000);
+    let reference = Reference {
+        used: 1_000,
+        bytes: 1_000,
+    };
+    let limit = GROWTH_LIMIT;
     for ci in [false, true] {
+        let v = |used: u64, bytes: usize| cpu_verdict(Some(reference), Some(used), bytes, ci);
         assert_eq!(
-            cpu_verdict(Some(10), Some(10 + budget - 1), 1_000, ci),
+            v(limit * 1_000 - 1, 1_000),
             Cpu::Within {
-                used: budget - 1,
-                budget
+                used: limit * 1_000 - 1,
+                growth: u128::from(limit) * 1_000 - 1
             }
         );
         assert_eq!(
-            cpu_verdict(Some(10), Some(10 + budget), 1_000, ci),
+            v(limit * 1_000, 1_000),
             Cpu::Within {
-                used: budget,
-                budget
+                used: limit * 1_000,
+                growth: u128::from(limit) * 1_000
             }
         );
         assert_eq!(
-            cpu_verdict(Some(10), Some(10 + budget + 1), 1_000, ci),
+            v(limit * 1_000 + 1, 1_000),
             Cpu::Over {
-                used: budget + 1,
-                budget
+                used: limit * 1_000 + 1,
+                growth: u128::from(limit) * 1_000 + 1
+            }
+        );
+        // 7.000333 times prints as 7.000 and still fails.
+        assert_eq!(
+            v(limit * 3_000 + 1, 3_000),
+            Cpu::Over {
+                used: limit * 3_000 + 1,
+                growth: u128::from(limit) * 1_000
             }
         );
         assert_eq!(
-            cpu_verdict(Some(10), Some(3), 1_000, ci),
-            Cpu::Within { used: 0, budget }
-        );
-        assert_eq!(
-            cpu_verdict(Some(0), Some(1), 0, ci),
-            Cpu::Over { used: 1, budget: 0 }
+            cpu_verdict(Some(reference), cpu_used(Some(10), Some(3)), 1_000, ci),
+            Cpu::Within { used: 0, growth: 0 }
         );
     }
+    assert_eq!(cpu_used(Some(10), Some(25)), Some(15));
     for (before, after) in [(None, Some(5)), (Some(5), None), (None, None)] {
-        assert_eq!(cpu_verdict(before, after, 1_000, false), Cpu::Skipped);
-        assert_eq!(cpu_verdict(before, after, 1_000, true), Cpu::Unread);
+        let used = cpu_used(before, after);
+        assert_eq!(used, None);
+        assert_eq!(
+            cpu_verdict(Some(reference), used, 1_000, false),
+            Cpu::Skipped
+        );
+        assert_eq!(cpu_verdict(Some(reference), used, 1_000, true), Cpu::Unread);
     }
+    assert_eq!(cpu_verdict(None, Some(5), 1_000, false), Cpu::Skipped);
+    assert_eq!(cpu_verdict(None, Some(5), 1_000, true), Cpu::Unread);
 }
 
 /// The parse of a document with a child table, an inline table in an
