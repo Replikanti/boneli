@@ -2241,16 +2241,16 @@
    "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
    "epic": null,
    "order": 87,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3416f4ef",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan approved at STOP 1 on 2026-12-03 (plan comment 7371745292, decisions A and B applied); released again to give its medium place to parked P1 work (operator, 2026-12-03); next step is implementation, full implementer lane",
-   "updated_at": "2026-12-03T21:38:47+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T06:07:07+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2690,14 +2690,6 @@
   {
    "at": "2026-12-07T22:43:51+00:00",
    "issue": 228,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-07T22:43:51+00:00",
-   "issue": 228,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -3086,6 +3078,14 @@
    "to": "done",
    "by": "2d373cf9",
    "note": null
+  },
+  {
+   "at": "2026-12-08T06:07:07+00:00",
+   "issue": 198,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3416f4ef",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3119,7 +3119,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T06:06:59+00:00",
+ "updated_at": "2026-12-08T06:07:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
