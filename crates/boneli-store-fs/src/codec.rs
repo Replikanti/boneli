@@ -1585,9 +1585,6 @@ mod tests {
         checks
     }
 
-    /// Events of every kind, with every value of every enum, every text of
-    /// [`texts`], zero and `u64::MAX` usage and a citation line of
-    /// `u32::MAX`, and every patch check of [`every_patch_check`].
     /// The four transcripts, the stored one under `t` plus a marker so a
     /// blank text still makes a reference.
     fn transcripts(t: &str) -> [Transcript; 4] {
@@ -1599,6 +1596,9 @@ mod tests {
         ]
     }
 
+    /// Events of every kind, with every value of every enum, every text of
+    /// [`texts`], zero and `u64::MAX` usage and a citation line of
+    /// `u32::MAX`, and every patch check of [`every_patch_check`].
     fn every_event() -> Vec<RunEvent> {
         let mut events = Vec::new();
         for (k, check) in every_patch_check().into_iter().enumerate() {

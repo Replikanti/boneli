@@ -94,7 +94,9 @@ pub enum Transcript {
     /// No model ran in this job: it failed before the model started, or it
     /// was not an agent job.
     NotRun,
-    /// The model ran, but no transcript was stored.
+    /// A model may have run, but no transcript was stored. An exec error
+    /// does not say whether the program started, so this claims only that
+    /// no transcript exists; `NotRun` is the firm "no model ran".
     NotStored,
 }
 

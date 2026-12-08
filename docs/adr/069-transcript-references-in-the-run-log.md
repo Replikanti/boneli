@@ -28,12 +28,13 @@ them into one `null`:
    that runs no model);
 3. no model ran in this job (a failure before the model, or a job that is
    not an agent's);
-4. the model ran but no transcript was stored (the sandbox's exec failed,
-   or the store did);
+4. a model may have run but no transcript was stored (the sandbox's exec
+   failed, or the store did; an exec error does not tell whether the
+   program started, so a model may or may not have run);
 5. the event is not an agent job's.
 
-The fourth is the gap this issue is about: money was spent and nothing
-can be audited. It must be visible in the log, not a `null` next to the
+The fourth is the gap this issue is about: money may have been spent and
+nothing can be audited. It must be visible in the log, not a `null` next to the
 harmless second and third.
 
 ## Decision
@@ -46,7 +47,11 @@ harmless second and third.
   store the run uses.
 - `NotProduced`: the adapter keeps no transcripts.
 - `NotRun`: no model ran in this job.
-- `NotStored`: a model ran, but no transcript was stored.
+- `NotStored`: a model may have run, but no transcript was stored. An
+  exec error from the `Sandbox` port does not say whether the program
+  started (a failed spawn and a kill after claude began look the same),
+  so `NotStored` claims only that no transcript exists, not that a model
+  ran. `NotRun` stays a firm "no model ran".
 
 The fifth fact of the context is the absence of the field: only agent
 events carry one.
@@ -192,7 +197,8 @@ reference escaped at 6 bytes per byte would fit up to
   the request, the snapshot, the pod's creation, and the writers or
   services) give `NotRun`;
 - the exec failing in the sandbox (no output to read) and a failing
-  `Evidence::put` give `NotStored`;
+  `Evidence::put` give `NotStored`; for the exec failure this includes a
+  program that never started, which the port does not tell apart;
 - the 17 failures after claude ran (`after()`) and a judged failure with a
   stored transcript give `Stored(r)`, as do the 4 successes, `r` being the
   reference in the job's record.
@@ -222,7 +228,7 @@ result figures, and the run log now names the transcript.
   in its log line, and the value survives disk and replay. The app corpus
   grows from 2,978 to 3,131 scenarios (40 to 44 hand-written, 34 to 38
   bases, 2,938 to 3,087 fault scenarios, 171 to 175 exact expectations).
-- `NotStored` makes a spent but unauditable job visible to whatever reads
+- `NotStored` makes a possibly spent but unauditable job visible to whatever reads
   the log, but does not fail the job by itself: the adapter decides, and
   the Claude Code adapter fails it (ADR-053, D8).
 - Logs written before this change are unreadable. No runner has shipped,
