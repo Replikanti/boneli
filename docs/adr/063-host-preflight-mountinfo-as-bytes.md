@@ -54,10 +54,14 @@ Fedora module (`orangefs.ko.xz`, 7.3.6) carries the string `pvfs2`. No
 kernel registers `orangefs`, so an upper or lower directory on OrangeFS
 passed on its own type.
 
-The other mountinfo readers of the workspace already read bytes
-(`boneli-sys`'s cgroup parser, `boneli-data-postgres`, ADR-059 D3) or
-read the pod's own mount namespace, whose mount points are the adapter's
-fixed paths and names of an ASCII grammar (`boneli-shim`).
+The other production mountinfo readers of the workspace already read
+bytes (`boneli-sys`'s cgroup parser and nsdelegate check,
+`boneli-data-postgres`, ADR-059 D3) or read the pod's own mount
+namespace, whose mount points are the adapter's fixed paths and names of
+an ASCII grammar (`boneli-shim`). Two test helpers of `boneli-sys`
+(`tests/boneli_sys_tests/mounts.rs` and `support/probe.rs`) still read
+the host's file with `read_to_string`; they run only in host tests and
+would fail, not pass, on a host with a mount point that is not UTF-8.
 
 ## Decision
 
