@@ -2241,7 +2241,7 @@
    "title": "boneli-sandbox-linux: close the stacked-root known limits of ADR-049 D6 (mirror types, cloned file system ids)",
    "epic": null,
    "order": 87,
-   "state": "claimed",
+   "state": "implementing",
    "owner": "3416f4ef",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2250,7 +2250,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T06:07:07+00:00",
+   "updated_at": "2026-12-08T06:08:26+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2688,14 +2688,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-07T22:43:51+00:00",
-   "issue": 228,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-07T22:48:14+00:00",
    "issue": 13,
    "from": "pr-review",
@@ -3086,6 +3078,14 @@
    "to": "claimed",
    "by": "3416f4ef",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T06:08:26+00:00",
+   "issue": 198,
+   "from": "claimed",
+   "to": "implementing",
+   "by": "3416f4ef",
+   "note": null
   }
  ],
  "open": [
@@ -3119,7 +3119,7 @@
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T06:07:34+00:00",
+ "updated_at": "2026-12-08T06:08:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
