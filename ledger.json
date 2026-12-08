@@ -2391,16 +2391,16 @@
    "title": "boneli-sandbox-linux: read mountinfo as bytes in the host preflight and fix the OrangeFS type name",
    "epic": null,
    "order": 93,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "2d373cf9",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T21:48:32+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T00:24:19+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2613,14 +2613,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T03:11:42+00:00",
-   "issue": 13,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "0cc9fde2",
-   "note": "PRs 1-2 of 4 merged (#206 seal caps, #211 format and port); PR 3 (pod adapter) in progress"
-  },
   {
    "at": "2026-12-04T04:23:14+00:00",
    "issue": 13,
@@ -3012,6 +3004,14 @@
    "to": "done",
    "by": "50b257fa",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:24:19+00:00",
+   "issue": 210,
+   "from": "ready",
+   "to": "claimed",
+   "by": "2d373cf9",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3043,7 +3043,7 @@
   231
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:24:12+00:00",
+ "updated_at": "2026-12-08T00:24:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
