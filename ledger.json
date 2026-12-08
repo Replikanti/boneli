@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "4a0c274a",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T00:41:39+00:00",
+   "updated_at": "2026-12-08T00:53:35+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2614,14 +2614,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-04T08:13:06+00:00",
-   "issue": 221,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
    "at": "2026-12-04T08:59:55+00:00",
    "issue": 12,
    "from": "pr-review",
@@ -3012,6 +3004,14 @@
    "to": "implementing",
    "by": "bb4cba42",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:53:35+00:00",
+   "issue": 17,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "4a0c274a",
+   "note": null
   }
  ],
  "open": [
@@ -3043,7 +3043,7 @@
   231
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:47:34+00:00",
+ "updated_at": "2026-12-08T00:53:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
