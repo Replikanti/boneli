@@ -2660,25 +2660,33 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 234,
+   "title": "boneli-sys: bound the probe output reads in run_in and run_probe_host so a silent hang fails by assertion",
+   "epic": null,
+   "order": 104,
+   "state": "claimed",
+   "owner": "e53b43c9",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-08T01:06:30+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T17:40:46+00:00",
-   "issue": 224,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-07T17:56:12+00:00",
-   "issue": 209,
-   "from": "pr-review",
-   "to": "done",
-   "by": "2876aa8a",
-   "note": null
-  },
   {
    "at": "2026-12-07T17:56:16+00:00",
    "issue": 216,
@@ -3062,6 +3070,22 @@
    "to": "implementing",
    "by": "7b702468",
    "note": null
+  },
+  {
+   "at": "2026-12-08T01:06:30+00:00",
+   "issue": 234,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T01:06:30+00:00",
+   "issue": 234,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e53b43c9",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3092,10 +3116,11 @@
   228,
   231,
   232,
-  233
+  233,
+  234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T01:01:07+00:00",
+ "updated_at": "2026-12-08T01:06:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
