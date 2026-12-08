@@ -665,11 +665,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "711cd172",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T10:25:52+00:00",
+   "updated_at": "2026-12-08T10:26:00+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -682,10 +682,10 @@
     "runner"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2715,14 +2715,6 @@
  "log": [
   {
    "at": "2026-12-08T00:19:02+00:00",
-   "issue": 17,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4a0c274a",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-08T00:19:02+00:00",
    "issue": 204,
    "from": "ready",
    "to": "claimed",
@@ -3112,6 +3104,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-08T10:26:00+00:00",
+   "issue": 32,
+   "from": "ready",
+   "to": "claimed",
+   "by": "711cd172",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3143,7 +3143,7 @@
   243
  ],
  "xopen": [],
- "updated_at": "2026-12-08T10:25:52+00:00",
+ "updated_at": "2026-12-08T10:26:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
