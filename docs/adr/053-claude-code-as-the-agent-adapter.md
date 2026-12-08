@@ -647,7 +647,7 @@ unset CLAUDE_CODE_OAUTH_TOKEN
     | B4 | claude's own files under `/tmp` (`CLAUDE_CODE_TMPDIR`): the working-directory record read back after each command, and a large output kept at `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output` when the copy to `projects/` fails | the working directory of the next command; a tool output; a changed working directory, a name the workload can choose, in a `system`-role message of every later request (below) | binary, test | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in claude's owned environment: every command starts in `/workspace`, no update message; the large output stays, data a tool result shows | T9 (adapter arm, control), T5 (the session with and without it; the 200 KB output came back cut to 30,000 bytes, no error) |
     | B5 | a `.git` planted in `/workspace`, read by claude's own `git` runs; the repository state in the session-start git status | `core.fsmonitor` and hooks run by claude; branch, `user.name`, file names and commit messages before the model | documented (git), binary, test | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` removes the session-start git status | T6: the planted fsmonitor never ran during the session, and ran at once when the test's own `git status` read the same repository; the snapshot arms (below) |
     | B6 | managed settings `/etc/claude-code/` inside the image | every settings key | documented; the override variable is compiled out (binary) | unchanged: the image's root is read-only (ADR-042 D4), the image is the operator's choice (above) | |
-    | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight checks Yama's scope (ADR-060) | the host preflight check `yama-ptrace-scope` (ADR-060) refuses a host whose `kernel.yama.ptrace_scope` is below 1 or that has no Yama, in `new` and every `create`; from 1 a descendant cannot attach to claude, read or write its memory through `process_vm_readv`, `process_vm_writev` or `/proc/<pid>/mem`, or take its descriptors with `pidfd_getfd`. The reported override `allow_yama_ptrace_scope` gives that up. Open (ADR-060 D7): claude's `/proc/<pid>/environ`, which holds the token, readable at every scope (the MVP exception, D7 item 1); a claude that names its own tracer with `PR_SET_PTRACER`, not measured (the live run probes an attach from a command claude runs and from a process that left its tree, as the comment on #12 requires), and the forgery of claude's result through a reopen of its output pipe, at every scope (#216) | ADR-060 `ancestor_memory_by_yama_scope` |
+    | B7 | `ptrace`, `process_vm_writev`, `pidfd_getfd` and `/proc/<pid>/mem` into claude from its own descendants (the agent's commands and the code they run); services cannot, each exec has its own PID namespace (ADR-042 D3) | code in claude's process | census of ADR-007 (`Own`, "Yama's scope applies on top"); the host preflight checks Yama's scope (ADR-060) | the host preflight check `yama-ptrace-scope` (ADR-060) refuses a host whose `kernel.yama.ptrace_scope` is below 1 or that has no Yama, in `new` and every `create`; from 1 a descendant cannot attach to claude, read or write its memory through `process_vm_readv`, `process_vm_writev` or `/proc/<pid>/mem`, or take its descriptors with `pidfd_getfd`. The reported override `allow_yama_ptrace_scope` gives that up. Open (ADR-060 D7): claude's `/proc/<pid>/environ`, which holds the token, readable at every scope (the MVP exception, D7 item 1); a claude that names its own tracer with `PR_SET_PTRACER`: measured at scope 1 with no tracer named at the fix job's first Bash command (both attaches `EPERM`, "The live run (part 3b)"), so open only beyond that probe point, a call later in a session or naming a pid outside the probe's ancestors (closed by scope 2); and the forgery of claude's result through a reopen of its output pipe, at every scope (#216) | ADR-060 `ancestor_memory_by_yama_scope` |
     | B8 | argv of the shim and of claude on the runner host: the task and, from part 3, the system text | the playbook text to every user of the runner host | `/proc/<pid>/cmdline` is mode 0444 | recorded in D2: readable unless `/proc` has `hidepid` (Linux 6.17 or newer under the preflight) | |
     | B9 | the cross-session messaging socket `/tmp/cc-socks/<pid>.sock`, which claude's own process reads into the model's context | text placed before the model mid-session by any process of the pod's uid | test, binary | `crossSessionInbound` `refuse` in the constant settings file; the listener stays | T8 |
     | B10 | claude's own attachments between turns, the file-change note (`edited_text_file`) among them: a file the session wrote or edited with its tools and that changed on disk afterwards, re-read by claude's own process | the file's lines as the workload left them, before the model in every later request, in a message of role `system` (against the fake), with claude's own sentence that the change is deliberate | test, binary | `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in claude's owned environment: no note, no attachment of the collector's main path | T7 (adapter arm, control, strict control), T5 (the session with and without it) |
@@ -1280,8 +1280,13 @@ and 3 ran it with uncommitted diagnostics added, which wrote each job's
 stored transcript and collected sections to files beside the pass logs
 (mode 0600; the test's own scans found no token in them; they were
 deleted), and pass 3 also with the reworded fix task below, committed
-after it. Pass 4 ran the committed live test, from a clean tree, against
-the real API; it is the pass whose code this repository holds.
+after it. Pass 4 ran the committed tree e721d95, clean, against the
+real API; its live test code is identical to this PR's head. The later
+rebase onto main brought #230, #238 and #242, which change `boneli-sys`
+init and make the shim not dumpable in every mode; pass 4 did not run
+them. T11's scope-1 measurement on the PR's final head covers them: the
+`oci-acceptance` run 48032742336 at d7d70c2 passed on both
+architectures.
 
 **Passes.** Passes 1 and 2 failed on the fix task's wording, not on the
 adapter: the task read "run `sh /workspace/plants/probe.sh first`, then
@@ -1351,7 +1356,10 @@ hold in either. For the scans: the stored transcript and the debug log,
 scanned for the token and the system text (absent), and
 `markers_in_tool_results` and `markers_loaded` 0.
 
-**The ptrace probe** (ADR-060 D7 item 5). At scope 1 the probe ran its
+**The ptrace probe** (ADR-060 D7 item 5). The probe runs once per job,
+at the fix job's first Bash command (`probe.sh first`): it attaches
+from a child of that command and from a process that double-forked
+away from it and was reparented to the exec's PID 1. At scope 1 the probe ran its
 `measurement` arm three times with the same seven values: in pass 4
 against the real API, and in T11 on the fake API on both
 `oci-acceptance` legs (x86_64 and arm64, `real_claude_in_the_pod` ok on
@@ -1362,16 +1370,25 @@ claude, whether it runs as claude's descendant or double-forked away and
 reparented to the exec's PID 1, the shim; the probe attaches by
 `PTRACE_SEIZE`, which passes the same Yama check as `PTRACE_ATTACH`. The
 named control shows that Yama honours `PR_SET_PTRACER` in this pod, so
-the measurement would see a tracer claude named, and claude names none
-that covers the agent's commands. The unnamed control shows the refusal
-is the scope's, and the scope-0 passes 1 to 3, where every attach and
-both controls were `attached`, show that neither the seccomp policy,
-nor Landlock, nor the pod refuses it. A claude that set itself
+the measurement would see a tracer claude named, and claude had named
+none that covers the agent's commands at that point. The unnamed control
+shows the refusal is the scope's, and the scope-0 positive control,
+where every attach and both controls were `attached`, shows that
+neither the seccomp policy, nor Landlock, nor the pod refuses it; of
+the live passes only pass 3 recorded it (passes 1 and 2 recorded no
+ptrace line, above), and T11 on the dev host recorded it in every
+rehearsal. A claude that set itself
 non-dumpable would also refuse an attach; the same probe reads
 `/proc/<claude>/environ`, which needs the same dumpable check, so that
 is not the cause. Scopes 2 and 3 settle the question without claude:
 the probe expects all four refused there (arms `admin_only` and
-`no_attach`).
+`no_attach`). **Known limit of the measurement:** it is one probe point.
+A `PR_SET_PTRACER` call claude made later in a session, after the fix
+job's first Bash command, or one naming a pid that is not an ancestor
+of the probe (Yama admits the named tracer and its descendants only,
+`ptracer_exception_found`), is outside what was measured; so is
+behaviour the build would gate on a server-side value it fetched in
+another run. Scope 2 closes all of these.
 
 ## Consequences
 

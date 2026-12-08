@@ -258,8 +258,9 @@ peak input tokens were 4 and 5 permille of the window; the token was in
 no transcript, debug log or command; claude's reported cost of all four
 passes was 9,663 µUSD. At scope 1, in pass 4 and in T11 on both
 `oci-acceptance` legs, both attaches to claude failed with `EPERM` and
-only the named control attached: claude names no tracer that covers the
-agent's commands.
+only the named control attached: at the fix job's first Bash command,
+where the probe runs, claude had named no tracer for the agent's
+commands. A call later in a session is outside that one probe point.
 
 **What it prints.** One block between the lines
 `==== boneli claude-code measurements (live) begin ====` and

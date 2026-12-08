@@ -1583,8 +1583,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   TLS hides and its stand-ins, 9,663 µUSD reported for all four
   passes, and the ptrace probe at scope 1 (pass 4 and T11 on both
   `oci-acceptance` legs): both attaches to claude `EPERM`, only the
-  named control attached, so claude names no tracer for the agent's
-  commands; ADR-060 D7 item 5 records it. The probe's arms follow the
+  named control attached, so at the fix job's first Bash command claude
+  had named no tracer for the agent's commands (one probe point, a
+  known limit of the measurement); ADR-060 D7 item 5 records it. The probe's arms follow the
   scope: `measurement` at 1, `admin_only` at 2 and `no_attach` at 3
   (all four refused), `positive_control` at 0. The token-file test's
   socket moves to a short directory when its path would pass the
