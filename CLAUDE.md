@@ -249,6 +249,16 @@ systemd-run --user --scope -q -p Delegate=yes \
   the throwaway VM). `stacked_roots_on_real_overlays` checks ADR-049 D7
   on them; `floor.yml` sets it, and where it is unset the test prints
   `skipped:` and passes.
+- `BONELI_SANDBOX_LINUX_DISK`: the directory of the disk fixtures of
+  `ci.yml`'s `sandbox` legs (step "Disk fixtures": 2 GiB images of ext4
+  without fast commits, xfs with and without parent pointers and btrfs,
+  loop-mounted as root on the throwaway runner, listed in its file
+  `fixtures`). `seal_disk_budget_on_real_file_systems` seals 2,000-node
+  samples on each, prints every charge next to what the file system's
+  used bytes grew by, which it must cover, and refuses a sample over a
+  budget of half its charge (ADR-063). `BONELI_SANDBOX_LINUX_DISK_EXPECT`
+  names the fixtures the run must find, exactly; where both are unset
+  the test prints `skipped:` and passes.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the
   real adapter; its `wall-limit` runs a command of 20 s to its end.
 - `linux_sandbox_passes_isolation` is the isolation suite (ADR-055) on the

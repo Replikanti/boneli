@@ -40,8 +40,8 @@ use boneli_oci::OciImageStore;
 use boneli_replica_toml::config::{Argv, Suite};
 use boneli_replica_toml::verdict::file_test;
 use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, load};
-use boneli_sandbox_linux::LinuxSandbox;
 use boneli_sandbox_linux::tree::{MAX_SEAL_NODES, SEAL_METADATA_BUDGET};
+use boneli_sandbox_linux::{DEFAULT_LAYER_DISK_BUDGET, LinuxSandbox};
 
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
@@ -386,6 +386,9 @@ struct Recorder {
     seen: Mutex<Vec<Seen>>,
     /// The last report the adapter read (`cat --`), for a refused one.
     report: Mutex<Vec<u8>>,
+    /// The disk charge of every layer sealed, as the seal counted it
+    /// (ADR-064).
+    charges: Mutex<Vec<u64>>,
 }
 
 impl Recorder {
@@ -565,12 +568,19 @@ impl Sandbox for Recorder {
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         let started = Instant::now();
         let layer = self.pod.seal(id, paths);
+        let charge = layer.as_ref().ok().and_then(|l| self.pod.layer_charge(l));
         println!(
-            "replica acceptance: seal of {} path(s): {:.1} s, {}",
+            "replica acceptance: seal of {} path(s): {:.1} s, {}, charged {charge:?} B",
             paths.len(),
             started.elapsed().as_secs_f64(),
             if layer.is_ok() { "ok" } else { "failed" }
         );
+        if let Some(charge) = charge {
+            self.charges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(charge);
+        }
         layer
     }
 
@@ -810,6 +820,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         suites: Named::of(&loaded),
         seen: Mutex::new(Vec::new()),
         report: Mutex::new(Vec::new()),
+        charges: Mutex::new(Vec::new()),
     });
     let data = loaded.data.as_ref().expect("a [data] table");
     let db = loaded
@@ -911,6 +922,16 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         layer.nodes, layer.files, layer.bytes, layer.pages, loaded.prepare_limits.workspace_bytes
     );
     assert!(layer.nodes <= MAX_SEAL_NODES as u64 && layer.bytes <= budget);
+    let charges = recorder
+        .charges
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!(
+        "replica acceptance: sealed layers charged {charges:?} B of disk, each of at most \
+         {DEFAULT_LAYER_DISK_BUDGET} B (ADR-064)"
+    );
+    assert!(!charges.is_empty() && charges.iter().all(|c| *c <= DEFAULT_LAYER_DISK_BUDGET));
     if let Some(name) = checks.not_sealed {
         println!(
             "replica acceptance: sealed files named {name}: {:?}",

@@ -1880,6 +1880,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   four that fail in four ways, one with no test and one whose test
   name holds a line break. A configuration without `runner_paths` is
   now refused.
+- `boneli-sandbox-linux` (#208, ADR-063): a disk budget for sealed
+  layers. The seal charges every node it creates 4,096 bytes before it
+  is created and its blocks (`st_blocks` × 512) with 1/250 of them on top
+  once it is complete, and fails closed past
+  `LinuxSandboxConfig::layer_disk_budget` (new field; default
+  `DEFAULT_LAYER_DISK_BUDGET`, 12 GiB): a node whose fixed charge does
+  not fit is not created, a file's data is copied only up to the room
+  left, and the partial layer is removed (`Problem::DiskBudget`).
+  `LinuxSandbox::layer_charge` reports a live layer's charge, and
+  `tree::copy_tree` takes the budget and returns the charge. The `sandbox`
+  legs of CI make loop-mounted ext4, xfs (with parent pointers on
+  x86_64, without on both) and btrfs fixtures, and
+  `seal_disk_budget_on_real_file_systems` checks the charge against what
+  each file system used and refuses a tree under every seal cap over a
+  budget of half its charge. The Cal.diy acceptance prints its layer's
+  charge. ADR-057's known limit "no disk budget" points to ADR-063.
 
 ### Changed
 

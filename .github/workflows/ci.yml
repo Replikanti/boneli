@@ -366,6 +366,10 @@ jobs:
             # the host-setup block. Yama's scope measured 1 on both legs
             # (ADR-060), so yama-ptrace-scope passes.
             expect-refused: supplementary-groups
+            # The disk fixtures of ADR-063 (BONELI_SANDBOX_LINUX_DISK_EXPECT):
+            # the file systems ADR-057 measured, xfs with parent pointers
+            # on and off.
+            disk-fixtures: ext4,xfs-parent,xfs,btrfs
             # The target the shim is built for natively (ADR-050, D8).
             musl: x86_64-unknown-linux-musl
           - arch: arm64
@@ -373,6 +377,10 @@ jobs:
             expect-missing: userns-apparmor,cgroup-not-delegated
             host-gaps: syslog,shmget-hugetlb,alarm-rtc
             expect-refused: supplementary-groups
+            # No xfs-parent: xfsprogs 6.6 of Ubuntu 24.04 predates parent
+            # pointers (`-n parent=1`, xfsprogs 6.10); the x86_64 leg
+            # measures them.
+            disk-fixtures: ext4,xfs,btrfs
             musl: aarch64-unknown-linux-musl
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -491,15 +499,83 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-oci --test boneli_oci_tests -- --ignored host::
+      # The disk fixtures of ADR-063, made as root on this throwaway
+      # runner as the floor guest makes its stacked ones: a 2 GiB sparse
+      # image per fixture, loop-mounted at /mnt/boneli-disk/<name>, with a
+      # runner-owned 0700 directory `runner` for adapter roots, listed in
+      # /mnt/boneli-disk/fixtures (name, mount, kind, btrfs fsid). ext4
+      # without fast commits, or ADR-049's preflight refuses the root. A
+      # listed fixture that cannot be made fails the step.
+      - name: Disk fixtures
+        env:
+          DISK_FIXTURES: ${{ matrix.disk-fixtures }}
+        run: |
+          set -eu
+          missing=
+          command -v mkfs.xfs >/dev/null || missing="$missing xfsprogs"
+          command -v mkfs.btrfs >/dev/null || missing="$missing btrfs-progs"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends $missing
+          fi
+          if ! sudo modprobe -a loop xfs btrfs; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a loop xfs btrfs
+          fi
+          uname -r
+          mkfs.ext4 -V 2>&1 | head -n 1
+          mkfs.xfs -V
+          mkfs.btrfs --version
+          base=/mnt/boneli-disk
+          sudo mkdir -p "$base"
+          list="$RUNNER_TEMP/disk-fixtures"
+          : > "$list"
+          IFS=,
+          for name in $DISK_FIXTURES; do
+            unset IFS
+            img="$RUNNER_TEMP/disk-$name.img"
+            truncate -s 2G "$img"
+            case $name in
+              ext4) kind=ext4; sudo mkfs.ext4 -q -O ^fast_commit "$img" ;;
+              xfs-parent) kind=xfs; sudo mkfs.xfs -q -n parent=1 "$img" ;;
+              # xfsprogs before 6.10 has no parent pointers and no option
+              # for them.
+              xfs) kind=xfs; sudo mkfs.xfs -q -n parent=0 "$img" 2>/dev/null || sudo mkfs.xfs -q "$img" ;;
+              btrfs) kind=btrfs; sudo mkfs.btrfs -q "$img" ;;
+              *) echo "unknown disk fixture $name"; exit 1 ;;
+            esac
+            mnt="$base/$name"
+            sudo mkdir -p "$mnt"
+            sudo mount -o loop "$img" "$mnt"
+            sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$mnt/runner"
+            fsid=-
+            if [ "$kind" = btrfs ]; then
+              fsid=$(sudo blkid -s UUID -o value "$(findmnt -no SOURCE "$mnt")")
+              test -r "/sys/fs/btrfs/$fsid/allocation/data/disk_used"
+            fi
+            if [ "$kind" = xfs ]; then
+              xfs_info "$mnt" | grep -o 'parent=[01]' || true
+            fi
+            echo "$name $mnt $kind $fsid" >> "$list"
+            IFS=,
+          done
+          unset IFS
+          sudo install -m 0644 "$list" "$base/fixtures"
+          cat "$base/fixtures"
+          findmnt -t ext4,xfs,btrfs
       # The Sandbox adapter's host tests (#8, ADR-042): pods on the real
       # runtime, the contract suite, the fail-closed outcomes, and the
-      # host preflight's verdict on this runner (D9).
+      # host preflight's verdict on this runner (D9); the disk budget on
+      # the fixtures above (ADR-063).
       - name: boneli-sandbox-linux host tests
         env:
           BONELI_SANDBOX_LINUX_EXPECT_REFUSED: ${{ matrix.expect-refused }}
+          BONELI_SANDBOX_LINUX_DISK_EXPECT: ${{ matrix.disk-fixtures }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SANDBOX_LINUX_EXPECT_REFUSED="$BONELI_SANDBOX_LINUX_EXPECT_REFUSED" \
+            BONELI_SANDBOX_LINUX_DISK=/mnt/boneli-disk BONELI_SANDBOX_LINUX_DISK_EXPECT="$BONELI_SANDBOX_LINUX_DISK_EXPECT" \
             cargo test -p boneli-sandbox-linux -- --ignored
       # The shim's host tests (#9, ADR-050) on the static binary of the
       # step above: PID 1 of an exec, its signals and exit codes, its

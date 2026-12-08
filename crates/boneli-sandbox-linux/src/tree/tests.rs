@@ -1264,15 +1264,27 @@ fn layer(tag: &str) -> Scratch {
     Scratch::new(tag)
 }
 
-/// The seal's copier with a stop flag nothing sets.
+/// The seal's copier with a stop flag nothing sets and no disk budget.
 fn copy_tree(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
-) -> Result<(), TreeError> {
+) -> Result<u64, TreeError> {
+    budgeted(root, paths, target, caps, u64::MAX)
+}
+
+/// The seal's copier with a stop flag nothing sets and the disk budget
+/// `budget`.
+fn budgeted(
+    root: BorrowedFd<'_>,
+    paths: &[RelativePath],
+    target: &Path,
+    caps: &Caps,
+    budget: u64,
+) -> Result<u64, TreeError> {
     static GO: AtomicBool = AtomicBool::new(false);
-    super::copy_tree(root, paths, target, caps, &GO)
+    super::copy_tree(root, paths, target, caps, &GO, budget)
 }
 
 #[test]
@@ -1641,6 +1653,7 @@ fn seal_stopped_writes_nothing() {
         &target.0,
         &caps(),
         &stop,
+        u64::MAX,
     ));
     assert_eq!(problem, Problem::Stopped);
     assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
@@ -1730,4 +1743,260 @@ fn export_skips_dependency_mounts() {
     for d in [dir, covered.to_str().expect("UTF-8")] {
         let _ = std::process::Command::new("umount").arg(d).status();
     }
+}
+
+/// What the seal charges for the tree under `target`, recomputed from
+/// `lstat` of every node in it, the target itself included: the fixed
+/// [`NODE_METADATA_CHARGE`] and the node's blocks with their checksum
+/// share (ADR-063, D1). Independent of the file system: no block count is
+/// written down.
+fn recomputed(target: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![target.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        let meta = fs::symlink_metadata(&at).expect("lstat");
+        total += NODE_METADATA_CHARGE + data_charge(meta.blocks() * 512).expect("no overflow");
+        if meta.is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+    }
+    total
+}
+
+/// ADR-063: the budget's default and the two constants of the charge.
+#[test]
+fn default_layer_disk_budget() {
+    assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12_884_901_888);
+    assert_eq!(crate::DEFAULT_LAYER_DISK_BUDGET, 12 << 30);
+    assert_eq!(NODE_METADATA_CHARGE, 4_096);
+    assert_eq!(DATA_CHECKSUM_DIVISOR, 250);
+}
+
+/// ADR-063 D1: the charge of one node, by the worked values.
+#[test]
+fn disk_charge_arithmetic() {
+    let node = |bytes: u64| NODE_METADATA_CHARGE + data_charge(bytes).expect("no overflow");
+    assert_eq!(node(0), 4_096, "an empty file or a btrfs directory");
+    assert_eq!(node(4_096), 8_209, "a 1-byte file on 4 KiB blocks");
+    assert_eq!(node(8_192), 12_321, "a 4,097-byte file on 4 KiB blocks");
+    assert_eq!(data_charge(250), Some(251));
+    assert_eq!(data_charge(251), Some(253));
+    assert_eq!(data_charge(1), Some(2));
+    // The meter: a node and its 8 blocks of 512 bytes.
+    let mut meter = DiskMeter::new(u64::MAX);
+    meter.node().expect("a node");
+    meter.blocks(8).expect("its blocks");
+    assert_eq!(meter.charged(), 8_209);
+}
+
+/// Sums near 2^64 are refused as over the budget, never wrapped.
+#[test]
+fn disk_meter_refuses_on_overflow() {
+    let over = Problem::DiskBudget { max: u64::MAX };
+    let mut meter = DiskMeter::new(u64::MAX);
+    assert_eq!(meter.blocks(u64::MAX), Err(over.clone()), "st_blocks × 512");
+    assert_eq!(
+        meter.blocks(u64::MAX / 512),
+        Err(over.clone()),
+        "the checksum share on top"
+    );
+    assert_eq!(data_charge(u64::MAX), None);
+    meter.blocks(u64::MAX / 1_024).expect("half of the range");
+    assert_eq!(meter.blocks(u64::MAX / 1_024), Err(over), "the running sum");
+}
+
+/// The budget is inclusive: a seal whose charge is exactly the budget
+/// passes, one byte less is refused.
+#[test]
+fn disk_budget_inclusive() {
+    let s = Scratch::new("disk-inclusive");
+    s.write("d/f", b"1");
+    s.write("d/e/g", &[7; 5_000]);
+    let first = layer("layer-disk-measure");
+    let charge = copy_tree(s.fd().as_fd(), &[rel("d")], &first.0, &caps()).expect("seal");
+    assert_eq!(charge, recomputed(&first.0));
+    let exact = layer("layer-disk-exact");
+    assert_eq!(
+        budgeted(s.fd().as_fd(), &[rel("d")], &exact.0, &caps(), charge),
+        Ok(charge)
+    );
+    let short = layer("layer-disk-short");
+    let (_, problem) = refused(budgeted(
+        s.fd().as_fd(),
+        &[rel("d")],
+        &short.0,
+        &caps(),
+        charge - 1,
+    ));
+    assert_eq!(problem, Problem::DiskBudget { max: charge - 1 });
+}
+
+/// A budget below one node's fixed charge refuses the target itself, the
+/// layer's first node, and one below two nodes the first directory; either
+/// way before anything is created in the target.
+#[test]
+fn disk_budget_below_one_node() {
+    let s = Scratch::new("disk-none");
+    s.write("d/f", b"1");
+    for (budget, at) in [
+        (0, &b""[..]),
+        (NODE_METADATA_CHARGE - 1, b""),
+        (NODE_METADATA_CHARGE, b"d"),
+        (2 * NODE_METADATA_CHARGE - 1, b"d"),
+    ] {
+        let target = layer("layer-disk-none");
+        assert_eq!(
+            refused(budgeted(
+                s.fd().as_fd(),
+                &[rel("d")],
+                &target.0,
+                &caps(),
+                budget
+            )),
+            (at.to_vec(), Problem::DiskBudget { max: budget }),
+            "{budget}"
+        );
+        assert_eq!(
+            fs::read_dir(&target.0).expect("list").count(),
+            0,
+            "nothing created under {budget}"
+        );
+    }
+}
+
+/// A file's data is copied only up to the room the budget leaves: a sparse
+/// source of 1 GiB, which reads as zeros of its full size, under a byte
+/// cap of 2 GiB and a budget of 1 MiB leaves a partial file of the room
+/// and one byte, and the seal is refused.
+#[test]
+fn disk_budget_limits_the_data_copy() {
+    let s = Scratch::new("disk-sparse");
+    s.mkdir("d");
+    File::create(s.path("d/big"))
+        .expect("create")
+        .set_len(1 << 30)
+        .expect("a sparse 1 GiB");
+    let target = layer("layer-disk-sparse");
+    let budget = 1 << 20;
+    assert_eq!(
+        refused(budgeted(
+            s.fd().as_fd(),
+            &[rel("d")],
+            &target.0,
+            &small(100, 100, 2 << 30),
+            budget
+        )),
+        (b"d/big".to_vec(), Problem::DiskBudget { max: budget })
+    );
+    // The room after the target, `d` and `d/big` were charged their fixed
+    // share.
+    let room = budget - 3 * NODE_METADATA_CHARGE;
+    let partial = fs::symlink_metadata(target.path("d/big")).expect("the partial file");
+    assert_eq!(partial.len(), room + 1, "the room and one byte");
+}
+
+/// Which cap a file past both names: the byte cap where its limit is at or
+/// below the room, the disk budget where the room is below the limit.
+#[test]
+fn byte_cap_and_disk_room_precedence() {
+    let s = Scratch::new("disk-precedence");
+    s.write("d/f", &[1; 10_000]);
+    // `d/f`: 17 + 3 bytes before its data; the target, `d` and `d/f` take
+    // 12,288 of the budget before the copy.
+    let need = ENTRY_BYTES + 3;
+    let fixed = 3 * NODE_METADATA_CHARGE;
+    for (limit, room, want) in [
+        (
+            5_000,
+            u64::MAX - fixed,
+            Problem::TooManyBytes { max: need + 5_000 },
+        ),
+        (
+            (1 << 30) - need,
+            5_000,
+            Problem::DiskBudget { max: fixed + 5_000 },
+        ),
+        (5_000, 5_000, Problem::TooManyBytes { max: need + 5_000 }),
+    ] {
+        let target = layer("layer-disk-precedence");
+        assert_eq!(
+            refused(budgeted(
+                s.fd().as_fd(),
+                &[rel("d")],
+                &target.0,
+                &small(100, 100, need + limit),
+                fixed + room
+            )),
+            (b"d/f".to_vec(), want),
+            "limit {limit}, room {room}"
+        );
+    }
+}
+
+/// Every node is charged exactly once: two seal paths that share their
+/// parent `a`, an empty file, a 1-byte and a 4,097-byte file, a short and a
+/// 3,000-byte symlink, a hardlinked pair (a file per name), directories
+/// that end inside a path and the target itself.
+#[test]
+fn disk_charge_counts_every_node_once() {
+    let s = Scratch::new("disk-once");
+    s.write("a/b/empty", b"");
+    s.write("a/b/one", b"1");
+    s.write("a/b/sub/deep/four", &[4; 4_097]);
+    s.write("a/b/sub/later", b"later");
+    symlink("x", s.path("a/b/fast")).expect("symlink");
+    symlink("t".repeat(3_000), s.path("a/b/long")).expect("symlink");
+    s.write("a/c/hard1", &[2; 3_000]);
+    fs::hard_link(s.path("a/c/hard1"), s.path("a/c/hard2")).expect("hardlink");
+    s.write("a/c/z/last", b"z");
+    let target = layer("layer-disk-once");
+    let charge = copy_tree(
+        s.fd().as_fd(),
+        &[rel("a/b"), rel("a/c")],
+        &target.0,
+        &caps(),
+    )
+    .expect("seal");
+    // 16 nodes: the target, a, a/b, a/b/sub, a/b/sub/deep, a/c, a/c/z and
+    // nine entries.
+    let mut nodes = 0;
+    let mut pending = vec![target.0.clone()];
+    while let Some(at) = pending.pop() {
+        nodes += 1;
+        if fs::symlink_metadata(&at).expect("lstat").is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+    }
+    assert_eq!(nodes, 16);
+    assert_eq!(charge, recomputed(&target.0));
+}
+
+/// One budget for all paths of a seal: the first path fits alone, the
+/// second takes the seal past the budget and is refused inside it.
+#[test]
+fn disk_budget_holds_across_paths() {
+    let s = Scratch::new("disk-paths");
+    s.write("a/f", b"1");
+    s.write("b/f", b"2");
+    let alone = layer("layer-disk-alone");
+    let first = copy_tree(s.fd().as_fd(), &[rel("a")], &alone.0, &caps()).expect("seal a");
+    let fits = layer("layer-disk-fits");
+    assert_eq!(
+        budgeted(s.fd().as_fd(), &[rel("a")], &fits.0, &caps(), first),
+        Ok(first)
+    );
+    let both = layer("layer-disk-both");
+    let (at, problem) = refused(budgeted(
+        s.fd().as_fd(),
+        &[rel("a"), rel("b")],
+        &both.0,
+        &caps(),
+        first,
+    ));
+    assert_eq!(problem, Problem::DiskBudget { max: first });
+    assert!(at.starts_with(b"b"), "{}", at.escape_ascii());
 }

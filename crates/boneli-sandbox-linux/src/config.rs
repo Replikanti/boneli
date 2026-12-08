@@ -104,7 +104,25 @@ pub struct LinuxSandboxConfig {
     /// most and executable by the runner ([`LinuxSandbox::new`](crate::LinuxSandbox::new)
     /// checks it).
     pub shim: Option<PathBuf>,
+    /// The most disk one sealed layer may take, in bytes, as the seal
+    /// charges it (ADR-063): every node 4,096 bytes and its blocks with
+    /// 1/250 of them on top. A seal past it fails closed and adds no
+    /// layer. Per layer: the layers kept at once take up to their number
+    /// times this. A value below 4,096, 0 included, refuses every seal.
+    /// [`DEFAULT_LAYER_DISK_BUDGET`] is the default the ADR derives.
+    pub layer_disk_budget: u64,
 }
+
+/// The default of [`LinuxSandboxConfig::layer_disk_budget`]: 12 GiB,
+/// 12,884,901,888 bytes (ADR-063, D2). The smallest whole GiB between
+/// 1.5 times the largest charge estimated for a real install (Twenty's
+/// 346,000 nodes on xfs with parent pointers, 8,079,254,987 bytes, so
+/// 12,118,882,481) and the smallest charge a hostile install reaches at
+/// the first replica's prepare limits (14,650,496,748 bytes on btrfs),
+/// above which the budget would bound nothing there. Cal.diy's tree is
+/// charged 1.85 to 2.28 times below it by the upper estimates. A host
+/// with 64 KiB blocks needs a larger one.
+pub const DEFAULT_LAYER_DISK_BUDGET: u64 = 12 << 30;
 
 impl fmt::Debug for LinuxSandboxConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -113,6 +131,7 @@ impl fmt::Debug for LinuxSandboxConfig {
             .field("root", &self.root)
             .field("host", &self.host)
             .field("shim", &self.shim)
+            .field("layer_disk_budget", &self.layer_disk_budget)
             .finish_non_exhaustive()
     }
 }

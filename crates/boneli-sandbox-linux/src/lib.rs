@@ -41,8 +41,8 @@ pub mod tree;
 mod host;
 
 pub use config::{
-    HostOverrides, LeasedRootfs, LinuxSandboxConfig, MAX_IMAGE_LAYERS, OpenError, Overridden,
-    Rootfs, RootfsError,
+    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandboxConfig, MAX_IMAGE_LAYERS,
+    OpenError, Overridden, Rootfs, RootfsError,
 };
 pub use pod::SHIM_PATH;
 pub use preflight::HostGap;

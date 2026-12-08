@@ -5,6 +5,7 @@ use super::*;
 use crate::faults::Fault;
 use boneli_app::{Broker, BrokerName, LayerRef};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc;
 
 /// A pod of the phase that can be sealed, with this workspace.
@@ -969,4 +970,321 @@ fn export_is_consistent_while_a_service_writes() {
         );
     }
     report(&format!("exports of the two contents: {seen:?}"));
+}
+
+/// ADR-063: a seal past the layer disk budget fails closed. With a budget
+/// of 64 KiB, the seal of a 64 KiB file is refused as over it, no layer
+/// directory is left, the pod is thawed and not failed, and a smaller seal
+/// of the same pod passes with its charge at most the budget, which
+/// `layer_charge` reports until the layer is released.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn seal_over_disk_budget_leaves_no_layer() {
+    const BUDGET: u64 = 64 << 10;
+    let _runs = shared();
+    let host = Host::with_disk("seal-budget", None, BUDGET);
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir big small && perl -e 'print \"x\" x 65536' > big/f && printf x > small/f",
+    );
+    let why = detail(host.adapter.seal(&id, &[path("big")]));
+    assert!(why.contains("disk budget"), "{why}");
+    assert!(why.contains(&format!("more than {BUDGET} bytes")), "{why}");
+    assert_eq!(host.layer_dirs(), 0, "the partial copy is removed");
+    assert_eq!(frozen(&host, &id), "0");
+    // The refused seal had reserved `layer-1`; it never became a layer.
+    let refused = LayerRef::new(String::from("layer-1"));
+    assert_eq!(host.adapter.layer_charge(&refused), None);
+    let layer = host
+        .adapter
+        .seal(&id, &[path("small")])
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+    let charge = host.adapter.layer_charge(&layer).expect("a live layer");
+    report(&format!(
+        "seal_over_disk_budget_leaves_no_layer: a 1-byte file sealed, charged {charge} B of \
+         {BUDGET} B"
+    ));
+    assert!(charge <= BUDGET, "{charge}");
+    assert!(charge >= 3 * crate::tree::NODE_METADATA_CHARGE, "{charge}");
+    host.adapter.destroy(&id).expect("destroy");
+    let why = detail(host.adapter.create(&with_layers(&[&refused])));
+    assert!(why.contains("unknown or released"), "{why}");
+    host.adapter.release(&layer).expect("release");
+    assert_eq!(host.adapter.layer_charge(&layer), None);
+    assert_eq!(host.layer_dirs(), 0);
+}
+
+/// The directory of the disk fixtures of CI's `sandbox` legs (ADR-063):
+/// file systems loop-mounted as root on the throwaway runner, listed in
+/// its file `fixtures`. Unset or empty, `seal_disk_budget_on_real_file_systems`
+/// skips.
+const DISK_VAR: &str = "BONELI_SANDBOX_LINUX_DISK";
+
+/// The fixture names that run must find, comma-separated, exactly.
+const DISK_EXPECT_VAR: &str = "BONELI_SANDBOX_LINUX_DISK_EXPECT";
+
+/// A disk fixture: a line `<name> <mount> <kind> <btrfs fsid or ->` of the
+/// file `fixtures`; `<mount>/runner` is a directory of the runner's own.
+struct DiskFixture {
+    name: String,
+    mount: PathBuf,
+    kind: String,
+    fsid: String,
+}
+
+impl DiskFixture {
+    fn read(dir: &Path) -> Vec<DiskFixture> {
+        let list = dir.join("fixtures");
+        let text =
+            fs::read_to_string(&list).unwrap_or_else(|e| panic!("read {}: {e}", list.display()));
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                assert_eq!(words.len(), 4, "a fixture line: {line:?}");
+                DiskFixture {
+                    name: words[0].to_string(),
+                    mount: PathBuf::from(words[1]),
+                    kind: words[2].to_string(),
+                    fsid: words[3].to_string(),
+                }
+            })
+            .collect()
+    }
+
+    /// The bytes the file system uses, after a `sync -f` of it: the used
+    /// blocks of `statfs` on ext4 and xfs; on btrfs the `disk_used` of its
+    /// data, metadata and system space, which counts every copy (raw).
+    fn used(&self) -> u64 {
+        let synced = std::process::Command::new("sync")
+            .arg("-f")
+            .arg(&self.mount)
+            .status()
+            .expect("run sync");
+        assert!(synced.success(), "sync -f {}", self.mount.display());
+        if self.kind == "btrfs" {
+            return ["data", "metadata", "system"]
+                .iter()
+                .map(|space| {
+                    let file = format!("/sys/fs/btrfs/{}/allocation/{space}/disk_used", self.fsid);
+                    fs::read_to_string(&file)
+                        .unwrap_or_else(|e| panic!("read {file}: {e}"))
+                        .trim()
+                        .parse::<u64>()
+                        .expect("a number")
+                })
+                .sum();
+        }
+        let out = std::process::Command::new("stat")
+            .args(["-f", "-c", "%b %f %S"])
+            .arg(&self.mount)
+            .output()
+            .expect("run stat");
+        assert!(out.status.success(), "stat -f {}", self.mount.display());
+        let numbers: Vec<u64> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(|w| w.parse().expect("a number"))
+            .collect();
+        assert_eq!(numbers.len(), 3, "{numbers:?}");
+        (numbers[0] - numbers[1]) * numbers[2]
+    }
+
+    /// A path for an adapter root on this fixture that does not exist yet.
+    fn root(&self, tag: &str) -> PathBuf {
+        self.mount
+            .join("runner")
+            .join(format!("{tag}-{}", std::process::id()))
+    }
+}
+
+/// Builds a disk sample in the pod's workspace, in a directory of its own
+/// name: `f<size>`, 2,000 files of `size` bytes, and `l<length>`, 2,000
+/// symlinks with targets of `length` bytes, each with a 255-byte name;
+/// `chains`, 200 chains of 14 directories with 248-byte names down to a
+/// 1-byte file; `short`, 2,000 files of 60 bytes with 5-byte names; `big`,
+/// one file of 64 MiB.
+const DISK_SAMPLE: &str = r#"
+my $s = shift;
+my $n = 2000;
+sub nm { sprintf("%s%04d", "n" x 251, $_[0]) }
+sub put { my ($p, $len) = @_; open(my $f, ">", $p) or die "$p: $!"; print $f "x" x $len; close($f) or die "$p: $!"; }
+mkdir($s) or die "$s: $!";
+if ($s =~ /^f(\d+)$/) { my $len = $1; put("$s/" . nm($_), $len) for 0 .. $n - 1; }
+elsif ($s =~ /^l(\d+)$/) { my $t = "t" x $1; for (0 .. $n - 1) { symlink($t, "$s/" . nm($_)) or die "$!"; } }
+elsif ($s eq "chains") {
+    for my $c (0 .. 199) {
+        my $p = $s;
+        for my $d (0 .. 13) { $p .= "/" . sprintf("%s%03d%02d", "d" x 243, $c, $d); mkdir($p) or die "$p: $!"; }
+        put("$p/f", 1);
+    }
+}
+elsif ($s eq "short") { put(sprintf("%s/%05d", $s, $_), 60) for 0 .. $n - 1; }
+elsif ($s eq "big") { open(my $f, ">", "big/f") or die "$!"; print $f "x" x (1 << 20) for 1 .. 64; close($f) or die "$!"; }
+else { die "no sample $s"; }
+"#;
+
+/// The samples of the sweep and their nodes, the sample's own directory
+/// included.
+const DISK_SAMPLES: [(&str, u64); 9] = [
+    ("f1", 2_001),
+    ("f2048", 2_001),
+    ("f4095", 2_001),
+    ("f4097", 2_001),
+    ("l60", 2_001),
+    ("l3000", 2_001),
+    ("chains", 3_001),
+    ("short", 2_001),
+    ("big", 2),
+];
+
+/// A Prepare pod for the samples: about 130 MiB of tmpfs pages and 17,000
+/// inodes, with the dentries in its memory.
+fn disk_pod(host: &Host) -> SandboxId {
+    let mut spec = prepare();
+    spec.limits.memory_bytes = 1 << 30;
+    spec.limits.workspace_bytes = 256 << 20;
+    spec.limits.workspace_inodes = 25_000;
+    host.pod(&spec)
+}
+
+fn disk_sample(host: &Host, id: &SandboxId, sample: &str) {
+    host.sh(id, &format!("perl - {sample} <<'EOF'\n{DISK_SAMPLE}\nEOF"));
+}
+
+/// The bytes of `st_blocks` of every node under `dir`, itself included.
+fn block_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        let meta = fs::symlink_metadata(&at).expect("lstat");
+        total += meta.blocks() * 512;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&at).expect("list") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+    }
+    total
+}
+
+/// ADR-063 on the file systems ADR-057 measured: ext4, xfs with parent
+/// pointers on and off, and btrfs, loop-mounted by CI's `sandbox` legs.
+///
+/// (a) The sweep: every sample sealed as its own layer with the default
+/// budget, kept to the end so no inode chunk is reused, its charge
+/// against what the file system's used bytes grew by, which it must cover;
+/// printed with the share per node beyond `st_blocks`, the figure the
+/// fixed charge stands for. (b) AC 2 of #208: the 1-byte-file sample, under
+/// every cap of ADR-057 D1, sealed by an adapter whose budget is half its
+/// charge, is refused and leaves nothing.
+#[test]
+#[ignore = "host: loop-mounted file systems (CI's disk fixtures)"]
+fn seal_disk_budget_on_real_file_systems() {
+    let base = std::env::var(DISK_VAR).unwrap_or_default();
+    let expect = std::env::var(DISK_EXPECT_VAR).unwrap_or_default();
+    if base.is_empty() {
+        assert!(
+            expect.is_empty(),
+            "{DISK_EXPECT_VAR} is {expect:?}, but {DISK_VAR} is unset"
+        );
+        report(&format!(
+            "seal_disk_budget_on_real_file_systems: skipped: {DISK_VAR} is unset (CI's sandbox \
+             legs set it)"
+        ));
+        return;
+    }
+    let _runs = shared();
+    let fixtures = DiskFixture::read(Path::new(&base));
+    if !expect.is_empty() {
+        let mut found: Vec<&str> = fixtures.iter().map(|f| f.name.as_str()).collect();
+        let mut wanted: Vec<&str> = expect.split(',').collect();
+        found.sort_unstable();
+        wanted.sort_unstable();
+        assert_eq!(found, wanted, "the fixtures against {DISK_EXPECT_VAR}");
+    }
+    for fixture in &fixtures {
+        let name = &fixture.name;
+        // (a) The sweep.
+        let host = Host::with_disk(
+            "disk-sweep",
+            Some(fixture.root("sweep")),
+            DEFAULT_LAYER_DISK_BUDGET,
+        );
+        let id = disk_pod(&host);
+        let mut sealed = Vec::new();
+        let mut f1_charge = 0;
+        for (sample, nodes) in DISK_SAMPLES {
+            disk_sample(&host, &id, sample);
+            let before = fixture.used();
+            let layer = host
+                .adapter
+                .seal(&id, &[path(sample)])
+                .unwrap_or_else(|e| panic!("{name}: seal {sample}: {e}"));
+            let after = fixture.used();
+            let charge = host.adapter.layer_charge(&layer).expect("a live layer");
+            let number = layer.as_str().trim_start_matches("layer-");
+            let blocks = block_bytes(&host.root.join("layers").join(number));
+            // The layer directory is a node too.
+            let nodes = nodes + 1;
+            let used = after.saturating_sub(before);
+            let beyond = (used as i128 - blocks as i128) / i128::from(nodes);
+            report(&format!(
+                "seal_disk_budget_on_real_file_systems: {name}: {sample}: {nodes} nodes, \
+                 charge {charge} B, used {used} B, st_blocks {blocks} B, used beyond st_blocks \
+                 {beyond} B a node, charge over used {:.3}",
+                charge as f64 / used.max(1) as f64
+            ));
+            assert!(
+                charge >= used,
+                "{name}: {sample}: charged {charge} B, the file system used {used} B"
+            );
+            if sample == "f1" {
+                f1_charge = charge;
+            }
+            sealed.push(layer);
+        }
+        host.adapter.destroy(&id).expect("destroy");
+        for layer in &sealed {
+            host.adapter.release(layer).expect("release");
+        }
+        drop(host);
+
+        // (b) Under every cap, over the budget.
+        let budget = f1_charge / 2;
+        let host = Host::with_disk("disk-ac2", Some(fixture.root("ac2")), budget);
+        let id = disk_pod(&host);
+        disk_sample(&host, &id, "f1");
+        let caps = crate::tree::Caps::for_seal(256 << 20).expect("caps");
+        // 2,000 files `f1/<255 bytes>` of 1 byte, and the directory.
+        let (nodes, counted) = (2_001, 2_000 * (crate::tree::ENTRY_BYTES + 3 + 255 + 1));
+        report(&format!(
+            "seal_disk_budget_on_real_file_systems: {name}: f1 has {nodes} nodes of {} and \
+             {counted} B of {} B; budget {budget} B, half its charge {f1_charge} B",
+            caps.nodes, caps.bytes
+        ));
+        assert!(nodes <= caps.nodes && counted <= caps.bytes);
+        let refusal = detail(host.adapter.seal(&id, &[path("f1")]));
+        assert!(refusal.contains("disk budget"), "{name}: {refusal}");
+        assert_eq!(
+            fs::read_dir(host.root.join("layers"))
+                .expect("list")
+                .count(),
+            0,
+            "{name}: nothing left in the layer directory"
+        );
+        host.adapter.destroy(&id).expect("destroy");
+        let why = detail(
+            host.adapter
+                .create(&with_layers(&[&LayerRef::new(String::from("layer-1"))])),
+        );
+        assert!(why.contains("unknown or released"), "{name}: {why}");
+        report(&format!(
+            "seal_disk_budget_on_real_file_systems: {name}: refused under {budget} B: {refusal}"
+        ));
+    }
+    report(&format!(
+        "seal_disk_budget_on_real_file_systems: {} fixtures",
+        fixtures.len()
+    ));
 }

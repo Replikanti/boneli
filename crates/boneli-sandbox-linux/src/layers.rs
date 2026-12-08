@@ -23,6 +23,8 @@ pub(crate) struct Dependency {
 struct Layer {
     dir: PathBuf,
     paths: Vec<RelativePath>,
+    /// Its disk charge as its seal counted it (ADR-063).
+    charge: u64,
     /// The live pods that mount it.
     mounts: usize,
 }
@@ -69,16 +71,24 @@ impl Layers {
         )
     }
 
-    /// Records the layer sealed into `dir`.
-    pub(crate) fn add(&self, layer: LayerRef, dir: PathBuf, paths: Vec<RelativePath>) {
+    /// Records the layer sealed into `dir`, with the disk charge its seal
+    /// counted.
+    pub(crate) fn add(&self, layer: LayerRef, dir: PathBuf, paths: Vec<RelativePath>, charge: u64) {
         self.state().layers.insert(
             layer,
             Layer {
                 dir,
                 paths,
+                charge,
                 mounts: 0,
             },
         );
+    }
+
+    /// The disk charge of a live layer; `None` once it is released, and
+    /// for one never sealed.
+    pub(crate) fn charge(&self, layer: &LayerRef) -> Option<u64> {
+        self.state().layers.get(layer).map(|known| known.charge)
     }
 
     /// The directories of `layers`, in that order, each layer counted as
@@ -313,7 +323,9 @@ mod tests {
         let (a, dir) = layers.reserve();
         let (b, _) = layers.reserve();
         assert_ne!(a, b);
-        layers.add(a.clone(), dir.clone(), vec![path("x"), path("y/z")]);
+        layers.add(a.clone(), dir.clone(), vec![path("x"), path("y/z")], 12_321);
+        assert_eq!(layers.charge(&a), Some(12_321));
+        assert_eq!(layers.charge(&b), None, "reserved, never sealed");
         let refs = [a.clone()];
         assert_eq!(
             layers.mount(&refs),
@@ -337,6 +349,7 @@ mod tests {
         layers.unmount(&refs);
         // The directory was never there, which is removed already.
         assert_eq!(layers.release(&a), Ok(()));
+        assert_eq!(layers.charge(&a), None, "released");
         assert!(layers.release(&a).is_err(), "released");
         assert!(layers.mount(&refs).is_err(), "released");
         assert!(layers.release(&b).is_err(), "never sealed");

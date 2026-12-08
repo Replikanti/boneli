@@ -121,6 +121,86 @@ pub const MAX_SEAL_NODES: usize = 1_000_000;
 /// 259,000,000, the export's [`METADATA_BUDGET`] at the seal's node cap.
 pub const SEAL_METADATA_BUDGET: u64 = MAX_SEAL_NODES as u64 * (ENTRY_BYTES + LONGEST_PATH);
 
+/// What the seal charges every node it creates beyond the blocks the file
+/// system reports for it (ADR-063, D1): one 4 KiB block. It covers what
+/// `st_blocks` does not show, the inode and, on btrfs, the metadata items
+/// of a node. Derived from ADR-057's samples of 255-byte names: btrfs's
+/// largest such share is 3,440 bytes raw (1,720 logical, twice in DUP
+/// metadata), xfs's the 512-byte inode outside `di_nblocks`, ext4's 0 (its
+/// inode table is preallocated). 4,096 is 19 % above the largest. It is
+/// charged before the node is created, so a seal holds at most the budget
+/// plus one node's blocks.
+pub const NODE_METADATA_CHARGE: u64 = 4_096;
+
+/// The seal charges one byte per this many bytes of a node's blocks on
+/// top of them (ADR-063, D1), for btrfs's data checksums, whose items grow
+/// with a file and so cannot come out of [`NODE_METADATA_CHARGE`]. crc32c
+/// stores 4 bytes per 4,096-byte block, 0.098 % logical and 0.195 % raw
+/// with DUP metadata; 1/250 = 0.4 % is ADR-057's raw `k`, twice that.
+pub const DATA_CHECKSUM_DIVISOR: u64 = 250;
+
+/// The charge of `bytes` bytes of a node's blocks: those bytes and
+/// 1/[`DATA_CHECKSUM_DIVISOR`] of them, rounded up (ADR-063, D1); `None`
+/// past 2^64.
+pub fn data_charge(bytes: u64) -> Option<u64> {
+    bytes.checked_add(bytes.div_ceil(DATA_CHECKSUM_DIVISOR))
+}
+
+/// A seal's disk charge against its budget (ADR-063): every node's fixed
+/// [`NODE_METADATA_CHARGE`] and the [`data_charge`] of its blocks. The
+/// running total never passes the budget: a charge that would is refused,
+/// and so is one past 2^64.
+#[derive(Debug)]
+pub(crate) struct DiskMeter {
+    budget: u64,
+    charged: u64,
+}
+
+impl DiskMeter {
+    pub(crate) fn new(budget: u64) -> DiskMeter {
+        DiskMeter { budget, charged: 0 }
+    }
+
+    /// Adds `charge`, which is `None` when it passed 2^64 already.
+    fn add(&mut self, charge: Option<u64>) -> Result<(), Problem> {
+        let over = Problem::DiskBudget { max: self.budget };
+        let total = charge
+            .and_then(|c| self.charged.checked_add(c))
+            .ok_or_else(|| over.clone())?;
+        if total > self.budget {
+            return Err(over);
+        }
+        self.charged = total;
+        Ok(())
+    }
+
+    /// The fixed charge of a node about to be created.
+    pub(crate) fn node(&mut self) -> Result<(), Problem> {
+        self.add(Some(NODE_METADATA_CHARGE))
+    }
+
+    /// Takes back the fixed charge of a node that was not created after
+    /// all (a directory that was there already).
+    fn refund_node(&mut self) {
+        self.charged = self.charged.saturating_sub(NODE_METADATA_CHARGE);
+    }
+
+    /// The charge of a node's `st_blocks`, in units of 512 bytes.
+    pub(crate) fn blocks(&mut self, st_blocks: u64) -> Result<(), Problem> {
+        self.add(st_blocks.checked_mul(512).and_then(data_charge))
+    }
+
+    /// What the budget leaves.
+    fn room(&self) -> u64 {
+        self.budget.saturating_sub(self.charged)
+    }
+
+    /// The total charged.
+    pub(crate) fn charged(&self) -> u64 {
+        self.charged
+    }
+}
+
 /// The bounds of a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -212,6 +292,12 @@ pub enum Problem {
         /// The cap.
         max: usize,
     },
+    /// The layer would take more disk than its budget, as the seal
+    /// charges it (ADR-063).
+    DiskBudget {
+        /// The budget.
+        max: u64,
+    },
     /// The seal's target is not a new, empty directory of mode 0700.
     Target,
     /// A seal's walk stopped here because the pod is being destroyed
@@ -251,6 +337,11 @@ impl fmt::Display for Problem {
             Problem::TooManyNames { max } => write!(f, "makes the walk see more than {max} names"),
             Problem::TooManyBytes { max } => write!(f, "makes more than {max} bytes"),
             Problem::PathTooLong { max } => write!(f, "is longer than {max} bytes"),
+            Problem::DiskBudget { max } => write!(
+                f,
+                "makes the layer take more than {max} bytes of disk as the seal charges it \
+                 (the layer disk budget)"
+            ),
             Problem::Target => {
                 f.write_str("the target is not a new, empty directory of mode 0700")
             }
@@ -499,13 +590,23 @@ pub(crate) fn export_measured(
 /// Once `stop` is set (the pod is being destroyed) the copy fails with
 /// [`Problem::Stopped`] at its next look (ADR-057): before every name the
 /// walk opens or lists and before every [`COPY_CHUNK`] of a file.
+///
+/// Every node the copy creates, `target` included, is charged against
+/// `budget` (ADR-063): [`NODE_METADATA_CHARGE`] before it is created and
+/// the [`data_charge`] of its `st_blocks` once it is complete, a file or a
+/// symlink when it is written and closed, a directory when no later entry
+/// lies beneath it. A node whose fixed charge does not fit is not
+/// created, a file's data is copied only up to the room left, and the
+/// copy fails with [`Problem::DiskBudget`] at the first charge past the
+/// budget. Returns the layer's charge.
 pub fn copy_tree(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
     stop: &AtomicBool,
-) -> Result<(), TreeError> {
+    budget: u64,
+) -> Result<u64, TreeError> {
     if paths.is_empty() {
         return Err(TreeError::at(b"", Problem::NoPaths));
     }
@@ -519,6 +620,17 @@ pub fn copy_tree(
     }
     check_target(target)?;
     let mut walk = Walk::new(caps, 0).with_stop(stop);
+    let mut sink = CopyInto {
+        target: target.to_path_buf(),
+        previous: None,
+        stop,
+        meter: DiskMeter::new(budget),
+        prefix: Vec::new(),
+        open: Vec::new(),
+        above: Vec::new(),
+    };
+    // The target is the layer's first node; the caller created it.
+    sink.meter.node().map_err(|p| TreeError::at(b"", p))?;
     for path in paths {
         let bytes = path.as_str().as_bytes();
         let not_dir = |e: boneli_sys::Error| match Met::of(&e) {
@@ -535,16 +647,14 @@ pub fn copy_tree(
         }
         let dir = open_beneath(root, bytes, Open::Directory).map_err(not_dir)?;
         same(&dir, &meta, bytes)?;
-        let mut sink = CopyInto {
-            target: target.to_path_buf(),
-            previous: None,
-            stop,
-        };
+        sink.previous = None;
+        sink.prefix = bytes.to_vec();
         if walk.walk(dir, bytes, &mut sink)? == 0 {
             return Err(TreeError::at(bytes, Problem::NoEntries));
         }
+        sink.end_path()?;
     }
-    Ok(())
+    sink.end()
 }
 
 /// `target` is a real directory (not a symlink to one), mode 0700, empty.
@@ -706,20 +816,79 @@ pub(crate) fn copy_chunks(
     Ok(Some(n))
 }
 
-/// The seal's sink: every entry written into `target` as it comes.
+/// The seal's sink: every entry written into `target` as it comes, each
+/// node charged against the seal's disk budget (ADR-063, D1).
 struct CopyInto<'s> {
     target: PathBuf,
     /// The previous entry's path, whose parents exist already.
     previous: Option<Vec<u8>>,
     /// Set when the pod is being destroyed (ADR-057).
     stop: &'s AtomicBool,
+    meter: DiskMeter,
+    /// The seal path being walked.
+    prefix: Vec<u8>,
+    /// The directories this copy created at or beneath `prefix` whose
+    /// blocks are not charged yet, outermost first: each lies beneath the
+    /// one before it.
+    open: Vec<Vec<u8>>,
+    /// The directories this copy created above a seal path, charged when
+    /// the copy ends.
+    above: Vec<Vec<u8>>,
 }
 
 impl CopyInto<'_> {
+    /// Charges the blocks of the complete node at `rel` below `target`,
+    /// which must still be of the kind `is` accepts.
+    fn charge(&mut self, rel: &[u8], is: impl Fn(&fs::FileType) -> bool) -> Result<(), TreeError> {
+        let at = self.target.join(OsStr::from_bytes(rel));
+        let meta =
+            fs::symlink_metadata(&at).map_err(|e| TreeError::at(rel, io_problem("lstat", &e)))?;
+        if !is(&meta.file_type()) {
+            return Err(TreeError::at(rel, Problem::Changed));
+        }
+        self.meter
+            .blocks(meta.blocks())
+            .map_err(|p| TreeError::at(rel, p))
+    }
+
+    /// Charges the open directories that `path` does not lie beneath: no
+    /// later entry of the walk does, so they are complete.
+    fn close_before(&mut self, path: &[u8]) -> Result<(), TreeError> {
+        while let Some(dir) = self.open.last() {
+            if path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/' {
+                break;
+            }
+            let dir = self.open.pop().unwrap_or_default();
+            self.charge(&dir, fs::FileType::is_dir)?;
+        }
+        Ok(())
+    }
+
+    /// The walk of a seal path ended: charges its directories.
+    fn end_path(&mut self) -> Result<(), TreeError> {
+        while let Some(dir) = self.open.pop() {
+            self.charge(&dir, fs::FileType::is_dir)?;
+        }
+        Ok(())
+    }
+
+    /// The copy ended: charges the directories above the seal paths and
+    /// the target, and returns the layer's charge.
+    fn end(mut self) -> Result<u64, TreeError> {
+        self.end_path()?;
+        for dir in std::mem::take(&mut self.above) {
+            self.charge(&dir, fs::FileType::is_dir)?;
+        }
+        self.charge(b"", fs::FileType::is_dir)?;
+        Ok(self.meter.charged())
+    }
+
     /// Creates the parents of `path` below `target` that the previous
     /// entry did not need: those whose `/` lies past the common prefix.
-    /// One that exists must be a real directory.
+    /// One that exists must be a real directory. Each one created is
+    /// charged its fixed share first.
     fn parents(&mut self, path: &[u8]) -> Result<PathBuf, TreeError> {
+        self.close_before(path)?;
         let shared = self.previous.as_deref().map_or(0, |p| {
             p.iter().zip(path).take_while(|(a, b)| a == b).count()
         });
@@ -728,18 +897,29 @@ impl CopyInto<'_> {
             .enumerate()
             .filter(|(i, b)| **b == b'/' && *i >= shared)
         {
-            let dir = self.target.join(OsStr::from_bytes(&path[..i]));
+            let rel = &path[..i];
+            let dir = self.target.join(OsStr::from_bytes(rel));
+            self.meter.node().map_err(|p| TreeError::at(rel, p))?;
             match fs::create_dir(&dir) {
-                Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
-                    .map_err(|e| TreeError::at(&path[..i], io_problem("chmod", &e)))?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&dir)
-                        .map_err(|e| TreeError::at(&path[..i], io_problem("lstat", &e)))?;
-                    if !meta.file_type().is_dir() {
-                        return Err(TreeError::at(&path[..i], Problem::Changed));
+                Ok(()) => {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+                        .map_err(|e| TreeError::at(rel, io_problem("chmod", &e)))?;
+                    if rel.len() >= self.prefix.len() {
+                        self.open.push(rel.to_vec());
+                    } else {
+                        self.above.push(rel.to_vec());
                     }
                 }
-                Err(e) => return Err(TreeError::at(&path[..i], io_problem("mkdir", &e))),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // Charged when it was created.
+                    self.meter.refund_node();
+                    let meta = fs::symlink_metadata(&dir)
+                        .map_err(|e| TreeError::at(rel, io_problem("lstat", &e)))?;
+                    if !meta.file_type().is_dir() {
+                        return Err(TreeError::at(rel, Problem::Changed));
+                    }
+                }
+                Err(e) => return Err(TreeError::at(rel, io_problem("mkdir", &e))),
             }
         }
         self.previous = Some(path.to_vec());
@@ -756,6 +936,7 @@ impl Sink for CopyInto<'_> {
         limit: u64,
     ) -> Result<u64, TreeError> {
         let at = self.parents(path)?;
+        self.meter.node().map_err(|p| TreeError::at(path, p))?;
         let io = |e: io::Error| TreeError::at(path, io_problem("write", &e));
         let mut out = OpenOptions::new()
             .write(true)
@@ -763,19 +944,42 @@ impl Sink for CopyInto<'_> {
             .mode(0o600)
             .open(&at)
             .map_err(io)?;
-        let n = copy_chunks(&mut file, &mut out, limit, self.stop)
+        // No more data than the budget leaves room for: a sparse file
+        // reads as zeros of its full size (ADR-063, D3).
+        let room = self.meter.room();
+        let most = limit.min(room);
+        let n = copy_chunks(&mut file, &mut out, most, self.stop)
             .map_err(io)?
             .ok_or_else(|| TreeError::at(path, Problem::Stopped))?;
+        if n > most {
+            // Past the byte cap the walk refuses it; past a smaller room,
+            // the budget does. On a tie the byte cap wins.
+            if room < limit {
+                return Err(TreeError::at(
+                    path,
+                    Problem::DiskBudget {
+                        max: self.meter.budget,
+                    },
+                ));
+            }
+            return Ok(n);
+        }
         let mode = if exec { 0o755 } else { 0o644 };
         out.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(io)?;
+        // Closed first, so a file system frees what it allocated ahead
+        // past the end of the file.
+        drop(out);
+        self.charge(path, fs::FileType::is_file)?;
         Ok(n)
     }
 
     fn link(&mut self, path: &[u8], target: Vec<u8>) -> Result<(), TreeError> {
         let at = self.parents(path)?;
+        self.meter.node().map_err(|p| TreeError::at(path, p))?;
         symlink(OsStr::from_bytes(&target), &at)
-            .map_err(|e| TreeError::at(path, io_problem("symlink", &e)))
+            .map_err(|e| TreeError::at(path, io_problem("symlink", &e)))?;
+        self.charge(path, fs::FileType::is_symlink)
     }
 }
 
