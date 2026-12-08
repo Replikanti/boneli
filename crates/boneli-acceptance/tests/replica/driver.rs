@@ -1,0 +1,1190 @@
+//! The replica-neutral part of the shipped replicas' acceptance (#13, part
+//! 4; #204; ADR-058, ADR-057): a configuration from `replicas/`, the
+//! repository at its pinned commit fetched by `boneli-git-cli`, prepared
+//! through the real `boneli-egress`, sealed, and its suites run in an
+//! offline `Verify` pod with PostgreSQL. What differs per replica is a
+//! [`Checks`] value (`cal.rs`, `documenso.rs`).
+//!
+//! Every exec the adapter makes goes through [`Recorder`], which prints its
+//! wall time and output sizes as it ends: the numbers the configurations'
+//! limits and the ADRs' tables come from. The test also prints the egress
+//! records, the sealed layer's nodes and bytes as the seal's walk counts
+//! them (ADR-057, D1), the per-suite case counts and exclusions, the
+//! report layout of vitest's `junit` reporter (ADR-058, D6), the
+//! delegated cgroup's `memory.peak` and `df` before and after.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use boneli_app::{
+    CaseOutcome, Command, ExecResult, ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits,
+    Phase, RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
+};
+use boneli_domain::CommitSha;
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
+use boneli_oci::OciImageStore;
+use boneli_replica_toml::config::{Argv, Suite};
+use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, load};
+use boneli_sandbox_linux::LinuxSandbox;
+use boneli_sandbox_linux::tree::{MAX_SEAL_NODES, SEAL_METADATA_BUDGET};
+
+use super::{
+    EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, image_store, linux_sandbox, named_binary,
+    operator, parts, psql, pull_images, run, shim_copy, single, timed,
+};
+use crate::{Scratch, parent, platform};
+
+/// A query a fresh copy of the template answers, what it counts, and
+/// whether an answer is the expected one.
+pub(super) type FreshCopy = (&'static str, &'static str, fn(&str) -> bool);
+
+/// A single test that must be green: why, and which passed case of the
+/// baseline is meant.
+pub(super) type Pick = (&'static str, fn(&TestCase) -> bool);
+
+/// What one replica's acceptance checks beyond the shared sequence.
+pub(super) struct Checks {
+    /// `psql` in the database container's image.
+    pub psql: &'static str,
+    /// A query a fresh copy of the template answers, what it counts, and
+    /// whether an answer is the expected one.
+    pub fresh_copy: FreshCopy,
+    /// The suite whose most deeply nested passed case runs as a single
+    /// test.
+    pub nested_in: &'static str,
+    /// Suites whose first passed case runs as a single test.
+    pub first_of: &'static [&'static str],
+    /// More single tests that must be green: why, and the passed case of
+    /// the baseline that is meant (exactly one must match).
+    pub singles: &'static [Pick],
+    /// Selections that must not be green (a refusal counts): why, the
+    /// file and the name.
+    pub not_green: &'static [(&'static str, &'static str, &'static str)],
+    /// Files the baseline must not report (they are excluded).
+    pub unreported: &'static [&'static str],
+    /// A file name no sealed layer may hold.
+    pub not_sealed: Option<&'static str>,
+}
+
+/// The shipped configuration `file`, from the workspace root.
+fn config_text(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../replicas")
+        .join(file);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The host's git, the first `git` on `PATH`.
+fn host_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .expect("a git on PATH")
+}
+
+/// How much of a failing command's output is printed.
+const TAIL: usize = 6_000;
+
+/// A directory that keeps every command's whole output, when set: what a
+/// failing baseline needs to be read case by case.
+const KEEP: &str = "BONELI_REPLICA_KEEP_OUTPUT";
+
+/// One exec as the recorder saw it.
+#[derive(Clone)]
+struct Seen {
+    what: String,
+    millis: u64,
+    status: String,
+    stdout: usize,
+    stderr: usize,
+    /// The pod's `memory.peak` after the command: its own cgroup's peak
+    /// so far, tmpfs pages included, the figure `memory_bytes` bounds.
+    pod_peak: u64,
+}
+
+/// The largest `memory.peak` of the pods' cgroups beside the test's own.
+fn pod_peak() -> u64 {
+    fs::read_dir(parent().path())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("boneli-"))
+        .filter_map(|e| fs::read_to_string(e.path().join("memory.peak")).ok())
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// `script` under `/bin/sh -c` in the pod's first container, with `args`
+/// as its positional parameters and the given variables.
+fn sh_in_pod(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    environment: &[(String, String)],
+    script: &str,
+    args: &[String],
+) -> ExecResult {
+    let id = pods.sandbox(pod).expect("the pod's sandbox");
+    let mut argv = vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()];
+    argv.extend(args.iter().cloned());
+    pods.sandbox_port()
+        .exec(
+            &id,
+            &Command {
+                container: crate::name("app"),
+                program: "/bin/sh".to_owned(),
+                args: argv,
+                environment: environment.to_vec(),
+            },
+            &Limits {
+                wall_ms: 2_400_000,
+                output_bytes: 8 << 20,
+            },
+        )
+        .unwrap_or_else(|e| panic!("sh -c {script}: {e}"))
+}
+
+/// A suite's baseline as the helpers below run it: the program and its
+/// literal arguments, without the reporters and their output files (and
+/// so without the `{junit}` placeholder), and without this platform's
+/// exclusions, which the loader appends to the baseline only (ADR-058,
+/// D5).
+fn plain_baseline(suite: &Suite) -> Vec<String> {
+    std::iter::once(suite.baseline.program.clone())
+        .chain(suite.baseline.args.iter().filter_map(|a| a.literal()))
+        .filter(|a| !a.starts_with("--reporter") && !a.starts_with("--outputFile"))
+        .collect()
+}
+
+/// The same command with its `run` subcommand replaced by `list`.
+fn listing(suite: &Suite) -> Vec<String> {
+    let mut argv = plain_baseline(suite);
+    let at = argv
+        .iter()
+        .position(|a| a == "run")
+        .unwrap_or_else(|| panic!("suite {}: no `run` in the baseline {argv:?}", suite.name));
+    argv[at] = "list".to_owned();
+    argv
+}
+
+/// vitest's `list` in the pod under a suite's literal variables, with
+/// `extra` arguments: the listed entries of its `--json` file, counted by
+/// `key` (`"file":` for `--filesOnly`, one per file; `"name":` for
+/// cases), and how the command ended.
+fn listed(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    environment: &[(String, String)],
+    suite: &Suite,
+    extra: &[&str],
+    key: &str,
+) -> (usize, ExitStatus) {
+    let mut args = listing(suite);
+    args.extend(extra.iter().map(|a| (*a).to_owned()));
+    args.push("--json=/tmp/listed.json".to_owned());
+    let out = sh_in_pod(
+        pods,
+        pod,
+        environment,
+        "rm -f /tmp/listed.json; \"$@\" >/tmp/listed.out 2>&1; s=$?; \
+         [ $s = 0 ] || tail -c 2000 /tmp/listed.out >&2; cat /tmp/listed.json 2>/dev/null; \
+         rm -f /tmp/listed.json /tmp/listed.out; exit $s",
+        &args,
+    );
+    let n = String::from_utf8_lossy(&out.stdout).matches(key).count();
+    if out.status != ExitStatus::Code(0) {
+        println!(
+            "replica acceptance: list {extra:?}: {:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    (n, out.status)
+}
+
+/// Runs the files `filter` names on their own, as the evidence an
+/// exclusion names (ADR-058, D5): the exit status and vitest's summary,
+/// unhandled errors included. Printed, not judged: it shows whether the
+/// excluded file still fails on this platform.
+fn excluded_alone(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    environment: &[(String, String)],
+    suite: &Suite,
+    filter: &str,
+) -> String {
+    let mut environment = environment.to_vec();
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    let mut args = plain_baseline(suite);
+    args.extend(["--reporter=dot".to_owned(), filter.to_owned()]);
+    let out = sh_in_pod(
+        pods,
+        pod,
+        &environment,
+        "\"$@\" >/tmp/excluded.out 2>&1; s=$?; \
+         grep -E 'Test Files|Tests  |Errors  |Unhandled|originated in|Cannot find|Error:' \
+         /tmp/excluded.out | head -n 20; rm -f /tmp/excluded.out; exit $s",
+        &args,
+    );
+    format!(
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim_end()
+    )
+}
+
+/// A suite with exclusions on this platform: the suite, its literal
+/// variables and its exclusion arguments.
+type Excluding<'a> = (&'a Suite, Vec<(String, String)>, Vec<String>);
+
+/// The suite as its baseline runs it, but without this platform's
+/// exclusion arguments, after the baseline: the evidence, run by run, that
+/// an exclusion is still needed (ADR-058, D5), under the same load as the
+/// baseline. The exit status, the failed tests and vitest's summary;
+/// printed, not judged.
+fn without_exclusions(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    environment: &[(String, String)],
+    suite: &Suite,
+) -> String {
+    let mut environment = environment.to_vec();
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    let mut args = plain_baseline(suite);
+    args.push("--reporter=dot".to_owned());
+    let out = sh_in_pod(
+        pods,
+        pod,
+        &environment,
+        "\"$@\" >/tmp/whole.out 2>&1; s=$?; \
+         grep -E '^ FAIL |Test Files|Tests  |Errors  |Unhandled|originated in|to be greater|Cannot find' \
+         /tmp/whole.out | head -n 60; rm -f /tmp/whole.out; exit $s",
+        &args,
+    );
+    format!(
+        "{:?}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim_end()
+    )
+}
+
+/// A suite's commands as the recorder tells them apart: its name, the
+/// literal head of its baseline and of its single command, and its
+/// literal variables.
+struct Named {
+    name: String,
+    baseline: Vec<String>,
+    single: Vec<String>,
+    environment: Vec<(String, String)>,
+}
+
+impl Named {
+    fn of(config: &Config) -> Vec<Named> {
+        let head = |argv: &Argv| -> Vec<String> {
+            std::iter::once(argv.program.clone())
+                .chain(argv.args.iter().map_while(|a| a.literal()))
+                .collect()
+        };
+        config
+            .tests
+            .suites
+            .iter()
+            .map(|s| Named {
+                name: s.name.clone(),
+                baseline: head(&s.baseline),
+                single: head(&s.single),
+                environment: literal_environment(s),
+            })
+            .collect()
+    }
+}
+
+/// A suite's variables that hold no placeholder.
+fn literal_environment(suite: &Suite) -> Vec<(String, String)> {
+    suite
+        .environment
+        .0
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.literal()?)))
+        .collect()
+}
+
+/// The adapter's sandbox, printing and keeping every exec it makes.
+struct Recorder {
+    pod: Arc<LinuxSandbox>,
+    suites: Vec<Named>,
+    seen: Mutex<Vec<Seen>>,
+    /// The last report the adapter read (`cat --`), for a refused one.
+    report: Mutex<Vec<u8>>,
+}
+
+impl Recorder {
+    /// A short name for a command: `baseline <suite>` or `single <suite>`
+    /// for a suite's command (the suite whose argument head it starts with
+    /// and whose literal variables it carries), else the program's or the
+    /// node script's name and its first argument, past the shim's own
+    /// arguments.
+    fn what(&self, command: &Command) -> String {
+        let mut words: Vec<&str> = std::iter::once(command.program.as_str())
+            .chain(command.args.iter().map(String::as_str))
+            .collect();
+        if let Some(at) = words.iter().position(|w| *w == "--")
+            && words.first().is_some_and(|p| p.ends_with("/shim"))
+        {
+            words.drain(..=at);
+        }
+        let carries = |named: &Named| {
+            named
+                .environment
+                .iter()
+                .all(|pair| command.environment.contains(pair))
+        };
+        for named in &self.suites {
+            for (kind, head) in [("baseline", &named.baseline), ("single", &named.single)] {
+                if words.len() >= head.len()
+                    && words.iter().zip(head).all(|(w, h)| *w == h.as_str())
+                    && carries(named)
+                {
+                    return format!("{kind} {}", named.name);
+                }
+            }
+        }
+        if words.first() == Some(&"/usr/local/bin/node") {
+            words.remove(0);
+        }
+        let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_owned();
+        let head = words.first().map_or(String::new(), |w| base(w));
+        match words.get(1) {
+            Some(arg) if !arg.starts_with('/') && arg.len() < 40 => format!("{head} {arg}"),
+            Some(arg) => format!("{head} {}", base(arg)),
+            None => head,
+        }
+    }
+
+    fn tail(bytes: &[u8]) -> String {
+        let from = bytes.len().saturating_sub(TAIL);
+        String::from_utf8_lossy(&bytes[from..]).into_owned()
+    }
+
+    /// The last report around the byte a refusal names: from the suite
+    /// element that holds it to 1,500 bytes past it.
+    fn report_near(&self, error: &str) -> String {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = error
+            .split_once("at byte ")
+            .and_then(|(_, n)| n.trim().parse::<usize>().ok())
+            .map(|n| n.min(report.len()))
+        else {
+            return format!("(no byte named; the report is {} B)", report.len());
+        };
+        let head = &report[..at];
+        let from = head
+            .windows(11)
+            .rposition(|w| w == b"<testsuite ")
+            .unwrap_or(at.saturating_sub(TAIL))
+            .max(at.saturating_sub(4 * TAIL));
+        let to = (at + 1_500).min(report.len());
+        String::from_utf8_lossy(&report[from..to]).into_owned()
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Sandbox for Recorder {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        let started = Instant::now();
+        let result = self.pod.exec(id, command, limits);
+        let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let what = self.what(command);
+        let seen = match &result {
+            Ok(out) => Seen {
+                what,
+                millis,
+                status: format!("{:?}", out.status),
+                stdout: out.stdout.len(),
+                stderr: out.stderr.len(),
+                pod_peak: pod_peak(),
+            },
+            Err(e) => Seen {
+                what,
+                millis,
+                status: format!("error: {e}"),
+                stdout: 0,
+                stderr: 0,
+                pod_peak: pod_peak(),
+            },
+        };
+        println!(
+            "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod memory.peak \
+             {} B (limits {} ms, {} B)",
+            seen.what,
+            millis as f64 / 1_000.0,
+            seen.status,
+            seen.stdout,
+            seen.stderr,
+            seen.pod_peak,
+            limits.wall_ms,
+            limits.output_bytes
+        );
+        if let Ok(out) = &result
+            && out.status != ExitStatus::Code(0)
+            && !seen.what.starts_with("pg_isready")
+        {
+            println!(
+                "replica acceptance: --- stdout tail of {}\n{}\n--- stderr tail\n{}",
+                seen.what,
+                Recorder::tail(&out.stdout),
+                Recorder::tail(&out.stderr)
+            );
+        }
+        if let (Ok(out), Some(dir)) = (&result, std::env::var_os(KEEP)) {
+            let n = self
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            let name = seen.what.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            let dir = Path::new(&dir);
+            for (kind, bytes) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+                let path = dir.join(format!("{n:03}-{name}.{kind}"));
+                fs::write(&path, bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            }
+        }
+        if let Ok(out) = &result
+            && seen.what.starts_with("cat")
+        {
+            *self.report.lock().unwrap_or_else(PoisonError::into_inner) = out.stdout.clone();
+        }
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seen);
+        result
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        let started = Instant::now();
+        let layer = self.pod.seal(id, paths);
+        println!(
+            "replica acceptance: seal of {} path(s): {:.1} s, {}",
+            paths.len(),
+            started.elapsed().as_secs_f64(),
+            if layer.is_ok() { "ok" } else { "failed" }
+        );
+        layer
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+type Pods = ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
+
+/// The nodes and bytes of the sealed layers under `layers`, counted as
+/// the seal's walk counts them (ADR-057, D1; ADR-042, D5): every file and
+/// symlink, and every directory above one once; 17 bytes, the path and
+/// the data or link target per file or symlink. Also the files and
+/// symlinks named `forbidden`, wherever they lie.
+fn sealed(layers: &Path, forbidden: Option<&str>) -> (u64, u64, u64, Vec<PathBuf>) {
+    let (mut nodes, mut bytes, mut files) = (0_u64, 0_u64, 0_u64);
+    let mut found = Vec::new();
+    for layer in fs::read_dir(layers).expect("the layer directory") {
+        let root = layer.expect("a layer").path();
+        let mut pending: Vec<PathBuf> = vec![root.clone()];
+        let mut counted: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        counted.insert(root.clone());
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).expect("a sealed directory") {
+                let entry = entry.expect("an entry");
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).expect("lstat");
+                if meta.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&root).expect("beneath the layer");
+                let data = if meta.file_type().is_symlink() {
+                    fs::read_link(&path).expect("a link").as_os_str().len() as u64
+                } else {
+                    meta.size()
+                };
+                files += 1;
+                if forbidden.is_some_and(|name| entry.file_name() == name) {
+                    found.push(rel.to_path_buf());
+                }
+                nodes += 1;
+                bytes += 17 + rel.as_os_str().len() as u64 + data;
+                let mut up = path.parent();
+                while let Some(d) = up {
+                    if !counted.insert(d.to_path_buf()) {
+                        break;
+                    }
+                    nodes += 1;
+                    up = d.parent();
+                }
+            }
+        }
+    }
+    (nodes, bytes, files, found)
+}
+
+fn df(when: &str, paths: &[&Path]) {
+    for flag in ["-h", "-i"] {
+        let out = std::process::Command::new("df")
+            .arg(flag)
+            .args(paths)
+            .output()
+            .expect("df");
+        println!(
+            "replica acceptance: df {flag} {when}:\n{}",
+            String::from_utf8_lossy(&out.stdout).trim_end()
+        );
+    }
+}
+
+fn outcome_counts(cases: &[TestCase]) -> [usize; 4] {
+    let mut n = [0; 4];
+    for c in cases {
+        n[match c.outcome {
+            CaseOutcome::Passed => 0,
+            CaseOutcome::Failed => 1,
+            CaseOutcome::Errored => 2,
+            CaseOutcome::Skipped => 3,
+        }] += 1;
+    }
+    n
+}
+
+/// Per suite: status and counts, and the failed or errored cases (at most
+/// 100 per suite) with their files.
+fn summary(report: &TestReport) -> String {
+    let mut out = format!("green {}", report.green);
+    for r in &report.runs {
+        let [p, f, e, s] = outcome_counts(&r.cases);
+        let files: std::collections::BTreeSet<&str> =
+            r.cases.iter().map(|c| c.file.as_str()).collect();
+        out.push_str(&format!(
+            "\n  suite {} {:?}: {} cases in {} files: passed {p}, failed {f}, errored {e}, \
+             skipped {s}; refusals {} kind(s), complete {}",
+            r.suite,
+            r.status,
+            r.cases.len(),
+            files.len(),
+            r.refusals.entries.len(),
+            r.refusals.complete
+        ));
+        for c in r
+            .cases
+            .iter()
+            .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
+            .take(100)
+        {
+            out.push_str(&format!("\n    {:?} {:?} {:?}", c.outcome, c.file, c.name));
+        }
+    }
+    out
+}
+
+/// The pod's version of a package under `node_modules`.
+fn version<S: Sandbox>(
+    pods: &ReplicaPods<OciImageStore, S, boneli_data_postgres::PostgresData<LinuxSandbox>>,
+    pod: &ReplicaPodId,
+    package: &str,
+) -> String {
+    exec(
+        pods,
+        pod,
+        "app",
+        "/usr/local/bin/node",
+        &[
+            "-p",
+            &format!("require('/workspace/node_modules/{package}/package.json').version"),
+        ],
+    )
+}
+
+/// This platform's exclusion arguments of a suite (ADR-058, D5).
+fn exclusions(suite: &Suite, arch: Arch) -> Vec<String> {
+    suite.exclude[usize::from(arch == Arch::Arm64)]
+        .iter()
+        .map(|t| t.literal().unwrap_or_default())
+        .collect()
+}
+
+/// The globs of `--exclude <glob>` pairs.
+fn globs(args: &[String]) -> impl Iterator<Item = &String> {
+    args.iter()
+        .skip_while(|a| *a != "--exclude")
+        .skip(1)
+        .step_by(2)
+}
+
+/// The shipped configuration `file` end to end: the fetch at its pinned
+/// commit, the prepare through the egress, the seal, an offline Verify
+/// pod, the baseline with its exclusions and their evidence, the data
+/// copies per run and the single tests, with what `checks` adds.
+pub(super) fn end_to_end(file: &str, checks: &Checks) {
+    let total = Instant::now();
+    let text = config_text(file);
+    let config = operator(&text);
+    let loaded = load(&config, &LoadPolicy::default()).expect("the configuration loads");
+    let repository = loaded.repository.clone().expect("a pinned repository");
+    let arch = if platform() == "linux/arm64" {
+        Arch::Arm64
+    } else {
+        Arch::Amd64
+    };
+    println!(
+        "replica acceptance: {} {} at {}; configuration {} B; {}; kernel {}; {} CPU(s)",
+        loaded.name,
+        repository.url,
+        repository.commit,
+        text.len(),
+        platform(),
+        fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim(),
+        std::thread::available_parallelism().map_or(0, |n| n.get())
+    );
+    let scratch = Scratch::new(&loaded.name);
+    df("before", &[&scratch.path(""), Path::new("/tmp")]);
+
+    // The checkout, as the runner fetches a base commit.
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::Https,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect("GitCli");
+    let commit = CommitSha::parse(&repository.commit).expect("a commit");
+    let checkout = timed("fetch at the pinned commit (depth 1)", || {
+        git.fetch_base(&RepoUrl::new(repository.url.clone()), &commit)
+    })
+    .unwrap_or_else(|e| panic!("fetch: {e}"));
+    let workspace = WorkspaceBytes::new(git.snapshot(&checkout).expect("the snapshot"));
+    println!(
+        "replica acceptance: the checkout's workspace: {} B",
+        workspace.len()
+    );
+
+    let shim = shim_copy(&scratch);
+    let store = image_store(&scratch);
+    pull_images(
+        &store,
+        loaded
+            .containers
+            .iter()
+            .map(|c| (c.image.as_str(), c.digest.as_str())),
+    );
+    let linux = linux_sandbox(&scratch, &store, shim);
+    let recorder = Arc::new(Recorder {
+        pod: Arc::clone(&linux),
+        suites: Named::of(&loaded),
+        seen: Mutex::new(Vec::new()),
+        report: Mutex::new(Vec::new()),
+    });
+    let data = loaded.data.as_ref().expect("a [data] table");
+    let db = loaded
+        .containers
+        .iter()
+        .find(|c| c.name == data.container)
+        .expect("the data container");
+    let db = ImageRef {
+        name: db.image.clone(),
+        digest: db.digest.clone(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
+    let pods: Pods =
+        ReplicaPods::new(parts(Arc::clone(&recorder), &linux, &store, db)).expect("the parts");
+    let mut held = Held {
+        pods: &pods,
+        open: Vec::new(),
+        prepared: Vec::new(),
+    };
+
+    // Prepare: the install and the engines through the egress, then the
+    // seal of every `node_modules` the install made.
+    let allow = pods.egress(&config).expect("the egress allowlist");
+    let egress = Egress::start(
+        &named_binary(EGRESS_VAR, EGRESS_BUILD),
+        &scratch,
+        "replica",
+        &allow,
+    );
+    let prepared = timed("prepare (install through the egress, seal)", || {
+        pods.prepare(&config, &workspace, Some(egress.broker()))
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    held.prepared.push(prepared.clone());
+    let allowed = egress.records("allowed");
+    let refused = egress.records("refused");
+    let down: u64 = egress
+        .records("close")
+        .iter()
+        .map(|r| Egress::field(r, "down").parse::<u64>().unwrap_or(0))
+        .sum();
+    let mut hosts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &allowed {
+        *hosts
+            .entry(format!(
+                "{}:{}",
+                Egress::field(r, "host"),
+                Egress::field(r, "port")
+            ))
+            .or_default() += 1;
+    }
+    println!(
+        "replica acceptance: egress allowed {} connection(s) {hosts:?}, refused {} {refused:?}, \
+         {down} bytes down",
+        allowed.len(),
+        refused.len()
+    );
+    assert!(refused.is_empty(), "the egress refused {refused:?}");
+    assert!(
+        hosts.keys().all(|h| allow.contains(h)),
+        "{hosts:?} against {allow:?}"
+    );
+    let (nodes, bytes, files, forbidden) =
+        sealed(&scratch.path("sandbox/layers"), checks.not_sealed);
+    let budget = loaded.prepare_limits.workspace_bytes + SEAL_METADATA_BUDGET;
+    println!(
+        "replica acceptance: sealed {nodes} nodes ({files} files and symlinks) of at most \
+         {MAX_SEAL_NODES}, {bytes} B of at most {budget} B (ADR-057)"
+    );
+    assert!(nodes <= MAX_SEAL_NODES as u64 && bytes <= budget);
+    if let Some(name) = checks.not_sealed {
+        println!("replica acceptance: sealed files named {name}: {forbidden:?}");
+        assert!(forbidden.is_empty(), "{name} sealed at {forbidden:?}");
+    }
+
+    // An offline Verify pod: PostgreSQL, the setup, the data steps, the
+    // template.
+    let pod = timed(
+        "open (PostgreSQL, health, setup, data steps, snapshot, sizing)",
+        || pods.open(&prepared, Phase::Verify, &workspace, vec![]),
+    )
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    held.open.push(pod.clone());
+    println!(
+        "replica acceptance: in the pod: node {}, vitest {}, prisma {}",
+        exec(&pods, &pod, "app", "/usr/local/bin/node", &["--version"]),
+        version(&pods, &pod, "vitest"),
+        version(&pods, &pod, "prisma"),
+    );
+
+    // The setup left the tracked tree as it was: the generated client and
+    // the other outputs are ignored files.
+    timed("export and diff against the commit", || {
+        let id = pods.sandbox(&pod).expect("the pod's sandbox");
+        let exported = pods.sandbox_port().export(&id).expect("export");
+        println!(
+            "replica acceptance: the workspace after setup: {} B",
+            exported.len()
+        );
+        let diff = git.diff(&checkout, &exported).expect("diff");
+        assert!(
+            diff.is_empty(),
+            "the setup changed the tree:\n{}",
+            String::from_utf8_lossy(&diff[..diff.len().min(8_000)])
+        );
+    });
+
+    // What this platform's exclusions keep out (ADR-058, D5). The run does
+    // not report an excluded file, so `vitest list` counts it: the files
+    // each glob keeps out of the suite's own file list (no file is
+    // imported, so a file that cannot load is counted too), which must be
+    // at least one, since a glob that matches nothing excludes nothing;
+    // and the cases, by a static parse of the files, printed only.
+    let mut excluded = 0_usize;
+    let mut exclusion_runs: Vec<Excluding> = Vec::new();
+    for suite in &loaded.tests.suites {
+        let args = exclusions(suite, arch);
+        if args.is_empty() {
+            continue;
+        }
+        let environment = literal_environment(suite);
+        let (all_files, status) = listed(
+            &pods,
+            &pod,
+            &environment,
+            suite,
+            &["--filesOnly"],
+            "\"file\":",
+        );
+        assert_eq!(status, ExitStatus::Code(0), "vitest list --filesOnly");
+        let (all_cases, _) = listed(
+            &pods,
+            &pod,
+            &environment,
+            suite,
+            &["--staticParse"],
+            "\"name\":",
+        );
+        for glob in globs(&args) {
+            let (files_left, status) = listed(
+                &pods,
+                &pod,
+                &environment,
+                suite,
+                &["--filesOnly", "--exclude", glob],
+                "\"file\":",
+            );
+            assert_eq!(status, ExitStatus::Code(0), "vitest list --exclude {glob}");
+            let (cases_left, _) = listed(
+                &pods,
+                &pod,
+                &environment,
+                suite,
+                &["--staticParse", "--exclude", glob],
+                "\"name\":",
+            );
+            let cases = all_cases.saturating_sub(cases_left);
+            println!(
+                "replica acceptance: suite {} on {}: --exclude {glob} keeps out {} of {all_files} \
+                 file(s) and {cases} of {all_cases} listed case(s) (static parse)",
+                suite.name,
+                platform(),
+                all_files - files_left.min(all_files),
+            );
+            assert!(
+                files_left < all_files,
+                "suite {}: --exclude {glob} keeps out no file",
+                suite.name
+            );
+            excluded += cases;
+        }
+        exclusion_runs.push((suite, environment, args));
+    }
+
+    // The baseline, on run r1's copy of the data.
+    let report = timed("baseline", || {
+        pods.test(&pod, &run("r1"), &Selection::Baseline)
+    })
+    .unwrap_or_else(|e| {
+        let e = e.to_string();
+        panic!(
+            "baseline: {e}\nthe report there:\n{}",
+            recorder.report_near(&e)
+        )
+    });
+    println!("replica acceptance: baseline: {}", summary(&report));
+    for suite in &loaded.tests.suites {
+        let args = exclusions(suite, arch);
+        println!(
+            "replica acceptance: suite {} on {}: min_passed {}, {} exclusion argument(s) {args:?}",
+            suite.name,
+            platform(),
+            suite.min_passed,
+            args.len()
+        );
+    }
+    let reported = report.runs.iter().map(|r| r.cases.len()).sum::<usize>();
+    println!(
+        "replica acceptance: excluded on {}: {excluded} case(s) of {} ({:.2} %)",
+        platform(),
+        excluded + reported,
+        100.0 * excluded as f64 / (excluded + reported).max(1) as f64
+    );
+    let seen = recorder.seen();
+    for (i, s) in seen.iter().enumerate() {
+        if s.what.starts_with("cat") {
+            let of = seen[..i]
+                .iter()
+                .rev()
+                .find(|p| p.what.starts_with("baseline ") || p.what.starts_with("single "))
+                .map_or("?", |p| p.what.as_str());
+            println!("replica acceptance: report of {of}: {} B", s.stdout);
+        }
+    }
+    for (suite, environment, args) in &exclusion_runs {
+        let whole = timed(
+            &format!("suite {} without its exclusions", suite.name),
+            || without_exclusions(&pods, &pod, environment, suite),
+        );
+        println!(
+            "replica acceptance: suite {} without its exclusions: {whole}",
+            suite.name
+        );
+        for glob in globs(args) {
+            let alone = timed(&format!("the excluded {glob} on its own"), || {
+                excluded_alone(&pods, &pod, environment, suite, glob)
+            });
+            println!("replica acceptance: the excluded {glob} on its own: {alone}");
+        }
+    }
+    let leaked: Vec<&TestCase> = report
+        .runs
+        .iter()
+        .flat_map(|r| &r.cases)
+        .filter(|c| checks.unreported.contains(&c.file.as_str()))
+        .collect();
+    assert!(leaked.is_empty(), "excluded files reported: {leaked:?}");
+
+    // vitest's junit layout (ADR-058, D6): the file relative to the root
+    // in `classname`, no `file` attribute, describe blocks joined by ` > `.
+    let xml = exec(
+        &pods,
+        &pod,
+        "app",
+        "/bin/sh",
+        &[
+            "-c",
+            "head -c 1200 /tmp/junit.xml; echo; grep -c '<testcase ' /tmp/junit.xml",
+        ],
+    );
+    println!("replica acceptance: the last report's head and case count:\n{xml}");
+    assert!(xml.contains(" classname=\""), "{xml}");
+    assert!(!xml.contains(" file=\""), "{xml}");
+    assert!(report.green, "{}", summary(&report));
+    for (suite, r) in loaded.tests.suites.iter().zip(&report.runs) {
+        let passed = r
+            .cases
+            .iter()
+            .filter(|c| c.outcome == CaseOutcome::Passed)
+            .count() as u64;
+        assert!(passed >= suite.min_passed, "{}: {passed}", suite.name);
+    }
+
+    // Data per run: a row r1 writes is absent from r2's copy, which is
+    // made from the template only now.
+    timed("data copies per run", || {
+        let u1 = pods
+            .run_data(&pod, &run("r1"))
+            .expect("r1's data")
+            .database_url
+            .expect("r1's url");
+        psql(
+            &pods,
+            &pod,
+            checks.psql,
+            &u1,
+            "CREATE TABLE boneli_marker (v text); INSERT INTO boneli_marker VALUES ('r1')",
+        );
+        let u2 = pods
+            .run_data(&pod, &run("r2"))
+            .expect("r2's data")
+            .database_url
+            .expect("r2's url");
+        assert_ne!(u1, u2);
+        assert_eq!(
+            psql(
+                &pods,
+                &pod,
+                checks.psql,
+                &u2,
+                "SELECT to_regclass('boneli_marker') IS NULL"
+            ),
+            "t"
+        );
+        let (sql, what, holds) = checks.fresh_copy;
+        let answer = psql(&pods, &pod, checks.psql, &u2, sql);
+        println!("replica acceptance: {what} in r2's fresh copy: {answer}");
+        assert!(holds(&answer), "{what}: {answer}");
+        assert_eq!(
+            pods.run_data(&pod, &run("r1"))
+                .expect("r1 again")
+                .database_url
+                .as_deref(),
+            Some(u1.as_str())
+        );
+        let third = pods.run_data(&pod, &run("r3"));
+        assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
+    });
+
+    // Single tests from the baseline: the most deeply nested case, the
+    // first case of the suites `checks` names, the longest name and the
+    // replica's own. vitest writes a line break in a name raw into the
+    // `name` attribute, which XML reads as a space (ADR-058, D6), so a
+    // name with two spaces in a row is most likely such a name and cannot
+    // be selected; one of them is run below and must not be green.
+    let multiline = |c: &&TestCase| c.name.contains("  ");
+    let passed = |suite: &str| -> Vec<&TestCase> {
+        let mut cases: Vec<&TestCase> = report
+            .runs
+            .iter()
+            .filter(|r| r.suite == suite)
+            .flat_map(|r| &r.cases)
+            .filter(|c| c.outcome == CaseOutcome::Passed && !c.name.contains(['\n', '\r']))
+            .filter(|c| !multiline(c))
+            .collect();
+        cases.sort_by(|a, b| (&a.file, &a.name).cmp(&(&b.file, &b.name)));
+        cases
+    };
+    let mut picks: Vec<(String, &TestCase)> = Vec::new();
+    let nested = passed(checks.nested_in)
+        .into_iter()
+        .max_by_key(|c| {
+            (
+                c.name.matches(" > ").count(),
+                std::cmp::Reverse((&c.file, &c.name)),
+            )
+        })
+        .expect("a case to nest");
+    picks.push(("nested".to_owned(), nested));
+    for suite in checks.first_of {
+        let first = passed(suite)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("a passed case of {suite}"));
+        picks.push(((*suite).to_owned(), first));
+    }
+    let longest = loaded
+        .tests
+        .suites
+        .iter()
+        .flat_map(|s| passed(&s.name))
+        .max_by_key(|c| (c.name.len(), std::cmp::Reverse((&c.file, &c.name))))
+        .expect("a case");
+    picks.push(("longest name".to_owned(), longest));
+    for (why, matches) in checks.singles {
+        let found: Vec<&TestCase> = loaded
+            .tests
+            .suites
+            .iter()
+            .flat_map(|s| passed(&s.name))
+            .filter(|c| matches(c))
+            .collect();
+        assert_eq!(found.len(), 1, "{why}: {found:?}");
+        picks.push(((*why).to_owned(), found[0]));
+    }
+    for (why, case) in &picks {
+        let got = timed(
+            &format!("single ({why}) {:?} in {}", case.name, case.file),
+            || pods.test(&pod, &run("r2"), &single(&case.file, &case.name)),
+        )
+        .unwrap_or_else(|e| panic!("single {:?}: {e}", case.name));
+        let [p, f, e, s] = got
+            .runs
+            .iter()
+            .map(|r| outcome_counts(&r.cases))
+            .fold([0; 4], |a, b| {
+                [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+            });
+        println!(
+            "replica acceptance: single ({why}): green {}, passed {p}, failed {f}, errored {e}, \
+             skipped {s}",
+            got.green
+        );
+        assert!(got.green, "{}", summary(&got));
+        assert!(p >= 1);
+    }
+    let lines: Vec<&TestCase> = report
+        .runs
+        .iter()
+        .flat_map(|r| &r.cases)
+        .filter(|c| c.outcome == CaseOutcome::Passed && multiline(c))
+        .collect();
+    println!(
+        "replica acceptance: passed cases whose name holds two spaces in a row (a line break \
+         in vitest's name): {}",
+        lines.len()
+    );
+    let mut refused: Vec<(String, String, String)> = checks
+        .not_green
+        .iter()
+        .map(|(why, file, name)| ((*why).to_owned(), (*file).to_owned(), (*name).to_owned()))
+        .collect();
+    if let Some(case) = lines
+        .iter()
+        .max_by_key(|c| (c.name.len(), std::cmp::Reverse((&c.file, &c.name))))
+    {
+        refused.push((
+            "line break".to_owned(),
+            case.file.clone(),
+            case.name.clone(),
+        ));
+    }
+    for (why, file, name) in &refused {
+        let got = timed(&format!("single ({why}) {name:?} in {file}"), || {
+            pods.test(&pod, &run("r2"), &single(file, name))
+        });
+        println!(
+            "replica acceptance: single ({why}): {}",
+            match &got {
+                Ok(r) => summary(r),
+                Err(e) => e.to_string(),
+            }
+        );
+        assert!(
+            !got.as_ref().is_ok_and(|r| r.green),
+            "single ({why}) {name:?} in {file} was green"
+        );
+    }
+
+    timed("close", || pods.close(&pod)).expect("close");
+    held.open.clear();
+    timed("release", || pods.release(&prepared)).expect("release");
+    held.prepared.clear();
+    drop(held);
+    let refused = egress.records("refused");
+    assert!(refused.is_empty(), "the egress refused {refused:?}");
+    let peak = fs::read_to_string(parent().path().join("memory.peak")).unwrap_or_default();
+    println!(
+        "replica acceptance: memory.peak of the delegated cgroup: {} B",
+        peak.trim()
+    );
+    let mut table: BTreeMap<String, (usize, u64, usize, u64)> = BTreeMap::new();
+    for s in recorder.seen() {
+        let e = table.entry(s.what).or_default();
+        e.0 += 1;
+        e.1 = e.1.max(s.millis);
+        e.2 = e.2.max(s.stdout + s.stderr);
+        e.3 = e.3.max(s.pod_peak);
+    }
+    for (what, (n, millis, out, peak)) in &table {
+        println!(
+            "replica acceptance: command {what}: {n} run(s), slowest {:.1} s, largest output \
+             {out} B, pod memory.peak after it {peak} B",
+            *millis as f64 / 1_000.0
+        );
+    }
+    df("after", &[&scratch.path(""), Path::new("/tmp")]);
+    println!(
+        "replica acceptance: total {:.1} s",
+        total.elapsed().as_secs_f64()
+    );
+}

@@ -1823,6 +1823,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `signals_reach_the_program_as_on_a_host` and `wall_limit_ends_the_tree`
   also run with the flag. `oci-acceptance` runs on PRs that touch
   `crates/boneli-shim/**`.
+- The second replica (#204, ADR-068 proposed): `replicas/documenso.toml`,
+  written by hand for Documenso at a pinned commit; no file of Documenso
+  is shipped. Prepare installs the `packageManager`'s npm 11.19.1 and runs
+  `npm ci` with install scripts off through `boneli-egress`
+  (registry.npmjs.org and binaries.prisma.sh on 443), then patch-package
+  and the Prisma engines; the Prisma client is generated offline in every
+  run pod through a link out of the read-only layer. The template is the
+  schema from the 171 migrations on `postgres:15`, with no seed, and the
+  suite is the vitest suite of `packages/lib`, run from the workspace
+  root, with `min_passed` the exact measured count. The
+  `@documenso/skia-canvas` binary, which only GitHub serves, stays out of
+  the replica until #243: the two test files that load it are excluded
+  on both legs, and every run checks that each exclusion glob keeps a
+  file out, that no sealed layer holds `skia.node`, and prints that the
+  excluded files still fail. `replica::documenso` runs it end to end; the
+  shipped replicas' acceptance now shares one driver
+  (`tests/replica/driver.rs`), and the `replica-acceptance` workflow runs
+  every replica on both architectures, one job each.
 
 ### Changed
 
