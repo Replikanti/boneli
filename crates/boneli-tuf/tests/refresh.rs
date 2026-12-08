@@ -14,8 +14,8 @@ use support::repo::{
     MetaSpec, RootBuilder, START, SnapshotBuilder, TargetsBuilder, TimestampBuilder, obj, s,
 };
 use support::server::{
-    HOST, Reply, Scratch, Server, fixture, pinned, publish, publish_with, root_v1, run, run_with,
-    sha256_hex, trusted_root_v2,
+    Act, HOST, Reply, Scratch, Scripted, Server, fixture, pinned, publish, publish_with, root_v1,
+    run, run_via, run_with, sha256_hex, trusted_root_v2,
 };
 
 /// The step a failed run stopped at.
@@ -805,4 +805,375 @@ fn listed_length_over_cap_never_requested() {
         Step::Snapshot(1)
     );
     assert!(!server.requested().contains(&"1.snapshot.json".to_string()));
+}
+
+// --- A second attempt for a request never written (ADR-066, D3) ------------
+
+/// What every refusal of early input says.
+const EARLY: &str = "bytes or the end of the stream arrived before the request";
+/// The note of a second attempt after early input.
+const EARLY_NOTE: &str =
+    " (second attempt; the first connection showed input or ended before the request)";
+/// The note of a second attempt after a reset before the request.
+const RESET_NOTE: &str = " (second attempt; the first connection was reset before the request)";
+
+/// The fetches of an honest first run, by dial: the root probe (a `404`
+/// that ends the chain), timestamp, snapshot, targets and the target.
+const FETCHES: usize = 5;
+
+/// `act` on dial `at`, the server's own connection on every other.
+fn at(at: usize, act: Act) -> impl Fn(usize) -> Act + Send + Sync + 'static {
+    move |n| if n == at { act.clone() } else { Act::Pass }
+}
+
+/// One run over a [`Scripted`] dial with the default timeouts.
+fn run_scripted(
+    dial: &Scripted,
+    scratch: &Scratch,
+    initial: &boneli_tuf::InitialRoot,
+) -> Result<Outcome, boneli_tuf::RefreshError> {
+    run_via(dial, &scratch.trust(), initial, START, Timeouts::default())
+}
+
+fn refused() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")
+}
+
+fn tls() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer certificate")
+}
+
+/// Asserts that fetch `k`, refused before its request, was sent once
+/// more: the control's file and requests, one more dial, both dials of
+/// that fetch with the same deadline, the next fetch with its own.
+fn assert_fetched_once_more(act: Act, tag: &str) {
+    let control_scratch = Scratch::new(&format!("{tag}-control"));
+    let (server, initial, published) = fixture();
+    let control = run(&server, &control_scratch.trust(), &initial).expect("control");
+    let requested = server.requested();
+    assert_eq!(requested.len(), FETCHES);
+    for k in 0..FETCHES {
+        let scratch = Scratch::new(&format!("{tag}-{k}"));
+        let (server, initial, _) = fixture();
+        let dial = Scripted::new(&server, at(k, act.clone()));
+        let outcome = run_scripted(&dial, &scratch, &initial).expect("refreshed");
+        assert_eq!(outcome, control, "fetch {k}");
+        assert_eq!(
+            fs::read(scratch.at("trusted_root.json")).expect("installed"),
+            published.target,
+            "fetch {k}"
+        );
+        assert_eq!(server.requested(), requested, "fetch {k}");
+        assert_eq!(dial.dials(), FETCHES + 1, "fetch {k}");
+        let deadlines = dial.deadlines();
+        assert_eq!(deadlines[k], deadlines[k + 1], "fetch {k}: one deadline");
+        if let Some(next) = deadlines.get(k + 2) {
+            assert_ne!(deadlines[k + 1], *next, "fetch {k}: the next its own");
+        }
+    }
+}
+
+/// AC 2: early input on each fetch of an honest run, its first (the root
+/// probe that ends in `404`) and its last (the target of exact length)
+/// included, is sent once more and the run installs the control's file.
+#[test]
+fn early_input_on_each_fetch_is_sent_once_more() {
+    assert_fetched_once_more(Act::Byte, "early-byte");
+    assert_fetched_once_more(Act::Eof, "early-eof");
+}
+
+/// A reset before the request, on each fetch, is sent once more.
+#[test]
+fn reset_before_the_request_is_sent_once_more() {
+    assert_fetched_once_more(Act::Reset, "early-reset");
+}
+
+/// A whole `200` with an older signed timestamp that arrives before the
+/// request is never parsed: the run ends as the control does.
+#[test]
+fn early_response_is_never_the_answer() {
+    let (server, initial, v1) = fixture();
+    publish(&server, 2, &trusted_root_v2());
+    let control_scratch = Scratch::new("forged-control");
+    let control = run(&server, &control_scratch.trust(), &initial).expect("control");
+    assert_eq!(control.report().timestamp_version, 2);
+
+    let mut forged = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        v1.timestamp.len()
+    )
+    .into_bytes();
+    forged.extend_from_slice(&v1.timestamp);
+    let scratch = Scratch::new("forged");
+    let dial = Scripted::new(&server, at(1, Act::Early(forged)));
+    let outcome = run_scripted(&dial, &scratch, &initial).expect("refreshed");
+    assert_eq!(outcome, control);
+    assert_eq!(
+        fs::read(scratch.at("trusted_root.json")).expect("installed"),
+        trusted_root_v2()
+    );
+    assert_eq!(dial.dials(), FETCHES + 1);
+}
+
+/// Early input on both attempts of one fetch ends the run at that step,
+/// with the note, after two dials; the file was never requested.
+#[test]
+fn early_input_twice_fails_after_two_dials() {
+    let target = format!(
+        "targets/{}.trusted_root.json",
+        sha256_hex(real::TRUSTED_ROOT)
+    );
+    for (k, expected, file) in [
+        (0, Step::Root(Some(2)), "2.root.json".to_string()),
+        (1, Step::Timestamp, "timestamp.json".to_string()),
+        (4, Step::Target, target),
+    ] {
+        let scratch = Scratch::new(&format!("twice-{k}"));
+        let (server, initial, _) = fixture();
+        let dial = Scripted::new(&server, move |n| {
+            if n == k || n == k + 1 {
+                Act::Byte
+            } else {
+                Act::Pass
+            }
+        });
+        let err = run_scripted(&dial, &scratch, &initial).expect_err("refused twice");
+        assert_eq!(err.step, expected);
+        assert!(
+            err.detail.ends_with(&format!("{EARLY}{EARLY_NOTE}")),
+            "{err}"
+        );
+        assert!(!server.requested().contains(&file), "{k}");
+        assert_eq!(server.requested().len(), k);
+        assert_eq!(dial.dials(), k + 2);
+    }
+}
+
+/// A second attempt that fails in another way names the first cause; a
+/// reset then early input is still two attempts.
+#[test]
+fn a_failed_second_attempt_names_the_first() {
+    for (first, second, tail) in [
+        (
+            Act::Byte,
+            Act::Fail(refused),
+            format!("connection refused{EARLY_NOTE}"),
+        ),
+        (
+            Act::Reset,
+            Act::Fail(refused),
+            format!("connection refused{RESET_NOTE}"),
+        ),
+        (Act::Reset, Act::Byte, format!("{EARLY}{RESET_NOTE}")),
+    ] {
+        let scratch = Scratch::new("second-fails");
+        let (server, initial, _) = fixture();
+        let dial = Scripted::new(&server, move |n| match n {
+            1 => first.clone(),
+            2 => second.clone(),
+            _ => Act::Pass,
+        });
+        let err = run_scripted(&dial, &scratch, &initial).expect_err("failed");
+        assert_eq!(err.step, Step::Timestamp);
+        assert!(err.detail.ends_with(&tail), "{err}");
+        assert_eq!(dial.dials(), 3);
+        assert_eq!(server.requested(), ["2.root.json"]);
+    }
+}
+
+/// Early input found after the fetch's deadline: no second dial, no note.
+#[test]
+fn second_attempt_past_the_deadline_dials_nothing() {
+    let scratch = Scratch::new("late");
+    let (server, initial, _) = fixture();
+    let dial = Scripted::new(&server, at(1, Act::LateByte(Duration::from_millis(400))));
+    let timeouts =
+        Timeouts::new(Duration::from_secs(1), Duration::from_millis(200), 1 << 30).expect("t");
+    let err = run_via(&dial, &scratch.trust(), &initial, START, timeouts).expect_err("late");
+    assert_eq!(err.step, Step::Timestamp);
+    assert!(err.detail.contains(EARLY), "{err}");
+    assert!(!err.detail.contains("second attempt"), "{err}");
+    assert_eq!(dial.dials(), 2);
+}
+
+/// Every other failure keeps its step and detail, with no note, and adds
+/// no dial; and when its response comes on a second attempt, the detail
+/// is the first attempt's, letter for letter.
+#[test]
+fn only_unsent_requests_are_sent_once_more() {
+    let target = format!(
+        "targets/{}.trusted_root.json",
+        sha256_hex(real::TRUSTED_ROOT)
+    );
+    let raw = |head: String, body: &[u8], hold: Duration| {
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        Reply::Raw { bytes, hold }
+    };
+    let over = vec![b' '; MAX_TIMESTAMP_BYTES + 1];
+    let cases: Vec<(&str, usize, String, Option<Reply>, Timeouts)> = vec![
+        (
+            "403 on the probe",
+            0,
+            "2.root.json".into(),
+            Some(Reply::status(403)),
+            Timeouts::default(),
+        ),
+        (
+            "500 on the probe",
+            0,
+            "2.root.json".into(),
+            Some(Reply::status(500)),
+            Timeouts::default(),
+        ),
+        (
+            "404 on the timestamp",
+            1,
+            "timestamp.json".into(),
+            None,
+            Timeouts::default(),
+        ),
+        (
+            "302",
+            1,
+            "timestamp.json".into(),
+            Some(Reply::http(
+                302,
+                &[("Location", "https://evil.example/")],
+                b"",
+            )),
+            Timeouts::default(),
+        ),
+        (
+            "content coding",
+            1,
+            "timestamp.json".into(),
+            Some(Reply::http(200, &[("Content-Encoding", "gzip")], b"{}")),
+            Timeouts::default(),
+        ),
+        (
+            "declared over the cap",
+            1,
+            "timestamp.json".into(),
+            Some(raw(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    MAX_TIMESTAMP_BYTES + 1
+                ),
+                b"",
+                Duration::from_secs(30),
+            )),
+            Timeouts::default(),
+        ),
+        (
+            "declared other than listed",
+            4,
+            target.clone(),
+            Some(raw(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    real::TRUSTED_ROOT.len() - 1
+                ),
+                b"",
+                Duration::from_secs(30),
+            )),
+            Timeouts::default(),
+        ),
+        (
+            "over the cap without a length",
+            1,
+            "timestamp.json".into(),
+            Some(raw(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
+                &over,
+                Duration::ZERO,
+            )),
+            Timeouts::default(),
+        ),
+        (
+            "trickle to the deadline",
+            1,
+            "timestamp.json".into(),
+            Some(Reply::Trickle {
+                head: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".to_vec(),
+                chunks: vec![vec![b' ']; 64],
+                delay: Duration::from_millis(200),
+            }),
+            Timeouts::new(Duration::from_secs(1), Duration::from_secs(1), 1 << 30).expect("t"),
+        ),
+    ];
+    for (what, k, file, reply, timeouts) in cases {
+        let setup = |tag: &str| {
+            let scratch = Scratch::new(&format!("unsent-{k}-{tag}-{}", what.replace(' ', "-")));
+            let (server, initial, _) = fixture();
+            match &reply {
+                Some(reply) => server.answer(&file, reply.clone()),
+                None => server.remove(&file),
+            }
+            (scratch, server, initial)
+        };
+        let (scratch, server, initial) = setup("control");
+        let dial = Scripted::new(&server, |_| Act::Pass);
+        let control = run_via(&dial, &scratch.trust(), &initial, START, timeouts).expect_err(what);
+        assert!(
+            !control.detail.contains("second attempt"),
+            "{what}: {control}"
+        );
+        assert_eq!(dial.dials(), server.seen().len(), "{what}");
+        assert_eq!(dial.dials(), k + 1, "{what}");
+
+        let (scratch, server, initial) = setup("early");
+        let dial = Scripted::new(&server, at(k, Act::Byte));
+        let err = run_via(&dial, &scratch.trust(), &initial, START, timeouts).expect_err(what);
+        assert_eq!(err, control, "{what}: letter for letter");
+        assert_eq!(dial.dials(), server.seen().len() + 1, "{what}");
+    }
+
+    // Transport failures on the timestamp fetch: one dial each.
+    for (what, act, requests) in [
+        ("refused dial", Act::Fail(refused), 1),
+        ("TLS dial", Act::Fail(tls), 1),
+        (
+            "TLS failure of the idle check",
+            Act::IdleError(std::io::ErrorKind::InvalidData),
+            1,
+        ),
+        ("reset after the write", Act::ResetAfterWrite, 2),
+    ] {
+        let scratch = Scratch::new(&format!("unsent-{}", what.replace(' ', "-")));
+        let (server, initial, _) = fixture();
+        let dial = Scripted::new(&server, at(1, act));
+        let err = run_scripted(&dial, &scratch, &initial).expect_err(what);
+        assert_eq!(err.step, Step::Timestamp, "{what}");
+        assert!(!err.detail.contains("second attempt"), "{what}: {err}");
+        assert_eq!(dial.dials(), 2, "{what}");
+        assert_eq!(server.seen().len(), requests, "{what}");
+    }
+}
+
+/// Every first attempt refused: each request takes two dials, in an
+/// honest first run (5 requests) and in a run that finds nothing new (4).
+#[test]
+fn early_input_on_every_request_doubles_the_dials() {
+    let every = |n: usize| {
+        if n.is_multiple_of(2) {
+            Act::Byte
+        } else {
+            Act::Pass
+        }
+    };
+    let scratch = Scratch::new("every");
+    let (server, initial, _) = fixture();
+    let dial = Scripted::new(&server, every);
+    let outcome = run_scripted(&dial, &scratch, &initial).expect("first run");
+    assert!(matches!(outcome, Outcome::Updated(_)), "{outcome:?}");
+    assert_eq!(server.seen().len(), 5);
+    assert_eq!(dial.dials(), 10);
+
+    server.clear_log();
+    let dial = Scripted::new(&server, every);
+    let outcome = run_scripted(&dial, &scratch, &initial).expect("second run");
+    assert!(matches!(outcome, Outcome::Unchanged(_)), "{outcome:?}");
+    assert_eq!(server.seen().len(), 4);
+    assert_eq!(dial.dials(), 8);
 }

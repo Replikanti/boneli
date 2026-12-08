@@ -2303,6 +2303,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at any depth of wrapping.
   The second-attempt note names the first cause. Marked errors no longer carry `raw_os_error()`; the OS
   text stays in the message and the OS error is their `source()`.
+- `boneli-forge-github` and `boneli-tuf` (part 2 of #224, ADR-066,
+  accepted; amends ADR-014 and ADR-033 item 7): a request that
+  `boneli-http` refused before writing it, because its new connection
+  showed input, ended or was reset, is sent once more on another new
+  connection under the same deadline, with the same head and body bytes,
+  instead of failing the pull request, the comment or the trust-root
+  refresh. The forge's `POST`s qualify too: GitHub never received the
+  first, so the second is its first delivery. At most two dials per send
+  or fetch; the `401` refresh and the ambiguous-creation lookup keep
+  their meaning and each of their sends has its own second attempt.
+  Every other error ends the request as before, and a second attempt
+  that ends without a response names the first cause at the end of its
+  error.
 - `boneli-toml` tests (#217): `many_keys_not_quadratic` and
   `many_tables_not_quadratic` no longer fail on a loaded host. They count
   the key comparisons of the tables a parse is still building instead of
