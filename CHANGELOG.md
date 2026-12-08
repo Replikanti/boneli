@@ -1921,8 +1921,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/tmp/`, per architecture `amd64`/`arm64` a `url`, `sha256` and exact
   `bytes`, optional `redirect_hosts`), 1 to 8 entries, at most
   268,435,456 bytes per artifact and per architecture's sum, and each
-  architecture's artifacts in whole 4,096-B tmpfs pages within the Prepare
-  pod's `tmp_bytes` rounded up to pages; the loader checks these bounds
+  architecture's artifacts, every one charged in whole 64 KiB pages (the
+  largest Linux page size), within the Prepare pod's `tmp_bytes`; the
+  loader checks these bounds
   before anything is fetched. A configuration an agent wrote is refused
   for the key alone. `ReplicaPods::prepare` fetches the artifacts of its
   platform before any pull or pod (`Parts::artifacts`, the composition

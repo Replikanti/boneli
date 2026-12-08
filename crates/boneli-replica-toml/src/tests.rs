@@ -2435,8 +2435,9 @@ fn artifact_sum_per_arch() {
 }
 
 /// The pinned lengths of an architecture fit the Prepare pod's `/tmp`,
-/// where the destinations are, as tmpfs charges them: each file in whole
-/// pages of 4,096 B, against `tmp_bytes` rounded up to whole pages.
+/// where the destinations are, on any page size up to 64 KiB: each length
+/// is charged in whole pages of 65,536 B, and the charges together are at
+/// most `tmp_bytes`.
 #[test]
 fn artifact_fits_prepare_tmp() {
     let text = |tmp: u64, sizes: &[u64]| {
@@ -2460,20 +2461,20 @@ fn artifact_fits_prepare_tmp() {
         detail.contains("limits.prepare.tmp_bytes 65536"),
         "{detail}"
     );
-    assert!(detail.contains("17 pages of 4096 bytes"), "{detail}");
-    // 5,000 bytes give a tmpfs of 2 pages: three files of 5,000 bytes in
-    // all need 3 of them, one file of 8,192 bytes fits.
-    let detail = refused_at(&text(5_000, &[1_667, 1_667, 1_666]), "prepare.artifact");
     assert!(
-        detail.contains("amd64 artifacts take 3 pages of 4096 bytes"),
+        detail.contains("amd64 artifacts take 131072 bytes in whole pages of 65536 bytes"),
         "{detail}"
     );
-    assert!(detail.contains("which has 2 for"), "{detail}");
-    accepted(&text(5_000, &[2_500, 2_500]));
-    accepted(&text(5_000, &[8_192]));
-    refused_at(&text(5_000, &[8_193]), "prepare.artifact");
-    accepted(&text(4_096, &[1]));
-    refused_at(&text(4_096, &[1, 1]), "prepare.artifact");
+    // The review's set: 5,000 bytes in all at `tmp_bytes` 5,000, which a
+    // 4 KiB-page tmpfs of 2 pages cannot hold.
+    let detail = refused_at(&text(5_000, &[1_667, 1_667, 1_666]), "prepare.artifact");
+    assert!(detail.contains("take 196608 bytes"), "{detail}");
+    // Two pages of 4 KiB fit 16 of them, but not two of 64 KiB.
+    let detail = refused_at(&text(65_536, &[4_096, 4_096]), "prepare.artifact");
+    assert!(detail.contains("take 131072 bytes"), "{detail}");
+    // Charges that end exactly on `tmp_bytes` fit; one byte less does not.
+    accepted(&text(131_072, &[65_536, 1]));
+    refused_at(&text(131_071, &[65_536, 1]), "prepare.artifact");
 }
 
 /// `redirect_hosts` holds 1 to 4 host names without a port or an
