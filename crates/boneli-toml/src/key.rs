@@ -8,13 +8,12 @@
 //! [`into_table`], which moves the members into the public `Table` and
 //! compares nothing.
 //!
-//! Not counted: any comparison on a finished `Table`. From `into_table`
-//! on, a table's keys are `String`s, and the parser still holds such
-//! tables (a child table while its parent finishes, an inline table after
-//! its `finish`, the root after the document's), so a `get`, `insert`,
-//! `collect`, `==` or `debug_assert!` over one of them, or a comparison
-//! written into `into_table` or `Table::from_distinct`, compiles and is
-//! not seen by the count. A follow-up issue covers it.
+//! From `into_table` on, a table's keys are `String`s, and the parser
+//! still holds such tables (a child table while its parent finishes, an
+//! inline table after its `finish`, the root after the document's). Their
+//! key comparisons and the keys their iterators hand out are counted
+//! apart, by `value::count`, which the scale tests require to stay 0;
+//! what neither count sees is listed in `scale.rs`.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -99,7 +98,7 @@ mod tests {
     use std::cmp::Ordering;
 
     use super::{Key, count, into_table};
-    use crate::{ErrorKind, Limits, MAX_DEPTH, Value, parse};
+    use crate::{ErrorKind, Limits, MAX_DEPTH, Value, parse, value};
 
     fn parse_counted(input: &str) -> (Result<usize, ErrorKind>, usize) {
         let limits = Limits::new(1 << 16, MAX_DEPTH).expect("valid limits");
@@ -168,16 +167,18 @@ mod tests {
     }
 
     /// `into_table` keeps the keys' text and order, borrowed and owned
-    /// alike, and compares nothing.
+    /// alike, and compares nothing, neither as `Key` nor on the `Table`.
     #[test]
     fn into_table_keeps_keys_and_counts_nothing() {
         count::take();
+        value::count::take();
         let table = into_table(vec![
             (Key::borrowed("é"), Value::Integer(1)),
             (Key::new(Cow::Owned(String::from("a"))), Value::Integer(2)),
             (Key::borrowed(""), Value::Integer(3)),
         ]);
         assert_eq!(count::take(), 0);
+        assert_eq!(value::count::take(), 0);
         assert_eq!(table.keys().collect::<Vec<_>>(), ["é", "a", ""]);
         assert_eq!(table.get("a"), Some(&Value::Integer(2)));
     }
@@ -186,7 +187,7 @@ mod tests {
     /// key, one for the second, and a duplicate is found through one.
     /// Finishing the tables compares no key, so a comparison of two `Key`s
     /// added to the `finish` loop shows in these counts too (one on a
-    /// finished `Table` would not).
+    /// finished `Table` shows in `value::count` instead).
     #[test]
     fn key_comparisons_are_counted() {
         assert_eq!(parse_counted(""), (Ok(0), 0));

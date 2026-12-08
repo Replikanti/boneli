@@ -130,6 +130,20 @@ jobs:
           grep -q '^test fs::tests::delayed_allocation_follows_the_write_back \.\.\. ok$' "$out"
           grep -q 'delayed_allocation_follows_the_write_back: ran$' "$out"
           if grep -q 'skipped' "$out"; then exit 1; fi
+      # The CPU backstop of boneli-toml's scale tests (#228): libtest hides
+      # the output of a passing test, so this run prints each rung's own
+      # CPU per input byte, the margin to CPU_NS_PER_BYTE on this runner.
+      # Without schedstat the tests fail under CI; the count makes sure
+      # every rung of both ladders printed its line.
+      - name: boneli-toml scale backstop (#228)
+        run: |
+          out="$RUNNER_TEMP/toml-scale.out"
+          code=0
+          cargo test -p boneli-toml --lib -- scale:: --nocapture > "$out" 2>&1 || code=$?
+          cat "$out"
+          test "$code" = 0
+          test "$(grep -c 'ns own CPU (' "$out")" = 21
+          grep -o '[0-9]* ns per byte' "$out" | sort -n | tail -n 1
       # The release tooling of release.yml (#22, ADR-019): the tag and
       # package guards, the release notes, the third-party notices over
       # fixtures and over the real graph (it reads the registry the tests

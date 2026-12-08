@@ -2142,11 +2142,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first, at most `12 * segments * (log2(keys) + 1)`. The
   tests moved from `tests/scale.rs` into the crate (`src/scale.rs`); a
   new `index_handover_keeps_verdicts` pins tables of 8, 9 and 10 members.
-  Outside the count, left to a follow-up issue: any key comparison on a
-  finished public `Table` (child, inline and root tables included, from
-  the move out of `Key` on), and a cost that compares no key, such as a
-  pass over an array of tables per `[[a]]` header, which the old 30 s
-  bound caught and which now passes.
+  What the count did not see is covered by #228 below.
+- `boneli-toml` tests (#228): the scale tests see the two costs the `Key`
+  count missed. Every key comparison on a finished `Table` (`get`,
+  `insert`, `collect`) and every key that `iter`, `keys` or the iterator
+  of `&Table` hands out is counted under `cfg(test)` (`value::count`, no
+  change to behaviour or the public API), and a parse must make none: a
+  check over a finished table's keys fails at the first rung in under a
+  second. A cost that compares no key, such as a pass over an array of
+  tables per `[[a]]` header, is caught by a backstop on the parse's own
+  CPU time from `/proc/thread-self/schedstat`, at most 6,000 ns per input
+  byte (the largest legitimate cost measured is about 1.4 µs per byte
+  under load, such a pass about 30); a run queue wait never counts, so
+  host load does not decide it. Without schedstat the backstop is skipped
+  with a note, except under CI, where that fails. Still unseen: the
+  derived `==`, `Clone` and `Debug` of a table (position by position,
+  linear), and a cost that compares no key below the per-byte bound,
+  which a `--release` build, 2.5 to 10 times cheaper, meets more easily.
 - `boneli-data-postgres` (#207, ADR-059, amends ADR-056 D2, D3
   and D8): a registered dump's host side is bounded. The open with its
   checks, every chunk read and the end check run on a reader thread per
