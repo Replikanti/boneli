@@ -2764,7 +2764,7 @@
    "title": "boneli-data-postgres: restores_keep_their_output_small lost the last error in the kill case under load",
    "epic": null,
    "order": 108,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "5f020ad5",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2772,8 +2772,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-08T16:14:34+00:00",
+   "note": "NO-GO: issue waits for a recurrence (full output + host load); no change until then",
+   "updated_at": "2026-12-08T16:15:38+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2809,14 +2809,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T01:01:07+00:00",
-   "issue": 231,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "7b702468",
-   "note": null
-  },
   {
    "at": "2026-12-08T01:06:30+00:00",
    "issue": 234,
@@ -3208,6 +3200,14 @@
    "to": "implementing",
    "by": "edd48312",
    "note": null
+  },
+  {
+   "at": "2026-12-08T16:15:38+00:00",
+   "issue": 251,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "5f020ad5",
+   "note": "NO-GO: issue waits for a recurrence (full output + host load); no change until then"
   }
  ],
  "open": [
@@ -3240,7 +3240,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:15:19+00:00",
+ "updated_at": "2026-12-08T16:15:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
