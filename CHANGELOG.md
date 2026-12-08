@@ -1842,6 +1842,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`tests/replica/driver.rs`), and the `replica-acceptance` workflow runs
   every replica on both architectures, one job each, green only when
   exactly one test ran and passed; `oci-acceptance` runs Documenso too.
+- `Replica` port (part 1 of #17, ADR-063 proposed): `Selection::File`
+  runs every case of one test file through its suite's `single` command
+  with the name pattern `^[\s\S]*$` (any name, line breaks included,
+  and no ` > `). The report must hold at least one case and only cases
+  of that file, else `Selection`; it is green only on exit 0 with every
+  case passed. A vitest test whose name holds a line break can now be
+  run, by its file. `Replica::runner_paths` gives the workspace paths
+  the test runner loads besides the tests: the new required key
+  `[tests] runner_paths` plus every `/workspace/...` path a suite
+  command names. `replicas/cal-diy.toml` lists the vitest
+  configuration, the `.ts` name that would replace it, the setup file
+  and the six environment files vite reads; the Node fixture lists
+  none. Four contract clauses (`runner-paths-are-declared`,
+  `failed-file-is-never-green`, `skipped-file-is-never-green`,
+  `empty-file-is-never-green`), each failed by a mutant: 113 clauses
+  and 141 mutant cases over all ports. `replica::node_fixture_end_to_end`
+  and `replica::cal_diy` run whole files and print the reports of four
+  scratch files that fail in four ways. A configuration without
+  `runner_paths` is now refused.
 
 ### Changed
 

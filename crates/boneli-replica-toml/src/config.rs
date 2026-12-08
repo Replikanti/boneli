@@ -10,6 +10,7 @@
 //! `container[1].digest: ...`. The rules that need a pod (the sizing of the
 //! data, the discovery, health) belong to the pod adapter (#13, part 3).
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use boneli_app::{
@@ -19,6 +20,7 @@ use boneli_app::{
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
 
+use crate::junit::WORKSPACE_PREFIX;
 use crate::template::{Placeholder, Template, escape_for_detail};
 
 /// The longest configuration, inclusive: 256 KiB.
@@ -310,8 +312,47 @@ pub struct Tests {
     /// The exit code the test runner uses for failed tests: it tells
     /// "tests failed" from "the runner broke", and is never green.
     pub failure_exit: i32,
+    /// `runner_paths`: the workspace files the test runner loads that its
+    /// commands do not name (its configuration, setup files, reporters,
+    /// what they import, the environment files they read), as declared.
+    /// [`Tests::runner_paths`] adds the ones the commands name.
+    pub listed_runner_paths: Vec<RelativePath>,
     /// The suites, in order.
     pub suites: Vec<Suite>,
+}
+
+impl Tests {
+    /// The workspace paths the test runner loads besides the tests
+    /// (ADR-063, D2): [`Tests::listed_runner_paths`], then, suite by suite,
+    /// the program and every whole literal argument of `baseline` and then
+    /// of `single` that lies under `/workspace/`, the prefix removed, when
+    /// the rest is a canonical relative path; each path once, at its first
+    /// place. `/workspace` alone, an option that holds a path
+    /// (`--x=/workspace/a`), an argument with a placeholder and a path that
+    /// is not canonical are not taken: the operator lists such files.
+    pub fn runner_paths(&self) -> Vec<RelativePath> {
+        let mut out = self.listed_runner_paths.clone();
+        let mut seen: BTreeSet<String> = out.iter().map(|p| String::from(p.as_str())).collect();
+        let mut named_paths = Vec::new();
+        for suite in &self.suites {
+            for argv in [&suite.baseline, &suite.single] {
+                let named = std::iter::once(argv.program.clone())
+                    .chain(argv.args.iter().filter_map(Template::literal));
+                for text in named {
+                    let path = text
+                        .strip_prefix(WORKSPACE_PREFIX)
+                        .and_then(|rest| RelativePath::parse(rest).ok());
+                    named_paths.extend(path);
+                }
+            }
+        }
+        for path in named_paths {
+            if seen.insert(String::from(path.as_str())) {
+                out.push(path);
+            }
+        }
+        out
+    }
 }
 
 /// A configuration that passed every rule of the format.
@@ -1124,7 +1165,13 @@ fn tests(value: &Value) -> Res<Tests> {
     let k = Keys::new(
         as_table("tests", value)?,
         "tests",
-        &["junit", "report_bytes", "failure_exit", "suite"],
+        &[
+            "junit",
+            "report_bytes",
+            "failure_exit",
+            "runner_paths",
+            "suite",
+        ],
     )?;
     let junit = k.string("junit")?;
     if !junit
@@ -1143,6 +1190,7 @@ fn tests(value: &Value) -> Res<Tests> {
     let failure_exit = k.integer("failure_exit", 1, 255)?;
     let failure_exit =
         i32::try_from(failure_exit).map_err(|_| refuse(&k.path("failure_exit"), "too large"))?;
+    let listed_runner_paths = runner_paths(&k)?;
     let items = k.array("suite")?;
     count(&k.path("suite"), items.len(), 1, MAX_SUITES)?;
     let suites = items
@@ -1184,8 +1232,43 @@ fn tests(value: &Value) -> Res<Tests> {
         junit: String::from(junit),
         report_bytes,
         failure_exit,
+        listed_runner_paths,
         suites,
     })
+}
+
+/// `tests.runner_paths`: required, possibly empty, every entry a
+/// canonical relative path by the `RelativePath` rule and listed once. No
+/// count bound of its own: the configuration's size bounds it (ADR-063,
+/// D2).
+fn runner_paths(k: &Keys<'_>) -> Res<Vec<RelativePath>> {
+    let key = k.path("runner_paths");
+    let mut paths: Vec<RelativePath> = Vec::new();
+    // A set, not a scan of the list: an agent's configuration may hold
+    // 65,536 entries (D2), and a scan would compare each with every one.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (n, item) in k.array("runner_paths")?.iter().enumerate() {
+        let at = format!("{key}[{n}]");
+        let text = as_string(&at, item)?;
+        let path = RelativePath::parse(text).map_err(|why| {
+            refuse(
+                &at,
+                format!(
+                    "{:?} is not a canonical relative path ({why:?}): no leading /, no empty, . \
+                     or .. component, no backslash, NUL or blank path",
+                    escape_for_detail(text)
+                ),
+            )
+        })?;
+        if !seen.insert(String::from(text)) {
+            return Err(refuse(
+                &at,
+                format!("{:?} is listed twice", escape_for_detail(text)),
+            ));
+        }
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 fn repository(value: &Value) -> Res<Repository> {

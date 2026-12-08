@@ -12,7 +12,9 @@
 //! its health, the setup step on the sealed package, the seed step, the
 //! snapshot and the sizing), gives two runs their own database copies, runs
 //! the baseline and single tests with Node's `junit` reporter, and checks
-//! two hidden failure shapes Node can write (ADR-058, D7). It prints the
+//! two hidden failure shapes Node can write (ADR-058, D7). It runs whole
+//! files (`Selection::File`, ADR-063 D1) and prints the reports of four
+//! scratch files that fail in four ways. It prints the
 //! wall time of every step, what the egress let through and refused, and
 //! the Node version the reporter layout of `boneli_replica_toml::junit`
 //! was measured on.
@@ -40,7 +42,9 @@ mod cal;
 mod documenso;
 mod driver;
 
-use super::{NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform};
+use super::{
+    NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,
+};
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 
 /// The variable that names the static shim, as in the agent tests.
@@ -176,6 +180,38 @@ fn single(file: &str, name: &str) -> Selection {
         name: String::from(name),
     }
 }
+
+fn file(file: &str) -> Selection {
+    Selection::File {
+        file: RelativePath::parse(file).expect("a path"),
+    }
+}
+
+/// The scratch files of the File shapes (ADR-063, D1): a failed `assert`
+/// after a passing case, a thrown `TypeError`, a syntax error and a
+/// missing `require`, each in a file of its own.
+const NODE_SCRATCH: [(&str, &str); 4] = [
+    (
+        "scratch/assert.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
+         test('passes first', () => {});\n\n\
+         test('fails an assert', () => {\n  assert.strictEqual(1, 2);\n});\n",
+    ),
+    (
+        "scratch/typeerror.test.js",
+        "const test = require('node:test');\n\n\
+         test('throws a TypeError', () => {\n  const o = null;\n  return o.x;\n});\n",
+    ),
+    (
+        "scratch/syntax.test.js",
+        "const test = require('node:test');\n\ntest('never parsed', () => {\n",
+    ),
+    (
+        "scratch/require.test.js",
+        "require('./no-such-module');\nconst test = require('node:test');\n\n\
+         test('never runs', () => {});\n",
+    ),
+];
 
 fn shown(report: &TestReport) -> String {
     let mut out = format!("green {}", report.green);
@@ -457,10 +493,19 @@ fn node_fixture_end_to_end() {
         "{hosts:?}"
     );
 
-    // Open: an offline `Verify` pod with the sealed layer.
+    // Open: an offline `Verify` pod with the sealed layer, and the
+    // scratch files of the File shapes beside the fixture's tests, where
+    // the baseline's glob does not reach them.
+    let opened = workspace_plus(
+        &workspace,
+        NODE_SCRATCH
+            .iter()
+            .map(|(p, text)| (*p, text.as_bytes().to_vec()))
+            .collect(),
+    );
     let pod = timed(
         "open (PostgreSQL, health, setup, seed, snapshot, sizing)",
-        || pods.open(&prepared, Phase::Verify, &workspace, vec![]),
+        || pods.open(&prepared, Phase::Verify, &opened, vec![]),
     )
     .unwrap_or_else(|e| panic!("open: {e}"));
     held.open.push(pod.clone());
@@ -580,6 +625,109 @@ fn node_fixture_end_to_end() {
         matches!(absent, Err(ReplicaError::Selection { .. })),
         "{absent:?}"
     );
+
+    // Whole files (ADR-063, D1): every case of the file runs under the
+    // match-all name pattern, the nested and the skipped one included.
+    let db = timed("file test/db.test.js", || {
+        pods.test(&pod, &run("r2"), &file("test/db.test.js"))
+    })
+    .unwrap_or_else(|e| panic!("file db: {e}"));
+    println!("replica acceptance: file test/db.test.js: {}", shown(&db));
+    assert!(db.green, "{}", shown(&db));
+    assert_eq!(db.count(CaseOutcome::Passed), 2, "{}", shown(&db));
+    let unit = timed("file test/unit.test.js", || {
+        pods.test(&pod, &run("r2"), &file("test/unit.test.js"))
+    })
+    .unwrap_or_else(|e| panic!("file unit: {e}"));
+    println!(
+        "replica acceptance: file test/unit.test.js: {}",
+        shown(&unit)
+    );
+    let mut names: Vec<(&str, CaseOutcome)> = unit
+        .runs
+        .iter()
+        .flat_map(|r| &r.cases)
+        .map(|c| (c.name.as_str(), c.outcome))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("deep case", CaseOutcome::Passed),
+            ("sibling", CaseOutcome::Passed),
+            ("skipped one", CaseOutcome::Skipped),
+            ("top level", CaseOutcome::Passed),
+        ],
+        "{}",
+        shown(&unit)
+    );
+    assert!(!unit.green, "a file with a skipped case is no pass");
+    // The hidden shapes as files: never green.
+    let throws = timed("file hidden/throws.test.js", || {
+        pods.test(&pod, &run("r2"), &file("hidden/throws.test.js"))
+    });
+    println!("replica acceptance: file hidden/throws.test.js: {throws:?}");
+    assert!(
+        matches!(&throws, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "{throws:?}"
+    );
+    let late = timed("file hidden/late.test.js", || {
+        pods.test(&pod, &run("r2"), &file("hidden/late.test.js"))
+    })
+    .unwrap_or_else(|e| panic!("file late: {e}"));
+    println!(
+        "replica acceptance: file hidden/late.test.js: {}",
+        shown(&late)
+    );
+    assert!(!late.green, "{}", shown(&late));
+    assert!(
+        late.runs
+            .iter()
+            .flat_map(|r| &r.cases)
+            .any(|c| c.name == "hidden/late.test.js" && c.outcome == CaseOutcome::Failed),
+        "{}",
+        shown(&late)
+    );
+    // The four shapes a reproduction test can take when it fails: the
+    // report each leaves, printed whole.
+    for (path, _) in NODE_SCRATCH {
+        let got = timed(&format!("file {path}"), || {
+            pods.test(&pod, &run("r2"), &file(path))
+        });
+        let xml = exec(&pods, &pod, "app", "/bin/cat", &["/tmp/junit.xml"]);
+        println!(
+            "replica acceptance: file {path}: {}\nits report:\n{xml}",
+            match &got {
+                Ok(r) => shown(r),
+                Err(e) => format!("{e:?}"),
+            }
+        );
+        let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
+        let cases: Vec<(&str, CaseOutcome)> = report
+            .runs
+            .iter()
+            .flat_map(|r| &r.cases)
+            .map(|c| (c.name.as_str(), c.outcome))
+            .collect();
+        // Measured (ADR-063, D1): a failure inside a case is that case
+        // failed, after the cases that passed; a file that does not load
+        // is one failed case named after the file. Every one exits 1.
+        let expected: &[(&str, CaseOutcome)] = match path {
+            "scratch/assert.test.js" => &[
+                ("passes first", CaseOutcome::Passed),
+                ("fails an assert", CaseOutcome::Failed),
+            ],
+            "scratch/typeerror.test.js" => &[("throws a TypeError", CaseOutcome::Failed)],
+            other => &[(other, CaseOutcome::Failed)],
+        };
+        assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        assert!(
+            report.runs.iter().all(|r| r.status == ExitStatus::Code(1)),
+            "{path}: {}",
+            shown(&report)
+        );
+        assert!(!report.green, "{path}: {}", shown(&report));
+    }
 
     timed("close", || pods.close(&pod)).expect("close");
     held.open.clear();

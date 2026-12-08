@@ -183,6 +183,27 @@ environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/lo
 junit = "/tmp/junit.xml"
 report_bytes = 33554432
 failure_exit = 1
+# The workspace files vitest loads besides the tests, read from
+# `vitest.config.mts` at the pinned commit (ADR-063, D2). A fix under
+# verification that changes, adds or removes one of them, or a path above
+# or beneath one, is refused: the code there decides what the report says.
+# - `vitest.config.ts`: absent here, but vitest 4.1.8 looks for
+#   `vitest.config.ts` before `.mts` in the root, so an added one would
+#   replace the configuration;
+# - `vitest.config.mts`: the configuration;
+# - `packages/testing/src/setupVitest.ts`: its `setupFiles` (its own
+#   imports are packages, and the two it imports at test time are mocks);
+# - `.env`, `.env.local`, `.env.`, `.env..local`: the configuration's
+#   `loadEnv("", cwd, "")` (vite 6.4.2) reads them and copies every
+#   variable that is not set yet into `process.env`;
+# - `.env.test`, `.env.test.local`: vitest's own mode files; vite reads
+#   them with the two above, and vitest copies their `VITE_` variables
+#   into `process.env`.
+# No `globalSetup`, no repository-local reporter, and the configuration
+# imports no repository file. `vitest.workspace.ts` is not listed: vitest
+# 4 reads only `vitest.config.*` and `vite.config.*`. The runner itself,
+# `node_modules/vitest/vitest.mjs`, comes from the suite commands.
+runner_paths = ["vitest.config.ts", "vitest.config.mts", "packages/testing/src/setupVitest.ts", ".env", ".env.local", ".env.", ".env..local", ".env.test", ".env.test.local"]
 
 # The suites of Cal.diy's own CI (unit job: `yarn test` and its timezone
 # run; integration job), without Playwright and without the

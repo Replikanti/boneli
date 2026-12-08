@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
-    Broker, CaseOutcome, ExitStatus, Phase, PreparedId, Refusals, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun, TestCase, TestReport,
-    WorkspaceBytes,
+    Broker, CaseOutcome, ExitStatus, Phase, PreparedId, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun, TestCase,
+    TestReport, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -27,8 +27,11 @@ pub struct ReplicaScript {
     /// single test is served from these cases.
     pub suites: Vec<SuiteRun>,
     /// The suites whose command writes no report: a baseline over one of
-    /// them, and a single test one of them runs, is `NoReport`.
+    /// them, and a single test or a file one of them runs, is `NoReport`.
     pub no_report: Vec<String>,
+    /// What `runner_paths` gives for a layer prepared from it (ADR-063,
+    /// D2).
+    pub runner_paths: Vec<RelativePath>,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -72,8 +75,9 @@ impl State {
 /// cases. A single test is `NoReport` when its suite writes no report,
 /// exits with [`MEMORY_FAILURE_EXIT`] when a case failed or errored and 0
 /// otherwise, and is green when it has cases and every one passed: a
-/// skipped case exits 0 and is no pass. No failure is ever tolerated
-/// (ADR-058, D7).
+/// skipped case exits 0 and is no pass. A file is served the same way from
+/// every case of that file in the first suite that has one (ADR-063, D1).
+/// No failure is ever tolerated (ADR-058, D7).
 #[derive(Debug, Default)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
@@ -152,6 +156,36 @@ fn is_failure(case: &TestCase) -> bool {
     matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
 }
 
+/// A single test's or a file's report: exit [`MEMORY_FAILURE_EXIT`] on a
+/// failed or errored case, else 0; green when every case passed.
+fn selected(suite: String, cases: Vec<TestCase>) -> TestReport {
+    // A skipped case is no failure: the runner exits 0 for it, and it is
+    // still no pass.
+    let failed = cases.iter().any(is_failure);
+    let status = ExitStatus::Code(if failed { MEMORY_FAILURE_EXIT } else { 0 });
+    let green = !failed && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
+    TestReport {
+        runs: vec![SuiteRun {
+            suite,
+            status,
+            cases,
+            refusals: Refusals::none(),
+        }],
+        green,
+    }
+}
+
+/// The first suite with a case `keep` takes, and those cases.
+fn first_with(
+    script: &ReplicaScript,
+    keep: impl Fn(&TestCase) -> bool,
+) -> Option<(String, Vec<TestCase>)> {
+    script.suites.iter().find_map(|suite| {
+        let cases: Vec<TestCase> = suite.cases.iter().filter(|c| keep(c)).cloned().collect();
+        (!cases.is_empty()).then(|| (suite.suite.clone(), cases))
+    })
+}
+
 fn no_report(suite: &str) -> ReplicaError {
     ReplicaError::NoReport {
         detail: format!("suite {suite:?} exited 0 and wrote no report"),
@@ -188,6 +222,15 @@ impl Replica for MemoryReplica {
         let id = PreparedId::new(format!("prepared-{}", state.issue()));
         state.prepared.insert(id.clone(), index);
         Ok(id)
+    }
+
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        let index = lock(&self.state)
+            .prepared
+            .get(prepared)
+            .copied()
+            .ok_or(ReplicaError::UnknownPrepared)?;
+        Ok(self.configs[index].1.runner_paths.clone())
     }
 
     fn open(
@@ -267,15 +310,7 @@ impl Replica for MemoryReplica {
                 })
             }
             Selection::Single { file, name } => {
-                let found = script.suites.iter().find_map(|suite| {
-                    let cases: Vec<TestCase> = suite
-                        .cases
-                        .iter()
-                        .filter(|c| c.file == file.as_str() && c.name == *name)
-                        .cloned()
-                        .collect();
-                    (!cases.is_empty()).then(|| (suite.suite.clone(), cases))
-                });
+                let found = first_with(script, |c| c.file == file.as_str() && c.name == *name);
                 let Some((suite, cases)) = found else {
                     return Err(ReplicaError::Selection {
                         detail: format!("no case {name:?} in {:?}", file.as_str()),
@@ -285,20 +320,19 @@ impl Replica for MemoryReplica {
                 if script.no_report.contains(&suite) {
                     return Err(no_report(&suite));
                 }
-                // A skipped case is no failure: the runner exits 0 for it,
-                // and it is still no pass.
-                let failed = cases.iter().any(is_failure);
-                let status = ExitStatus::Code(if failed { MEMORY_FAILURE_EXIT } else { 0 });
-                let green = !failed && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
-                Ok(TestReport {
-                    runs: vec![SuiteRun {
-                        suite,
-                        status,
-                        cases,
-                        refusals: Refusals::none(),
-                    }],
-                    green,
-                })
+                Ok(selected(suite, cases))
+            }
+            Selection::File { file } => {
+                let Some((suite, cases)) = first_with(script, |c| c.file == file.as_str()) else {
+                    return Err(ReplicaError::Selection {
+                        detail: format!("no case in {:?}", file.as_str()),
+                    });
+                };
+                self.data_for(&mut state, pod, run)?;
+                if script.no_report.contains(&suite) {
+                    return Err(no_report(&suite));
+                }
+                Ok(selected(suite, cases))
             }
         }
     }

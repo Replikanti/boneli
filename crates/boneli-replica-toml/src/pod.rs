@@ -1119,8 +1119,14 @@ where
     ) -> Result<TestReport, ReplicaError> {
         // Checked before the run's copy is made: a selection that cannot
         // run takes no copy.
-        if let Selection::Single { file, name } = selection {
-            verdict::single_test(&pod.config.tests, file, name)?;
+        match selection {
+            Selection::Baseline => {}
+            Selection::Single { file, name } => {
+                verdict::single_test(&pod.config.tests, file, name)?;
+            }
+            Selection::File { file } => {
+                verdict::file_test(&pod.config.tests, file)?;
+            }
         }
         let database_url = self.copy_for(pod, run)?.database_url;
         let tests = pod.config.tests.clone();
@@ -1143,6 +1149,12 @@ where
                 values.database_url = database_url;
                 let output = self.run_suite(pod, suite, &suite.single, &values)?;
                 verdict::single(&tests, file, name, output)
+            }
+            Selection::File { file } => {
+                let (suite, mut values) = verdict::file_test(&tests, file)?;
+                values.database_url = database_url;
+                let output = self.run_suite(pod, suite, &suite.single, &values)?;
+                verdict::file(&tests, file, output)
             }
         }
     }
@@ -1260,6 +1272,14 @@ where
             },
         );
         Ok(PreparedId::new(handle))
+    }
+
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.state()
+            .prepared
+            .get(prepared.as_str())
+            .map(|p| p.config.tests.runner_paths())
+            .ok_or(ReplicaError::UnknownPrepared)
     }
 
     fn open(

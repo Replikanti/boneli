@@ -93,6 +93,17 @@ pub enum Selection {
         /// The case's full name as the report writes it.
         name: String,
     },
+    /// Every case of one test file (#17, ADR-063 D1), routed as a single
+    /// test is: the first suite with a suffix the file ends with runs its
+    /// single command, with a name pattern that matches every name. The
+    /// report must hold at least one case, and only cases of exactly this
+    /// file: a case of another file is `Selection`, whatever its outcome.
+    /// Green only on exit 0 with every case passed, so a skipped case is
+    /// no pass.
+    File {
+        /// The test file, relative to the workspace.
+        file: RelativePath,
+    },
 }
 
 /// How one test case ended, as its report says.
@@ -269,6 +280,14 @@ pub trait Replica {
         workspace: &WorkspaceBytes,
         egress: Option<Broker>,
     ) -> Result<PreparedId, ReplicaError>;
+
+    /// The workspace paths the test runner loads besides the tests, from
+    /// the configuration the layer was prepared from: the paths it
+    /// declares and those its suite commands name (#17, ADR-063 D2). The
+    /// gates refuse a diff that changes one of them, a path above one or
+    /// one beneath one, because the code there writes the report they
+    /// judge. An unknown handle is `UnknownPrepared`.
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError>;
 
     /// Opens an `Agent` or `Verify` pod from the prepared layer with
     /// `workspace` copied in: starts the services and waits for them,

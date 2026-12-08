@@ -12,7 +12,11 @@
 //!   writes the report there (none without it); `--bytes=<n>` pads the
 //!   report to exactly that size. `--single <file> <pattern>` writes one
 //!   case of that file and the pattern's name, with `--outcome=` `pass`,
-//!   `fail` or `skip`; the name `absent` writes no case.
+//!   `fail` or `skip`; the name `absent` writes no case. With the pattern
+//!   [`MATCH_ALL`] (a `File` selection) it writes one case of that file per
+//!   letter of `--cases=` (`p` passed, `f` failed, `e` errored, `s`
+//!   skipped), named `case <k>`, none without it, and one passed case of
+//!   the file `--also=<f>`.
 //! - `/fake/step`: exits with `--exit=<n>` and says so on stderr.
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
@@ -39,7 +43,7 @@ use boneli_domain::RunId;
 
 use crate::junit::write_vitest_shape;
 use crate::pod::{CAT, FIND, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
-use crate::template::name_from_pattern;
+use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
 pub(crate) const SHIM: &str = "/run/boneli/shim";
@@ -245,14 +249,29 @@ impl FakeSandbox {
             let (Some(test_file), Some(pattern)) = (args.get(at + 1), args.get(at + 2)) else {
                 return result(2, Vec::new(), "--single needs a file and a pattern");
             };
-            let name = name_from_pattern(pattern).unwrap_or_default();
-            let outcome = match flag(args, "--outcome=") {
-                Some("fail") => CaseOutcome::Failed,
-                Some("skip") => CaseOutcome::Skipped,
-                _ => CaseOutcome::Passed,
-            };
-            if name != "absent" {
-                cases.push(case(test_file, &name, outcome));
+            if pattern == MATCH_ALL {
+                for (k, letter) in flag(args, "--cases=").unwrap_or("").chars().enumerate() {
+                    let outcome = match letter {
+                        'f' => CaseOutcome::Failed,
+                        'e' => CaseOutcome::Errored,
+                        's' => CaseOutcome::Skipped,
+                        _ => CaseOutcome::Passed,
+                    };
+                    cases.push(case(test_file, &format!("case {k}"), outcome));
+                }
+                if let Some(other) = flag(args, "--also=") {
+                    cases.push(case(other, "also", CaseOutcome::Passed));
+                }
+            } else {
+                let name = name_from_pattern(pattern).unwrap_or_default();
+                let outcome = match flag(args, "--outcome=") {
+                    Some("fail") => CaseOutcome::Failed,
+                    Some("skip") => CaseOutcome::Skipped,
+                    _ => CaseOutcome::Passed,
+                };
+                if name != "absent" {
+                    cases.push(case(test_file, &name, outcome));
+                }
             }
         } else {
             for k in 0..number(args, "--pass=") {

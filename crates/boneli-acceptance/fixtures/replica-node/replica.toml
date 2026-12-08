@@ -85,6 +85,9 @@ environment = {}
 junit = "/tmp/junit.xml"
 report_bytes = 1048576
 failure_exit = 1
+# Node's own runner, the image's `node`, loads no workspace file but the
+# tests the glob names (ADR-063, D2).
+runner_paths = []
 
 [[tests.suite]]
 name = "node"
