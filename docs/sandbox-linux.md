@@ -349,20 +349,34 @@ processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
   miss fast commits on a file system that a neighbour makes commit many
   times a second; the first `create`'s own name files then move the
   counters, and the next one refuses (ADR-049, D6).
-- **Any program of an exec can forge the agent's result, at every Yama
-  scope** (ADR-060, D7 item 2). This is open; #216 is where it is to be
-  closed. A descendant reopens an ancestor's pipes through
-  `/proc/<pid>/fd/<n>` for reading as well as for writing, which Yama does
-  not restrict. A program the agent runs can read claude's result line
-  off claude's standard output before the runner does, stop claude, write
-  a result of its own and continue claude. The runner then sees one
-  result, the forged one, with exit 0. Its structured output becomes the
-  triage verdict and the root cause, and its cost is what the job is
-  charged. The stream parser's rules against a second result do not catch
-  it. Measured in a pod at scope 0: 13 of 20 execs forged. The read
-  reopen itself is pinned at every scope by `ancestor_memory_by_yama_scope`.
-  Claude's other pipes (tool output, MCP stdio) can be read and written the
-  same way.
+- **The agent's output is relayed by the shim** (ADR-062). Claude's exec
+  runs under the shim's `--relay-output`, so claude's standard output and
+  error are Unix sockets the shim relays to the runner. A descendant of
+  claude gets ENXIO when it reopens them through `/proc/<pid>/fd/<n>` and
+  EACCES for the shim's own descriptors (the shim is not dumpable), at
+  every Yama scope, and a write on claude's standard output by any other
+  process ends the exec with 125. That closes the forgery of the agent's
+  result through a reopen of claude's output (ADR-060, D7 item 2). What
+  it leaves open (ADR-062, D5):
+  - a plain exec's standard output and error are still pipes, which its
+    descendants can reopen for reading and writing; the runner's own
+    execs and services have no trusted program with untrusted
+    descendants (`ancestor_memory_by_yama_scope` pins the reopen);
+  - a process that inherited claude's fd 2 can add text to its error
+    output, which can only fail a job or add detail to a failed one;
+  - signals to claude: a stop or a kill fails the job or runs it into its
+    wall limit; so does a descendant that passes the shim a socket with a
+    lingering close;
+  - the output of claude's commands: claude holds no pipe (measured with
+    the pinned binary, ADR-062 M4). Each Bash command writes its standard
+    output and error to a file under `/tmp/claude-<uid>/`, which claude
+    reads back, and which any process of the pod's uid can write. Those
+    bytes are tool results, which the runner never acts on;
+  - claude's `/proc/<pid>/environ`, which holds the token (the MVP
+    exception, until the gateway mode of #20);
+  - a program that has to let its own child write its standard output
+    cannot run with the flag, and a program under it cannot write to
+    `/dev/stdout` or `/dev/stderr` by path (ENXIO).
 - Yama's scope 1 also leaves open, between the processes of one exec
   (ADR-060, D7):
   - reading an ancestor's `/proc/<pid>/environ`, which for the agent

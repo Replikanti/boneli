@@ -652,7 +652,8 @@ fn check_t3(what: &str, out: &str) -> usize {
 /// T3: from an exec under the shim and from a service started before it,
 /// every write, rename, link, unlink and mount on the layer fails, and the
 /// listing equals the sealed tree byte for byte. Fake `claude`: the tree
-/// around the binary is the same.
+/// around the binary is the same. The exec is the claude exec's, the
+/// shim's `--relay-output` included, with `sh -c` in claude's place.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn layer_is_read_only_in_the_pod() {
@@ -661,9 +662,13 @@ fn layer_is_read_only_in_the_pod() {
         "find {LAYER} -mindepth 1 -printf '%y %P\\n' | LC_ALL=C sort; \
          find {LAYER} -type f -exec sha256sum {{}} + | LC_ALL=C sort -k 2"
     );
+    // The shell prints what its commands wrote: under the shim's
+    // `--relay-output`, which the claude exec carries, a write on standard
+    // output by a child of the program fails the exec (ADR-062 D2, D5 (f)).
     let exec = format!(
         "i=0; while [ ! -e /tmp/t3-service.done ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done\n\
-         {T3_SCRIPT}\n{listing}"
+         {{ {T3_SCRIPT}\n{listing}; }} >/tmp/t3-exec.out\n\
+         while IFS= read -r l; do printf '%s\\n' \"$l\"; done </tmp/t3-exec.out"
     );
     let s = session(
         &rig,

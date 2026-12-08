@@ -1,7 +1,7 @@
 # ADR-062: The shim relays the agent's output
 
-- Status: proposed
-- Date: 2026-12-08
+- Status: accepted
+- Date: 2026-12-08, accepted 2026-12-08 with part 3
 
 Implements #216 in three parts. Part 1 adds the primitives to
 `boneli_sys::init`. Part 2 adds the shim's `--relay-output`, and part 3
@@ -87,8 +87,10 @@ output before `process.exit`, and a socket only holds more of it. The
 adapter's own scripts never open these paths: there is no `/dev/std*` or
 `/dev/fd/` in `crates/` outside the `Mount::Dev` links
 (`crates/boneli-sys/src/mount.rs`, `DEV_LINKS`). 2.1.339 is a release
-close to the pin 2.1.332; the pin on a socket over a whole session is
-part 3's check.
+close to the pin 2.1.332. Part 3 ran the pin itself on a socket standard
+output and error over whole sessions: every check of
+`real_claude_in_the_pod` (T1, T2, T5 to T11) passed with the flag (the
+runs are under M4).
 
 **M2. Reopen from another process of the same uid without capabilities.**
 Errno 6 is ENXIO, 13 is EACCES.
@@ -138,11 +140,62 @@ Part 1 repeats M3 as the unit test `receive_names_each_writer`, with a
 second thread of the writing process added, whose writes carry the
 process's pid.
 
-**M4. The descriptors of claude's exec** (part 3, with the pinned binary
-in a pod): every descriptor of every process of the exec that a
-descendant can read, with its kind, the other holders of the same pipe
-inode, and whether a reopen for reading or for writing succeeds. To be
-filled in by part 3.
+**M4. The descriptors of claude's exec** (part 3). The check T11 of
+`real_claude_in_the_pod`, `real_claude_descendants_cannot_reach_its_output`
+in `crates/boneli-acceptance/tests/agent/real.rs`, runs one session of
+the pinned 2.1.332 with the flag against the fake Messages API of
+`agent::real`. Its eight tool turns use every tool the fix job has: Bash,
+Read, Edit and Write. A node probe runs as the session's first command
+(`once`): it finds claude as its ancestor whose parent is the shim,
+reopens claude's fds 1 and 2 and the shim's, and lists every descriptor
+of every process of the exec that it can read, with its kind, its access
+mode, the other holders of the same pipe, and for each of claude's
+descriptors whether a reopen for reading and one for writing succeed
+(`O_NONBLOCK`, closed at once, nothing read or written). The second
+command starts a sampler that lists claude's descriptors every 20 ms
+until the last turn, 65 to 79 samples per run. A socket is named from
+`/proc/net/unix` and `/proc/net/tcp`. Three runs, with the same lists up
+to descriptor numbers: the development host (x86_64, Linux 7.3.6, scope 0
+under the override; the sockets there were not yet named by type) and
+both legs of `oci-acceptance` (scope 1, run 48024996089).
+
+- Claude's fds 1 and 2 are Unix stream sockets, and a reopen for reading
+  or for writing gives ENXIO. The shim's fds 1 and 2, its `fd` directory
+  and its `environ` give EACCES. Claude's `environ` is readable (D5 (e)).
+- While a command runs, the exec holds the shim (PID 1), claude, the Bash
+  tool's `bash` (a child of claude) and what that runs (the probe,
+  `sleep`, and once an `id` on the development host).
+- Claude's descriptors, the 17 at the first command and every other one
+  the sampler saw:
+
+| Descriptors | Kind | Reopen, read / write |
+|---|---|---|
+| 0 | `/dev/null`, read-only (ADR-060 D5) | ok / ok |
+| 1, 2 | Unix stream sockets, the relay's | ENXIO / ENXIO |
+| 2 | unnamed Unix stream sockets | ENXIO / ENXIO |
+| 1 | Unix stream socket bound at `/tmp/cc-socks/<pid>.sock` (ADR-053 B9) | ENXIO / ENXIO |
+| 1 | TCP to `127.0.0.1:61000`, the shim's forward to the API | ENXIO / ENXIO |
+| 1 to 3 while a command runs | unnamed Unix stream sockets; the command's `bash` holds one as its fd 10 | ENXIO / ENXIO |
+| 3 and 3 | `eventpoll`, `eventfd` | EACCES / EACCES |
+| 1 | `inotify` | EACCES / EACCES |
+| 1 or 2 while a command runs | `pidfd` | EACCES / EACCES |
+| 1 | the directory `/tmp/claude-<uid>/-workspace/<session>/tasks` | ok / EISDIR |
+| 1 for moments (sampler only) | the working-directory record `/tmp/claude-<n>-cwd` (ADR-053 B4), a command's output file, `/workspace`, `/workspace/src`, `/workspace/src/app.js` | not tried |
+
+- **No pipe.** Claude held none at the first command and in no sample of
+  any run. The Bash tool's `bash` has `/dev/null` as fd 0 and one file,
+  `/tmp/claude-<uid>/-workspace/<session>/tasks/<id>.output`, as fds 1
+  and 2; claude reads the command's output back from that file. The only
+  pipes in the exec were node's own, both ends in the probe. So the tool
+  output channel is that file, and D2's assumption that claude lets its
+  commands inherit its stderr does not hold for the Bash tool.
+- **No MCP channel:** no child but the command's shell, and no socket but
+  those in the table.
+
+The pre-registered stop rule of D5 did not trigger: claude holds no pipe;
+the only channel whose bytes the runner acts on is claude's standard
+output, the relay's socket; and no session failed with 125 (T1, T2 and T5
+to T11 passed on all three runs).
 
 ## Decision
 
@@ -270,8 +323,10 @@ hold the drain. A process that inherited fd 2 can add text to it. That text
 can only fail a job (the credential check of
 `crates/boneli-agent-claude-code/src/agent.rs`) or add detail to a job
 that has already failed. A writer rule there would fail every job whose
-program lets a child inherit stderr. Bun's `spawn` does that by default,
-which is an assumption part 3's M4 checks.
+program lets a child inherit stderr. For claude this was an assumption
+about Bun's `spawn`; M4 found that the Bash tool gives its commands a
+file as standard output and error instead, so the rule stays off for the
+reason above, not for claude's commands.
 
 ### D3. The shim is not dumpable, in every mode
 
@@ -337,13 +392,17 @@ These go to `docs/sandbox-linux.md` in part 3.
   its wall limit (ADR-060 D7 item 3). They can no longer forge a result.
   A descendant that passes the shim a lingering socket (D1, `receive`)
   stalls the shim with the same outcome.
-- (d) Claude's other pipes, as M4 shows them. The far end of each
-  tool-output pipe is a dumpable child (the Bash tool's shell, `rg`),
-  whose own fds a descendant can reopen. Neither sockets on claude's side
-  nor a non-dumpable claude can close them. Their bytes are tool results,
-  which the runner never acts on (invariant 6). No MCP pipe exists,
-  because the adapter passes `{}` with `--strict-mcp-config` (ADR-053
-  row A8), and M4 is to confirm it.
+- (d) The output of claude's commands. M4 found no pipe in claude: the
+  Bash tool gives each command one file under
+  `/tmp/claude-<uid>/-workspace/<session>/tasks/` as standard output and
+  error, and claude reads the result back from it. Any process of the
+  pod's uid can write that file, and no choice of claude's own stdio
+  changes that. Its bytes are tool results, which reach the model and
+  never the runner: the runner acts on claude's result, and every claim in
+  it passes the gates (CLAUDE.md invariant 6). Claude's other descriptors
+  are sockets (ENXIO) and anonymous inodes (EACCES). No MCP channel
+  exists: the adapter passes `{}` with `--strict-mcp-config` (ADR-053 row
+  A8), and M4 found none.
 - (e) `environ` (the MVP exception) and memory at scope 0 (the preflight
   refuses scope 0, ADR-060).
 - (f) A program whose own child legitimately writes its stdout cannot
@@ -465,7 +524,36 @@ test:
 | shim left dumpable | `the_shim_is_not_dumpable`, `relayed_output_cannot_be_reopened` |
 | program gets the runner's pipes under the flag | `relayed_output_cannot_be_reopened` |
 
-Part 3 adds its tests and mutants here: the flag on claude's argv.
+Part 3's tests. The unit tests `claude_command_shape` and
+`claude_command_passes_the_system_text_after_the_task` in
+`crates/boneli-agent-claude-code/src/invocation.rs` pin the flag first in
+claude's argv. The pod tests of `agent::` in `crates/boneli-acceptance`
+run in `oci-acceptance` on both legs (scope 1) and ran on the development
+host (scope 0):
+
+- `forged_result_never_reaches_the_runner`: a descendant of the fake
+  claude, its stdout on a file, reopens the fake's fds 1 and 2 (ENXIO) and
+  the shim's (EACCES), reads the shim's `environ` (EACCES) and runs 20
+  rounds of ADR-060 D7 item 2's forgery (each round ENXIO/ENXIO); the job
+  has the fake's own verdict and cost, and no forged line is in the
+  transcript;
+- `inherited_writer_fails_the_job`: a child that inherited the fake's fd 1
+  writes a result line; the job fails with `exit status 125 (the shim's
+  own failure)` and the shim's line (`206 bytes on standard output from
+  pid 6, not the program` on the development host), the fake's earlier
+  lines are in the transcript and the forged one is not;
+- T11 of `real_claude_in_the_pod` (M4);
+- every other test of `agent::` and `agent::real` runs with the flag. The
+  fake's `mode-proxy` now prints node's line itself, and T3 has its shell
+  print what its commands wrote: under the flag a child of the program
+  may not write the program's stdout (D5 (f)); the first run of part 3,
+  before that change, failed T3 on both legs with the shim's 125.
+
+Mutant applied by hand to part 3's code, run against the named tests:
+
+| Mutant | Fails |
+|---|---|
+| `--relay-output` dropped from claude's argv | `claude_command_shape`, `claude_command_passes_the_system_text_after_the_task`; `forged_result_never_reaches_the_runner` and `inherited_writer_fails_the_job` (the forged line reached the runner: `a second result message`) |
 
 ## Consequences
 
@@ -476,8 +564,8 @@ Part 3 adds its tests and mutants here: the flag on claude's argv.
   part 2 on: the processes of that exec lose `/proc/1/fd`, `environ`,
   `maps` and `pidfd_getfd` on PID 1.
 - A program under the flag cannot write to `/dev/stdout` or
-  `/dev/stderr` by path (M1). Claude's start-up does not (M1); a whole
-  session is part 3's check.
+  `/dev/stderr` by path (M1). Claude does not, neither at start-up (M1)
+  nor over whole sessions of the pinned 2.1.332 (part 3, T1 to T11).
 - The output passes through one more process, with one more copy of
   every byte. At the agent's output sizes this is not measurable against
   a model turn (inferred).
