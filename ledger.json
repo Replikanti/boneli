@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "4a0c274a",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-07T22:48:18+00:00",
+   "updated_at": "2026-12-08T00:19:02+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -164,10 +164,10 @@
     "debugger"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2315,16 +2315,16 @@
    "title": "Replica configuration for Documenso and a green baseline in the sandbox",
    "epic": 24,
    "order": 90,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "9b29f593",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-07T22:48:18+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T00:19:02+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2367,16 +2367,16 @@
    "title": "boneli-sandbox-linux: enforce a disk budget on a sealed dependency layer",
    "epic": null,
    "order": 92,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "bb4cba42",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-03T21:38:20+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T00:19:02+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2586,49 +2586,33 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 231,
+   "title": "boneli-sys: host test notify::notification_cost exceeds its 30 s probe bound under load",
+   "epic": null,
+   "order": 101,
+   "state": "claimed",
+   "owner": "7b702468",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-08T00:19:02+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T01:39:59+00:00",
-   "issue": 49,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "8e6785b9",
-   "note": null
-  },
-  {
-   "at": "2026-12-04T02:18:01+00:00",
-   "issue": 199,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "50b257fa",
-   "note": null
-  },
-  {
-   "at": "2026-12-04T02:44:04+00:00",
-   "issue": 217,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-04T02:44:04+00:00",
-   "issue": 217,
-   "from": "ready",
-   "to": "claimed",
-   "by": "92102a74",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-04T03:02:04+00:00",
-   "issue": 217,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "92102a74",
-   "note": null
-  },
   {
    "at": "2026-12-04T03:07:02+00:00",
    "issue": 49,
@@ -2988,6 +2972,46 @@
    "to": "implementing",
    "by": "292b0de9",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:19:02+00:00",
+   "issue": 231,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T00:19:02+00:00",
+   "issue": 17,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4a0c274a",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T00:19:02+00:00",
+   "issue": 204,
+   "from": "ready",
+   "to": "claimed",
+   "by": "9b29f593",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T00:19:02+00:00",
+   "issue": 208,
+   "from": "ready",
+   "to": "claimed",
+   "by": "bb4cba42",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T00:19:02+00:00",
+   "issue": 231,
+   "from": "ready",
+   "to": "claimed",
+   "by": "7b702468",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3016,10 +3040,11 @@
   216,
   221,
   224,
-  228
+  228,
+  231
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:18:52+00:00",
+ "updated_at": "2026-12-08T00:19:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
