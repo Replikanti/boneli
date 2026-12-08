@@ -9,10 +9,12 @@
 //! - `spawned::` runs it on `boneli_sys::spawn`, for what a pod cannot
 //!   build: a host file as stdin, a writable bind.
 //! - `binary::` checks that the named binary is static.
+//! - `relayed::` runs it with `--relay-output` in pods (ADR-062).
 //! - `probe::` is this binary re-executed inside a pod.
 
 mod binary;
 mod pod;
 mod probe;
+mod relayed;
 mod spawned;
 mod support;

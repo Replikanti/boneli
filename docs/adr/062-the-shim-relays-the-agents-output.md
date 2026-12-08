@@ -158,6 +158,16 @@ program's end waits for every byte `queued` counts on both, so both need
 out-of-band bytes in line; only stdout has a writer rule (D2), so only
 stdout gets credentials. The agent's exec sets the flag (part 3).
 
+The relay writes into copies of the shim's 1 and 2, and the sockets are
+made after the shim's descriptor check below Landlock ABI 3, so that
+check sees only what the runner handed in. A socket never takes the
+number 1 or 2: std's runtime opens `/dev/null` on a closed 0, 1 or 2
+before `main` (on Linux), so the shim always starts with all three open,
+and what the program writes to a stream the runner left closed goes to
+the null device (`relay_with_a_closed_stdio`). The plan had the shim
+refuse a closed 1 or 2 under the flag; that refusal could never trigger,
+so part 2 has none.
+
 A descendant then gets ENXIO for the program's fds 1 and 2 (M2, second
 row) and EACCES for the shim's (D3). It can neither drain the result
 line nor write one through a reopen.
@@ -282,17 +292,34 @@ non-dumpable shim would protect.
 ### D4. Numbers
 
 - **64 KiB buffer per stream** (`OUTPUT_BUFFER`, part 2). That is a Linux
-  pipe's default capacity (pipe(7): 16 pages, 65,536 bytes), so one relay
-  write can fill an empty runner pipe. 1 MiB, the `output_bytes` that the
-  agent tests give claude's exec, is 16 writes. (The job's real cap is
-  operator configuration.) A smaller buffer costs only system calls. A
-  larger one costs shim memory and gains nothing past the runner pipe's
-  64 KiB, because the relay cannot write faster than the runner reads.
-- **The descriptor budget is `BASE + 4` with the flag** (part 2): the
-  two socket ends the shim keeps, plus the program's two ends until
-  `spawn` returns. At the usual soft limit of 1,024, 7 forwards need 12 +
-  7 × 130 = 922 and pass, and 8 need 1,052 and are refused. That is the
-  same 7/8 boundary as without the relay (918 / 1,048).
+  pipe's default capacity (pipe(7): 16 pages, 65,536 bytes), so the
+  buffer holds what an empty runner pipe takes, and the relay can refill
+  that pipe as soon as the runner has read it. 1 MiB, the `output_bytes`
+  that the agent tests give claude's exec, is 16 buffers. (The job's real
+  cap is operator configuration.) A smaller buffer costs only system
+  calls. A larger one costs shim memory and gains nothing past the runner
+  pipe's 64 KiB, because the relay cannot write faster than the runner
+  reads.
+- **Writes of at most 4,096 bytes into the runner's pipes**
+  (`WRITE_CHUNK`, part 2), each after `poll` reports the pipe writable.
+  The shim keeps its own descriptors 1 and 2 in blocking mode: it has no
+  call to change that without one more primitive in `boneli-sys`, and the
+  runner's pipes are not its to change. A pipe that `poll` reports
+  writable has a free slot (`pipe_poll`), and a write of at most
+  `PIPE_BUF` (4,096) bytes into a free slot completes without waiting
+  (pipe(7)), because the shim is the one writer of its 1 and 2 under the
+  flag. A larger write could wait for the runner with the program, the
+  forwards and the signals unserved. The cost is one `poll` per 4 KiB:
+  512 for 1 MiB.
+- **The descriptor budget is `BASE + 6` with the flag** (`RELAY`, part
+  2): the two socket ends the shim keeps, the program's two ends until
+  `spawn` returns, and a copy each of the shim's 1 and 2 for the relay to
+  write to (std gives no way to write to a descriptor it does not own
+  without a copy, and the stdout copy std keeps is line-buffered). At
+  the usual soft limit of 1,024, 7 forwards need 14 + 7 × 130 = 924 and
+  pass, and 8 need 1,054 and are refused. That is the same 7/8 boundary
+  as without the relay (918 / 1,048). The plan said `BASE + 4`; the two
+  copies were found while implementing part 2.
 - **Room for one credential** in `receive`: 32 bytes,
   `CMSG_SPACE(sizeof(struct ucred))`, the aligned size of one
   credential message. With more room, a descriptor sent with a
@@ -375,13 +402,70 @@ test:
 | `SO_OOBINLINE` not set by `pass_credentials` | `receive_returns_an_out_of_band_byte_with_its_writer` |
 | `SO_OOBINLINE` not set by `inline_out_of_band` (the stderr end without it) | `inline_out_of_band_returns_the_byte_without_credentials` |
 
-Parts 2 and 3 add their tests and mutants here: the writer rule, the
-drain at the program's end, EPIPE passed on, the budget, the flag on
-claude's argv. Part 2's `relay_ends_with_the_program` has a descendant
-that keeps the stderr socket open send one `MSG_OOB` byte on stderr, and
-the relay still ends with the program, not at the wall limit; the mutant
-that leaves the shim's stderr end without `inline_out_of_band` fails
-it.
+Part 2's tests are in `crates/boneli-shim`. The unit tests run on real
+sockets and pipes in every `cargo test`:
+
+- `args_relay_output` (`src/args.rs`): before, between and after the
+  forwards, twice refused (`DuplicateRelay`), passed on after `--`, and
+  `--relay-output=1`, `--relay_output`, an em dash, a trailing U+200B and
+  the capitals refused as unknown options;
+- `budget_with_relay` (`src/limits.rs`): 924 and 923 with 7 forwards and
+  the flag, 918 and 917 without;
+- in `src/output/tests.rs`: `output_carries_every_byte` (all 256 values
+  and 1 MiB + 1 per stream, written by two threads of the program),
+  `output_refuses_a_foreign_writer`, `output_mirrors_a_closed_reader`,
+  `output_end_before_exit`, `output_into_one_pipe` (`2>&1`),
+  `output_drain_counts_only_the_snapshot` and
+  `output_drain_judges_the_writer`.
+
+The host tests run the static musl shim in pods of the real adapter, in
+`tests/boneli_shim_tests/relayed.rs`, on the dev host and the floor
+(scope 0, with the override) and on both sandbox legs (scope 1):
+
+- `relay_carries_output_and_status`: empty, 1 byte, all 256 values and
+  1 MiB + 1 on each stream, with exit 0, exit 3 and SIGTERM, the same
+  bytes and status with and without the flag;
+- `relay_drains_what_the_program_wrote_before_it_ended`: a first and a
+  last write around 1 MiB, then `_exit`;
+- `relay_ends_with_the_program`: a descendant that keeps both sockets
+  open sends one `MSG_OOB` byte on stderr and writes there every 10 ms;
+  the exec ends with the program's 7, and the byte is relayed in line;
+- `relayed_output_cannot_be_reopened`: the program's fds 1 and 2 give
+  ENXIO for reading and for writing, the shim's EACCES, its `environ`
+  EACCES, `pidfd_getfd` on it EPERM, its `cmdline` and `status` stay
+  readable; at scope 0 the program's fd 1 taken with `pidfd_getfd` reads
+  empty, from scope 1 Yama refuses the take; without the flag the
+  program's pipes reopen and the shim's descriptors still do not;
+- `forgery_attempt_leaves_the_output_intact`: ADR-060 D7 item 2's read,
+  stop, write and continue, 20 times: the runner's stdout is the
+  program's own, byte for byte;
+- `relay_refuses_a_foreign_writer`: half a line, a child's `FORGED`: 125,
+  the half line relayed, the diagnostic the last stderr line after the
+  relayed one; at scope 0 a copy taken with `pidfd_getfd` writes as its
+  taker and is refused the same way;
+- `relay_accepts_the_programs_threads_and_exec`, `relay_passes_foreign_stderr`,
+  `relayed_output_is_a_socket` (the cost of M1, pinned),
+  `the_shim_is_not_dumpable` (without the flag) and
+  `relay_with_a_closed_stdio`;
+- `the_shim_adds_no_refusal`, `signals_reach_the_program_as_on_a_host`
+  and `wall_limit_ends_the_tree` in `pod.rs` also run with the flag.
+
+Mutants applied by hand to part 2's code, each run against the named
+test:
+
+| Mutant | Fails |
+|---|---|
+| the shim's stderr end without `inline_out_of_band` | `relay_ends_with_the_program` (the `MSG_OOB` byte is not relayed) |
+| writer rule off | `relay_refuses_a_foreign_writer`, `output_refuses_a_foreign_writer` |
+| writer compared with pid 1 instead of the program's pid | `relay_carries_output_and_status` |
+| no drain at the program's end | `relay_drains_what_the_program_wrote_before_it_ended` |
+| drain to end of file instead of the counted bytes | `relay_ends_with_the_program` (wall limit), `output_drain_counts_only_the_snapshot` |
+| a failed write keeps the socket open (no `EPIPE` for the program) | `output_mirrors_a_closed_reader` |
+| budget without `RELAY` | `budget_with_relay` |
+| shim left dumpable | `the_shim_is_not_dumpable`, `relayed_output_cannot_be_reopened` |
+| program gets the runner's pipes under the flag | `relayed_output_cannot_be_reopened` |
+
+Part 3 adds its tests and mutants here: the flag on claude's argv.
 
 ## Consequences
 

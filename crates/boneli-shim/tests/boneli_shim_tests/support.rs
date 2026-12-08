@@ -400,9 +400,20 @@ impl Host {
     }
 
     pub fn run_for(&self, id: &SandboxId, command: &Command, wall_ms: u64) -> ExecResult {
+        self.run_limited(id, command, wall_ms, 1 << 20)
+    }
+
+    /// An exec with `output_bytes` per stream.
+    pub fn run_limited(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        wall_ms: u64,
+        output_bytes: u64,
+    ) -> ExecResult {
         let limits = Limits {
             wall_ms,
-            output_bytes: 1 << 20,
+            output_bytes,
         };
         self.adapter
             .exec(id, command, &limits)
@@ -530,4 +541,31 @@ pub fn shown(out: &ExecResult) -> String {
         text(&out.stdout),
         text(&out.stderr)
     )
+}
+
+/// `command` run through the shim with `--relay-output` and `forwards`
+/// (ADR-062).
+pub fn relayed(forwards: &[&str], inner: &Command) -> Command {
+    let mut command = shimmed(forwards, inner);
+    command.args.insert(0, String::from("--relay-output"));
+    command
+}
+
+/// [`shimmed`], or [`relayed`] when `relay`.
+pub fn shimmed_with(relay: bool, forwards: &[&str], inner: &Command) -> Command {
+    if relay {
+        relayed(forwards, inner)
+    } else {
+        shimmed(forwards, inner)
+    }
+}
+
+/// Yama's `ptrace_scope` on this host, which a pod shares; `none` without
+/// Yama.
+pub fn yama_scope() -> String {
+    match fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        Ok(text) => text.trim_end().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::from("none"),
+        Err(e) => panic!("read Yama's scope: {e}"),
+    }
 }

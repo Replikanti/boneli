@@ -126,6 +126,14 @@ pub fn main(action: &str) {
                 say(&format!("to {target}"), connect(target));
             }
         }
+        // Output from a second thread of the program (ADR-062, D2): its
+        // writes carry the program's pid.
+        "threads" => {
+            say("main", "yes");
+            std::thread::spawn(|| say("thread", "yes"))
+                .join()
+                .expect("the thread");
+        }
         other => panic!("unknown probe action {other:?}"),
     }
     let _ = std::io::stdout().flush();

@@ -6,6 +6,12 @@
 //! N forwards takes its two listeners (`127.0.0.1` and `[::1]`) and two sockets for each of its
 //! [`MAX_CONNECTIONS`]. The usual soft limit of 1,024 admits 7 forwards
 //! (918) and refuses 8 (1,048).
+//!
+//! With `--relay-output` the shim holds [`RELAY`] more (ADR-062, D4): the
+//! two socket ends it reads, the two ends the program gets until
+//! `Init::spawn` closes them here, and a copy each of its own descriptors
+//! 1 and 2, which the relay writes to. 7 forwards then need 924 and pass
+//! at 1,024, and 8 need 1,054 and are refused: the same 7/8 boundary.
 
 use std::fmt;
 
@@ -19,9 +25,15 @@ pub const BASE: u64 = 8;
 /// per connection.
 pub const PER_FORWARD: u64 = 2 + 2 * MAX_CONNECTIONS as u64;
 
-/// The descriptors `forwards` forwards need at their cap.
-pub fn needed(forwards: usize) -> u64 {
-    BASE + PER_FORWARD * forwards as u64
+/// What `--relay-output` adds: two socket ends of the shim, two of the
+/// program until it is started, and copies of descriptors 1 and 2.
+pub const RELAY: u64 = 6;
+
+/// The descriptors `forwards` forwards need at their cap, with the output
+/// relay when `relay`.
+pub fn needed(forwards: usize, relay: bool) -> u64 {
+    let relay = if relay { RELAY } else { 0 };
+    BASE + relay + PER_FORWARD * forwards as u64
 }
 
 /// The soft limit on open files.
@@ -88,14 +100,14 @@ pub fn soft_open_files(limits: &str) -> Result<Soft, BudgetError> {
         .map_err(|_| BudgetError::Unreadable(format!("soft limit {soft:?}")))
 }
 
-/// Whether `forwards` fit `soft`.
-pub fn check(forwards: usize, soft: Soft) -> Result<(), BudgetError> {
+/// Whether `forwards`, with the output relay when `relay`, fit `soft`.
+pub fn check(forwards: usize, relay: bool, soft: Soft) -> Result<(), BudgetError> {
     match soft {
         Soft::Unlimited => Ok(()),
-        Soft::Limited(soft) if needed(forwards) <= soft => Ok(()),
+        Soft::Limited(soft) if needed(forwards, relay) <= soft => Ok(()),
         Soft::Limited(soft) => Err(BudgetError::TooMany {
             forwards,
-            needed: needed(forwards),
+            needed: needed(forwards, relay),
             soft,
         }),
     }
@@ -113,14 +125,14 @@ Max locked memory         8388608              8388608              bytes     \n
     #[test]
     fn budget_arithmetic() {
         assert_eq!(PER_FORWARD, 130);
-        assert_eq!(needed(0), 8);
-        assert_eq!(needed(7), 918);
-        assert_eq!(needed(8), 1048);
+        assert_eq!(needed(0, false), 8);
+        assert_eq!(needed(7, false), 918);
+        assert_eq!(needed(8, false), 1048);
         let soft = soft_open_files(LIMITS).expect("readable");
         assert_eq!(soft, Soft::Limited(1024));
-        assert_eq!(check(7, soft), Ok(()));
+        assert_eq!(check(7, false, soft), Ok(()));
         assert_eq!(
-            check(8, soft),
+            check(8, false, soft),
             Err(BudgetError::TooMany {
                 forwards: 8,
                 needed: 1048,
@@ -128,16 +140,16 @@ Max locked memory         8388608              8388608              bytes     \n
             })
         );
         // Both bounds inclusive.
-        assert_eq!(check(7, Soft::Limited(918)), Ok(()));
-        assert!(check(7, Soft::Limited(917)).is_err());
-        assert_eq!(check(0, Soft::Limited(8)), Ok(()));
-        assert!(check(0, Soft::Limited(7)).is_err());
+        assert_eq!(check(7, false, Soft::Limited(918)), Ok(()));
+        assert!(check(7, false, Soft::Limited(917)).is_err());
+        assert_eq!(check(0, false, Soft::Limited(8)), Ok(()));
+        assert!(check(0, false, Soft::Limited(7)).is_err());
         let unlimited = LIMITS.replace(
             "Max open files            1024 ",
             "Max open files            unlimited ",
         );
         assert_eq!(soft_open_files(&unlimited), Ok(Soft::Unlimited));
-        assert_eq!(check(1_000_000, Soft::Unlimited), Ok(()));
+        assert_eq!(check(1_000_000, false, Soft::Unlimited), Ok(()));
         for broken in [
             "",
             "Max open files\n",
@@ -146,5 +158,32 @@ Max locked memory         8388608              8388608              bytes     \n
         ] {
             assert!(soft_open_files(broken).is_err(), "{broken:?}");
         }
+    }
+
+    #[test]
+    fn budget_with_relay() {
+        assert_eq!(RELAY, 6);
+        assert_eq!(needed(0, true), 14);
+        assert_eq!(needed(7, true), 924);
+        assert_eq!(needed(8, true), 1054);
+        let soft = soft_open_files(LIMITS).expect("readable");
+        // The usual limit keeps the 7/8 boundary of the shim without it.
+        assert_eq!(check(7, true, soft), Ok(()));
+        assert_eq!(
+            check(8, true, soft),
+            Err(BudgetError::TooMany {
+                forwards: 8,
+                needed: 1054,
+                soft: 1024
+            })
+        );
+        // Inclusive, with and without the relay.
+        assert_eq!(check(7, true, Soft::Limited(924)), Ok(()));
+        assert!(check(7, true, Soft::Limited(923)).is_err());
+        assert_eq!(check(7, false, Soft::Limited(918)), Ok(()));
+        assert!(check(7, false, Soft::Limited(917)).is_err());
+        assert_eq!(check(0, true, Soft::Limited(14)), Ok(()));
+        assert!(check(0, true, Soft::Limited(13)).is_err());
+        assert_eq!(check(1_000_000, true, Soft::Unlimited), Ok(()));
     }
 }

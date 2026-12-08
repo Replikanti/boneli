@@ -290,13 +290,15 @@ pods of the real adapter, built as the adapter's own host tests build
 theirs, and on `boneli_sys::spawn` for what a pod cannot have (a host file
 as stdin, a writable bind), each case next to the same program without
 the shim. They need the same host and the same `BONELI_SYS_TEST_CGROUP`
-as boneli-sys's, and `sh` and `perl` in `/usr/bin`. They run the binary
-named by `BONELI_SHIM_BINARY` (a relative path is taken from the
-workspace root), else cargo's build of the crate's binary, and print
-which one and whether it is static; `binary::shim_binary_is_static`
-fails, naming the variable, when it is unset. CI builds the static musl
-binary on each `sandbox` leg and on the floor leg and runs the suite on
-it. The relay's tests (`relay::tests`) and the argument, exit-code,
+as boneli-sys's, and `sh` and `perl` in `/usr/bin`. The `relayed::` tests
+run it with `--relay-output` (ADR-062); those that depend on Yama's
+scope print it. They run the binary named by `BONELI_SHIM_BINARY` (a
+relative path is taken from the workspace root), else cargo's build of
+the crate's binary, and print which one and whether it is static;
+`binary::shim_binary_is_static` fails, naming the variable, when it is
+unset. CI builds the static musl binary on each `sandbox` leg and on the
+floor leg and runs the suite on it. The relay's tests (`relay::tests`),
+the output relay's (`output::tests`) and the argument, exit-code,
 mountinfo, rule and descriptor tables are unit tests on real sockets and
 run in every `cargo test`. The two `spawned::` tests expect what the
 host's Landlock ABI gives: from ABI 3 the domain's `EACCES`, below it
@@ -535,9 +537,10 @@ on every PR that touches `replicas/**`,
 of `boneli-acceptance`. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
-`crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or
-`crates/boneli-replica-toml/**`, so a change to these adapters needs no
-run by hand; run them by hand
+`crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
+`crates/boneli-replica-toml/**` or `crates/boneli-shim/**` (the agent and
+replica pods run every exec under the shim, ADR-062), so a change to
+these needs no run by hand; run them by hand
 before a change to the sandbox adapter or to the image store's leases
 merges.
 

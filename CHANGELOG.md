@@ -1734,6 +1734,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the bytes waiting. `Init::peek` names an ended child without reaping it
   (`WNOWAIT`), and `Init::reap_pid` reaps that one. Nothing uses them
   yet; part 2 adds the shim's `--relay-output`.
+- `boneli-shim` (part 2 of #216, ADR-062 proposed): `--relay-output`. The
+  shim gives its program the ends of two Unix socketpairs as fd 1 and 2
+  and relays them into its own 1 and 2 in its one `poll` loop: 64 KiB per
+  stream, writes of at most 4 KiB into the runner's pipes once they are
+  writable, `EPIPE` passed on by closing the socket. On stdout every read
+  names its writer, and a read that is not the program's kills the
+  program and fails the exec with 125 and one diagnostic line after the
+  relayed error output; stderr has no writer rule. At the program's end
+  the shim counts what is queued on both sockets, reaps the program and
+  relays exactly that, so a descendant that keeps a socket open cannot
+  hold it. The descriptor budget grows by 6 with the flag (7 forwards
+  still fit 1,024). The shim is not dumpable in every mode, so the
+  processes of its exec no longer reach `/proc/1/fd`, `/proc/1/environ`
+  or `pidfd_getfd` on it. Host tests in pods (`relayed::`) and unit tests
+  on real sockets (`output::tests`); `the_shim_adds_no_refusal`,
+  `signals_reach_the_program_as_on_a_host` and `wall_limit_ends_the_tree`
+  also run with the flag. `oci-acceptance` runs on PRs that touch
+  `crates/boneli-shim/**`.
 
 ### Changed
 

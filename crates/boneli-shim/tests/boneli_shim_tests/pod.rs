@@ -395,21 +395,51 @@ fn signals_reach_the_program_as_on_a_host() {
     // A program that sends itself SIGTERM ends by it under the shim, and
     // survives it as PID 1 (ADR-042 D2's fixture note).
     let selfterm = sh("kill -TERM $$; echo survived");
-    let out = host.run(&id, &shimmed(&[], &selfterm));
-    assert_eq!(out.status, ExitStatus::Code(143), "{}", shown(&out));
-    assert_eq!(text(&out.stdout), "");
     let out = host.run(&id, &selfterm);
     assert_eq!(out.status, ExitStatus::Code(0), "{}", shown(&out));
     assert_eq!(text(&out.stdout), "survived\n");
+    // The rest through the shim, with and without `--relay-output`
+    // (ADR-062).
+    for relay in [false, true] {
+        signals_through_the_shim(&host, &id, &egress, relay);
+    }
+    host.adapter.destroy(&id).expect("destroy");
+}
+
+/// What [`signals_reach_the_program_as_on_a_host`] checks through the
+/// shim, with `--relay-output` when `relay`. The scripts print with
+/// builtins only: under the flag a child that writes the program's stdout
+/// is a foreign writer.
+fn signals_through_the_shim(
+    host: &Host,
+    id: &boneli_app::SandboxId,
+    egress: &UnixListener,
+    relay_output: bool,
+) {
+    let selfterm = sh("kill -TERM $$; echo survived");
+    let out = host.run(id, &shimmed_with(relay_output, &[], &selfterm));
+    assert_eq!(
+        out.status,
+        ExitStatus::Code(143),
+        "relay {relay_output}: {}",
+        shown(&out)
+    );
+    assert_eq!(text(&out.stdout), "");
     // `kill -TERM 1` reaches the program through the shim.
     let out = host.run(
-        &id,
-        &shimmed(
+        id,
+        &shimmed_with(
+            relay_output,
             &[],
             &sh("trap 'echo got-term; exit 7' TERM; kill -TERM 1; sleep 30 & wait"),
         ),
     );
-    assert_eq!(out.status, ExitStatus::Code(7), "{}", shown(&out));
+    assert_eq!(
+        out.status,
+        ExitStatus::Code(7),
+        "relay {relay_output}: {}",
+        shown(&out)
+    );
     assert_eq!(text(&out.stdout), "got-term\n");
     // SIGKILL and SIGSTOP to the namespace's init are dropped by the
     // kernel: the shim runs on and relays.
@@ -428,7 +458,7 @@ fn signals_reach_the_program_as_on_a_host() {
     // outlast the exec's 120 s wall limit and a shim that never sleeps
     // would fail as a wall-limit kill instead of `idle-timeout`. 60 s leaves
     // the other half of `WALL_MS` for the rest of the script.
-    let served = echo(egress, 1);
+    let served = echo(egress.try_clone().expect("a copy of the listener"), 1);
     let mut relay = probe("relay", &[("PORT", "3128")]);
     relay.program = String::from("/bin/sh");
     relay.args = vec![
@@ -438,17 +468,24 @@ fn signals_reach_the_program_as_on_a_host() {
              until grep -q '^State:.S' /proc/1/status; do \
                [ \"$(date +%s)\" -lt \"$d\" ] || { echo idle-timeout; exit 3; }; sleep 0.005; \
              done; \
-             kill -KILL 1; kill -STOP 1; grep '^State:' /proc/1/status; \
+             kill -KILL 1; kill -STOP 1; \
+             while IFS= read -r l; do case $l in State:*) printf '%s\\n' \"$l\";; esac; done < /proc/1/status; \
              sleep 30 & c=$!; kill -STOP $c; \
              until grep -q '^State:.T' /proc/$c/status; do \
                [ \"$(date +%s)\" -lt \"$d\" ] || break; sleep 0.005; \
              done; \
-             sed -n 's/^State:/control:/p' /proc/$c/status; kill -KILL $c; wait $c; \
+             while IFS= read -r l; do case $l in State:*) printf 'control:%s\\n' \"${l#State:}\";; esac; done < /proc/$c/status; \
+             kill -KILL $c; wait $c; \
              exec /probe --exact probe::probe_mode --nocapture --quiet",
         ),
     ];
-    let out = host.run(&id, &shimmed(&["egress=3128"], &relay));
-    assert_eq!(out.status, ExitStatus::Code(0), "{}", shown(&out));
+    let out = host.run(id, &shimmed_with(relay_output, &["egress=3128"], &relay));
+    assert_eq!(
+        out.status,
+        ExitStatus::Code(0),
+        "relay {relay_output}: {}",
+        shown(&out)
+    );
     let stdout = text(&out.stdout);
     assert!(stdout.contains("State:\tS (sleeping)"), "{}", shown(&out));
     assert!(stdout.contains("control:\tT (stopped)"), "{}", shown(&out));
@@ -459,7 +496,6 @@ fn signals_reach_the_program_as_on_a_host() {
         shown(&out)
     );
     assert_eq!(served.join().expect("the broker"), vec![b"ping".to_vec()]);
-    host.adapter.destroy(&id).expect("destroy");
 }
 
 #[test]
@@ -528,21 +564,38 @@ fn the_shim_adds_no_refusal() {
         broker("egress", egress_path),
         broker("gw", gw_path),
     ]));
-    let served = echo(egress, 1);
+    let served = echo(egress, 2);
     // Two forwards, the fork of the program (musl's `_Fork` for the
     // static build: the `fork` system call on x86_64, `clone` on aarch64;
     // glibc's `fork` uses `clone`), the domain and a relayed connection:
     // the record of refused calls stays empty (ADR-050, D2 and D8). The
     // program is perl without a thread, because a program that starts one
     // with glibc tries `clone3` first, a refusal of its own (ADR-047).
-    let out = host.run(&id, &shimmed(&["egress=3128", "gw=8080"], &perl(RELAY)));
-    assert_eq!(out.status, ExitStatus::Code(0), "{}", shown(&out));
-    assert_eq!(
-        findings(&out).get("reply").map(String::as_str),
-        Some("pong:ping")
-    );
-    assert!(out.refusals.complete, "{:?}", out.refusals);
-    assert!(out.refusals.entries.is_empty(), "{:?}", out.refusals);
+    // With `--relay-output` too: the socketpairs, `SO_PASSCRED`,
+    // `SO_OOBINLINE`, `recvmsg`, `FIONREAD`, `PR_SET_DUMPABLE` and
+    // `waitid(WNOWAIT)` add none (ADR-062).
+    for relay in [false, true] {
+        let out = host.run(
+            &id,
+            &shimmed_with(relay, &["egress=3128", "gw=8080"], &perl(RELAY)),
+        );
+        assert_eq!(
+            out.status,
+            ExitStatus::Code(0),
+            "relay {relay}: {}",
+            shown(&out)
+        );
+        assert_eq!(
+            findings(&out).get("reply").map(String::as_str),
+            Some("pong:ping")
+        );
+        assert!(out.refusals.complete, "{:?}", out.refusals);
+        assert!(
+            out.refusals.entries.is_empty(),
+            "relay {relay}: {:?}",
+            out.refusals
+        );
+    }
     served.join().expect("the broker");
     host.adapter.destroy(&id).expect("destroy");
 }
@@ -555,16 +608,28 @@ fn wall_limit_ends_the_tree() {
     let id = host.pod(&spec(vec![]));
     // At rest the pod holds its anchor alone.
     until("the pod at rest", || sandbox_tasks() == 1);
-    let out = host.run_for(&id, &shimmed(&[], &sh("sleep 60 & sleep 60 & wait")), 500);
-    assert_eq!(out.status, ExitStatus::TimedOut, "{}", shown(&out));
-    until("nothing of the tree is left", || sandbox_tasks() == 1);
-    let out = host.run(&id, &shimmed(&[], &sh("exit 0")));
-    assert_eq!(
-        out.status,
-        ExitStatus::Code(0),
-        "the next exec: {}",
-        shown(&out)
-    );
+    // With and without `--relay-output` (ADR-062).
+    for relay in [false, true] {
+        let out = host.run_for(
+            &id,
+            &shimmed_with(relay, &[], &sh("sleep 60 & sleep 60 & wait")),
+            500,
+        );
+        assert_eq!(
+            out.status,
+            ExitStatus::TimedOut,
+            "relay {relay}: {}",
+            shown(&out)
+        );
+        until("nothing of the tree is left", || sandbox_tasks() == 1);
+        let out = host.run(&id, &shimmed_with(relay, &[], &sh("exit 0")));
+        assert_eq!(
+            out.status,
+            ExitStatus::Code(0),
+            "relay {relay}: the next exec: {}",
+            shown(&out)
+        );
+    }
     host.adapter.destroy(&id).expect("destroy");
 }
 
