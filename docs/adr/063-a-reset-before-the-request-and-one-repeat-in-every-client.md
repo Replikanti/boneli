@@ -76,6 +76,20 @@ for Error` keeps an `io::Error` whose payload is not an `Error`. Because
 the type is private, no other crate can build a marked error, and an
 `io::Error` with the same kind and text built anywhere else is never one.
 
+Only the idle check makes a repeatable error. Because the marks survive
+that round trip, a body reader (`RequestBody::Reader`) or a stream could
+hand another request's marked reset or early input back to the client
+after it began to write this one, and `?` would return it unchanged
+(found at review). So every error after the idle check is demoted: from
+the point the connection is marked used, every error of
+`Connection::request` (the write of the head and body, the read of the
+final response head), every error of the response body's reads, and
+every error of a CONNECT (which has no idle check) loses both marks. A
+marked I/O error keeps its kind and text without the private payload;
+`Malformed(EARLY_INPUT)` becomes another `Malformed` detail. An `Error`
+carried inside an `io::Error` is demoted the same way. This covers the
+early input of ADR-061 too, which had the same gap.
+
 ### D2. `boneli-oci`
 
 `retry_allowed`'s condition 3 (ADR-061 D1) becomes
@@ -218,6 +232,12 @@ stream or caller outside it can build one, whatever text its error has.
   fake-server tests are needed in each crate anyway, the loop is about 25
   lines, and the helper would add public API to the TLS crate and move
   `boneli-oci`'s loop without changing any behavior.
+- **Leave carried marks alone and restrict callers to bodies without a
+  reader.** It would keep `boneli-http` unchanged after the write, and
+  no caller today repeats a request with a `RequestBody::Reader`.
+  Rejected: the predicate would be true for some written requests, and
+  every caller would have to know which body forms make it lie; a stream
+  can hand back a carried error on the response read for any body (D1).
 - **Repeat every `Error::Io`.** Rejected: an I/O error of the write or of
   the response read may come after the server saw the request.
 
@@ -229,8 +249,16 @@ stream or caller outside it can build one, whatever text its error has.
   its kind, both predicates, not early input, nothing written, the OS
   text followed by the note), `idle_tls_failure_is_marked_not_repeatable`
   (`InvalidData` and other kinds carry the note and neither predicate),
-  `reset_after_write_is_not_marked`, `reset_marker_survives_io_round_trip`
-  and `other_errors_are_not_early_input`, extended to the new predicates.
+  `reset_after_write_is_not_marked`, `reset_marker_survives_io_round_trip`,
+  `idle_conversions_are_unchanged` (`TimedOut`, `WouldBlock` and
+  `UnexpectedEof` from the idle check stay `Timeout` and `UnexpectedEof`,
+  with no note and neither predicate),
+  `carried_marks_are_demoted_after_the_write` (another request's marked
+  reset, early input and a marked reset wrapped once more, handed back
+  through a body reader after the head was written, through the read of
+  the response head, the response body and a CONNECT: neither predicate,
+  also after a round trip) and `other_errors_are_not_early_input`,
+  extended to the new predicates.
 - `crates/boneli-oci/src/registry.rs`: `retry_rule`, where a marked reset
   is allowed under the same conditions as early input and a plain reset
   or a marked TLS failure never is.

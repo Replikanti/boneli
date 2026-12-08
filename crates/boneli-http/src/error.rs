@@ -49,6 +49,12 @@ pub enum Error {
 /// [`Error::is_early_input`].
 pub const EARLY_INPUT: &str = "bytes or the end of the stream arrived before the request";
 
+/// The detail an early-input error gets when it comes out of the client
+/// after a request was written, handed back by a body reader or a stream
+/// (ADR-063, D1): it no longer names an unsent request.
+const CARRIED_EARLY_INPUT: &str =
+    "an early-input error of another request came back after this request was written";
+
 /// An I/O error of the idle check that `Connection::request` runs before it
 /// writes a request (ADR-063, D1). The kind stays the inner error's; the
 /// type is private, so only this crate can make one, and
@@ -76,6 +82,23 @@ impl Error {
     pub(crate) fn before_request(e: io::Error) -> Error {
         match Error::from(e) {
             Error::Io(inner) => Error::Io(io::Error::new(inner.kind(), BeforeRequest(inner))),
+            other => other,
+        }
+    }
+
+    /// This error with neither mark that lets a caller repeat a request:
+    /// what the client returns for every error after it began to write a
+    /// request (ADR-063, D1). A body reader or a stream could hand back
+    /// another request's marked error; once this request's bytes may have
+    /// reached the peer, none may say that nothing was written. A marked
+    /// I/O error keeps its kind and text, and the early input becomes
+    /// another `Malformed` detail.
+    pub(crate) fn after_request(self) -> Error {
+        match self {
+            Error::Io(e) => Error::Io(demote(e)),
+            Error::Malformed(detail) if detail == EARLY_INPUT => {
+                Error::Malformed(CARRIED_EARLY_INPUT)
+            }
             other => other,
         }
     }
@@ -111,6 +134,14 @@ impl Error {
     /// caller may make the same request once more on a new connection:
     /// [`Error::is_early_input`] or [`Error::is_reset_before_request`]
     /// (ADR-063). The one place that decides which errors those are.
+    ///
+    /// Only the idle check before a request makes such an error: every
+    /// error the client returns after it began to write a request, or from
+    /// a CONNECT or the read of a response body, has neither mark, also
+    /// when a body reader or the stream hands back one that had
+    /// (ADR-063, D1). An error built outside this crate never
+    /// has the reset's mark; the early input's is a public constant, so a
+    /// caller that builds `Malformed(EARLY_INPUT)` itself makes one.
     pub fn may_repeat_on_new_connection(&self) -> bool {
         self.is_early_input() || self.is_reset_before_request()
     }
@@ -130,6 +161,30 @@ impl Error {
             Error::UnsupportedVersion => Some(505),
             Error::Io(_) | Error::UnexpectedEof | Error::InvalidInput(_) | Error::Status(_) => None,
         }
+    }
+}
+
+/// `e` without a mark that [`Error::may_repeat_on_new_connection`] reads,
+/// in its own payload or in an `Error` it carries; any other `io::Error`
+/// is returned as it is. See [`Error::after_request`].
+pub(crate) fn demote(e: io::Error) -> io::Error {
+    let kind = e.kind();
+    let Some(inner) = e.get_ref() else {
+        return e;
+    };
+    if inner.is::<BeforeRequest>() {
+        return io::Error::new(kind, e.to_string());
+    }
+    if !inner
+        .downcast_ref::<Error>()
+        .is_some_and(Error::may_repeat_on_new_connection)
+    {
+        return e;
+    }
+    match e.into_inner().map(|inner| inner.downcast::<Error>()) {
+        Some(Ok(ours)) => io::Error::new(kind, ours.after_request()),
+        // Not reached: the payload was just found to be an `Error`.
+        _ => io::Error::new(kind, Error::Malformed("lost error")),
     }
 }
 

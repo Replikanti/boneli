@@ -2225,8 +2225,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   there (`InvalidData`) and a reset after the write are not.
   `Error::is_reset_before_request` names the reset, and
   `Error::may_repeat_on_new_connection` is the one check of what a client
-  may repeat (early input or that reset). The second-attempt note names
-  the first cause. Marked errors no longer carry `raw_os_error()`; the OS
+  may repeat (early input or that reset); only the idle check makes such
+  an error: an error after the request began to be written, of a
+  response body read or of a CONNECT never carries either mark, also when
+  a body reader or the stream hands back another request's marked error.
+  The second-attempt note names the first cause. Marked errors no longer carry `raw_os_error()`; the OS
   text stays in the message and the OS error is their `source()`.
 - `boneli-toml` tests (#217): `many_keys_not_quadratic` and
   `many_tables_not_quadratic` no longer fail on a loaded host. They count

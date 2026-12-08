@@ -882,6 +882,197 @@ fn reset_marker_survives_io_round_trip() {
     }
 }
 
+/// An idle check that fails with a kind that maps to its own variant
+/// (`TimedOut` and `WouldBlock` to `Timeout`, `UnexpectedEof` to
+/// `UnexpectedEof`) converts as every `io::Error` does: no note in its
+/// text and neither predicate. Nothing was written.
+#[test]
+fn idle_conversions_are_unchanged() {
+    for (kind, text) in [
+        (io::ErrorKind::TimedOut, "timed out"),
+        (io::ErrorKind::WouldBlock, "timed out"),
+        (io::ErrorKind::UnexpectedEof, "unexpected end of stream"),
+    ] {
+        let (mut conn, fault, written) = faulty(&[EMPTY_OK]);
+        fault.set(Some(Fault::Idle(kind)));
+        let err = fetch(&mut conn, &get("/")).expect_err("idle check fails");
+        match kind {
+            io::ErrorKind::UnexpectedEof => {
+                assert!(matches!(err, Error::UnexpectedEof), "{kind:?}: {err:?}")
+            }
+            _ => assert!(matches!(err, Error::Timeout), "{kind:?}: {err:?}"),
+        }
+        assert_eq!(err.to_string(), text, "{kind:?}");
+        assert!(!err.is_reset_before_request(), "{kind:?}");
+        assert!(!err.may_repeat_on_new_connection(), "{kind:?}");
+        assert!(!err.is_early_input(), "{kind:?}");
+        assert!(written.borrow().is_empty(), "{kind:?}");
+    }
+}
+
+/// The marked reset of one connection's idle check, as an `io::Error`.
+fn carried_reset() -> io::Error {
+    let (mut conn, fault, _) = faulty(&[EMPTY_OK]);
+    fault.set(Some(Fault::Idle(io::ErrorKind::ConnectionReset)));
+    let err = fetch(&mut conn, &get("/")).expect_err("reset");
+    assert!(err.is_reset_before_request(), "{err:?}");
+    io::Error::from(err)
+}
+
+/// Errors that let a caller repeat a request, carried as `io::Error`s the
+/// way a body reader or a stream could hand them back: the marked reset,
+/// the early input, and the marked reset wrapped once more by hand.
+fn carried() -> Vec<(&'static str, io::Error)> {
+    vec![
+        ("marked reset", carried_reset()),
+        (
+            "early input",
+            io::Error::from(Error::Malformed(EARLY_INPUT)),
+        ),
+        (
+            "wrapped marked reset",
+            io::Error::other(Error::Io(carried_reset())),
+        ),
+    ]
+}
+
+/// Asserts that `err`, which came after the request was written, is not
+/// one a caller may repeat.
+fn assert_not_repeatable(err: &Error, what: &str) {
+    assert!(!err.is_early_input(), "{what}: {err:?}");
+    assert!(!err.is_reset_before_request(), "{what}: {err:?}");
+    assert!(!err.may_repeat_on_new_connection(), "{what}: {err:?}");
+}
+
+/// A body reader that fails with the error it was given.
+struct Relay(Option<io::Error>);
+
+impl Read for Relay {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self
+            .0
+            .take()
+            .unwrap_or_else(|| io::Error::other("relayed twice")))
+    }
+}
+
+/// A peer that takes every write, then answers with `answer` and fails
+/// the next read with `carried`.
+struct Carrier {
+    answer: Pieces,
+    carried: Option<io::Error>,
+    written: Vec<u8>,
+}
+
+impl Carrier {
+    fn new(answer: &[u8], carried: io::Error) -> Carrier {
+        Carrier {
+            answer: pieces(answer, 7),
+            carried: Some(carried),
+            written: Vec::new(),
+        }
+    }
+}
+
+impl Read for Carrier {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.answer.is_empty() {
+            return self.answer.read(buf);
+        }
+        Err(self
+            .carried
+            .take()
+            .unwrap_or_else(|| io::Error::other("carried twice")))
+    }
+}
+
+impl Write for Carrier {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl IdleCheck for Carrier {
+    fn is_idle(&mut self) -> io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+}
+
+/// Only the idle check makes an error a caller may repeat (#224 review):
+/// one that comes out after the request was written never says so, even
+/// when it is another connection's marked reset or early input handed
+/// back through a body reader, the read of the response head, the read of
+/// the response body or a CONNECT. The demoted reset keeps its kind and
+/// text; the demoted early input is another `Malformed`.
+#[test]
+fn carried_marks_are_demoted_after_the_write() {
+    // Through a request body reader, after the head was written.
+    for (what, err) in carried() {
+        let (mut conn, _, written) = faulty(&[EMPTY_OK]);
+        let mut relay = Relay(Some(err));
+        let head = with_method("PUT", "/upload");
+        let err = conn
+            .request(
+                &head,
+                RequestBody::Reader {
+                    reader: &mut relay,
+                    length: None,
+                },
+            )
+            .err()
+            .expect("the body reader fails");
+        let sent = String::from_utf8_lossy(&written.borrow()).into_owned();
+        assert!(
+            sent.starts_with("PUT /upload HTTP/1.1\r\n"),
+            "{what}: {sent:?}"
+        );
+        assert_not_repeatable(&err, what);
+        let back = Error::from(io::Error::from(Error::from(io::Error::from(err))));
+        assert_not_repeatable(&back, &format!("{what}, round trip"));
+        if what == "marked reset" {
+            let Error::Io(inner) = &back else {
+                panic!("{what}: {back:?}");
+            };
+            assert_eq!(inner.kind(), io::ErrorKind::ConnectionReset);
+            assert!(back.to_string().ends_with(BEFORE), "{back}");
+        }
+        if what == "early input" {
+            assert!(matches!(back, Error::Malformed(_)), "{back:?}");
+        }
+    }
+
+    // Through the read of the response head.
+    for (what, err) in carried() {
+        let mut conn =
+            Connection::new(Carrier::new(b"", err), "example.test", wide()).expect("connection");
+        let err = fetch(&mut conn, &get("/")).expect_err("the read fails");
+        assert!(!conn.get_ref().written.is_empty(), "{what}");
+        assert_not_repeatable(&err, &format!("{what}, response head"));
+    }
+
+    // Through the read of the response body.
+    for (what, err) in carried() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let mut conn =
+            Connection::new(Carrier::new(answer, err), "example.test", wide()).expect("connection");
+        let err = fetch(&mut conn, &get("/")).expect_err("the body read fails");
+        assert_not_repeatable(&err, &format!("{what}, response body"));
+    }
+
+    // Through a CONNECT.
+    for (what, err) in carried() {
+        let err = boneli_http::connect_tunnel(Carrier::new(b"", err), "example.test", 443, &wide())
+            .err()
+            .expect("the read fails");
+        assert_not_repeatable(&err, &format!("{what}, CONNECT"));
+    }
+}
+
 #[test]
 fn client_owns_framing_headers() {
     for name in ["host", "Content-Length", "TRANSFER-ENCODING", "Connection"] {
