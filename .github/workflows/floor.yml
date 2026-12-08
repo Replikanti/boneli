@@ -247,9 +247,9 @@ jobs:
       - name: Prepare the guest
         run: sh tools/floor-vm.sh run prepare "FLOOR_TARGET_DIR=$GITHUB_WORKSPACE/target"
       # Overlays over loop-mounted ext4 with and without fast commits and a
-      # tmpfs, made as root in the guest, for the adapter's
-      # stacked_roots_on_real_overlays (ADR-049 D7). The tests stay
-      # unprivileged.
+      # tmpfs, and one with an overlay over its upper directory, made as
+      # root in the guest, for the adapter's stacked_roots_on_real_overlays
+      # (ADR-049 D7, ADR-067). The tests stay unprivileged.
       - name: Stacked roots
         run: sh tools/floor-vm.sh run stacked
       - name: Host tests
@@ -270,7 +270,7 @@ jobs:
           test "$n" = 5
           # The stacked roots of ADR-049 D7 were checked on real overlays
           # (the test prints `skipped:` and passes without the stacked step).
-          grep -qF "boneli-sandbox-linux test: stacked_roots_on_real_overlays: 7 of 7 verdicts as expected" "$out"
+          grep -qF "boneli-sandbox-linux test: stacked_roots_on_real_overlays: 8 of 8 verdicts as expected" "$out"
       - name: bpfilter on the floor kernel
         run: |
           sh tools/floor-vm.sh run bpfilter-check "FLOOR_EXES=$(paste -sd, "$FLOOR_WORK/exes")" \

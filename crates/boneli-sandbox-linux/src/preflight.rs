@@ -26,8 +26,10 @@
 //!   `fsync` of a host file it read held every write to that file system
 //!   for seconds (ADR-049). A root on overlayfs or ecryptfs is judged by
 //!   the file system of its upper or lower directory, which a pod's `fsync`
-//!   reaches (D7). Unlike the others it looks at the root, so it runs apart
-//!   from [`check`], in [`root_file_system`].
+//!   reaches (D7), once a file made in the root proved that directory, and
+//!   only where the kernel stores that directory's files on a device of
+//!   its own (ADR-067). Unlike the others it looks at the root, so it runs
+//!   apart from [`check`], in [`root_file_system`].
 //!
 //! mountinfo is read and parsed as bytes: a mount point is any byte string
 //! its mounter chose, and one that is not UTF-8 must not refuse a host
@@ -43,8 +45,8 @@ use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use boneli_sys::{Features, Missing};
@@ -91,12 +93,18 @@ pub(crate) struct Sources {
     pub(crate) probe: fn(&Path) -> io::Result<()>,
     /// `stat` of a path, symlinks followed: its device and inode.
     pub(crate) stat: fn(&Path) -> io::Result<(u64, u64)>,
-    /// The proof of a stacked root's backing directory: whether a file
-    /// made in the root (first) appears in the directory (second).
-    pub(crate) mark: fn(&Path, &Path) -> io::Result<bool>,
+    /// The proof of an overlay's upper directory: what a file made in the
+    /// root (first) is in the directory (second).
+    pub(crate) mark: fn(&Path, &Path) -> io::Result<MarkSeen>,
     /// The file system id `statfs` reports for a path (0: none); through
     /// ecryptfs, its lower file system's.
     pub(crate) fs_id: fn(&Path) -> io::Result<u64>,
+    /// A path with every symlink resolved, as `realpath` gives it: where a
+    /// backing directory without a mountinfo line of its own lies.
+    pub(crate) canonical: fn(&Path) -> io::Result<PathBuf>,
+    /// The proof of an ecryptfs root's lower directory: a file made in the
+    /// root, found in the lower directory by its inode number (ADR-067).
+    pub(crate) lower_proof: fn(&LowerProof) -> io::Result<LowerVerdict>,
 }
 
 impl Sources {
@@ -112,6 +120,8 @@ impl Sources {
             stat,
             mark,
             fs_id,
+            canonical,
+            lower_proof,
         }
     }
 }
@@ -365,36 +375,120 @@ const STACKED: [&str; 2] = ["overlay", "ecryptfs"];
 /// told (ADR-049, D7).
 const UNRESOLVED: [&str; 2] = ["aufs", "shiftfs"];
 
-/// Network file systems: a directory on one can be another directory of
-/// this host, exported back (ADR-049, D7). Each name is the one the kernel
-/// registers: OrangeFS is `pvfs2` (`fs/orangefs/orangefs-mod.c`,
-/// `orangefs_fs_type`, `.name = "pvfs2"`, line 48 on v6.1 and on master;
-/// no kernel registers `orangefs`, ADR-063 D4).
-const NETWORK: [&str; 10] = [
-    "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "ceph", "afs", "coda", "pvfs2",
-];
+/// The file systems whose files live in memory and nowhere else, so a
+/// directory on one is its own and a write there reaches no device: tmpfs
+/// (`shmem_fs_type`, `mm/shmem.c`), ramfs (`fs/ramfs/inode.c`) and rootfs,
+/// the initramfs root (`init/do_mounts.c`), which mountinfo names `rootfs`.
+/// A backing directory on one passes without a read of
+/// `/proc/filesystems` (ADR-067, D1). Not on it: hugetlbfs and devtmpfs,
+/// which hold no such directory, and every type that stores files
+/// elsewhere.
+const MEMORY: [&str; 3] = ["tmpfs", "ramfs", "rootfs"];
+
+/// The one type the kernel lists without `nodev` whose files are not on
+/// its block device: FUSE on a block device, served by a daemon
+/// (`FS_REQUIRES_DEV | FS_HAS_SUBTYPE`, `fs/fuse/inode.c`; ADR-067, D1).
+const FUSEBLK: &[u8] = b"fuseblk";
+
+/// How many directory entries the ecryptfs proof of ADR-067 D4 may
+/// examine, across every level of its walk and the scan for its mark. At
+/// 0.59 µs per cached entry (measured on the development host, 200,000
+/// entries in 0.118 s) that is about 0.62 s in the worst case, paid once
+/// per check; 2^16 would refuse a home directory level of tens of
+/// thousands of entries, 2^24 would let a hostile lower tree stall a
+/// `create` for about 10 s.
+pub(crate) const LOWER_SCAN_LIMIT: usize = 1 << 20;
 
 /// Whether the type `kind`, as decoded from mountinfo, is one of `list`.
 fn listed(list: &[&str], kind: &[u8]) -> bool {
     list.iter().any(|name| name.as_bytes() == kind)
 }
 
-/// What kind of file system `kind` is when a directory on it can show the
-/// files of another one, which then gets the writes: a stacking, a FUSE
-/// or a network file system. Beneath a stacked root such a backing
-/// directory cannot be told: the mark and the inode see through it, and
-/// its own device is not the one a pod's `fsync` reaches (ADR-049, D7).
-/// `fuse.` followed by any bytes is FUSE (ADR-063 D3).
-fn mirror(kind: &[u8]) -> Option<&'static str> {
-    if listed(&STACKED, kind) || listed(&UNRESOLVED, kind) {
-        Some("a stacking file system")
-    } else if kind == b"fuse" || kind == b"fuseblk" || kind.starts_with(b"fuse.") {
-        Some("a FUSE file system")
-    } else if listed(&NETWORK, kind) {
-        Some("a network file system")
-    } else {
-        None
+/// Whether a backing directory on the type `kind`, which is not ext2,
+/// ext3 or ext4 (D2 judges those), keeps its own files, so that its device
+/// is the one a write there reaches (ADR-067, D1): a type of [`MEMORY`],
+/// or one the kernel lists in `/proc/filesystems` without `nodev`, which
+/// it prints exactly for a driver that set `FS_REQUIRES_DEV` and so stores
+/// its files on its block device; [`FUSEBLK`] excepted. Every other type
+/// can show the files of another directory, or cannot be shown not to: a
+/// stacking, FUSE, network or out-of-tree file system mounted over the
+/// directory's path after the stacked mount would pass the mark while its
+/// own device is not the one `fsync` reaches. The mountinfo type is
+/// matched whole, so a FUSE subtype (`fuse.sshfs`) is never a listed name.
+/// An error is the reason it cannot be told.
+fn backing_type_known(sources: &Sources, kind: &[u8]) -> Result<(), String> {
+    if listed(&MEMORY, kind) {
+        return Ok(());
     }
+    let file = sources.proc.join("filesystems");
+    let text = fs::read(&file).map_err(|e| format!("{} cannot be read: {e}", file.display()))?;
+    let types = filesystems(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    if kind.contains(&b'.') {
+        return Err(String::from(
+            "its type names a FUSE subtype after a `.`, which the kernel prints for FUSE mounts \
+             only, and a FUSE daemon can take its files from any directory",
+        ));
+    }
+    match std::str::from_utf8(kind).ok().and_then(|k| types.get(k)) {
+        None => Err(format!(
+            "{} does not list it, so no file system of the kernel's has that name",
+            file.display()
+        )),
+        Some(true) => Err(format!(
+            "{} lists it as nodev: the kernel does not store its files on a block device of its \
+             own, so a directory on it can show the files of another directory (a stacking, \
+             FUSE, network or pseudo file system)",
+            file.display()
+        )),
+        Some(false) if kind == FUSEBLK => Err(String::from(
+            "fuseblk mounts a block device, but its files are served by a user-space daemon, \
+             which can take them from any directory",
+        )),
+        Some(false) => Ok(()),
+    }
+}
+
+/// The types of a `/proc/filesystems` text, each with whether it is
+/// listed `nodev`: every line `\t<name>` or `nodev\t<name>`, as
+/// `filesystems_proc_show` prints them, `<name>` non-empty UTF-8; the text
+/// ends with a newline; a name listed twice must agree. Anything else is
+/// an error.
+fn filesystems(text: &[u8]) -> Result<BTreeMap<&str, bool>, String> {
+    let Some(body) = text.strip_suffix(b"\n") else {
+        return Err(String::from(if text.is_empty() {
+            "it lists no file system"
+        } else {
+            "it does not end with a newline"
+        }));
+    };
+    let mut types = BTreeMap::new();
+    for (n, line) in body.split(|b| *b == b'\n').enumerate() {
+        let n = n + 1;
+        let shown = line.escape_ascii();
+        let mut fields = line.split(|b| *b == b'\t');
+        let (Some(first), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(format!(
+                "line {n} \"{shown}\" is not `nodev` or nothing, one tab and a name"
+            ));
+        };
+        let nodev = match first {
+            b"" => false,
+            b"nodev" => true,
+            _ => {
+                return Err(format!(
+                    "line {n} \"{shown}\" starts with neither `nodev` nor a tab"
+                ));
+            }
+        };
+        let name = std::str::from_utf8(name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("line {n} \"{shown}\" has no name, or one that is not UTF-8"))?;
+        if types.insert(name, nodev).is_some_and(|seen| seen != nodev) {
+            return Err(format!("it lists {name} twice, once as nodev and once not"));
+        }
+    }
+    Ok(types)
 }
 
 /// The name a mark file starts with, before the process id and a counter.
@@ -424,11 +518,14 @@ fn probe(root: &Path) -> io::Result<()> {
 /// refuses. On an overlay or ecryptfs root it judges the file system of the
 /// upper or lower directory instead, once it proved that directory
 /// ([`stacked_backing`]); the probes still go through the root. `aufs` and
-/// `shiftfs` roots, and a backing directory on a stacking, FUSE or network
-/// file system ([`mirror`]), cannot be told (ADR-049, D7). `new` asks for [`FAST_COMMIT_PROBES`]; every `create` for none,
-/// since its own name files are a probe and fast commits cannot be turned
-/// on by a remount. mountinfo is read as bytes, and only the lines of the
-/// devices it looks up must parse (ADR-063, D2).
+/// `shiftfs` roots cannot be told (ADR-049, D7), and neither can a backing
+/// directory on a type that is not shown to keep its own files
+/// ([`backing_type_known`], ADR-067). `new` asks for
+/// [`FAST_COMMIT_PROBES`]; every `create` for none, since its own name
+/// files are a probe and fast commits cannot be turned on by a remount.
+/// mountinfo is read as bytes, and only the lines of the devices it looks
+/// up must parse (ADR-063, D2), except where a backing directory's device
+/// has no line, and any line may be the mount that holds it (ADR-067).
 pub(crate) fn root_file_system(
     sources: &Sources,
     root: &Path,
@@ -450,7 +547,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
             root.display()
         ),
     };
-    let (dev, _) = (sources.stat)(root)
+    let (dev, root_ino) = (sources.stat)(root)
         .map_err(|e| unknown(format!("{} cannot be looked at: {e}", root.display())))?;
     let (major, minor) = dev_numbers(dev);
     let file = sources.proc.join("self/mountinfo");
@@ -485,7 +582,9 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
             &unknown,
         );
     };
-    let Some(backing) = stacked_backing(sources, root, dev, kind, &lines).map_err(unknown)? else {
+    let Some(backing) =
+        stacked_backing(sources, root, (dev, root_ino), kind, &lines).map_err(unknown)?
+    else {
         return Ok(());
     };
     // One level is resolved: the backing directory's own file system, by
@@ -495,7 +594,7 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
         backing.role,
         backing.named.display()
     );
-    let (back_dev, _) = (sources.stat)(&backing.dir).map_err(|e| {
+    let (back_dev, back_ino) = (sources.stat)(&backing.dir).map_err(|e| {
         unknown(format!(
             "{chain}: {} cannot be looked at: {e}",
             backing.dir.display()
@@ -504,22 +603,34 @@ fn fast_commits(sources: &Sources, root: &Path, probes: u32) -> Result<(), HostG
     let (back_major, back_minor) = dev_numbers(back_dev);
     let back_lines = mount_lines(&mountinfo, back_major, back_minor)
         .map_err(|e| unknown(format!("{chain}: {e}")))?;
-    let Some(back_found) = agreed_type(&back_lines, back_major, back_minor)
+    let agreed = agreed_type(&back_lines, back_major, back_minor)
         .map_err(|e| unknown(format!("{chain}: {e}")))?
-    else {
-        return Ok(());
+        .map(<[u8]>::to_vec);
+    // No line names the device (a btrfs subvolume, D2.2): the type is the
+    // one of the mount that holds the directory (ADR-067, D2).
+    let covered = agreed.is_none();
+    let back_found = match agreed {
+        Some(found) => found,
+        None => covering_type(sources, &mountinfo, &backing.dir, (back_dev, back_ino))
+            .map_err(|e| unknown(format!("{chain}: {e}")))?,
     };
     let back_kind = back_found.escape_ascii().to_string();
-    if let Some(class) = mirror(back_found) {
-        return Err(unknown(format!(
-            "{chain} is on {back_kind}, {class}, which can show the files of another \
-             directory: a second stacking level, or a mount over that directory made after \
-             the {kind} mount, so its own device need not be the one a write there reaches \
-             (ADR-049, D7)"
-        )));
+    if !listed(&EXT_TYPES, &back_found) {
+        return backing_type_known(sources, &back_found).map_err(|why| {
+            unknown(format!(
+                "{chain} is on {back_kind}, which is not shown to keep its own files: {why}; so \
+                 its own device need not be the one a write there reaches (ADR-067)"
+            ))
+        });
     }
-    if !listed(&EXT_TYPES, back_found) {
-        return Ok(());
+    if covered {
+        // ext4 names its block device in `st_dev` and in mountinfo alike
+        // (D2.2): a directory beneath an ext4 mount on a device with no
+        // line is not on that file system.
+        return Err(unknown(format!(
+            "{chain}: its device {back_major}:{back_minor} has no mountinfo line, and the mount \
+             that holds it is {back_kind}, which names its own device there (ADR-067)"
+        )));
     }
     let subject = format!(
         "the adapter root {} is on {kind}, whose {} directory {}",
@@ -602,14 +713,15 @@ struct Backing {
     dir: PathBuf,
 }
 
-/// The backing directory of `root` on the stacked mount `kind` of device
-/// `dev`, whose mountinfo lines are `lines`, proved to be the one the
+/// The backing directory of `root`, whose device and inode number are
+/// `root_id`, on the stacked mount `kind` of that device, whose mountinfo
+/// lines are `lines`, proved to be the one the
 /// kernel writes to (ADR-049, D7); `None` for an overlay without an upper
 /// layer, which is read-only. An error is a "cannot be told".
 fn stacked_backing(
     sources: &Sources,
     root: &Path,
-    dev: u64,
+    root_id: (u64, u64),
     kind: &str,
     lines: &[MountLine],
 ) -> Result<Option<Backing>, String> {
@@ -657,7 +769,7 @@ fn stacked_backing(
     if kind == "overlay" {
         overlay_backing(sources, root, line, rest)
     } else {
-        ecryptfs_backing(sources, dev, lines).map(Some)
+        ecryptfs_backing(sources, root, root_id, lines, line, rest).map(Some)
     }
 }
 
@@ -712,12 +824,28 @@ fn overlay_backing(
         named.display()
     );
     match (sources.mark)(root, &dir) {
-        Ok(true) => Ok(Some(Backing {
+        // An overlay shows a file of its upper layer with that file's inode
+        // number; a decoy of the mark's predictable name, made before the
+        // mark, has another one (ADR-067, D3).
+        Ok(MarkSeen::Seen {
+            root_ino,
+            backing_ino,
+        }) if root_ino == backing_ino => Ok(Some(Backing {
             role: "upper",
             named,
             dir,
         })),
-        Ok(false) => Err(format!(
+        Ok(MarkSeen::Seen {
+            root_ino,
+            backing_ino,
+        }) => Err(format!(
+            "{chain}: a file made in the root has inode {root_ino} there, and the file of its \
+             name in {} has inode {backing_ino}, so that is another file and {} is not this \
+             overlay's upper directory now (ADR-067)",
+            dir.display(),
+            named.display()
+        )),
+        Ok(MarkSeen::Absent) => Err(format!(
             "{chain}: a file made in the root did not appear in {}, so {} is not this overlay's \
              upper directory now",
             dir.display(),
@@ -733,8 +861,20 @@ fn overlay_backing(
 /// ecryptfs's lower directory: its source, proved by a mount of its root,
 /// which reports the lower directory's inode number (`ecryptfs_getattr`)
 /// and the lower file system's id (`ecryptfs_statfs`): the source must have
-/// both, on a device other than this mount's.
-fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<Backing, String> {
+/// both, on a device other than this mount's. Then by a file made in the
+/// root, `root_id` reached through `line` with `rest` below its mount
+/// point, that must appear in the root's lower directory (ADR-067, D4):
+/// another file system with the same id and root inode over the source's
+/// path (a clone) does not show it.
+fn ecryptfs_backing(
+    sources: &Sources,
+    root: &Path,
+    root_id: (u64, u64),
+    lines: &[MountLine],
+    line: &MountLine,
+    rest: &Path,
+) -> Result<Backing, String> {
+    let dev = root_id.0;
     let named = PathBuf::from(OsString::from_vec(lines[0].source.clone()));
     if !named.is_absolute() {
         return Err(format!(
@@ -798,11 +938,380 @@ fn ecryptfs_backing(sources: &Sources, dev: u64, lines: &[MountLine]) -> Result<
             top.point.display()
         ));
     }
-    Ok(Backing {
-        role: "lower",
-        dir: named.clone(),
-        named,
-    })
+    // The root's path below the mount point of `top`: the mount root of
+    // the line it is reached through, then the rest (a bind of `/sub` at
+    // `/bind` reaches `/bind/r` as `sub/r`).
+    let below = line.root.strip_prefix("/").map_err(|_| {
+        format!(
+            "{chain}: the mount root {} is not absolute",
+            line.root.display()
+        )
+    })?;
+    let mut components = Vec::new();
+    for part in below.components().chain(rest.components()) {
+        let Component::Normal(name) = part else {
+            return Err(format!(
+                "{chain}: the root's path below {} holds {:?}",
+                top.point.display(),
+                part.as_os_str()
+            ));
+        };
+        components.push(name.to_os_string());
+    }
+    let proof = LowerProof {
+        root: root.to_path_buf(),
+        point: top.point.clone(),
+        components,
+        source: named.clone(),
+        source_dev: lower_dev,
+        root_id,
+        budget: LOWER_SCAN_LIMIT,
+    };
+    match (sources.lower_proof)(&proof) {
+        Ok(LowerVerdict::Proved) => Ok(Backing {
+            role: "lower",
+            dir: named.clone(),
+            named,
+        }),
+        Ok(verdict) => Err(format!("{chain}: {}", lower_refusal(&proof, &verdict))),
+        Err(e) => Err(format!(
+            "{chain}: a file made in the root to find in it failed: {e} (ADR-067)"
+        )),
+    }
+}
+
+/// Why a lower proof that did not prove refused (ADR-067, D4).
+fn lower_refusal(proof: &LowerProof, verdict: &LowerVerdict) -> String {
+    let point = proof.point.display();
+    let not_now = "so the source is not this mount's lower directory now (ADR-067)";
+    match verdict {
+        LowerVerdict::Proved => String::from("proved"),
+        LowerVerdict::NotDirectory { path, what } => format!(
+            "the root's path through the mount point {point} reaches {} as {what}, not a \
+             directory of this mount, so the root cannot be followed into the lower directory \
+             by inode numbers (ADR-067)",
+            path.display()
+        ),
+        LowerVerdict::WrongPath { path } => format!(
+            "the root's path through the mount point {point}, {}, is not the adapter root now, \
+             so the root cannot be followed into the lower directory (ADR-067)",
+            path.display()
+        ),
+        LowerVerdict::NoLevel {
+            dir,
+            ino,
+            unconfirmed,
+        } => {
+            let found = if *unconfirmed {
+                "only entries that are not a directory with that inode carry it"
+            } else {
+                "no entry carries it"
+            };
+            format!(
+                "the root's path goes through a directory with inode {ino}, and in {} {found}, \
+                 {not_now}",
+                dir.display()
+            )
+        }
+        LowerVerdict::Unlistable { path, error } => format!(
+            "{} cannot be listed: {error}, so the root's lower directory cannot be found \
+             (ADR-067)",
+            path.display()
+        ),
+        LowerVerdict::Missing { dir } => format!(
+            "a file made in the root did not appear in {}, the root's place in it: another file \
+             system with the same id and root inode, such as a clone, can stand over its path, \
+             {not_now}",
+            dir.display()
+        ),
+        LowerVerdict::StillThere { path } => format!(
+            "{}, which has the inode of a file made in the root, is still there after that \
+             file was removed, so it is not that file's lower file, {not_now}",
+            path.display()
+        ),
+        LowerVerdict::TooMany { limit } => format!(
+            "finding the root and a file made in it there takes more than {limit} directory \
+             entries, the limit of one check (ADR-067)"
+        ),
+        LowerVerdict::OtherDevice { path, dev } => {
+            let (major, minor) = dev_numbers(*dev);
+            let (source_major, source_minor) = dev_numbers(proof.source_dev);
+            format!(
+                "{}, where the root's lower files are, is on device {major}:{minor} and the \
+                 source on {source_major}:{source_minor}, so another mount stands in the lower \
+                 tree and the source's file system is not the one that holds them (ADR-067)",
+                path.display()
+            )
+        }
+    }
+}
+
+/// What the ecryptfs proof of ADR-067 D4 is given. Nothing is written
+/// outside `root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LowerProof {
+    /// The adapter root: the mark is made here.
+    pub(crate) root: PathBuf,
+    /// The mount point of an ecryptfs line with the mount root `/`.
+    pub(crate) point: PathBuf,
+    /// The root's path below `point`, by component.
+    pub(crate) components: Vec<OsString>,
+    /// The ecryptfs source: `point`'s lower directory.
+    pub(crate) source: PathBuf,
+    /// The source's device, the one the check judges: every level and the
+    /// lower file of the file made in the root must be on it.
+    pub(crate) source_dev: u64,
+    /// The root's device, the ecryptfs mount's, and its inode number.
+    pub(crate) root_id: (u64, u64),
+    /// How many directory entries the proof may examine in all.
+    pub(crate) budget: usize,
+}
+
+/// What the ecryptfs proof found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LowerVerdict {
+    /// A file made in the root appeared in the root's lower directory under
+    /// its inode number, and was gone there once removed.
+    Proved,
+    /// A component of the root's path through the mount point is not a
+    /// directory of the mount: a symlink, a file, another mount.
+    NotDirectory { path: PathBuf, what: String },
+    /// The path through the mount point does not reach the root.
+    WrongPath { path: PathBuf },
+    /// No directory of the level's inode number in the lower directory
+    /// above it; `unconfirmed`: some entry carried the number but was not
+    /// such a directory.
+    NoLevel {
+        dir: PathBuf,
+        ino: u64,
+        unconfirmed: bool,
+    },
+    /// A lower directory could not be listed.
+    Unlistable { path: PathBuf, error: String },
+    /// The file made in the root has no entry in the lower directory.
+    Missing { dir: PathBuf },
+    /// The entry with the file's inode number survived the file's removal.
+    StillThere { path: PathBuf },
+    /// More than the budget of entries examined.
+    TooMany { limit: usize },
+    /// A level, or the lower file of the file made in the root, is on
+    /// another device than the source: another mount stands in the lower
+    /// tree.
+    OtherDevice { path: PathBuf, dev: u64 },
+}
+
+/// A node of the lower proof's file system view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Node {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) kind: NodeKind,
+}
+
+/// What a node is, as `lstat` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+impl NodeKind {
+    fn of(kind: fs::FileType) -> NodeKind {
+        if kind.is_dir() {
+            NodeKind::Directory
+        } else if kind.is_file() {
+            NodeKind::File
+        } else if kind.is_symlink() {
+            NodeKind::Symlink
+        } else {
+            NodeKind::Other
+        }
+    }
+
+    fn said(self) -> &'static str {
+        match self {
+            NodeKind::Directory => "a directory",
+            NodeKind::File => "a regular file",
+            NodeKind::Symlink => "a symbolic link",
+            NodeKind::Other => "neither a directory nor a regular file",
+        }
+    }
+}
+
+/// The entries of a directory: each name with its `d_ino`.
+pub(crate) type Entries = Box<dyn Iterator<Item = io::Result<(OsString, u64)>>>;
+
+/// What the lower proof reads, a seam for its tests: the entries of a
+/// directory with the inode numbers `readdir` gives, and `lstat`.
+pub(crate) trait LowerFs {
+    fn entries(&self, dir: &Path) -> io::Result<Entries>;
+    fn lstat(&self, path: &Path) -> io::Result<Node>;
+}
+
+/// This host's.
+pub(crate) struct HostFs;
+
+impl LowerFs for HostFs {
+    fn entries(&self, dir: &Path) -> io::Result<Entries> {
+        let read = fs::read_dir(dir)?;
+        Ok(Box::new(read.map(|e| e.map(|e| (e.file_name(), e.ino())))))
+    }
+
+    fn lstat(&self, path: &Path) -> io::Result<Node> {
+        fs::symlink_metadata(path).map(|m| Node {
+            dev: m.dev(),
+            ino: m.ino(),
+            kind: NodeKind::of(m.file_type()),
+        })
+    }
+}
+
+/// The ecryptfs proof on this host.
+fn lower_proof(proof: &LowerProof) -> io::Result<LowerVerdict> {
+    prove_lower(&HostFs, proof)
+}
+
+/// The ecryptfs proof of ADR-067 D4. ecryptfs gives every inode its lower
+/// inode's number (`ecryptfs_inode_set`) and encrypts names, so the root's
+/// lower directory is found by number: each component of the root's path
+/// through the mount point is a directory of the mount with a number, and
+/// each level of the source has a directory entry with it, confirmed by
+/// `lstat`. Then a file made in the root must have an entry in that
+/// directory with its number, which is gone once the file is removed
+/// through the root. Every level found and that entry must be on the
+/// source's device, the one the check judges: ecryptfs never crosses a
+/// mount on its lower side, so another device there is another mount
+/// standing in the lower tree. Every entry examined counts against the
+/// budget. The
+/// file is removed on every path.
+pub(crate) fn prove_lower(fs: &dyn LowerFs, proof: &LowerProof) -> io::Result<LowerVerdict> {
+    let (dev, root_ino) = proof.root_id;
+    let looked = |path: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{} cannot be looked at: {e}", path.display()),
+        )
+    };
+    let mut path = proof.point.clone();
+    let mut last = fs.lstat(&path).map_err(|e| looked(&path, e))?;
+    let mut numbers = Vec::with_capacity(proof.components.len());
+    for part in &proof.components {
+        path.push(part);
+        let node = fs.lstat(&path).map_err(|e| looked(&path, e))?;
+        if node.kind != NodeKind::Directory {
+            return Ok(LowerVerdict::NotDirectory {
+                path,
+                what: node.kind.said().to_string(),
+            });
+        }
+        if node.dev != dev {
+            let (major, minor) = dev_numbers(node.dev);
+            return Ok(LowerVerdict::NotDirectory {
+                path,
+                what: format!("another mount (device {major}:{minor})"),
+            });
+        }
+        numbers.push(node.ino);
+        last = node;
+    }
+    if (last.dev, last.ino) != (dev, root_ino) {
+        return Ok(LowerVerdict::WrongPath { path });
+    }
+    let mut left = proof.budget;
+    let mut lower = proof.source.clone();
+    for ino in numbers {
+        match find_entry(
+            fs,
+            &lower,
+            ino,
+            NodeKind::Directory,
+            &mut left,
+            proof.budget,
+        ) {
+            // ecryptfs never crosses a mount on its lower side, so the
+            // root's lower directories are on the source's device, the one
+            // the check judges.
+            Ok((Some((found, node)), _)) if node.dev != proof.source_dev => {
+                return Ok(LowerVerdict::OtherDevice {
+                    path: found,
+                    dev: node.dev,
+                });
+            }
+            Ok((Some((found, _)), _)) => lower = found,
+            Ok((None, unconfirmed)) => {
+                return Ok(LowerVerdict::NoLevel {
+                    dir: lower,
+                    ino,
+                    unconfirmed,
+                });
+            }
+            Err(verdict) => return Ok(verdict),
+        }
+    }
+    let mark = proof.root.join(mark_name());
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&mark)?;
+    let found = file
+        .metadata()
+        .map(|m| find_entry(fs, &lower, m.ino(), NodeKind::File, &mut left, proof.budget));
+    drop(file);
+    let removed = fs::remove_file(&mark);
+    let found = found?;
+    removed?;
+    match found {
+        Err(verdict) => Ok(verdict),
+        Ok((None, _)) => Ok(LowerVerdict::Missing { dir: lower }),
+        Ok((Some((entry, node)), _)) if node.dev != proof.source_dev => {
+            Ok(LowerVerdict::OtherDevice {
+                path: entry,
+                dev: node.dev,
+            })
+        }
+        Ok((Some((entry, _)), _)) => match fs.lstat(&entry) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(LowerVerdict::Proved),
+            Ok(_) => Ok(LowerVerdict::StillThere { path: entry }),
+            Err(e) => Err(looked(&entry, e)),
+        },
+    }
+}
+
+/// The first entry of `dir` whose `d_ino` is `ino` and whose `lstat` is a
+/// `want` with that number, with that `lstat`, and whether an entry
+/// carried the number without that; each entry examined takes one of
+/// `left`.
+fn find_entry(
+    fs: &dyn LowerFs,
+    dir: &Path,
+    ino: u64,
+    want: NodeKind,
+    left: &mut usize,
+    limit: usize,
+) -> Result<(Option<(PathBuf, Node)>, bool), LowerVerdict> {
+    let unlistable = |e: io::Error| LowerVerdict::Unlistable {
+        path: dir.to_path_buf(),
+        error: e.to_string(),
+    };
+    let mut unconfirmed = false;
+    for entry in fs.entries(dir).map_err(unlistable)? {
+        let (name, number) = entry.map_err(unlistable)?;
+        *left = left.checked_sub(1).ok_or(LowerVerdict::TooMany { limit })?;
+        if number != ino {
+            continue;
+        }
+        let path = dir.join(&name);
+        match fs.lstat(&path) {
+            Ok(node) if node.kind == want && node.ino == ino => {
+                return Ok((Some((path, node)), unconfirmed));
+            }
+            _ => unconfirmed = true,
+        }
+    }
+    Ok((None, unconfirmed))
 }
 
 /// The name of the next mark file: unique per process and call, so
@@ -816,28 +1325,53 @@ pub(crate) fn mark_name() -> String {
     )
 }
 
+/// What a mark found in the directory it looked in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkSeen {
+    /// No regular file of the mark's name.
+    Absent,
+    /// A regular file of the mark's name: the inode number the root shows
+    /// for the mark, and the one the directory shows for its file.
+    Seen { root_ino: u64, backing_ino: u64 },
+}
+
 /// The proof of an overlay's upper directory: an empty file made in `root`
-/// is a regular file in `backing` too. Nothing is written or synced; the
-/// file is removed through `root` whatever the lookup found.
-pub(crate) fn mark(root: &Path, backing: &Path) -> io::Result<bool> {
-    let name = mark_name();
-    let path = root.join(&name);
-    drop(
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?,
-    );
-    let seen = match fs::symlink_metadata(backing.join(&name)) {
-        Ok(meta) => Ok(meta.file_type().is_file()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    };
+/// is a regular file in `backing` too, with the inode number the root
+/// shows for it. Nothing is written or synced; the file is removed through
+/// `root` whatever the lookup found.
+pub(crate) fn mark(root: &Path, backing: &Path) -> io::Result<MarkSeen> {
+    mark_in(root, backing, &mark_name())
+}
+
+/// [`mark`] under the name `name`.
+pub(crate) fn mark_in(root: &Path, backing: &Path, name: &str) -> io::Result<MarkSeen> {
+    let path = root.join(name);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let seen = file
+        .metadata()
+        .and_then(|made| match fs::symlink_metadata(backing.join(name)) {
+            Ok(meta) if meta.file_type().is_file() => Ok(MarkSeen::Seen {
+                root_ino: made.ino(),
+                backing_ino: meta.ino(),
+            }),
+            Ok(_) => Ok(MarkSeen::Absent),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(MarkSeen::Absent),
+            Err(e) => Err(e),
+        });
+    drop(file);
     let removed = fs::remove_file(&path);
     let seen = seen?;
     removed?;
     Ok(seen)
+}
+
+/// `realpath`, for the mount that holds a backing directory.
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
 }
 
 /// `stat` with symlinks followed, as the kernel looked up `upperdir=` and
@@ -915,45 +1449,138 @@ pub(crate) fn mount_lines(
         if fields.get(2).copied() != Some(dev.as_bytes()) {
             continue;
         }
-        // The root and the mount point start with `/`, and no option or
-        // optional field is `-`, so the first `-` is the separator.
-        let sep = fields
-            .iter()
-            .skip(3)
-            .position(|f| *f == b"-")
-            .map(|i| i + 3);
-        let kind = sep
-            .and_then(|s| fields.get(s + 1))
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "a mountinfo line of device {dev} has no type: \"{}\"",
-                    line.escape_ascii()
-                )
-            })?;
-        let (Some(root), Some(point), Some(source), Some(options)) = (
-            fields.get(3),
-            fields.get(4),
-            sep.and_then(|s| fields.get(s + 2)),
-            sep.and_then(|s| fields.get(s + 3)),
-        ) else {
-            return Err(format!(
-                "a mountinfo line of device {dev} is cut short: \"{}\"",
-                line.escape_ascii()
-            ));
-        };
-        let decoded = |field: &[u8]| {
-            unescape(field).map_err(|e| format!("a mountinfo line of device {dev}: {e}"))
-        };
-        found.push(MountLine {
-            root: PathBuf::from(OsString::from_vec(decoded(root)?)),
-            point: PathBuf::from(OsString::from_vec(decoded(point)?)),
-            kind: decoded(kind)?,
-            source: decoded(source)?,
-            options: options.to_vec(),
-        });
+        found.push(mount_line(line, &fields, &dev)?);
     }
     Ok(found)
+}
+
+/// Every line of a mountinfo text, each parsed as strictly as
+/// [`mount_lines`] parses the lines of its device; empty lines are none.
+fn all_mount_lines(mountinfo: &[u8]) -> Result<Vec<MountLine>, String> {
+    let mut found = Vec::new();
+    for line in text_lines(mountinfo).filter(|l| !l.is_empty()) {
+        let fields: Vec<&[u8]> = fields(line).collect();
+        let dev = fields
+            .get(2)
+            .map_or_else(String::new, |d| d.escape_ascii().to_string());
+        found.push(mount_line(line, &fields, &dev)?);
+    }
+    Ok(found)
+}
+
+/// One mountinfo line, split into `fields`, of the device `dev` (for the
+/// error).
+fn mount_line(line: &[u8], fields: &[&[u8]], dev: &str) -> Result<MountLine, String> {
+    // The root and the mount point start with `/`, and no option or
+    // optional field is `-`, so the first `-` is the separator.
+    let sep = fields
+        .iter()
+        .skip(3)
+        .position(|f| *f == b"-")
+        .map(|i| i + 3);
+    let kind = sep
+        .and_then(|s| fields.get(s + 1))
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "a mountinfo line of device {dev} has no type: \"{}\"",
+                line.escape_ascii()
+            )
+        })?;
+    let (Some(root), Some(point), Some(source), Some(options)) = (
+        fields.get(3),
+        fields.get(4),
+        sep.and_then(|s| fields.get(s + 2)),
+        sep.and_then(|s| fields.get(s + 3)),
+    ) else {
+        return Err(format!(
+            "a mountinfo line of device {dev} is cut short: \"{}\"",
+            line.escape_ascii()
+        ));
+    };
+    let decoded = |field: &[u8]| {
+        unescape(field).map_err(|e| format!("a mountinfo line of device {dev}: {e}"))
+    };
+    Ok(MountLine {
+        root: PathBuf::from(OsString::from_vec(decoded(root)?)),
+        point: PathBuf::from(OsString::from_vec(decoded(point)?)),
+        kind: decoded(kind)?,
+        source: decoded(source)?,
+        options: options.to_vec(),
+    })
+}
+
+/// The type of the mount that holds a directory whose device
+/// `<major>:<minor>` has no mountinfo line (a btrfs subvolume, D2.2): of
+/// every line, the deepest mount point that holds the directory's resolved
+/// path component by component (`/srv/a` does not hold `/srv/ab`), and
+/// every line at that mount point must name one type. Every line must
+/// parse, since any of them could be that mount. The resolved path must
+/// be the directory itself, `id` (device and inode): a device mounted only
+/// in another mount namespace has no line here either, and a path through
+/// `/proc/<pid>/root` resolves into this namespace, where another mount
+/// holds the path (ADR-067, D2).
+fn covering_type(
+    sources: &Sources,
+    mountinfo: &[u8],
+    dir: &Path,
+    id: (u64, u64),
+) -> Result<Vec<u8>, String> {
+    let (major, minor) = dev_numbers(id.0);
+    let resolved = (sources.canonical)(dir)
+        .map_err(|e| format!("{} cannot be resolved: {e}", dir.display()))?;
+    let again = (sources.stat)(&resolved).map_err(|e| {
+        format!(
+            "{}, the resolved path of {}, cannot be looked at: {e}",
+            resolved.display(),
+            dir.display()
+        )
+    })?;
+    if again != id {
+        let (again_major, again_minor) = dev_numbers(again.0);
+        return Err(format!(
+            "its device {major}:{minor} has no mountinfo line, and its resolved path {} is \
+             inode {} on device {again_major}:{again_minor}, not the directory (inode {} on \
+             {major}:{minor}): the path leaves this mount namespace (through /proc/<pid>/root) \
+             or changed while it was read, so no mount here is shown to hold it (ADR-067)",
+            resolved.display(),
+            again.1,
+            id.1
+        ));
+    }
+    let lines = all_mount_lines(mountinfo)?;
+    let mut deepest: Option<&Path> = None;
+    for line in &lines {
+        if resolved.starts_with(&line.point)
+            && deepest.is_none_or(|d| line.point.components().count() > d.components().count())
+        {
+            deepest = Some(&line.point);
+        }
+    }
+    let Some(point) = deepest else {
+        return Err(format!(
+            "its device {major}:{minor} has no mountinfo line, and no line has a mount point \
+             that holds {}",
+            resolved.display()
+        ));
+    };
+    let mut kind: Option<&[u8]> = None;
+    for line in lines.iter().filter(|l| l.point == point) {
+        match kind {
+            Some(seen) if seen != line.kind => {
+                return Err(format!(
+                    "its device {major}:{minor} has no mountinfo line, and the lines of {}, \
+                     the mount point that holds {}, name the types {} and {}",
+                    point.display(),
+                    resolved.display(),
+                    seen.escape_ascii(),
+                    line.kind.escape_ascii()
+                ));
+            }
+            _ => kind = Some(&line.kind),
+        }
+    }
+    Ok(kind.map(<[u8]>::to_vec).unwrap_or_default())
 }
 
 /// The one type of the lines of a device: `None` when there is no line,
