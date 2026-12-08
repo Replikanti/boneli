@@ -665,11 +665,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "711cd172",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T10:26:00+00:00",
+   "updated_at": "2026-12-08T16:33:25+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -2810,14 +2810,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T01:48:03+00:00",
-   "issue": 234,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "e53b43c9",
-   "note": null
-  },
-  {
    "at": "2026-12-08T03:07:56+00:00",
    "issue": 216,
    "from": "pr-review",
@@ -3208,6 +3200,14 @@
    "to": "plan-review",
    "by": "e15a24db",
    "note": null
+  },
+  {
+   "at": "2026-12-08T16:33:25+00:00",
+   "issue": 32,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "711cd172",
+   "note": null
   }
  ],
  "open": [
@@ -3239,7 +3239,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:32:41+00:00",
+ "updated_at": "2026-12-08T16:33:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
