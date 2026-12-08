@@ -17,6 +17,18 @@ pub const MODULE_PACKET_VAR: &str = "BONELI_SYS_PROBE_PACKET";
 /// Set to 1 by `seccomp_rows` when the host has the bridge module, so
 /// `SIOCGIFBR` asks for no module.
 pub const MODULE_BRIDGE_VAR: &str = "BONELI_SYS_PROBE_BRIDGE";
+/// Names a `hang` probe in its environment, so a test can look for it in
+/// `/proc/*/environ` after the run (#234).
+pub const HANG_TAG_VAR: &str = "BONELI_PROBE_HANG_TAG";
+/// How long the child of `hang-fork` and `leave-child` sleeps at most: a
+/// harness that fails to kill it leaks it for this long, not for good,
+/// and a run that waits for its pipes to close without a bound returns
+/// after it, so its test fails instead of hanging (#241 review).
+pub const CHILD_SLEEP_SECS: u32 = 20;
+/// What `flood` writes to stdout and to stderr each: four times a pipe's
+/// default 64 KiB, so a run that does not drain both pipes while it waits
+/// for the probe blocks it (#234).
+pub const FLOOD_BYTES: usize = 4 * 65_536;
 /// The value of a kernel row the probe did not try.
 pub const UNTRIED: &str = "untried";
 /// `SOCK_PACKET`, `include/linux/net.h`; libc 0.2.191 lacks it for Linux.
@@ -138,9 +150,94 @@ pub fn main(action: &str) -> ! {
         "tcp-serve" => tcp_serve(),
         "tcp-connect" => tcp_connect(),
         "anchor-runner" => crate::anchors::runner(),
+        "hang" => hang(),
+        "hang-fork" => hang_fork(),
+        "leave-child" => leave_child(),
+        "flood" => flood(),
         _ => fail(1, &format!("unknown action {action}")),
     }
     exit(0)
+}
+
+/// Neither writes nor exits: the silent hang a probe run must fail by
+/// assertion, not by the CI job's timeout (#234).
+fn hang() -> ! {
+    // A killed test binary must not leave the hang behind, as in `spin`.
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        fail(3, "prctl(PR_SET_PDEATHSIG)");
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Forks a child that sleeps for [`CHILD_SLEEP_SECS`] with this probe's
+/// pipes and environment, and returns its pid. `tied`: the child dies with
+/// this probe ([`fork_tied`]), as the forking seccomp and Landlock probes'
+/// children do; else it has no parent-death signal (fork clears it) and
+/// stands for a descendant that escaped the probe, which only the kill of
+/// the probe's process group reaches.
+fn sleeping_child(tied: bool) -> libc::pid_t {
+    let pid = if tied {
+        // SAFETY: the child calls only sleep and _exit, both
+        // async-signal-safe.
+        unsafe { fork_tied() }
+    } else {
+        // SAFETY: fork has no memory arguments; the child calls only sleep
+        // and _exit, both async-signal-safe.
+        unsafe { libc::fork() }
+    };
+    if pid < 0 {
+        fail(3, &format!("fork: errno {}", errno()));
+    }
+    if pid == 0 {
+        let mut left = CHILD_SLEEP_SECS;
+        while left > 0 {
+            // SAFETY: sleep takes a count of seconds and no pointer.
+            left = unsafe { libc::sleep(left) };
+        }
+        // SAFETY: _exit ends the forked child without running anything.
+        unsafe { libc::_exit(0) };
+    }
+    pid
+}
+
+/// [`hang`] in a forked child: the probe waits for a child that neither
+/// writes nor exits, so the hang outlives a kill of the probe alone
+/// (#241 review).
+fn hang_fork() -> ! {
+    let pid = sleeping_child(true);
+    let mut status = 0;
+    // SAFETY: status is valid storage; pid is this process's child.
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    fail(
+        3,
+        &format!("the hanging child ended: waitpid {rc}, status {status}"),
+    )
+}
+
+/// Exits at once and leaves a sleeping child that holds its pipes: a
+/// descendant that keeps them open after the probe ended (#241 QA).
+fn leave_child() {
+    sleeping_child(false);
+}
+
+/// Writes [`FLOOD_BYTES`] of `x` to stdout, then as many `y` to stderr.
+fn flood() {
+    let chunk = [b'x'; 4096];
+    let mut out = std::io::stdout();
+    for _ in 0..FLOOD_BYTES / chunk.len() {
+        out.write_all(&chunk)
+            .unwrap_or_else(|e| fail(3, &format!("write stdout: {e}")));
+    }
+    let _ = out.flush();
+    let chunk = [b'y'; 4096];
+    let mut err = std::io::stderr();
+    for _ in 0..FLOOD_BYTES / chunk.len() {
+        err.write_all(&chunk)
+            .unwrap_or_else(|e| fail(3, &format!("write stderr: {e}")));
+    }
 }
 
 fn ids() {
@@ -1097,13 +1194,48 @@ fn rc_errno(rc: libc::c_long) -> i32 {
     if rc < 0 { errno() } else { 0 }
 }
 
+/// `fork`, with the child tied to this probe: its first act takes SIGKILL
+/// as its parent-death signal, which the kernel sends when the thread that
+/// forked it ends, and it ends at once when this process already ended
+/// between the fork and the prctl (it was reparented, so `getppid` no
+/// longer names it). A host probe leads a process group of its own, out of
+/// reach of a signal to the test binary's group, and dies with the test's
+/// thread instead; a child that hangs dies with the probe in turn (#241
+/// review). Both calls are raw and async-signal-safe. Returns what `fork`
+/// returns: the child's pid in the parent, 0 in the child, -1 on failure.
+///
+/// # Safety
+///
+/// As `fork` in a process of more than one thread: the child may call
+/// only async-signal-safe functions until it execs or exits.
+pub(super) unsafe fn fork_tied() -> libc::pid_t {
+    // SAFETY: getpid has no preconditions.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: fork has no memory arguments; the caller keeps the child to
+    // async-signal-safe calls.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer.
+        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+        // SAFETY: getppid has no preconditions.
+        if rc != 0 || unsafe { libc::getppid() } != parent {
+            // SAFETY: _exit ends the forked child without running anything.
+            unsafe { libc::_exit(TIE_FAILED) };
+        }
+    }
+    pid
+}
+
+/// The exit code of a [`fork_tied`] child that could not be tied.
+const TIE_FAILED: i32 = 125;
+
 /// Forks a child that runs `call`, which must not allocate (the child is a
 /// copy of one thread, see `alloc_guard`), and exits with its result;
 /// returns that exit code, or 255 when the child did not exit normally.
 pub(super) fn in_fork(call: fn() -> i32) -> i32 {
-    // SAFETY: fork has no memory arguments; the child runs only `call`,
-    // which makes raw syscalls on prepared memory, and _exit.
-    let pid = unsafe { libc::fork() };
+    // SAFETY: the child runs only `call`, which makes raw syscalls on
+    // prepared memory, and _exit.
+    let pid = unsafe { fork_tied() };
     if pid < 0 {
         fail(3, &format!("fork: errno {}", errno()));
     }
@@ -2063,7 +2195,7 @@ fn landlock() {
     });
     case("exec_outside", 1, &|| {
         // SAFETY: the child only calls execve and _exit on prepared memory.
-        let pid = unsafe { libc::fork() };
+        let pid = unsafe { fork_tied() };
         if pid == 0 {
             let argv = [true_path.as_ptr(), std::ptr::null()];
             let envp = [std::ptr::null::<libc::c_char>()];

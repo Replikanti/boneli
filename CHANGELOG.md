@@ -2289,6 +2289,39 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Command::output`. The report line prints the wall time, own time and
   both run delays. Test-only: the supervisor and the probe are
   unchanged.
+- `boneli-sys` host tests (#234): a probe that neither writes nor exits
+  now fails its test by assertion instead of holding it until the CI
+  job's timeout. `support::run_in` read the probe's stdout to its end
+  before its 30 s bound began, and `support::run_probe_host` waited on
+  `Command::output()` with no bound at all. Both now drain stdout and
+  stderr on threads of their own while the test thread judges the probe's
+  whole run in its own time, as `support::wait_own` does (#178): 30 s
+  (`PROBE_HANG_BOUND`) of wall time less the run delay of the probe's
+  path, with the wall-clock ceiling of 2.5 times the bound (75 s). The
+  path's delay is the largest of: the time in which at least one task of
+  the sandbox's cgroup waited for a CPU (its `cpu.pressure`, which counts
+  exited tasks too; where the kernel keeps no pressure, and for a host
+  probe over its descendants, the tasks' sampled delays added up), the
+  delay of the run's seccomp supervisor and that of each pipe reader. The
+  probe's most delayed thread alone left `notify-threads`, whose work
+  waits on its supervisor, 10.9 to 29.0 s of own time against the 30 s
+  bound at 100 % quota with 48 spinners (5 runs); the path leaves it 0.4
+  to 9.2 s of own time at 12.9 to 37.7 s of wall time (9 runs), so at
+  that load the 75 s wall ceiling, about twice the slowest run, binds
+  before the own-time bound does. A host probe runs in a process group of
+  its own; one that fails the bound is killed with its whole group and
+  reaped, as a sandboxed one already was, so a hang in a forked child
+  leaves no process either, and a descendant that keeps a pipe open after
+  the probe ended fails the test 30 s later instead of hanging it. Out of
+  the test binary's group, a Ctrl-C or a group kill no longer reaches the
+  probe, so it takes SIGKILL as its parent-death signal, and so does every
+  child that a host probe forks and that may hang (`probe::fork_tied`):
+  a killed test binary leaves no probe tree behind. The probe actions
+  `hang`, `hang-fork`, `leave-child` and `flood` and seven tests pin it:
+  a silent probe fails both helpers by assertion and leaves no process, a
+  forked hang and an open pipe fail by assertion and leave no process and
+  no reader thread, a probe whose spawning thread ends dies with its
+  forked child, and 256 KiB on each stream arrive whole.
 - `boneli-sys` and `boneli-shim` tests (#199): three flaky tests.
   `init::tests::connect_unix_busy_is_none` no longer meets a dropped
   listener that still listens. Another test's child, between its fork and
