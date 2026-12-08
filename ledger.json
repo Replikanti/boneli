@@ -2592,16 +2592,16 @@
    "title": "boneli-sys: host test notify::notification_cost exceeds its 30 s probe bound under load",
    "epic": null,
    "order": 101,
-   "state": "pr-review",
-   "owner": "7b702468",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 240,
    "note": "",
-   "updated_at": "2026-12-08T04:08:56+00:00",
+   "updated_at": "2026-12-08T06:43:48+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2687,14 +2687,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-07T22:48:14+00:00",
-   "issue": 13,
-   "from": "pr-review",
-   "to": "done",
-   "by": "0cc9fde2",
-   "note": null
-  },
   {
    "at": "2026-12-07T22:48:18+00:00",
    "issue": 17,
@@ -3086,6 +3078,14 @@
    "to": "implementing",
    "by": "3416f4ef",
    "note": null
+  },
+  {
+   "at": "2026-12-08T06:43:48+00:00",
+   "issue": 231,
+   "from": "pr-review",
+   "to": "done",
+   "by": "7b702468",
+   "note": null
   }
  ],
  "open": [
@@ -3113,13 +3113,12 @@
   221,
   224,
   228,
-  231,
   232,
   233,
   234
  ],
  "xopen": [],
- "updated_at": "2026-12-08T06:08:26+00:00",
+ "updated_at": "2026-12-08T06:43:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3129,7 +3128,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796689060,
+  "at": 1796712231,
   "private": false
  },
  "schema": 2,
