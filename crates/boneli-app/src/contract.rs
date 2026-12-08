@@ -5043,6 +5043,7 @@ pub mod data {
 /// The `Replica` suite (#13, ADR-058).
 pub mod replica {
     use super::*;
+    use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
         CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
@@ -5057,6 +5058,7 @@ pub mod replica {
         "check-agrees-with-prepare",
         "egress-of-refused-is-config",
         "egress-is-declared-hosts",
+        "agent-config-declares-no-artifact",
         "runner-paths-are-declared",
         "run-data-is-per-run",
         "live-copies-are-bounded",
@@ -5103,6 +5105,11 @@ pub mod replica {
         /// The prepare allowlist of [`Replicas::config`], exactly as
         /// `egress` returns it; not empty.
         pub egress_hosts: Vec<String>,
+        /// An `Operator` configuration `check` accepts that declares an
+        /// operator artifact (ADR-070, D2), with the same egress as
+        /// [`Replicas::config`]. The same bytes with the origin `Agent`
+        /// must be refused.
+        pub with_artifact: ReplicaConfig,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
         /// whose command writes its report, and a later one whose command
@@ -5193,6 +5200,7 @@ pub mod replica {
         check_agrees_with_prepare(&make(), probe)?;
         egress_of_refused_is_config(&make())?;
         egress_is_declared_hosts(&make())?;
+        agent_config_declares_no_artifact(&make(), probe)?;
         runner_paths_are_declared(&make())?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
@@ -5353,6 +5361,72 @@ pub mod replica {
             format!(
                 "egress of the configuration gave {got:?}, expected its declared hosts {:?}",
                 r.egress_hosts
+            )
+        })
+    }
+
+    /// A configuration an agent wrote declares no artifact (ADR-070, D2):
+    /// the bytes of an operator's configuration that does, `check`
+    /// accepts, are refused as `Config` with a detail by `check`, `egress`
+    /// and `prepare` once their origin is `Agent`, and that `prepare`
+    /// creates no pod. An artifact is a pinned binary the install trusts
+    /// and runs; an adapter that judged an agent's configuration as the
+    /// operator's would fetch whatever binary the agent named and run it
+    /// in the install.
+    fn agent_config_declares_no_artifact<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "agent-config-declares-no-artifact";
+        ensure(
+            r.with_artifact.origin == ImageOrigin::Operator,
+            PORT,
+            clause,
+            || {
+                String::from(
+                    "fixture: the configuration with an artifact is not the operator's; the \
+                     clause needs one",
+                )
+            },
+        )?;
+        let accepted = r.adapter.check(&r.with_artifact);
+        ensure(accepted.is_ok(), PORT, clause, || {
+            format!(
+                "fixture: check of the operator's configuration with an artifact gave \
+                 {accepted:?}; the clause needs one check accepts"
+            )
+        })?;
+        let agent = ReplicaConfig {
+            bytes: r.with_artifact.bytes.clone(),
+            origin: ImageOrigin::Agent,
+        };
+        let checked = r.adapter.check(&agent);
+        ensure(refused_with_detail(&checked), PORT, clause, || {
+            format!(
+                "check of an agent's configuration with an artifact gave {checked:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let egress = r.adapter.egress(&agent);
+        ensure(refused_with_detail(&egress), PORT, clause, || {
+            format!(
+                "egress of an agent's configuration with an artifact gave {egress:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.prepare(&agent, &r.workspace, r.egress.clone());
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "prepare of an agent's configuration with an artifact gave {got:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare of an agent's configuration with an artifact created {} pods",
+                after.saturating_sub(before)
             )
         })
     }

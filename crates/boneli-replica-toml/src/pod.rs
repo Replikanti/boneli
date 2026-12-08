@@ -3,10 +3,15 @@
 //! `boneli-data-postgres` is built over `Sandbox`.
 //!
 //! - **prepare** loads the configuration (every refusal before any pod),
+//!   fetches the operator's artifacts of this platform on the runner
+//!   through the composition root's `Dial`, each pinned by its length and
+//!   SHA-256 (ADR-070, D3; any failure ends it before any pull or pod),
 //!   pulls every image with the configuration's origin (an image an
 //!   operator exemption let in is refused), creates a `Prepare` pod of the
-//!   first container with the egress broker, lists the `discover`
-//!   directories the workspace carries, runs the steps through the shim
+//!   first container with the egress broker, places each artifact into
+//!   its `/tmp` and reads it back to check it again (D4), lists the
+//!   `discover` directories the workspace carries, runs the steps through
+//!   the shim
 //!   (`<shim> --forward egress=<port> -- <program>`, with the proxy
 //!   variables pointing at the shim's port; ADR-050), finds the `discover`
 //!   directories the steps created, seals them with the explicit paths and
@@ -33,8 +38,10 @@
 //! escaped and cut in every detail.
 //!
 //! **What the first container must have**: `/bin/rm` and `/bin/cat` (the
-//! report path), and `/usr/bin/find` when the configuration discovers
-//! (ADR-058, D9). The database container must have the shell the data
+//! report path), `/usr/bin/find` when the configuration discovers
+//! (ADR-058, D9), and `/bin/sh`, `/bin/mkdir` and `/usr/bin/base64` when
+//! it declares artifacts (ADR-070, D4); a missing one fails the first
+//! placement exec, named in the detail. The database container must have the shell the data
 //! adapter is built with, and `psql` and `stat` on the data environment's
 //! `PATH`.
 
@@ -51,8 +58,13 @@ use boneli_app::{
     overlapping_paths,
 };
 use boneli_domain::RunId;
+use boneli_https::{Dial, Sha256};
 
-use crate::config::{Arch, Argv, Config, Data, Environment, LoadPolicy, Step, Suite, load};
+use crate::artifact::{self, ArtifactTimeouts, Fetch};
+use crate::config::{
+    Arch, Argv, Artifact, Config, Data, Environment, LoadPolicy, Source, Step, Suite, load,
+};
+use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
 use crate::readback;
 use crate::template::{Template, Values, escape_for_detail};
 use crate::verdict::{self, SuiteOutput};
@@ -108,6 +120,30 @@ pub const PSQL_SCRIPT: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -d \"$1\
 /// The free space of the file system that holds `$1`, the server's data
 /// directory: blocks free to an unprivileged user and the block size.
 pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
+
+/// How the runner fetches operator artifacts (ADR-070, D3): the
+/// composition root's `Dial` (`TlsDial`) and the time limits.
+pub struct ArtifactFetch {
+    /// The connections of every fetch.
+    pub dial: Box<dyn Dial>,
+    /// The time limits of a fetch and of a placement.
+    pub timeouts: ArtifactTimeouts,
+}
+
+impl fmt::Debug for ArtifactFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArtifactFetch")
+            .field("timeouts", &self.timeouts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An artifact fetched for this platform, waiting to be placed.
+struct Fetched {
+    /// Its place in `prepare.artifact`.
+    index: usize,
+    bytes: Vec<u8>,
+}
 
 /// What the composition root builds the data adapter of one pod from.
 #[derive(Clone, PartialEq, Eq)]
@@ -178,6 +214,9 @@ pub struct Parts<I: ?Sized, S: ?Sized, D> {
     pub user: u32,
     /// The loader's policy (ADR-058, D3).
     pub policy: LoadPolicy,
+    /// How operator artifacts are fetched; `None` refuses every
+    /// configuration that declares one (ADR-070, D3).
+    pub artifacts: Option<ArtifactFetch>,
 }
 
 /// Why [`Parts`] were refused.
@@ -273,6 +312,7 @@ pub struct ReplicaPods<I: ?Sized, S: ?Sized, D> {
     arch: Arch,
     user: u32,
     policy: LoadPolicy,
+    artifacts: Option<ArtifactFetch>,
     timer: Box<dyn Timer>,
     state: Mutex<State<D>>,
 }
@@ -408,6 +448,7 @@ where
             arch,
             user: parts.user,
             policy: parts.policy,
+            artifacts: parts.artifacts,
             timer: Box::new(RealTimer(Instant::now())),
             state: Mutex::new(State {
                 next: 1,
@@ -435,9 +476,17 @@ where
 
     /// The configuration under every rule of the format and this adapter's
     /// own: no seed database starts with the data prefix and `_`, so the
-    /// seed is never taken for a database the data adapter made.
+    /// seed is never taken for a database the data adapter made, and a
+    /// configuration with artifacts needs a runner that fetches them.
     fn load(&self, config: &ReplicaConfig) -> Result<Config, ReplicaError> {
         let loaded = load(config, &self.policy)?;
+        if !loaded.prepare.artifacts.is_empty() && self.artifacts.is_none() {
+            return Err(ReplicaError::Config {
+                detail: String::from(
+                    "prepare.artifact: this runner fetches no artifacts (ADR-070, D3)",
+                ),
+            });
+        }
         if let Some(data) = &loaded.data {
             let reserved = format!("{}_", self.data_prefix);
             if data.seed_database.starts_with(&reserved) {
@@ -617,17 +666,156 @@ where
         .map_err(|e| e.to_string())
     }
 
-    /// Runs the steps, discovers and seals; the pod is the caller's to
-    /// destroy.
+    /// Fetches every artifact that has a source on this platform, in file
+    /// order (ADR-070, D3). The loader bounded every pin and each
+    /// architecture's sum, so what this holds is bounded too.
+    fn fetch_all(&self, config: &Config) -> Result<Vec<Fetched>, String> {
+        let mut out = Vec::new();
+        for (index, artifact) in config.prepare.artifacts.iter().enumerate() {
+            let Some(source) = artifact.source_on(self.arch) else {
+                continue;
+            };
+            let at = self.artifact_at(index, artifact);
+            let Some(fetcher) = &self.artifacts else {
+                return Err(format!("{at}: this runner fetches no artifacts"));
+            };
+            let request = Fetch {
+                url: &source.url,
+                redirect_hosts: &artifact.redirect_hosts,
+                sha256: source.sha256,
+                bytes: source.bytes,
+                timeouts: fetcher.timeouts,
+            };
+            let bytes = artifact::fetch(fetcher.dial.as_ref(), &request)
+                .map_err(|e| format!("{at}: {e}"))?;
+            out.push(Fetched { index, bytes });
+        }
+        Ok(out)
+    }
+
+    /// `prepare.artifact[k] <name> (<arch>)`, the name of an artifact in a
+    /// detail.
+    fn artifact_at(&self, index: usize, artifact: &Artifact) -> String {
+        format!(
+            "prepare.artifact[{index}] {} ({})",
+            artifact.name,
+            self.arch.key()
+        )
+    }
+
+    /// Places one fetched artifact into the first container's `/tmp` and
+    /// checks it there again (ADR-070, D4): the start line, one append per
+    /// chunk, each with the time left of the placement deadline as its
+    /// wall limit, then `cat` of the destination, whose output must be the
+    /// pinned length with the pinned SHA-256 on the runner.
+    fn place(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        at: &str,
+        artifact: &Artifact,
+        source: &Source,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let first = &config.containers[0].name;
+        let destination = &artifact.destination;
+        let timeouts = self
+            .artifacts
+            .as_ref()
+            .map(|a| a.timeouts)
+            .unwrap_or_default();
+        let deadline = self
+            .timer
+            .now_ms()
+            .saturating_add(timeouts.placement_ms(source.bytes));
+        let left = |what: &str| -> Result<u64, String> {
+            let now = self.timer.now_ms();
+            if now >= deadline {
+                Err(format!(
+                    "{at}: the placement deadline of {} ms passed before {what}",
+                    timeouts.placement_ms(source.bytes)
+                ))
+            } else {
+                Ok(deadline - now)
+            }
+        };
+        let run = |script: &str, extra: Vec<String>, wall_ms: u64, what: &str| {
+            let mut args = vec![
+                String::from("-c"),
+                String::from(script),
+                String::from(NAME),
+                destination.clone(),
+            ];
+            args.extend(extra);
+            let limits = Limits {
+                wall_ms,
+                output_bytes: SMALL_OUTPUT_BYTES,
+            };
+            let out = self
+                .exec(id, first, placement::SHELL, args, Vec::new(), limits)
+                .map_err(|e| format!("{at}: {what}: {e}"))?;
+            if out.status == ExitStatus::Code(0) {
+                Ok(())
+            } else {
+                Err(format!("{at}: {what}: {}", ended(&out)))
+            }
+        };
+        run(PLACE_START, Vec::new(), left("the start")?, "the start")?;
+        for (k, chunk) in placement::chunks(bytes).enumerate() {
+            let what = format!("chunk {k}");
+            let wall_ms = left(&what)?;
+            run(PLACE_APPEND, vec![placement::encode(chunk)], wall_ms, &what)?;
+        }
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: source.bytes,
+        };
+        let args = vec![String::from("--"), destination.clone()];
+        let out = self
+            .exec(id, first, CAT, args, Vec::new(), limits)
+            .map_err(|e| format!("{at}: reading {destination} back: {e}"))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(format!("{at}: reading {destination} back: {}", ended(&out)));
+        }
+        let len = u64::try_from(out.stdout.len()).unwrap_or(u64::MAX);
+        if len != source.bytes {
+            return Err(format!(
+                "{at}: {destination} holds {len} bytes in the pod, not the pinned {}",
+                source.bytes
+            ));
+        }
+        if Sha256::digest(&out.stdout) != source.sha256 {
+            return Err(format!(
+                "{at}: {destination} in the pod is not the pinned SHA-256"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Places the fetched artifacts, runs the steps, discovers and seals;
+    /// the pod is the caller's to destroy.
     fn prepare_in(
         &self,
         id: &SandboxId,
         config: &Config,
         broker: bool,
+        fetched: Vec<Fetched>,
     ) -> Result<LayerRef, ReplicaError> {
         let prepare = |detail: String| ReplicaError::Prepare {
             detail: cap_detail(detail),
         };
+        // Before anything else runs in the pod: the destination is in a
+        // fresh `/tmp`, so nothing can be at it yet (ADR-070, D4). Each
+        // artifact's bytes are dropped once it is placed.
+        for Fetched { index, bytes } in fetched {
+            let artifact = &config.prepare.artifacts[index];
+            let at = self.artifact_at(index, artifact);
+            let Some(source) = artifact.source_on(self.arch) else {
+                return Err(prepare(format!("{at}: no source on this platform")));
+            };
+            self.place(id, config, &at, artifact, source, &bytes)
+                .map_err(prepare)?;
+        }
         // What the workspace carries before the steps stays workspace
         // content: only directories the steps created are sealed (ADR-058,
         // D9).
@@ -1229,6 +1417,11 @@ where
             }
             _ => {}
         }
+        let fetched = self
+            .fetch_all(&loaded)
+            .map_err(|detail| ReplicaError::Prepare {
+                detail: cap_detail(detail),
+            })?;
         let containers = self
             .pull_all(&loaded)
             .map_err(|detail| ReplicaError::Prepare {
@@ -1250,7 +1443,7 @@ where
             .map_err(|e| ReplicaError::Prepare {
                 detail: cap_detail(format!("creating the Prepare pod: {e}")),
             })?;
-        let layer = match self.prepare_in(&id, &loaded, broker) {
+        let layer = match self.prepare_in(&id, &loaded, broker, fetched) {
             Ok(layer) => layer,
             Err(e) => return Err(self.abandon(&id, e)),
         };

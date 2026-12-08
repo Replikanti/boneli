@@ -86,8 +86,13 @@ A configuration whose origin is `Agent` (#14) is refused with `Config`
 as soon as `[prepare]` holds the `artifact` key, before its entries are
 read, in `check`, `egress` and `prepare`; nothing is fetched and no pod
 is created. The `Replica` contract gets the clause
-`agent-config-declares-no-artifact`, with a mutant that serves an
-`Agent` configuration as the operator's.
+`agent-config-declares-no-artifact`: for the bytes of an operator's
+configuration with an artifact that `check` accepts, origin `Agent` is
+`Config` with a detail in `check`, `egress` and `prepare`, and that
+`prepare` creates no pod. Its mutant serves an `Agent` configuration as
+the operator's and fails this clause and no other (ADR-004, D10); the
+contract counts 116 clauses and 144 mutant cases over all ports.
+`MemoryReplica` models the rule with a flag on its script.
 
 There is no `LoadPolicy` allowance for agents, as there is for egress
 entries: an artifact is a pinned binary the install trusts and runs, and
@@ -154,7 +159,12 @@ No new external crate: `boneli-https` (the `Dial`, `Timed`, `Sha256`) and
 `ReplicaPods::prepare` fetches every artifact of the platform, in file
 order, after the broker checks and before `pull_all`; any failure is
 `Prepare` naming `prepare.artifact[k] <name> (<arch>)`, with no pull and
-no pod. Right after the Prepare pod is created, and before the first
+no pod. A runner built without a fetcher (`Parts::artifacts` is `None`)
+refuses a configuration that declares artifacts with `Config` in
+`check`, `egress` and `prepare`. The loader has bounded every pin and
+each architecture's sum before this (D1, D5): the fetch itself takes any
+pin, so those bounds are what keeps the runner's memory within D5's.
+Right after the Prepare pod is created, and before the first
 discovery and step 0, each artifact is written into the first
 container's `/tmp` with ADR-048's transport: base64 chunks of
 `CHUNK_BYTES` as exec arguments of two fixed shell lines that take only
@@ -164,8 +174,13 @@ positional arguments,
   (with noclobber an existing file fails);
 - append: `printf '%s' "$2" | /usr/bin/base64 -d >> "$1"`,
 
-then read back with `cat` and hashed again on the runner; a different
-length or hash is `Prepare` and the pod is abandoned. The configuration's
+then read back with `cat -- <destination>` (output limit: the pinned
+length, so a longer file fails the exec) and hashed again on the runner;
+a different length or hash is `Prepare` and the pod is abandoned, with no
+step run and nothing sealed. The placement has its own deadline from
+the start line on (D5); each line's wall limit is the time left of it,
+and a deadline that has passed stops the placement before the next
+line. The configuration's
 own offline step turns the file into what the install needs, and the
 result is sealed with the dependency tree (ADR-058 D9). The first
 container must have `/bin/sh`, `/bin/mkdir` and `/usr/bin/base64` when
@@ -192,12 +207,20 @@ but costs more; see Alternatives.
 | Deadline, arm64 asset | 90 + 11.90 = 101.90 s | derived | 3 × 30 s + 12,479,848 / 1,048,576 s, against 1.8 to 4.2 s measured: 24 to 57 × the measured fetch. |
 | `io` | 30 s | chosen | One read or write without progress. Equal to one hop's `connection`, so a single stalled read never outlasts what a hop may spend; 7 × the slowest whole measured fetch. |
 | Attempts per request | 2 | ADR-066 D3 | One repeat when the request was never written; at most 6 dials per artifact. |
-| `CHUNK_BYTES` | 98,301 | derived | `MAX_ARG_STRLEN` is 131,072 bytes with its NUL; `4·⌈k/3⌉ ≤ 131,071` gives `k ≤ 98,301` (ADR-048, D3). Either measured asset is 127 chunks (98,301 × 126 = 12,385,926 < 12,395,685). At ADR-056 D7's 3.5 to 6.6 ms per append that is 0.44 to 0.84 s. |
+| `CHUNK_BYTES` | 98,301 | derived | `MAX_ARG_STRLEN` is 131,072 bytes with its NUL; `4·⌈k/3⌉ ≤ 131,071` gives `k ≤ 98,301` (ADR-048, D3). Either measured asset is 127 chunks (98,301 × 126 = 12,385,926 < 12,395,685). At ADR-056 D7's 3.5 to 6.6 ms per append that is 0.44 to 0.84 s; at the 9.8 to 31.9 ms measured in part 2 (below), 1.2 to 4.1 s. |
 | Peak tasks of an append | 4 | derived | Anchor, `sh`, the `printf` subshell and `base64`; equal to the loader's minimum for a one-container pod (containers + 3), so artifacts need no larger `processes` limit. |
-| Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 0.84 s of appends. Each append gets what is left, at least 1 ms. |
+| Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 4.1 s of appends. Each line gets what is left, at least 1 ms; with none left the placement stops. Lower fails a loaded runner's placement that would finish; higher only delays the failure of a hung exec, which each line's wall limit bounds anyway. |
 
-Part 2 adds the measured placement time of the real-pod test, and part 3
-the fetch and placement times of the Documenso runs on both legs.
+Measured in part 2, `replica::artifact_placement` (dev host, x86_64,
+`node:22`, a Prepare pod of 4 processes, 2026-12-08): 200,000 bytes in
+3 chunks took 24.1 ms for the start line, 9.8, 31.9 and 9.8 ms for the
+appends of full and partial chunks and 9.8 ms for the read-back, 85.6 ms
+in all. Full-chunk appends in a real pod are slower than ADR-056 D7's
+3.5 to 6.6 ms: at 9.8 to 31.9 ms per append, either measured asset's
+127 chunks take 1.2 to 4.1 s (inferred), still 10 to 34 times inside its
+41.9 s placement deadline. The `oci-acceptance` legs print the same
+lines on both architectures. Part 3 adds the fetch and placement times
+of the Documenso runs on both legs.
 
 ### D6. Signatures: a known limit
 
@@ -239,7 +262,7 @@ Part 3 enters the measured times here.
 - If GitHub moves its asset host, every fetch fails closed and names the
   host until the operator edits `redirect_hosts`.
 - A distroless first container cannot take artifacts (D4).
-- `fetch` ships in part 1 with no caller until part 2.
+- `fetch` shipped in part 1 with no caller; part 2 made `ReplicaPods::prepare` its caller.
 
 ## Alternatives considered
 

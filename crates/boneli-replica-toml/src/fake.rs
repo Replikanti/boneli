@@ -26,9 +26,13 @@
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
-//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`]). `find`
-//!   prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod
-//!   and [`Knobs::discovery`] after.
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], and the
+//!   placement's [`PLACE_START`] and [`PLACE_APPEND`] on the pod's `/tmp`
+//!   files, with their faults in [`Knobs`]). `find` prints
+//!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
+//!   [`Knobs::discovery`] after.
+//!
+//! With [`Knobs::exec_ms`] every exec moves the fake clock.
 //!
 //! The image store keeps the root filesystems it handed out until a test
 //! makes it forget them, and the sandbox, given the store, refuses to
@@ -46,6 +50,7 @@ use boneli_app::{
 use boneli_domain::RunId;
 
 use crate::junit::write_vitest_shape;
+use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{CAT, FIND, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
@@ -106,6 +111,8 @@ struct FakePod {
     health_tries: u64,
     /// A `/fake/step` ran in the pod.
     stepped: bool,
+    /// Placement appends run in the pod, failed or not.
+    appends: usize,
 }
 
 /// What the fake sandbox does, set by a test.
@@ -136,6 +143,21 @@ pub(crate) struct Knobs {
     pub(crate) rm_fails: bool,
     /// `CREATE DATABASE` exits 1.
     pub(crate) create_database_fails: bool,
+    /// The placement's start line exits 1.
+    pub(crate) place_start_fails: bool,
+    /// The placement append of this number (0 for the first in a pod)
+    /// exits 1 and writes nothing.
+    pub(crate) append_fails_at: Option<usize>,
+    /// The placement append of this number exits 0 and writes nothing:
+    /// a lost chunk.
+    pub(crate) append_lost_at: Option<usize>,
+    /// The byte at this offset of a placed file is flipped as it is
+    /// written.
+    pub(crate) place_corrupt_at: Option<usize>,
+    /// The first placement append writes one byte more.
+    pub(crate) place_extra_byte: bool,
+    /// What every exec costs on the fake clock, in milliseconds.
+    pub(crate) exec_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -378,6 +400,41 @@ impl FakeSandbox {
                     } else {
                         result(3, Vec::new(), "unknown SQL")
                     }
+                } else if script == PLACE_START {
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    if knobs.place_start_fails || pod.files.contains_key(&path) {
+                        result(1, Vec::new(), "sh: cannot create: File exists")
+                    } else {
+                        pod.files.insert(path, Vec::new());
+                        result(0, Vec::new(), "")
+                    }
+                } else if script == PLACE_APPEND {
+                    let n = pod.appends;
+                    pod.appends += 1;
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    let Some(mut chunk) = args.get(4).and_then(|b| decode(b)) else {
+                        return Ok(result(1, Vec::new(), "base64: invalid input"));
+                    };
+                    let Some(file) = pod.files.get_mut(&path) else {
+                        return Ok(result(1, Vec::new(), "sh: cannot open: No such file"));
+                    };
+                    if knobs.append_fails_at == Some(n) {
+                        return Ok(result(1, Vec::new(), "base64: write error"));
+                    }
+                    if knobs.append_lost_at == Some(n) {
+                        return Ok(result(0, Vec::new(), ""));
+                    }
+                    if let Some(at) = knobs.place_corrupt_at
+                        && let Some(k) = at.checked_sub(file.len())
+                        && let Some(byte) = chunk.get_mut(k)
+                    {
+                        *byte ^= 0x01;
+                    }
+                    if knobs.place_extra_byte && n == 0 {
+                        chunk.push(b'!');
+                    }
+                    file.extend_from_slice(&chunk);
+                    result(0, Vec::new(), "")
                 } else if script == STAT_SCRIPT {
                     let at = args.get(3).map(String::as_str);
                     let stat = knobs
@@ -460,6 +517,7 @@ impl Sandbox for FakeSandbox {
                 files: BTreeMap::new(),
                 health_tries: 0,
                 stepped: false,
+                appends: 0,
             },
         );
         Ok(SandboxId::new(id))
@@ -477,6 +535,9 @@ impl Sandbox for FakeSandbox {
             command: command.clone(),
             limits: *limits,
         });
+        if let Some(clock) = &self.clock {
+            clock.sleep_ms(inner.knobs.exec_ms);
+        }
         if let Some(pod) = inner.pods.get(id.as_str())
             && !pod
                 .spec

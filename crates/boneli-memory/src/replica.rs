@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
-    Broker, CaseOutcome, ExitStatus, Phase, PreparedId, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun, TestCase,
-    TestReport, WorkspaceBytes,
+    Broker, CaseOutcome, ExitStatus, ImageOrigin, Phase, PreparedId, Refusals, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun,
+    TestCase, TestReport, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -32,6 +32,9 @@ pub struct ReplicaScript {
     /// What `runner_paths` gives for a layer prepared from it (ADR-065,
     /// D2).
     pub runner_paths: Vec<RelativePath>,
+    /// It declares operator artifacts, so it is refused as a
+    /// configuration an agent wrote (ADR-070, D2).
+    pub artifacts: bool,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -101,13 +104,25 @@ impl MemoryReplica {
         lock(&self.state).pods_created
     }
 
+    /// The configuration's script, for `check`, `egress` and `prepare`:
+    /// unknown bytes are refused, and so are a script with artifacts whose
+    /// configuration an agent wrote (ADR-070, D2).
     fn script(&self, config: &ReplicaConfig) -> Result<usize, ReplicaError> {
-        self.configs
+        let index = self
+            .configs
             .iter()
             .position(|(bytes, _)| *bytes == config.bytes)
             .ok_or_else(|| ReplicaError::Config {
                 detail: format!("unknown configuration of {} bytes", config.bytes.len()),
-            })
+            })?;
+        if self.configs[index].1.artifacts && config.origin == ImageOrigin::Agent {
+            return Err(ReplicaError::Config {
+                detail: String::from(
+                    "a configuration an agent wrote declares no artifact; only the operator does",
+                ),
+            });
+        }
+        Ok(index)
     }
 
     fn pod_script(&self, state: &State, pod: &ReplicaPodId) -> Result<usize, ReplicaError> {
