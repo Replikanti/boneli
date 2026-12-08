@@ -329,12 +329,21 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   root off a file system that other heavy writers share.
 - **Bounds.** Waits for a setup, a kill and a freeze are hang bounds (D8):
   past one a pod fails and keeps no worker thread longer. A `destroy`
-  during a seal stops the seal's copy at its next name or 64 KiB chunk
-  and waits at most for the read or the sort of one directory's names:
-  measured on the development host in a release build, about 1.1 s for
-  917,569 names of 255 bytes that share a 248-byte prefix and about
-  2.6 s for the sort of 2,000,000 of them, the name cap, whose read is
-  shorter (ADR-057 D4); the seal then
+  during a seal stops the seal's copy at its next name or 64 KiB chunk,
+  or before the extent count of a file over 256 KiB, and waits at most
+  for the read or the sort of one directory's names: measured on the
+  development host in a release build, about 1.1 s for 917,569 names of
+  255 bytes that share a 248-byte prefix and about 2.6 s for the sort of
+  2,000,000 of them, the name cap, whose read is shorter (ADR-057 D4);
+  or for the write-back of one file over 256 KiB whose count had begun
+  (ADR-064 D1): the part of it still dirty, at most what the kernel lets
+  the runner keep dirty (`vm.dirty_ratio` of the memory it may dirty, or
+  of its cgroup's limit under cgroup write-back), over the device's write
+  rate. On the development host (NVMe under dm-crypt, a cgroup limit of
+  12 GiB) after files of 2 and 6 GiB were written the host held 44 and
+  132 MB dirty or in write-back, and the count waited 0.04 and 0.08 s; a runner allowed gigabytes of dirty
+  data on a volume that writes 125 MB/s would wait tens of seconds
+  (derived, not measured). The seal then
   fails and leaves no layer. A `destroy` during an export still waits for
   the export's walk.
 - **The runner's process.** It is the parent of every anchor and every

@@ -95,10 +95,8 @@ itself included:
   32 KiB or more. Compressed extents FIEMAP counts one by one.
 - `EXTENT_CHARGE` = **512 bytes** for each extent of a file past its
   first, for a file whose blocks take more than 4,096 bytes
-  (`ONE_EXTENT_BYTES`). The seal counts them with `FS_IOC_FIEMAP` and
-  `FIEMAP_FLAG_SYNC` once the file is closed, so the file is written back
-  first and its delayed allocation is counted as the extents it became.
-  A btrfs with no unallocated space left places a file in the free holes
+  (`ONE_EXTENT_BYTES`). How many extents a file is charged is the next
+  item. A btrfs with no unallocated space left places a file in the free holes
   of its block groups and halves an extent it cannot place until one
   fits (`btrfs_reserve_extent`), down to one block. A long-lived btrfs
   reaches that state in normal use, with no attacker: D5's `btrfs-frag` fixture
@@ -110,11 +108,81 @@ itself included:
   over 512 extents), so 448 beyond the 64-byte checksum the share pays; on
   `btrfs-frag` 248 to 268 with the checksum, less because its items went
   into leaves the deletes had half emptied (reasoned, not measured). An extent of one block is charged 512 +
-  128 = 640 against at most 512, 1.25 times. A file of one block has at
-  most one extent on 4 KiB blocks, whose items the fixed charge covers
-  (the table's 4,097-byte sample is one extent of two blocks), so it is
-  not asked: the question waits for the file's write-back (D5 measured
-  what that costs).
+  128 = 640 against at most 512, 1.25 times.
+- The extents charged. An extent maps at least one block, so a file
+  whose blocks take `b` bytes has at most ⌈b / 4,096⌉ extents on 4 KiB
+  blocks (`most_extents`), and a file of one block at most one, whose
+  items the fixed charge covers (the table's 4,097-byte sample is one
+  extent of two blocks). A file whose blocks take at most
+  `FIEMAP_ABOVE_BYTES` = **262,144 bytes** (256 KiB) is charged that
+  most, (⌈b / 4,096⌉ − 1) × 512, without asking the file system: at most
+  an eighth of its blocks less 512, 32,256 bytes at 256 KiB, and never
+  less than FIEMAP would count. `b` is read before the file is written
+  back; on btrfs it is the uncompressed size also for a compressed file,
+  and every extent, a compressed one too, maps at least one 4 KiB block
+  of the file. The test `most_extents_covers_fiemap` writes files block
+  by block between the blocks of a sibling, each block synced, so the
+  file system places each block apart where it can: on the development
+  host's btrfs they reached the bound exactly (17 of 17 extents at
+  65,537 bytes, 49 of 49 at 200,000, 64 of 64 at 262,143), and no file
+  passed it. Blocks under 4 KiB (an ext4 or xfs made so) allow more
+  extents than that, but those file systems keep their extent blocks in
+  `st_blocks` (above); btrfs, whose extent items the charge is for, has
+  blocks of at least 4 KiB. A larger file is counted with `FS_IOC_FIEMAP` and
+  `FIEMAP_FLAG_SYNC` once it is closed, so the file is written back
+  first and its delayed allocation is counted as the extents it became;
+  the seal looks at its stop flag right before (ADR-057 D4).
+
+Why the threshold. The count waits for the file's write-back, and the
+seal asks one file after another with the pod frozen. Review run 3 of
+#237 measured that wait at 8.0 to 11.9 ms a file on the development host
+(btrfs `compress=zstd:1` over dm-crypt on NVMe, 10,000 and 2,000 files of
+12 KiB) against 0.7 to 0.9 ms without the question. The same script
+took 11.2 to 14.6 ms a file here against 1.7 to 2.8 ms without (2,000
+files each, random and base64 text), and one of six seals by the old
+rule showed it too (Consequences, Time). Cal.diy's layer, as the acceptance
+prints it by the bytes of each file's blocks (run 48108528867, x86_64;
+arm64 differs by at most 2 files a class):
+
+| Blocks of a file | Files | Bytes of blocks |
+| --- | --- | --- |
+| up to 4 KiB | 215,032 | 879,394,816 |
+| 4 KiB to 16 KiB | 37,735 | 384,417,792 |
+| 16 KiB to 64 KiB | 11,296 | 364,732,416 |
+| 64 KiB to 256 KiB | 3,383 | 444,932,096 |
+| 256 KiB to 1 MiB | 1,144 | 588,587,008 |
+| above 1 MiB | 304 | 1,372,364,800 |
+
+So 53,862 files have more than one block. Charged unasked, a class
+costs its blocks ÷ 8 less 512 a file more than FIEMAP counts on a
+device with room (the runners' FIEMAP counted 0 extents past the first
+for all of them): 28,731,904, 39,808,000 and 53,884,416 bytes for the
+three classes up to 256 KiB, 122,424,320 in all, which is what the
+acceptance printed as the unasked charge; 72,987,648 for the next and
+171,389,952 for the last (derived from the class sums).
+The choices, for Cal.diy:
+
+| Threshold | Files asked, each a write-back wait | Unasked over-count |
+| --- | --- | --- |
+| 4 KiB (the charge before this) | 53,862 | 0 |
+| 64 KiB | 4,831 | 68,539,904 |
+| **256 KiB** | **1,448** | **122,424,320** |
+| 1 MiB | 304 | 195,411,968 |
+| none (never ask) | 0 | 366,801,920 |
+
+At about 10 ms a wait, 53,862 files are about 9 min of a frozen pod on
+the development host's disk and 1,448 about 15 s (derived); 256 KiB
+keeps the over-count under 1 % of the budget (122,424,320 is 0.95 % of
+12 GiB) where 1 MiB would take 1.5 % to save about 11 s more. Never
+asking would charge every file an eighth of its blocks beyond what it
+takes: a single file at Cal.diy's byte cap, 6,701,450,944 bytes, would
+be charged 837,681,152 bytes for extents it does not have. A file above
+256 KiB carries at least 256 KiB of data that the seal's closing
+`syncfs` (ADR-046 D6) would write anyway, so its wait is mostly that
+write, moved earlier; below, the wait is mostly the latency of one
+write-back, which the over-count spares (both reasoned from the 12 KiB
+files' 11 to 15 ms against 0.04 and 0.08 s for files of 2 and 6 GiB,
+Consequences, Destroy).
 
 The layer directory, which `seal` creates before the copy starts, is
 charged its 4,096 first, before any node is copied.
@@ -206,7 +274,9 @@ The estimates above are for a device with room for a file's extents.
 Where every free range is one 4 KiB block, each file of more than one
 block is also charged 512 per block past its first, at most an eighth
 of the counted bytes: 409,778,042 more for Cal.diy and 474,181,797 for
-Twenty (derived). Twenty's xfs `parent=1` estimate then becomes
+Twenty (derived). A file of up to 256 KiB is charged that worst case on
+every device (D1), so part of it is always in: 122,424,320 for Cal.diy,
+measured. Twenty's xfs `parent=1` estimate then becomes
 8,734,244,686, and 12 GiB is 1.48 times that; Cal.diy's btrfs one
 6,272,000,464, 2.05 times. Both stack two worst cases, each node at its
 largest share and every file split block by block (on xfs, which keeps
@@ -252,8 +322,8 @@ separate error at `new`.
   overflow.
 - So at every check a seal holds at most the budget plus what the one
   node that crossed it took: its blocks and, for a file, the items of
-  its extents, which are counted and charged right after its blocks and
-  before the next node. Those items are at most 448 bytes raw for each
+  its extents, which are charged (above 256 KiB counted first) right
+  after its blocks and before the next node. Those items are at most 448 bytes raw for each
   4 KiB block of the file on the fixtures (D1), about 11 % of its
   blocks, and its data is at most the room left (above).
 
@@ -370,6 +440,20 @@ s for the 2,000 files of 4,095 bytes, which are not and hold half the
 data (run 48014923295; one run per leg on shared runners, so these
 bound the cost rather than measure it).
 
+Run 48108528854 charges a file of up to 256 KiB the most extents its
+blocks can form (D1). Of the samples only the 4,097-byte files change:
+each is charged 512 more for its second block on every fixture, also
+where it is one extent, so the cell rose on ext4 to 1.568 / 1.568, on
+xfs `parent=1` to 1.382, on xfs `parent=0` to 1.485 / 1.485, on btrfs
+to 1.152 / 1.147, on `btrfs-sha256` to 1.136 / 1.140 and on
+`btrfs-force` to 1.787 / 1.775; on `btrfs-frag`, where FIEMAP counted
+the two extents before, the charge is the same (1.160 / 1.165, the used
+bytes differ between runs). The 64 MiB files are still asked, and
+`btrfs-frag`'s are covered at 1.089 / 1.086 (`big`) and 1.086 / 1.086
+(`random`); the tightest cell of the run is 1.014, `btrfs-force`'s
+`random` on arm64. The 2,000 files of 4,097 bytes now seal in 271 and
+187 ms on ext4 against 234 and 153 ms for those of 4,095 bytes.
+
 Then AC 2 of #208: the 1-byte-file sample (2,001 nodes, 552,000 counted
 bytes, under every cap of ADR-057 D1) is sealed by an adapter whose
 budget is half its charge on that file system: refused, nothing left in
@@ -398,7 +482,8 @@ the layer directory, and `layer-1` unknown to a later `create`.
   file that the kernel writes back in parts during its copy is split at
   what one write-back takes, reasoned, not run); a file system without
   FIEMAP (tmpfs, whose `st_blocks` shows the pages it takes; ZFS, not
-  measured), whose files are charged no extents; and space a file system
+  measured), whose files above 256 KiB are charged no extents (those up
+  to it get the most their blocks can form, as everywhere); and space a file system
   reserves ahead or frees later in the background. The charge reads what
   the file system reports per node, so a layout the kernel chooses is
   seen as far as `st_blocks` and FIEMAP show it; what they do not show
@@ -414,7 +499,13 @@ the layer directory, and `layer-1` unknown to a later `create`.
   the extent charge (run 48014923294) it is 5,513,047,552 and
   5,469,674,880, 4,480 and 37,376 bytes more: a few dozen extents past a
   file's first on the runners' ext4, whose directories also differ by a
-  block between runs (D5).
+  block between runs (D5). With the most extents for files of up to
+  256 KiB (D1; run 48108528867) it is 5,635,473,920 and 5,592,099,712,
+  43.7 % and 43.4 % of the default budget: 122,424,320 and 122,452,480
+  bytes of the extents those files could form and did not (the runners'
+  FIEMAP counted none past a first among them), and the 10,752 and 9,728
+  bytes of the larger files' extents. Documenso's layer (ADR-068), on the
+  same rule: 3,103,243,520 and 3,051,832,704, 24.1 % and 23.7 %.
 - **Time.** One `lstat` per node more, about 1.3 million at the cap.
   `seal_beyond_the_export_cap` (200,001 files) took 4,763 ms on x86_64
   and 6,501 ms on arm64 here against 3,818 and 5,654 ms on main's run
@@ -424,10 +515,40 @@ the layer directory, and `layer-1` unknown to a later `create`.
   count adds a write-back and its wait to every file of more than one
   block: Cal.diy's seal took 40.3 s (x86_64) and 33.5 s (arm64) with it
   (run 48014923294) against 23.6 s and 18.3 s without it (run
-  48012238597), 1.7 and 1.8 times, on different runner instances too. The
-  copy's data must reach the disk before the layer is used anyway (ADR-046
-  D6's `syncfs` at the end of a seal); the count makes the seal wait for
-  it file by file instead of once.
+  48012238597), 1.7 and 1.8 times, on different runner instances too.
+  With the count only above 256 KiB (D1) it took 24.6 s and 23.3 s (run
+  48108528867). The runners' disks hide most of the wait; the
+  development host does not (Linux 7.3, btrfs `compress=zstd:1` over
+  dm-crypt on NVMe, other sessions writing to it). There a tree of
+  Cal.diy's file-size distribution at a quarter of its size (67,224
+  files, 966,983,724 bytes, the classes of D1's table; a full-size one
+  did not fit the memory the host's build slice had left for its tmpfs)
+  was sealed from a tmpfs, as a pod's workspace is, into the btrfs by
+  `copy_tree` and the closing `syncfs` of a release build, the old rule
+  and the new one in turn: the old one took 11.3, 13.7, 16.6, 18.9,
+  24.5 and 196.1 s, the new one 8.2, 8.4, 9.0, 9.9, 11.1, 11.9 and 20.7 s.
+  The 196.1 s is about 14 ms for each of the quarter's 13,466 files of
+  more than one block, the per-file wait review run 3 measured. At full
+  size the old rule's runs come to 45 s to 13 min of a frozen pod and
+  the new one's to 33 to 83 s (derived, four times the quarter).
+  The wait per file follows what else the disk is doing, so the old
+  rule's seal time did, and the new one's spread is the copy's own. The
+  copy's data must reach the disk before the layer is used anyway
+  (ADR-046 D6's `syncfs` at the end of a seal); the count of a file
+  above 256 KiB moves that file's share of it earlier.
+- **Destroy.** A `destroy` during a seal still stops it at the next
+  look (ADR-057 D4), and the seal looks at the flag before each count
+  as well. One wait has no look inside it: the write-back of a file over
+  256 KiB whose count had begun, which takes what of that file is still
+  dirty over the device's write rate. That is at most what the kernel
+  lets the runner keep dirty (`vm.dirty_ratio`, 20 by default, of the
+  memory it may dirty, or of its cgroup's limit under cgroup write-back).
+  On the development host (NVMe under dm-crypt, in a cgroup limited to
+  12 GiB) files of 2 and 6 GiB left the host with 44 and 132 MB dirty or
+  in write-back, and the count waited 0.04 and 0.08 s. A runner allowed
+  gigabytes of dirty data on a volume that writes 125 MB/s would wait
+  tens of seconds (derived, not measured). Files up to 256 KiB, 97 % of
+  Cal.diy's files of more than one block, are not asked and add no wait.
 - **Security.** The meter is new code on the runner's side of the
   boundary. It uses `lstat` (no follow) inside the private 0700 layer
   directory, as `materialize`'s path-based writes do (ADR-010 D3), and
@@ -437,8 +558,9 @@ the layer directory, and `layer-1` unknown to a later `create`.
   in `boneli-sys`, and sees only block and extent counts: every name
   still goes through the walk of ADR-042 D5.
 - Tests (in every `cargo test`): `default_layer_disk_budget` pins
-  12,884,901,888, 4,096, 32, 512 and 4,096; `disk_charge_arithmetic` the
-  worked values and the extent charge; `disk_meter_refuses_on_overflow`
+  12,884,901,888, 4,096, 32, 512, 4,096 and 262,144;
+  `disk_charge_arithmetic` the worked values, the extent charge and
+  `most_extents`; `disk_meter_refuses_on_overflow`
   sums near 2^64, an extent count included;
   `disk_budget_inclusive` a charge equal to the budget and one byte less;
   `disk_budget_below_one_node` budgets 0 and 4,095 (refused at the layer
@@ -448,8 +570,13 @@ the layer directory, and `layer-1` unknown to a later `create`.
   budget; `byte_cap_and_disk_room_precedence` the three orders of limit
   and room; `disk_charge_counts_every_node_once` the charge against a
   recomputation by `lstat` and FIEMAP of every node;
-  `disk_charge_counts_extents_past_one_block` that exactly the files of
-  more than one block are asked for their extents;
+  `disk_charge_counts_extents_past_one_block` that exactly the files
+  whose blocks take more than 256 KiB are asked for their extents (a file
+  of exactly 256 KiB is not) and that the charge is never below one by
+  FIEMAP for every file; `most_extents_covers_fiemap` the bound against
+  FIEMAP on files placed apart block by block (D1);
+  `extent_count_looks_at_the_stop_flag` that a set flag stops the seal
+  before the count of a file over 256 KiB, with no FIEMAP asked;
   `disk_budget_holds_across_paths` one budget over two paths; and
   `boneli-sys`'s `extent_count_writes_back_and_counts` the FIEMAP count
   (none for an empty file, one for 8 KiB just written, no longer delayed
@@ -463,7 +590,10 @@ the layer directory, and `layer-1` unknown to a later `create`.
   one block asked, the first extent charged, FIEMAP without
   `FIEMAP_FLAG_SYNC`) are caught by the unit tests on the dev host's
   btrfs; a fifth, no extent charge at all, is what run 48012244543 ran,
-  and D5's `btrfs-frag` cells caught it. Host tests:
+  and D5's `btrfs-frag` cells caught it. Four for the threshold rule are
+  caught by the unit tests: no look at the stop flag before the count,
+  `<` for `<=` at 256 KiB, `most_extents` rounded down, and files up to
+  256 KiB charged no extents. Host tests:
   `seal_over_disk_budget_leaves_no_layer` on the host's own file system,
   and D5's test on the fixtures.
 
