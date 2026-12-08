@@ -627,10 +627,259 @@ fn other_errors_are_not_early_input() {
         Error::InvalidInput(EARLY_INPUT),
         Error::HeadTooLarge,
         Error::BodyTooLarge,
+        Error::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+        Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset, before the request was written",
+        )),
     ] {
         assert!(!err.is_early_input(), "{err:?}");
+        assert!(!err.is_reset_before_request(), "{err:?}");
+        assert!(!err.may_repeat_on_new_connection(), "{err:?}");
     }
     assert!(Error::Malformed(EARLY_INPUT).is_early_input());
+    assert!(Error::Malformed(EARLY_INPUT).may_repeat_on_new_connection());
+    assert!(!Error::Malformed(EARLY_INPUT).is_reset_before_request());
+}
+
+/// Where a [`Faulty`] stream fails, and with which kind.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The idle check before a request.
+    Idle(io::ErrorKind),
+    /// The write of the request.
+    Write(io::ErrorKind),
+    /// The read of the response.
+    Read(io::ErrorKind),
+}
+
+/// `Replies` that fail at the armed [`Fault`], once it is armed.
+struct Faulty {
+    replies: Replies,
+    fault: Rc<Cell<Option<Fault>>>,
+}
+
+impl Faulty {
+    fn error(kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, format!("injected {kind:?}"))
+    }
+}
+
+impl Read for Faulty {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(Fault::Read(kind)) = self.fault.get() {
+            return Err(Faulty::error(kind));
+        }
+        self.replies.read(buf)
+    }
+}
+
+impl Write for Faulty {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(Fault::Write(kind)) = self.fault.get() {
+            return Err(Faulty::error(kind));
+        }
+        self.replies.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.replies.flush()
+    }
+}
+
+impl IdleCheck for Faulty {
+    fn is_idle(&mut self) -> io::Result<Option<bool>> {
+        if let Some(Fault::Idle(kind)) = self.fault.get() {
+            return Err(Faulty::error(kind));
+        }
+        self.replies.is_idle()
+    }
+}
+
+/// A connection over `Faulty`, the handle that arms its fault and
+/// everything written to it.
+type FaultyParts = (
+    Connection<Faulty>,
+    Rc<Cell<Option<Fault>>>,
+    Rc<RefCell<Vec<u8>>>,
+);
+
+/// A [`FaultyParts`] whose peer answers request N with `responses[N]`.
+fn faulty(responses: &[&[u8]]) -> FaultyParts {
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let fault = Rc::new(Cell::new(None));
+    let stream = Faulty {
+        replies: Replies {
+            queue: responses.iter().map(|r| r.to_vec()).collect(),
+            current: pieces(b"", 1),
+            output: Rc::clone(&output),
+        },
+        fault: Rc::clone(&fault),
+    };
+    (
+        Connection::new(stream, "example.test", wide()).expect("connection"),
+        fault,
+        output,
+    )
+}
+
+/// What the text of an I/O error of the idle check ends with.
+const BEFORE: &str = ", before the request was written";
+
+/// A Unix pair whose client end the peer resets: the client end writes a
+/// byte that nobody reads, then the peer closes, so the client's next
+/// read gives `ECONNRESET` and not the end of the stream.
+fn reset(conn: &Connection<UnixStream>, server: UnixStream) {
+    let mut client = conn.get_ref().try_clone().expect("clone");
+    client.write_all(b"x").expect("unread byte");
+    drop(server);
+}
+
+/// Asserts that `err` is the marked reset of the idle check (#224).
+fn assert_reset_before_request(err: &Error, what: &str) {
+    let Error::Io(inner) = err else {
+        panic!("{what}: {err:?}");
+    };
+    assert_eq!(inner.kind(), io::ErrorKind::ConnectionReset, "{what}");
+    assert!(err.is_reset_before_request(), "{what}: {err:?}");
+    assert!(err.may_repeat_on_new_connection(), "{what}: {err:?}");
+    assert!(!err.is_early_input(), "{what}: {err:?}");
+    assert!(err.to_string().starts_with("I/O error: "), "{what}: {err}");
+    assert!(err.to_string().ends_with(BEFORE), "{what}: {err}");
+}
+
+/// A reset that the idle check meets is returned before anything is
+/// written (#224), on a new and on a used connection, over an injected
+/// fault and over a real socket the kernel resets: `Error::Io` with its
+/// kind, the text of the OS error followed by the note that the request
+/// was not written, and both predicates that let a caller repeat it.
+#[test]
+fn reset_before_request_is_identifiable() {
+    // Before the first request.
+    let (mut conn, fault, written) = faulty(&[EMPTY_OK]);
+    fault.set(Some(Fault::Idle(io::ErrorKind::ConnectionReset)));
+    let err = fetch(&mut conn, &get("/")).expect_err("reset before the first request");
+    assert_reset_before_request(&err, "injected, new");
+    assert_eq!(
+        err.to_string(),
+        format!("I/O error: injected ConnectionReset{BEFORE}")
+    );
+    assert!(written.borrow().is_empty(), "the request was written");
+    assert!(!conn.is_reusable());
+
+    // Before the second request on a used connection.
+    let (mut conn, fault, written) = faulty(&[EMPTY_OK, EMPTY_OK]);
+    assert_eq!(fetch(&mut conn, &get("/")).expect("first").0, 200);
+    let sent = written.borrow().len();
+    assert!(sent > 0);
+    fault.set(Some(Fault::Idle(io::ErrorKind::ConnectionReset)));
+    let err = fetch(&mut conn, &get("/")).expect_err("reset while idle");
+    assert_reset_before_request(&err, "injected, used");
+    assert_eq!(
+        written.borrow().len(),
+        sent,
+        "the second request was written"
+    );
+    assert!(!conn.is_reusable());
+
+    // A real reset by the kernel, on a new connection.
+    let (mut conn, server) = unix_pair();
+    reset(&conn, server);
+    let err = fetch(&mut conn, &get("/")).expect_err("a kernel reset");
+    assert_reset_before_request(&err, "kernel, new");
+    let os = io::Error::from_raw_os_error(104).to_string();
+    assert_eq!(err.to_string(), format!("I/O error: {os}{BEFORE}"));
+    assert!(!conn.is_reusable());
+
+    // And on a used one.
+    let (mut conn, server) = unix_pair();
+    first_exchange(&mut conn, &server);
+    reset(&conn, server);
+    let err = fetch(&mut conn, &get("/")).expect_err("a kernel reset while idle");
+    assert_reset_before_request(&err, "kernel, used");
+    assert!(err.to_string().contains(&os), "{err}");
+}
+
+/// A TLS failure reaches the idle check as `InvalidData` (rustls refuses a
+/// record): it gets the same note in its text, since it too came before
+/// the write, but neither predicate, so no caller repeats it.
+#[test]
+fn idle_tls_failure_is_marked_not_repeatable() {
+    for kind in [
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::Other,
+    ] {
+        let (mut conn, fault, written) = faulty(&[EMPTY_OK]);
+        fault.set(Some(Fault::Idle(kind)));
+        let err = fetch(&mut conn, &get("/")).expect_err("idle check fails");
+        let Error::Io(inner) = &err else {
+            panic!("{kind:?}: {err:?}");
+        };
+        assert_eq!(inner.kind(), kind);
+        assert_eq!(
+            err.to_string(),
+            format!("I/O error: injected {kind:?}{BEFORE}")
+        );
+        assert!(!err.is_reset_before_request(), "{kind:?}");
+        assert!(!err.may_repeat_on_new_connection(), "{kind:?}");
+        assert!(!err.is_early_input(), "{kind:?}");
+        assert!(written.borrow().is_empty(), "{kind:?}");
+    }
+}
+
+/// A reset while the request is written, or while the response is read,
+/// may come after the peer saw the request: it is a plain `Error::Io`,
+/// with neither the note nor a predicate.
+#[test]
+fn reset_after_write_is_not_marked() {
+    for fault_at in [
+        Fault::Write(io::ErrorKind::ConnectionReset),
+        Fault::Read(io::ErrorKind::ConnectionReset),
+    ] {
+        let (mut conn, fault, written) = faulty(&[EMPTY_OK]);
+        fault.set(Some(fault_at));
+        let err = fetch(&mut conn, &get("/")).expect_err("reset");
+        let Error::Io(inner) = &err else {
+            panic!("{fault_at:?}: {err:?}");
+        };
+        assert_eq!(inner.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(err.to_string(), "I/O error: injected ConnectionReset");
+        assert!(!err.is_reset_before_request(), "{fault_at:?}");
+        assert!(!err.may_repeat_on_new_connection(), "{fault_at:?}");
+        if matches!(fault_at, Fault::Read(_)) {
+            assert!(!written.borrow().is_empty(), "the request was written");
+        }
+    }
+}
+
+/// The marked reset crosses `io::Read` and `io::Write` as callers' errors
+/// do (`Error` to `io::Error` and back) and stays marked, with the same
+/// text. An `io::Error` of the same kind built anywhere else, whatever its
+/// text, never becomes one.
+#[test]
+fn reset_marker_survives_io_round_trip() {
+    let (mut conn, fault, _) = faulty(&[EMPTY_OK]);
+    fault.set(Some(Fault::Idle(io::ErrorKind::ConnectionReset)));
+    let err = fetch(&mut conn, &get("/")).expect_err("reset");
+    let text = err.to_string();
+    let back = Error::from(io::Error::from(err));
+    assert_reset_before_request(&back, "round trip");
+    assert_eq!(back.to_string(), text);
+    let twice = Error::from(io::Error::from(Error::from(io::Error::from(back))));
+    assert_reset_before_request(&twice, "two round trips");
+
+    for io_err in [
+        io::Error::from(io::ErrorKind::ConnectionReset),
+        io::Error::from_raw_os_error(104),
+        io::Error::new(io::ErrorKind::ConnectionReset, format!("reset{BEFORE}")),
+    ] {
+        let err = Error::from(io_err);
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(!err.is_reset_before_request(), "{err:?}");
+        assert!(!err.may_repeat_on_new_connection(), "{err:?}");
+    }
 }
 
 #[test]

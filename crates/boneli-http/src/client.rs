@@ -110,8 +110,12 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
     /// report input (`IdleCheck::is_idle`), and on a connection used before
     /// it must report that it is idle; otherwise nothing is written, the
     /// connection is no longer reusable, and the caller opens a new one.
-    /// Input or the end of the stream there is the one error that
-    /// [`Error::is_early_input`] names: the peer never saw the request.
+    /// Input or the end of the stream there is the error that
+    /// [`Error::is_early_input`] names: the peer never saw the request. An
+    /// I/O error of that check is returned as `Error::Io` with its kind and
+    /// a note in its text that the request was not written; when it is a
+    /// reset, [`Error::is_reset_before_request`] names it. A caller asks
+    /// [`Error::may_repeat_on_new_connection`] for either (ADR-063).
     pub fn request(
         &mut self,
         head: &RequestHead,
@@ -181,7 +185,7 @@ impl<S: Read + Write + IdleCheck> Connection<S> {
             }
             Err(e) => {
                 self.close = true;
-                return Err(e.into());
+                return Err(Error::before_request(e));
             }
         }
 

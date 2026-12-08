@@ -1874,6 +1874,74 @@ enum Act {
     LateByte(Duration),
     /// The dial fails.
     Fail(fn() -> std::io::Error),
+    /// A connection the kernel resets: the client end wrote a byte that
+    /// the peer never read, then the peer closed, so the client's next
+    /// read gives `ECONNRESET` (#224).
+    Reset,
+    /// The fake's own connection, whose idle check fails with this kind:
+    /// `InvalidData` stands in for a record rustls refuses there.
+    IdleError(std::io::ErrorKind),
+    /// The fake's own connection, whose request reaches the fake and
+    /// whose read of the response fails with `ConnectionReset` once the
+    /// fake has answered.
+    ResetAfterWrite,
+}
+
+/// How a [`Wrapped`] stream fails.
+#[derive(Clone, Copy, Debug)]
+enum Wrap {
+    /// Its idle check fails with this kind.
+    Idle(std::io::ErrorKind),
+    /// Its reads wait for the fake's answer, then fail with
+    /// `ConnectionReset`.
+    ResetReads,
+}
+
+/// One of the fake's streams that fails as its [`Wrap`] says.
+struct Wrapped {
+    inner: Box<dyn boneli_oci::Stream>,
+    wrap: Wrap,
+}
+
+impl std::io::Read for Wrapped {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Wrap::ResetReads = self.wrap {
+            // The fake records the request before it answers, so once an
+            // answer byte (or the end) is here, the request is in its log.
+            let _ = self.inner.read(buf)?;
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for Wrapped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl boneli_http::Transport for Wrapped {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+}
+
+impl boneli_http::IdleCheck for Wrapped {
+    fn is_idle(&mut self) -> std::io::Result<Option<bool>> {
+        if let Wrap::Idle(kind) = self.wrap {
+            return Err(std::io::Error::new(kind, "the idle check failed"));
+        }
+        self.inner.is_idle()
+    }
 }
 
 /// What a [`Scripted`] dial does for its host and the number of dials that
@@ -1958,6 +2026,21 @@ impl boneli_oci::Dial for Scripted {
                 self.early(false)
             }
             Act::Fail(error) => Err(error()),
+            Act::Reset => {
+                use std::io::Write;
+                let (mut client, server) = std::os::unix::net::UnixStream::pair()?;
+                client.write_all(b"x")?;
+                drop(server);
+                Ok(Box::new(client))
+            }
+            Act::IdleError(kind) => Ok(Box::new(Wrapped {
+                inner: boneli_oci::Dial::dial(&self.fake, host, port, deadline)?,
+                wrap: Wrap::Idle(kind),
+            })),
+            Act::ResetAfterWrite => Ok(Box::new(Wrapped {
+                inner: boneli_oci::Dial::dial(&self.fake, host, port, deadline)?,
+                wrap: Wrap::ResetReads,
+            })),
         }
     }
 }
@@ -2079,36 +2162,43 @@ fn early_input_twice_fails_after_two_dials() {
 }
 
 /// A second attempt that fails in another way, here a refused dial, is
-/// returned with its own cause and with the note that it was the second:
-/// without the note nothing would show that the first connection was
-/// refused. Two dials to that host, nothing in the blob directory.
+/// returned with its own cause and with the note that it was the second
+/// and why the first was refused (input, or a reset, #224): without the
+/// note nothing would show that the first connection was refused. Two
+/// dials to that host, nothing in the blob directory.
 #[test]
 fn a_failed_second_attempt_names_the_first() {
     fn refused() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")
     }
-    for host in [API, AUTH, CDN] {
-        let tmp = TempDir::new("early-then-refused");
-        let (fake, d) = blob_hub(LAYER, |_| None);
-        let dial = Scripted::new(&fake, move |h, before| match (h == host, before) {
-            (true, 0) => Act::Byte,
-            (true, _) => Act::Fail(refused),
-            (false, _) => Act::Pass,
-        });
-        let dest = blobs(&tmp, &d);
-        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
-        assert!(
-            detail.contains(&format!("{host}:443: connection refused")),
-            "{host}: {detail}"
-        );
-        assert!(detail.ends_with(SECOND), "{host}: {detail}");
-        assert!(!detail.contains(EARLY), "{host}: {detail}");
-        assert_eq!(dial.dials_to(host), 2, "{host}: {:?}", dial.dials());
-        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
-        assert!(
-            fake.seen().iter().all(|s| s.host != host),
-            "{host}: a refused connection carried a request"
-        );
+    // The first connection showed input, or (#224) was reset before the
+    // request: the note names which.
+    for (first, note) in [(Act::Byte, SECOND), (Act::Reset, SECOND_AFTER_RESET)] {
+        for host in [API, AUTH, CDN] {
+            let what = format!("{first:?} on {host}");
+            let tmp = TempDir::new("early-then-refused");
+            let (fake, d) = blob_hub(LAYER, |_| None);
+            let dial = Scripted::new(&fake, move |h, before| match (h == host, before) {
+                (true, 0) => first,
+                (true, _) => Act::Fail(refused),
+                (false, _) => Act::Pass,
+            });
+            let dest = blobs(&tmp, &d);
+            let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), &what);
+            assert!(
+                detail.contains(&format!("{host}:443: connection refused")),
+                "{what}: {detail}"
+            );
+            assert!(detail.ends_with(note), "{what}: {detail}");
+            assert!(!detail.contains(EARLY), "{what}: {detail}");
+            assert!(!detail.contains(BEFORE), "{what}: {detail}");
+            assert_eq!(dial.dials_to(host), 2, "{what}: {:?}", dial.dials());
+            assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+            assert!(
+                fake.seen().iter().all(|s| s.host != host),
+                "{what}: a refused connection carried a request"
+            );
+        }
     }
 }
 
@@ -2380,6 +2470,148 @@ fn early_input_on_every_request_doubles_the_dials() {
             assert_eq!(dial.dials().len(), 26);
             let detail = assert_failed(got, "11 redirects");
             assert!(detail.contains("more than 10 redirects"), "{detail}");
+        }
+    }
+}
+
+// --- A reset before the request (#224) -------------------------------------
+
+/// What the error of a second attempt ends with after a first connection
+/// that was reset before the request.
+const SECOND_AFTER_RESET: &str =
+    "(second attempt; the first connection was reset before the request)";
+/// What the text of an I/O error of the idle check ends with.
+const BEFORE: &str = ", before the request was written";
+
+/// A reset before the request on the first connection to the API, the
+/// token or the blob host is the early input's case (ADR-063): that
+/// request is made once more on a new connection, the blob is fetched and
+/// checked against its digest, one more dial, the fake's log is the
+/// control's, and both dials of the request got the same deadline. Fails
+/// on a client that repeats only early input, with the reset's error.
+#[test]
+fn reset_before_the_request_is_retried_once() {
+    let (control_dials, control_log) = control();
+    for host in [API, AUTH, CDN] {
+        let tmp = TempDir::new("reset-once");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, before| {
+            if h == host && before == 0 {
+                Act::Reset
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        get_blob_via(&dial, &d, &dest, &timeouts()).unwrap_or_else(|e| panic!("{host}: {e:?}"));
+        assert_eq!(std::fs::read(&dest).expect("blob"), LAYER, "{host}");
+        assert_eq!(Digest::of(LAYER), d.digest, "{host}");
+        assert_eq!(entries(dest.parent().expect("dir")), [d.digest.hex()]);
+        assert_eq!(dial.dials().len(), control_dials.len() + 1, "{host}");
+        assert_eq!(
+            dial.dials_to(host),
+            control_dials.iter().filter(|h| *h == host).count() + 1,
+            "{host}"
+        );
+        assert_eq!(log(&fake), control_log, "{host}");
+        let deadlines = dial.deadlines_to(host);
+        assert_eq!(deadlines[0], deadlines[1], "{host}");
+    }
+}
+
+/// Only a reset before the request is repeated: a TLS failure that the
+/// idle check meets (`InvalidData`, the same mark in its text) and a reset
+/// after the request was written keep one dial, have no second-attempt
+/// note, and fail the fetch. The reset after the write reached the fake
+/// once.
+#[test]
+fn only_a_reset_before_the_request_is_retried() {
+    for host in [API, AUTH, CDN] {
+        // The idle check fails as a TLS record refused there would.
+        let tmp = TempDir::new("reset-tls");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, _| {
+            if h == host {
+                Act::IdleError(std::io::ErrorKind::InvalidData)
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
+        assert!(
+            detail.contains(&format!(
+                "{host}:443: I/O error: the idle check failed{BEFORE}"
+            )),
+            "{host}: {detail}"
+        );
+        assert!(!detail.contains(SECOND), "{host}: {detail}");
+        assert!(!detail.contains(SECOND_AFTER_RESET), "{host}: {detail}");
+        assert_eq!(dial.dials_to(host), 1, "{host}: {:?}", dial.dials());
+        assert!(fake.seen().iter().all(|s| s.host != host), "{host}");
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
+
+        // A reset after the request was written.
+        let tmp = TempDir::new("reset-after-write");
+        let (fake, d) = blob_hub(LAYER, |_| None);
+        let dial = Scripted::new(&fake, move |h, _| {
+            if h == host {
+                Act::ResetAfterWrite
+            } else {
+                Act::Pass
+            }
+        });
+        let dest = blobs(&tmp, &d);
+        let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), host);
+        assert!(
+            detail.contains(&format!("{host}:443: I/O error")),
+            "{host}: {detail}"
+        );
+        assert!(!detail.contains("before the request"), "{host}: {detail}");
+        assert!(!detail.contains(SECOND), "{host}: {detail}");
+        assert!(!detail.contains(SECOND_AFTER_RESET), "{host}: {detail}");
+        assert_eq!(dial.dials_to(host), 1, "{host}: {:?}", dial.dials());
+        assert_eq!(
+            fake.seen().iter().filter(|s| s.host == host).count(),
+            1,
+            "{host}: the request reached the fake once"
+        );
+        assert!(entries(dest.parent().expect("dir")).is_empty(), "{host}");
+    }
+}
+
+/// Both causes share the one repeat: a reset then early input, or early
+/// input then a reset, is two dials to that host and no third, and the
+/// note names the first cause.
+#[test]
+fn reset_then_early_input_fails_after_two_dials() {
+    for host in [API, AUTH, CDN] {
+        for (first, second, note) in [
+            (Act::Reset, Act::Byte, SECOND_AFTER_RESET),
+            (Act::Byte, Act::Reset, SECOND),
+        ] {
+            let what = format!("{first:?} then {second:?} on {host}");
+            let tmp = TempDir::new("reset-twice");
+            let (fake, d) = blob_hub(LAYER, |_| None);
+            let dial = Scripted::new(&fake, move |h, before| match (h == host, before) {
+                (true, 0) => first,
+                (true, _) => second,
+                (false, _) => Act::Pass,
+            });
+            let dest = blobs(&tmp, &d);
+            let detail = assert_failed(get_blob_via(&dial, &d, &dest, &timeouts()), &what);
+            assert!(detail.contains(&format!("{host}:443")), "{what}: {detail}");
+            match second {
+                Act::Byte => assert!(detail.contains(EARLY), "{what}: {detail}"),
+                _ => assert!(
+                    detail.contains(&format!("{BEFORE} {note}")),
+                    "{what}: {detail}"
+                ),
+            }
+            assert!(detail.ends_with(note), "{what}: {detail}");
+            assert_eq!(dial.dials_to(host), 2, "{what}: {:?}", dial.dials());
+            assert!(entries(dest.parent().expect("dir")).is_empty(), "{what}");
+            assert!(fake.seen().iter().all(|s| s.host != host), "{what}");
         }
     }
 }

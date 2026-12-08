@@ -2213,6 +2213,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error, so the refused first connection stays visible in a log.
   `boneli-http` names the error with `EARLY_INPUT` and
   `Error::is_early_input`.
+- `boneli-oci` (part 1 of #224, ADR-063, proposed; amends ADR-061): a
+  registry request whose new connection is reset before the request is
+  written is made once more on another new connection, under ADR-061's
+  rule and its one repeat, instead of failing the pull with "Connection
+  reset by peer". `boneli-http` now marks every I/O error of the idle
+  check that `Connection::request` runs before it writes: such an error
+  keeps its kind and ends its text with ", before the request was
+  written", so a log tells it from an error of the write or of the
+  response. Only a marked `ConnectionReset` is repeatable; a TLS failure
+  there (`InvalidData`) and a reset after the write are not.
+  `Error::is_reset_before_request` names the reset, and
+  `Error::may_repeat_on_new_connection` is the one check of what a client
+  may repeat (early input or that reset). The second-attempt note names
+  the first cause. Marked errors no longer carry `raw_os_error()`; the OS
+  text stays in the message and the OS error is their `source()`.
 - `boneli-toml` tests (#217): `many_keys_not_quadratic` and
   `many_tables_not_quadratic` no longer fail on a loaded host. They count
   the key comparisons of the tables a parse is still building instead of
