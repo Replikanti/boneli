@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "dcfe580b",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T10:25:52+00:00",
+   "updated_at": "2026-12-08T16:06:55+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -245,10 +245,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -2716,16 +2716,16 @@
    "title": "boneli-sys: two src/ unit tests fail under --include-ignored on a loaded host",
    "epic": null,
    "order": 106,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "317e893e",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T16:06:47+00:00",
+   "note": "",
+   "updated_at": "2026-12-08T16:06:55+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2761,22 +2761,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T00:45:21+00:00",
-   "issue": 224,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "74a5725d",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T00:47:34+00:00",
-   "issue": 208,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "bb4cba42",
-   "note": null
-  },
   {
    "at": "2026-12-08T00:53:35+00:00",
    "issue": 17,
@@ -3160,6 +3144,22 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-08T16:06:55+00:00",
+   "issue": 14,
+   "from": "ready",
+   "to": "claimed",
+   "by": "dcfe580b",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-08T16:06:55+00:00",
+   "issue": 249,
+   "from": "ready",
+   "to": "claimed",
+   "by": "317e893e",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3191,7 +3191,7 @@
   249
  ],
  "xopen": [],
- "updated_at": "2026-12-08T16:06:47+00:00",
+ "updated_at": "2026-12-08T16:06:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
