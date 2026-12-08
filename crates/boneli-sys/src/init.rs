@@ -457,14 +457,23 @@ pub fn set_not_dumpable() -> Result<()> {
 /// returns, and a read never joins the bytes of two writers (ADR-062, M3).
 /// A write made before the call carries none (`unix_maybe_add_creds`).
 ///
-/// Sets `SO_OOBINLINE` too, first: an out-of-band byte (`MSG_OOB`) is
-/// then an ordinary byte of the stream, which [`receive`] returns with its
-/// writer's credential and [`queued`] stops counting once it is read.
-/// Without it the byte is counted by [`queued`] but never returned by a
-/// plain read, and no read names its writer (ADR-062, D1).
+/// Calls [`inline_out_of_band`] first, so an out-of-band byte also comes
+/// back with its writer's credential (ADR-062, D1).
 pub fn pass_credentials(fd: BorrowedFd<'_>) -> Result<()> {
-    set_flag(fd, libc::SO_OOBINLINE, "setsockopt(SO_OOBINLINE)")?;
+    inline_out_of_band(fd)?;
     set_flag(fd, libc::SO_PASSCRED, "setsockopt(SO_PASSCRED)")
+}
+
+/// Sets `SO_OOBINLINE` on the Unix socket `fd`: an out-of-band byte
+/// (`MSG_OOB`) is then an ordinary byte of the stream, which [`receive`]
+/// returns and [`queued`] stops counting once it is read. Without it the
+/// byte is counted by [`queued`] but never returned by a plain read, also
+/// at the end of the stream, so a drain that waits for every counted byte
+/// waits forever. Alone it is for the stderr end, which has no writer rule
+/// and so no credentials; [`pass_credentials`] sets it with them for the
+/// stdout end (ADR-062, D1 and D2).
+pub fn inline_out_of_band(fd: BorrowedFd<'_>) -> Result<()> {
+    set_flag(fd, libc::SO_OOBINLINE, "setsockopt(SO_OOBINLINE)")
 }
 
 /// Turns the `SOL_SOCKET` option `option` on for `fd`.
@@ -501,11 +510,12 @@ pub struct Received {
 
 /// One `recvmsg(MSG_DONTWAIT)` on the Unix stream socket `fd`: `None`
 /// when nothing is there. With [`pass_credentials`] on `fd`, the bytes of
-/// one read come from one writer, and `sender` names it; out-of-band
-/// bytes are read in line, like any other. Descriptors sent along with the
-/// bytes are never kept: the room for ancillary data holds one
-/// credential, so with `SO_PASSCRED` the kernel drops them, and any it
-/// installs without are closed here. An empty `buf` is refused (`EINVAL`):
+/// one read come from one writer, and `sender` names it. With
+/// [`inline_out_of_band`] on `fd`, which [`pass_credentials`] sets too,
+/// out-of-band bytes are read in line, like any other. Descriptors sent
+/// along with the bytes are never kept: the room for ancillary data holds
+/// one credential, so with `SO_PASSCRED` the kernel drops them, and any
+/// it installs without are closed here. An empty `buf` is refused (`EINVAL`):
 /// its read would look like the end of the stream.
 ///
 /// The call does not wait for data, but it can wait on a passed
@@ -1502,6 +1512,38 @@ mod tests {
                 (b"program-result\n".to_vec(), Some(own)),
             ]
         );
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
+    }
+
+    /// The stderr end gets [`inline_out_of_band`] alone (ADR-062, D2): an
+    /// out-of-band byte sent on it comes back from [`receive`], without a
+    /// credential, and nothing stays counted. Without the option the byte
+    /// stays counted by `queued` and no read returns it, so the drain at
+    /// the program's end would wait until the wall limit.
+    #[test]
+    fn inline_out_of_band_returns_the_byte_without_credentials() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        inline_out_of_band(reader.as_fd()).expect("inline_out_of_band");
+        // SAFETY: the byte is valid for the call's duration, of the length
+        // passed.
+        let sent =
+            unsafe { libc::send(writer.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(
+            sent,
+            1,
+            "send(MSG_OOB): {}",
+            std::io::Error::last_os_error()
+        );
+        (&writer).write_all(b"program-error\n").expect("write");
+        assert_eq!(queued(reader.as_fd()).expect("queued"), 15);
+        drop(writer);
+        let reads = receive_all(reader.as_fd());
+        assert!(
+            reads.iter().all(|(_, sender)| sender.is_none()),
+            "reads: {reads:?}"
+        );
+        let bytes: Vec<u8> = reads.iter().flat_map(|(b, _)| b.iter().copied()).collect();
+        assert_eq!(bytes, b"Xprogram-error\n", "reads: {reads:?}");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
     }
 

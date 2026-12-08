@@ -1724,8 +1724,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `set_not_dumpable` (`prctl(PR_SET_DUMPABLE, 0)`) makes the caller's
   descriptors, `environ` and `maps` unreachable through `/proc` for
   processes of its uid without capabilities (measured in a sandbox).
-  `pass_credentials` (`SO_PASSCRED`, plus `SO_OOBINLINE` so that an
-  out-of-band byte is read and named like any other) and `receive` (one
+  `inline_out_of_band` (`SO_OOBINLINE`: an out-of-band byte is read
+  and counted like any other, for the stderr end) and
+  `pass_credentials` (`SO_OOBINLINE` plus `SO_PASSCRED`, for the stdout
+  end) and `receive` (one
   non-blocking `recvmsg` that returns the writer's pid with each read)
   name the writer of every read on a Unix stream socket; descriptors sent
   along are closed or dropped, never kept. `queued` (`FIONREAD`) counts

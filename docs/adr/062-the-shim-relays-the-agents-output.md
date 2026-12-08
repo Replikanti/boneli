@@ -151,9 +151,12 @@ filled in by part 3.
 The shim gets an opt-in flag, `--relay-output` (part 2). With it, the
 shim gives its program one end of a Unix stream socketpair as fd 1 and
 another as fd 2, and relays both into its own fds 1 and 2, the runner's
-pipes, which do not change. It sets `SO_PASSCRED` and `SO_OOBINLINE` on
-its end of the stdout pair before the program starts. The agent's exec
-sets the flag (part 3).
+pipes, which do not change. Before the program starts, it sets
+`SO_PASSCRED` and `SO_OOBINLINE` on its end of the stdout pair and
+`SO_OOBINLINE` alone on its end of the stderr pair. The drain at the
+program's end waits for every byte `queued` counts on both, so both need
+out-of-band bytes in line; only stdout has a writer rule (D2), so only
+stdout gets credentials. The agent's exec sets the flag (part 3).
 
 A descendant then gets ENXIO for the program's fds 1 and 2 (M2, second
 row) and EACCES for the shim's (D3). It can neither drain the result
@@ -187,16 +190,21 @@ The primitives in `boneli_sys::init` (part 1):
   `Error::OutputSpent` without a fork, because its output is gone.
 - `set_not_dumpable()`: `prctl(PR_SET_DUMPABLE, 0)` (D3). The census
   allows it: `prctl` is `NeedsCap` only for the capability forms.
-- `pass_credentials(fd)`: `setsockopt(SOL_SOCKET, SO_OOBINLINE, 1)`, then
-  `setsockopt(SOL_SOCKET, SO_PASSCRED, 1)`. Without `SO_OOBINLINE`, a
-  byte a descendant sends with `MSG_OOB` is counted by `FIONREAD` but
-  never returned by a plain read, also after the end of the stream, and
-  no read names its writer. Part 2's drain at the program's end waits
-  for every counted byte, so one such byte would hold the shim until the
-  wall limit, and the writer rule would never see the write (measured on
-  Linux 7.3.6: the count stays at 1 at the end of the stream). With the
-  option, the byte is an ordinary byte of the stream: it comes back as a
-  read of its own with its writer's credential, and the count reaches 0.
+- `inline_out_of_band(fd)`: `setsockopt(SOL_SOCKET, SO_OOBINLINE, 1)`.
+  Without it, a byte a descendant sends with `MSG_OOB` is counted by
+  `FIONREAD` but never returned by a plain read, also after the end of
+  the stream. Part 2's drain at the program's end waits for every
+  counted byte on stdout and on stderr, so one such byte on either would
+  hold the shim until the wall limit (measured on Linux 7.3.6: the count
+  stays at 1 at the end of the stream, on a stdout end without the
+  option and on a stderr end without it). With the option, the byte is
+  an ordinary byte of the stream, and the count reaches 0. The shim sets
+  it alone on the stderr end.
+- `pass_credentials(fd)`: `inline_out_of_band(fd)`, then
+  `setsockopt(SOL_SOCKET, SO_PASSCRED, 1)`, for the stdout end. With
+  both, an out-of-band byte comes back as a read of its own with its
+  writer's credential, so the writer rule judges it; without
+  `SO_OOBINLINE` no read would name its writer.
 - `receive(fd, buf) -> Option<Received { len, sender }>`: one
   `recvmsg(MSG_DONTWAIT | MSG_CMSG_CLOEXEC)` with room for one
   `SCM_CREDENTIALS` message (`CMSG_SPACE(12)`, 32 bytes). EAGAIN is
@@ -220,8 +228,9 @@ The primitives in `boneli_sys::init` (part 1):
   result. `SO_PASSRIGHTS` 0
   on the shim's end would refuse descriptors at the sender (`EPERM`),
   but it needs Linux 6.16, and the floor is 6.1. Out-of-band bytes come
-  in line (`SO_OOBINLINE`, set by `pass_credentials`), so the writer
-  rule judges them like any other. An empty buffer is refused with
+  in line (`SO_OOBINLINE`, set by `inline_out_of_band` on both ends), so
+  the drain counts them out and the writer rule judges them like any
+  other. An empty buffer is refused with
   EINVAL, because its read would look like the end of the stream.
 - `queued(fd)`: `ioctl(FIONREAD)`, every byte queued on the socket, from
   every writer, out-of-band bytes included (`unix_inq_len`, line 3229).
@@ -244,7 +253,10 @@ reads as the shim's own failure. The program's threads and a program it
 acts on.
 
 Stderr goes through a socket too, which closes the reopen, but it has no
-writer rule. A process that inherited fd 2 can add text to it. That text
+writer rule, and its end has no `SO_PASSCRED`: a read there names no
+writer, and nothing asks it to. It has `SO_OOBINLINE` (D1), so an
+out-of-band byte on stderr is relayed like any other byte and cannot
+hold the drain. A process that inherited fd 2 can add text to it. That text
 can only fail a job (the credential check of
 `crates/boneli-agent-claude-code/src/agent.rs`) or add detail to a job
 that has already failed. A writer rule there would fail every job whose
@@ -328,6 +340,8 @@ Part 1's tests are in `crates/boneli-sys`. The unit tests in
 - `receive_without_credentials_is_foreign`;
 - `receive_installs_no_passed_descriptor`;
 - `receive_returns_an_out_of_band_byte_with_its_writer`;
+- `inline_out_of_band_returns_the_byte_without_credentials` (the stderr
+  end);
 - `queued_counts_what_waits`.
 
 The host tests in `tests/boneli_sys_tests/init.rs` run as `init-*`
@@ -359,10 +373,15 @@ test:
 | an empty buffer accepted | `receive_without_credentials_is_foreign` |
 | the credential ignored | `receive_names_each_writer` |
 | `SO_OOBINLINE` not set by `pass_credentials` | `receive_returns_an_out_of_band_byte_with_its_writer` |
+| `SO_OOBINLINE` not set by `inline_out_of_band` (the stderr end without it) | `inline_out_of_band_returns_the_byte_without_credentials` |
 
 Parts 2 and 3 add their tests and mutants here: the writer rule, the
 drain at the program's end, EPIPE passed on, the budget, the flag on
-claude's argv.
+claude's argv. Part 2's `relay_ends_with_the_program` has a descendant
+that keeps the stderr socket open send one `MSG_OOB` byte on stderr, and
+the relay still ends with the program, not at the wall limit; the mutant
+that leaves the shim's stderr end without `inline_out_of_band` fails
+it.
 
 ## Consequences
 
