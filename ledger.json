@@ -2610,41 +2610,59 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 233,
+   "title": "Fix gate: lint and typecheck commands in the replica format",
+   "epic": null,
+   "order": 102,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T00:54:58+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    17
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 232,
+   "title": "boneli-sandbox-linux: total disk budget over all sealed layers",
+   "epic": null,
+   "order": 103,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-08T00:54:58+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [
+    208
+   ],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-04T09:04:11+00:00",
-   "issue": 220,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #223 open"
-  },
-  {
-   "at": "2026-12-04T09:04:11+00:00",
-   "issue": 13,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #222 open"
-  },
-  {
-   "at": "2026-12-07T17:38:47+00:00",
-   "issue": 199,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "50b257fa",
-   "note": null
-  },
-  {
-   "at": "2026-12-07T17:40:02+00:00",
-   "issue": 217,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "92102a74",
-   "note": null
-  },
   {
    "at": "2026-12-07T17:40:46+00:00",
    "issue": 224,
@@ -3012,6 +3030,38 @@
    "to": "plan-review",
    "by": "7b702468",
    "note": null
+  },
+  {
+   "at": "2026-12-08T00:54:58+00:00",
+   "issue": 233,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T00:54:58+00:00",
+   "issue": 232,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-08T00:54:58+00:00",
+   "issue": 233,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-08T00:54:58+00:00",
+   "issue": 232,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3040,10 +3090,12 @@
   221,
   224,
   228,
-  231
+  231,
+  232,
+  233
  ],
  "xopen": [],
- "updated_at": "2026-12-08T00:54:03+00:00",
+ "updated_at": "2026-12-08T00:54:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
