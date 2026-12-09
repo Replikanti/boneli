@@ -563,11 +563,19 @@ the map reads it per failure (`outcome::failure_ended`):
 
 | Runner writes | Ended |
 |---|---|
+| an `<error>` | other |
+| `<failure>` whose message or text holds `is not a function`, `is not defined` or `is not a constructor` | other |
 | `<failure>` with `type="AssertionError"` | assertion |
 | `<failure>` with `type="Error"` and a message that starts `Test timed out in ` | per-test timeout |
+| `<failure>` with `type="Error"` and a message that starts `Hook timed out in ` | other |
+| `<failure>` with `type="Error"`, any other message | assertion |
 | `<failure>` with `type="testTimeoutFailure"` | per-test timeout |
-| `<failure>` with `type="testCodeFailure"` whose text holds the line `  failureType: 'testCodeFailure',` and, on the line right after the first such line, `  cause: AssertionError [ERR_ASSERTION]: ` | assertion |
-| anything else: another type, no type, an `<error>` | other |
+| `<failure>` with `type="testCodeFailure"` whose text holds the line `  failureType: 'testCodeFailure',` and, on the line right after the first such line, `  cause: AssertionError [ERR_ASSERTION]: `, unless a later line starts `    operator: 'throws'` or `    operator: 'rejects'` and one starts `    actual: TypeError` or `    actual: ReferenceError` | assertion |
+| anything else: another type, no type | other |
+
+The first row that matches wins. The `Error` rows and the
+missing-symbol row are the operator's decision on review run 2 of part 2:
+failures are classified by type and message, not by type alone.
 
 A failed case is an assertion only when it has at least one failure and
 every one of them is an assertion, and the file only when every failed
@@ -575,12 +583,22 @@ case is; a timeout anywhere is row 8, anything else row 9. An empty list
 on a failed case is row 9, so an adapter that carries nothing fails
 closed, and so does a type a later runner adds.
 
-The names are measured, not taken from documentation (review run 1 of
-part 2, the same test files on each runner, exit 1 every time):
+The names are measured, not taken from documentation (review runs 1
+and 2 of part 2 and their fix rounds, the same test files on each
+runner, exit 1 every time; the rows added at review run 2 on vitest
+4.1.12 only, under Node 22.22.2 and 24.23.0, and on Node's runner also
+22.23.4, with the same shapes):
 
 | Inside the case | vitest 4.1.8 and 4.1.12 (`type`, the same in both) | Node 22.22.2 and 24.23.0 (`type`; cause in the text) |
 |---|---|---|
-| `expect(1).toBe(2)`, `expect(...).toThrow()`, `expect.soft`, `.resolves` | `AssertionError` | — |
+| `expect(1).toBe(2)`, `expect(...).toThrow()`, `expect.soft`, `.resolves`, `toEqual` with an asymmetric matcher, `toHaveBeenCalledWith` | `AssertionError` | — |
+| an `expect.extend` matcher (jest-dom's `toBeInTheDocument`), `toSatisfy` | `Error` | — |
+| `toThrow('Invalid date')`, `toThrow(RangeError)`, `.rejects.toThrow`, `.not.toThrow()` around a missing export, member or constructor, or an undefined global | `AssertionError`; the text shows `... is not a function` (`is not defined`, `is not a constructor`) under `Received:`, the message only when vitest does not cut it short | — |
+| `toHaveBeenCalledWith` whose spy got such an error or its message | `AssertionError`; the text shows it in the diff | — |
+| `assert.throws` / `assert.rejects` around a missing export or an undefined global | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]`, its `operator: 'throws'` / `'rejects'` and `actual: TypeError: m.parseDate2 is not a function` (`ReferenceError: ... is not defined`) at four spaces |
+| `assert.throws` / `assert.rejects` around another `TypeError` or `ReferenceError` (`Cannot read properties of null`, a binding read before its `let`) | — | the same, with that `actual` |
+| `assert.doesNotThrow` / `doesNotReject` around a missing export, `deepStrictEqual` on its message | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]`, the message shows `is not a function` |
+| `assert.ok(m.parseDate2)`, `typeof` compared | `AssertionError` | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
 | `chai` `assert.equal` (vitest's `assert`) | `AssertionError` | — |
 | `node:assert` `strictEqual`, `ok`, `deepStrictEqual`, `throws`, `fail` | `AssertionError` | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
 | a missing export called | `TypeError` | `testCodeFailure`; `TypeError` (22), `TypeError [Error]` (24) |
@@ -590,19 +608,67 @@ part 2, the same test files on each runner, exit 1 every time):
 | the test past its timeout | `Error`, message `Test timed out in 300ms.` | `testTimeoutFailure` |
 | `beforeEach` throws | `Error` (`ECONNREFUSED`) on the case | `hookFailed` |
 | `afterEach` throws | `Error` on the case | `hookFailed` |
+| `beforeEach` or `afterEach` whose `expect` fails | `AssertionError` on the case | `hookFailed` |
 | `beforeEach` past its timeout | `Error`, message `Hook timed out in 200ms.` | `hookFailed`, cause `'test timed out after 200ms'` |
 | `before`/`beforeAll` throws | the case `<skipped/>` (row 5), plus a failed case named after the describe | the case `cancelledByParent` |
-| `expect.assertions(1)` unmet | `Error` | — |
-| an inline snapshot mismatch | `Error` | — |
+| `expect.assertions(1)` unmet | `Error` | `t.plan(2)` unmet: `testCodeFailure`, cause a string |
+| an inline snapshot mismatch, a snapshot missing under `CI` | `Error` | — |
+| an `Error` with a failed assertion as its `[cause]` | — | `testCodeFailure`; `Error`, the assertion as its `[cause]` one level deeper |
 | a failed `node:assert` in a subtest | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
 
 What follows from the table:
 
-- **vitest's `type` is the thrown error's `name`**, so one name means an
-  assertion: its `expect`, `chai`'s `assert` and `node:assert` all throw
-  an `AssertionError`. A timeout is `Error` with vitest's own message,
-  told apart by its start; a hook past its timeout starts `Hook timed
-  out in ` and is a hook's error, row 9.
+- **vitest's `type` is the thrown error's `name`**: its `expect`,
+  `chai`'s `assert` and `node:assert` throw an `AssertionError`, and
+  every `expect.extend` matcher (vitest's `JestExtendError` sets no
+  name), `toSatisfy`, an unmet `expect.assertions` and a snapshot
+  mismatch throw a plain `Error`. Both are assertions: Cal.diy's setup
+  file registers jest-dom's matchers (review run 2 of part 2 read it at
+  the pinned commit), so a reproduction such as
+  `toBeInTheDocument()` fails as `Error`, and refusing it would refuse
+  an honest failing assertion in normal operation. The report cannot
+  tell such an `Error` from a `throw new Error(...)` in the test or in
+  the product (both carry a name and a message only), so a plain `Error`
+  the code under test throws counts as an assertion too; it still failed
+  on the base, and the fix gate (part 3) decides whether the fix ends it.
+  A timeout is `Error` with vitest's own message, told apart by its
+  start; a hook past its timeout starts `Hook timed out in ` and is a
+  hook's error, row 9. An error class with a name of its own (a
+  `TypeError`, Testing Library's `TestingLibraryElementError` by its
+  source, not measured) is row 9.
+- **A missing symbol is no reproduction, also when the test caught it.**
+  A test written against the API the fix will add can call the missing
+  name inside a matcher or an `assert` that expects a throw:
+  `expect(() => parseDate2('bad')).toThrow('Invalid date')`,
+  `.rejects.toThrow(...)`, `assert.throws(() => m.parseDate2('bad'),
+  /Invalid date/)`. On the base the call throws `TypeError: ... is not
+  a function`, the matcher catches it and fails as an assertion, and the
+  fix gate would pass as soon as the fix adds the name with that throw
+  (review run 2 of part 2). So a failure whose message or text holds
+  `is not a function`, `is not defined` or `is not a constructor` (V8's
+  words for a call of a non-function, an unbound name and a `new` of a
+  non-constructor) is row 9, under both runners. The text is read as
+  well as the message because vitest cuts a long received message short
+  in the `message` attribute and writes it whole in the text. Under
+  vitest this is a heuristic over message text, and its boundary is
+  stated here: a test that catches the error and rewraps it so that its
+  words are gone passes, and a test whose own expected or received value
+  merely reads like one of the three is refused (it fails closed). The
+  rewrap is tampering, not normal operation; a matcher reports the
+  error it caught unchanged, as the table shows.
+- **Node's exact rule.** Node writes what an `assert.throws` or
+  `assert.rejects` caught as the cause's `actual` property and the
+  assertion as its `operator`, both at the cause's property indent of
+  four spaces. A failed assertion whose cause has `operator: 'throws'`
+  or `'rejects'` and an `actual` that is a `TypeError` or a
+  `ReferenceError` is row 9, whatever its message says: those are the
+  errors a missing or misused symbol throws, and the two operators are
+  the ones that catch them. That also refuses a test that expects a
+  `RangeError` and gets a `TypeError` from a real null read on the base;
+  it fails closed, and the reproduction states its assertion on the
+  value instead. `doesNotThrow`, `doesNotReject` and an assertion on the
+  error's message are left to the missing-symbol words above, which
+  apply under Node too.
 - **Node's `type` is its failure type**, so `testCodeFailure` holds every
   error the test's own code threw and the error's name is only in the
   text, as the `cause` of Node's wrapper error. The text is `util.inspect`
@@ -611,22 +677,35 @@ What follows from the table:
   the line after it; Node 24's `TypeError [Error]` and an error renamed
   `Error [AssertionError]` do not match. `hookFailed` (a hook's error,
   its timeout included) and `cancelledByParent` are row 9.
-- **A failed assertion inside a hook is not told apart under vitest**:
-  vitest writes a `beforeEach` whose `expect` fails as the case's own
-  `AssertionError`, with nothing in the type, the message or the text
-  that names the hook, so it is row 10. An assertion still failed on the
-  base; under Node the same hook is `hookFailed`, row 9.
-- **An unmet `expect.assertions` and a snapshot mismatch are row 9**:
-  vitest throws them as `Error`. Both fail closed; the reproduction test
-  states its assertion with `expect` or `assert` instead.
+- **A failed assertion or a plain `Error` inside a hook is not told
+  apart under vitest**: vitest writes a `beforeEach` or an `afterEach`
+  whose `expect` fails, or that throws an `Error`, as the case's own
+  failure, with nothing in the type, the message or the text that names
+  the hook, so it is row 10. An assertion still failed on the base;
+  under Node the same hook is `hookFailed`, row 9. Cal.diy's global
+  setup registers no hooks (review run 2 checked the pinned commit), so
+  the case arises only from hooks the agent writes in its own test.
+  **Requirement on part 3:** the fix gate must refuse a hook
+  precondition that still fails with the fix applied; D1's comparison
+  gives it that, since the file must pass on base plus the fix. The
+  reproduction gate's soundness for this case rests on that.
+- **An unmet `expect.assertions` and a snapshot mismatch are row 10**:
+  vitest throws them as `Error`, which the operator's rule counts as an
+  assertion. A snapshot the base run cannot find under `CI` fails on
+  base plus the fix just the same, so the fix gate refuses it; Node's
+  unmet `t.plan` is a string cause, row 9.
 - **The test is the agent's own code**, and what it throws is its
   choice: an error renamed `AssertionError` reads as one under vitest,
-  and a message can carry Node's two lines. That buys nothing a real
-  failing assertion would not (`expect(typeof parseDate2).toBe(
-  'function')` fails on an assertion on the base and is a valid
-  reproduction by this rule). The rule classifies what an honest test
-  reports; whether the assertion tests the bug is the fix gate's and the
-  reviewer's, as before.
+  a message can carry Node's two lines, and a caught error can be
+  rewrapped without its words. That is tampering, and it buys nothing a
+  real failing assertion would not. The rule refuses a missing symbol
+  the runtime reports, by its words or Node's exact rule; it does not
+  see a test that checks for the name itself and never calls it
+  (`expect(typeof parseDate2).toBe('function')`, `assert.ok(
+  m.parseDate2)`), which fails on an assertion about the name, not about
+  the bug, and is row 10. Such a test is no reproduction either; telling
+  it apart needs the test's source, so it is the reviewer's and the fix
+  gate's, as before. The rule classifies what an honest test reports.
 
 **D1's comparison** (the requirement on parts 2 and 3) is
 `outcome::file_status_against(after, base, file)`: the same map, and a
@@ -692,8 +771,17 @@ against a run of the same file on base plus the test, never alone.
 - **Row 8 as any failure inside a case** (D6, the other option of review
   run 1 of part 2): keep `CaseOutcome::Failed` as `FailedOnAssertion` and
   say so here. Rejected by the operator: the gate would then accept a
-  test of a symbol absent on the base, a timeout and a broken hook as a
-  reproduction, the class of failure it exists to stop.
+  call of a symbol absent on the base, a timeout and a broken hook as a
+  reproduction, the class of failure it exists to stop. A test that only
+  checks for the name without calling it is the boundary D6 states, not
+  an acceptance of the class.
+- **Classify by type alone** (D6 as first written, review run 2 of part
+  2): every vitest `Error` row 9 and every caught error an assertion.
+  Rejected by the operator: it refused jest-dom's matchers, which
+  Cal.diy registers, in normal operation, and accepted a matcher that
+  caught a missing symbol. A documented limit with an instruction to the
+  agent (built-in matchers only) was the other option; it would leave
+  the replica's own matchers unusable for a reproduction.
 - **Classify in the reader** (a `CaseOutcome` per runner meaning).
   Rejected: the reader would need the runners' conventions (Node's
   inspect text) and every adapter of the port would have to repeat them;

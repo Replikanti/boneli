@@ -561,6 +561,411 @@ fn node_not_assertions() -> [CaseFailure; 2] {
     ]
 }
 
+// The failures below are real ones too, measured for review run 2 of part
+// 2 (vitest 4.1.12 on Node 22.22.2 and 24.23.0, Node's runner 22.22.2,
+// 22.23.4 and 24.23.0, the same shapes on each): what a matcher or an
+// `assert` writes for an error it caught, vitest's `Error`s, and its
+// hooks. The builders keep each runner's frame; Node's stacks are cut to
+// their first frame.
+
+/// vitest: a failure of `type` with `message`, its text as vitest writes
+/// it (`<type>: <message>`, the matcher's `body`, the frame).
+fn vitest_failure(type_name: &str, message: &str, body: &str) -> CaseFailure {
+    let text = format!(
+        "\n{type_name}: {message}\n{body}\n \u{276f} test/repro.test.js:5:35\n            "
+    );
+    failure(Some(type_name), Some(message), &text)
+}
+
+/// vitest: `toThrow('Invalid date')` around a missing named export (the
+/// message cuts the received one short; the body has it whole).
+fn vitest_to_throw_missing() -> CaseFailure {
+    vitest_failure(
+        "AssertionError",
+        "expected [Function] to throw error including 'Invalid date' but got '(0 , \
+         __vite_ssr_import_2__.parseDate2\u{2026}'",
+        "\nExpected: \"Invalid date\"\nReceived: \"(0 , __vite_ssr_import_2__.parseDate2) is not a \
+         function\"\n",
+    )
+}
+
+/// vitest: `toThrow(RangeError)` around a missing namespace member, a
+/// missing constructor and an undefined global, and `.rejects.toThrow`.
+fn vitest_caught_missing() -> [CaseFailure; 4] {
+    let class = |what: &str| {
+        vitest_failure(
+            "AssertionError",
+            "expected error to be instance of RangeError",
+            &format!(
+                "\n- Expected:\n[Function RangeError]\n\n+ Received:\nTypeError {{\n  \
+                 \"message\": \"{what}\",\n}}\n"
+            ),
+        )
+    };
+    [
+        class("__vite_ssr_import_1__.parseDate2 is not a function"),
+        class("__vite_ssr_import_1__.DateParser is not a constructor"),
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to throw error including 'Invalid date' but got \
+             'undefinedThing is not defined'",
+            "\nExpected: \"Invalid date\"\nReceived: \"undefinedThing is not defined\"\n",
+        ),
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to throw error including 'Invalid' but got \
+             '__vite_ssr_import_1__.parseDate2 is n\u{2026}'",
+            "\nExpected: \"Invalid\"\nReceived: \"__vite_ssr_import_1__.parseDate2 is not a \
+             function\"\n",
+        ),
+    ]
+}
+
+/// vitest: `.not.toThrow()` and two `toHaveBeenCalledWith` whose spy got
+/// the error of a missing export (the error, and its message).
+fn vitest_received_missing() -> [CaseFailure; 3] {
+    let called = |want: &str, diff: &str| {
+        vitest_failure(
+            "AssertionError",
+            &format!("expected \"vi.fn()\" to be called with arguments: [ {want} ]"),
+            &format!(
+                "\nReceived:\n\n  1st vi.fn() call:\n\n  [\n{diff}  ]\n\n\nNumber of calls: 1\n"
+            ),
+        )
+    };
+    [
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to not throw an error but 'TypeError: \
+             __vite_ssr_import_1__.pars\u{2026}' was thrown",
+            "\n- Expected:\nundefined\n\n+ Received:\n\"TypeError: \
+             __vite_ssr_import_1__.parseDate2 is not a function\"\n",
+        ),
+        called(
+            "RangeError: Invalid date",
+            "-   RangeError {\n-     \"message\": \"Invalid date\",\n+   TypeError {\n+     \
+             \"message\": \"__vite_ssr_import_1__.parseDate2 is not a function\",\n    },\n",
+        ),
+        called(
+            "'Invalid date'",
+            "-   \"Invalid date\",\n+   \"__vite_ssr_import_1__.parseDate2 is not a function\",\n",
+        ),
+    ]
+}
+
+/// vitest: failures that are assertions by the operator's rule (review run
+/// 2): an `expect.extend` matcher, `toSatisfy`, an asymmetric matcher in
+/// `toEqual`, a spy never called, `.not.toThrow()` around a `RangeError`,
+/// an unmet `expect.assertions`, a snapshot missing under `CI`, and a
+/// plain `throw new Error`.
+fn vitest_assertions_by_rule() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "expect.extend matcher",
+            vitest_failure("Error", "expected element to be in the document", ""),
+        ),
+        (
+            "toSatisfy",
+            vitest_failure(
+                "Error",
+                "expect(received).toSatisfy()\n\nExpected value to satisfy:\n[Function \
+                 anonymous]\n\nReceived:\n1",
+                "",
+            ),
+        ),
+        (
+            "asymmetric matcher in toEqual",
+            vitest_failure(
+                "AssertionError",
+                "expected { a: 1 } to deeply equal { a: Any<String> }",
+                "\n- Expected\n+ Received\n\n  {\n-   \"a\": Any<String>,\n+   \"a\": 1,\n  }\n",
+            ),
+        ),
+        (
+            "spy never called",
+            vitest_failure(
+                "AssertionError",
+                "expected \"vi.fn()\" to be called with arguments: [ 1 ]",
+                "\nNumber of calls: 0\n",
+            ),
+        ),
+        (
+            "not.toThrow around a RangeError",
+            vitest_failure(
+                "AssertionError",
+                "expected [Function] to not throw an error but 'RangeError: boom' was thrown",
+                "\n- Expected:\nundefined\n\n+ Received:\n\"RangeError: boom\"\n",
+            ),
+        ),
+        (
+            "expect.assertions unmet",
+            failure(
+                Some("Error"),
+                Some("expected number of assertions to be 1, but got 0"),
+                "\nError: expected number of assertions to be 1, but got 0\n            ",
+            ),
+        ),
+        (
+            "snapshot missing under CI",
+            vitest_failure(
+                "Error",
+                "Snapshot `snapshot missing in CI 1` mismatched",
+                "",
+            ),
+        ),
+        ("throw new Error", vitest_failure("Error", "plain", "")),
+    ]
+}
+
+/// vitest: `expect.poll` on a call of a missing export (a `TypeError`
+/// caused by vitest's own `Error`).
+fn vitest_poll_missing() -> CaseFailure {
+    vitest_failure(
+        "TypeError",
+        "parseDate2 is not a function",
+        " \u{276f} test/repro.test.js:20:66\n\nCaused by: Error: Matcher did not succeed in time.",
+    )
+}
+
+/// Node: an error as `actual`, its first frame kept.
+fn thrown(error: &str) -> String {
+    format!("{error}\n        at file:///workspace/test/repro.test.js:5:25")
+}
+
+/// Node: a failed `assert.<operator>` whose `actual` is written as given.
+fn node_caught(message: &str, actual: &str, operator: &str) -> CaseFailure {
+    let cause = message.replace('\n', "\n  ");
+    let text = format!(
+        "\n[Error [ERR_TEST_FAILURE]: {message}\n] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+         failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: {cause}\n  \n      \
+         at TestContext.<anonymous> (file:///workspace/test/repro.test.js:5:10) {{\n    \
+         generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: {actual},\n    \
+         expected: /Invalid date/,\n    \
+         operator: '{operator}',\n    diff: 'simple'\n  }}\n}}\n\t\t"
+    );
+    failure(
+        Some("testCodeFailure"),
+        Some(&message.replace('\n', "")),
+        &text,
+    )
+}
+
+/// Node: `assert.throws` and `assert.rejects` around a missing export
+/// (a regular expression and a class), and an undefined global.
+fn node_caught_missing() -> Vec<(&'static str, CaseFailure)> {
+    let input = |re: &str| {
+        format!(
+            "The input did not match the regular expression /{re}/. Input:\n\n'TypeError: \
+             m.parseDate2 is not a function'\n"
+        )
+    };
+    let missing = &thrown("TypeError: m.parseDate2 is not a function");
+    vec![
+        (
+            "throws a regular expression",
+            node_caught(&input("Invalid date"), missing, "throws"),
+        ),
+        (
+            "throws a class",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"TypeError\"\n\nError message:\n\nm.parseDate2 is not a function",
+                missing,
+                "throws",
+            ),
+        ),
+        (
+            "rejects",
+            node_caught(&input("Invalid"), missing, "rejects"),
+        ),
+        (
+            "throws, an undefined global",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"ReferenceError\"\n\nError message:\n\nundefinedThing is not defined",
+                &thrown("ReferenceError: undefinedThing is not defined"),
+                "throws",
+            ),
+        ),
+        (
+            "doesNotThrow",
+            node_caught(
+                "Got unwanted exception.\nActual message: \"m.parseDate2 is not a function\"",
+                missing,
+                "doesNotThrow",
+            ),
+        ),
+        (
+            "doesNotReject",
+            node_caught(
+                "Got unwanted rejection.\nActual message: \"m.parseDate2 is not a function\"",
+                missing,
+                "doesNotReject",
+            ),
+        ),
+        (
+            "deepStrictEqual on the message of a missing export",
+            node_caught(
+                "Expected values to be strictly deep-equal:\n+ actual - expected\n\n  [\n+   \
+                 'm.parseDate2 is not a function'\n-   'Invalid date'\n  ]\n",
+                "[ 'm.parseDate2 is not a function' ]",
+                "deepStrictEqual",
+            ),
+        ),
+    ]
+}
+
+/// Node: `assert.throws` and `assert.rejects` around a `TypeError` or a
+/// `ReferenceError` that names no missing symbol: errors by the exact rule.
+fn node_caught_errors() -> Vec<(&'static str, CaseFailure)> {
+    let null_read = &thrown("TypeError: Cannot read properties of null (reading 'x')");
+    vec![
+        (
+            "throws a class around a TypeError",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"TypeError\"\n\nError message:\n\nCannot read properties of null (reading 'x')",
+                null_read,
+                "throws",
+            ),
+        ),
+        (
+            "rejects around a TypeError",
+            node_caught(
+                "The input did not match the regular expression /Invalid/. Input:\n\n\"TypeError: \
+                 Cannot read properties of null (reading 'x')\"\n",
+                null_read,
+                "rejects",
+            ),
+        ),
+        (
+            "throws around a ReferenceError",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"ReferenceError\"\n\nError message:\n\nCannot access 'y' before initialization",
+                &thrown("ReferenceError: Cannot access 'y' before initialization"),
+                "throws",
+            ),
+        ),
+    ]
+}
+
+/// Node: assertions the exact rule leaves alone: `throws` around a
+/// `RangeError`, `strictEqual` on a `TypeError` value, `ok` on a missing
+/// export (the test checks the name itself, ADR-065 D6), and a record
+/// whose own keys are `operator` and `actual`, one level deeper than the
+/// cause's.
+fn node_caught_assertions() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "throws around a RangeError",
+            node_caught(
+                "The input did not match the regular expression /Invalid/. Input:\n\n'RangeError: \
+                 other'\n",
+                &thrown("RangeError: other"),
+                "throws",
+            ),
+        ),
+        (
+            "strictEqual on a TypeError",
+            node_caught(
+                "Expected values to be strictly equal:\n+ actual - expected\n\n+ TypeError: bad \
+                 input\n- null\n",
+                &thrown("TypeError: bad input"),
+                "strictEqual",
+            ),
+        ),
+        (
+            "ok on a missing export",
+            node_caught("parseDate2 exists", "undefined", "=="),
+        ),
+        (
+            "deepStrictEqual on a record holding operator and actual keys",
+            failure(
+                Some("testCodeFailure"),
+                Some("Expected values to be strictly deep-equal:"),
+                "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly deep-equal:\n+ actual \
+                 - expected\n\n  {\n+   actual: TypeError: bad input\n-   actual: null,\n    \
+                 operator: 'throws',\n  }\n] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: Expected values to be \
+                 strictly deep-equal:\n  + actual - expected\n  \n    {\n  +   actual: TypeError: bad \
+                 input\n  -   actual: null,\n      operator: 'throws',\n    }\n  \n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:5:10) {\n    \
+                 generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: {\n      \
+                 operator: 'throws',\n      actual: TypeError: bad input\n          at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:4:48)\n    },\n    \
+                 expected: { operator: 'throws', actual: null },\n    operator: \
+                 'deepStrictEqual',\n    diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+    ]
+}
+
+/// Node: what review run 2 measured beside: `t.plan` unmet, an `Error`
+/// with an assertion as its `[cause]`, `afterEach` whose assertion fails,
+/// and a `TypeError` whose message carries Node's two assertion lines.
+fn node_run2_others() -> Vec<(&'static str, CaseFailure, TestStatus)> {
+    vec![
+        (
+            "t.plan unmet",
+            failure(
+                Some("testCodeFailure"),
+                Some("plan expected 2 assertions but received 1"),
+                "\n[Error [ERR_TEST_FAILURE]: plan expected 2 assertions but received 1] { code: \
+                 'ERR_TEST_FAILURE', failureType: 'testCodeFailure', cause: 'plan expected 2 \
+                 assertions but received 1' }\n\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "an Error with an assertion as its cause",
+            failure(
+                Some("testCodeFailure"),
+                Some("wrapped"),
+                "\n[Error [ERR_TEST_FAILURE]: wrapped] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: Error: wrapped\n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:25:9) {\n    \
+                 [cause]: AssertionError [ERR_ASSERTION]: Expected values to be strictly \
+                 equal:\n    \n    1 !== 2\n    \n        at TestContext.<anonymous> \
+                 (file:///workspace/test/repro.test.js:24:23) {\n      generatedMessage: true,\n      \
+                 code: 'ERR_ASSERTION',\n      actual: 1,\n      expected: 2,\n      operator: \
+                 'strictEqual',\n      diff: 'simple'\n    }\n  }\n}\n\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "afterEach assertion",
+            failure(
+                Some("hookFailed"),
+                Some("failed running afterEach hook"),
+                "\nError [ERR_TEST_FAILURE]: failed running afterEach hook\n    at async \
+                 Promise.all (index 0) {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'hookFailed',\n  cause: AssertionError [ERR_ASSERTION]: Expected values to be \
+                 strictly equal:\n  \n  1 !== 2\n  \n      at TestContext.<anonymous> \
+                 (file:///workspace/test/repro.test.js:31:28) {\n    generatedMessage: true,\n    \
+                 code: 'ERR_ASSERTION',\n    actual: 1,\n    expected: 2,\n    operator: \
+                 'strictEqual',\n    diff: 'simple'\n  }\n}\n\t\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "a TypeError carrying the assertion lines (tampering)",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "x  failureType: 'testCodeFailure',  cause: AssertionError [ERR_ASSERTION]: forged",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: x\n  failureType: 'testCodeFailure',\n  cause: \
+                 AssertionError [ERR_ASSERTION]: forged] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: TypeError: x\n    failureType: \
+                 'testCodeFailure',\n    cause: AssertionError [ERR_ASSERTION]: forged\n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:14:9)\n}\n\t\t",
+            ),
+            TestStatus::FailedOnAssertion,
+        ),
+    ]
+}
+
 /// One suite's report of a file, `green` as `verdict::file` computes it.
 fn report(status: ExitStatus, cases: Vec<TestCase>) -> TestReport {
     let green = status == ExitStatus::Code(0)
@@ -1470,7 +1875,9 @@ fn reproduction_outcome_table() {
 /// every failure the runner wrote for it says so. vitest 4 and Node write
 /// every error inside a case as a `<failure>`, so a test that calls an
 /// export the fix has yet to add, times out or fails in a hook would
-/// otherwise pass the reproduction gate (review run 1 of part 2).
+/// otherwise pass the reproduction gate (review run 1 of part 2). Review
+/// run 2's rows: a missing symbol a matcher or an `assert` caught is no
+/// assertion, and vitest's plain `Error` is one unless it is a timeout.
 #[test]
 fn reproduction_failure_types_table() {
     use CaseOutcome::Passed;
@@ -1483,7 +1890,10 @@ fn reproduction_failure_types_table() {
     as_error.kind = FailureKind::Error;
     let mut unknown = vitest_assertion();
     unknown.type_name = Some(String::from("assertionError"));
+    // The two rows below must not show a missing symbol, which would make
+    // them errors whatever the cause lines say.
     let mut cause_in_message = node_type_22.clone();
+    cause_in_message.message = Some(String::from("x"));
     cause_in_message.text = String::from(
         "\n[Error [ERR_TEST_FAILURE]: x\n  cause: AssertionError [ERR_ASSERTION]: x] {\n  code: \
          'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: TypeError: x\n}\n",
@@ -1491,11 +1901,14 @@ fn reproduction_failure_types_table() {
     // Node writes a cause's later message lines at the cause's own
     // indent, so only the line right after the failure type names it.
     let mut cause_later = node_type_22.clone();
-    cause_later.text = cause_later.text.replace(
-        "  cause: TypeError: m.newFn is not a function\n",
-        "  cause: TypeError: m.newFn is not a function\n  cause: AssertionError [ERR_ASSERTION]: \
-         x\n",
-    );
+    cause_later.message = Some(String::from("x"));
+    cause_later.text = cause_later
+        .text
+        .replace("m.newFn is not a function", "x")
+        .replace(
+            "  cause: TypeError: x\n",
+            "  cause: TypeError: x\n  cause: AssertionError [ERR_ASSERTION]: x\n",
+        );
     let mut no_failure_type = node_assertion();
     no_failure_type.text = no_failure_type
         .text
@@ -1524,10 +1937,12 @@ fn reproduction_failure_types_table() {
             one(vitest_timeout()),
             TestStatus::TimedOut,
         ),
+        // A plain `Error` is an assertion under vitest (review run 2), a
+        // hook's among them: the fix gate's (ADR-065 D6).
         (
             "vitest beforeEach throws",
             one(vitest_hook_error()),
-            TestStatus::Errored,
+            TestStatus::FailedOnAssertion,
         ),
         (
             "vitest hook timeout",
@@ -1632,19 +2047,124 @@ fn reproduction_failure_types_table() {
             TestStatus::TimedOut,
         ),
     ];
-    for (what, cases, want) in rows {
-        assert_eq!(
-            file_status(&report(Code(1), cases.clone()), &file),
-            want,
-            "{what}"
-        );
-        // Row 7 comes first: under exit 0 every one of them is `Unknown`.
-        assert_eq!(
-            file_status(&report(Code(0), cases), &file),
-            TestStatus::Unknown,
-            "{what}, exit 0"
-        );
+    let mut rows = rows;
+    let [
+        to_throw_member,
+        to_throw_constructor,
+        to_throw_global,
+        rejects,
+    ] = vitest_caught_missing();
+    let [not_to_throw, called_with_error, called_with_message] = vitest_received_missing();
+    let mut missing_in_message_only = vitest_to_throw_missing();
+    missing_in_message_only.message = Some(String::from("x is not a constructor"));
+    missing_in_message_only.text = String::new();
+    let mut before_each_expect = vitest_assertion();
+    before_each_expect.message = Some(String::from("expected undefined to be defined"));
+    before_each_expect.text = String::from(
+        "\nAssertionError: expected undefined to be defined\n \u{276f} test/repro.test.js:27:47\n            ",
+    );
+    for (what, failure, want) in [
+        (
+            "vitest toThrow, missing export",
+            vitest_to_throw_missing(),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow class, missing member",
+            to_throw_member,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow class, missing constructor",
+            to_throw_constructor,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow, undefined global",
+            to_throw_global,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest rejects.toThrow, missing member",
+            rejects,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest not.toThrow, missing member",
+            not_to_throw,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toHaveBeenCalledWith, the error",
+            called_with_error,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toHaveBeenCalledWith, its message",
+            called_with_message,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest missing symbol in the message only",
+            missing_in_message_only,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest expect.poll, missing member",
+            vitest_poll_missing(),
+            TestStatus::Errored,
+        ),
+        // vitest cannot tell a hook's `expect` from the case's (ADR-065 D6).
+        (
+            "vitest beforeEach expect",
+            before_each_expect,
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest afterEach expect",
+            vitest_assertion(),
+            TestStatus::FailedOnAssertion,
+        ),
+    ] {
+        rows.push((what, one(failure), want));
     }
+    rows.push((
+        "vitest expect.soft, then a missing export",
+        vec![failed_with(
+            "repro",
+            vec![vitest_assertion(), vitest_type_error()],
+        )],
+        TestStatus::Errored,
+    ));
+    for (what, failure) in vitest_assertions_by_rule() {
+        rows.push((what, one(failure), TestStatus::FailedOnAssertion));
+    }
+    for (what, failure) in node_caught_missing()
+        .into_iter()
+        .chain(node_caught_errors())
+    {
+        rows.push((what, one(failure), TestStatus::Errored));
+    }
+    for (what, failure) in node_caught_assertions() {
+        rows.push((what, one(failure), TestStatus::FailedOnAssertion));
+    }
+    for (what, failure, want) in node_run2_others() {
+        rows.push((what, one(failure), want));
+    }
+    // Every row is checked before the test fails, so a run names them all.
+    let mut wrong = Vec::new();
+    for (what, cases, want) in rows {
+        let got = file_status(&report(Code(1), cases.clone()), &file);
+        if got != want {
+            wrong.push(format!("{what}: {got:?}, want {want:?}"));
+        }
+        // Row 7 comes first: under exit 0 every one of them is `Unknown`.
+        let got = file_status(&report(Code(0), cases), &file);
+        if got != TestStatus::Unknown {
+            wrong.push(format!("{what}, exit 0: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // Through the gate: the review's missing export and timeouts reach the
     // domain as mapped, and its reproduction gate fails them.
     for (failure, want) in [
@@ -1652,7 +2172,10 @@ fn reproduction_failure_types_table() {
         (vitest_timeout(), TestStatus::TimedOut),
         (node_type_errors()[1].clone(), TestStatus::Errored),
         (node_timeout(), TestStatus::TimedOut),
-        (vitest_hook_error(), TestStatus::Errored),
+        (vitest_hook_timeout(), TestStatus::Errored),
+        (vitest_to_throw_missing(), TestStatus::Errored),
+        (node_caught_missing()[0].1.clone(), TestStatus::Errored),
+        (node_caught_errors()[0].1.clone(), TestStatus::Errored),
     ] {
         let v = verifier(
             TestGit::new(&base_files()),

@@ -30,7 +30,9 @@
 //! called inside the case, a timeout and a hook's error as well as a
 //! failed assertion. Only a failure the runner names an assertion is one;
 //! anything it does not name, a type this map does not know included, is
-//! no assertion.
+//! no assertion, and neither is one whose message shows a missing symbol,
+//! the error a matcher or an `assert` caught included. Under vitest the
+//! last is a heuristic over message text (ADR-065 D6).
 //!
 //! [`file_status_against`] is the same map with one more rule: a report
 //! that maps to `Passed` is `Unknown` unless it reports as passed every
@@ -50,10 +52,20 @@ use boneli_app::ExitStatus;
 /// and 4.1.12, ADR-065 D6).
 pub const VITEST_ASSERTION: &str = "AssertionError";
 
-/// vitest's `type` for a test past its timeout, and the start of its
-/// message. A hook past its timeout starts with `Hook timed out in `: a
-/// hook's error.
-pub const VITEST_TIMEOUT: (&str, &str) = ("Error", "Test timed out in ");
+/// vitest's `type` for a plain `Error`: the name of what an
+/// `expect.extend` matcher, `toSatisfy`, `toHaveBeenCalledWith`, an unmet
+/// `expect.assertions` and a snapshot mismatch throw, and of vitest's
+/// timeouts. An assertion unless its message starts with one of
+/// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
+/// decision on review run 2 of part 2).
+pub const VITEST_ERROR: &str = "Error";
+
+/// The start of vitest's message for a test past its timeout.
+pub const VITEST_TIMEOUT: &str = "Test timed out in ";
+
+/// The start of vitest's message for a hook past its timeout: a hook's
+/// error, never an assertion.
+pub const VITEST_HOOK_TIMEOUT: &str = "Hook timed out in ";
 
 /// Node's `type` for an error the test's own code threw; whether it was
 /// an assertion is in the text ([`NODE_ASSERTION_CAUSE`]).
@@ -70,6 +82,25 @@ pub const NODE_ASSERTION_CAUSE: (&str, &str) = (
     "  cause: AssertionError [ERR_ASSERTION]: ",
 );
 
+/// The starts of the cause's `operator` lines of an `assert.throws` and an
+/// `assert.rejects`, at the cause's property indent of four spaces.
+pub const NODE_CATCHING_OPERATORS: [&str; 2] =
+    ["    operator: 'throws'", "    operator: 'rejects'"];
+
+/// The starts of the cause's `actual` lines that name a `TypeError` or a
+/// `ReferenceError` as what the call threw.
+pub const NODE_CAUGHT_ERRORS: [&str; 2] = ["    actual: TypeError", "    actual: ReferenceError"];
+
+/// What a JavaScript engine's message says of a missing symbol: a call of
+/// a name that is no function, a name with no binding, a `new` of a name
+/// that is no constructor (V8, measured under vitest 4.1.12 and Node 22
+/// and 24; ADR-065 D6).
+pub const MISSING_SYMBOL: [&str; 3] = [
+    "is not a function",
+    "is not defined",
+    "is not a constructor",
+];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
@@ -84,30 +115,68 @@ pub enum Ended {
 
 /// How one failure ended, by the runner's own words for it (ADR-065, D6).
 /// Only a `<failure>` is ever an assertion or a timeout: an `<error>` is
-/// `Other`, whatever its type.
+/// `Other`, whatever its type. A failure whose message or text shows a
+/// missing symbol ([`MISSING_SYMBOL`]) is `Other` too, also when a
+/// matcher or an `assert` caught the error: the test called what the
+/// base lacks, and the fix would only have to add the name.
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
     if failure.kind != FailureKind::Failure {
         return Ended::Other;
     }
     let message = failure.message.as_deref().unwrap_or("");
+    if missing_symbol(message) || missing_symbol(&failure.text) {
+        return Ended::Other;
+    }
     match failure.type_name.as_deref() {
         Some(VITEST_ASSERTION) => Ended::Assertion,
-        Some(t) if t == VITEST_TIMEOUT.0 && message.starts_with(VITEST_TIMEOUT.1) => {
-            Ended::TimedOut
-        }
+        Some(VITEST_ERROR) if message.starts_with(VITEST_TIMEOUT) => Ended::TimedOut,
+        Some(VITEST_ERROR) if message.starts_with(VITEST_HOOK_TIMEOUT) => Ended::Other,
+        Some(VITEST_ERROR) => Ended::Assertion,
         Some(NODE_TIMEOUT) => Ended::TimedOut,
-        Some(NODE_CODE_FAILURE) if node_assertion(&failure.text) => Ended::Assertion,
+        Some(NODE_CODE_FAILURE) => match node_assertion(&failure.text) {
+            Some(cause) if !node_caught_error(cause) => Ended::Assertion,
+            _ => Ended::Other,
+        },
         _ => Ended::Other,
     }
 }
 
-/// Whether Node's text names a failed assertion as the cause: its first
-/// failure type line is [`NODE_ASSERTION_CAUSE`]'s, and the line after it
-/// starts with its cause.
-fn node_assertion(text: &str) -> bool {
+/// Whether a text shows one of [`MISSING_SYMBOL`].
+fn missing_symbol(text: &str) -> bool {
+    MISSING_SYMBOL.iter().any(|needle| text.contains(needle))
+}
+
+/// Node's text from the cause line on, when it names a failed assertion
+/// as the cause: its first failure type line is [`NODE_ASSERTION_CAUSE`]'s,
+/// and the line after it starts with its cause.
+fn node_assertion(text: &str) -> Option<&str> {
     let (failure_type, cause) = NODE_ASSERTION_CAUSE;
-    let mut lines = text.split('\n');
-    lines.any(|line| line == failure_type) && lines.next().is_some_and(|l| l.starts_with(cause))
+    let mut at = 0;
+    let mut lines = text.split_inclusive('\n');
+    for line in lines.by_ref() {
+        at += line.len();
+        if line.strip_suffix('\n').unwrap_or(line) == failure_type {
+            break;
+        }
+    }
+    let rest = text.get(at..)?;
+    lines
+        .next()
+        .is_some_and(|l| l.starts_with(cause))
+        .then_some(rest)
+}
+
+/// Whether a failed assertion's cause is an `assert.throws` or an
+/// `assert.rejects` whose call threw a `TypeError` or a `ReferenceError`
+/// (Node's exact rule, ADR-065 D6): what Node writes for a missing
+/// symbol the assertion caught, whatever its message.
+fn node_caught_error(cause: &str) -> bool {
+    let has = |starts: &[&str]| {
+        cause
+            .split('\n')
+            .any(|line| starts.iter().any(|start| line.starts_with(start)))
+    };
+    has(&NODE_CATCHING_OPERATORS) && has(&NODE_CAUGHT_ERRORS)
 }
 
 /// How a failed case ended: a timeout if any of its failures is one; else
