@@ -28,8 +28,8 @@ use std::num::NonZeroU32;
 
 use boneli_app::{
     Agent, BranchName, CheckoutId, Clock, CommitInfo, DataError, DebugReport, DebugRequest,
-    DebugTicket, DebugTicketError, EventStore, Evidence, EvidenceError, FixRequest, Forge,
-    ForgeRef, Git, GitError, Ids, ImageError, JobFailure, PreviousRunError, PullRequest,
+    DebugTicket, DebugTicketError, EgressError, EventStore, Evidence, EvidenceError, FixRequest,
+    Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure, PreviousRunError, PullRequest,
     RelativePath, ReplicaError, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest,
     RunLog, RunStart, SandboxError, StoreError, TreePath, TriageReport, TriageRequest, Verifier,
     Written,
@@ -825,6 +825,16 @@ pub fn render_app_errors() -> String {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     for error in replica {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    let egress = [
+        EgressError::NoHosts,
+        EgressError::UnknownSession,
+        EgressError::Failed {
+            detail: unavailable(),
+        },
+    ];
+    for error in egress {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     // The pod spec problems of ADR-042 (D2), every variant.

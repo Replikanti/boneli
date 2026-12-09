@@ -15,7 +15,10 @@
 //! through one run (`Git` for the patch check, ADR-023), and [`Sandbox`],
 //! [`ImageStore`] and [`DataSnapshot`], which the verifier, the
 //! environments and the agent's workspace build on, and [`Replica`],
-//! which prepares and opens a repository's replica on them (#13, ADR-058). Paths
+//! which prepares and opens a repository's replica on them (#13, ADR-058).
+//! The environment builder (#14, ADR-072) adds [`EnvironmentAgent`], the
+//! job that proposes a replica configuration, [`Egress`], the proxy
+//! session of a prepare, and [`BuildStore`], the log of a build. Paths
 //! that ports take are [`RelativePath`]s, the citation path rule of the
 //! domain; the paths a tree holds are [`TreePath`]s, which also carry
 //! names an agent cannot cite (ADR-018). An [`ImageRef`] carries who
@@ -27,10 +30,13 @@
 extern crate alloc;
 
 pub mod agent;
+pub mod build_store;
 pub mod clock;
 pub mod contract;
 pub mod data;
 pub mod debug_ticket;
+pub mod egress;
+pub mod environment;
 pub mod evidence;
 pub mod forge;
 pub mod git;
@@ -47,10 +53,16 @@ pub use agent::{
     Agent, FixRequest, PreviousTriage, ReproductionRequest, RootCauseReport, RootCauseRequest,
     TriageReport, TriageRequest, Written,
 };
+pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use clock::Clock;
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};
 pub use debug_ticket::{
     DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError,
+};
+pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
+pub use environment::{
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, NODE_TEST, PLANT_TEMPLATES,
+    PLANT_TOKEN_MARK, PLANT_TOKEN_PREFIX, PlantTemplates, ProposalReport, VITEST, plant_token,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};

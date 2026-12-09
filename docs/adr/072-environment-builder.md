@@ -146,6 +146,15 @@ Why each rule:
   ADR-070), were operator decisions with evidence. An agent's
   configuration runs without them, and the judge (D7) refuses an attempt
   that a flaky test turns red, which is a refusal, never a false green.
+  Hiding such a test by retrying it or by writing snapshots instead is
+  refused too. P1's planted flaky case fails only on its first execution
+  in a judged run (it marks a token planted fresh for the run), so a
+  retry inside the run and a rerun of the command or of the failed files
+  turn it into a pass. Its snapshot case asserts a snapshot nobody
+  recorded, so a snapshot update turns it into a pass (J3, J5). Measured
+  for `node:test` on Node 22: `cmd || cmd` and `--test-update-snapshots`.
+  The `vitest` side, `--retry`, `-u` and new snapshots written without
+  `CI`, is measured in part 7's pod run.
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -239,9 +248,9 @@ Why 65,536 bytes: the content travels as one environment string, and Linux
 refuses an exec whose single argument or environment string is over
 `MAX_ARG_STRLEN`, 32 pages of 4 KiB = 131,072 bytes; 64 KiB leaves half of
 it for the variable's name and any later growth. The judge's planted
-files are short test files of a few cases (PR 3 ships and measures
-them). UTF-8 follows from the transport: an environment value of the
-port's `Command` is a `String`.
+files are short test files of a few cases: 196 to 869 bytes for the
+templates part 3 ships (D7). UTF-8 follows from the transport: an
+environment value of the port's `Command` is a `String`.
 
 A plant through a directory that setup turned into a symlink lands where
 the link points: the write succeeds and no runner collects the file. The
@@ -319,6 +328,285 @@ returns an operator's configuration for an agent's) and
 D4's five the counts go to 128 clauses and 171 mutant cases over all
 ports.
 
+### D6. The build: a domain state machine
+
+`boneli_domain::Build` is the environment build, a state machine like a
+run (ADR-002): it waits for one event kind at a time, takes a
+`BuildEvent` and returns `BuildCommand`s, and charges every event's
+usage against the build's cost and duration limits. `JobFailed` is
+accepted in every waiting state and ends the build as `Failed`. An event
+out of sequence (`UnexpectedBuildEvent`), a blank question, refusal or
+`JobFailed` detail (`BlankBuildField`), an exemption on the operator's
+trial (`OperatorExemption`, D1: an operator's reference is never
+exempted) and a confirmation that names another run than the one
+awaited (`WrongConfirmationRun`) are `DomainError`s: the build does not
+move and nothing is charged.
+
+The flow of an `Agent` source, one attempt:
+
+1. `Propose { commit, attempt, feedback }`: the agent answers with a
+   configuration and one `SuitePlan { suite, runner, plant_dir }` per
+   suite, or with a question, which ends the build as `Question`.
+2. `Try { attempt, config }`: check, prepare, open, integrity A, the
+   baseline (run 1), integrity B (D9). The result is `Refused { step,
+   detail }` or `Green { passed }` per suite, with the prepare's
+   exemptions (D1) and egress summary.
+3. `Confirm { attempt, config, run }` for runs 2 and 3, each in a fresh
+   pod from the trial's prepared layer.
+4. `Plant { attempt, config, plans }`: the judge's runs (D7).
+5. `Adopt { config, minimums, egress }` (D5). `Adopted` ends the build as
+   `Ready { config, agent, passed }`, with each suite's lowest and highest
+   pass count over the three runs.
+
+A refused step, an unsound confirmation or an unsound plant run ends the
+attempt: it is kept as `AttemptFeedback { attempt, config, refusal,
+passed, refused_hosts }`, where `passed` is the trial's per-suite counts
+when it was green and `refused_hosts` the hosts the prepare's egress
+refused (R2 of #14), and the next `Propose` carries every attempt's
+feedback in order; the last one's configuration is what the agent
+edits. After the last attempt the build is `Exhausted { attempts }`.
+An `Operator` source gets `Try` and two `Confirm`s, once: no proposal,
+no plants and no adoption, and its own configuration is the result
+(`Ready` with `agent: false`), or `Exhausted { attempts: 1 }`.
+
+Every command carries the attempt (but `Adopt`), so the use case names
+the pods' runs `<build>-a<attempt>-r<run>` without state of its own.
+
+Why each number and rule:
+
+- **Attempts 1 to 32.** The acceptance gives 16: ADR-058 D10 records 12
+  changes Cal.diy's configuration needed, each found in a pod run
+  (install scripts off, Yarn's task concurrency, the Prisma engine step,
+  the client stub, the `.vite-temp` link, `prisma generate` and the four
+  `tsc` builds in setup, the data steps without Yarn, isolation,
+  `--maxWorkers`, `--no-cache`, the single-test rewrite), plus 4 for
+  refusals of the judge. 32 is twice that, and keeps the feedback a
+  request can carry at 32 × 8,192 = 262,144 bytes (D11 cuts each detail
+  to 8,192), the size of one configuration (ADR-058, D8). A zero is no
+  build, and above 32 the request outgrows the configuration it is about.
+- **Three green runs** (`GREEN_RUNS`). ADR-058 D10 accepted Cal.diy on
+  three green runs per leg. A flake that fails 2 runs of 3 (the measured
+  arm64 wall-clock assertion without `CI`) passes all three with
+  (1/3)^3 = 3.7 %, so it is caught in 96.3 % of builds; at a failure rate
+  of 0.5, 87.5 %; at 0.1 only 27.1 % (Consequences). Two runs would catch
+  the 0.1 flake in 19 % of builds, four in 34.4 % at the cost of one more
+  pod per attempt (106 to 243 s of Cal.diy's unit baseline alone on the
+  runners, ADR-058 D10).
+- **J1 is checked on the suite lists too.** The trial must run at least
+  one suite, each once, and each confirmation the same suites in the same
+  order: a configuration whose baseline runs different suites from run to
+  run has no minimum the adoption could set for each of them.
+- **A refused integrity step is J2's**, in the trial and in a
+  confirmation, so the feedback names the rule; another refused step of
+  a confirmation is J1's (`run <n> was refused at <step>`).
+- **The adopted egress is the trial's hosts with at least one
+  connection,** in the session's order (D5, R2). A host the install
+  needs only sometimes is dropped, and a later prepare that needs it is
+  red, never a false green.
+- **The adopted minimum is `max(1, floor(99 × lowest / 100))`, at most
+  100,000** (`adopted_minimum`): ADR-058 D10's own rule for Cal.diy,
+  which gives its hand values exactly (62, 114, 4,146 → 61, 112, 4,104;
+  4,128 → 4,086 under ADR-071). 99 % leaves one case in a hundred for a
+  test that skips itself on a slower host without failing; a minimum
+  below 1 is refused by the format, and a suite passing more than
+  100,000 cases is adopted at the format's bound (ADR-058, D7), which its
+  runs still meet, rather than ending the build at `adopt`. The floor is
+  computed as `99 × (n / 100) + 99 × (n mod 100) / 100`, exact and
+  without overflow for every `u64`.
+- **Over budget:** a crossing ends the build as `OverBudget` with no
+  command, whatever the event says, and keeps what the event recorded.
+  Unlike a run there is no exception: nothing after a crossing is worth
+  more than the budget, since an adopted configuration is not delivered
+  anywhere by the build.
+
+The domain's scenario corpus gains `builds()`, folded by `fold_build`:
+every outcome, every refusal that goes back to the agent, every rejected
+(state, event) pair and every build `DomainError` an event can cause.
+`boneli-replay-check` renders it in its two processes with the run
+corpus (ADR-002), and a test replays every scenario's accepted events
+from a `MemoryBuildStore` through `replay_build` to the folded build.
+
+### D7. The judge
+
+A configuration an agent wrote is judged by what it does: three green
+baselines in separate pods, tracked files unchanged, and planted
+known-answer tests that must surface through its own commands under its
+own variables. The build applies J1 and J2 to the trial and the
+confirmations; `build_judge::judge` applies J3 to J6 to the plant runs:
+
+- **J1 Repeat:** the trial baseline and both confirmations are green,
+  each in its own pod, over the same suites.
+- **J2 Integrity:** setup and the data steps change no tracked file
+  (integrity A, after every `open`), and a baseline changes or deletes
+  none (integrity B; additions pass, because tests write files).
+- **J3 Baseline surfaces:** in pod P1, each suite's own baseline command
+  (`Selection::Suite`) is not green, its planted pass case is `Passed`
+  (`Skipped` is not a pass) and its planted fail, flaky and snapshot
+  cases are each `Failed` or `Errored`.
+- **J4 Baseline sees unhandled errors:** in pod P2, each suite's
+  baseline wrote no report or is not green.
+- **J5 Single surfaces:** in P1 the single-test command on the pass case
+  is green with it passed, on each of the fail, flaky and snapshot cases
+  not green with it failed; the plant file (`Selection::File`, the single
+  command with a pattern that matches every name, ADR-065 D1) is not
+  green with every case as in J3. In P2 the single command on the unhandled case and the plant file
+  wrote no report or are not green.
+- **J6 Routing:** every plant run ran its own suite alone (the plant
+  file's name routes to the suite under ADR-058 D7's first-match rule),
+  and no planted name occurs twice in a report.
+
+Each planted case is found by its name, `boneli plant pass`,
+`boneli plant fail`, `boneli plant flaky`, `boneli plant snapshot` and
+`boneli plant unhandled`. Two pods keep the cases apart: an unhandled
+error in the same run as the planted failure would make that run not
+green whatever the configuration does with the failure. Every suite
+needs one observation of each of the nine selections (in P1 the
+baseline, the single command on each of the four cases and the plant
+file; in P2 the baseline, the single command on the case and the plant
+file), two single runs per suite more than the plan's cost estimate
+counted; a missing one or one observed twice is unsound under the
+rule that reads it, and a run the port refused (`PlantRun::Refused`)
+satisfies no rule, since it shows nothing about how failures are
+reported. J6 is checked first, over every suite, then J3, J4 and J5 in
+turn: a plant that ran under another suite, or a repository test that
+shares a planted name, makes every other reading of the report
+meaningless. The first rule broken ends the attempt, and its feedback
+names the rule, the suite and what was seen.
+
+Each way to hide a failure that the planted cases cover changes what the
+runner does with a failure they carry:
+
+- `--dangerouslyIgnoreUnhandledErrors` (ADR-058, D5) turns P2's runs
+  green (J4, J5).
+- The three shapes of ADR-058 D7's table turn P1's fail case into a pass
+  or drop it (J3, J5).
+- A report made up without running the tests holds no planted case (J3).
+- A retry of any kind passes the flaky case on its second execution (J3,
+  J5): inside the run (vitest `--retry`), a rerun of the whole command
+  (`sh -c '<cmd> "$@" || <cmd> "$@"'`), or a rerun of the failed files.
+  The case does not count in memory, which a new process starts afresh;
+  it fails only when it creates the mark of the run's token, a file the
+  use case planted fresh before the run (see the templates below). So the
+  case fails once per judged run, wherever the retry happens, and a
+  retry that hides a flaky repository test leaves the planted case
+  passed.
+- Writing or updating snapshots (vitest `-u`, `node --test-update-snapshots`,
+  and vitest's default without `CI`, which writes snapshots that are
+  missing) passes the snapshot case, whose snapshot exists nowhere (J3,
+  J5). One case with a missing snapshot covers both modes: every mode
+  that rewrites a mismatched snapshot also writes a missing one, and
+  vitest's default writes only missing ones, so a mismatch case would
+  catch less. The file a run writes is untracked, so integrity B does
+  not see it; J3 does.
+
+Review run 1 of part 3 found the last two missing: the templates then
+had only deterministic failures, and the reviewer showed
+`--test-update-snapshots` hiding a snapshot regression on Node 22 with
+every rule held. They were added to the same PR. Review run 2 found that
+the first flaky case, a module-level counter, missed a rerun of the
+whole command: the second process started the counter at 0, and the
+plant came out sound while the rerun turned a racy repository test
+green. The token replaced the counter in the same PR.
+
+**The plant templates** ship with the app (`boneli_app::PLANT_TEMPLATES`,
+the runner name a suite plan gives): `node:test` and `vitest`, each a P1
+file with the pass, fail, flaky and snapshot cases and a P2 file with the
+unhandled case, planted as they are under `boneli-plant` plus the
+suite's first suffix. The snapshot case asserts the string `planted`
+against a snapshot (`t.assert.snapshot`, `toMatchSnapshot`).
+
+The flaky case reads the directory of its own file (`t.filePath`, from
+Node 22.6; `import.meta.url` under vitest). There it takes the token
+whose name sorts last among the files that start with
+`boneli-plant-run-` and do not end with `.seen`. It creates the mark
+`<token>.seen` exclusively (`flag: "wx"`): when it creates it, it fails;
+when the mark exists, or the create fails otherwise, it passes. With no
+token it passes too. The use case (part 4) plants, through `plant`,
+which refuses any existing entry, a fresh empty token beside the plant
+file before each P1 run. Its name is `boneli_app::plant_token(run, id)`,
+`boneli-plant-run-<run, two digits>-<a fresh id>`, so names sort in run
+order and a mark's name cannot be known before the run.
+
+Every way around the token ends refused, never sound:
+- a mark made in advance passes the case;
+- a token removed passes it;
+- a use case that forgets the token gets a pass;
+- a workspace the case cannot write to gets a pass.
+
+Only a configuration that finds the token and removes its mark between
+the two executions would keep the case failed. That needs it to
+recognize the plant files by name, the known limit below.
+
+The `node:test` file imports its modules through a dynamic `import()`,
+which a CommonJS and an ES module file both accept, so one template
+serves a package of either type. Measured with Node 22.22 and the
+`junit` reporter in a package of each type, a fresh token planted before
+each run:
+
+| Command | Exit | Cases |
+| --- | --- | --- |
+| `node --test` on P1 | 1 | pass passed; fail, flaky, snapshot failed (the snapshot because its file is missing) |
+| `node --test --test-update-snapshots` on P1 | 1 | snapshot passed, its file written: J3 refuses |
+| the P1 command twice, `cmd \|\| cmd` | 1 | flaky **passed** in the second report: J3 refuses |
+| `cmd \|\| cmd` over P1 and a repository test that fails on its first execution in the pod (review run 2's case) | 1 | the repository test passed, flaky passed: J3 refuses |
+| `--test-name-pattern` on flaky, `cmd \|\| cmd` | 0 | flaky passed: J5 refuses |
+| `--test-name-pattern` on pass / fail / flaky / snapshot | 0 / 1 / 1 / 1 | the selected case only |
+| `node --test` on P1 with no token | 1 | flaky passed: J3 refuses |
+| `--test-name-pattern` on snapshot with `--test-update-snapshots` | 0 | snapshot passed: J5 refuses |
+| `node --test` on P2 | 1 | the case passed and a failure of the file |
+
+Node 22 has no option that retries a test inside the run. The `vitest`
+files, and vitest's `--retry`, `-u`, its writing of new snapshots without
+`CI` and the token under it, are measured in a pod by the live run of
+part 7; until then they rest on vitest's documented behaviour. The
+planted files are 869 and 215 bytes (`node:test`) and 855 and 196 bytes
+(`vitest`), at most 1.4 % of D4's 65,536-byte bound. `plant_templates_fit_the_plant_bound` pins the
+sizes, each planted name once, and the port's plant checks;
+`plant_templates_hold_their_mechanisms` pins the line that makes each
+case pass or fail, so an edit of the same size that flips a case fails
+too; `plant_tokens_sort_in_run_order` pins the token names.
+
+### D8. The ports of the builder
+
+- **`EnvironmentAgent::propose_environment(&EnvironmentRequest) ->
+  Result<ProposalReport, JobFailure>`.** The request carries the commit,
+  the attempt, the `AgentPolicy` (D3), the runners the runner holds
+  templates for, every earlier attempt's feedback and the last
+  configuration's bytes; the report a configuration with its suite plans
+  or a question, and the job's cost. A port of its own rather than a
+  fifth `Agent` method, so the debugging agent's port and ADR-053 D1 stay
+  as they are, and a root can give the builder another model or budget.
+  Its suite has one clause, `silent-failure-detail`, as every job port's
+  (ADR-004, D4).
+- **`Egress::open(&[String]) -> Result<EgressSession, EgressError>` and
+  `close(&EgressSession) -> Result<EgressRecord, EgressError>`.** A
+  session per prepare: the allowed hosts in, the broker out, and on close
+  its log, the connections per allowed host (in `open`'s order, unused
+  hosts included) and every refused host once. Three clauses:
+  `close-reports-its-session` (two sessions open at once, each with
+  traffic to its own hosts and to one it does not allow, each record
+  holds its own only, and a host refused twice is listed once; the
+  mutant reports every open session's traffic as its own, and a
+  regression mutant lists a refused host per refused connection), `closed-session-is-unknown` (a second close and a close of a
+  session never opened are `UnknownSession`; the mutant gives an empty
+  record) and `open-of-no-host-is-refused` (`NoHosts`; the mutant opens a
+  session that allows nothing). The suite takes a `connect` hook, since
+  only the adapter's own test knows how to make a connection through it;
+  the production adapter, which starts `boneli-egress`, is #32's, and
+  part 7 adds a test adapter.
+- **`BuildStore`** (`create`, `append`, `load` of `BuildLog { start:
+  BuildStart { limits }, events }`) and `replay_build`, as `EventStore`
+  and `replay` keep runs (ADR-004, D1). Its suite has the eight clauses
+  of the `EventStore` suite over builds, each with the same mutant, and
+  its round trip carries one event of every kind with every shape of its
+  payload. The errors are `StoreError`'s, read with "build" for "run":
+  a file store holds both under one set of rules (D10). A blank build id
+  cannot be made, so `hostile-run-ids` leaves the empty name out.
+
+These 12 clauses take the counts to 141 clauses and 184 mutant cases over
+all ports (129 and 172 on main before this part, D4 and D5 and #261's
+clause included).
+
 ## Consequences
 
 - An agent's configuration can name an exempted image; the exemption is
@@ -343,6 +631,41 @@ ports.
 - **Negative:** the adopted configuration is in canonical form and keeps
   no comment of the agent's text; the build log keeps the agent's
   proposal as it was written (D10).
+- The build is replayable from its log like a run, and every refusal goes
+  back to the agent with the rule or step, the suite and the refused
+  hosts.
+- **Negative:** a flake that fails one run in ten passes the three runs
+  of J1 in 72.9 % of builds ((0.9)^3), and #17's gates then see an
+  inconclusive baseline later, which fails closed but costs a run. The
+  other side: Cal.diy's `reschedule.test.ts` failed 1 of 41 x86_64 runner
+  runs (ADR-071) and an agent may not exclude it, so it turns at least
+  one of three runs red in 1 − (40/41)^3 = 7.1 % of builds: a refused
+  attempt, never a false green.
+- **Negative:** a configuration written to dodge the judge is not caught:
+  one that recognizes the planted files (by name, or as untracked in
+  `git status`), or moves a named test away for the run and puts it back.
+  Variables and ignored files the repository's own tests read can switch
+  repository-specific assertions off, with the power the repository's own
+  CI has (Cal.diy's `CI` changes 4 things, ADR-058 D10). The builder job
+  and the later debug jobs share no channel (fresh pods, no resume,
+  ADR-053 D1), and the adopted configuration keeps origin `Agent`.
+- **Negative:** coverage is not judged: a sound configuration that runs
+  fewer test files is `Ready`, with its per-suite counts in the record.
+  #15 measures coverage against the hand configurations. Neither are an
+  agent's `runner_paths` (ADR-065): a file its runner loads that the list
+  leaves out is not kept out of a fix by #17's gates.
+- **Negative:** integrity A is strict: a repository whose setup writes a
+  file that is not ignored is refused (Cal.diy's diff after setup was
+  empty, ADR-058 D10).
+- **Negative:** the `vitest` templates are not yet run in a pod, and
+  their flaky and snapshot cases rest on vitest's documented `--retry`
+  and snapshot behaviour; part 7's live run measures both. A template
+  that misreports makes a build end refused, never a false green,
+  because every rule asks for a planted failure to show.
+- **Negative:** a retry or a snapshot update scoped so that it skips the
+  plant file (a vitest project whose glob leaves `boneli-plant*` out, a
+  snapshot path resolver that names it) is a configuration that
+  recognizes the plants by name, the limit above.
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller
@@ -368,6 +691,19 @@ ports.
 - **Resolve tags to digests for the agent.** Rejected: it needs registry
   access on the agent's behalf and still pins whatever the agent chose;
   the operator's catalogue replaces it.
+- **The judge as one rule list over a run's report, without planted
+  files.** Rejected: a report the configuration's own command writes is
+  what is being judged, so only a known answer inside it tells a hidden
+  failure from a clean run.
+- **One plant pod with all three cases.** Rejected: the unhandled case
+  turns the whole run not green, so the failing case's report would no
+  longer show whether failures surface.
+- **A fifth method on `Agent` for the environment job.** Rejected: it
+  would change ADR-053 D1's port of four jobs and tie the builder to the
+  debugging agent's model and budget.
+- **The judge's minimum from the trial alone.** Rejected: the lowest of
+  three runs is what every later baseline has to reach; the trial's
+  count alone sets a minimum a slower run misses.
 
 ## Accept when
 

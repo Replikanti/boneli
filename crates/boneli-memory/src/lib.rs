@@ -3,7 +3,8 @@
 //! One adapter crate holds the in-memory adapter of every port: there is no
 //! dependency, `unsafe` or I/O boundary between them that separate crates
 //! would protect, and every consumer needs several. The job adapters
-//! ([`MemoryAgent`], [`MemoryVerifier`], [`MemoryForge`]) answer from a
+//! ([`MemoryAgent`], [`MemoryVerifier`], [`MemoryForge`],
+//! [`MemoryEnvironmentAgent`]) answer from a
 //! script of plain data and record every request (a scripted failure
 //! carries the transcript it names, ADR-069); the stores keep their
 //! data in a `BTreeMap`. [`MemorySandbox`] runs scripted [`Program`]s in a
@@ -11,7 +12,9 @@
 //! own snapshot and diff formats ([`pack_tree`]), [`MemoryImageStore`] a
 //! fixed set of images, and [`MemoryDataSnapshot`] databases as lists of
 //! rows; [`MemoryReplica`] serves scripted test reports and keeps one copy
-//! of the data per run. Each adapter passes its port's contract suite in
+//! of the data per run; [`MemoryEgress`] counts the connections a test
+//! makes through a session and [`MemoryBuildStore`] keeps build logs.
+//! Each adapter passes its port's contract suite in
 //! `boneli_app::contract` (`tests/contract.rs`; the `Evidence` suite in the
 //! unit tests of `src/evidence.rs`), and the mutant table of
 //! `boneli-replay-check` shows that every clause of those suites can fail.
@@ -25,6 +28,8 @@
 mod agent;
 mod clock;
 mod data;
+mod egress;
+mod environment;
 mod evidence;
 mod forge;
 mod git;
@@ -42,13 +47,15 @@ use boneli_domain::Transcript;
 pub use agent::{AgentRequest, AgentScript, MemoryAgent};
 pub use clock::{SequentialIds, StepClock};
 pub use data::MemoryDataSnapshot;
+pub use egress::MemoryEgress;
+pub use environment::MemoryEnvironmentAgent;
 pub use evidence::MemoryEvidence;
 pub use forge::{ForgeRequest, ForgeScript, MemoryForge};
 pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpack_tree};
 pub use image::MemoryImageStore;
 pub use replica::{MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, ReplicaScript, Surface};
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
-pub use store::MemoryEventStore;
+pub use store::{MemoryBuildStore, MemoryEventStore};
 pub use verifier::{MemoryVerifier, VerifierRequest, VerifierScript};
 
 /// A scripted job failure: what [`JobFailure::new`] gets.

@@ -4,7 +4,7 @@
 use std::process::Command;
 
 use boneli_domain::patch_corpus::cases;
-use boneli_domain::scenarios::all;
+use boneli_domain::scenarios::{all, builds};
 use boneli_replay_check::{
     Probe, RENDERED_APP_FMT_IMPLS, RENDERED_FMT_IMPLS, app, first_difference, mutants, parse_probe,
     render,
@@ -53,6 +53,15 @@ fn two_processes_produce_identical_debug_output() {
         .collect();
     let names: Vec<&str> = all().iter().map(|s| s.name).collect();
     assert_eq!(headers, names, "the harness skipped or reordered scenarios");
+    let build_headers: Vec<&str> = out_a
+        .lines()
+        .filter_map(|line| line.strip_prefix("build-scenario "))
+        .collect();
+    let build_names: Vec<&str> = builds().iter().map(|s| s.name).collect();
+    assert_eq!(
+        build_headers, build_names,
+        "the harness skipped or reordered build scenarios"
+    );
     let patch_headers: Vec<&str> = out_a
         .lines()
         .filter_map(|line| line.strip_prefix("patch-case "))
@@ -89,7 +98,7 @@ fn two_processes_produce_identical_debug_output() {
             .lines()
             .filter(|l| l.starts_with("blank-status "))
             .count(),
-        3
+        4
     );
     assert_eq!(
         out_a

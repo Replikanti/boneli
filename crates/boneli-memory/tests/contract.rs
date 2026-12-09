@@ -13,10 +13,10 @@ use boneli_app::{
 };
 use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerdict};
 use boneli_memory::{
-    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryDataSnapshot, MemoryEventStore,
-    MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryVerifier,
-    Program, Response, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE,
-    Write, pack_tree, unpack_tree,
+    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryBuildStore, MemoryDataSnapshot,
+    MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit,
+    MemoryImageStore, MemorySandbox, MemoryVerifier, Program, Response, ScriptedFailure,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, unpack_tree,
 };
 
 /// The status the silent-failure fixtures report.
@@ -96,6 +96,76 @@ fn in_memory_event_store_passes_contract() {
 // The Evidence suite runs in the unit tests of `src/evidence.rs`: its
 // `tampered-content-rejected` clause writes behind the store, which only
 // test code inside the crate may do (ADR-004, D9).
+
+#[test]
+fn in_memory_build_store_passes_contract() {
+    assert_eq!(contract::build_store::run(MemoryBuildStore::new), Ok(()));
+}
+
+#[test]
+fn in_memory_egress_passes_contract() {
+    assert_eq!(
+        contract::egress::run(MemoryEgress::new, |egress, session, host| {
+            egress.connect(session, host)
+        }),
+        Ok(())
+    );
+}
+
+#[test]
+fn in_memory_environment_agent_passes_contract() {
+    assert_eq!(
+        contract::environment_agent::run(|| SilentFailure {
+            adapter: MemoryEnvironmentAgent::new(fails()),
+            status: String::from(STATUS),
+        }),
+        Ok(())
+    );
+}
+
+/// The agent answers in order, records every request, and fails by name
+/// once its script is used up.
+#[test]
+fn environment_agent_answers_in_order() {
+    use boneli_app::{EnvironmentAgent, EnvironmentProposal, ProposalReport};
+    let base = CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("sha");
+    let question = ProposalReport {
+        proposal: EnvironmentProposal::Question {
+            text: String::from("which image?"),
+        },
+        cost_micro_usd: 7,
+    };
+    let agent = MemoryEnvironmentAgent::new(vec![Response::Answer(question.clone())]);
+    let mut request = contract::environment_agent::sample(&base);
+    assert_eq!(agent.propose_environment(&request), Ok(question));
+    request.attempt = 2;
+    let failed = agent.propose_environment(&request).expect_err("used up");
+    assert!(
+        failed.detail().contains("propose_environment"),
+        "{failed:?}"
+    );
+    let attempts: Vec<u32> = agent.requests().iter().map(|r| r.attempt).collect();
+    assert_eq!(attempts, vec![1, 2]);
+}
+
+/// A closed session's broker counts nothing more, and two sessions get
+/// distinct sockets.
+#[test]
+fn egress_counts_only_open_sessions() {
+    use boneli_app::Egress;
+    let egress = MemoryEgress::new();
+    let hosts = vec![String::from("a.example:443")];
+    let first = egress.open(&hosts).expect("open");
+    let second = egress.open(&hosts).expect("open");
+    assert_ne!(first.broker.socket, second.broker.socket);
+    egress.connect(&first, "a.example:443");
+    let record = egress.close(&first).expect("close");
+    assert_eq!(record.log, b"allow a.example:443\n".to_vec());
+    egress.connect(&first, "a.example:443");
+    assert_eq!(egress.open_sessions(), vec![second.id.clone()]);
+    let record = egress.close(&second).expect("close");
+    assert_eq!(record.connections, vec![(String::from("a.example:443"), 0)]);
+}
 
 #[test]
 fn in_memory_clock_passes_contract() {
@@ -2460,5 +2530,35 @@ fn sandbox_failure_details_are_never_blank() {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+}
+
+/// A build log holds the accepted events only, and replaying it gives the
+/// build the corpus folded to (ADR-072, D8): every build scenario through a
+/// `MemoryBuildStore`.
+#[test]
+fn build_logs_replay_to_the_folded_build() {
+    use boneli_app::{BuildStart, BuildStore, replay_build};
+    use boneli_domain::BuildId;
+    use boneli_domain::scenarios::{builds, fold_build};
+    let store = MemoryBuildStore::new();
+    for scenario in builds() {
+        let trace = fold_build(&scenario).expect("valid limits");
+        let id = BuildId::new(scenario.name.to_owned()).expect("not blank");
+        let start = BuildStart {
+            limits: scenario.limits,
+        };
+        store.create(&id, &start).expect("create");
+        let mut emitted = Vec::new();
+        for (event, entry) in scenario.events.iter().zip(&trace.entries) {
+            if let Ok(commands) = &entry.result {
+                store.append(&id, event).expect("append");
+                emitted.extend(commands.iter().cloned());
+            }
+        }
+        let log = store.load(&id).expect("load");
+        let (build, commands) = replay_build(&id, &log).expect("an accepted log replays");
+        assert_eq!(build, trace.build, "{}", scenario.name);
+        assert_eq!(commands, emitted, "{}", scenario.name);
     }
 }
