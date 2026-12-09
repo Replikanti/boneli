@@ -2508,6 +2508,32 @@ fn artifact_fits_prepare_tmp() {
     refused_at(&text(131_071, &[65_536, 1]), "prepare.artifact");
 }
 
+/// A configuration with artifacts needs one Prepare task more than the
+/// loader's minimum for one container: an append holds the anchor, the
+/// exec's first stage until it is reaped, and `sh`, `printf`'s subshell
+/// and `base64` at once (ADR-070, D5). Without artifacts the minimum
+/// stays containers + 3.
+#[test]
+fn artifacts_need_the_append_peak_in_processes() {
+    let prepare = |text: &str, n: u32| {
+        edit(
+            text,
+            "processes = 1024\ncpu_millis = 4000\nworkspace_bytes = 4294967296",
+            &format!("processes = {n}\ncpu_millis = 4000\nworkspace_bytes = 4294967296"),
+        )
+    };
+    let detail = refused_at(&prepare(&one_artifact(), 4), "limits.prepare.processes");
+    assert!(
+        detail.starts_with("limits.prepare.processes: 4 is below 5:"),
+        "{detail}"
+    );
+    assert!(detail.contains("ADR-070, D5"), "{detail}");
+    let c = accepted(&prepare(&one_artifact(), 5));
+    assert_eq!(c.prepare_limits.processes, 5);
+    assert_eq!(c.prepare.artifacts.len(), 1);
+    assert_eq!(accepted(&prepare(VALID, 4)).prepare_limits.processes, 4);
+}
+
 /// `redirect_hosts` holds 1 to 4 host names without a port or an
 /// address, canonical and unique; upper case is folded.
 #[test]

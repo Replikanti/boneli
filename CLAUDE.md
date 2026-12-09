@@ -553,10 +553,11 @@ PostgreSQL, a database copy per run and Node's `junit` reporter; it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::artifact_placement` places an operator artifact
 of 200,000 bytes, served by an in-test fake origin, into a real `node:22`
-Prepare pod of 4 processes with the image's own `sh`, `mkdir` and
-`base64`, checks it with `sha256sum` in a step and reads the sealed copy
-in a `Verify` pod (ADR-070, D4); it prints the time of every placement
-exec. Its `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
+Prepare pod of 5 processes, the loader's minimum with artifacts
+(ADR-070, D5), with the image's own `sh`, `mkdir` and `base64`, checks
+it with `sha256sum` in a step and reads the sealed copy in a `Verify`
+pod (ADR-070, D4); it prints the time of every placement exec. Its
+`replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
 the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and

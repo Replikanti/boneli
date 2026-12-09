@@ -209,7 +209,7 @@ but costs more; see Alternatives.
 | `io` | 30 s | chosen | One read or write without progress. Equal to one hop's `connection`, so a single stalled read never outlasts what a hop may spend; 7 × the slowest whole measured fetch. |
 | Attempts per request | 2 | ADR-066 D3 | One repeat when the request was never written; at most 6 dials per artifact. |
 | `CHUNK_BYTES` | 98,301 | derived | `MAX_ARG_STRLEN` is 131,072 bytes with its NUL; `4·⌈k/3⌉ ≤ 131,071` gives `k ≤ 98,301` (ADR-048, D3). Either measured asset is 127 chunks (98,301 × 126 = 12,385,926 < 12,395,685). At ADR-056 D7's 3.5 to 6.6 ms per append that is 0.44 to 0.84 s; at the 9.8 to 31.9 ms measured in part 2 (below), 1.2 to 4.1 s. |
-| Peak tasks of an append | 4 | derived | Anchor, `sh`, the `printf` subshell and `base64`; equal to the loader's minimum for a one-container pod (containers + 3), so artifacts need no larger `processes` limit. |
+| Peak tasks of an append | 5 | derived + measured | The anchor of the Prepare pod's one container; the exec's first stage, which lets the second stage go and only then exits, and which the runner reaps after that (ADR-042 D3), so it is still charged to the pod while the line starts (ADR-050 counts it for every exec); and the line's own three, `sh`, the subshell that runs `printf` and `base64`, since a shell forks both sides of a pipeline. One more than the loader's minimum for one container (containers + 3), so a configuration with artifacts is refused below `limits.prepare.processes = 5`. Measured below. At 4 an append fails with `Cannot fork` whenever the first stage is still there when `sh` forks its second child; a line of two tasks (`exec base64` on a here-document) would fit 4, but bash writes a here-document larger than a pipe into a file in `/tmp`, the tmpfs whose fit the row above proves, and dash forks a writer for one over 4,096 B anyway (both from the shells' sources, not measured here). |
 | Placement deadline | 30 s + bytes / 1 MiB/s | derived | The fetch's `connection` and `min_rate` for one hop's worth of exec round trips: 41.9 s for the arm64 asset against 0.44 to 4.1 s of appends. Each line and the read-back get what is left, at least 1 ms; with none left the placement stops. Lower fails a loaded runner's placement that would finish; higher only delays the failure of a hung exec, which each line's wall limit bounds anyway. |
 
 Measured in part 2, `replica::artifact_placement` (dev host, x86_64,
@@ -221,6 +221,27 @@ in all. Full-chunk appends in a real pod are slower than ADR-056 D7's
 127 chunks take 1.2 to 4.1 s (inferred), still 10 to 34 times inside its
 41.9 s placement deadline. The `oci-acceptance` legs print the same
 lines on both architectures.
+
+Measured in part 3 for the peak, after `replica::artifact_placement`
+failed 2 of the 5 `oci-acceptance` runs of part 3's PR with
+`boneli-artifact: 0: Cannot fork` in its pod of `processes = 4` (run
+48192149699, x86_64, chunk 0; run 48201489252, arm64, chunk 1): a real
+`node:22` Prepare pod on the dev host (Linux 7.3.6, x86_64, 2026-12-09)
+running the start line, three appends (two full chunks and one of
+3,398 B) and an `rm` per round, the pod's `pids.current` read before and
+after every exec and sampled by a thread in between, under 6 CPU
+spinners in a 200 % CPU quota shared with the runner and the pod. Before
+and after every exec `pids.current` was 1 (the anchor) in all 6,600
+appends measured, so nothing of an earlier exec stays charged. At
+`processes = 8`, `pids.peak` was 5 in both loaded runs (900 and 600
+appends; 4 in 900 unloaded ones); whenever a sample read 5,
+`cgroup.threads` listed only 4 (the anchor, `sh`, the subshell,
+`base64`) and the runner's children held the fifth: the exec's first stage, still running or a zombie, in the
+pod's cgroup, its pid one below the line's `sh`. At `processes = 4`, 9
+of 1,800 appends failed with `Cannot fork` (`pids.events` max 9), 9 of
+600 placements of three chunks; unloaded, 1 of 600 appends. At
+`processes = 5`, 0 of 1,800 appends failed, `pids.peak` 5 and
+`pids.events` max 0: no sixth task.
 
 Measured in part 3, `replica::documenso` on the hosted runners of
 `replica-acceptance` (4 CPUs; x86_64 and arm64), 2026-12-09, runs
@@ -288,7 +309,7 @@ Measured in the three runs of D5, per `open` (each run opens two pods):
 | Fresh copy: migrations, users, documents, teams | 171, 5, 1,019, 5 | the same |
 | Template (`pg_database_size`) | 137,388,547-137,536,003 B | 137,404,931-137,658,883 B |
 | Sizing rule (ADR-048) | 409.0-409.3 MB needed (2 copies and 128 MiB of WAL) of 778.4-778.5 MB free | 409.0-409.5 MB of 778.2-778.5 MB |
-| Run pod `memory.peak` | 1.32-1.36 GB | 1.36-1.42 GB |
+| Run pod `memory.peak` | 1.32-1.36 GB | 1.33-1.42 GB |
 | Baseline | 590 cases: 586 passed, 4 skipped (`it.skip`) | the same |
 
 The median is 11.2 s on x86_64 and 8.8 s on arm64, 27 and 34 times
@@ -360,10 +381,13 @@ seed's wall limit (1,800,000 ms) and comments.
 Part 3 is green three times on both legs of `replica-acceptance`, with
 the measured rows of D5 and D7 entered. *Met:* runs 48190070253,
 48192149745 and 48193913753, green on both legs, numbers in D5 and D7.
-*Held:* the D5 row "Peak tasks of an append: 4" does not hold on the
-runners. In `oci-acceptance` on part 3's PR, `replica::artifact_placement`
-(a Prepare pod of `processes = 4`, the loader's minimum for one
-container) failed 2 of 4 runs with `boneli-artifact: 0: Cannot fork`,
-once on x86_64 at chunk 0 (run 48192149699) and once on arm64 at chunk 1
-(run 48201489252). The row stays open until the operator decides how
-the limit or the placement changes; the ADR stays proposed until then.
+*Held, then fixed:* the D5 row "Peak tasks of an append" first said 4
+and did not hold on the runners. In `oci-acceptance` on part 3's PR,
+`replica::artifact_placement` (a Prepare pod of `processes = 4`, then
+the loader's minimum for one container) failed 2 of 5 runs with
+`boneli-artifact: 0: Cannot fork`, once on x86_64 at chunk 0 (run
+48192149699) and once on arm64 at chunk 1 (run 48201489252). The count
+had left out the exec's first stage; the row now says 5, measured, and
+the loader refuses a configuration with artifacts below
+`limits.prepare.processes = 5` (D5). The ADR stays proposed until
+`oci-acceptance` is green on both legs with the new minimum.
