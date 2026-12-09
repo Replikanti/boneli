@@ -5242,8 +5242,9 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        CaseOutcome, CatalogueImage, FailureKind, PreparedId, PulledExemption, Replica,
-        ReplicaConfig, ReplicaError, ReplicaPodId, Selection, TestCase, TestReport,
+        Adoption, CaseOutcome, CatalogueImage, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId,
+        PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo,
+        TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5279,6 +5280,14 @@ pub mod replica {
         "verify-pod-takes-no-broker",
         "closed-pod-is-unknown",
         "release-while-open-fails",
+        "suite-selection-runs-one-suite",
+        "unknown-suite-is-selection",
+        "planted-failure-is-reported",
+        "plant-refuses-existing-path",
+        "closed-pod-export-is-unknown",
+        "adopt-sets-minimums",
+        "adopt-keeps-the-rest",
+        "adopt-refuses-partial-minimums",
     ];
 
     /// The most live copies a fixture may declare: the clause asks for
@@ -5425,6 +5434,11 @@ pub mod replica {
         /// declares, then those its suite commands name, as the adapter
         /// orders them; not empty (ADR-065, D2).
         pub runner_paths: Vec<RelativePath>,
+        /// A file no pod of [`Replicas::config`] holds, in a directory its
+        /// workspace has, whose `File` selection after `plant` reports a
+        /// failed or errored case of it: a planted known failure (ADR-072,
+        /// D4).
+        pub planted_failure: (RelativePath, Vec<u8>),
     }
 
     /// What only the adapter's own test can see.
@@ -5466,7 +5480,15 @@ pub mod replica {
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
-        release_while_open_fails(&make())
+        release_while_open_fails(&make())?;
+        suite_selection_runs_one_suite(&make())?;
+        unknown_suite_is_selection(&make())?;
+        planted_failure_is_reported(&make())?;
+        plant_refuses_existing_path(&make())?;
+        closed_pod_export_is_unknown(&make())?;
+        adopt_sets_minimums(&make())?;
+        adopt_keeps_the_rest(&make())?;
+        adopt_refuses_partial_minimums(&make())
     }
 
     fn call<T>(
@@ -6584,6 +6606,374 @@ pub mod replica {
             clause,
             || format!("open of a released layer gave {reopened:?}, expected UnknownPrepared"),
         )
+    }
+
+    /// `Selection::Suite` runs one suite alone (ADR-072, D4): the first
+    /// suite of [`Replicas::silent`] is a report of one run, named after
+    /// it and green at its own minimum, and its last suite, which writes no
+    /// report, is `NoReport`. An adapter that ran the whole baseline for a
+    /// suite would be `NoReport` for the first too.
+    fn suite_selection_runs_one_suite<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "suite-selection-runs-one-suite";
+        let suites = call(clause, "suites", r.adapter.suites(&r.silent))?;
+        let (Some(first), Some(last)) = (suites.first(), suites.last()) else {
+            return Err(violation(
+                PORT,
+                clause,
+                String::from("fixture: the silent configuration has no suite"),
+            ));
+        };
+        ensure(suites.len() >= 2, PORT, clause, || {
+            format!(
+                "fixture: the silent configuration has {} suite, the clause needs two",
+                suites.len()
+            )
+        })?;
+        let (_, pod) = opened(r, clause, &r.silent)?;
+        let run = run_id("suite");
+        let one = |name: &str| Selection::Suite {
+            suite: String::from(name),
+        };
+        let report = call(
+            clause,
+            "the first suite",
+            r.adapter.test(&pod, &run, &one(&first.name)),
+        )?;
+        ensure(
+            report.green && report.runs.len() == 1 && report.runs[0].suite == first.name,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the suite {:?} alone gave {report:?}, expected one green run of it",
+                    first.name
+                )
+            },
+        )?;
+        let silent = r.adapter.test(&pod, &run, &one(&last.name));
+        ensure(
+            matches!(&silent, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the suite {:?}, which writes no report, gave {silent:?}, expected NoReport",
+                    last.name
+                )
+            },
+        )
+    }
+
+    /// A suite name is matched byte for byte (ADR-072, D4): the first
+    /// suite's name with a blank before or after it, with a zero-width
+    /// space, in upper case, and the empty name are `Selection`.
+    fn unknown_suite_is_selection<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "unknown-suite-is-selection";
+        let suites = call(clause, "suites", r.adapter.suites(&r.config))?;
+        let Some(first) = suites.first() else {
+            return Err(violation(
+                PORT,
+                clause,
+                String::from("fixture: the configuration has no suite"),
+            ));
+        };
+        let name = &first.name;
+        let mut names = vec![
+            format!("{name} "),
+            format!(" {name}"),
+            format!("{name}\u{200B}"),
+            String::new(),
+        ];
+        let upper = name.to_uppercase();
+        if upper != *name {
+            names.push(upper);
+        }
+        let (_, pod) = opened(r, clause, &r.config)?;
+        for other in names {
+            let got = r.adapter.test(
+                &pod,
+                &run_id("suite"),
+                &Selection::Suite {
+                    suite: other.clone(),
+                },
+            );
+            ensure(
+                matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+                PORT,
+                clause,
+                || format!("the suite {other:?} gave {got:?}, expected Selection"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a report holds a failed or errored case of `file`.
+    fn fails_in(report: &TestReport, file: &RelativePath) -> bool {
+        report
+            .runs
+            .iter()
+            .flat_map(|run| run.cases.iter())
+            .any(|c| {
+                c.file == file.as_str()
+                    && matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+            })
+    }
+
+    /// A planted file reaches the runner (ADR-072, D4): after `plant` of
+    /// [`Replicas::planted_failure`], its `File` selection is not green and
+    /// holds a failed or errored case of it.
+    fn planted_failure_is_reported<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "planted-failure-is-reported";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let (file, _) = &r.planted_failure;
+        call(
+            clause,
+            "plant",
+            r.adapter
+                .plant(&pod, core::slice::from_ref(&r.planted_failure)),
+        )?;
+        let report = call(
+            clause,
+            "the planted file",
+            r.adapter.test(
+                &pod,
+                &run_id("plant"),
+                &Selection::File { file: file.clone() },
+            ),
+        )?;
+        ensure(
+            !report.green && fails_in(&report, file),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the planted file {:?} gave {report:?}, expected a failed or errored case of it \
+                 and no green",
+                    file.as_str()
+                )
+            },
+        )
+    }
+
+    /// `plant` writes only where nothing is (ADR-072, D4): planting
+    /// [`Replicas::planted_failure`]'s path again, with content that would
+    /// pass, is `Failed` and leaves the first content, which still fails;
+    /// a path into repository metadata is `Failed` too.
+    fn plant_refuses_existing_path<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "plant-refuses-existing-path";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let (file, _) = &r.planted_failure;
+        call(
+            clause,
+            "plant",
+            r.adapter
+                .plant(&pod, core::slice::from_ref(&r.planted_failure)),
+        )?;
+        let refused = |what: &str, got: Result<(), ReplicaError>| {
+            ensure(
+                matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+                PORT,
+                clause,
+                || format!("plant of {what} gave {got:?}, expected Failed"),
+            )
+        };
+        let again = (file.clone(), b"pass boneli plant again\n".to_vec());
+        refused(
+            "a path that exists",
+            r.adapter.plant(&pod, core::slice::from_ref(&again)),
+        )?;
+        let metadata = (
+            RelativePath::parse(".git/boneli-plant").map_err(|problem| {
+                violation(PORT, clause, format!("suite fixture rejected: {problem:?}"))
+            })?,
+            b"pass boneli plant\n".to_vec(),
+        );
+        refused(
+            "a repository metadata path",
+            r.adapter.plant(&pod, core::slice::from_ref(&metadata)),
+        )?;
+        let report = call(
+            clause,
+            "the planted file",
+            r.adapter.test(
+                &pod,
+                &run_id("plant"),
+                &Selection::File { file: file.clone() },
+            ),
+        )?;
+        ensure(
+            !report.green && fails_in(&report, file),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "after a refused second plant the file {:?} gave {report:?}, expected its first \
+                 content's failure",
+                    file.as_str()
+                )
+            },
+        )
+    }
+
+    /// `export` of an open pod gives its workspace, and of a closed one is
+    /// `UnknownPod` (ADR-072, D4).
+    fn closed_pod_export_is_unknown<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "closed-pod-export-is-unknown";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        call(clause, "export", r.adapter.export(&pod))?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        let got = r.adapter.export(&pod);
+        ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
+            format!("export of a closed pod gave {got:?}, expected UnknownPod")
+        })
+    }
+
+    /// The minimums of every suite, as `suites` gives them.
+    fn minimums(suites: &[SuiteInfo]) -> Vec<(String, u64)> {
+        suites
+            .iter()
+            .map(|s| (s.name.clone(), s.min_passed))
+            .collect()
+    }
+
+    /// `adopt` sets every suite's minimum and the egress it is given
+    /// (ADR-072, D5): each suite's minimum one more (or 1 at the bound),
+    /// and [`Replicas::egress_hosts`] without its last entry, are what
+    /// `suites` and `egress` of the result give.
+    fn adopt_sets_minimums<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "adopt-sets-minimums";
+        let suites = call(clause, "suites", r.adapter.suites(&r.config))?;
+        let wanted: Vec<(String, u64)> = suites
+            .iter()
+            .map(|s| {
+                let next = s.min_passed.saturating_add(1);
+                let next = if next > MAX_ADOPTED_MIN_PASSED {
+                    1
+                } else {
+                    next
+                };
+                (s.name.clone(), next)
+            })
+            .collect();
+        let mut egress = r.egress_hosts.clone();
+        egress.pop();
+        let adopted = call(
+            clause,
+            "adopt",
+            r.adapter.adopt(
+                &r.config,
+                &Adoption {
+                    minimums: wanted.clone(),
+                    egress: egress.clone(),
+                },
+            ),
+        )?;
+        let got = call(clause, "suites of the result", r.adapter.suites(&adopted))?;
+        ensure(minimums(&got) == wanted, PORT, clause, || {
+            format!("the adopted suites are {got:?}, expected the minimums {wanted:?}")
+        })?;
+        let hosts = call(clause, "egress of the result", r.adapter.egress(&adopted))?;
+        ensure(hosts == egress, PORT, clause, || {
+            format!("the adopted egress is {hosts:?}, expected {egress:?}")
+        })
+    }
+
+    /// `adopt` changes nothing but its two fields (ADR-072, D5): adopting
+    /// [`Replicas::config`] and [`Replicas::agent`] with their own
+    /// minimums and egress gives a configuration of the same origin that
+    /// `check` accepts, with the same egress, suite names, suffixes and
+    /// minimums, and whose prepared layer has the same runner paths.
+    fn adopt_keeps_the_rest<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "adopt-keeps-the-rest";
+        for config in [&r.config, &r.agent] {
+            let suites = call(clause, "suites", r.adapter.suites(config))?;
+            let egress = call(clause, "egress", r.adapter.egress(config))?;
+            let adopted = call(
+                clause,
+                "adopt",
+                r.adapter.adopt(
+                    config,
+                    &Adoption {
+                        minimums: minimums(&suites),
+                        egress: egress.clone(),
+                    },
+                ),
+            )?;
+            ensure(adopted.origin == config.origin, PORT, clause, || {
+                format!(
+                    "the adopted configuration's origin is {:?}, the input's {:?}",
+                    adopted.origin, config.origin
+                )
+            })?;
+            call(clause, "check of the result", r.adapter.check(&adopted))?;
+            let hosts = call(clause, "egress of the result", r.adapter.egress(&adopted))?;
+            ensure(hosts == egress, PORT, clause, || {
+                format!("the adopted egress is {hosts:?}, the input's {egress:?}")
+            })?;
+            let got = call(clause, "suites of the result", r.adapter.suites(&adopted))?;
+            ensure(got == suites, PORT, clause, || {
+                format!("the adopted suites are {got:?}, the input's {suites:?}")
+            })?;
+            let paths = |config: &ReplicaConfig| -> Result<Vec<RelativePath>, Violation> {
+                let prepared = prepare(r, clause, config)?;
+                call(clause, "runner_paths", r.adapter.runner_paths(&prepared))
+            };
+            let (before, after) = (paths(config)?, paths(&adopted)?);
+            ensure(before == after, PORT, clause, || {
+                format!("the adopted runner paths are {after:?}, the input's {before:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `adopt` refuses an adoption that does not fit the configuration
+    /// (ADR-072, D5), each `Config`: no minimum for the last suite, a
+    /// minimum for a suite the configuration lacks, a minimum of 0 or one
+    /// over the bound, and an egress host it does not declare.
+    fn adopt_refuses_partial_minimums<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "adopt-refuses-partial-minimums";
+        let suites = call(clause, "suites", r.adapter.suites(&r.config))?;
+        let all = minimums(&suites);
+        let undeclared = String::from("undeclared.boneli.invalid:443");
+        ensure(!r.egress_hosts.contains(&undeclared), PORT, clause, || {
+            format!("fixture: the configuration declares {undeclared}")
+        })?;
+        let mut unknown = String::from("boneli-unknown-suite");
+        while suites.iter().any(|s| s.name == unknown) {
+            unknown.push('x');
+        }
+        let with_first = |minimum: u64| {
+            let mut m = all.clone();
+            if let Some(first) = m.first_mut() {
+                first.1 = minimum;
+            }
+            m
+        };
+        let mut partial = all.clone();
+        partial.pop();
+        let mut extra = all.clone();
+        extra.push((unknown, 1));
+        for (what, minimums, egress) in [
+            ("no minimum for the last suite", partial, Vec::new()),
+            ("a minimum for an unknown suite", extra, Vec::new()),
+            ("a minimum of 0", with_first(0), Vec::new()),
+            (
+                "a minimum over the bound",
+                with_first(MAX_ADOPTED_MIN_PASSED + 1),
+                Vec::new(),
+            ),
+            (
+                "an undeclared egress host",
+                all.clone(),
+                vec![undeclared.clone()],
+            ),
+        ] {
+            let got = r.adapter.adopt(&r.config, &Adoption { minimums, egress });
+            ensure(refused_with_detail(&got), PORT, clause, || {
+                format!("adopt with {what} gave {got:?}, expected Config")
+            })?;
+        }
+        Ok(())
     }
 }
 

@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
-    AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo, ExitStatus,
-    FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId,
-    Selection, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
+    Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo,
+    ExitStatus, FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
+    SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier,
+    WorkspaceBytes,
 };
 use boneli_domain::gate::reproduction_gate;
 use boneli_domain::{
@@ -350,6 +351,30 @@ impl Replica for TreeReplica {
                 detail: String::from("no report scripted for this workspace"),
             }),
         }
+    }
+
+    fn suites(&self, _config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        Err(unused("suites"))
+    }
+
+    fn plant(
+        &self,
+        _pod: &ReplicaPodId,
+        _files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        Err(unused("plant"))
+    }
+
+    fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        Err(unused("export"))
+    }
+
+    fn adopt(
+        &self,
+        _config: &ReplicaConfig,
+        _adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        Err(unused("adopt"))
     }
 
     fn sandbox(&self, _pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {

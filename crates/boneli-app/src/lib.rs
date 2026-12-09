@@ -60,9 +60,10 @@ pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, P
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
-    AgentPolicy, CaseFailure, CaseOutcome, CatalogueImage, FailureKind, PrepareReport, PreparedId,
+    Adoption, AgentPolicy, CaseFailure, CaseOutcome, CatalogueImage, FailureKind,
+    MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, PrepareReport, PreparedId,
     PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection,
-    SuiteRun, TestCase, TestReport,
+    SuiteInfo, SuiteRun, TestCase, TestReport, adopted_values, plant_problem,
 };
 pub use sandbox::{
     BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,

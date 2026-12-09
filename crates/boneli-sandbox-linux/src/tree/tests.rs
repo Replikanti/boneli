@@ -1275,13 +1275,25 @@ fn copy_tree(
 }
 
 /// The seal's copier with a stop flag nothing sets and the disk budget
-/// `budget`.
+/// `budget`, all of it granted.
 fn budgeted(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
     budget: u64,
+) -> Result<u64, TreeError> {
+    granted(root, paths, target, caps, SealBudget::layer_only(budget))
+}
+
+/// The seal's copier with a stop flag nothing sets under `budget`
+/// (ADR-073).
+fn granted(
+    root: BorrowedFd<'_>,
+    paths: &[RelativePath],
+    target: &Path,
+    caps: &Caps,
+    budget: SealBudget,
 ) -> Result<u64, TreeError> {
     static GO: AtomicBool = AtomicBool::new(false);
     super::copy_tree(root, paths, target, caps, &GO, budget)
@@ -1653,7 +1665,7 @@ fn seal_stopped_writes_nothing() {
         &target.0,
         &caps(),
         &stop,
-        u64::MAX,
+        SealBudget::layer_only(u64::MAX),
     ));
     assert_eq!(problem, Problem::Stopped);
     assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
@@ -1808,6 +1820,136 @@ fn default_layer_disk_budget() {
     assert_eq!(FIEMAP_ABOVE_BYTES, 262_144);
 }
 
+/// ADR-073 D1: the total's default, twice the per-layer default and 1 GiB.
+#[test]
+fn default_total_layer_disk_budget() {
+    assert_eq!(crate::DEFAULT_TOTAL_LAYER_DISK_BUDGET, 26_843_545_600);
+    assert_eq!(
+        crate::DEFAULT_TOTAL_LAYER_DISK_BUDGET,
+        2 * 12_884_901_888 + 1_073_741_824
+    );
+    assert_eq!(crate::DEFAULT_TOTAL_LAYER_DISK_BUDGET, 25 << 30);
+}
+
+/// ADR-073 D2: the meter's bound is the smaller of the per-layer budget and
+/// the grant, and its refusal names the one that binds: the total's where
+/// the grant is below the per-layer budget, the per-layer budget's on a tie
+/// and above. Each parenthetical is matched whole, since "(the layer disk
+/// budget)" is no substring of the total's, nor the other way round.
+#[test]
+fn meter_names_the_bound_that_binds() {
+    let layer_text = "(the layer disk budget)";
+    let total_text = "(the total layer disk budget; this seal was granted";
+    for (layer, granted, want) in [
+        (
+            10_000,
+            6_000,
+            Problem::TotalDiskBudget {
+                max: 50_000,
+                granted: 6_000,
+            },
+        ),
+        (10_000, 10_000, Problem::DiskBudget { max: 10_000 }),
+        (6_000, 10_000, Problem::DiskBudget { max: 6_000 }),
+        (0, 0, Problem::DiskBudget { max: 0 }),
+    ] {
+        let bound = layer.min(granted);
+        let mut meter = DiskMeter::new(SealBudget {
+            layer,
+            total: 50_000,
+            granted,
+        });
+        // Inclusive at the bound, refused one byte past it.
+        assert_eq!(meter.add_exact(bound), Ok(()), "{layer} {granted}");
+        assert_eq!(meter.room(), 0);
+        let problem = meter.add_exact(1).expect_err("past the bound");
+        assert_eq!(problem, want, "{layer} {granted}");
+        let text = problem.to_string();
+        let total = matches!(problem, Problem::TotalDiskBudget { .. });
+        assert_eq!(text.contains(total_text), total, "{text}");
+        assert_eq!(text.contains(layer_text), !total, "{text}");
+        assert!(!text.contains("(the layer disk budget;"), "{text}");
+    }
+    assert_eq!(
+        Problem::TotalDiskBudget {
+            max: 50_000,
+            granted: 6_000
+        }
+        .to_string(),
+        "makes the sealed layers take more than 50000 bytes of disk as their seals charge \
+         them (the total layer disk budget; this seal was granted 6000 bytes of it)"
+    );
+}
+
+/// ADR-073 D2 with ADR-064 D3: under a grant below the per-layer budget a
+/// file's data is copied only up to the room the grant leaves: a sparse
+/// source of 1 GiB under a grant of 1 MiB leaves a partial file of the
+/// room and one byte, and the total is named.
+#[test]
+fn total_room_limits_the_data_copy() {
+    let s = Scratch::new("total-sparse");
+    s.mkdir("d");
+    File::create(s.path("d/big"))
+        .expect("create")
+        .set_len(1 << 30)
+        .expect("a sparse 1 GiB");
+    let target = layer("layer-total-sparse");
+    let budget = SealBudget {
+        layer: crate::DEFAULT_LAYER_DISK_BUDGET,
+        total: 3 << 20,
+        granted: 1 << 20,
+    };
+    assert_eq!(
+        refused(granted(
+            s.fd().as_fd(),
+            &[rel("d")],
+            &target.0,
+            &small(100, 100, 2 << 30),
+            budget
+        )),
+        (
+            b"d/big".to_vec(),
+            Problem::TotalDiskBudget {
+                max: 3 << 20,
+                granted: 1 << 20
+            }
+        )
+    );
+    let room = (1 << 20) - 3 * NODE_METADATA_CHARGE;
+    let partial = fs::symlink_metadata(target.path("d/big")).expect("the partial file");
+    assert_eq!(partial.len(), room + 1, "the room and one byte");
+}
+
+/// ADR-073 D1 edge: a grant of exactly one node charges the target and
+/// refuses the first path's directory, by the total.
+#[test]
+fn grant_of_one_node_refuses_the_first_directory() {
+    let s = Scratch::new("total-one-node");
+    s.write("d/f", b"1");
+    let target = layer("layer-total-one-node");
+    assert_eq!(
+        refused(granted(
+            s.fd().as_fd(),
+            &[rel("d")],
+            &target.0,
+            &caps(),
+            SealBudget {
+                layer: crate::DEFAULT_LAYER_DISK_BUDGET,
+                total: NODE_METADATA_CHARGE,
+                granted: NODE_METADATA_CHARGE,
+            }
+        )),
+        (
+            b"d".to_vec(),
+            Problem::TotalDiskBudget {
+                max: NODE_METADATA_CHARGE,
+                granted: NODE_METADATA_CHARGE
+            }
+        )
+    );
+    assert_eq!(fs::read_dir(&target.0).expect("list").count(), 0);
+}
+
 /// ADR-064 D1: the charge of one node, by the worked values.
 #[test]
 fn disk_charge_arithmetic() {
@@ -1819,7 +1961,7 @@ fn disk_charge_arithmetic() {
     assert_eq!(data_charge(33), Some(35));
     assert_eq!(data_charge(1), Some(2));
     // The meter: a node and its 8 blocks of 512 bytes.
-    let mut meter = DiskMeter::new(u64::MAX);
+    let mut meter = DiskMeter::new(SealBudget::layer_only(u64::MAX));
     meter.node().expect("a node");
     meter.blocks(8).expect("its blocks");
     assert_eq!(meter.charged(), 8_320);
@@ -1840,7 +1982,7 @@ fn disk_charge_arithmetic() {
     assert_eq!(most_extents(u64::MAX), u64::MAX / 4_096 + 1, "no overflow");
     // The most a file at the threshold is charged for its extents: 63 ×
     // 512, an eighth of its blocks less 512.
-    let mut meter = DiskMeter::new(u64::MAX);
+    let mut meter = DiskMeter::new(SealBudget::layer_only(u64::MAX));
     meter
         .extents(most_extents(FIEMAP_ABOVE_BYTES))
         .expect("the threshold's extents");
@@ -1852,7 +1994,7 @@ fn disk_charge_arithmetic() {
 #[test]
 fn disk_meter_refuses_on_overflow() {
     let over = Problem::DiskBudget { max: u64::MAX };
-    let mut meter = DiskMeter::new(u64::MAX);
+    let mut meter = DiskMeter::new(SealBudget::layer_only(u64::MAX));
     assert_eq!(meter.blocks(u64::MAX), Err(over.clone()), "st_blocks × 512");
     assert_eq!(
         meter.blocks(u64::MAX / 512),
@@ -1990,6 +2132,35 @@ fn byte_cap_and_disk_room_precedence() {
                 &target.0,
                 &small(100, 100, need + limit),
                 fixed + room
+            )),
+            (b"d/f".to_vec(), want),
+            "limit {limit}, room {room}"
+        );
+    }
+    // The same under a grant of the total below the per-layer budget
+    // (ADR-073): the room is the grant's, the byte cap still wins a tie,
+    // and the total is named.
+    let total = |granted| Problem::TotalDiskBudget {
+        max: 1 << 40,
+        granted,
+    };
+    for (limit, room, want) in [
+        (5_000, 1 << 30, Problem::TooManyBytes { max: need + 5_000 }),
+        ((1 << 30) - need, 5_000, total(fixed + 5_000)),
+        (5_000, 5_000, Problem::TooManyBytes { max: need + 5_000 }),
+    ] {
+        let target = layer("layer-total-precedence");
+        assert_eq!(
+            refused(granted(
+                s.fd().as_fd(),
+                &[rel("d")],
+                &target.0,
+                &small(100, 100, need + limit),
+                SealBudget {
+                    layer: u64::MAX,
+                    total: 1 << 40,
+                    granted: fixed + room,
+                }
             )),
             (b"d/f".to_vec(), want),
             "limit {limit}, room {room}"
@@ -2164,7 +2335,7 @@ fn extent_count_looks_at_the_stop_flag() {
         dir: File::open(&target.0).expect("open the target").into(),
         previous: None,
         stop: &stop,
-        meter: DiskMeter::new(u64::MAX),
+        meter: DiskMeter::new(SealBudget::layer_only(u64::MAX)),
         prefix: Vec::new(),
         open: Vec::new(),
         above: Vec::new(),

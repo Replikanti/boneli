@@ -169,6 +169,142 @@ pub enum Selection {
         /// The test file, relative to the workspace.
         file: RelativePath,
     },
+    /// One suite's baseline command, with this platform's exclusion
+    /// arguments, judged as a baseline of that suite alone: green only on
+    /// exit 0 with no failed or errored case and at least the suite's own
+    /// minimum of passed cases (ADR-072, D4). A name that matches no suite
+    /// byte for byte is `Selection`, before anything runs.
+    Suite {
+        /// The suite's name in the configuration.
+        suite: String,
+    },
+}
+
+/// One suite of a configuration as [`Replica::suites`] gives it (ADR-072,
+/// D4): its name, the file-name suffixes that route a test file to it, and
+/// its minimum of passed cases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuiteInfo {
+    /// The suite's name.
+    pub name: String,
+    /// Its file-name suffixes, in order; a test file goes to the first
+    /// suite with a suffix it ends with.
+    pub suffixes: Vec<String>,
+    /// The fewest passed cases its baseline report must hold.
+    pub min_passed: u64,
+}
+
+/// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
+/// suite's minimum of passed cases, by suite name, and the prepare egress
+/// entries the configuration keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adoption {
+    /// One minimum per suite of the configuration, by name, each in
+    /// 1..=[`MAX_ADOPTED_MIN_PASSED`].
+    pub minimums: Vec<(String, u64)>,
+    /// The prepare egress entries to keep, each one the configuration
+    /// declares, in canonical form; any order, each once.
+    pub egress: Vec<String>,
+}
+
+/// The most bytes one planted file may hold, inclusive: 64 KiB (ADR-072,
+/// D4). The pod adapter carries the content in one environment string,
+/// and Linux takes at most 131,072 bytes in one (`MAX_ARG_STRLEN`), so
+/// half of it is left.
+pub const MAX_PLANT_BYTES: usize = 65_536;
+
+/// The most passed cases an adopted minimum may require, inclusive: the
+/// format's bound (ADR-058, D7).
+pub const MAX_ADOPTED_MIN_PASSED: u64 = 100_000;
+
+/// The longest configuration `adopt` gives, inclusive: 256 KiB, the
+/// format's bound (ADR-058, D8).
+pub const MAX_ADOPTED_CONFIG_BYTES: usize = 262_144;
+
+/// Why files cannot be planted, before any of them is written (ADR-072,
+/// D4): a path into repository metadata, content over
+/// [`MAX_PLANT_BYTES`], content holding NUL, or content that is not
+/// UTF-8 (a pod adapter carries it as an environment string). `None` when
+/// every file passes; the first refusal otherwise, naming the file by its
+/// index. An existing path or a missing parent directory is found only
+/// where the file is written.
+pub fn plant_problem(files: &[(RelativePath, Vec<u8>)]) -> Option<String> {
+    files.iter().enumerate().find_map(|(n, (path, content))| {
+        let why = if path.is_repository_metadata() {
+            "its path is repository metadata"
+        } else if content.len() > MAX_PLANT_BYTES {
+            "its content is over 65,536 bytes"
+        } else if content.contains(&0) {
+            "its content holds NUL"
+        } else if core::str::from_utf8(content).is_err() {
+            "its content is not UTF-8"
+        } else {
+            return None;
+        };
+        Some(alloc::format!("planted file {n}: {why}"))
+    })
+}
+
+/// The adoption checked against a configuration's suites and declared
+/// egress (ADR-072, D5): every suite's minimum, in the suites' order, and
+/// the egress entries to keep, in the configuration's order. Each of the
+/// following is `Config`: a suite of the configuration without a minimum,
+/// a minimum for a name no suite has or named twice, a minimum outside
+/// 1..=[`MAX_ADOPTED_MIN_PASSED`], an egress entry the configuration does
+/// not declare byte for byte, or one named twice.
+pub fn adopted_values(
+    suites: &[SuiteInfo],
+    declared: &[String],
+    adoption: &Adoption,
+) -> Result<(Vec<u64>, Vec<String>), ReplicaError> {
+    let refuse = |detail: String| ReplicaError::Config { detail };
+    for (n, (name, minimum)) in adoption.minimums.iter().enumerate() {
+        if !suites.iter().any(|s| s.name == *name) {
+            return Err(refuse(alloc::format!(
+                "adoption minimum {n}: no suite is named {}",
+                name.escape_debug()
+            )));
+        }
+        if adoption.minimums[..n].iter().any(|(m, _)| m == name) {
+            return Err(refuse(alloc::format!(
+                "adoption minimum {n}: the suite {name:?} has a minimum already"
+            )));
+        }
+        if !(1..=MAX_ADOPTED_MIN_PASSED).contains(minimum) {
+            return Err(refuse(alloc::format!(
+                "adoption minimum {n}: {minimum} is outside 1 to {MAX_ADOPTED_MIN_PASSED}"
+            )));
+        }
+    }
+    let mut minimums = Vec::new();
+    for suite in suites {
+        let Some((_, minimum)) = adoption.minimums.iter().find(|(m, _)| *m == suite.name) else {
+            return Err(refuse(alloc::format!(
+                "adoption: the suite {:?} has no minimum; every suite needs one",
+                suite.name
+            )));
+        };
+        minimums.push(*minimum);
+    }
+    for (n, entry) in adoption.egress.iter().enumerate() {
+        if !declared.contains(entry) {
+            return Err(refuse(alloc::format!(
+                "adoption egress {n}: {} is not an entry the configuration declares",
+                entry.escape_debug()
+            )));
+        }
+        if adoption.egress[..n].contains(entry) {
+            return Err(refuse(alloc::format!(
+                "adoption egress {n}: {entry} is named twice"
+            )));
+        }
+    }
+    let egress = declared
+        .iter()
+        .filter(|entry| adoption.egress.contains(entry))
+        .cloned()
+        .collect();
+    Ok((minimums, egress))
 }
 
 /// How one test case ended, as its report says.
@@ -478,6 +614,43 @@ pub trait Replica {
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError>;
 
+    /// The configuration's suites, in its order (ADR-072, D4). A
+    /// configuration `check` refuses is `Config`.
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError>;
+
+    /// Writes new files into the open pod's workspace, in order, each
+    /// only if nothing is at its path (ADR-072, D4): the judge's planted
+    /// test files. Every file is checked by [`plant_problem`] before any
+    /// is written, and each refusal there is `Failed`. A path where a
+    /// file or directory exists, or whose parent directory is missing,
+    /// is `Failed` too, and nothing after it is written; the files before
+    /// it stay. A parent directory that is a symlink is followed or fails,
+    /// as the pod's own file system does. An unknown pod is `UnknownPod`.
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError>;
+
+    /// The open pod's workspace as `Sandbox::export` gives it, without the
+    /// dependency layers (ADR-072, D4): what setup, the data steps and the
+    /// runs wrote is in it. An unknown pod, a closed one included, is
+    /// `UnknownPod`.
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError>;
+
+    /// The configuration in the adapter's canonical form with every
+    /// suite's minimum of passed cases and the prepare egress replaced, and
+    /// its origin kept (ADR-072, D5). The adoption is checked by
+    /// [`adopted_values`]; a configuration `check` refuses, and a result
+    /// longer than [`MAX_ADOPTED_CONFIG_BYTES`], are `Config`. Nothing but
+    /// the two replaced fields may differ from the input as the adapter
+    /// reads them: an adapter that cannot show that is `Failed`.
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError>;
+
     /// The pod's sandbox, so a caller can run its own commands in it (the
     /// agent, the acceptance's checks).
     fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError>;
@@ -607,6 +780,136 @@ mod tests {
         assert_eq!(report.count(CaseOutcome::Skipped), 1);
         assert_eq!(report.count(CaseOutcome::Failed), 1);
         assert_eq!(report.count(CaseOutcome::Errored), 0);
+    }
+
+    fn path(text: &str) -> RelativePath {
+        RelativePath::parse(text).expect("a valid path")
+    }
+
+    /// The checks before any file is written: metadata, size (65,536
+    /// bytes pass, 65,537 do not), NUL and UTF-8, each naming the file.
+    #[test]
+    fn plant_problems_are_found_before_any_write() {
+        let ok = (path("t/boneli-plant.test.ts"), b"pass x\n".to_vec());
+        assert_eq!(plant_problem(&[]), None);
+        assert_eq!(plant_problem(core::slice::from_ref(&ok)), None);
+        assert_eq!(
+            plant_problem(&[(path("t/a.test.ts"), vec![b'a'; MAX_PLANT_BYTES])]),
+            None
+        );
+        for (bad, why) in [
+            ((path(".git/x"), b"x".to_vec()), "repository metadata"),
+            (
+                (path("a/.git/hooks/x"), b"x".to_vec()),
+                "repository metadata",
+            ),
+            (
+                (path("t/a.test.ts"), vec![b'a'; MAX_PLANT_BYTES + 1]),
+                "over 65,536",
+            ),
+            ((path("t/a.test.ts"), b"a\0b".to_vec()), "NUL"),
+            ((path("t/a.test.ts"), vec![0xff, 0xfe]), "not UTF-8"),
+        ] {
+            let got = plant_problem(&[ok.clone(), bad]).expect("refused");
+            assert!(got.starts_with("planted file 1: "), "{got}");
+            assert!(got.contains(why), "{got}");
+        }
+    }
+
+    fn info(name: &str, min_passed: u64) -> SuiteInfo {
+        SuiteInfo {
+            name: String::from(name),
+            suffixes: vec![format!(".{name}.ts")],
+            min_passed,
+        }
+    }
+
+    /// Minimums come back in the suites' order and the kept egress in the
+    /// configuration's, whatever order the adoption names them in.
+    #[test]
+    fn adoption_values_follow_the_configuration() {
+        let suites = [info("unit", 3), info("api", 1), info("e2e", 2)];
+        let declared = vec![String::from("a.example:443"), String::from("b.example:443")];
+        let adoption = Adoption {
+            minimums: vec![
+                (String::from("e2e"), 7),
+                (String::from("unit"), 100_000),
+                (String::from("api"), 1),
+            ],
+            egress: vec![String::from("b.example:443"), String::from("a.example:443")],
+        };
+        assert_eq!(
+            adopted_values(&suites, &declared, &adoption),
+            Ok((vec![100_000, 1, 7], declared.clone()))
+        );
+        let none = Adoption {
+            egress: Vec::new(),
+            ..adoption.clone()
+        };
+        assert_eq!(
+            adopted_values(&suites, &declared, &none),
+            Ok((vec![100_000, 1, 7], Vec::new()))
+        );
+    }
+
+    /// Each refusal of `adopt_refuses_partial_minimums` and
+    /// `adopt_refuses_bounds` is `Config`.
+    #[test]
+    fn adoption_refusals_are_config() {
+        let suites = [info("unit", 3), info("api", 1), info("e2e", 2)];
+        let declared = vec![String::from("a.example:443")];
+        let min = |pairs: &[(&str, u64)]| {
+            pairs
+                .iter()
+                .map(|(n, m)| (String::from(*n), *m))
+                .collect::<Vec<_>>()
+        };
+        let all = min(&[("unit", 3), ("api", 1), ("e2e", 2)]);
+        for (minimums, egress, why) in [
+            (min(&[("unit", 3), ("api", 1)]), vec![], "no minimum"),
+            (min(&[]), vec![], "no minimum"),
+            (
+                min(&[("unit", 3), ("api", 1), ("e2e", 2), ("UNIT", 3)]),
+                vec![],
+                "no suite is named",
+            ),
+            (
+                min(&[("unit", 3), ("api", 1), ("e2e", 2), ("unit", 4)]),
+                vec![],
+                "already",
+            ),
+            (
+                min(&[("unit", 0), ("api", 1), ("e2e", 2)]),
+                vec![],
+                "outside",
+            ),
+            (
+                min(&[("unit", 100_001), ("api", 1), ("e2e", 2)]),
+                vec![],
+                "outside",
+            ),
+            (
+                all.clone(),
+                vec![String::from("c.example:443")],
+                "not an entry the configuration declares",
+            ),
+            (
+                all.clone(),
+                vec![String::from("A.example:443")],
+                "not an entry the configuration declares",
+            ),
+            (
+                all.clone(),
+                vec![String::from("a.example:443"), String::from("a.example:443")],
+                "twice",
+            ),
+        ] {
+            let got = adopted_values(&suites, &declared, &Adoption { minimums, egress });
+            assert!(
+                matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains(why)),
+                "{why}: {got:?}"
+            );
+        }
     }
 
     /// Every error has a text that is not blank (ADR-004, D4).

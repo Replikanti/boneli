@@ -153,7 +153,7 @@ impl Arch {
 
     /// Its place in [`Arch::ALL`] and in the format's per-architecture
     /// arrays.
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Arch::Amd64 => 0,
             Arch::Arm64 => 1,

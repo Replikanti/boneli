@@ -32,6 +32,18 @@
 //!   is removed, and after it the report is read with `cat` under
 //!   `[tests] report_bytes` (ADR-058, D7): a suite is never judged on a
 //!   report an earlier suite or run left.
+//!   A `Suite` selection runs that suite's baseline command alone, with
+//!   this platform's exclusion arguments, and judges it as a baseline of
+//!   that suite (ADR-072, D4).
+//! - **plant** writes each file with one exec in the first container,
+//!   [`PLANT_SCRIPT`] under `/bin/sh` with the content in the variable
+//!   `C` and the path as `$1`: a private temporary file linked to the
+//!   path, so any entry already there fails the exec, and the files after
+//!   a failure are not written (ADR-072, D4).
+//! - **export** is the sandbox's export of the pod's workspace, without
+//!   the dependency layers; **suites** and **adopt** load the
+//!   configuration under the adapter's rules, and adopt renders it in
+//!   canonical form ([`crate::render`], ADR-072, D5).
 //! - **close** removes the copies and always destroys the pod.
 //!
 //! Everything read back from a pod (reports, discovery, sizes, command
@@ -41,9 +53,10 @@
 //!
 //! **What the first container must have**: `/bin/rm` and `/bin/cat` (the
 //! report path), `/usr/bin/find` when the configuration discovers
-//! (ADR-058, D9), and `/bin/sh`, `/bin/mkdir` and `/usr/bin/base64` when
-//! it declares artifacts (ADR-070, D4); a missing one fails the first
-//! placement exec, named in the detail. The database container must have the shell the data
+//! (ADR-058, D9), `/bin/sh`, `/bin/mktemp` and `/bin/ln` to plant files
+//! (ADR-072, D4), and `/bin/mkdir`
+//! and `/usr/bin/base64` when it declares artifacts (ADR-070, D4); a
+//! missing one fails the first exec that needs it, named in the detail. The database container must have the shell the data
 //! adapter is built with, and `psql` and `stat` on the data environment's
 //! `PATH`.
 
@@ -53,11 +66,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    AgentPolicy, Broker, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy,
-    ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
-    Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
+    Adoption, AgentPolicy, Broker, Command, ContainerName, ContainerSpec, DataSnapshot,
+    DatabaseCopy, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore,
+    LayerRef, Limits, Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
+    cap_detail, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -66,8 +80,10 @@ use crate::artifact::{self, ArtifactTimeouts, Fetch};
 use crate::config::{
     Arch, Argv, Artifact, Config, Data, Environment, LoadPolicy, Source, Step, Suite, load,
 };
+use crate::junit::WORKSPACE_PREFIX;
 use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
 use crate::readback;
+use crate::render;
 use crate::template::{Template, Values, escape_for_detail};
 use crate::verdict::{self, SuiteOutput};
 
@@ -123,6 +139,35 @@ pub const PSQL_SCRIPT: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -d \"$1\
 /// The free space of the file system that holds `$1`, the server's data
 /// directory: blocks free to an unprivileged user and the block size.
 pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
+
+/// The shell of a planted file (ADR-072, D4): `$1` is its absolute path
+/// under `/workspace`, `$C` its content. Anything at the path fails it
+/// before a write: `-e` sees a file, a directory, a FIFO and a link to
+/// anything that exists, `-L` a dangling link. The content then goes into
+/// a private temporary file that `mktemp` creates (`O_EXCL`, mode 0600)
+/// beside the path, and `ln` links that file to the path: `link(2)` fails
+/// on any entry, so one that appeared after the check fails it too. A
+/// directory or a link to one that appeared in between would take the
+/// link inside it, so the path must then be a regular file that is the
+/// temporary one (`-ef`). A missing parent fails `mktemp`. The temporary
+/// name is removed on every exit of the shell; a kill by the exec's wall
+/// limit leaves it, a dot file no runner collects. `noclobber` alone would
+/// not do: it refuses only an existing regular file, and writes into a
+/// FIFO or through a link to a device.
+pub const PLANT_SCRIPT: &str = "umask 077; \
+if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: something exists at $1\" >&2; exit 1; fi; \
+t=$(/bin/mktemp \"${1%/*}/.boneli-plant.XXXXXXXXXX\") || exit 1; \
+trap '/bin/rm -f -- \"$t\"' EXIT; \
+printf %s \"$C\" > \"$t\" || exit 1; \
+/bin/ln -- \"$t\" \"$1\" || exit 1; \
+if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
+echo \"$0: $1 is not the planted file\" >&2; exit 1";
+
+/// The variable [`PLANT_SCRIPT`] reads the content from.
+pub const PLANT_VARIABLE: &str = "C";
+
+/// The name a planted file's shell runs under (`$0`).
+pub const PLANT_NAME: &str = "boneli-plant";
 
 /// How the runner fetches operator artifacts (ADR-070, D3): the
 /// composition root's `Dial` (`TlsDial`) and the time limits.
@@ -1453,6 +1498,9 @@ where
             Selection::File { file } => {
                 verdict::file_test(&pod.config.tests, file)?;
             }
+            Selection::Suite { suite } => {
+                verdict::named_suite(&pod.config.tests, suite)?;
+            }
         }
         let database_url = self.copy_for(pod, run)?.database_url;
         let tests = pod.config.tests.clone();
@@ -1482,7 +1530,65 @@ where
                 let output = self.run_suite(pod, suite, &suite.single, &values)?;
                 verdict::file(&tests, file, output)
             }
+            Selection::Suite { suite: name } => {
+                let suite = verdict::named_suite(&tests, name)?;
+                let values = Values {
+                    junit: Some(tests.junit.clone()),
+                    database_url,
+                    ..Values::default()
+                };
+                let argv = suite.baseline_on(self.arch);
+                let output = self.run_suite(pod, suite, &argv, &values)?;
+                verdict::suite(&tests, name, output)
+            }
         }
+    }
+
+    /// Writes each file with [`PLANT_SCRIPT`] in the first container, in
+    /// order, after [`plant_problem`] passed every one; the first write
+    /// that fails ends it (ADR-072, D4).
+    fn plant_in(
+        &self,
+        pod: &Pod<D>,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        if let Some(problem) = plant_problem(files) {
+            return Err(failed(problem));
+        }
+        let first = &pod.config.containers[0].name;
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        for (n, (path, content)) in files.iter().enumerate() {
+            let at = format!(
+                "planting file {n} at {:?}",
+                escape_for_detail(path.as_str())
+            );
+            let content = String::from_utf8(content.clone())
+                .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
+            let args = vec![
+                String::from("-c"),
+                String::from(PLANT_SCRIPT),
+                String::from(PLANT_NAME),
+                format!("{WORKSPACE_PREFIX}{}", path.as_str()),
+            ];
+            let environment = vec![(String::from(PLANT_VARIABLE), content)];
+            let out = self
+                .exec(
+                    &pod.sandbox,
+                    first,
+                    placement::SHELL,
+                    args,
+                    environment,
+                    limits,
+                )
+                .map_err(|e| failed(format!("{at}: {e}")))?;
+            if out.status != ExitStatus::Code(0) {
+                return Err(failed(format!("{at}: {}", ended(&out))));
+            }
+        }
+        Ok(())
     }
 
     fn close_pod(&self, sandbox: &SandboxId, data: Option<PodData<D>>) -> Result<(), ReplicaError> {
@@ -1703,6 +1809,40 @@ where
         // report path.
         let mut pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
         self.test_in(&mut pod, run, selection)
+    }
+
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.load(config).map(|c| render::suite_infos(&c))
+    }
+
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        let pod = self.pod(pod)?;
+        // One command at a time per pod, as for `test`.
+        let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.plant_in(&pod, files)
+    }
+
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        let pod = self.pod(pod)?;
+        let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sandbox
+            .export(&pod.sandbox)
+            .map_err(|e| failed(format!("exporting the workspace: {e}")))
+    }
+
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        // The adapter's own rules first; the two fields the adoption
+        // replaces touch none of them.
+        self.load(config)?;
+        render::adopt(config, adoption, &self.policy)
     }
 
     fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
