@@ -458,3 +458,99 @@ fn adopt_refuses_oversized_render() {
         "{got:?}"
     );
 }
+
+/// The node fixture with runner paths `p0`, `p1`, ... whose canonical
+/// form is exactly `size` bytes: the last path is lengthened by the bytes
+/// still missing. Returned as that canonical text.
+fn canonical_of_size(size: usize) -> String {
+    let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    let marker = "runner_paths = []";
+    assert!(fixture.contains(marker));
+    let canonical = |paths: &[String]| {
+        let list: Vec<String> = paths.iter().map(|p| format!("\"{p}\"")).collect();
+        let text = fixture.replacen(marker, &format!("runner_paths = [{}]", list.join(",")), 1);
+        let config = load(&operator(&text), &LoadPolicy::default()).expect("loads");
+        render(&config)
+    };
+    let one = canonical(&[String::from("p0")]).len();
+    // Each further entry costs its quoted name and `, ` in canonical form.
+    let mut paths = vec![String::from("p0")];
+    let mut length = one;
+    loop {
+        let next = format!("p{}", paths.len());
+        if length + next.len() + 4 > size {
+            break;
+        }
+        length += next.len() + 4;
+        paths.push(next);
+    }
+    let last = paths.last_mut().expect("one path");
+    last.push_str(&"x".repeat(size - length));
+    let text = canonical(&paths);
+    assert_eq!(text.len(), size);
+    text
+}
+
+/// The bound is inclusive (ADR-072, D5): a configuration whose canonical
+/// form is exactly 262,144 bytes is adopted, and the same one whose new
+/// minimum has one digit more, 262,145 bytes, is `Config`.
+#[test]
+fn adopt_size_bound_is_inclusive() {
+    let text = canonical_of_size(MAX_ADOPTED_CONFIG_BYTES);
+    assert!(text.contains("min_passed = 5\n"));
+    let input = operator(&text);
+    let at = adopt(
+        &input,
+        &adoption(&[("node", 5)], &["registry.npmjs.org:443"]),
+        &LoadPolicy::default(),
+    )
+    .expect("exactly at the bound");
+    assert_eq!(at.bytes.len(), MAX_ADOPTED_CONFIG_BYTES);
+    assert_eq!(at.bytes, text.as_bytes());
+    let over = adopt(
+        &input,
+        &adoption(&[("node", 10)], &["registry.npmjs.org:443"]),
+        &LoadPolicy::default(),
+    );
+    assert!(
+        matches!(&over, Err(ReplicaError::Config { detail })
+            if detail.contains("262145 bytes in canonical form")),
+        "{over:?}"
+    );
+}
+
+/// The reload guard (ADR-072, D5): a writer whose output loads to another
+/// configuration, or does not load, makes the adoption `Failed`, never
+/// `Ok`. The fault is injected through the test-only seam
+/// `render::WRITER_FAULT` into the text `adopt` reloads.
+#[test]
+fn adopt_fails_closed_on_a_writer_fault() {
+    let input = operator(&read(
+        "crates/boneli-acceptance/fixtures/replica-node/replica.toml",
+    ));
+    let values = adoption(&[("node", 5)], &["registry.npmjs.org:443"]);
+    let faults: [(crate::render::WriterFault, &str); 3] = [
+        // Another field changed: the name.
+        (
+            |text| text.replacen("name = \"", "name = \"x", 1),
+            "loads to another configuration",
+        ),
+        // The adopted value lost: the old minimum written back.
+        (
+            |text| text.replacen("min_passed = 5", "min_passed = 4", 1),
+            "loads to another configuration",
+        ),
+        // Not TOML at all.
+        (|text| text + "\n= broken\n", "does not load"),
+    ];
+    for (fault, why) in faults {
+        crate::render::WRITER_FAULT.with(|f| f.set(Some(fault)));
+        let got = adopt(&input, &values, &LoadPolicy::default());
+        crate::render::WRITER_FAULT.with(|f| f.set(None));
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            "{why}: {got:?}"
+        );
+    }
+    assert!(adopt(&input, &values, &LoadPolicy::default()).is_ok());
+}

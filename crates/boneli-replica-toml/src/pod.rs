@@ -37,8 +37,9 @@
 //!   that suite (ADR-072, D4).
 //! - **plant** writes each file with one exec in the first container,
 //!   [`PLANT_SCRIPT`] under `/bin/sh` with the content in the variable
-//!   `C` and the path as `$1`: noclobber, so an existing path fails the
-//!   exec, and the files after a failure are not written (ADR-072, D4).
+//!   `C` and the path as `$1`: a private temporary file linked to the
+//!   path, so any entry already there fails the exec, and the files after
+//!   a failure are not written (ADR-072, D4).
 //! - **export** is the sandbox's export of the pod's workspace, without
 //!   the dependency layers; **suites** and **adopt** load the
 //!   configuration under the adapter's rules, and adopt renders it in
@@ -52,7 +53,8 @@
 //!
 //! **What the first container must have**: `/bin/rm` and `/bin/cat` (the
 //! report path), `/usr/bin/find` when the configuration discovers
-//! (ADR-058, D9), `/bin/sh` to plant files (ADR-072, D4), and `/bin/mkdir`
+//! (ADR-058, D9), `/bin/sh`, `/bin/mktemp` and `/bin/ln` to plant files
+//! (ADR-072, D4), and `/bin/mkdir`
 //! and `/usr/bin/base64` when it declares artifacts (ADR-070, D4); a
 //! missing one fails the first exec that needs it, named in the detail. The database container must have the shell the data
 //! adapter is built with, and `psql` and `stat` on the data environment's
@@ -139,11 +141,27 @@ pub const PSQL_SCRIPT: &str = "exec psql -X -q -A -t -v ON_ERROR_STOP=1 -d \"$1\
 pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
 
 /// The shell of a planted file (ADR-072, D4): `$1` is its absolute path
-/// under `/workspace`, `$C` its content. `set -C` (noclobber) makes the
-/// redirection fail where anything exists at the path, as the placement
-/// of ADR-053 D2 does, and `umask 077` leaves the file to the pod's user.
-/// A missing parent directory fails the redirection too.
-pub const PLANT_SCRIPT: &str = "set -eC; umask 077; printf %s \"$C\" > \"$1\"";
+/// under `/workspace`, `$C` its content. Anything at the path fails it
+/// before a write: `-e` sees a file, a directory, a FIFO and a link to
+/// anything that exists, `-L` a dangling link. The content then goes into
+/// a private temporary file that `mktemp` creates (`O_EXCL`, mode 0600)
+/// beside the path, and `ln` links that file to the path: `link(2)` fails
+/// on any entry, so one that appeared after the check fails it too. A
+/// directory or a link to one that appeared in between would take the
+/// link inside it, so the path must then be a regular file that is the
+/// temporary one (`-ef`). A missing parent fails `mktemp`. The temporary
+/// name is removed on every exit of the shell; a kill by the exec's wall
+/// limit leaves it, a dot file no runner collects. `noclobber` alone would
+/// not do: it refuses only an existing regular file, and writes into a
+/// FIFO or through a link to a device.
+pub const PLANT_SCRIPT: &str = "umask 077; \
+if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: something exists at $1\" >&2; exit 1; fi; \
+t=$(/bin/mktemp \"${1%/*}/.boneli-plant.XXXXXXXXXX\") || exit 1; \
+trap '/bin/rm -f -- \"$t\"' EXIT; \
+printf %s \"$C\" > \"$t\" || exit 1; \
+/bin/ln -- \"$t\" \"$1\" || exit 1; \
+if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
+echo \"$0: $1 is not the planted file\" >&2; exit 1";
 
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";

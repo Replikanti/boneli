@@ -30,9 +30,10 @@
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
-//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], [`PLANT_SCRIPT`]
-//!   with noclobber over [`Knobs::workspace_files`], and the placement's [`PLACE_START`] and [`PLACE_APPEND`] on the pod's `/tmp`
-//!   files, with their faults in [`Knobs`]). `find` prints
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`],
+//!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
+//!   at the path, and the placement's [`PLACE_START`] and
+//!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`]). `find` prints
 //!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
@@ -299,9 +300,11 @@ impl FakeSandbox {
             .collect()
     }
 
-    /// [`PLANT_SCRIPT`] with noclobber: `$1` must name nothing that exists,
-    /// file or directory, and its parent must be `/workspace` or a
-    /// directory some file of the pod lies beneath.
+    /// [`PLANT_SCRIPT`]'s rule: `$1` must name no entry at all (the fake
+    /// has files and the directories they imply; a FIFO, a link or a
+    /// device is pinned on a real shell, `plant_script_on_a_real_shell`),
+    /// and `mktemp` needs its parent to be `/workspace` or a directory
+    /// some file of the pod lies beneath.
     fn plant(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
         let Some(path) = args.get(3) else {
             return result(2, Vec::new(), "sh: no path");
@@ -315,14 +318,26 @@ impl FakeSandbox {
         };
         let beneath = |dir: &str| pod.files.keys().any(|k| k.starts_with(&format!("{dir}/")));
         if pod.files.contains_key(path) || beneath(path) {
-            return result(2, Vec::new(), "sh: cannot create: File exists");
+            return result(
+                1,
+                Vec::new(),
+                &format!("boneli-plant: something exists at {path}"),
+            );
         }
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         if pod.files.contains_key(parent) {
-            return result(2, Vec::new(), "sh: cannot create: Not a directory");
+            return result(
+                1,
+                Vec::new(),
+                "mktemp: failed to create file: Not a directory",
+            );
         }
         if parent != "/workspace" && !beneath(parent) {
-            return result(2, Vec::new(), "sh: cannot create: Directory nonexistent");
+            return result(
+                1,
+                Vec::new(),
+                "mktemp: failed to create file: No such file or directory",
+            );
         }
         pod.files.insert(path.clone(), content);
         result(0, Vec::new(), "")

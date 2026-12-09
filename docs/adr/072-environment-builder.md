@@ -201,17 +201,36 @@ port gains what that needs:
   judge picks a suffix to name its file by, and the adoption (D5) needs
   the names.
 - **`plant(pod, files)`** writes new files into an open pod's workspace,
-  in order, and stops at the first failure. Each of these is `Failed`: a
-  path that exists (a file or a directory), a missing parent directory or
-  one that is a file, a path into repository metadata, and content over
-  65,536 bytes, holding a NUL or not UTF-8. The checks on the content and
-  the path's metadata run before the first write; the others are the
-  write's own. `ReplicaPods` writes each file with one exec in the first
-  container: `/bin/sh -c 'set -eC; umask 077; printf %s "$C" > "$1"' sh
-  /workspace/<path>`, the content in the variable `C` and the path as `$1`,
-  so neither is ever a shell word, and `set -C` makes the redirection
-  fail on an existing path (the noclobber writer of ADR-053, D2). The
-  first container therefore needs `/bin/sh`.
+  in order, and stops at the first failure. Each of these is `Failed`:
+  any entry at the path (a regular file, a directory, a FIFO, a device,
+  a symlink, dangling or not), a missing parent directory or one that is
+  a file, a path into repository metadata, and content over 65,536
+  bytes, holding a NUL or not UTF-8. The checks on the content and the
+  path's metadata run before the first write; the others are the
+  write's own. `ReplicaPods` writes each file with one exec of
+  `PLANT_SCRIPT` under `/bin/sh` in the first container, the content in
+  the variable `C` and the path as `$1`, so neither is ever a shell
+  word. The script refuses any entry at the path (`[ -e ]` or `[ -L ]`),
+  writes the content into a private temporary file that `/bin/mktemp`
+  creates beside it (`O_EXCL`, mode 0600), links that file to the path
+  with `/bin/ln` (`link(2)` fails on any existing entry, so one that
+  appeared after the check fails it too), then requires the path to be
+  a regular file that is the temporary one (`-ef`), which a directory or
+  a link to one that appeared in between and took the link inside it is
+  not, and removes the temporary name on every exit. A kill by the
+  exec's wall limit can leave that name, a dot file beside the path that
+  no runner collects. The first container therefore needs `/bin/sh`,
+  `/bin/mktemp` and `/bin/ln`; a missing one fails the exec, and so the
+  plant, with the shell's message in the detail.
+
+  `set -C` alone, the noclobber of ADR-053 D2's writer, was the first
+  version and is not enough here: dash, bash and BusyBox's ash refuse
+  only an existing regular file under it, so a FIFO or a symlink to a
+  device at the path was written to and the exec exited 0 with no
+  planted file there (review of part 2). `plant_script_on_a_real_shell`
+  runs the script on the host's own `/bin/sh` against each kind of
+  entry, and against a directory and a link to one that appear after the
+  check; the node fixture's acceptance runs it in `node:22`.
 - **`export(pod)`** gives the pod's workspace as `Sandbox::export` does,
   without the dependency layers; after `close` it is `UnknownPod`. The
   judge compares it with the workspace it opened the pod with (D7).

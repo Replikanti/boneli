@@ -2885,11 +2885,11 @@ fn plant_execs(rig: &Rig) -> Vec<boneli_app::Command> {
         .collect()
 }
 
-/// Each file is one exec of the noclobber writer in the first container:
+/// Each file is one exec of the plant writer in the first container:
 /// the content in `C`, the path as `$1` under `/workspace/`, no shell word
 /// built from either.
 #[test]
-fn plant_writes_through_the_noclobber_shell() {
+fn plant_writes_through_one_shell_exec() {
     let rig = Rig::new();
     let pod = rig.open(&green()).expect("open");
     let content = b"pass boneli plant pass\nfail boneli plant fail\n".to_vec();
@@ -2917,7 +2917,9 @@ fn plant_writes_through_the_noclobber_shell() {
             String::from_utf8(content).expect("UTF-8")
         )]
     );
-    assert!(crate::pod::PLANT_SCRIPT.starts_with("set -eC;"));
+    // The rule itself is pinned on a real shell
+    // (`plant_script_on_a_real_shell`).
+    assert!(crate::pod::PLANT_SCRIPT.contains("/bin/ln -- "));
     // The runner collects it: the planted failure is reported.
     let report = rig
         .pods
@@ -2948,14 +2950,14 @@ fn plant_refusals() {
     let pod = rig.open(&green()).expect("open");
     let ok = |p: &str| (path(p), b"pass x\n".to_vec());
     for (files, written, why) in [
-        (vec![ok("t/a.test.js")], 1, "File exists"),
-        (vec![ok("t")], 1, "File exists"),
-        (vec![ok("u/b.test.js")], 1, "Directory nonexistent"),
+        (vec![ok("t/a.test.js")], 1, "something exists"),
+        (vec![ok("t")], 1, "something exists"),
+        (vec![ok("u/b.test.js")], 1, "No such file or directory"),
         (vec![ok("t/a.test.js/x")], 1, "Not a directory"),
         (
             vec![ok("t/one.test.js"), ok("t/a.test.js"), ok("t/two.test.js")],
             2,
-            "File exists",
+            "something exists",
         ),
         (
             vec![ok("t/three.test.js"), ok(".git/x")],
@@ -3062,4 +3064,149 @@ fn suites_and_adopt_take_the_adapters_rules() {
         .test(&pod, &run("r1"), &Selection::Baseline)
         .expect("baseline");
     assert!(report.green);
+}
+
+/// One run of [`crate::pod::PLANT_SCRIPT`] on the host's own `/bin/sh`,
+/// bounded by `timeout` so that a write that blocks (on a FIFO) fails the
+/// test instead of hanging it.
+fn plant_on_a_real_shell(path: &std::path::Path, content: &str) -> std::process::Output {
+    std::process::Command::new("/usr/bin/timeout")
+        .args([
+            "10",
+            crate::placement::SHELL,
+            "-c",
+            crate::pod::PLANT_SCRIPT,
+        ])
+        .arg(crate::pod::PLANT_NAME)
+        .arg(path)
+        .env_clear()
+        .env(crate::pod::PLANT_VARIABLE, content)
+        .output()
+        .expect("timeout and sh run")
+}
+
+/// What is at a path, without following a link: the file type, the
+/// target of a link, and the bytes of a regular file.
+fn entry_at(
+    path: &std::path::Path,
+) -> Option<(std::fs::FileType, Option<std::path::PathBuf>, Vec<u8>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let target = std::fs::read_link(path).ok();
+    let bytes = if meta.file_type().is_file() {
+        std::fs::read(path).expect("read")
+    } else {
+        Vec::new()
+    };
+    Some((meta.file_type(), target, bytes))
+}
+
+/// The plant script on the host's own shell (ADR-072, D4): a fresh path
+/// gets exactly the bytes as a private regular file; a regular file, a
+/// directory, a FIFO, a link to a device, a dangling link and a link to a
+/// file of the workspace at the path, and a missing parent, each fail the
+/// exec and leave the path as it was; no temporary file stays behind.
+#[test]
+fn plant_script_on_a_real_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("boneli-replica-plant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let content = "pass a $HOME `x` \"q\" 'q' ;\nfail b\n\n";
+    let fresh = at("fresh $(true).test.js");
+    let out = plant_on_a_real_shell(&fresh, content);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(&fresh).expect("planted"), content.as_bytes());
+    let meta = std::fs::symlink_metadata(&fresh).expect("planted");
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    std::fs::write(at("tracked.test.js"), b"pass tracked\n").expect("tracked");
+    std::fs::write(at("regular.test.js"), b"pass regular\n").expect("regular");
+    std::fs::create_dir(at("directory.test.js")).expect("directory");
+    let fifo = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at("fifo.test.js"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(fifo.success());
+    symlink("/dev/null", at("device.test.js")).expect("link to a device");
+    symlink(at("nowhere"), at("dangling.test.js")).expect("dangling link");
+    symlink(at("tracked.test.js"), at("tracked-link.test.js")).expect("link to a file");
+    for name in [
+        "regular.test.js",
+        "directory.test.js",
+        "fifo.test.js",
+        "device.test.js",
+        "dangling.test.js",
+        "tracked-link.test.js",
+        "missing/parent.test.js",
+    ] {
+        let path = at(name);
+        let before = entry_at(&path);
+        let started = std::time::Instant::now();
+        let out = plant_on_a_real_shell(&path, "fail planted\n");
+        // A refusal, not the 10 s bound on a write that blocked.
+        assert!(started.elapsed().as_secs() < 5, "{name}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert_eq!(entry_at(&path), before, "{name}: the path changed");
+    }
+    assert_eq!(
+        std::fs::read(at("tracked.test.js")).expect("tracked"),
+        b"pass tracked\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(at("nowhere")).is_err(),
+        "nothing at the link's target"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&scratch.0)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().into_string().expect("UTF-8"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "dangling.test.js",
+            "device.test.js",
+            "directory.test.js",
+            "fifo.test.js",
+            "fresh $(true).test.js",
+            "regular.test.js",
+            "tracked-link.test.js",
+            "tracked.test.js",
+        ],
+        "no temporary file stays"
+    );
+    assert_eq!(
+        std::fs::read_dir(at("directory.test.js"))
+            .expect("list")
+            .count(),
+        0,
+        "nothing was linked into the directory"
+    );
+    // A directory, or a link to one, that appears after the existence
+    // check takes `ln`'s link inside it; the check after `ln` still fails
+    // the exec. The race is played by the script without its first check.
+    let check = "if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: something exists at $1\" >&2; exit 1; fi; ";
+    assert!(crate::pod::PLANT_SCRIPT.contains(check));
+    let raced = crate::pod::PLANT_SCRIPT.replacen(check, "", 1);
+    std::fs::create_dir(at("raced")).expect("raced");
+    symlink(at("raced"), at("raced-link")).expect("link to a directory");
+    for name in ["raced", "raced-link"] {
+        let out = std::process::Command::new(crate::placement::SHELL)
+            .args(["-c", &raced, crate::pod::PLANT_NAME])
+            .arg(at(name))
+            .env_clear()
+            .env(crate::pod::PLANT_VARIABLE, "fail planted\n")
+            .output()
+            .expect("sh runs");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+    }
 }

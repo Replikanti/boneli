@@ -1989,10 +1989,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   arguments, judged as a baseline of that suite; a name that matches no
   suite byte for byte is `Selection`. `suites` lists each suite's name,
   suffixes and minimum; `plant` writes new files into an open pod's
-  workspace (`ReplicaPods`: one noclobber `/bin/sh` exec per file in the
-  first container, the content in a variable), refusing an existing
-  path, a missing parent, repository metadata and content over 65,536
-  bytes, with a NUL or not UTF-8; `export` gives the pod's workspace.
+  workspace (`ReplicaPods`: one `/bin/sh` exec per file in the first
+  container, the content in a variable, written to a `mktemp` file that
+  `ln` links to the path), refusing any entry at the path, a missing
+  parent, repository metadata and content over 65,536 bytes, with a NUL
+  or not UTF-8; `export` gives the pod's workspace.
   `adopt` replaces every suite's `min_passed` (1 to 100,000) and the
   prepare egress (entries the configuration declares) and returns the
   configuration in canonical form, same origin, at most 262,144 bytes.

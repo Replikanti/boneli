@@ -267,6 +267,20 @@ pub fn suite_infos(c: &Config) -> Vec<SuiteInfo> {
         .collect()
 }
 
+/// A change the tests make to the canonical form before `adopt` reloads
+/// it.
+#[cfg(test)]
+pub(crate) type WriterFault = fn(String) -> String;
+
+#[cfg(test)]
+thread_local! {
+    /// A fault the tests put between the writer and the reload in
+    /// [`adopt`], so the reload guard's `Failed` branch is exercised: a
+    /// writer that changed another field or wrote no TOML.
+    pub(crate) static WRITER_FAULT: std::cell::Cell<Option<WriterFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `Replica::adopt` of the format (ADR-072, D5): loads `config` under
 /// `policy`, checks the adoption with [`adopted_values`], replaces every
 /// suite's `min_passed` and the prepare egress, and renders the result,
@@ -288,6 +302,11 @@ pub fn adopt(
     }
     replaced.prepare.egress = egress;
     let text = render(&replaced);
+    #[cfg(test)]
+    let text = match WRITER_FAULT.with(std::cell::Cell::get) {
+        Some(fault) => fault(text),
+        None => text,
+    };
     if text.len() > MAX_ADOPTED_CONFIG_BYTES.min(MAX_CONFIG_BYTES) {
         return Err(ReplicaError::Config {
             detail: format!(
