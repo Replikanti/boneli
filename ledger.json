@@ -148,8 +148,8 @@
    "state": "implementing",
    "owner": "826ce4c2",
    "pr": 261,
-   "note": "PR 1 #239 + PR 2 #261 merged; next PR 3: fix gate (third run, excluded files after #253)",
-   "updated_at": "2026-12-09T18:57:20+00:00",
+   "note": "PR 1 #239 + PR 2 #261 merged; re-planning PR 3 (fix gate, third run, excluded files) — plan stale",
+   "updated_at": "2026-12-09T18:58:49+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2883,14 +2883,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T20:10:57+00:00",
-   "issue": 221,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "ce449bf7",
-   "note": null
-  },
-  {
    "at": "2026-12-08T20:36:44+00:00",
    "issue": 243,
    "from": "pr-review",
@@ -3281,6 +3273,14 @@
    "to": "implementing",
    "by": "826ce4c2",
    "note": "PR 1 #239 + PR 2 #261 merged; next PR 3: fix gate (third run, excluded files after #253)"
+  },
+  {
+   "at": "2026-12-09T18:58:49+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "826ce4c2",
+   "note": "PR 1 #239 + PR 2 #261 merged; re-planning PR 3 (fix gate, third run, excluded files) — plan stale"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T18:57:20+00:00",
+ "updated_at": "2026-12-09T18:58:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
