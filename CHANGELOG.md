@@ -1983,6 +1983,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   time left), amending ADR-058 D9, which points to it. ADR-058's two
   negatives on exempted images and on agents' commands, and ADR-032's
   run-log known limit, point to ADR-072.
+- The environment builder, part 2 of 7 (#14, ADR-072 D4 and D5): the
+  `Replica` port for the judge and for adoption. `Selection::Suite` runs
+  one suite's baseline command alone, with this platform's exclusion
+  arguments, judged as a baseline of that suite; a name that matches no
+  suite byte for byte is `Selection`. `suites` lists each suite's name,
+  suffixes and minimum; `plant` writes new files into an open pod's
+  workspace (`ReplicaPods`: one `/bin/sh` exec per file in the first
+  container, the content in a variable, written to a `mktemp` file that
+  `ln` links to the path), refusing any entry at the path, a missing
+  parent, repository metadata and content over 65,536 bytes, with a NUL
+  or not UTF-8; `export` gives the pod's workspace.
+  `adopt` replaces every suite's `min_passed` (1 to 100,000) and the
+  prepare egress (entries the configuration declares) and returns the
+  configuration in canonical form, same origin, at most 262,144 bytes.
+  New `boneli_replica_toml::render`: the canonical writer (ADR-058 D2 key
+  order, basic strings with every control character escaped, templates
+  with doubled braces, no comments) round-trips every shipped replica,
+  the node fixture, `runner_paths` and `[[prepare.artifact]]`; `adopt`
+  loads its own output again and fails closed on any difference. Eight
+  new contract clauses (`suite-selection-runs-one-suite`,
+  `unknown-suite-is-selection`, `planted-failure-is-reported`,
+  `plant-refuses-existing-path`, `closed-pod-export-is-unknown`,
+  `adopt-sets-minimums`, `adopt-keeps-the-rest`,
+  `adopt-refuses-partial-minimums`), each failed by a mutant: 128 clauses
+  and 171 mutant cases over all ports. `MemoryReplica` scripts gain
+  `suffixes`, `setup_writes`, `setup_links` and a `Pipeline` (whether a
+  planted failure or unhandled error reaches the report, or the report
+  is made up), the test runner the judge's tests run against.
 
 ### Changed
 

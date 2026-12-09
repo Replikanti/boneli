@@ -14,7 +14,7 @@ wait (D2); ADR-058 itself is unchanged.
 The issue lands in seven pull requests, and each adds its decisions here:
 
 1. `Agent` configurations in the `Replica` port and the loader (D1 to
-   D3, this PR);
+   D3);
 2. the port additions the judge and the adoption need (D4, D5);
 3. the domain's build machine, the judge's rules and the new ports (D6
    to D8);
@@ -181,6 +181,144 @@ D2). `[tests] runner_paths` is a required key for every origin already
 (ADR-065, D2), so a proposal declares the files its runner loads besides
 the tests.
 
+### D4. The judge's port: one suite, planted files, the workspace
+
+The judge (D7) plants a known failure next to a configuration's tests and
+requires the configuration's own commands to report it. The `Replica`
+port gains what that needs:
+
+- **`Selection::Suite { suite }`** runs one suite's baseline command
+  alone, with this platform's exclusion arguments (an operator's
+  configuration; an agent's has none, D2), and judges it as a baseline of
+  that suite: exit 0, no failed or errored case, at least its own
+  `min_passed`, `NoReport` when it wrote no report. The name is matched
+  byte for byte, so `Unit`, `unit `, `unit` with a zero-width space and
+  the empty name are `Selection` for a suite `unit`, before any copy or
+  command. A planted file can then be judged under the very command the
+  baseline runs, without the cost of every other suite.
+- **`suites(config)`** gives each suite's name, file-name suffixes and
+  minimum, in configuration order, under the same rules as `check`: the
+  judge picks a suffix to name its file by, and the adoption (D5) needs
+  the names.
+- **`plant(pod, files)`** writes new files into an open pod's workspace,
+  in order, and stops at the first failure. Each of these is `Failed`:
+  any entry at the path (a regular file, a directory, a FIFO, a device,
+  a symlink, dangling or not), a missing parent directory or one that is
+  a file, a path into repository metadata, and content over 65,536
+  bytes, holding a NUL or not UTF-8. The checks on the content and the
+  path's metadata run before the first write; the others are the
+  write's own. `ReplicaPods` writes each file with one exec of
+  `PLANT_SCRIPT` under `/bin/sh` in the first container, the content in
+  the variable `C` and the path as `$1`, so neither is ever a shell
+  word. The script refuses any entry at the path (`[ -e ]` or `[ -L ]`),
+  writes the content into a private temporary file that `/bin/mktemp`
+  creates beside it (`O_EXCL`, mode 0600), links that file to the path
+  with `/bin/ln` (`link(2)` fails on any existing entry, so one that
+  appeared after the check fails it too), then requires the path to be
+  a regular file that is the temporary one (`-ef`), which a directory or
+  a link to one that appeared in between and took the link inside it is
+  not, and removes the temporary name on every exit. A kill by the
+  exec's wall limit can leave that name, a dot file beside the path that
+  no runner collects. The first container therefore needs `/bin/sh`,
+  `/bin/mktemp` and `/bin/ln`; a missing one fails the exec, and so the
+  plant, with the shell's message in the detail.
+
+  `set -C` alone, the noclobber of ADR-053 D2's writer, was the first
+  version and is not enough here: dash, bash and BusyBox's ash refuse
+  only an existing regular file under it, so a FIFO or a symlink to a
+  device at the path was written to and the exec exited 0 with no
+  planted file there (review of part 2). `plant_script_on_a_real_shell`
+  runs the script on the host's own `/bin/sh` against each kind of
+  entry, and against a directory and a link to one that appear after the
+  check; the node fixture's acceptance runs it in `node:22`.
+- **`export(pod)`** gives the pod's workspace as `Sandbox::export` does,
+  without the dependency layers; after `close` it is `UnknownPod`. The
+  judge compares it with the workspace it opened the pod with (D7).
+
+Why 65,536 bytes: the content travels as one environment string, and Linux
+refuses an exec whose single argument or environment string is over
+`MAX_ARG_STRLEN`, 32 pages of 4 KiB = 131,072 bytes; 64 KiB leaves half of
+it for the variable's name and any later growth. The judge's planted
+files are short test files of a few cases (PR 3 ships and measures
+them). UTF-8 follows from the transport: an environment value of the
+port's `Command` is a `String`.
+
+A plant through a directory that setup turned into a symlink lands where
+the link points: the write succeeds and no runner collects the file. The
+judge sees that as a planted failure that never surfaced, a refusal,
+never a false green; `MemoryReplica`'s `setup_links` pins it
+(`plant_through_symlink_is_not_collected`).
+
+`MemoryReplica` models the test runner the judge's tests run against: a
+planted file is read line by line as `pass <name>`, `fail <name>` or
+`unhandled <name>` and routed to the first suite whose suffix it ends
+with, and a script's `Pipeline` says whether a failure reaches the
+report, whether an unhandled error makes the run `NoReport`, and whether
+the report is made up and holds no planted case at all. Those are the
+three ways a configuration can hide a failure that D7 measures.
+
+Five contract clauses, each with a mutant: `suite-selection-runs-one-suite`
+(the first suite of the silent fixture alone is one green run of it, its
+silent last suite is `NoReport`; the mutant runs the whole baseline),
+`unknown-suite-is-selection` (the mutant trims, drops zero-width spaces
+and folds case), `planted-failure-is-reported` (a planted file with one
+failing case makes its `File` selection not green with that case; the
+mutant writes nothing), `plant-refuses-existing-path` (a second plant at
+the same path and one into `.git/` are `Failed` and the first content
+still fails; the mutant swallows the refusal) and
+`closed-pod-export-is-unknown` (the mutant exports an empty workspace).
+
+### D5. Adoption: the runner writes the minimums and the egress
+
+The configuration the runner keeps is not the agent's text: the runner
+sets every suite's `min_passed` from the confirmation runs (D7) and the
+final egress list, and `Replica::adopt(config, &Adoption { minimums,
+egress })` writes them. It gives the configuration in canonical form,
+with the same origin, and is `Config` for:
+
+- a suite of the configuration with no minimum, a minimum for a name no
+  suite has (byte for byte), and a second minimum for one suite;
+- a minimum outside 1 to 100,000, the format's own bound on `min_passed`
+  (ADR-058, D7);
+- an egress entry the configuration does not declare, or one named
+  twice; the kept entries are written in the configuration's order, so
+  the adoption can only drop hosts, never add one;
+- a canonical form over 262,144 bytes, the loader's bound (ADR-058, D8).
+
+The canonical writer, `boneli_replica_toml::render`, writes a loaded
+configuration back: one key per line in ADR-058 D2's order, basic
+strings with `"`, `\` and every control character (U+0000 to U+001F,
+U+007F to U+009F) escaped, the rest of Unicode as it is, templates with
+`{{` and `}}` for literal braces, environments and per-architecture
+artifact sources as inline tables, and no comments. It covers every key
+on main, `[tests] runner_paths` (ADR-065) and `[[prepare.artifact]]`
+(ADR-070) included. `adopt` loads the configuration, replaces the two
+fields, renders it, loads the result again and requires it to equal the
+replaced configuration; any difference or a load failure is `Failed`. So
+nothing but the two fields can change, whatever the writer gets wrong:
+the writer fails closed.
+
+Every shipped replica and the node fixture round-trip, and the canonical
+form is a fixed point (`render_round_trips_every_shipped_replica`, which
+prints the sizes): Cal.diy 15,555 bytes as written, 8,616 canonical;
+Documenso 14,013 and 7,059; the fixture 3,402 and 2,848. The canonical
+form drops comments and blank lines, so it is shorter than a hand file;
+an input written without blanks can still be longer once rendered with
+the canonical spacing, which the size bound refuses
+(`adopt_refuses_oversized_render`).
+
+Three contract clauses, each with a mutant: `adopt-sets-minimums` (each
+suite's minimum one more and the egress without its last host are what
+`suites` and `egress` of the result give; the mutant keeps the input's
+minimums), `adopt-keeps-the-rest` (adopting the operator's and the agent
+fixture's configuration with their own values gives the same origin, a
+configuration `check` accepts with the same egress, suites, suffixes and
+minimums, and a prepared layer with the same runner paths; the mutant
+returns an operator's configuration for an agent's) and
+`adopt-refuses-partial-minimums` (the mutant gives the input back). With
+D4's five the counts go to 128 clauses and 171 mutant cases over all
+ports.
+
 ## Consequences
 
 - An agent's configuration can name an exempted image; the exemption is
@@ -199,6 +337,12 @@ the tests.
   it is prepared again.
 - **Negative:** a repository whose image the catalogue lacks can be
   reproduced only as a question that names the image (D9).
+- The judge can run one suite, plant files and read the workspace back
+  through the port; the runner, not the agent, writes the minimums and
+  the egress of the configuration it keeps.
+- **Negative:** the adopted configuration is in canonical form and keeps
+  no comment of the agent's text; the build log keeps the agent's
+  proposal as it was written (D10).
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller

@@ -26,7 +26,10 @@
 //! - [`artifact`]: the fetch of an operator artifact on the runner, an
 //!   `https` file pinned by its length and SHA-256, through the
 //!   composition root's `Dial` (#243, ADR-070, D3); the pod adapter
-//!   places it into the Prepare pod before the first step (D4).
+//!   places it into the Prepare pod before the first step (D4);
+//! - [`render`]: the canonical writer of the format and the adoption
+//!   that rewrites every suite's minimum and the prepare egress through it
+//!   (#14, ADR-072 D5).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod artifact;
@@ -35,6 +38,7 @@ pub mod junit;
 mod placement;
 pub mod pod;
 pub mod readback;
+pub mod render;
 pub mod template;
 pub mod verdict;
 
@@ -65,5 +69,7 @@ mod fake;
 mod fake_http;
 #[cfg(test)]
 mod pod_tests;
+#[cfg(test)]
+mod render_tests;
 #[cfg(test)]
 mod tests;
