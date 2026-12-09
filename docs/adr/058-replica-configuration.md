@@ -602,6 +602,8 @@ platform and the pod user.
   first try, each try bounded by 10 s or `health_ms` if shorter, the last
   at or before `health_ms`; a try that times out is a failed try; with none passing it is
   `Unhealthy` with the count of tries and the end of the last output.
+  ADR-072 D2 ends the wait by `health_ms`: no try starts at or after it,
+  and each try is bounded by the time left.
   Setup steps run in order and the first failure stops them (`Setup`
   with the step). The data: `CREATE DATABASE "<seed>"` with the data
   shell's `psql`, the data steps with `{seed_url}`, `load` of

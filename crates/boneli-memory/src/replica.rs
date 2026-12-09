@@ -36,6 +36,10 @@ pub struct ReplicaScript {
     /// It declares operator artifacts, so it is refused as a
     /// configuration an agent wrote (ADR-070, D2).
     pub artifacts: bool,
+    /// It excludes tests on an architecture (`exclude_amd64` or
+    /// `exclude_arm64`), so it is refused as a configuration an agent
+    /// wrote (ADR-072, D2).
+    pub exclusions: bool,
     /// The images it names. As a configuration an agent wrote, each must
     /// be in the adapter's [`AgentPolicy::images`] (ADR-072, D2).
     pub images: Vec<CatalogueImage>,
@@ -233,8 +237,9 @@ impl MemoryReplica {
 }
 
 /// The policy's rules for a configuration an agent wrote (ADR-072, D2):
-/// its images in the catalogue, its egress hosts in the policy's list, and
-/// no limit above the maxima; a limit at its maximum passes.
+/// its images in the catalogue, no exclusion, its egress hosts in the
+/// policy's list, and no limit above the maxima; a limit at its maximum
+/// passes.
 fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
     let refuse = |detail: String| ReplicaError::Config {
         detail: format!("{detail} for configurations an agent wrote"),
@@ -247,6 +252,11 @@ fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), Repli
         return Err(refuse(format!(
             "{}@{} is not in the operator's catalogue",
             outside.image, outside.digest
+        )));
+    }
+    if script.exclusions {
+        return Err(refuse(String::from(
+            "an exclude_amd64 or exclude_arm64 key is not allowed",
         )));
     }
     if let Some(host) = script.egress.iter().find(|h| !policy.egress.contains(h)) {

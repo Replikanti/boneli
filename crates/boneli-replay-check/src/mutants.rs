@@ -3532,6 +3532,9 @@ enum ReplicaBug {
     SkipsPodMaxima,
     /// The loader holds an agent's command limits to no maximum.
     SkipsCommandMaxima,
+    /// The loader never reads an agent's exclusions, so an excluding
+    /// configuration passes as an agent's.
+    SkipsExclusions,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
     /// Every run of every pod gets the first run's data.
@@ -3658,7 +3661,8 @@ impl Replica for ReplicaMutant {
             ReplicaBug::EnforcesAnotherCatalogue
             | ReplicaBug::EnforcesAnotherEgress
             | ReplicaBug::SkipsPodMaxima
-            | ReplicaBug::SkipsCommandMaxima => replica_policy(),
+            | ReplicaBug::SkipsCommandMaxima
+            | ReplicaBug::SkipsExclusions => replica_policy(),
             _ => self.inner.agent_policy(),
         }
     }
@@ -3953,6 +3957,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         no_report: Vec::new(),
         runner_paths: replica_runner_paths(),
         artifacts: false,
+        exclusions: false,
         images: Vec::new(),
         pod: replica_policy().max_pod,
         command: replica_policy().max_command,
@@ -4213,6 +4218,14 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     b"replica-over-command".to_vec(),
                     replica_outside_script(|s| s.command.output_bytes += 1),
                 ),
+                (
+                    b"replica-exclusion".to_vec(),
+                    ReplicaScript {
+                        // The mutant's loader does not see the key.
+                        exclusions: !matches!(bug, ReplicaBug::SkipsExclusions),
+                        ..replica_agent_script(replica_node(), false)
+                    },
+                ),
             ])
             .with_policy(policy),
             extra_pods: Mutex::new(0),
@@ -4234,6 +4247,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         outside_egress: replica_config(b"replica-outside-egress"),
         over_pod: replica_config(b"replica-over-pod"),
         over_command: replica_config(b"replica-over-command"),
+        with_exclusion: replica_config(b"replica-exclusion"),
         silent: replica_config(b"replica-silent"),
         silent_single: Selection::Single {
             file: path("src/s.test.ts"),
@@ -4758,6 +4772,7 @@ pub fn mutants() -> Vec<Mutant> {
         replica_policy_check("egress", ReplicaBug::EnforcesAnotherEgress),
         replica_policy_check("pod-limits", ReplicaBug::SkipsPodMaxima),
         replica_policy_check("command-limits", ReplicaBug::SkipsCommandMaxima),
+        replica_policy_check("exclusions", ReplicaBug::SkipsExclusions),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),

@@ -62,6 +62,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         no_report: Vec::new(),
         runner_paths: runner_paths(),
         artifacts: false,
+        exclusions: false,
         images: Vec::new(),
         pod: policy().max_pod,
         command: policy().max_command,
@@ -157,6 +158,14 @@ fn over_command_script() -> ReplicaScript {
     let mut s = agent_script(node(), false);
     s.command.wall_ms += 1;
     s
+}
+
+/// [`agent_script`] of [`node`] that excludes a test on an architecture.
+fn exclusion_script() -> ReplicaScript {
+    ReplicaScript {
+        exclusions: true,
+        ..agent_script(node(), false)
+    }
 }
 
 /// [`script`] with operator artifacts (ADR-070, D2).
@@ -271,6 +280,7 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         (b"replica-outside-egress".to_vec(), outside_egress_script()),
         (b"replica-over-pod".to_vec(), over_pod_script()),
         (b"replica-over-command".to_vec(), over_command_script()),
+        (b"replica-exclusion".to_vec(), exclusion_script()),
     ]
 }
 
@@ -290,6 +300,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         outside_egress: config(b"replica-outside-egress"),
         over_pod: config(b"replica-over-pod"),
         over_command: config(b"replica-over-command"),
+        with_exclusion: config(b"replica-exclusion"),
         silent: config(b"replica-silent"),
         silent_single: Selection::Single {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
@@ -766,7 +777,7 @@ fn agent_artifact_fixture_and_memory_rule() {
 #[test]
 fn exemption_and_catalogue_fixtures_are_not_vacuous() {
     type Change = fn(&mut contract::replica::Replicas<MemoryReplica>);
-    let changes: [(&str, Change); 10] = [
+    let changes: [(&str, Change); 11] = [
         ("prepare-reports-exemptions", |r| {
             r.agent.origin = ImageOrigin::Operator;
         }),
@@ -792,6 +803,9 @@ fn exemption_and_catalogue_fixtures_are_not_vacuous() {
         }),
         ("agent-policy-bounds-check", |r| {
             r.over_command = agent(b"replica-over-command");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.with_exclusion = agent(b"replica-exclusion");
         }),
     ];
     for (clause, change) in changes {
@@ -861,6 +875,31 @@ fn memory_exemption_and_catalogue_rules() {
     );
     assert_eq!(bare.pods_created(), 0);
     assert!(bare.check(&config(b"replica")).is_ok());
+}
+
+/// The in-memory exclusion rule (ADR-072, D2): an agent's configuration
+/// that excludes a test is refused in `check`, `egress` and `prepare`,
+/// before any pod; the same bytes as the operator's pass.
+#[test]
+fn memory_agent_exclusion_refused() {
+    let r = replicas();
+    let a = &r.adapter;
+    fn refused<T>(got: &Result<T, ReplicaError>) -> bool {
+        matches!(got, Err(ReplicaError::Config { detail }) if detail.contains("exclude"))
+    }
+    let got = a.check(&agent(b"replica-exclusion"));
+    assert!(refused(&got), "{got:?}");
+    let got = a.egress(&agent(b"replica-exclusion"));
+    assert!(refused(&got), "{got:?}");
+    let got = a.prepare(
+        &agent(b"replica-exclusion"),
+        &r.workspace,
+        Some(broker("egress")),
+    );
+    assert!(refused(&got.result), "{got:?}");
+    assert!(got.exemptions.is_empty());
+    assert_eq!(a.pods_created(), 0);
+    assert!(a.check(&config(b"replica-exclusion")).is_ok());
 }
 
 /// The in-memory maxima (ADR-072, D2): a pod limit or a command limit one

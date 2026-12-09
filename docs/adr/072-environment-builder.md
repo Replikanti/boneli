@@ -94,8 +94,8 @@ Three contract clauses, each with a mutant in `boneli-replay-check`:
 and so it is by a `prepare` that fails at a step after its pulls),
 `operator-prepare-reports-none` (the operator's configuration and the
 agent fixture's own bytes entered as the operator's report none) and
-`agent-policy-bounds-check` (D3, four sub-checks, a mutant each). The
-counts go to 120 clauses and 162 mutant cases over all ports (117 and 156
+`agent-policy-bounds-check` (D3, five sub-checks, a mutant each). The
+counts go to 120 clauses and 163 mutant cases over all ports (117 and 156
 before).
 
 ### D2. What the loader holds an agent's configuration to
@@ -167,13 +167,14 @@ configuration outside the policy is `Config` in `check`, `egress` and
 `prepare`, that this `prepare` pulls nothing and creates no pod, and that
 the same bytes pass as the operator's. It does so for each part of the
 policy, a sub-check and a fixture each: an image outside `images`, an
-egress host outside `egress`, a pod limit above `max_pod` and a command
-limit above `max_command`. Its four mutants enforce a catalogue with one
-image more, an egress list with one host more, no pod maximum and no
-command maximum than they report. `MemoryReplica` holds its scripts to
-the whole policy too: a script states its images, egress and largest pod
-and command limits, and its default policy refuses every agent
-configuration.
+egress host outside `egress`, a pod limit above `max_pod`, a command
+limit above `max_command`, and an exclusion, which no policy admits. Four
+of its five mutants enforce a catalogue with one image more, an egress
+list with one host more, no pod maximum and no command maximum than they
+report; the fifth never reads an exclusion. `MemoryReplica` holds its
+scripts to all of D2 too: a script states its images, egress, largest pod
+and command limits and whether it excludes a test, and its default policy
+refuses every agent configuration.
 
 `agent_policy` offers no artifact, since an agent declares none (ADR-070,
 D2). `[tests] runner_paths` is a required key for every origin already

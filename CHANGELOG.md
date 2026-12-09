@@ -1974,15 +1974,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every agent configuration. `Replica::agent_policy` returns what the
   loader admits. New contract clauses `prepare-reports-exemptions`,
   `operator-prepare-reports-none` and `agent-policy-bounds-check`, each
-  failed by a mutant (`agent-policy-bounds-check` by four, one per
-  part of the policy): 120 clauses and 162 mutant cases over all ports.
+  failed by a mutant (`agent-policy-bounds-check` by five, one per
+  rule of the policy): 120 clauses and 163 mutant cases over all ports.
   `MemoryReplica` gains `with_policy` and holds an agent's script to the
-  whole policy; its scripts gain `images`, `pod`, `command`,
-  `exemptions` and `prepare_fails`. A service's health wait now ends by
+  whole policy; its scripts gain `exclusions`, `images`, `pod`,
+  `command`, `exemptions` and `prepare_fails`. A service's health wait now ends by
   its `health_ms` (no try starts at or after it, each try bounded by the
-  time left), amending ADR-058 D9. ADR-058's two negatives on exempted
-  images and on agents' commands, and ADR-032's run-log known limit,
-  point to ADR-072.
+  time left), amending ADR-058 D9, which points to it. ADR-058's two
+  negatives on exempted images and on agents' commands, and ADR-032's
+  run-log known limit, point to ADR-072.
 
 ### Changed
 

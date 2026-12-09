@@ -462,6 +462,11 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         ),
         over_pod: edited("processes = 64", "processes = 65"),
         over_command: edited("wall_ms = 60000", "wall_ms = 60001"),
+        with_exclusion: with_suites(&green_suites().replacen(
+            "min_passed = 2\n",
+            "min_passed = 2\nexclude_arm64 = [\"--exclude\", \"a.test.js\"]\n",
+            1,
+        )),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),

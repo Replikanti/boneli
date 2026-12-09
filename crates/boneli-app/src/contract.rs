@@ -5346,6 +5346,11 @@ pub mod replica {
         /// above `max_command`. The same bytes with the origin `Agent` must
         /// be refused (ADR-072, D2).
         pub over_command: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, otherwise within
+        /// `agent_policy`, that excludes a test on an architecture
+        /// (`exclude_amd64` or `exclude_arm64` in the format). The same
+        /// bytes with the origin `Agent` must be refused (ADR-072, D2).
+        pub with_exclusion: ReplicaConfig,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
         /// whose command writes its report, and a later one whose command
@@ -5768,27 +5773,34 @@ pub mod replica {
         Ok(())
     }
 
-    /// The four sub-checks of `agent-policy-bounds-check`, one per part of
-    /// the policy an agent's configuration can leave; each violation
+    /// The five sub-checks of `agent-policy-bounds-check`, one per rule
+    /// an agent's configuration can break; each violation
     /// detail starts with its name, a fixture's with `fixture:` (ADR-072,
     /// D2).
-    pub const POLICY_CHECKS: &[&str] = &["catalogue", "egress", "pod-limits", "command-limits"];
+    pub const POLICY_CHECKS: &[&str] = &[
+        "catalogue",
+        "egress",
+        "pod-limits",
+        "command-limits",
+        "exclusions",
+    ];
 
     /// An `Agent` configuration outside `agent_policy()` is `Config` with a
     /// detail in `check`, `egress` and `prepare`, and that `prepare` pulls
     /// nothing and creates no pod, while the same bytes as the operator's
     /// pass (ADR-072, D2, D3): the policy the agent is told is the one the
-    /// adapter holds it to, every part of it. Four configurations, each
+    /// adapter holds it to, every part of it. Five configurations, each
     /// outside in one part: an image the catalogue does not list, an
     /// egress host the policy does not list, a pod limit and a command
-    /// limit above the maxima.
+    /// limit above the maxima, and an exclusion, which no agent's
+    /// configuration may declare.
     fn agent_policy_bounds_check<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
     ) -> Result<(), Violation> {
         let clause = "agent-policy-bounds-check";
-        let [catalogue, egress, pod_limits, command_limits] = POLICY_CHECKS else {
-            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        let [catalogue, egress, pod_limits, command_limits, exclusions] = POLICY_CHECKS else {
+            return Err(violation(PORT, clause, String::from("five sub-checks")));
         };
         let policy = r.adapter.agent_policy();
         ensure(
@@ -5818,7 +5830,11 @@ pub mod replica {
             },
         )?;
         refused_as_agent(r, probe, egress, &r.outside_egress)?;
-        for (sub, config) in [(pod_limits, &r.over_pod), (command_limits, &r.over_command)] {
+        for (sub, config) in [
+            (pod_limits, &r.over_pod),
+            (command_limits, &r.over_command),
+            (exclusions, &r.with_exclusion),
+        ] {
             let hosts = r.adapter.egress(config);
             ensure(
                 matches!(&hosts, Ok(h) if h.iter().all(|h| policy.egress.contains(h))),
@@ -5826,8 +5842,8 @@ pub mod replica {
                 clause,
                 || {
                     format!(
-                        "fixture: {sub}: egress of the operator's configuration above a maximum \
-                         gave {hosts:?}, expected hosts {:?} lists",
+                        "fixture: {sub}: egress of the operator's configuration gave \
+                         {hosts:?}, expected hosts {:?} lists",
                         policy.egress
                     )
                 },
