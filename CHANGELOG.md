@@ -1960,6 +1960,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   appends failed with `Cannot fork` under load, as 2 of 5
   `oci-acceptance` runs of `replica::artifact_placement` did; at 5, none
   of 1,800.
+- The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
+  D3): configurations an agent wrote in the `Replica` port and the
+  loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`
+  with every pull an operator exemption let in, also when a later step
+  fails (ADR-032 S5), and `ReplicaPods` reports such a pull instead of
+  refusing it; an operator's reference the store exempts anyway fails
+  the `prepare` closed. `open` requires, per container, the exemption
+  `prepare` saw. `LoadPolicy::new(egress, images, max_pod, max_command)`:
+  an agent's configuration names only catalogue images (image and digest
+  byte for byte), no `exclude_*` key, and no pod limit, command wall time
+  or output bound above the operator's maxima; the default policy refuses
+  every agent configuration. `Replica::agent_policy` returns what the
+  loader admits. New contract clauses `prepare-reports-exemptions`,
+  `operator-prepare-reports-none` and `agent-policy-bounds-check`, each
+  failed by a mutant: 120 clauses and 159 mutant cases over all ports.
+  `MemoryReplica` gains `with_policy`, and its scripts `images`,
+  `exemptions` and `prepare_fails`. ADR-058's two negatives on exempted
+  images and on agents' commands, and ADR-032's run-log known limit,
+  point to ADR-072.
 
 ### Changed
 

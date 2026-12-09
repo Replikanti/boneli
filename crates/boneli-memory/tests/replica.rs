@@ -3,7 +3,8 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, ExitStatus, ImageOrigin, Phase, Refusals, RelativePath,
+    AgentPolicy, Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExitStatus,
+    ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals, RelativePath,
     Replica, ReplicaConfig, ReplicaError, Selection, SuiteRun, TestCase, WorkspaceBytes,
 };
 use boneli_domain::RunId;
@@ -61,6 +62,74 @@ fn script(min_passed: u64) -> ReplicaScript {
         no_report: Vec::new(),
         runner_paths: runner_paths(),
         artifacts: false,
+        images: Vec::new(),
+        exemptions: Vec::new(),
+        prepare_fails: false,
+    }
+}
+
+/// The image the agent fixtures name; the store lets it in through an
+/// exemption.
+fn node() -> CatalogueImage {
+    CatalogueImage {
+        image: String::from("library/node"),
+        digest: format!("sha256:{}", "1".repeat(64)),
+    }
+}
+
+/// The same repository at a digest outside the catalogue.
+fn outside() -> CatalogueImage {
+    CatalogueImage {
+        image: String::from("library/node"),
+        digest: format!("sha256:{}", "3".repeat(64)),
+    }
+}
+
+fn exemption() -> PulledExemption {
+    PulledExemption {
+        container: ContainerName::parse("app").expect("a valid name"),
+        image: node().image,
+        digest: node().digest,
+        exemption: ImageExemption {
+            registry: String::from("docker.io"),
+            scope: String::from("library/"),
+        },
+    }
+}
+
+fn policy() -> AgentPolicy {
+    AgentPolicy {
+        platform: String::from("linux/amd64"),
+        egress: vec![String::from("registry.npmjs.org:443")],
+        images: vec![node()],
+        max_pod: PodLimits {
+            memory_bytes: 1 << 30,
+            processes: 64,
+            cpu_millis: 1000,
+            workspace_bytes: 1 << 26,
+            workspace_inodes: 10_000,
+            tmp_bytes: 1 << 26,
+            shm_bytes: 1 << 26,
+        },
+        max_command: Limits {
+            wall_ms: 60_000,
+            output_bytes: 65_536,
+        },
+    }
+}
+
+/// [`script`] naming `image`, with its exemption when it is [`node`].
+fn agent_script(image: CatalogueImage, prepare_fails: bool) -> ReplicaScript {
+    let exemptions = if image == node() {
+        vec![exemption()]
+    } else {
+        Vec::new()
+    };
+    ReplicaScript {
+        images: vec![image],
+        exemptions,
+        prepare_fails,
+        ..script(3)
     }
 }
 
@@ -130,6 +199,13 @@ fn config(bytes: &[u8]) -> ReplicaConfig {
     }
 }
 
+fn agent(bytes: &[u8]) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: bytes.to_vec(),
+        origin: ImageOrigin::Agent,
+    }
+}
+
 fn broker(name: &str) -> Broker {
     Broker {
         name: BrokerName::parse(name).expect("a valid name"),
@@ -160,17 +236,28 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         (b"replica-failing".to_vec(), failing_script()),
         (b"replica-nonzero".to_vec(), nonzero_script()),
         (b"replica-artifact".to_vec(), artifact_script()),
+        (b"replica-agent".to_vec(), agent_script(node(), false)),
+        (
+            b"replica-agent-failing".to_vec(),
+            agent_script(node(), true),
+        ),
+        (b"replica-outside".to_vec(), agent_script(outside(), false)),
     ]
 }
 
 fn replicas() -> contract::replica::Replicas<MemoryReplica> {
     contract::replica::Replicas {
-        adapter: MemoryReplica::new(configs()),
+        adapter: MemoryReplica::new(configs()).with_policy(policy()),
         config: config(b"replica"),
         refused: config(b"format = 2"),
         above: config(b"replica-above"),
         egress_hosts: vec![String::from("registry.npmjs.org:443")],
         with_artifact: config(b"replica-artifact"),
+        agent: agent(b"replica-agent"),
+        agent_exemptions: vec![exemption()],
+        agent_failing: agent(b"replica-agent-failing"),
+        outside_catalogue: config(b"replica-outside"),
+        outside_image: outside(),
         silent: config(b"replica-silent"),
         silent_single: Selection::Single {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
@@ -272,11 +359,10 @@ fn per_run_fixture_needs_data() {
     let without = || {
         let mut s = script(3);
         s.max_live_copies = 0;
+        let mut all = configs();
+        all[0] = (b"replica".to_vec(), s);
         contract::replica::Replicas {
-            adapter: MemoryReplica::new(vec![
-                (b"replica".to_vec(), s),
-                (b"replica-artifact".to_vec(), artifact_script()),
-            ]),
+            adapter: MemoryReplica::new(all).with_policy(policy()),
             ..replicas()
         }
     };
@@ -383,7 +469,7 @@ fn file_and_runner_path_fixtures_are_not_vacuous() {
             }
         }
         contract::replica::Replicas {
-            adapter: MemoryReplica::new(all),
+            adapter: MemoryReplica::new(all).with_policy(policy()),
             ..replicas()
         }
     };
@@ -454,6 +540,7 @@ fn memory_file_selection() {
     let ws = &r.workspace;
     let prepared = a
         .prepare(&r.failing, ws, Some(broker("egress")))
+        .result
         .expect("prepared");
     assert_eq!(a.runner_paths(&prepared), Ok(runner_paths()));
     let pod = a
@@ -506,6 +593,7 @@ fn one_pass_among_skips_is_below_the_minimum() {
     let ws = WorkspaceBytes::new(b"workspace".to_vec());
     let prepared = a
         .prepare(&config(b"thin"), &ws, Some(broker("egress")))
+        .result
         .expect("prepared");
     let pod = a
         .open(&prepared, Phase::Verify, &ws, vec![])
@@ -527,11 +615,12 @@ fn memory_replica_rules() {
     let a = &r.adapter;
     let ws = &r.workspace;
     assert!(matches!(
-        a.prepare(&r.config, ws, None),
+        a.prepare(&r.config, ws, None).result,
         Err(ReplicaError::Config { .. })
     ));
     let prepared = a
         .prepare(&r.config, ws, Some(broker("egress")))
+        .result
         .expect("prepared");
     assert!(matches!(
         a.open(&prepared, Phase::Prepare, ws, vec![]),
@@ -629,8 +718,85 @@ fn agent_artifact_fixture_and_memory_rule() {
             &of_agent(b"replica-artifact"),
             &r.workspace,
             r.egress.clone()
-        ),
+        )
+        .result,
         Err(ReplicaError::Config { .. })
     ));
     assert_eq!(a.pods_created(), 0);
+}
+
+/// Fixtures that would make the exemption and catalogue clauses vacuous
+/// (ADR-072): agent fixtures of the operator, no exemption, a failing
+/// prepare that succeeds, an outside image the policy lists, an outside
+/// configuration that is the agent's or that `check` refuses.
+#[test]
+fn exemption_and_catalogue_fixtures_are_not_vacuous() {
+    type Change = fn(&mut contract::replica::Replicas<MemoryReplica>);
+    let changes: [(&str, Change); 6] = [
+        ("prepare-reports-exemptions", |r| {
+            r.agent.origin = ImageOrigin::Operator;
+        }),
+        ("prepare-reports-exemptions", |r| r.agent_exemptions.clear()),
+        ("prepare-reports-exemptions", |r| {
+            r.agent_failing = agent(b"replica-agent");
+        }),
+        ("agent-policy-bounds-check", |r| r.outside_image = node()),
+        ("agent-policy-bounds-check", |r| {
+            r.outside_catalogue = agent(b"replica-outside");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.outside_catalogue = config(b"no such configuration");
+        }),
+    ];
+    for (clause, change) in changes {
+        let fixture = || {
+            let mut r = replicas();
+            change(&mut r);
+            r
+        };
+        assert_fixture(contract::replica::run(fixture, &Pods), clause);
+    }
+}
+
+/// The in-memory exemption and catalogue rules (ADR-072, D1 and D2): an
+/// agent's prepare reports its script's exemptions, also when it fails
+/// after its pod, an operator's reports none for the same bytes, an
+/// agent's image outside the policy is refused before any pod, and an
+/// adapter built without a policy refuses every agent image.
+#[test]
+fn memory_exemption_and_catalogue_rules() {
+    let r = replicas();
+    let a = &r.adapter;
+    let ws = &r.workspace;
+    let egress = || Some(broker("egress"));
+    let report = a.prepare(&agent(b"replica-agent"), ws, egress());
+    assert!(report.result.is_ok(), "{report:?}");
+    assert_eq!(report.exemptions, [exemption()]);
+    let report = a.prepare(&config(b"replica-agent"), ws, egress());
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(report.exemptions.is_empty());
+    let pods = a.pods_created();
+    let failed = a.prepare(&agent(b"replica-agent-failing"), ws, egress());
+    assert!(
+        matches!(failed.result, Err(ReplicaError::Prepare { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(failed.exemptions, [exemption()]);
+    assert_eq!(a.pods_created(), pods + 1, "the failing prepare ran a pod");
+    let outside = a.prepare(&agent(b"replica-outside"), ws, egress());
+    assert!(
+        matches!(&outside.result, Err(ReplicaError::Config { detail }) if detail.contains("catalogue")),
+        "{outside:?}"
+    );
+    assert!(outside.exemptions.is_empty());
+    assert_eq!(a.pods_created(), pods + 1);
+    assert_eq!(a.agent_policy(), policy());
+    let bare = MemoryReplica::new(configs());
+    assert!(bare.agent_policy().images.is_empty());
+    assert!(matches!(
+        bare.check(&agent(b"replica-agent")),
+        Err(ReplicaError::Config { .. })
+    ));
+    // A script that names no image has nothing for the catalogue to judge.
+    assert!(bare.check(&agent(b"replica")).is_ok());
 }

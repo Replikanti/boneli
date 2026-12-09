@@ -851,12 +851,14 @@ passed count, the same on both legs (62, 114 and 4,146), rounded down:
   means (measured: vitest's `--dangerouslyIgnoreUnhandledErrors` makes an
   unhandled rejection green). A configuration is trusted as far as its
   origin; constraining an agent's commands and arguments is a
-  requirement on #14 (D5).
+  requirement on #14 (D5). ADR-072 closes it: its loader rules (D2) and
+  its judge of what a configuration's commands do (D7).
 - **Negative:** a configuration that lists suites with a shorter suffix
   first must be reordered; one whose suites share a suffix must be split
   differently.
 - **Negative:** an image an operator exemption lets in cannot be used in
   a replica until #14 carries the exemption through the port (D9).
+  ADR-072 D1 carries it through the port and closes it.
 - **Negative:** an install that writes into a `discover` directory the
   repository already carries is not sealed there, and no configuration
   can seal it, so such a repository's runs are red, never green (D9).

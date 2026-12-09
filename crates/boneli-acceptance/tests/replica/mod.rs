@@ -657,6 +657,7 @@ fn node_fixture_end_to_end() {
     // egress, the discovery and the seal.
     let prepared = timed("prepare (npm ci through the egress, seal)", || {
         pods.prepare(&config, &workspace, Some(egress.broker()))
+            .result
     })
     .unwrap_or_else(|e| panic!("prepare: {e}"));
     held.prepared.push(prepared.clone());
@@ -946,6 +947,7 @@ fn node_fixture_end_to_end() {
         let config = with_baseline_files(files);
         let prepared = pods
             .prepare(&config, &workspace, Some(egress.broker()))
+            .result
             .unwrap_or_else(|e| panic!("prepare {files}: {e}"));
         held.prepared.push(prepared.clone());
         let pod = pods
@@ -1265,7 +1267,7 @@ fn artifact_placement() {
     let workspace = super::workspace_of(vec![("README", b"artifact placement\n".to_vec())]);
 
     let prepared = timed("prepare (fetch, placement, steps, seal)", || {
-        pods.prepare(&config, &workspace, None)
+        pods.prepare(&config, &workspace, None).result
     })
     .unwrap_or_else(|e| panic!("prepare: {e}"));
     held.prepared.push(prepared.clone());

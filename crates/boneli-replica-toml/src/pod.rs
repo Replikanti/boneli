@@ -6,10 +6,11 @@
 //!   fetches the operator's artifacts of this platform on the runner
 //!   through the composition root's `Dial`, each pinned by its length and
 //!   SHA-256 (ADR-070, D3; any failure ends it before any pull or pod),
-//!   pulls every image with the configuration's origin (an image an
-//!   operator exemption let in is refused), creates a `Prepare` pod of the
-//!   first container with the egress broker, places each artifact into
-//!   its `/tmp` and reads it back to check it again (D4), lists the
+//!   pulls every image with the configuration's origin (every pull an
+//!   operator exemption let in is in the report, whatever the result;
+//!   ADR-072, D1), creates a `Prepare` pod of the first container with
+//!   the egress broker, places each artifact into its `/tmp` and reads it
+//!   back to check it again (ADR-070, D4), lists the
 //!   `discover` directories the workspace carries, runs the steps through
 //!   the shim
 //!   (`<shim> --forward egress=<port> -- <program>`, with the proxy
@@ -18,8 +19,9 @@
 //!   destroys the pod. A configuration without egress takes no broker and
 //!   runs its steps without the shim.
 //! - **open** pulls every image again and requires the root filesystems
-//!   of `prepare`, creates an `Agent` or `Verify` pod of every container
-//!   with the sealed layer, starts the services and polls each health
+//!   and, per container, the exemptions of `prepare`, creates an `Agent`
+//!   or `Verify` pod of every container with the sealed layer, starts the
+//!   services and polls each health
 //!   command, runs the setup steps, builds the seed database with the data
 //!   steps, loads it as the snapshot through `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
@@ -51,11 +53,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    Broker, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExecResult,
-    ExitStatus, ImageRef, ImageStore, LayerRef, Limits, Phase, PreparedId, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail,
-    overlapping_paths,
+    AgentPolicy, Broker, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy,
+    ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
+    Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    SnapshotId, SnapshotSource, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -263,10 +265,29 @@ impl Timer for RealTimer {
     }
 }
 
+/// The pulls of one configuration, in configuration order: each
+/// container's root filesystem, the exemption its pull reported, and the
+/// record of every pull an exemption let in (ADR-072, D1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Pulls {
+    containers: Vec<ContainerSpec>,
+    exemptions: Vec<Option<ImageExemption>>,
+    records: Vec<PulledExemption>,
+}
+
+/// An exemption as one text, `registry/scope`, escaped: both parts come
+/// from the image store.
+fn exemption_text(exemption: &ImageExemption) -> String {
+    escape_for_detail(&format!("{}/{}", exemption.registry, exemption.scope))
+}
+
 /// A prepared repository.
 struct Prepared {
     config: Config,
     containers: Vec<ContainerSpec>,
+    /// The exemption each container's pull reported at `prepare`, which
+    /// every `open` must see again (ADR-072, D1).
+    exemptions: Vec<Option<ImageExemption>>,
     layer: LayerRef,
     /// Open pods that mount the layer.
     open: u64,
@@ -551,12 +572,13 @@ where
     // ---------------------------------------------------------------- prepare
 
     /// Pulls every image of the configuration with its origin and this
-    /// adapter's platform, unchanged (ADR-032). An image an operator
-    /// exemption let in is refused: ADR-032 S5 wants the exemption on a
-    /// record, and the `Replica` port has nowhere to return it (ADR-058,
-    /// D9).
-    fn pull_all(&self, config: &Config) -> Result<Vec<ContainerSpec>, String> {
-        let mut containers = Vec::new();
+    /// adapter's platform, unchanged (ADR-032), into `pulls`, in
+    /// configuration order. A pull that reports an operator exemption is
+    /// kept with it (ADR-072, D1); one reported for an operator's
+    /// reference breaks the store's contract (ADR-032 S5) and ends the
+    /// pulls, kept all the same so the caller records it. On an error
+    /// `pulls` holds every pull before it.
+    fn pull_all(&self, config: &Config, pulls: &mut Pulls) -> Result<(), String> {
         for c in &config.containers {
             let image = ImageRef {
                 name: c.image.clone(),
@@ -570,21 +592,34 @@ where
                     c.image, c.digest, self.platform
                 )
             })?;
-            if let Some(exemption) = pulled.exemption {
-                return Err(format!(
-                    "{}@{} was let in by the agent exemption {:?}, which must be recorded \
-                     (ADR-032 S5), and this adapter cannot carry the record yet",
-                    c.image,
-                    c.digest,
-                    escape_for_detail(&format!("{}/{}", exemption.registry, exemption.scope))
-                ));
-            }
-            containers.push(ContainerSpec {
+            pulls.containers.push(ContainerSpec {
                 name: c.name.clone(),
                 rootfs: pulled.rootfs,
             });
+            if let Some(exemption) = &pulled.exemption {
+                pulls.records.push(PulledExemption {
+                    container: c.name.clone(),
+                    image: c.image.clone(),
+                    digest: c.digest.clone(),
+                    exemption: exemption.clone(),
+                });
+            }
+            if config.origin == ImageOrigin::Operator
+                && let Some(exemption) = &pulled.exemption
+            {
+                pulls.exemptions.push(pulled.exemption.clone());
+                return Err(format!(
+                    "{}@{} is the operator's reference, and the image store reported the \
+                     exemption {:?} for it, which only an agent's reference can have \
+                     (ADR-032 S5)",
+                    c.image,
+                    c.digest,
+                    exemption_text(exemption)
+                ));
+            }
+            pulls.exemptions.push(pulled.exemption);
         }
-        Ok(containers)
+        Ok(())
     }
 
     /// The directories named `name` in the workspace, outermost only.
@@ -863,6 +898,92 @@ where
         self.sandbox
             .seal(id, &paths)
             .map_err(|e| prepare(format!("sealing {} paths: {e}", paths.len())))
+    }
+
+    /// `Replica::prepare` with its pulls kept in `pulls`, so the caller
+    /// reports their exemptions on every path after the first pull.
+    fn prepare_with(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+        pulls: &mut Pulls,
+    ) -> Result<PreparedId, ReplicaError> {
+        let loaded = self.load(config)?;
+        let wants = !loaded.prepare.egress.is_empty();
+        match (&egress, wants) {
+            (Some(_), false) => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "prepare.egress is empty, so the Prepare pod takes no broker",
+                    ),
+                });
+            }
+            (None, true) => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "prepare.egress names hosts, so the Prepare pod needs the egress broker",
+                    ),
+                });
+            }
+            (Some(b), true) if b.name.as_str() != EGRESS_BROKER => {
+                return Err(ReplicaError::Config {
+                    detail: format!(
+                        "the egress broker is named {:?}; the shim forwards to {EGRESS_BROKER:?}",
+                        b.name.as_str()
+                    ),
+                });
+            }
+            _ => {}
+        }
+        let fetched = self
+            .fetch_all(&loaded)
+            .map_err(|detail| ReplicaError::Prepare {
+                detail: cap_detail(detail),
+            })?;
+        self.pull_all(&loaded, pulls)
+            .map_err(|detail| ReplicaError::Prepare {
+                detail: cap_detail(detail),
+            })?;
+        let spec = SandboxSpec {
+            phase: Phase::Prepare,
+            containers: pulls.containers.iter().take(1).cloned().collect(),
+            workspace: workspace.clone(),
+            dependencies: Vec::new(),
+            brokers: egress.into_iter().collect(),
+            limits: loaded.prepare_limits,
+            user: self.user,
+        };
+        let broker = !spec.brokers.is_empty();
+        let id = self
+            .sandbox
+            .create(&spec)
+            .map_err(|e| ReplicaError::Prepare {
+                detail: cap_detail(format!("creating the Prepare pod: {e}")),
+            })?;
+        let layer = match self.prepare_in(&id, &loaded, broker, fetched) {
+            Ok(layer) => layer,
+            Err(e) => return Err(self.abandon(&id, e)),
+        };
+        if let Err(e) = self.sandbox.destroy(&id) {
+            let released = self.sandbox.release(&layer);
+            return Err(failed(format!(
+                "destroying the Prepare pod after the seal failed: {e}; releasing the layer: \
+                 {released:?}"
+            )));
+        }
+        let handle = self.issue("prepared");
+        self.state().prepared.insert(
+            handle.clone(),
+            Prepared {
+                config: loaded,
+                containers: pulls.containers.clone(),
+                exemptions: pulls.exemptions.clone(),
+                layer,
+                open: 0,
+            },
+        );
+        Ok(PreparedId::new(handle))
     }
 
     // ------------------------------------------------------------------- open
@@ -1391,82 +1512,23 @@ where
         config: &ReplicaConfig,
         workspace: &WorkspaceBytes,
         egress: Option<Broker>,
-    ) -> Result<PreparedId, ReplicaError> {
-        let loaded = self.load(config)?;
-        let wants = !loaded.prepare.egress.is_empty();
-        match (&egress, wants) {
-            (Some(_), false) => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "prepare.egress is empty, so the Prepare pod takes no broker",
-                    ),
-                });
-            }
-            (None, true) => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "prepare.egress names hosts, so the Prepare pod needs the egress broker",
-                    ),
-                });
-            }
-            (Some(b), true) if b.name.as_str() != EGRESS_BROKER => {
-                return Err(ReplicaError::Config {
-                    detail: format!(
-                        "the egress broker is named {:?}; the shim forwards to {EGRESS_BROKER:?}",
-                        b.name.as_str()
-                    ),
-                });
-            }
-            _ => {}
+    ) -> PrepareReport {
+        let mut pulls = Pulls::default();
+        let result = self.prepare_with(config, workspace, egress, &mut pulls);
+        PrepareReport {
+            exemptions: pulls.records,
+            result,
         }
-        let fetched = self
-            .fetch_all(&loaded)
-            .map_err(|detail| ReplicaError::Prepare {
-                detail: cap_detail(detail),
-            })?;
-        let containers = self
-            .pull_all(&loaded)
-            .map_err(|detail| ReplicaError::Prepare {
-                detail: cap_detail(detail),
-            })?;
-        let spec = SandboxSpec {
-            phase: Phase::Prepare,
-            containers: containers.iter().take(1).cloned().collect(),
-            workspace: workspace.clone(),
-            dependencies: Vec::new(),
-            brokers: egress.into_iter().collect(),
-            limits: loaded.prepare_limits,
-            user: self.user,
-        };
-        let broker = !spec.brokers.is_empty();
-        let id = self
-            .sandbox
-            .create(&spec)
-            .map_err(|e| ReplicaError::Prepare {
-                detail: cap_detail(format!("creating the Prepare pod: {e}")),
-            })?;
-        let layer = match self.prepare_in(&id, &loaded, broker, fetched) {
-            Ok(layer) => layer,
-            Err(e) => return Err(self.abandon(&id, e)),
-        };
-        if let Err(e) = self.sandbox.destroy(&id) {
-            let released = self.sandbox.release(&layer);
-            return Err(failed(format!(
-                "destroying the Prepare pod after the seal failed: {e}; releasing the layer: \
-                 {released:?}"
-            )));
+    }
+
+    fn agent_policy(&self) -> AgentPolicy {
+        AgentPolicy {
+            platform: self.platform.clone(),
+            egress: self.policy.agent_egress().to_vec(),
+            images: self.policy.images().to_vec(),
+            max_pod: self.policy.max_pod(),
+            max_command: self.policy.max_command(),
         }
-        let handle = self.issue("prepared");
-        self.state().prepared.insert(
-            handle.clone(),
-            Prepared {
-                config: loaded,
-                containers,
-                layer,
-                open: 0,
-            },
-        );
-        Ok(PreparedId::new(handle))
     }
 
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
@@ -1504,14 +1566,19 @@ where
         }
         // The layer is counted as in use before the pod exists, so a
         // release in between cannot take it.
-        let (config, containers, layer) = {
+        let (config, at_prepare, layer) = {
             let mut state = self.state();
             let p = state
                 .prepared
                 .get_mut(prepared.as_str())
                 .ok_or(ReplicaError::UnknownPrepared)?;
             p.open += 1;
-            (p.config.clone(), p.containers.clone(), p.layer.clone())
+            let at_prepare = Pulls {
+                containers: p.containers.clone(),
+                exemptions: p.exemptions.clone(),
+                records: Vec::new(),
+            };
+            (p.config.clone(), at_prepare, p.layer.clone())
         };
         let unuse = || {
             if let Some(p) = self.state().prepared.get_mut(prepared.as_str()) {
@@ -1521,27 +1588,56 @@ where
         // Nothing kept the images in the store since `prepare`, and the
         // port offers no lease: they are pulled again (warm, no request
         // for an operator's reference), and the store must give the same
-        // root filesystems (ADR-058, D9).
-        let pulled = match self.pull_all(&config) {
-            Ok(pulled) => pulled,
-            Err(detail) => {
-                unuse();
-                return Err(failed(format!("opening the pod: {detail}")));
-            }
-        };
-        if pulled != containers {
+        // root filesystems and, per container, the same exemption, none
+        // included (ADR-058, D9; ADR-072, D1): the record `prepare` gave
+        // stays the record of every pod.
+        let mut pulled = Pulls::default();
+        if let Err(detail) = self.pull_all(&config, &mut pulled) {
             unuse();
-            let shown: Vec<&str> = pulled.iter().map(|c| c.rootfs.as_str()).collect();
-            let was: Vec<&str> = containers.iter().map(|c| c.rootfs.as_str()).collect();
+            return Err(failed(format!("opening the pod: {detail}")));
+        }
+        if pulled.containers != at_prepare.containers {
+            unuse();
+            let shown: Vec<&str> = pulled
+                .containers
+                .iter()
+                .map(|c| c.rootfs.as_str())
+                .collect();
+            let was: Vec<&str> = at_prepare
+                .containers
+                .iter()
+                .map(|c| c.rootfs.as_str())
+                .collect();
             return Err(failed(format!(
                 "the image store gave the root filesystems {:?}, not those of prepare {:?}",
                 escape_for_detail(&shown.join(" ")),
                 escape_for_detail(&was.join(" "))
             )));
         }
+        if let Some((c, (now, was))) = config
+            .containers
+            .iter()
+            .zip(pulled.exemptions.iter().zip(&at_prepare.exemptions))
+            .find(|(_, (now, was))| now != was)
+        {
+            unuse();
+            let text = |e: &Option<ImageExemption>| match e {
+                Some(e) => exemption_text(e),
+                None => String::from("none"),
+            };
+            return Err(failed(format!(
+                "the image store reported the exemption {:?} for {}@{} of container {:?}, \
+                 where prepare saw {:?} (ADR-072, D1)",
+                text(now),
+                c.image,
+                c.digest,
+                c.name.as_str(),
+                text(was)
+            )));
+        }
         let spec = SandboxSpec {
             phase,
-            containers,
+            containers: pulled.containers,
             workspace: workspace.clone(),
             dependencies: vec![layer],
             brokers,

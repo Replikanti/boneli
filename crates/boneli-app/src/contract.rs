@@ -5242,8 +5242,8 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
-        TestCase, TestReport,
+        CaseOutcome, CatalogueImage, PreparedId, PulledExemption, Replica, ReplicaConfig,
+        ReplicaError, ReplicaPodId, Selection, TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5255,6 +5255,9 @@ pub mod replica {
         "egress-of-refused-is-config",
         "egress-is-declared-hosts",
         "agent-config-declares-no-artifact",
+        "prepare-reports-exemptions",
+        "operator-prepare-reports-none",
+        "agent-policy-bounds-check",
         "runner-paths-are-declared",
         "run-data-is-per-run",
         "live-copies-are-bounded",
@@ -5306,6 +5309,27 @@ pub mod replica {
         /// [`Replicas::config`]. The same bytes with the origin `Agent`
         /// must be refused.
         pub with_artifact: ReplicaConfig,
+        /// An `Agent` configuration `check` accepts, with the same egress
+        /// as [`Replicas::config`], at least one of whose images the image
+        /// store admits only through an operator exemption, and whose
+        /// `prepare` succeeds (ADR-072, D1).
+        pub agent: ReplicaConfig,
+        /// What `prepare` of [`Replicas::agent`] and of
+        /// [`Replicas::agent_failing`] reports, in configuration order;
+        /// not empty.
+        pub agent_exemptions: Vec<PulledExemption>,
+        /// An `Agent` configuration `check` accepts, with the images and
+        /// egress of [`Replicas::agent`], whose `prepare` pulls every image
+        /// and then fails at a step: `Prepare`.
+        pub agent_failing: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the same egress
+        /// as [`Replicas::config`], that names
+        /// [`Replicas::outside_image`]. The same bytes with the origin
+        /// `Agent` must be refused (ADR-072, D2).
+        pub outside_catalogue: ReplicaConfig,
+        /// An image `agent_policy` does not list, which
+        /// [`Replicas::outside_catalogue`] names.
+        pub outside_image: CatalogueImage,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
         /// whose command writes its report, and a later one whose command
@@ -5397,6 +5421,9 @@ pub mod replica {
         egress_of_refused_is_config(&make())?;
         egress_is_declared_hosts(&make())?;
         agent_config_declares_no_artifact(&make(), probe)?;
+        prepare_reports_exemptions(&make())?;
+        operator_prepare_reports_none(&make())?;
+        agent_policy_bounds_check(&make(), probe)?;
         runner_paths_are_declared(&make())?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
@@ -5449,7 +5476,9 @@ pub mod replica {
         call(
             clause,
             "prepare",
-            r.adapter.prepare(config, &r.workspace, r.egress.clone()),
+            r.adapter
+                .prepare(config, &r.workspace, r.egress.clone())
+                .result,
         )
     }
 
@@ -5504,7 +5533,8 @@ pub mod replica {
         let before = pods(r, probe, clause)?;
         let got = r
             .adapter
-            .prepare(&r.refused, &r.workspace, r.egress.clone());
+            .prepare(&r.refused, &r.workspace, r.egress.clone())
+            .result;
         ensure(refused_with_detail(&got), PORT, clause, || {
             format!(
                 "prepare of a configuration check refuses gave {got:?}, expected Config with a \
@@ -5611,7 +5641,10 @@ pub mod replica {
             )
         })?;
         let before = pods(r, probe, clause)?;
-        let got = r.adapter.prepare(&agent, &r.workspace, r.egress.clone());
+        let got = r
+            .adapter
+            .prepare(&agent, &r.workspace, r.egress.clone())
+            .result;
         ensure(refused_with_detail(&got), PORT, clause, || {
             format!(
                 "prepare of an agent's configuration with an artifact gave {got:?}, expected \
@@ -5622,6 +5655,171 @@ pub mod replica {
         ensure(after == before, PORT, clause, || {
             format!(
                 "prepare of an agent's configuration with an artifact created {} pods",
+                after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// Every pull of an `Agent` configuration's `prepare` that an operator
+    /// exemption let in is in the report, exactly, and so it is when a
+    /// later step fails (ADR-032 S5, ADR-072 D1): the image ran in the
+    /// `Prepare` pod once it was pulled, so a record that only a
+    /// successful `prepare` carried would leave a run of an exempted image
+    /// unrecorded.
+    fn prepare_reports_exemptions<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "prepare-reports-exemptions";
+        ensure(
+            r.agent.origin == ImageOrigin::Agent
+                && r.agent_failing.origin == ImageOrigin::Agent
+                && !r.agent_exemptions.is_empty(),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the agent configurations need the origin Agent and at least one \
+                     exemption, got {:?}, {:?} and {:?}",
+                    r.agent.origin, r.agent_failing.origin, r.agent_exemptions
+                )
+            },
+        )?;
+        let report = r.adapter.prepare(&r.agent, &r.workspace, r.egress.clone());
+        let prepared = call(clause, "prepare", report.result)?;
+        ensure(
+            report.exemptions == r.agent_exemptions,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "prepare of the agent's configuration reported {:?}, expected {:?}",
+                    report.exemptions, r.agent_exemptions
+                )
+            },
+        )?;
+        call(clause, "release", r.adapter.release(&prepared))?;
+        let failed = r
+            .adapter
+            .prepare(&r.agent_failing, &r.workspace, r.egress.clone());
+        ensure(
+            matches!(&failed.result, Err(ReplicaError::Prepare { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: prepare of the failing agent configuration gave {:?}, expected \
+                     Prepare",
+                    failed.result
+                )
+            },
+        )?;
+        ensure(
+            failed.exemptions == r.agent_exemptions,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "a prepare that failed after its pulls reported {:?}, expected {:?}",
+                    failed.exemptions, r.agent_exemptions
+                )
+            },
+        )
+    }
+
+    /// An `Operator` configuration's `prepare` reports no exemption: the
+    /// operator's references are checked as the operator configured them
+    /// (ADR-032 S5), and the agent configuration's own bytes, entered as
+    /// the operator's, report none either. An exemption on an operator's
+    /// record would say an agent chose an image it did not.
+    fn operator_prepare_reports_none<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "operator-prepare-reports-none";
+        let as_operator = ReplicaConfig {
+            bytes: r.agent.bytes.clone(),
+            origin: ImageOrigin::Operator,
+        };
+        for (config, what) in [
+            (&r.config, "the configuration"),
+            (&as_operator, "the agent's bytes as the operator's"),
+        ] {
+            let report = r.adapter.prepare(config, &r.workspace, r.egress.clone());
+            let prepared = call(clause, "prepare", report.result)?;
+            ensure(report.exemptions.is_empty(), PORT, clause, || {
+                format!(
+                    "prepare of {what} reported the exemptions {:?}, expected none",
+                    report.exemptions
+                )
+            })?;
+            call(clause, "release", r.adapter.release(&prepared))?;
+        }
+        Ok(())
+    }
+
+    /// An `Agent` configuration that names an image outside
+    /// `agent_policy().images` is `Config` with a detail in `check`,
+    /// `egress` and `prepare`, and that `prepare` pulls nothing and creates
+    /// no pod, while the same bytes as the operator's pass (ADR-072, D2,
+    /// D3): the catalogue the agent is told is the one the loader holds it
+    /// to.
+    fn agent_policy_bounds_check<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "agent-policy-bounds-check";
+        let policy = r.adapter.agent_policy();
+        ensure(
+            r.outside_catalogue.origin == ImageOrigin::Operator
+                && !policy.images.contains(&r.outside_image),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the configuration outside the catalogue must be the operator's \
+                     ({:?}) and name an image agent_policy does not list ({:?} in {:?})",
+                    r.outside_catalogue.origin, r.outside_image, policy.images
+                )
+            },
+        )?;
+        let accepted = r.adapter.check(&r.outside_catalogue);
+        ensure(accepted.is_ok(), PORT, clause, || {
+            format!(
+                "fixture: check of the operator's configuration outside the catalogue gave \
+                 {accepted:?}; the clause needs one check accepts"
+            )
+        })?;
+        let agent = ReplicaConfig {
+            bytes: r.outside_catalogue.bytes.clone(),
+            origin: ImageOrigin::Agent,
+        };
+        let checked = r.adapter.check(&agent);
+        ensure(refused_with_detail(&checked), PORT, clause, || {
+            format!(
+                "check of an agent's configuration naming {:?} gave {checked:?}, expected \
+                 Config with a detail",
+                r.outside_image
+            )
+        })?;
+        let egress = r.adapter.egress(&agent);
+        ensure(refused_with_detail(&egress), PORT, clause, || {
+            format!(
+                "egress of an agent's configuration outside the catalogue gave {egress:?}, \
+                 expected Config with a detail"
+            )
+        })?;
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.prepare(&agent, &r.workspace, r.egress.clone());
+        ensure(
+            refused_with_detail(&got.result) && got.exemptions.is_empty(),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "prepare of an agent's configuration outside the catalogue gave {got:?}, \
+                     expected Config with a detail and no exemption"
+                )
+            },
+        )?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare of an agent's configuration outside the catalogue created {} pods",
                 after.saturating_sub(before)
             )
         })

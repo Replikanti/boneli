@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
-    Broker, CaseOutcome, ExitStatus, ImageOrigin, Phase, PreparedId, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun,
-    TestCase, TestReport, WorkspaceBytes,
+    AgentPolicy, Broker, CaseOutcome, CatalogueImage, ExitStatus, ImageOrigin, Limits, Phase,
+    PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteRun, TestCase,
+    TestReport, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -35,6 +36,16 @@ pub struct ReplicaScript {
     /// It declares operator artifacts, so it is refused as a
     /// configuration an agent wrote (ADR-070, D2).
     pub artifacts: bool,
+    /// The images it names. As a configuration an agent wrote, each must
+    /// be in the adapter's [`AgentPolicy::images`] (ADR-072, D2).
+    pub images: Vec<CatalogueImage>,
+    /// What `prepare` reports as the exemptions of its pulls, for a
+    /// configuration an agent wrote only: an operator's references are
+    /// never exempted (ADR-032 S5).
+    pub exemptions: Vec<PulledExemption>,
+    /// `prepare` pulls, creates its pod and then fails at a step:
+    /// `Prepare`, with the exemptions reported all the same.
+    pub prepare_fails: bool,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -81,22 +92,63 @@ impl State {
 /// skipped case exits 0 and is no pass. A file is served the same way from
 /// every case of that file in the first suite that has one (ADR-065, D1).
 /// No failure is ever tolerated (ADR-058, D7).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
+    policy: AgentPolicy,
     state: Mutex<State>,
 }
 
+impl Default for MemoryReplica {
+    fn default() -> MemoryReplica {
+        MemoryReplica::new(Vec::new())
+    }
+}
+
+/// The policy of an adapter built without one: `linux/amd64`, no image,
+/// no egress and every maximum 0, so every configuration an agent wrote
+/// that names an image is refused.
+fn refusing_policy() -> AgentPolicy {
+    AgentPolicy {
+        platform: String::from("linux/amd64"),
+        egress: Vec::new(),
+        images: Vec::new(),
+        max_pod: PodLimits {
+            memory_bytes: 0,
+            processes: 0,
+            cpu_millis: 0,
+            workspace_bytes: 0,
+            workspace_inodes: 0,
+            tmp_bytes: 0,
+            shm_bytes: 0,
+        },
+        max_command: Limits {
+            wall_ms: 0,
+            output_bytes: 0,
+        },
+    }
+}
+
 impl MemoryReplica {
-    /// An adapter that knows these configurations.
+    /// An adapter that knows these configurations, under a policy that
+    /// admits no image from an agent.
     pub fn new(configs: Vec<(Vec<u8>, ReplicaScript)>) -> MemoryReplica {
         MemoryReplica {
             configs,
+            policy: refusing_policy(),
             state: Mutex::new(State {
                 next: 1,
                 ..State::default()
             }),
         }
+    }
+
+    /// The adapter under this policy: `agent_policy` gives it, and a
+    /// configuration an agent wrote may name only its images (ADR-072,
+    /// D3).
+    pub fn with_policy(mut self, policy: AgentPolicy) -> MemoryReplica {
+        self.policy = policy;
+        self
     }
 
     /// How many pods the adapter has created, `Prepare` pods included.
@@ -105,8 +157,9 @@ impl MemoryReplica {
     }
 
     /// The configuration's script, for `check`, `egress` and `prepare`:
-    /// unknown bytes are refused, and so are a script with artifacts whose
-    /// configuration an agent wrote (ADR-070, D2).
+    /// unknown bytes are refused, and so are a script with artifacts or an
+    /// image outside the policy whose configuration an agent wrote
+    /// (ADR-070, D2; ADR-072, D2).
     fn script(&self, config: &ReplicaConfig) -> Result<usize, ReplicaError> {
         let index = self
             .configs
@@ -119,6 +172,20 @@ impl MemoryReplica {
             return Err(ReplicaError::Config {
                 detail: String::from(
                     "a configuration an agent wrote declares no artifact; only the operator does",
+                ),
+            });
+        }
+        if config.origin == ImageOrigin::Agent
+            && let Some(outside) = self.configs[index]
+                .1
+                .images
+                .iter()
+                .find(|image| !self.policy.images.contains(image))
+        {
+            return Err(ReplicaError::Config {
+                detail: format!(
+                    "{}@{} is not in the operator's catalogue for configurations an agent wrote",
+                    outside.image, outside.digest
                 ),
             });
         }
@@ -222,21 +289,48 @@ impl Replica for MemoryReplica {
         config: &ReplicaConfig,
         _workspace: &WorkspaceBytes,
         egress: Option<Broker>,
-    ) -> Result<PreparedId, ReplicaError> {
-        let index = self.script(config)?;
-        let wants = !self.configs[index].1.egress.is_empty();
-        if wants != egress.is_some() {
-            return Err(ReplicaError::Config {
+    ) -> PrepareReport {
+        let refused = |error| PrepareReport {
+            exemptions: Vec::new(),
+            result: Err(error),
+        };
+        let index = match self.script(config) {
+            Ok(index) => index,
+            Err(e) => return refused(e),
+        };
+        let script = &self.configs[index].1;
+        if script.egress.is_empty() == egress.is_some() {
+            return refused(ReplicaError::Config {
                 detail: String::from(
                     "a configuration with egress takes exactly one broker, one without takes none",
                 ),
             });
         }
+        // The pulls: an operator's references are never exempted.
+        let exemptions = match config.origin {
+            ImageOrigin::Agent => script.exemptions.clone(),
+            ImageOrigin::Operator => Vec::new(),
+        };
         let mut state = lock(&self.state);
         state.pods_created = state.pods_created.saturating_add(1);
+        if script.prepare_fails {
+            return PrepareReport {
+                exemptions,
+                result: Err(ReplicaError::Prepare {
+                    detail: String::from("prepare.step[0] exited 1"),
+                }),
+            };
+        }
         let id = PreparedId::new(format!("prepared-{}", state.issue()));
         state.prepared.insert(id.clone(), index);
-        Ok(id)
+        PrepareReport {
+            exemptions,
+            result: Ok(id),
+        }
+    }
+
+    fn agent_policy(&self) -> AgentPolicy {
+        self.policy.clone()
     }
 
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {

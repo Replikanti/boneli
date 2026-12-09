@@ -9,7 +9,10 @@
 //!   never GitHub's, and for a configuration an agent wrote only the
 //!   operator's entries), pod limits through `PodLimits::check` plus the
 //!   shim's task (ADR-050), seal paths, and each suite's minimum of
-//!   passing cases and its exclusion arguments per architecture;
+//!   passing cases and its exclusion arguments per architecture; and for
+//!   a configuration an agent wrote the operator's rules on top
+//!   ([`LoadPolicy`], ADR-072 D2): only catalogue images, byte for byte,
+//!   no exclusion and no limit above the operator's maxima;
 //! - [`template`]: placeholders in commands and variables, and the escaped
 //!   name pattern of a single test;
 //! - [`junit`]: a strict, bounded reader for the JUnit XML a suite writes

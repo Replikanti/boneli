@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, ContainerName, ExitStatus, ImageOrigin, Limits, Phase,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExitStatus, ImageExemption,
+    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -276,7 +277,7 @@ impl Rig {
             shim_path: String::from(SHIM),
             platform: String::from(platform),
             user: 999,
-            policy: LoadPolicy::new(&["registry.npmjs.org:443"]).expect("a policy"),
+            policy: policy(),
             artifacts,
         })
         .expect("valid parts")
@@ -307,6 +308,11 @@ impl Rig {
     }
 
     fn prepare(&self, config: &ReplicaConfig) -> Result<boneli_app::PreparedId, ReplicaError> {
+        self.report(config).result
+    }
+
+    /// The whole report of a `prepare` with the egress broker.
+    fn report(&self, config: &ReplicaConfig) -> boneli_app::PrepareReport {
         self.pods
             .prepare(config, &workspace(), Some(broker(EGRESS_BROKER)))
     }
@@ -339,6 +345,66 @@ fn path(text: &str) -> RelativePath {
     RelativePath::parse(text).expect("a path")
 }
 
+/// An image of [`HEAD`], or one at `digit` repeated as its digest.
+fn image(name: &str, digit: char) -> CatalogueImage {
+    CatalogueImage {
+        image: format!("library/{name}"),
+        digest: format!("sha256:{}", digit.to_string().repeat(64)),
+    }
+}
+
+/// The pod limits of [`HEAD`], both pods' alike.
+fn head_limits() -> PodLimits {
+    PodLimits {
+        memory_bytes: 1_073_741_824,
+        processes: 64,
+        cpu_millis: 1000,
+        workspace_bytes: 67_108_864,
+        workspace_inodes: 10_000,
+        tmp_bytes: 67_108_864,
+        shm_bytes: 67_108_864,
+    }
+}
+
+/// The rig's policy: exactly [`HEAD`]'s images, egress host, pod limits
+/// and largest command bounds, so [`green`] passes the agent rules at
+/// every maximum (ADR-072, D2).
+fn policy() -> LoadPolicy {
+    LoadPolicy::new(
+        &["registry.npmjs.org:443"],
+        &[image("node", '1'), image("postgres", '2')],
+        head_limits(),
+        Limits {
+            wall_ms: 60_000,
+            output_bytes: 65_536,
+        },
+    )
+    .expect("a policy")
+}
+
+/// [`green`] as an agent wrote it.
+fn agent_green() -> ReplicaConfig {
+    ReplicaConfig {
+        origin: ImageOrigin::Agent,
+        ..green()
+    }
+}
+
+/// What a prepare of [`agent_green`] reports when the store lets
+/// `library/node` in through `registry` + `scope`.
+fn node_exemption(registry: &str, scope: &str) -> PulledExemption {
+    let node = image("node", '1');
+    PulledExemption {
+        container: ContainerName::parse("app").expect("a name"),
+        image: node.image,
+        digest: node.digest,
+        exemption: ImageExemption {
+            registry: String::from(registry),
+            scope: String::from(scope),
+        },
+    }
+}
+
 // --------------------------------------------------------------- contract
 
 struct Probe;
@@ -362,8 +428,10 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             report,
         )
     };
+    let images = FakeImages::default();
+    images.exempt("library/node");
     contract::replica::Replicas {
-        adapter: Rig::new().pods,
+        adapter: Rig::with(knobs(), images, "linux/amd64").pods,
         config: green(),
         refused: operator(&format!(
             "{}{}",
@@ -380,6 +448,14 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             Some(("/a/x64.gz", &asset(1000, 1))),
             Some(("/a/arm64.gz", &asset(1000, 2))),
         )),
+        agent: agent_green(),
+        agent_exemptions: vec![node_exemption("docker.io", "library/")],
+        agent_failing: ReplicaConfig {
+            origin: ImageOrigin::Agent,
+            ..edited(r#""--exit=0", "engines""#, r#""--exit=1", "engines""#)
+        },
+        outside_catalogue: edited(&image("node", '1').digest, &image("node", '3').digest),
+        outside_image: image("node", '3'),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
@@ -540,12 +616,13 @@ fn prepare_without_egress_has_no_broker() {
     let rig = Rig::new();
     assert!(matches!(
         rig.pods
-            .prepare(&offline, &workspace(), Some(broker(EGRESS_BROKER))),
+            .prepare(&offline, &workspace(), Some(broker(EGRESS_BROKER)))
+            .result,
         Err(ReplicaError::Config { .. })
     ));
     for egress in [None, Some(broker("gateway"))] {
         assert!(matches!(
-            rig.pods.prepare(&green(), &workspace(), egress),
+            rig.pods.prepare(&green(), &workspace(), egress).result,
             Err(ReplicaError::Config { .. })
         ));
     }
@@ -553,6 +630,7 @@ fn prepare_without_egress_has_no_broker() {
     assert!(rig.images.pulls().is_empty());
     rig.pods
         .prepare(&offline, &workspace(), None)
+        .result
         .expect("prepare offline");
     let calls = rig.sandbox.calls();
     let Some(Call::Create(spec)) = calls.first() else {
@@ -1226,28 +1304,201 @@ fn parts_are_checked() {
 
 // ------------------------------------------------------- review run 1
 
-/// An image an operator exemption let in ends the `prepare` with `Prepare`
-/// before any pod: ADR-032 S5 wants it on a record, and the `Replica`
-/// port has nowhere to return one (ADR-058, D9). The images after it are
-/// not pulled, and nothing is created or left behind.
+/// An image an operator exemption let in is reported, not refused
+/// (ADR-072, D1): the agent's `prepare` succeeds with the record of the
+/// one exempted pull, in configuration order, and the pod opens.
 #[test]
-fn exempted_image_refused_at_prepare() {
+fn exempted_image_reported_not_refused() {
     let rig = Rig::new();
     rig.images.exempt("library/node");
-    let mut config = green();
-    config.origin = ImageOrigin::Agent;
-    let got = rig.prepare(&config);
+    let report = rig.report(&agent_green());
+    assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
+    let prepared = report.result.expect("prepare");
+    assert_eq!(rig.images.pulls().len(), 2);
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("open with the same exemption");
+    rig.pods.close(&pod).expect("close");
+    rig.pods.release(&prepared).expect("release");
+    // The same bytes as the operator's pull with no exemption at all.
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let report = rig.report(&green());
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(report.exemptions.is_empty());
+}
+
+/// A step that fails after the pulls ends the `prepare` with `Prepare`,
+/// and the exemption is in the report all the same: the image ran in the
+/// `Prepare` pod. The pod is destroyed and no layer is left.
+#[test]
+fn exemption_reported_when_a_step_fails() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let config = ReplicaConfig {
+        origin: ImageOrigin::Agent,
+        ..edited(r#""--exit=0", "engines""#, r#""--exit=1", "engines""#)
+    };
+    let report = rig.report(&config);
     assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail })
-            if detail.contains("library/node@sha256:1111")
-                && detail.contains("docker.io/library/")
-                && detail.contains("exemption")),
-        "{got:?}"
+        matches!(&report.result, Err(ReplicaError::Prepare { detail }) if detail.contains("prepare.step[1]")),
+        "{report:?}"
     );
-    assert_eq!(rig.images.pulls().len(), 1);
-    assert_eq!(rig.sandbox.creates(), 0);
+    assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
+    assert_eq!(rig.sandbox.creates(), 1);
     assert_eq!(rig.sandbox.live_pods(), 0);
     assert_eq!(rig.sandbox.live_layers(), 0);
+    // A pull that fails after an exempted one keeps the first record.
+    let images = FakeImages::default();
+    images.exempt("library/node");
+    let rig = Rig::with(knobs(), images, "linux/amd64");
+    rig.images.fail_on("library/postgres");
+    let report = rig.report(&agent_green());
+    assert!(
+        matches!(&report.result, Err(ReplicaError::Prepare { detail }) if detail.contains("library/postgres")),
+        "{report:?}"
+    );
+    assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
+    assert_eq!(rig.sandbox.creates(), 0);
+}
+
+/// An operator's reference the store reports an exemption for breaks the
+/// store's contract (ADR-032 S5): the `prepare` fails closed with
+/// `Prepare` before any pod, and the report still carries the record.
+#[test]
+fn operator_pull_with_an_exemption_fails_closed() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    rig.images.exempt_operator_too();
+    let report = rig.report(&green());
+    assert!(
+        matches!(&report.result, Err(ReplicaError::Prepare { detail })
+            if detail.contains("library/node@sha256:1111") && detail.contains("operator")),
+        "{report:?}"
+    );
+    assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
+    assert_eq!(rig.sandbox.creates(), 0);
+}
+
+/// At `open` the store reports an exact-repository exemption where
+/// `prepare` saw the `library/` prefix: `Failed`, no pod, and the layer
+/// stays releasable.
+#[test]
+fn open_refuses_a_changed_exemption() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let prepared = rig.prepare(&agent_green()).expect("prepare");
+    let creates = rig.sandbox.creates();
+    rig.images
+        .exempt_as("library/node", "docker.io", "library/node");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail })
+            if detail.contains("exemption") && detail.contains("docker.io/library/node\"")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates);
+    rig.pods.release(&prepared).expect("release");
+    assert_eq!(rig.sandbox.live_layers(), 0);
+}
+
+/// At `open` the store no longer reports the exemption `prepare` saw,
+/// or reports one `prepare` did not see: `Failed`, no pod.
+#[test]
+fn open_refuses_a_lost_exemption() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let prepared = rig.prepare(&agent_green()).expect("prepare");
+    let creates = rig.sandbox.creates();
+    rig.images.unexempt("library/node");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates);
+    rig.pods.release(&prepared).expect("release");
+
+    let rig = Rig::new();
+    let prepared = rig.prepare(&agent_green()).expect("prepare");
+    let creates = rig.sandbox.creates();
+    rig.images.exempt("library/postgres");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates);
+    rig.pods.release(&prepared).expect("release");
+    assert_eq!(rig.sandbox.live_layers(), 0);
+}
+
+/// Every pod an agent's configuration gets, `Prepare` and opened alike,
+/// is created from the root filesystems of the adapter's own pulls of
+/// that configuration and nothing else (ADR-032's binding, ADR-072 D1).
+#[test]
+fn agent_pod_specs_use_only_pulled_rootfs() {
+    let rig = Rig::new();
+    rig.images.exempt("library/node");
+    let prepared = rig.prepare(&agent_green()).expect("prepare");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new())
+        .expect("open");
+    let pulled: Vec<String> = rig
+        .images
+        .pulls()
+        .iter()
+        .map(|p| format!("rootfs:{}", p.name))
+        .collect();
+    let specs: Vec<_> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Create(spec) => Some(spec),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(specs.len(), 2);
+    let roots = |n: usize| -> Vec<String> {
+        specs[n]
+            .containers
+            .iter()
+            .map(|c| String::from(c.rootfs.as_str()))
+            .collect()
+    };
+    assert_eq!(roots(0), ["rootfs:library/node"], "Prepare: first only");
+    assert_eq!(roots(1), ["rootfs:library/node", "rootfs:library/postgres"]);
+    for root in roots(0).iter().chain(roots(1).iter()) {
+        assert!(pulled.contains(root), "{root} was not pulled: {pulled:?}");
+    }
+    rig.pods.close(&pod).expect("close");
+}
+
+/// `agent_policy` is the loader's policy and the adapter's platform.
+#[test]
+fn agent_policy_is_the_loaders() {
+    let rig = Rig::new();
+    let policy = rig.pods.agent_policy();
+    assert_eq!(policy.platform, "linux/amd64");
+    assert_eq!(policy.egress, ["registry.npmjs.org:443"]);
+    assert_eq!(policy.images, [image("node", '1'), image("postgres", '2')]);
+    assert_eq!(policy.max_pod, head_limits());
+    assert_eq!(
+        policy.max_command,
+        Limits {
+            wall_ms: 60_000,
+            output_bytes: 65_536
+        }
+    );
 }
 
 /// `open` pulls every image again, so an image the store evicted after
@@ -1271,8 +1522,8 @@ fn open_pulls_the_images_again() {
 }
 
 /// A pull at `open` that hands out another root filesystem than at
-/// `prepare`, or reports an exemption, is `Failed` before any pod is
-/// created, and the prepared entry stays releasable.
+/// `prepare` is `Failed` before any pod is created, and the prepared entry
+/// stays releasable.
 #[test]
 fn open_refuses_other_images_than_at_prepare() {
     let rig = Rig::new();
@@ -1294,20 +1545,8 @@ fn open_refuses_other_images_than_at_prepare() {
         .expect("release after other root filesystems");
     assert_eq!(rig.sandbox.live_layers(), 0);
 
-    let rig = Rig::new();
-    let prepared = rig.prepare(&green()).expect("prepare");
-    let creates = rig.sandbox.creates();
-    rig.images.exempt("library/postgres");
-    let got = rig
-        .pods
-        .open(&prepared, Phase::Verify, &workspace(), Vec::new());
-    assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
-        "{got:?}"
-    );
-    assert_eq!(rig.sandbox.creates(), creates);
-    rig.pods.release(&prepared).expect("release");
-    assert_eq!(rig.sandbox.live_layers(), 0);
+    // An exemption that appears at `open` is
+    // `open_refuses_a_lost_exemption`'s.
 }
 
 /// An `open` whose pod cannot be created, and one that fails after the
@@ -2413,6 +2652,7 @@ fn artifacts_without_egress() {
     let config = operator(&format!("{head}{}", green_suites()));
     rig.pods
         .prepare(&config, &workspace(), None)
+        .result
         .expect("prepare");
     let calls = rig.sandbox.calls();
     let Some(Call::Create(spec)) = calls.first() else {
