@@ -146,10 +146,10 @@
    "epic": 25,
    "order": 24,
    "state": "implementing",
-   "owner": "4a0c274a",
+   "owner": "6aa4b29a",
    "pr": 239,
-   "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate",
-   "updated_at": "2026-12-08T17:21:15+00:00",
+   "note": "taken over from 4a0c274a",
+   "updated_at": "2026-12-09T00:03:25+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2832,14 +2832,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T16:06:41+00:00",
-   "issue": 216,
-   "from": "pr-review",
-   "to": "done",
-   "by": "6ed11ffc",
-   "note": null
-  },
-  {
    "at": "2026-12-08T16:06:47+00:00",
    "issue": 249,
    "from": null,
@@ -3230,6 +3222,14 @@
    "to": "implementing",
    "by": "27123cff",
    "note": null
+  },
+  {
+   "at": "2026-12-09T00:03:25+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "6aa4b29a",
+   "note": "taken over from 4a0c274a"
   }
  ],
  "open": [
@@ -3258,7 +3258,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:02:27+00:00",
+ "updated_at": "2026-12-09T00:03:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
