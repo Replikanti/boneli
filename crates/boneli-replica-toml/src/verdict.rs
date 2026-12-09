@@ -205,28 +205,74 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
     let mut green = !tests.suites.is_empty();
     let mut runs = Vec::new();
     for (suite, out) in tests.suites.iter().zip(outputs) {
-        let cases = match cases_of(tests, &out)? {
-            Some(cases) => {
-                agree(tests, &out, &cases)?;
-                cases
-            }
-            None => Vec::new(),
-        };
-        let passed = cases
-            .iter()
-            .filter(|c| c.outcome == CaseOutcome::Passed)
-            .count();
-        green &= out.status == ExitStatus::Code(0)
-            && !cases.iter().any(is_failure)
-            && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed.max(1);
-        runs.push(SuiteRun {
-            suite: out.suite,
-            status: out.status,
-            cases,
-            refusals: out.refusals,
-        });
+        let (run, suite_green) = judged(tests, suite, out)?;
+        green &= suite_green;
+        runs.push(run);
     }
     Ok(TestReport { runs, green })
+}
+
+/// One suite's run under the baseline's rule, and whether it is green.
+fn judged(
+    tests: &Tests,
+    suite: &Suite,
+    out: SuiteOutput,
+) -> Result<(SuiteRun, bool), ReplicaError> {
+    let cases = match cases_of(tests, &out)? {
+        Some(cases) => {
+            agree(tests, &out, &cases)?;
+            cases
+        }
+        None => Vec::new(),
+    };
+    let passed = cases
+        .iter()
+        .filter(|c| c.outcome == CaseOutcome::Passed)
+        .count();
+    let green = out.status == ExitStatus::Code(0)
+        && !cases.iter().any(is_failure)
+        && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed.max(1);
+    let run = SuiteRun {
+        suite: out.suite,
+        status: out.status,
+        cases,
+        refusals: out.refusals,
+    };
+    Ok((run, green))
+}
+
+/// The suite named `name`, byte for byte (ADR-072, D4): no trimming, no
+/// case folding, no Unicode normalization. Any other name is `Selection`,
+/// before anything runs.
+pub fn named_suite<'a>(tests: &'a Tests, name: &str) -> Result<&'a Suite, ReplicaError> {
+    tests.suites.iter().find(|s| s.name == name).ok_or_else(|| {
+        selection(format!(
+            "no suite is named {:?}; the names are matched byte for byte",
+            escape_for_detail(name)
+        ))
+    })
+}
+
+/// One suite's report (`Selection::Suite`, ADR-072 D4), judged as a
+/// baseline of that suite alone: green only when its report was read
+/// whole and it exited 0 with no failed or errored case and at least its
+/// own `min_passed` passed cases. `output` must be that suite's.
+pub fn suite(tests: &Tests, name: &str, output: SuiteOutput) -> Result<TestReport, ReplicaError> {
+    let suite = named_suite(tests, name)?;
+    if output.suite != suite.name {
+        return Err(ReplicaError::Failed {
+            detail: format!(
+                "the suite selection of {:?} ran suite {:?}",
+                escape_for_detail(&suite.name),
+                escape_for_detail(&output.suite)
+            ),
+        });
+    }
+    let (run, green) = judged(tests, suite, output)?;
+    Ok(TestReport {
+        runs: vec![run],
+        green,
+    })
 }
 
 /// A single test's report. The report must hold at least one case of

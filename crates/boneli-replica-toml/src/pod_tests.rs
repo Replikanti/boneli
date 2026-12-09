@@ -509,6 +509,10 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         foreign_file: file("c.test.js"),
         file_named: file("n.test.js"),
         runner_paths: vec![path("setup/fake.js"), path("fake.config.js")],
+        planted_failure: (
+            path("boneli-plant.test.js"),
+            b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
+        ),
     }
 }
 
@@ -2752,4 +2756,310 @@ fn artifacts_follow_the_platform() {
         assert_eq!(seen, [path], "{platform}");
         assert_eq!(&appended(&rig.sandbox.calls()).0, bytes, "{platform}");
     }
+}
+
+// ------------------------------------------ the judge's port (#14, ADR-072)
+
+fn suite_selection(name: &str) -> Selection {
+    Selection::Suite {
+        suite: String::from(name),
+    }
+}
+
+/// The runner commands the fake ran, in order.
+fn runner_execs(rig: &Rig) -> Vec<boneli_app::Command> {
+    rig.sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.program == "/fake/runner")
+        .collect()
+}
+
+/// `Unit`, `unit `, `unit` with a zero-width space and the empty name match
+/// no suite: `Selection`, before any copy or command.
+#[test]
+fn suite_selection_exact_name() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    for name in ["Unit", "unit ", " unit", "unit\u{200B}", "", "UNIT"] {
+        let got = rig.pods.test(&pod, &run("r1"), &suite_selection(name));
+        assert!(
+            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("byte for byte")),
+            "{name:?}: {got:?}"
+        );
+    }
+    assert!(runner_execs(&rig).is_empty());
+    assert!(
+        rig.data().copies.is_empty(),
+        "no copy for a refused selection"
+    );
+}
+
+/// A suite runs its own baseline command only, with the run's data, and
+/// is judged against its own minimum: one run in the report.
+#[test]
+fn suite_selection_runs_one_suite() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &suite_selection("integration"))
+        .expect("the integration suite");
+    assert!(report.green, "{report:?}");
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].suite, "integration");
+    let runners = runner_execs(&rig);
+    assert_eq!(runners.len(), 1, "{runners:?}");
+    assert!(runners[0].args.iter().any(|a| a == "--file=b.int.js"));
+    assert!(
+        runners[0]
+            .environment
+            .iter()
+            .any(|(k, _)| k == "DATABASE_URL")
+    );
+    // Its own minimum, not the baseline's sum: 2 passed of unit's 2, and
+    // one above is not green.
+    let above = rig
+        .open(&edited("min_passed = 2\n", "min_passed = 3\n"))
+        .expect("open");
+    let report = rig
+        .pods
+        .test(&above, &run("r1"), &suite_selection("unit"))
+        .expect("the unit suite");
+    assert!(!report.green);
+    assert_eq!(report.count(CaseOutcome::Passed), 2);
+}
+
+/// A suite that writes no report is `NoReport`; a suite before it is
+/// green alone.
+#[test]
+fn suite_selection_of_a_silent_suite_is_no_report() {
+    let config = with_suites(
+        &(suite("unit", ".test.js", r#", "--pass=2""#, "", 2, true)
+            + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
+    );
+    let rig = Rig::new();
+    let pod = rig.open(&config).expect("open");
+    let unit = rig.pods.test(&pod, &run("r1"), &suite_selection("unit"));
+    assert!(
+        matches!(&unit, Ok(r) if r.green && r.runs.len() == 1),
+        "{unit:?}"
+    );
+    let quiet = rig.pods.test(&pod, &run("r1"), &suite_selection("quiet"));
+    assert!(
+        matches!(quiet, Err(ReplicaError::NoReport { .. })),
+        "{quiet:?}"
+    );
+}
+
+/// On an operator's configuration with exclusions, the suite's command is
+/// the baseline's: this platform's exclusion arguments appended.
+#[test]
+fn suite_selection_appends_exclusions() {
+    let config = edited(
+        "min_passed = 2\n",
+        "min_passed = 2\nexclude_amd64 = [\"--x86-only\"]\nexclude_arm64 = [\"--arm-only\"]\n",
+    );
+    for (platform, mine, other) in [
+        ("linux/amd64", "--x86-only", "--arm-only"),
+        ("linux/arm64", "--arm-only", "--x86-only"),
+    ] {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        let pod = rig.open(&config).expect("open");
+        rig.pods
+            .test(&pod, &run("r1"), &suite_selection("unit"))
+            .expect("unit");
+        let runners = runner_execs(&rig);
+        assert_eq!(runners.len(), 1);
+        assert_eq!(runners[0].args.last().map(String::as_str), Some(mine));
+        assert!(!runners[0].args.iter().any(|a| a == other));
+    }
+}
+
+/// The exec of one planted file.
+fn plant_execs(rig: &Rig) -> Vec<boneli_app::Command> {
+    rig.sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_SCRIPT))
+        .collect()
+}
+
+/// Each file is one exec of the noclobber writer in the first container:
+/// the content in `C`, the path as `$1` under `/workspace/`, no shell word
+/// built from either.
+#[test]
+fn plant_writes_through_the_noclobber_shell() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let content = b"pass boneli plant pass\nfail boneli plant fail\n".to_vec();
+    rig.pods
+        .plant(&pod, &[(path("boneli-plant.test.js"), content.clone())])
+        .expect("planted");
+    let execs = plant_execs(&rig);
+    assert_eq!(execs.len(), 1);
+    let exec = &execs[0];
+    assert_eq!(exec.program, SHELL);
+    assert_eq!(exec.container.as_str(), "app");
+    assert_eq!(
+        exec.args,
+        [
+            "-c",
+            crate::pod::PLANT_SCRIPT,
+            crate::pod::PLANT_NAME,
+            "/workspace/boneli-plant.test.js",
+        ]
+    );
+    assert_eq!(
+        exec.environment,
+        [(
+            String::from("C"),
+            String::from_utf8(content).expect("UTF-8")
+        )]
+    );
+    assert!(crate::pod::PLANT_SCRIPT.starts_with("set -eC;"));
+    // The runner collects it: the planted failure is reported.
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &file("boneli-plant.test.js"))
+        .expect("the planted file");
+    assert!(!report.green);
+    let outcomes: Vec<(&str, CaseOutcome)> = report.runs[0]
+        .cases
+        .iter()
+        .map(|c| (c.name.as_str(), c.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("boneli plant pass", CaseOutcome::Passed),
+            ("boneli plant fail", CaseOutcome::Failed),
+        ]
+    );
+}
+
+/// An existing path, a missing parent, repository metadata, content of
+/// 65,537 bytes and content with NUL are `Failed`; 65,536 bytes are
+/// written. A refusal found before any write runs nothing; one found at a
+/// write runs nothing after it.
+#[test]
+fn plant_refusals() {
+    let rig = Rig::knobs(|k| k.workspace_files = vec![String::from("/workspace/t/a.test.js")]);
+    let pod = rig.open(&green()).expect("open");
+    let ok = |p: &str| (path(p), b"pass x\n".to_vec());
+    for (files, written, why) in [
+        (vec![ok("t/a.test.js")], 1, "File exists"),
+        (vec![ok("t")], 1, "File exists"),
+        (vec![ok("u/b.test.js")], 1, "Directory nonexistent"),
+        (vec![ok("t/a.test.js/x")], 1, "Not a directory"),
+        (
+            vec![ok("t/one.test.js"), ok("t/a.test.js"), ok("t/two.test.js")],
+            2,
+            "File exists",
+        ),
+        (
+            vec![ok("t/three.test.js"), ok(".git/x")],
+            0,
+            "repository metadata",
+        ),
+        (
+            vec![ok("t/three.test.js"), ok("a/.git/config")],
+            0,
+            "repository metadata",
+        ),
+        (
+            vec![(
+                path("t/big.test.js"),
+                vec![b'a'; boneli_app::MAX_PLANT_BYTES + 1],
+            )],
+            0,
+            "over 65,536",
+        ),
+        (vec![(path("t/nul.test.js"), b"a\0b".to_vec())], 0, "NUL"),
+    ] {
+        let before = plant_execs(&rig).len();
+        let got = rig.pods.plant(&pod, &files);
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            "{why}: {got:?}"
+        );
+        assert_eq!(plant_execs(&rig).len() - before, written, "{why}");
+    }
+    // The file before the refusal stays; the one after was never written.
+    assert!(rig.pods.plant(&pod, &[ok("t/one.test.js")]).is_err());
+    assert_eq!(rig.pods.plant(&pod, &[ok("t/two.test.js")]), Ok(()));
+    assert_eq!(
+        rig.pods.plant(
+            &pod,
+            &[(
+                path("t/max.test.js"),
+                vec![b'a'; boneli_app::MAX_PLANT_BYTES]
+            )]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        rig.pods
+            .plant(&ReplicaPodId::new(String::from("pod-0")), &[ok("x")]),
+        Err(ReplicaError::UnknownPod)
+    );
+}
+
+/// `export` is the sandbox's export of the pod; after `close` the pod is
+/// unknown.
+#[test]
+fn export_after_close_is_unknown() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    assert_eq!(rig.pods.export(&pod), Ok(workspace().as_bytes().to_vec()));
+    rig.pods.close(&pod).expect("close");
+    assert_eq!(rig.pods.export(&pod), Err(ReplicaError::UnknownPod));
+    assert_eq!(rig.pods.plant(&pod, &[]), Err(ReplicaError::UnknownPod));
+}
+
+/// `suites` and `adopt` read the configuration under the adapter's own
+/// rules too: a seed database under the data prefix is `Config`.
+#[test]
+fn suites_and_adopt_take_the_adapters_rules() {
+    let rig = Rig::new();
+    let suites = rig.pods.suites(&green()).expect("suites");
+    let names: Vec<(&str, u64)> = suites
+        .iter()
+        .map(|s| (s.name.as_str(), s.min_passed))
+        .collect();
+    assert_eq!(names, [("unit", 2), ("integration", 1)]);
+    assert_eq!(suites[1].suffixes, [".int.js"]);
+    let reserved = edited(
+        "seed_database = \"fake_seed\"",
+        "seed_database = \"rp_seed\"",
+    );
+    assert!(matches!(
+        rig.pods.suites(&reserved),
+        Err(ReplicaError::Config { .. })
+    ));
+    let adoption = boneli_app::Adoption {
+        minimums: vec![(String::from("unit"), 2), (String::from("integration"), 1)],
+        egress: Vec::new(),
+    };
+    assert!(matches!(
+        rig.pods.adopt(&reserved, &adoption),
+        Err(ReplicaError::Config { .. })
+    ));
+    let adopted = rig.pods.adopt(&green(), &adoption).expect("adopted");
+    assert_eq!(rig.pods.egress(&adopted), Ok(Vec::new()));
+    // The adopted form prepares without a broker and runs the same baseline.
+    let prepared = rig
+        .pods
+        .prepare(&adopted, &workspace(), None)
+        .result
+        .expect("prepared without egress");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("open");
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(report.green);
 }

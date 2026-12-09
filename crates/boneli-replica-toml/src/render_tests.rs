@@ -1,0 +1,460 @@
+//! The canonical writer and the adoption (#14, ADR-072 D5): every shipped
+//! configuration and every edge value round-trips, and the adoption
+//! replaces exactly its two fields or refuses.
+
+use std::path::Path;
+
+use boneli_app::{
+    Adoption, CatalogueImage, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PodLimits,
+    ReplicaConfig, ReplicaError,
+};
+
+use crate::config::{Config, LoadPolicy, MAX_CONFIG_BYTES, load};
+use crate::render::{adopt, render, suite_infos};
+use crate::template::Piece;
+
+fn root() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+fn read(rel: &str) -> String {
+    let path = root().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn operator(text: &str) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Operator,
+    }
+}
+
+fn agent(text: &str) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Agent,
+    }
+}
+
+/// `load(render(c)) == c`, and the canonical form is a fixed point.
+fn round_trips(config: &Config, policy: &LoadPolicy, what: &str) -> String {
+    let text = render(config);
+    let again = load(
+        &ReplicaConfig {
+            bytes: text.as_bytes().to_vec(),
+            origin: config.origin,
+        },
+        policy,
+    )
+    .unwrap_or_else(|e| panic!("{what}: the canonical form does not load: {e}\n{text}"));
+    assert_eq!(&again, config, "{what}: {text}");
+    assert_eq!(render(&again), text, "{what}: not a fixed point");
+    assert!(
+        !text.lines().any(|l| l.trim_start().starts_with('#')),
+        "{what}: a comment"
+    );
+    text
+}
+
+/// Every file under `replicas/` and the node fixture: Cal.diy's
+/// exclusions and Documenso's artifact with both architectures' pins and
+/// its redirect host (ADR-070) included.
+#[test]
+fn render_round_trips_every_shipped_replica() {
+    let dir = root().join("replicas");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.expect("an entry").file_name())
+        .map(|name| name.into_string().expect("a UTF-8 name"))
+        .filter(|name| name.ends_with(".toml"))
+        .map(|name| format!("replicas/{name}"))
+        .collect();
+    files.sort();
+    files.push(String::from(
+        "crates/boneli-acceptance/fixtures/replica-node/replica.toml",
+    ));
+    let mut artifacts = 0;
+    let mut exclusions = 0;
+    for rel in &files {
+        let config =
+            load(&operator(&read(rel)), &LoadPolicy::default()).unwrap_or_else(|e| panic!("{e}"));
+        artifacts += config.prepare.artifacts.len();
+        exclusions += config
+            .tests
+            .suites
+            .iter()
+            .filter(|s| s.exclude.iter().any(|e| !e.is_empty()))
+            .count();
+        let text = round_trips(&config, &LoadPolicy::default(), rel);
+        assert!(text.len() <= MAX_CONFIG_BYTES, "{rel}");
+        println!(
+            "{rel}: {} bytes as written, {} in canonical form",
+            read(rel).len(),
+            text.len()
+        );
+        // Every runner path is kept, in order (ADR-065, D2).
+        assert!(text.contains("runner_paths = ["), "{rel}");
+    }
+    assert!(files.len() >= 3, "{files:?}");
+    assert!(artifacts >= 1, "a shipped artifact is covered");
+    assert!(exclusions >= 1, "a shipped exclusion is covered");
+}
+
+/// A configuration that exercises what the shipped ones do not: inline
+/// tables for `limits`, `prepare.seal` and the suite, a service without
+/// `environment`, no repository, data or setup, `egress = []`, an
+/// artifact on one architecture with redirect hosts, exclusions,
+/// `seal.paths` without `discover`, and the edge strings below.
+fn edge_text(value: &str, args: &str) -> String {
+    format!(
+        r#"format = 1
+name = "edge"
+limits = {{ prepare = {{ memory_bytes = 1073741824, processes = 64, cpu_millis = 1000, workspace_bytes = 67108864, workspace_inodes = 10000, tmp_bytes = 67108864, shm_bytes = 67108864 }}, run = {{ memory_bytes = 1073741824, processes = 64, cpu_millis = 1000, workspace_bytes = 67108864, workspace_inodes = 10000, tmp_bytes = 67108864, shm_bytes = 67108864 }} }}
+
+[[container]]
+name = "app"
+image = "library/node"
+digest = "sha256:{one}"
+
+[[service]]
+name = "cache"
+container = "app"
+start = ["/bin/sleep", "1000"]
+health = ["/bin/true"]
+health_ms = 1000
+
+[prepare]
+egress = []
+egress_port = 61000
+seal = {{ paths = ["node_modules", "vendor/x"] }}
+
+[[prepare.artifact]]
+name = "blob"
+destination = "/tmp/a/blob.gz"
+arm64 = {{ url = "https://assets.example/a/b.gz", sha256 = "{hex}", bytes = 1000 }}
+redirect_hosts = ["cdn.example"]
+
+[[prepare.step]]
+container = "app"
+run = ["/bin/true"]
+wall_ms = 1000
+output_bytes = 1000
+environment = {{ V = "{value}" }}
+
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 1000
+failure_exit = 1
+runner_paths = ["a.config.ts"]
+suite = [{{ name = "unit", suffixes = [".test.ts", ".spec.ts"], baseline = ["/bin/run", "--report={{junit}}"{args}], exclude_amd64 = ["--exclude", "{{{{x}}}}"], single = ["/bin/run", "{{test_file}}", "{{test_name_pattern}}", "--report={{junit}}"], environment = {{}}, wall_ms = 1000, output_bytes = 1000, min_passed = 1 }}]
+"#,
+        one = "1".repeat(64),
+        hex = "ab".repeat(32),
+    )
+}
+
+/// Every control character as a TOML escape, then the characters the
+/// writer keeps as they are.
+fn hostile_escaped() -> (String, String) {
+    let mut toml = String::from(r#"q\"b\\"#);
+    let mut text = String::from("q\"b\\");
+    for c in (1u32..=0x1f).chain([0x7f, 0x85, 0x9f]) {
+        toml.push_str(&format!("\\u{c:04X}"));
+        text.push(char::from_u32(c).expect("a char"));
+    }
+    toml.push_str("\t é 🦀 \u{FEFF} \u{200B}");
+    text.push_str("\t é 🦀 \u{FEFF} \u{200B}");
+    (toml, text)
+}
+
+#[test]
+fn render_round_trips_edge_values() {
+    let (escaped, expected) = hostile_escaped();
+    let args = r#", "{{", "}}", "{{junit}}", "a{{b}}c", "{junit}-{{x}}""#;
+    let config = load(
+        &operator(&edge_text(&escaped, args)),
+        &LoadPolicy::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // The input means what the test says it means.
+    assert_eq!(
+        config.prepare.steps[0].environment.0[0]
+            .1
+            .literal()
+            .as_deref(),
+        Some(expected.as_str())
+    );
+    let suite = &config.tests.suites[0];
+    let literal: Vec<Option<String>> = suite.baseline.args.iter().map(|t| t.literal()).collect();
+    assert_eq!(
+        literal[1..5],
+        [
+            Some(String::from("{")),
+            Some(String::from("}")),
+            Some(String::from("{junit}")),
+            Some(String::from("a{b}c")),
+        ]
+    );
+    assert!(matches!(
+        suite.baseline.args[5].pieces(),
+        [Piece::Slot(_), Piece::Text(t)] if t == "-{x}"
+    ));
+    assert_eq!(suite.exclude[0][1].literal().as_deref(), Some("{x}"));
+    assert!(config.prepare.egress.is_empty());
+    assert!(config.services[0].environment.0.is_empty());
+    let text = round_trips(&config, &LoadPolicy::default(), "edge");
+    // Controls are escaped, the rest kept.
+    assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text}");
+    for kept in ["é", "🦀", "\u{FEFF}", "\u{200B}"] {
+        assert!(text.contains(kept), "{kept:?}");
+    }
+    assert!(text.contains(r#"environment = {}"#));
+    assert!(text.contains("egress = []"));
+}
+
+/// The node fixture as an agent's configuration under the acceptance
+/// policy: the canonical form keeps the origin and loads under the agent
+/// rules again.
+#[test]
+fn render_round_trips_an_agent_configuration() {
+    let policy = acceptance_policy();
+    let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    let config = load(&agent(&fixture), &policy).unwrap_or_else(|e| panic!("{e}"));
+    round_trips(&config, &policy, "fixture as an agent's");
+}
+
+/// The acceptance policy of #14's plan: the fixture's and Cal.diy's two
+/// images, the union of the hand configurations' egress and Cal.diy's
+/// largest limits.
+fn acceptance_policy() -> LoadPolicy {
+    LoadPolicy::new(
+        &[
+            "registry.yarnpkg.com:443",
+            "binaries.prisma.sh:443",
+            "registry.npmjs.org:443",
+        ],
+        &[
+            CatalogueImage {
+                image: String::from("library/node"),
+                digest: String::from(
+                    "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb",
+                ),
+            },
+            CatalogueImage {
+                image: String::from("library/postgres"),
+                digest: String::from(
+                    "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac",
+                ),
+            },
+        ],
+        PodLimits {
+            memory_bytes: 12 << 30,
+            processes: 1024,
+            cpu_millis: 4000,
+            workspace_bytes: 6 << 30,
+            workspace_inodes: 1_000_000,
+            tmp_bytes: 5 << 30,
+            shm_bytes: 64 << 20,
+        },
+        Limits {
+            wall_ms: 2_400_000,
+            output_bytes: 33_554_432,
+        },
+    )
+    .expect("a policy")
+}
+
+fn minimums(pairs: &[(&str, u64)]) -> Vec<(String, u64)> {
+    pairs.iter().map(|(n, m)| (String::from(*n), *m)).collect()
+}
+
+fn adoption(pairs: &[(&str, u64)], egress: &[&str]) -> Adoption {
+    Adoption {
+        minimums: minimums(pairs),
+        egress: egress.iter().map(|e| String::from(*e)).collect(),
+    }
+}
+
+/// Cal.diy's suites get their minimums in the order the adoption names
+/// them, and one of its two hosts stays; nothing else changes.
+#[test]
+fn adopt_sets_minimums_and_egress() {
+    let input = operator(&read("replicas/cal-diy.toml"));
+    let policy = LoadPolicy::default();
+    let before = load(&input, &policy).expect("Cal.diy");
+    let got = adopt(
+        &input,
+        &adoption(
+            &[("unit", 4104), ("timezone", 61), ("integration", 112)],
+            &["binaries.prisma.sh:443"],
+        ),
+        &policy,
+    )
+    .expect("adopted");
+    assert_eq!(got.origin, ImageOrigin::Operator);
+    let after = load(&got, &policy).expect("the adopted form loads");
+    let mut expected = before.clone();
+    expected.tests.suites[0].min_passed = 61;
+    expected.tests.suites[1].min_passed = 112;
+    expected.tests.suites[2].min_passed = 4104;
+    expected.prepare.egress = vec![String::from("binaries.prisma.sh:443")];
+    assert_eq!(after, expected);
+    assert_eq!(suite_infos(&after).len(), 3);
+    // No host kept: the prepare takes no broker.
+    let none = adopt(
+        &input,
+        &adoption(
+            &[("unit", 1), ("timezone", 1), ("integration", 100_000)],
+            &[],
+        ),
+        &policy,
+    )
+    .expect("adopted");
+    assert!(
+        load(&none, &policy)
+            .expect("loads")
+            .prepare
+            .egress
+            .is_empty()
+    );
+}
+
+/// An agent's configuration stays an agent's and passes the agent rules
+/// again (clause `adopt-keeps-the-rest`).
+#[test]
+fn adopt_keeps_the_agent_origin() {
+    let policy = acceptance_policy();
+    let input = agent(&read(
+        "crates/boneli-acceptance/fixtures/replica-node/replica.toml",
+    ));
+    let got = adopt(
+        &input,
+        &adoption(&[("node", 4)], &["registry.npmjs.org:443"]),
+        &policy,
+    )
+    .expect("adopted");
+    assert_eq!(got.origin, ImageOrigin::Agent);
+    assert_eq!(
+        load(&got, &policy).expect("loads").tests.suites[0].min_passed,
+        4
+    );
+    // Without the policy the same bytes are refused as an agent's.
+    assert!(matches!(
+        load(&got, &LoadPolicy::default()),
+        Err(ReplicaError::Config { .. })
+    ));
+}
+
+fn adopt_refused(pairs: &[(&str, u64)], egress: &[&str], why: &str) {
+    let input = operator(&read("replicas/cal-diy.toml"));
+    let got = adopt(&input, &adoption(pairs, egress), &LoadPolicy::default());
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains(why)),
+        "{why}: {got:?}"
+    );
+}
+
+/// Minimums for 2 of 3 suites, none, an unknown suite or one named twice.
+#[test]
+fn adopt_refuses_partial_minimums() {
+    adopt_refused(
+        &[("unit", 4104), ("timezone", 61)],
+        &[],
+        "\"integration\" has no minimum",
+    );
+    adopt_refused(&[], &[], "has no minimum");
+    adopt_refused(
+        &[
+            ("unit", 4104),
+            ("timezone", 61),
+            ("integration", 112),
+            ("e2e", 1),
+        ],
+        &[],
+        "no suite is named",
+    );
+    adopt_refused(
+        &[
+            ("unit", 4104),
+            ("timezone", 61),
+            ("integration", 112),
+            ("unit", 1),
+        ],
+        &[],
+        "already",
+    );
+}
+
+/// A minimum of 0 or 100,001, and an egress host the configuration does
+/// not declare (the policy's third host, or another case).
+#[test]
+fn adopt_refuses_bounds() {
+    let all = |unit| [("unit", unit), ("timezone", 61), ("integration", 112)];
+    adopt_refused(&all(0), &[], "0 is outside 1 to 100000");
+    adopt_refused(&all(100_001), &[], "100001 is outside 1 to 100000");
+    adopt_refused(
+        &all(1),
+        &["registry.npmjs.org:443"],
+        "not an entry the configuration declares",
+    );
+    adopt_refused(
+        &all(1),
+        &["Binaries.prisma.sh:443"],
+        "not an entry the configuration declares",
+    );
+}
+
+/// A configuration `check` refuses is `Config`, before any adoption.
+#[test]
+fn adopt_of_a_refused_configuration_is_config() {
+    let got = adopt(
+        &operator("format = 2\n"),
+        &adoption(&[], &[]),
+        &LoadPolicy::default(),
+    );
+    assert!(matches!(got, Err(ReplicaError::Config { .. })), "{got:?}");
+}
+
+/// An input of exactly 262,144 bytes whose runner paths are written
+/// without blanks: the canonical form adds one blank per entry and is
+/// longer than the bound, so the adoption is `Config`.
+#[test]
+fn adopt_refuses_oversized_render() {
+    let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    let marker = "runner_paths = []";
+    assert!(fixture.contains(marker));
+    let fill = |entries: &str| fixture.replacen(marker, &format!("runner_paths = [{entries}]"), 1);
+    // The input without entries, then entries while two bytes of room
+    // stay for the comment below.
+    let base = fill("").len();
+    let mut entries = String::new();
+    let mut n = 0u32;
+    loop {
+        let next = format!("{}\"p{n}\"", if n == 0 { "" } else { "," });
+        if base + entries.len() + next.len() + 2 > MAX_ADOPTED_CONFIG_BYTES {
+            break;
+        }
+        entries.push_str(&next);
+        n += 1;
+    }
+    let mut text = fill(&entries);
+    // A comment pads the input to the bound exactly; the writer drops it.
+    let pad = MAX_ADOPTED_CONFIG_BYTES - text.len();
+    assert!(pad >= 2);
+    text.push('#');
+    text.push_str(&"x".repeat(pad - 2));
+    text.push('\n');
+    assert_eq!(text.len(), MAX_ADOPTED_CONFIG_BYTES);
+    let input = operator(&text);
+    let loaded = load(&input, &LoadPolicy::default()).expect("the input loads");
+    assert!(render(&loaded).len() > MAX_ADOPTED_CONFIG_BYTES);
+    let got = adopt(
+        &input,
+        &adoption(&[("node", 5)], &["registry.npmjs.org:443"]),
+        &LoadPolicy::default(),
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains("canonical form")),
+        "{got:?}"
+    );
+}

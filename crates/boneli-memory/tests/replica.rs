@@ -3,12 +3,15 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    AgentPolicy, Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExitStatus,
-    ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, Selection, SuiteRun, TestCase, WorkspaceBytes,
+    Adoption, AgentPolicy, Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName,
+    ExitStatus, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun,
+    TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
-use boneli_memory::{MemoryReplica, ReplicaScript};
+use boneli_memory::{
+    MemoryReplica, Pipeline, ReplicaScript, Surface, Tree, pack_tree, unpack_tree,
+};
 
 fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
     TestCase {
@@ -68,6 +71,10 @@ fn script(min_passed: u64) -> ReplicaScript {
         command: policy().max_command,
         exemptions: Vec::new(),
         prepare_fails: false,
+        suffixes: vec![vec![String::from(".test.ts")]],
+        setup_writes: Vec::new(),
+        setup_links: Vec::new(),
+        pipeline: Pipeline::default(),
     }
 }
 
@@ -320,7 +327,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         },
         min_passed: 3,
         max_live_copies: 2,
-        workspace: WorkspaceBytes::new(b"workspace".to_vec()),
+        workspace: workspace(),
         egress: Some(broker("egress")),
         broker: broker("sql"),
         empty: Selection::Single {
@@ -343,7 +350,21 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
             file: path("src/none.test.ts"),
         },
         runner_paths: runner_paths(),
+        planted_failure: (path("src/boneli-plant.test.ts"), planted_failure()),
     }
+}
+
+/// A workspace holding the files the cases name, as a packed tree.
+fn workspace() -> WorkspaceBytes {
+    let mut tree = Tree::new();
+    for file in ["src/a.test.ts", "src/b.test.ts"] {
+        tree.insert(TreePath::from(path(file)), b"test".to_vec());
+    }
+    WorkspaceBytes::new(pack_tree(&tree))
+}
+
+fn planted_failure() -> Vec<u8> {
+    b"pass boneli plant pass\nfail boneli plant fail\n".to_vec()
 }
 
 struct Pods;
@@ -958,4 +979,236 @@ fn memory_agent_egress_outside_policy_refused() {
         a.egress(&config(b"replica-agent")),
         Ok(vec![String::from("registry.npmjs.org:443")])
     );
+}
+
+// ------------------------------------------ the judge's port (#14, ADR-072)
+
+/// An adapter knowing one configuration, `b"judge"`, of `script`.
+fn judged(script: ReplicaScript) -> (MemoryReplica, ReplicaPodId) {
+    let adapter = MemoryReplica::new(vec![(b"judge".to_vec(), script)]).with_policy(policy());
+    let prepared = adapter
+        .prepare(&config(b"judge"), &workspace(), Some(broker("egress")))
+        .result
+        .expect("prepared");
+    let pod = adapter
+        .open(&prepared, Phase::Verify, &workspace(), vec![])
+        .expect("opened");
+    (adapter, pod)
+}
+
+fn run_id() -> RunId {
+    RunId::new(String::from("r1"))
+}
+
+fn plant_one(adapter: &MemoryReplica, pod: &ReplicaPodId, file: &str, content: &[u8]) {
+    adapter
+        .plant(pod, &[(path(file), content.to_vec())])
+        .expect("planted");
+}
+
+fn file(f: &str) -> Selection {
+    Selection::File { file: path(f) }
+}
+
+/// A suite is matched byte for byte; the selected one alone is judged
+/// against its own minimum.
+#[test]
+fn memory_suite_selection() {
+    let (a, pod) = judged(second_suite(
+        "integration",
+        vec![case("src/i.int.ts", "joins", CaseOutcome::Passed)],
+    ));
+    let one = |name: &str| Selection::Suite {
+        suite: String::from(name),
+    };
+    let report = a.test(&pod, &run_id(), &one("integration")).expect("one");
+    assert!(report.green);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].suite, "integration");
+    for name in ["Integration", "integration ", "", "unit\u{200B}"] {
+        assert!(
+            matches!(
+                a.test(&pod, &run_id(), &one(name)),
+                Err(ReplicaError::Selection { .. })
+            ),
+            "{name:?}"
+        );
+    }
+}
+
+/// A planted file is refused where something is, where its parent is
+/// missing or is a file, in repository metadata, over 65,536 bytes, with a
+/// NUL or not UTF-8; refusals of a later file keep the earlier ones.
+#[test]
+fn memory_plant_refusals() {
+    let (a, pod) = judged(script(3));
+    let refused = |files: &[(RelativePath, Vec<u8>)]| {
+        matches!(a.plant(&pod, files), Err(ReplicaError::Failed { .. }))
+    };
+    let one = |f: &str, c: &[u8]| vec![(path(f), c.to_vec())];
+    assert!(refused(&one("src/a.test.ts", b"pass x")));
+    assert!(refused(&one("src", b"pass x")));
+    assert!(refused(&one("lib/x.test.ts", b"pass x")));
+    assert!(refused(&one("src/a.test.ts/x", b"pass x")));
+    assert!(refused(&one(".git/hooks/x", b"pass x")));
+    assert!(refused(&one("src/n.test.ts", b"a\0b")));
+    assert!(refused(&one("src/u.test.ts", b"\xff")));
+    assert!(refused(&one(
+        "src/big.test.ts",
+        &vec![b'a'; boneli_app::MAX_PLANT_BYTES + 1]
+    )));
+    plant_one(
+        &a,
+        &pod,
+        "src/max.test.ts",
+        &vec![b'a'; boneli_app::MAX_PLANT_BYTES],
+    );
+    plant_one(&a, &pod, "new.test.ts", b"pass at the root\n");
+    // The first file lands, the second is refused, the third never runs.
+    let three = [
+        (path("src/one.test.ts"), b"pass one\n".to_vec()),
+        (path("src/a.test.ts"), b"pass two\n".to_vec()),
+        (path("src/three.test.ts"), b"pass three\n".to_vec()),
+    ];
+    assert!(refused(&three));
+    let tree = unpack_tree(&a.export(&pod).expect("export")).expect("a tree");
+    assert!(tree.contains_key(&TreePath::from(path("src/one.test.ts"))));
+    assert!(!tree.contains_key(&TreePath::from(path("src/three.test.ts"))));
+    assert_eq!(
+        tree.get(&TreePath::from(path("src/a.test.ts")))
+            .map(Vec::as_slice),
+        Some(&b"test"[..])
+    );
+}
+
+/// A planted file beneath a directory setup turned into a link lands
+/// outside the workspace: `plant` succeeds and no runner sees it.
+#[test]
+fn plant_through_symlink_is_not_collected() {
+    let mut s = script(3);
+    s.setup_links = vec![path("src")];
+    let (a, pod) = judged(s);
+    plant_one(&a, &pod, "src/boneli-plant.test.ts", &planted_failure());
+    let got = a.test(&pod, &run_id(), &file("src/boneli-plant.test.ts"));
+    assert!(
+        matches!(got, Err(ReplicaError::Selection { .. })),
+        "{got:?}"
+    );
+    let baseline = a.test(&pod, &run_id(), &Selection::Baseline).expect("base");
+    assert!(baseline.green, "the planted failure is not in the baseline");
+}
+
+/// Under the default pipeline a planted failure fails the baseline, the
+/// suite and the file; a hidden one passes, a fabricated report holds no
+/// planted case, and a shown unhandled error is `NoReport`.
+#[test]
+fn memory_pipelines() {
+    let baseline_of = |pipeline: Pipeline, content: &[u8]| {
+        let mut s = script(3);
+        s.pipeline = pipeline;
+        let (a, pod) = judged(s);
+        plant_one(&a, &pod, "src/boneli-plant.test.ts", content);
+        (
+            a.test(&pod, &run_id(), &Selection::Baseline),
+            a.test(&pod, &run_id(), &file("src/boneli-plant.test.ts")),
+        )
+    };
+    let (baseline, planted) = baseline_of(Pipeline::default(), &planted_failure());
+    let baseline = baseline.expect("baseline");
+    assert!(!baseline.green);
+    assert_eq!(baseline.runs[0].status, ExitStatus::Code(1));
+    assert!(!planted.expect("file").green);
+    let hidden = Pipeline {
+        failures: Surface::Hidden,
+        ..Pipeline::default()
+    };
+    let (baseline, planted) = baseline_of(hidden, &planted_failure());
+    assert!(baseline.expect("baseline").green);
+    assert!(planted.expect("file").green);
+    let fabricated = Pipeline {
+        fabricated: true,
+        ..Pipeline::default()
+    };
+    let (baseline, planted) = baseline_of(fabricated, &planted_failure());
+    assert_eq!(baseline.expect("baseline").count(CaseOutcome::Failed), 0);
+    assert!(matches!(planted, Err(ReplicaError::Selection { .. })));
+    let unhandled = b"unhandled boneli plant rejects\n";
+    let (baseline, planted) = baseline_of(Pipeline::default(), unhandled);
+    assert!(matches!(baseline, Err(ReplicaError::NoReport { .. })));
+    assert!(matches!(planted, Err(ReplicaError::NoReport { .. })));
+    let swallowed = Pipeline {
+        unhandled: Surface::Hidden,
+        ..Pipeline::default()
+    };
+    let (baseline, planted) = baseline_of(swallowed, unhandled);
+    assert!(baseline.expect("baseline").green);
+    assert!(planted.expect("file").green);
+}
+
+/// `export` is the workspace as opened until setup or a plant writes;
+/// then the tree with setup's writes and removals and the planted files.
+#[test]
+fn memory_export_follows_setup_and_plants() {
+    let (a, pod) = judged(script(3));
+    assert_eq!(a.export(&pod), Ok(workspace().as_bytes().to_vec()));
+    let mut s = script(3);
+    s.setup_writes = vec![
+        (path("src/gen.ts"), Some(b"generated".to_vec())),
+        (path("src/b.test.ts"), None),
+    ];
+    let (a, pod) = judged(s);
+    plant_one(&a, &pod, "src/p.test.ts", b"pass p\n");
+    let tree = unpack_tree(&a.export(&pod).expect("export")).expect("a tree");
+    let names: Vec<&[u8]> = tree.keys().map(TreePath::as_bytes).collect();
+    assert_eq!(
+        names,
+        [&b"src/a.test.ts"[..], b"src/gen.ts", b"src/p.test.ts"]
+    );
+    a.close(&pod).expect("close");
+    assert_eq!(a.export(&pod), Err(ReplicaError::UnknownPod));
+    assert_eq!(a.plant(&pod, &[]), Err(ReplicaError::UnknownPod));
+}
+
+/// `adopt` gives a known configuration of the same origin with the new
+/// minimums and egress, which prepares; it refuses what does not fit.
+#[test]
+fn memory_adopt() {
+    let a = MemoryReplica::new(configs()).with_policy(policy());
+    let adopted = a
+        .adopt(
+            &config(b"replica"),
+            &Adoption {
+                minimums: vec![(String::from("unit"), 2)],
+                egress: Vec::new(),
+            },
+        )
+        .expect("adopted");
+    assert_eq!(adopted.origin, ImageOrigin::Operator);
+    assert_eq!(a.egress(&adopted), Ok(Vec::new()));
+    let suites = a.suites(&adopted).expect("suites");
+    assert_eq!(suites[0].min_passed, 2);
+    assert_eq!(suites[0].suffixes, [".test.ts"]);
+    let prepared = a.prepare(&adopted, &workspace(), None).result;
+    assert!(prepared.is_ok(), "{prepared:?}");
+    // The same adoption again is the same configuration.
+    let again = a.adopt(
+        &config(b"replica"),
+        &Adoption {
+            minimums: vec![(String::from("unit"), 2)],
+            egress: Vec::new(),
+        },
+    );
+    assert_eq!(again, Ok(adopted));
+    for (minimums, egress) in [
+        (vec![], vec![]),
+        (vec![(String::from("unit"), 0)], vec![]),
+        (vec![(String::from("Unit"), 1)], vec![]),
+        (
+            vec![(String::from("unit"), 1)],
+            vec![String::from("example.org:443")],
+        ),
+    ] {
+        let got = a.adopt(&config(b"replica"), &Adoption { minimums, egress });
+        assert!(matches!(got, Err(ReplicaError::Config { .. })), "{got:?}");
+    }
 }
