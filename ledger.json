@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "pr-review",
-   "owner": "f73e548a",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 262,
    "note": "",
-   "updated_at": "2026-12-09T08:01:41+00:00",
+   "updated_at": "2026-12-09T08:16:34+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:34:30+00:00",
-   "issue": 14,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "dcfe580b",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:39:41+00:00",
    "issue": 198,
@@ -3257,6 +3249,14 @@
    "to": "pr-review",
    "by": "f73e548a",
    "note": null
+  },
+  {
+   "at": "2026-12-09T08:16:34+00:00",
+   "issue": 259,
+   "from": "pr-review",
+   "to": "done",
+   "by": "f73e548a",
+   "note": null
   }
  ],
  "open": [
@@ -3279,11 +3279,10 @@
   232,
   233,
   248,
-  251,
-  259
+  251
  ],
  "xopen": [],
- "updated_at": "2026-12-09T08:01:41+00:00",
+ "updated_at": "2026-12-09T08:16:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
