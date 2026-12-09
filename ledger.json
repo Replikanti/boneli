@@ -2812,16 +2812,16 @@
    "title": "boneli-sys: IoLevel::holds reads /proc/self/fd, wrong table on a thread with its own descriptor table",
    "epic": null,
    "order": 110,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "27123cff",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-09T00:02:27+00:00",
+   "pr": 260,
+   "note": "PR #260 open",
+   "updated_at": "2026-12-09T00:32:09+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:14:34+00:00",
-   "issue": 251,
-   "from": "ready",
-   "to": "claimed",
-   "by": "5f020ad5",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T16:15:10+00:00",
    "issue": 196,
@@ -3257,6 +3249,14 @@
    "to": "claimed",
    "by": "f73e548a",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-09T00:32:09+00:00",
+   "issue": 257,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #260 open"
   }
  ],
  "open": [
@@ -3285,7 +3285,7 @@
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:22:25+00:00",
+ "updated_at": "2026-12-09T00:32:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
