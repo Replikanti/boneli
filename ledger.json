@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "f73e548a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 262,
    "note": "",
-   "updated_at": "2026-12-09T07:47:15+00:00",
+   "updated_at": "2026-12-09T08:01:41+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:33:25+00:00",
-   "issue": 32,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "711cd172",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:34:30+00:00",
    "issue": 14,
@@ -3257,6 +3249,14 @@
    "to": "implementing",
    "by": "f73e548a",
    "note": null
+  },
+  {
+   "at": "2026-12-09T08:01:41+00:00",
+   "issue": 259,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "f73e548a",
+   "note": null
   }
  ],
  "open": [
@@ -3283,7 +3283,7 @@
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T07:47:15+00:00",
+ "updated_at": "2026-12-09T08:01:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
