@@ -1,8 +1,8 @@
 //! The format's and the verdict's edge cases (#13, ADR-058).
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, ImageOrigin, Refusals, RelativePath, ReplicaConfig, ReplicaError,
-    TestCase,
+    CaseOutcome, CatalogueImage, ExitStatus, ImageOrigin, Limits, PodLimits, Refusals,
+    RelativePath, ReplicaConfig, ReplicaError, TestCase,
 };
 
 use crate::config::{
@@ -150,6 +150,87 @@ fn valid_with(from: &str, to: &str) -> String {
 #[track_caller]
 fn refused_at(text: &str, at: &str) -> String {
     match load_str(text) {
+        Err(ReplicaError::Config { detail }) => {
+            assert!(
+                detail.starts_with(at),
+                "expected a refusal at {at:?}, got {detail:?}"
+            );
+            detail
+        }
+        other => panic!("expected Config at {at:?}, got {other:?}"),
+    }
+}
+
+/// [`VALID`] without its `exclude_arm64` line: an agent's configuration
+/// declares no exclusion (ADR-072, D2).
+fn agent_valid() -> String {
+    valid_with(
+        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n",
+        "",
+    )
+}
+
+fn agent(text: &str) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Agent,
+    }
+}
+
+fn catalogue(image: &str, digest: &str) -> CatalogueImage {
+    CatalogueImage {
+        image: String::from(image),
+        digest: String::from(digest),
+    }
+}
+
+/// [`VALID`]'s two images.
+fn valid_images() -> Vec<CatalogueImage> {
+    vec![
+        catalogue("library/node", NODE),
+        catalogue("library/postgres", &format!("sha256:{}", "2".repeat(64))),
+    ]
+}
+
+/// [`VALID`]'s largest pod limits: its `[limits.prepare]`, which is at
+/// or above `[limits.run]` in every field.
+fn valid_max_pod() -> PodLimits {
+    PodLimits {
+        memory_bytes: 10_737_418_240,
+        processes: 1024,
+        cpu_millis: 4000,
+        workspace_bytes: 4_294_967_296,
+        workspace_inodes: 600_000,
+        tmp_bytes: 2_147_483_648,
+        shm_bytes: 67_108_864,
+    }
+}
+
+/// [`VALID`]'s longest command (the suite's 2,400,000 ms) and largest
+/// bound (`report_bytes`, 32 MiB).
+fn valid_max_command() -> Limits {
+    Limits {
+        wall_ms: 2_400_000,
+        output_bytes: 33_554_432,
+    }
+}
+
+/// A policy at [`VALID`]'s own values, so [`agent_valid`] loads as an
+/// agent's at every maximum.
+fn valid_policy() -> LoadPolicy {
+    LoadPolicy::new(
+        &["registry.npmjs.org:443"],
+        &valid_images(),
+        valid_max_pod(),
+        valid_max_command(),
+    )
+    .expect("a valid policy")
+}
+
+/// `text` as an agent's under `policy` is `Config` at `at`.
+#[track_caller]
+fn agent_refused_at(text: &str, policy: &LoadPolicy, at: &str) -> String {
+    match load(&agent(text), policy) {
         Err(ReplicaError::Config { detail }) => {
             assert!(
                 detail.starts_with(at),
@@ -610,20 +691,23 @@ fn agent_egress_needs_the_operator_list() {
             policy,
         )
     };
-    let none = agent(VALID, &LoadPolicy::default());
+    let none = agent(&agent_valid(), &LoadPolicy::default());
     assert!(
         matches!(&none, Err(ReplicaError::Config { detail }) if detail.contains("operator's list")),
         "{none:?}"
     );
-    let policy = LoadPolicy::new(&["REGISTRY.npmjs.org:443"]).expect("a valid policy");
+    let with_hosts = |hosts: &[&str]| {
+        LoadPolicy::new(hosts, &valid_images(), valid_max_pod(), valid_max_command())
+    };
+    let policy = with_hosts(&["REGISTRY.npmjs.org:443"]).expect("a valid policy");
     assert_eq!(policy.agent_egress(), ["registry.npmjs.org:443"]);
-    let loaded = agent(VALID, &policy).expect("on the list");
+    let loaded = agent(&agent_valid(), &policy).expect("on the list");
     assert_eq!(loaded.origin, ImageOrigin::Agent);
     // The operator's own configuration needs no list.
     assert_eq!(accepted(VALID).origin, ImageOrigin::Operator);
     // The policy itself follows the same rules.
     for bad in ["github.com:443", "1.2.3.4:443", "registry.npmjs.org:80"] {
-        assert!(LoadPolicy::new(&[bad]).is_err(), "{bad}");
+        assert!(with_hosts(&[bad]).is_err(), "{bad}");
     }
 }
 
@@ -2588,11 +2672,7 @@ fn redirect_host_forms() {
 /// array give the same refusal. The same bytes load as the operator's.
 #[test]
 fn agent_artifact_refused_before_its_entries() {
-    let policy = LoadPolicy::new(&["registry.npmjs.org:443"]).expect("a policy");
-    let agent = |text: &str| ReplicaConfig {
-        bytes: text.as_bytes().to_vec(),
-        origin: ImageOrigin::Agent,
-    };
+    let policy = valid_policy();
     let valid = one_artifact();
     let malformed = with_artifacts("[[prepare.artifact]]\nname = \"A B\"\nsha512 = 1\n");
     let empty = valid_with(
@@ -2621,7 +2701,7 @@ fn agent_artifact_refused_before_its_entries() {
             Err(ReplicaError::Config { .. })
         ));
     }
-    assert!(load(&agent(VALID), &policy).is_ok());
+    assert!(load(&agent(&agent_valid()), &policy).is_ok());
     assert!(load(&operator(&valid), &policy).is_ok());
 }
 
@@ -2801,4 +2881,305 @@ fn cal_diy_min_passed_is_99_percent_of_measured() {
     for (i, suite) in tests.suites.iter().enumerate() {
         assert!(!run(Some(i)), "{} one below", suite.name);
     }
+}
+
+// ------------------------------------------- agent rules (ADR-072, D2)
+
+/// The catalogue is compared byte for byte, image and digest together: a
+/// registry prefix, a look-alike letter, a trailing blank, the right
+/// digest under another name and the right name at another digest are
+/// all `Config` at the container. Look-alikes and blanks fail the
+/// format's own rule first, at the same container.
+#[test]
+fn agent_rules_image_exact_bytes() {
+    let policy = valid_policy();
+    let base = agent_valid();
+    assert!(load(&agent(&base), &policy).is_ok());
+    for (from, to) in [
+        (
+            "image = \"library/node\"",
+            "image = \"docker.io/library/node\"",
+        ),
+        ("image = \"library/node\"", "image = \"library/n\u{43e}de\""),
+        ("image = \"library/node\"", "image = \"library/node \""),
+        ("image = \"library/node\"", "image = \"library/nodejs\""),
+        ("image = \"library/postgres\"", "image = \"library/node\""),
+    ] {
+        let text = edit(&base, from, to);
+        let at = if to.contains("postgres") || from.contains("postgres") {
+            "container[1]"
+        } else {
+            "container[0]"
+        };
+        agent_refused_at(&text, &policy, at);
+        // The operator's own file is held to the format alone.
+        if !to.contains('\u{43e}') && !to.contains("node \"") {
+            assert!(load(&operator(&text), &policy).is_ok(), "{to}");
+        }
+    }
+    let other_digest = edit(&base, NODE, &format!("sha256:{}", "3".repeat(64)));
+    let detail = agent_refused_at(&other_digest, &policy, "container[0]");
+    assert!(detail.contains("catalogue"), "{detail}");
+    // A catalogue entry with the registry prefix does not admit the name
+    // without it.
+    let prefixed = LoadPolicy::new(
+        &["registry.npmjs.org:443"],
+        &[
+            catalogue("docker.io/library/node", NODE),
+            valid_images()[1].clone(),
+        ],
+        valid_max_pod(),
+        valid_max_command(),
+    )
+    .expect("a policy");
+    agent_refused_at(&base, &prefixed, "container[0]");
+    // The catalogue itself follows the format's rules.
+    for bad in [
+        catalogue("library/n\u{43e}de", NODE),
+        catalogue("library/node ", NODE),
+        catalogue("library/node:22", NODE),
+        catalogue("library/node", "sha256:abc"),
+        catalogue("library/node", &NODE.to_uppercase()),
+    ] {
+        let got = LoadPolicy::new(
+            &[],
+            std::slice::from_ref(&bad),
+            valid_max_pod(),
+            valid_max_command(),
+        );
+        assert!(
+            matches!(&got, Err(ReplicaError::Config { detail }) if detail.starts_with("policy.images[0].")),
+            "{bad:?}: {got:?}"
+        );
+    }
+}
+
+/// The default policy is empty and zero: every agent configuration is
+/// `Config`, one without egress too, while the operator's loads.
+#[test]
+fn agent_rules_default_policy_refuses() {
+    let none = LoadPolicy::default();
+    assert!(none.images().is_empty() && none.agent_egress().is_empty());
+    let offline = edit(
+        &agent_valid(),
+        "egress = [\"registry.npmjs.org:443\"]",
+        "egress = []",
+    );
+    for text in [agent_valid(), offline.clone()] {
+        assert!(
+            matches!(load(&agent(&text), &none), Err(ReplicaError::Config { .. })),
+            "{text}"
+        );
+        assert!(load(&operator(&text), &none).is_ok());
+    }
+    agent_refused_at(&offline, &none, "container[0]");
+}
+
+/// Any exclusion key in an agent's configuration is `Config` naming it,
+/// on either architecture or both (ADR-072, D2; ADR-058 D5).
+#[test]
+fn agent_rules_no_exclusions() {
+    let policy = valid_policy();
+    let arm = "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n";
+    let amd = "exclude_amd64 = [\"--exclude\", \"src/flaky.test.ts\"]\n";
+    for (text, at) in [
+        (String::from(VALID), "tests.suite[0].exclude_arm64"),
+        (valid_with(arm, amd), "tests.suite[0].exclude_amd64"),
+        (
+            valid_with(arm, &format!("{amd}{arm}")),
+            "tests.suite[0].exclude_amd64",
+        ),
+    ] {
+        let detail = agent_refused_at(&text, &policy, at);
+        assert!(detail.contains("agent"), "{detail}");
+        assert!(load(&operator(&text), &policy).is_ok());
+    }
+}
+
+/// Every limit at its maximum passes; one unit over any pod field, a
+/// command's wall time or an output bound is `Config` at its key.
+#[test]
+fn agent_rules_limits_inclusive() {
+    let policy = valid_policy();
+    let base = agent_valid();
+    assert!(load(&agent(&base), &policy).is_ok(), "at every maximum");
+    let max = valid_max_pod();
+    let fields = [
+        ("memory_bytes", max.memory_bytes),
+        ("processes", u64::from(max.processes)),
+        ("cpu_millis", u64::from(max.cpu_millis)),
+        ("workspace_bytes", max.workspace_bytes),
+        ("workspace_inodes", max.workspace_inodes),
+        ("tmp_bytes", max.tmp_bytes),
+        ("shm_bytes", max.shm_bytes),
+    ];
+    for (pod, table) in [("prepare", "[limits.prepare]"), ("run", "[limits.run]")] {
+        for (key, value) in fields {
+            // The key's line in the table, raised to one over the maximum.
+            let start = base.find(table).expect("the table");
+            let line_at = start + base[start..].find(&format!("\n{key} = ")).expect("the key") + 1;
+            let end = line_at + base[line_at..].find('\n').expect("a line end");
+            let text = format!("{}{key} = {}{}", &base[..line_at], value + 1, &base[end..]);
+            agent_refused_at(&text, &policy, &format!("limits.{pod}.{key}"));
+            assert!(load(&operator(&text), &policy).is_ok(), "{pod}.{key}");
+        }
+    }
+    let wall = valid_max_command().wall_ms + 1;
+    let output = valid_max_command().output_bytes + 1;
+    for (from, to, at) in [
+        (
+            "wall_ms = 1800000".to_owned(),
+            format!("wall_ms = {wall}"),
+            "prepare.step[0].wall_ms",
+        ),
+        (
+            "wall_ms = 60000\noutput_bytes = 65536".to_owned(),
+            format!("wall_ms = {wall}\noutput_bytes = 65536"),
+            "setup.step[0].wall_ms",
+        ),
+        (
+            "wall_ms = 600000\noutput_bytes = 8388608\nenvironment = { DATABASE_URL".to_owned(),
+            format!("wall_ms = {wall}\noutput_bytes = 8388608\nenvironment = {{ DATABASE_URL"),
+            "data.step[0].wall_ms",
+        ),
+        (
+            "health_ms = 60000".to_owned(),
+            format!("health_ms = {wall}"),
+            "service[0].health_ms",
+        ),
+        (
+            "wall_ms = 2400000".to_owned(),
+            format!("wall_ms = {wall}"),
+            "tests.suite[0].wall_ms",
+        ),
+        (
+            "output_bytes = 16777216".to_owned(),
+            format!("output_bytes = {output}"),
+            "prepare.step[0].output_bytes",
+        ),
+        (
+            "wall_ms = 2400000\noutput_bytes = 8388608".to_owned(),
+            format!("wall_ms = 2400000\noutput_bytes = {output}"),
+            "tests.suite[0].output_bytes",
+        ),
+        (
+            "report_bytes = 33554432".to_owned(),
+            format!("report_bytes = {output}"),
+            "tests.report_bytes",
+        ),
+    ] {
+        let text = edit(&base, &from, &to);
+        agent_refused_at(&text, &policy, at);
+        assert!(load(&operator(&text), &policy).is_ok(), "{at}");
+    }
+}
+
+/// An operator's configuration is not held to the agent rules: images
+/// outside the catalogue, exclusions, limits and bounds above every
+/// maximum load under an empty policy and under a strict one.
+#[test]
+fn operator_config_ignores_agent_rules() {
+    let text = edit(
+        &edit(
+            VALID,
+            "image = \"library/node\"",
+            "image = \"docker.io/library/node\"",
+        ),
+        "report_bytes = 33554432",
+        "report_bytes = 268435456",
+    );
+    let tight = LoadPolicy::new(
+        &[],
+        &[],
+        PodLimits {
+            memory_bytes: 1,
+            processes: 1,
+            cpu_millis: 1,
+            workspace_bytes: 1,
+            workspace_inodes: 1,
+            tmp_bytes: 1,
+            shm_bytes: 1,
+        },
+        Limits {
+            wall_ms: 1,
+            output_bytes: 1,
+        },
+    )
+    .expect("a policy");
+    for policy in [LoadPolicy::default(), tight] {
+        let loaded = load(&operator(&text), &policy).expect("the operator's loads");
+        assert_eq!(loaded.origin, ImageOrigin::Operator);
+        assert!(!loaded.tests.suites[0].exclude[1].is_empty());
+    }
+}
+
+/// The policy the env builder's acceptance runs under (#14, PR 7): the
+/// images the fixture and Cal.diy pin, the union of the hand
+/// configurations' egress, and Cal.diy's largest limits and bounds.
+fn acceptance_policy() -> LoadPolicy {
+    LoadPolicy::new(
+        &[
+            "registry.yarnpkg.com:443",
+            "binaries.prisma.sh:443",
+            "registry.npmjs.org:443",
+        ],
+        &[
+            catalogue(
+                "library/node",
+                "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb",
+            ),
+            catalogue(
+                "library/postgres",
+                "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac",
+            ),
+        ],
+        PodLimits {
+            memory_bytes: 12_884_901_888,
+            processes: 1024,
+            cpu_millis: 4000,
+            workspace_bytes: 6_442_450_944,
+            workspace_inodes: 1_000_000,
+            tmp_bytes: 5_368_709_120,
+            shm_bytes: 67_108_864,
+        },
+        Limits {
+            wall_ms: 2_400_000,
+            output_bytes: 33_554_432,
+        },
+    )
+    .expect("the acceptance policy")
+}
+
+/// The node fixture and Cal.diy's hand configuration without its two
+/// exclusion lines pass the agent rules as an agent's under the
+/// acceptance policy; the committed Cal.diy, which ADR-071 gave an
+/// exclusion, is `Config` naming it.
+#[test]
+fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |rel: &str| {
+        let path = root.join(rel);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let policy = acceptance_policy();
+    let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    load(&agent(&fixture), &policy).expect("the fixture as an agent's");
+    let cal = read("replicas/cal-diy.toml");
+    let excluded = agent_refused_at(&cal, &policy, "tests.suite[2].exclude_amd64");
+    assert!(excluded.contains("agent"), "{excluded}");
+    let lines: Vec<&str> = cal.lines().collect();
+    let without: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.starts_with("exclude_amd64 = ") && !l.starts_with("exclude_arm64 = "))
+        .collect();
+    assert_eq!(lines.len() - without.len(), 2, "two exclusion lines");
+    let loaded = load(&agent(&without.join("\n")), &policy).expect("Cal.diy as an agent's");
+    assert!(
+        loaded
+            .tests
+            .suites
+            .iter()
+            .all(|s| s.exclude.iter().all(Vec::is_empty))
+    );
 }

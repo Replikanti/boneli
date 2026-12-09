@@ -330,6 +330,8 @@ depend on the default (S2).
     decide on. #14's body binds a sandbox to the `rootfs` of the `Pulled`
     it got for that reference.
   - The run-log record of an exemption is written by #14, not here (S5).
+    ADR-072 closes it: the exemption comes back through the `Replica`
+    port (D1) and the builder writes it to its build log.
   - The policy's configuration file format, presets for other registries
     and private registries stay with #32, #33 and #55 (recorded here only).
 

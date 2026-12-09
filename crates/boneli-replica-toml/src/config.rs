@@ -9,13 +9,15 @@
 //! `ReplicaError::Config` whose detail starts with the key's path, as in
 //! `container[1].digest: ...`. The rules that need a pod (the sizing of the
 //! data, the discovery, health) belong to the pod adapter (#13, part 3).
+//! A configuration an agent wrote meets the operator's [`LoadPolicy`] on
+//! top (ADR-072, D2).
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use boneli_app::{
-    ContainerName, ImageOrigin, Limits, PodLimits, RelativePath, ReplicaConfig, ReplicaError,
-    overlapping_paths,
+    CatalogueImage, ContainerName, ImageOrigin, Limits, PodLimits, RelativePath, ReplicaConfig,
+    ReplicaError, overlapping_paths,
 };
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
@@ -159,17 +161,54 @@ impl Arch {
     }
 }
 
-/// What an operator allows a configuration it did not write.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What an operator allows a configuration it did not write (ADR-058 D3,
+/// ADR-072 D2): the egress entries, the images and the most each limit
+/// may be. The default is empty and zero, so it refuses every
+/// configuration an agent wrote (fail closed). An `Operator`
+/// configuration is not held to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadPolicy {
     agent_egress: Vec<String>,
+    images: Vec<CatalogueImage>,
+    max_pod: PodLimits,
+    max_command: Limits,
+}
+
+impl Default for LoadPolicy {
+    fn default() -> LoadPolicy {
+        LoadPolicy {
+            agent_egress: Vec::new(),
+            images: Vec::new(),
+            max_pod: PodLimits {
+                memory_bytes: 0,
+                processes: 0,
+                cpu_millis: 0,
+                workspace_bytes: 0,
+                workspace_inodes: 0,
+                tmp_bytes: 0,
+                shm_bytes: 0,
+            },
+            max_command: Limits {
+                wall_ms: 0,
+                output_bytes: 0,
+            },
+        }
+    }
 }
 
 impl LoadPolicy {
     /// A policy under which an `Agent`-origin configuration may name only
-    /// these egress entries. Each is checked as a configuration's entry is
-    /// and kept in canonical form.
-    pub fn new(agent_egress: &[&str]) -> Result<LoadPolicy, ReplicaError> {
+    /// these egress entries and these images, and no limit above
+    /// `max_pod`'s and `max_command`'s. Each egress entry is checked as a
+    /// configuration's entry is and kept in canonical form; each image by
+    /// the rules of a `[[container]]`'s `image` and `digest`, kept as
+    /// written, since the loader compares them byte for byte.
+    pub fn new(
+        agent_egress: &[&str],
+        images: &[CatalogueImage],
+        max_pod: PodLimits,
+        max_command: Limits,
+    ) -> Result<LoadPolicy, ReplicaError> {
         let mut entries = Vec::new();
         for (k, entry) in agent_egress.iter().enumerate() {
             let canonical = egress_entry(&format!("policy.agent_egress[{k}]"), entry)?;
@@ -177,14 +216,41 @@ impl LoadPolicy {
                 entries.push(canonical);
             }
         }
+        let mut catalogue: Vec<CatalogueImage> = Vec::new();
+        for (k, entry) in images.iter().enumerate() {
+            image_name(&format!("policy.images[{k}].image"), &entry.image)?;
+            image_digest(&format!("policy.images[{k}].digest"), &entry.digest)?;
+            if !catalogue.contains(entry) {
+                catalogue.push(entry.clone());
+            }
+        }
         Ok(LoadPolicy {
             agent_egress: entries,
+            images: catalogue,
+            max_pod,
+            max_command,
         })
     }
 
     /// The entries an `Agent`-origin configuration may name.
     pub fn agent_egress(&self) -> &[String] {
         &self.agent_egress
+    }
+
+    /// The images an `Agent`-origin configuration may name.
+    pub fn images(&self) -> &[CatalogueImage] {
+        &self.images
+    }
+
+    /// The most each pod limit of an `Agent`-origin configuration may be.
+    pub fn max_pod(&self) -> PodLimits {
+        self.max_pod
+    }
+
+    /// The most a command's wall time and output bound of an
+    /// `Agent`-origin configuration may be.
+    pub fn max_command(&self) -> Limits {
+        self.max_command
     }
 }
 
@@ -834,6 +900,19 @@ fn container(at: &str, value: &Value) -> Res<Container> {
     let k = Keys::new(as_table(at, value)?, at, &["name", "image", "digest"])?;
     let name = container_name(&k.path("name"), k.required("name")?)?;
     let image = k.string("image")?;
+    image_name(&k.path("image"), image)?;
+    let digest = k.string("digest")?;
+    image_digest(&k.path("digest"), digest)?;
+    Ok(Container {
+        name,
+        image: String::from(image),
+        digest: String::from(digest),
+    })
+}
+
+/// A repository name of 1 to 255 bytes of `a-z`, `0-9`, `.`, `_`, `-`,
+/// `/` and a registry port, without a tag.
+fn image_name(at: &str, image: &str) -> Res<()> {
     let last = image.rsplit('/').next().unwrap_or_default();
     let image_ok = (1..=255).contains(&image.len())
         && image.bytes().all(|b| {
@@ -845,7 +924,7 @@ fn container(at: &str, value: &Value) -> Res<Container> {
         && !last.contains(':');
     if !image_ok {
         return Err(refuse(
-            &k.path("image"),
+            at,
             format!(
                 "{:?} is not a repository name of 1 to 255 bytes of a-z, 0-9, ., _, -, / and a \
                  registry port, without a tag",
@@ -853,24 +932,24 @@ fn container(at: &str, value: &Value) -> Res<Container> {
             ),
         ));
     }
-    let digest = k.string("digest")?;
+    Ok(())
+}
+
+/// `sha256:` and 64 lowercase hexadecimal digits.
+fn image_digest(at: &str, digest: &str) -> Res<()> {
     if !digest
         .strip_prefix("sha256:")
         .is_some_and(|h| lower_hex(h, 64))
     {
         return Err(refuse(
-            &k.path("digest"),
+            at,
             format!(
                 "{:?} is not sha256: and 64 lowercase hexadecimal digits",
                 escape_for_detail(digest)
             ),
         ));
     }
-    Ok(Container {
-        name,
-        image: String::from(image),
-        digest: String::from(digest),
-    })
+    Ok(())
 }
 
 const LIMIT_KEYS: &[&str] = &[
@@ -1699,7 +1778,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
     {
         return Err(refuse(&at, "{database_url} needs a [data] table"));
     }
-    Ok(Config {
+    let loaded = Config {
         origin: config.origin,
         name,
         repository,
@@ -1711,7 +1790,151 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         setup,
         data,
         tests,
-    })
+    };
+    if loaded.origin == ImageOrigin::Agent {
+        agent_rules(&loaded, policy)?;
+    }
+    Ok(loaded)
+}
+
+/// The rules an `Agent`-origin configuration meets beyond the format's
+/// (ADR-072, D2), each `Config` at the key that breaks it: every
+/// container's image and digest in the operator's catalogue, byte for
+/// byte; no exclusion arguments; no pod limit above `max_pod`'s; no
+/// command's wall time or health wait above `max_command.wall_ms`; no
+/// output or report bound above `max_command.output_bytes`. The prepare
+/// egress and the artifacts are checked where they are read (ADR-058 D3,
+/// ADR-070 D2).
+fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
+    let why = "for configurations an agent wrote (ADR-072, D2)";
+    for (n, c) in config.containers.iter().enumerate() {
+        let named = CatalogueImage {
+            image: c.image.clone(),
+            digest: c.digest.clone(),
+        };
+        if !policy.images.contains(&named) {
+            return Err(refuse(
+                &format!("container[{n}]"),
+                format!(
+                    "{}@{} is not in the operator's catalogue {why}",
+                    escape_for_detail(&c.image),
+                    escape_for_detail(&c.digest)
+                ),
+            ));
+        }
+    }
+    for (n, suite) in config.tests.suites.iter().enumerate() {
+        // A present key holds at least one argument (the format's rule).
+        if let Some(arch) = Arch::ALL
+            .into_iter()
+            .find(|a| !suite.exclude[a.index()].is_empty())
+        {
+            return Err(refuse(
+                &format!("tests.suite[{n}].{}", arch.exclude_key()),
+                format!(
+                    "a configuration an agent wrote excludes no test; only the operator does {why}"
+                ),
+            ));
+        }
+    }
+    let above = |at: &str, value: u64, max: u64| -> Res<()> {
+        if value > max {
+            return Err(refuse(
+                at,
+                format!("{value} is above the operator's maximum {max} {why}"),
+            ));
+        }
+        Ok(())
+    };
+    let max = policy.max_pod;
+    for (pod, limits) in [
+        ("prepare", &config.prepare_limits),
+        ("run", &config.run_limits),
+    ] {
+        for (key, value, bound) in [
+            ("memory_bytes", limits.memory_bytes, max.memory_bytes),
+            (
+                "processes",
+                u64::from(limits.processes),
+                u64::from(max.processes),
+            ),
+            (
+                "cpu_millis",
+                u64::from(limits.cpu_millis),
+                u64::from(max.cpu_millis),
+            ),
+            (
+                "workspace_bytes",
+                limits.workspace_bytes,
+                max.workspace_bytes,
+            ),
+            (
+                "workspace_inodes",
+                limits.workspace_inodes,
+                max.workspace_inodes,
+            ),
+            ("tmp_bytes", limits.tmp_bytes, max.tmp_bytes),
+            ("shm_bytes", limits.shm_bytes, max.shm_bytes),
+        ] {
+            above(&format!("limits.{pod}.{key}"), value, bound)?;
+        }
+    }
+    let command = policy.max_command;
+    let steps = config
+        .prepare
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (format!("prepare.step[{k}]"), s))
+        .chain(
+            config
+                .setup
+                .iter()
+                .enumerate()
+                .map(|(k, s)| (format!("setup.step[{k}]"), s)),
+        )
+        .chain(config.data.iter().flat_map(|d| {
+            d.steps
+                .iter()
+                .enumerate()
+                .map(|(k, s)| (format!("data.step[{k}]"), s))
+        }));
+    for (at, step) in steps {
+        above(
+            &format!("{at}.wall_ms"),
+            step.limits.wall_ms,
+            command.wall_ms,
+        )?;
+        above(
+            &format!("{at}.output_bytes"),
+            step.limits.output_bytes,
+            command.output_bytes,
+        )?;
+    }
+    for (n, service) in config.services.iter().enumerate() {
+        above(
+            &format!("service[{n}].health_ms"),
+            service.health_ms,
+            command.wall_ms,
+        )?;
+    }
+    for (n, suite) in config.tests.suites.iter().enumerate() {
+        above(
+            &format!("tests.suite[{n}].wall_ms"),
+            suite.limits.wall_ms,
+            command.wall_ms,
+        )?;
+        above(
+            &format!("tests.suite[{n}].output_bytes"),
+            suite.limits.output_bytes,
+            command.output_bytes,
+        )?;
+    }
+    above(
+        "tests.report_bytes",
+        config.tests.report_bytes,
+        command.output_bytes,
+    )
 }
 
 #[cfg(test)]

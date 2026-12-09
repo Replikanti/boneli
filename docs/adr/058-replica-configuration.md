@@ -602,6 +602,8 @@ platform and the pod user.
   first try, each try bounded by 10 s or `health_ms` if shorter, the last
   at or before `health_ms`; a try that times out is a failed try; with none passing it is
   `Unhealthy` with the count of tries and the end of the last output.
+  ADR-072 D2 ends the wait by `health_ms`: no try starts at or after it,
+  and each try is bounded by the time left.
   Setup steps run in order and the first failure stops them (`Setup`
   with the step). The data: `CREATE DATABASE "<seed>"` with the data
   shell's `psql`, the data steps with `{seed_url}`, `load` of
@@ -851,12 +853,14 @@ passed count, the same on both legs (62, 114 and 4,146), rounded down:
   means (measured: vitest's `--dangerouslyIgnoreUnhandledErrors` makes an
   unhandled rejection green). A configuration is trusted as far as its
   origin; constraining an agent's commands and arguments is a
-  requirement on #14 (D5).
+  requirement on #14 (D5). ADR-072 closes it: its loader rules (D2) and
+  its judge of what a configuration's commands do (D7).
 - **Negative:** a configuration that lists suites with a shorter suffix
   first must be reordered; one whose suites share a suffix must be split
   differently.
 - **Negative:** an image an operator exemption lets in cannot be used in
   a replica until #14 carries the exemption through the port (D9).
+  ADR-072 D1 carries it through the port and closes it.
 - **Negative:** an install that writes into a `discover` directory the
   repository already carries is not sealed there, and no configuration
   can seal it, so such a repository's runs are red, never green (D9).

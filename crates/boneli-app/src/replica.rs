@@ -20,9 +20,12 @@ use core::fmt;
 
 use boneli_domain::RunId;
 
-use crate::image::ImageOrigin;
+use crate::image::{ImageExemption, ImageOrigin};
 use crate::path::RelativePath;
-use crate::sandbox::{Broker, ExitStatus, Phase, Refusals, SandboxId, WorkspaceBytes};
+use crate::sandbox::{
+    Broker, ContainerName, ExitStatus, Limits, Phase, PodLimits, Refusals, SandboxId,
+    WorkspaceBytes,
+};
 
 /// A replica configuration as it entered the runner: its bytes, opaque to
 /// the core, and who wrote it. The origin is set where the configuration
@@ -53,6 +56,66 @@ impl PreparedId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// One image of a `prepare` that an operator exemption let in (ADR-032
+/// S5, ADR-072 D1): which container, the reference as the configuration
+/// pins it, and the exemption the image store reported. The caller writes
+/// it to its log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulledExemption {
+    /// The container the image is for.
+    pub container: ContainerName,
+    /// The repository name as the configuration writes it.
+    pub image: String,
+    /// The digest the configuration pins.
+    pub digest: String,
+    /// The exemption, as `ImageStore::pull` reported it.
+    pub exemption: ImageExemption,
+}
+
+/// What [`Replica::prepare`] gives: the exemptions of its pulls and how it
+/// ended (ADR-072, D1). The exemptions are there whatever the result: an
+/// image an exemption let in ran in the `Prepare` pod once it was pulled,
+/// also when a later step failed, so its record cannot hang on success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareReport {
+    /// Every pull that reported an exemption, in configuration order;
+    /// empty when nothing was pulled.
+    pub exemptions: Vec<PulledExemption>,
+    /// The prepared layer, or why there is none.
+    pub result: Result<PreparedId, ReplicaError>,
+}
+
+/// One image an operator lets a configuration an agent wrote name: the
+/// repository and the digest, compared byte for byte (ADR-072, D2).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CatalogueImage {
+    /// The repository name, as a configuration writes it.
+    pub image: String,
+    /// The digest, `sha256:` and 64 lowercase hexadecimal digits.
+    pub digest: String,
+}
+
+/// What the adapter admits from a configuration an agent wrote (ADR-072,
+/// D3): the one source both the loader's rules and what the agent is told
+/// come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPolicy {
+    /// The image platform the replica runs on, `linux/amd64` or
+    /// `linux/arm64`.
+    pub platform: String,
+    /// The prepare egress entries it may name, canonical `host:443`.
+    pub egress: Vec<String>,
+    /// The images it may name.
+    pub images: Vec<CatalogueImage>,
+    /// The most each field of `[limits.prepare]` and `[limits.run]` may
+    /// be.
+    pub max_pod: PodLimits,
+    /// The most a command's wall time (a step's, a suite's, a service's
+    /// whole health wait, which ends by its `health_ms`) and its output or
+    /// report bound may be.
+    pub max_command: Limits,
 }
 
 /// The adapter's handle to an open replica pod. Opaque; the adapter issues
@@ -357,12 +420,23 @@ pub trait Replica {
     /// fetches and checks against their pins, are placed into the pod
     /// before the first step; a configuration an agent wrote declares none
     /// (ADR-070).
+    ///
+    /// Every image is pulled with the configuration's origin, and every
+    /// pull that reports an operator exemption is in the report's
+    /// `exemptions`, also when a later step fails (ADR-032 S5, ADR-072
+    /// D1). A refusal before the first pull reports none.
     fn prepare(
         &self,
         config: &ReplicaConfig,
         workspace: &WorkspaceBytes,
         egress: Option<Broker>,
-    ) -> Result<PreparedId, ReplicaError>;
+    ) -> PrepareReport;
+
+    /// What the adapter admits from a configuration an agent wrote: the
+    /// images, egress entries and limits its `check` holds an `Agent`
+    /// configuration to (ADR-072, D3). A caller tells the agent exactly
+    /// this, so the two never disagree.
+    fn agent_policy(&self) -> AgentPolicy;
 
     /// The workspace paths the test runner loads besides the tests, from
     /// the configuration the layer was prepared from: the paths it
@@ -374,7 +448,10 @@ pub trait Replica {
 
     /// Opens an `Agent` or `Verify` pod from the prepared layer with
     /// `workspace` copied in: starts the services and waits for them,
-    /// runs the setup steps and builds the template database. A `Verify`
+    /// runs the setup steps and builds the template database. An adapter
+    /// that pulls its images again requires, per container, the exemption
+    /// `prepare` reported (none included); any other is `Failed` and no pod
+    /// is created (ADR-072, D1). A `Verify`
     /// pod takes no broker; one asked with a broker is `Config`, and so is
     /// a `Prepare` pod.
     fn open(

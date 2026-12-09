@@ -17,16 +17,17 @@ use std::sync::Mutex;
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Agent, BranchName, Broker, BrokerName, CaseFailure, CaseOutcome, CheckoutId, Clock,
-    Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
-    DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
-    FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PreparedId, PullRequest,
-    Pulled, Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog,
-    RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals,
-    SnapshotId, SnapshotSource, StoreError, SuiteRun, TestCase, TestReport, TreePath, TriageReport,
-    TriageRequest, Verifier, WorkspaceBytes, Written,
+    Agent, AgentPolicy, BranchName, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage,
+    CheckoutId, Clock, Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec,
+    DataError, DataSnapshot, DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult,
+    ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError,
+    ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase,
+    PodLimits, PrepareReport, PreparedId, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
+    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
+    SuiteRun, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
@@ -3517,6 +3518,24 @@ enum ReplicaBug {
     /// `check`, `egress` and `prepare` serve an agent's configuration as
     /// the operator's, so its artifacts pass (ADR-070, D2).
     AgentArtifacts,
+    /// A `prepare` that fails after its pulls reports no exemption, as if
+    /// only a prepared layer carried the record (ADR-072, D1).
+    DropsFailedExemptions,
+    /// An operator's `prepare` reports an exemption for its first image.
+    ExemptsOperator,
+    /// The loader holds an agent's configuration to a catalogue that lists
+    /// one image more than the one `agent_policy` reports (ADR-072, D3).
+    EnforcesAnotherCatalogue,
+    /// The loader holds an agent's egress to a list with one host more
+    /// than the one `agent_policy` reports.
+    EnforcesAnotherEgress,
+    /// The loader holds an agent's pod limits to no maximum.
+    SkipsPodMaxima,
+    /// The loader holds an agent's command limits to no maximum.
+    SkipsCommandMaxima,
+    /// The loader never reads an agent's exclusions, so an excluding
+    /// configuration passes as an agent's.
+    SkipsExclusions,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
     /// Every run of every pod gets the first run's data.
@@ -3611,19 +3630,43 @@ impl Replica for ReplicaMutant {
         config: &ReplicaConfig,
         workspace: &WorkspaceBytes,
         egress: Option<Broker>,
-    ) -> Result<PreparedId, ReplicaError> {
+    ) -> PrepareReport {
         let config = &self.judged(config);
         match self.bug {
-            ReplicaBug::PrepareUnchecked if self.inner.check(config).is_err() => {
-                Ok(PreparedId::new(String::from("prepared-unchecked")))
-            }
+            ReplicaBug::PrepareUnchecked if self.inner.check(config).is_err() => PrepareReport {
+                exemptions: Vec::new(),
+                result: Ok(PreparedId::new(String::from("prepared-unchecked"))),
+            },
             ReplicaBug::PodBeforeCheck => {
                 let mut extra = Mutex::lock(&self.extra_pods).expect("not poisoned");
                 *extra += 1;
                 drop(extra);
                 self.inner.prepare(config, workspace, egress)
             }
+            ReplicaBug::DropsFailedExemptions => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                if report.result.is_err() {
+                    report.exemptions.clear();
+                }
+                report
+            }
+            ReplicaBug::ExemptsOperator if config.origin == ImageOrigin::Operator => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                report.exemptions.push(replica_exemption());
+                report
+            }
             _ => self.inner.prepare(config, workspace, egress),
+        }
+    }
+
+    fn agent_policy(&self) -> AgentPolicy {
+        match self.bug {
+            ReplicaBug::EnforcesAnotherCatalogue
+            | ReplicaBug::EnforcesAnotherEgress
+            | ReplicaBug::SkipsPodMaxima
+            | ReplicaBug::SkipsCommandMaxima
+            | ReplicaBug::SkipsExclusions => replica_policy(),
+            _ => self.inner.agent_policy(),
         }
     }
 
@@ -3944,6 +3987,98 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         no_report: Vec::new(),
         runner_paths: replica_runner_paths(),
         artifacts: false,
+        exclusions: false,
+        images: Vec::new(),
+        pod: replica_policy().max_pod,
+        command: replica_policy().max_command,
+        exemptions: Vec::new(),
+        prepare_fails: false,
+    }
+}
+
+/// The image the agent fixtures name, which the store admits through an
+/// exemption.
+fn replica_node() -> CatalogueImage {
+    CatalogueImage {
+        image: String::from("library/node"),
+        digest: format!("sha256:{}", "1".repeat(64)),
+    }
+}
+
+/// An image outside the fixtures' catalogue: the same repository at
+/// another digest.
+fn replica_outside() -> CatalogueImage {
+    CatalogueImage {
+        image: String::from("library/node"),
+        digest: format!("sha256:{}", "3".repeat(64)),
+    }
+}
+
+/// An egress host outside the fixtures' policy.
+fn replica_outside_host() -> String {
+    String::from("example.org:443")
+}
+
+/// [`replica_agent_script`] of [`replica_node`] changed by `change`: one
+/// part of it outside the fixtures' policy.
+fn replica_outside_script(change: fn(&mut ReplicaScript)) -> ReplicaScript {
+    let mut s = replica_agent_script(replica_node(), false);
+    change(&mut s);
+    s
+}
+
+/// What the store reports for [`replica_node`] pulled as an agent's.
+fn replica_exemption() -> PulledExemption {
+    let node = replica_node();
+    PulledExemption {
+        container: ContainerName::parse("app").expect("a valid name"),
+        image: node.image,
+        digest: node.digest,
+        exemption: ImageExemption {
+            registry: String::from("docker.io"),
+            scope: String::from("library/"),
+        },
+    }
+}
+
+/// The fixtures' policy: [`replica_node`] and the two egress hosts.
+fn replica_policy() -> AgentPolicy {
+    AgentPolicy {
+        platform: String::from("linux/amd64"),
+        egress: vec![
+            String::from("registry.npmjs.org:443"),
+            String::from("binaries.prisma.sh:443"),
+        ],
+        images: vec![replica_node()],
+        max_pod: PodLimits {
+            memory_bytes: 1 << 30,
+            processes: 64,
+            cpu_millis: 1000,
+            workspace_bytes: 1 << 26,
+            workspace_inodes: 10_000,
+            tmp_bytes: 1 << 26,
+            shm_bytes: 1 << 26,
+        },
+        max_command: Limits {
+            wall_ms: 60_000,
+            output_bytes: 65_536,
+        },
+    }
+}
+
+/// [`replica_script`] as an agent's configuration naming `image`, with
+/// the exemption of [`replica_node`] when it is that image.
+fn replica_agent_script(image: CatalogueImage, prepare_fails: bool) -> ReplicaScript {
+    let exemptions = if image == replica_node() {
+        vec![replica_exemption()]
+    } else {
+        Vec::new()
+    };
+    ReplicaScript {
+        images: vec![image],
+        exemptions,
+        prepare_fails,
+        ..replica_script(3)
     }
 }
 
@@ -4020,6 +4155,13 @@ fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     }
 }
 
+fn replica_agent_config(bytes: &[u8]) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: bytes.to_vec(),
+        origin: ImageOrigin::Agent,
+    }
+}
+
 fn replica_broker(name: &str) -> Broker {
     Broker {
         name: BrokerName::parse(name).expect("a valid name"),
@@ -4028,6 +4170,29 @@ fn replica_broker(name: &str) -> Broker {
 }
 
 fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
+    let mut policy = replica_policy();
+    match bug {
+        ReplicaBug::EnforcesAnotherCatalogue => policy.images.push(replica_outside()),
+        ReplicaBug::EnforcesAnotherEgress => policy.egress.push(replica_outside_host()),
+        ReplicaBug::SkipsPodMaxima => {
+            policy.max_pod = PodLimits {
+                memory_bytes: u64::MAX,
+                processes: u32::MAX,
+                cpu_millis: u32::MAX,
+                workspace_bytes: u64::MAX,
+                workspace_inodes: u64::MAX,
+                tmp_bytes: u64::MAX,
+                shm_bytes: u64::MAX,
+            };
+        }
+        ReplicaBug::SkipsCommandMaxima => {
+            policy.max_command = Limits {
+                wall_ms: u64::MAX,
+                output_bytes: u64::MAX,
+            };
+        }
+        _ => {}
+    }
     contract::replica::Replicas {
         adapter: ReplicaMutant {
             bug,
@@ -4059,7 +4224,40 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                         ..replica_script(3)
                     },
                 ),
-            ]),
+                (
+                    b"replica-agent".to_vec(),
+                    replica_agent_script(replica_node(), false),
+                ),
+                (
+                    b"replica-agent-failing".to_vec(),
+                    replica_agent_script(replica_node(), true),
+                ),
+                (
+                    b"replica-outside".to_vec(),
+                    replica_agent_script(replica_outside(), false),
+                ),
+                (
+                    b"replica-outside-egress".to_vec(),
+                    replica_outside_script(|s| s.egress.push(replica_outside_host())),
+                ),
+                (
+                    b"replica-over-pod".to_vec(),
+                    replica_outside_script(|s| s.pod.memory_bytes += 1),
+                ),
+                (
+                    b"replica-over-command".to_vec(),
+                    replica_outside_script(|s| s.command.output_bytes += 1),
+                ),
+                (
+                    b"replica-exclusion".to_vec(),
+                    ReplicaScript {
+                        // The mutant's loader does not see the key.
+                        exclusions: !matches!(bug, ReplicaBug::SkipsExclusions),
+                        ..replica_agent_script(replica_node(), false)
+                    },
+                ),
+            ])
+            .with_policy(policy),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
         },
@@ -4071,6 +4269,15 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             String::from("binaries.prisma.sh:443"),
         ],
         with_artifact: replica_config(b"replica-artifact"),
+        agent: replica_agent_config(b"replica-agent"),
+        agent_exemptions: vec![replica_exemption()],
+        agent_failing: replica_agent_config(b"replica-agent-failing"),
+        outside_catalogue: replica_config(b"replica-outside"),
+        outside_image: replica_outside(),
+        outside_egress: replica_config(b"replica-outside-egress"),
+        over_pod: replica_config(b"replica-over-pod"),
+        over_command: replica_config(b"replica-over-command"),
+        with_exclusion: replica_config(b"replica-exclusion"),
         silent: replica_config(b"replica-silent"),
         silent_single: Selection::Single {
             file: path("src/s.test.ts"),
@@ -4476,6 +4683,11 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_policy_check = |sub, bug| {
+        sub_mutant("Replica", "agent-policy-bounds-check", sub, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -4581,6 +4793,16 @@ pub fn mutants() -> Vec<Mutant> {
             "agent-config-declares-no-artifact",
             ReplicaBug::AgentArtifacts,
         ),
+        replica(
+            "prepare-reports-exemptions",
+            ReplicaBug::DropsFailedExemptions,
+        ),
+        replica("operator-prepare-reports-none", ReplicaBug::ExemptsOperator),
+        replica_policy_check("catalogue", ReplicaBug::EnforcesAnotherCatalogue),
+        replica_policy_check("egress", ReplicaBug::EnforcesAnotherEgress),
+        replica_policy_check("pod-limits", ReplicaBug::SkipsPodMaxima),
+        replica_policy_check("command-limits", ReplicaBug::SkipsCommandMaxima),
+        replica_policy_check("exclusions", ReplicaBug::SkipsExclusions),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),

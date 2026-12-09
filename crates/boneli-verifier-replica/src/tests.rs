@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
-    BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo, ExitStatus, FailureKind,
-    Git, GitError, Phase, PreparedId, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SuiteRun, TestCase, TestReport, TreePath,
-    Verifier, WorkspaceBytes,
+    AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo, ExitStatus,
+    FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId,
+    Selection, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::reproduction_gate;
 use boneli_domain::{
@@ -268,8 +268,34 @@ impl Replica for TreeReplica {
         _config: &ReplicaConfig,
         _workspace: &WorkspaceBytes,
         _egress: Option<Broker>,
-    ) -> Result<PreparedId, ReplicaError> {
-        Err(unused("prepare"))
+    ) -> PrepareReport {
+        PrepareReport {
+            exemptions: Vec::new(),
+            result: Err(unused("prepare")),
+        }
+    }
+
+    /// Unused by the verifier: a policy that admits no configuration an
+    /// agent wrote (no image, no egress, every maximum 0).
+    fn agent_policy(&self) -> AgentPolicy {
+        AgentPolicy {
+            platform: String::from("linux/amd64"),
+            egress: Vec::new(),
+            images: Vec::new(),
+            max_pod: PodLimits {
+                memory_bytes: 0,
+                processes: 0,
+                cpu_millis: 0,
+                workspace_bytes: 0,
+                workspace_inodes: 0,
+                tmp_bytes: 0,
+                shm_bytes: 0,
+            },
+            max_command: Limits {
+                wall_ms: 0,
+                output_bytes: 0,
+            },
+        }
     }
 
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {

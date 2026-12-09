@@ -2000,6 +2000,29 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `outcome::file_status_against` applies ADR-065 D1's comparison with
   the base run of the same file for the fix gate. `verify_fix` fails
   closed until part 3. Nothing wires the crate yet (#32).
+- The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
+  D3): configurations an agent wrote in the `Replica` port and the
+  loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`
+  with every pull an operator exemption let in, also when a later step
+  fails (ADR-032 S5), and `ReplicaPods` reports such a pull instead of
+  refusing it; an operator's reference the store exempts anyway fails
+  the `prepare` closed. `open` requires, per container, the exemption
+  `prepare` saw. `LoadPolicy::new(egress, images, max_pod, max_command)`:
+  an agent's configuration names only catalogue images (image and digest
+  byte for byte), no `exclude_*` key, and no pod limit, command wall time
+  or output bound above the operator's maxima; the default policy refuses
+  every agent configuration. `Replica::agent_policy` returns what the
+  loader admits. New contract clauses `prepare-reports-exemptions`,
+  `operator-prepare-reports-none` and `agent-policy-bounds-check`, each
+  failed by a mutant (`agent-policy-bounds-check` by five, one per
+  rule of the policy): 120 clauses and 163 mutant cases over all ports.
+  `MemoryReplica` gains `with_policy` and holds an agent's script to the
+  whole policy; its scripts gain `exclusions`, `images`, `pod`,
+  `command`, `exemptions` and `prepare_fails`. A service's health wait now ends by
+  its `health_ms` (no try starts at or after it, each try bounded by the
+  time left), amending ADR-058 D9, which points to it. ADR-058's two
+  negatives on exempted images and on agents' commands, and ADR-032's
+  run-log known limit, point to ADR-072.
 
 ### Changed
 
