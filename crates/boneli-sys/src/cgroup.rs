@@ -444,7 +444,9 @@ impl IoLevel for OwnedFd {
     fn holds(&self, ino: u64) -> Result<bool> {
         use std::os::unix::fs::DirEntryExt;
         // Through the descriptor's link: an O_PATH one cannot be listed.
-        let list = std::fs::read_dir(format!("/proc/self/fd/{}", self.as_raw_fd()));
+        // thread-self, not self: a thread may have a table of its own
+        // (`unshare(CLONE_FILES)`), and `/proc/self` names the leader's.
+        let list = std::fs::read_dir(format!("/proc/thread-self/fd/{}", self.as_raw_fd()));
         let failed = |e: std::io::Error| Error::Sys {
             call: "list the directory above a mount",
             errno: e.raw_os_error().unwrap_or(libc::EIO),
@@ -2552,5 +2554,70 @@ mod tests {
             cgroup2_nsdelegate(b"30 1 0:26 / /sys/fs/cgroup rw,nsdelegate - cgroup2 cgroup2 rw\n")
                 .is_err()
         );
+    }
+
+    /// `holds` lists the directory in the calling thread's descriptor
+    /// table (#257). The descriptor sits at a number the leader's table
+    /// does not have, so a listing through `/proc/self` finds nothing to
+    /// list there and fails.
+    #[test]
+    fn holds_reads_its_own_table() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("bsc-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("create the scratch directory");
+        let ino = std::fs::metadata(dir.join("sub")).expect("stat sub").ino();
+        let path =
+            std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).expect("no NUL in the path");
+        let (number, found, missing, leader) = crate::test_guard::on_private_table(|| {
+            // O_PATH as `up` opens it: such a descriptor cannot be listed
+            // through itself.
+            // SAFETY: the path is NUL-terminated.
+            let low = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(low >= 0, "open: {}", std::io::Error::last_os_error());
+            // The highest number the soft limit allows, at most 1023: the
+            // leader's table fills from the bottom, so it is the one least
+            // likely to be open there too, and it does not grow this
+            // table's copy past 1,024 entries on a host with a high limit.
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit writes one rlimit into the struct given.
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+            assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
+            let target = RawFd::try_from(limit.rlim_cur.min(1024)).unwrap_or(1024) - 1;
+            assert!(
+                target > low,
+                "no free descriptor number above {low} below the soft limit {}",
+                limit.rlim_cur
+            );
+            // SAFETY: fcntl duplicates a descriptor of this thread's table
+            // to the lowest free number from target up.
+            let high = unsafe { libc::fcntl(low, libc::F_DUPFD_CLOEXEC, target) };
+            assert!(
+                high == target,
+                "F_DUPFD_CLOEXEC to {target} under the soft limit {} gave {high}: {}",
+                limit.rlim_cur,
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: low is this thread's own descriptor, closed once.
+            unsafe { libc::close(low) };
+            // SAFETY: fcntl returned a new descriptor that nothing else owns.
+            let fd = unsafe { OwnedFd::from_raw_fd(high) };
+            let leader = std::fs::read_link(format!("/proc/self/fd/{high}")).is_err();
+            (high, fd.holds(ino), fd.holds(ino + 1_000_000), leader)
+        });
+        std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
+        // Without this the test could pass on a leader table that happens
+        // to hold the same directory at the same number.
+        assert!(leader, "the leader's table holds descriptor {number}");
+        assert!(matches!(found, Ok(true)), "{found:?}");
+        assert!(matches!(missing, Ok(false)), "{missing:?}");
     }
 }
