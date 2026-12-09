@@ -6,8 +6,8 @@ use std::process::Command;
 use boneli_domain::patch_corpus::cases;
 use boneli_domain::scenarios::{all, builds};
 use boneli_replay_check::{
-    Probe, RENDERED_APP_FMT_IMPLS, RENDERED_FMT_IMPLS, app, first_difference, mutants, parse_probe,
-    render,
+    Probe, RENDERED_APP_FMT_IMPLS, RENDERED_FMT_IMPLS, app, build_app, first_difference, mutants,
+    parse_probe, render,
 };
 
 /// Runs the harness binary and returns its probe and the rest of its output.
@@ -81,6 +81,19 @@ fn two_processes_produce_identical_debug_output() {
     assert_eq!(
         app_headers, app_names,
         "the harness skipped or reordered app scenarios"
+    );
+    let build_app_headers: Vec<&str> = out_a
+        .lines()
+        .filter_map(|line| line.strip_prefix("build-app-scenario "))
+        .collect();
+    let build_app_scenarios = build_app::scenarios();
+    let build_app_names: Vec<&str> = build_app_scenarios
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(
+        build_app_headers, build_app_names,
+        "the harness skipped or reordered build app scenarios"
     );
     // Every contract mutant's violation is rendered and compared too
     // (ADR-004, D10).

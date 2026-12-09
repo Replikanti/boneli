@@ -607,6 +607,143 @@ These 12 clauses take the counts to 141 clauses and 184 mutant cases over
 all ports (129 and 172 on main before this part, D4 and D5 and #261's
 clause included).
 
+### D9. The use cases: `BuildEnvironment` and `OnboardRepo`
+
+`boneli_app::BuildEnvironment` runs one build over the ports of D8 and
+`Replica`, `Git`, `Evidence`, `Clock` and `Ids`, as `DebugTicket` runs a
+ticket (ADR-004, D5). `OnboardRepo` is the entry a composition root
+calls: a repository, a commit, the operator's configuration or none, the
+budget and the runners' templates in; the build's id, its outcome, the
+configuration it ends with and the per-suite counts out. With an
+operator configuration it builds that one (`Source::Operator`), without
+one it asks the agent.
+
+**Before anything runs** the request is checked, and a refusal is
+`BuildEnvironmentError::Request` with nothing stored: every runner has a
+name that is not blank and given once; each runner's P1 template holds
+the four P1 case names and its P2 template the unhandled one, and each
+passes the plant checks of D4 (at most 65,536 bytes, no NUL), so a
+template that could not be planted or never shows a case fails the
+request, not every attempt; an `Agent` build names at least one runner;
+an operator configuration has the operator's origin. Then the order is
+`DebugTicket`'s: the operator's configuration into `Evidence`, an id
+from `Ids`, `Build::new`, `Requested` through `Build::handle`, and only
+then `create` and the first `append`. Each command runs as one step
+measured between two clock readings, a reading below the build's last
+one ending the build as `JobFailed`, and its event is appended only
+after `Build::handle` accepted it. A store error returns at once; a
+build that still waits when no command is left is `Stalled`.
+
+**The origin** of a configuration is set here and nowhere else (D8,
+ADR-032 S5): every configuration of an `Agent` build is wrapped as
+`ImageOrigin::Agent`, every one of an `Operator` build as `Operator`.
+`Propose` stores the agent's bytes as evidence and hands the build only
+the reference.
+
+**`Try`**, in order: `check` and `egress` (a refusal is step `Check`);
+the commit's checkout and snapshot, fetched once per build; an egress
+session when the configuration declares hosts; `prepare`; the session's
+`close` and its log into `Evidence`; then run 1. The exemptions of the
+prepare's report go into the event also when the prepare failed (D1).
+A failure of the egress port or of storing its log is `JobFailed`, after
+the layer the prepare made, if any, is released: an egress log that is
+lost leaves the exemption record and R2's refused hosts without their
+evidence, so the build does not go on without them.
+
+**A run** (`Try`'s run 1, each `Confirm`) opens a `Verify` pod from the
+layer with the commit's snapshot and no broker, then integrity A, the
+baseline on the run `<build>-a<attempt>-r<run>`, integrity B, and the
+close. The integrity steps read the workspace through `export`, diff it
+against the commit with `Git::diff`, apply that to the commit and take
+`Git::patch_between`: integrity A refuses any change and lists the
+paths, integrity B any change of a path the commit has (additions pass).
+A git error on these calls, or a path that is not UTF-8, is an integrity
+refusal: the workspace is the configuration's work, so what git cannot
+read of it is the configuration's failure, not the runner's. A baseline
+that is not green goes back with each suite's exit status and counts
+and its first ten failed or errored cases, so the agent sees which tests
+broke. A failed `close` voids the run: a green one is refused at
+`Baseline` ("the green run is discarded"), since a pod that does not
+close may still be running what the report claims is over (#17's
+verifier keeps the same rule). The layer is released after a refused
+run and after the operator's third; a failed release voids that run in
+the same way.
+
+**`Plant`** loads the configuration's suites and resolves each plan: a
+suite the configuration has, a runner the request has templates for, a
+`plant_dir` that is `""` or a workspace path, and the file
+`<plant_dir>/boneli-plant<the suite's first suffix>`. A plan that does
+not resolve gets all nine of its runs as refused, which J3 to J6 then
+name. Pod P1 gets every resolved plan's P1 file, pod P2 its P2 file;
+each pod runs, plan after plan, its six or three selections (D7) on one
+run id, `<build>-a<attempt>-p1` and `-p2`: a pod is one data copy and
+its runs share it, and a shipped replica allows two live copies
+(ADR-058), so one copy per pod keeps a pod within that bound however
+many runs it holds.
+
+Before every P1 run a fresh empty token is planted beside the plan's
+plant file, `plant_token(n, id)` with `n` counted over the whole pod,
+not per suite, and `id` the hexadecimal of a fresh `Ids` value. The
+count is the pod's because two plans can share a directory: with a
+count per suite the second plan's first token would sort before the
+first plan's last one, and the flaky case, which takes the token that
+sorts last, would take a token whose mark already exists and pass. A
+token is planted before the runs that select another case too, so the
+newest token is always the current run's.
+
+**The mark check** (review run 3 of part 3): after a P1 run whose report
+gives the flaky case failed, the workspace is read back through
+`export` and must hold `<token>.seen` of that run's token, added since
+the commit. If it does not, the run is recorded as refused, naming the
+missing mark. Without the check a command that runs every execution on a
+fresh copy of the workspace and reruns on failure (`cp -r . /tmp/w && cd
+/tmp/w && cmd || ...`) reports the flaky case failed in both executions,
+since neither copy sees the other's mark, and so passes J3 and J5 while
+the same rerun hides a racy repository test. The check is needed only
+where the case reads failed: a report that gives it passed, or not at
+all, breaks J3 or J5 already. A run whose mark is missing for another
+reason (the case did not run in the pod's workspace, or the repository
+ignores the mark, which `Git::diff`'s real adapter does not see because
+it stages with the ignore rules, ADR-010) is refused the same way: fail
+closed.
+
+A pod that cannot be opened or planted gets its runs as refused; a
+failed `close` voids that pod's runs, and a failed release of the layer
+at the end voids every run of the step, each kept as refused with what
+it gave. The layer is released after the plants whatever they found.
+
+**`Adopt`** calls `Replica::adopt` with the minimums and egress the
+build computed (D5) on the `Agent` configuration and stores the result.
+Its failure is `JobFailed`. `BuildReport::config` is the adopted
+configuration of an `Agent` build that ended `Ready`, the operator's own
+of an `Operator` build, and nothing otherwise.
+
+**Whatever ends the loop**, a layer still prepared is released, and a
+failure there is listed in `BuildReport::cleanup`: the build's outcome
+is already decided and logged, so the leak is reported, not folded into
+it.
+
+Errors are kept apart as in `DebugTicket`: what the configuration does
+(a refused check, prepare, open, integrity step, baseline, plant run,
+missing mark) is a refusal that goes back to the agent; what the runner
+or its ports do (the agent job, fetching the commit, the egress port,
+`Evidence` within a step, `adopt`, the clock) is `JobFailed`, which ends the build without
+another attempt; the build store and the operator's configuration's
+`Evidence::put` are `BuildEnvironmentError`s, with no build or with a
+log that keeps every accepted event.
+
+`boneli-memory`'s `MemoryReplica` gains what the tests need to break
+each rule through the use case: a runner that reruns the whole command
+when planted cases fail, one that runs each execution on a copy of the
+pod's tree, one that writes snapshots, a separate runner for single and
+file selections, and writes a baseline makes. `boneli-replay-check`'s
+build corpus (`build_app`) plays the agent's and the operator's builds
+with every fault kind at every port call they make and renders it in
+the two-process replay: 861 scenarios, 10.7 MB of the replay's output
+(41.5 MB before), 1.7 s to play in a release build on the dev host. No
+fault ends a build `Ready` but a `NoReport` on a P2 run, which gives
+none anyway.
+
 ## Consequences
 
 - An agent's configuration can name an exempted image; the exemption is
@@ -666,6 +803,16 @@ clause included).
   plant file (a vitest project whose glob leaves `boneli-plant*` out, a
   snapshot path resolver that names it) is a configuration that
   recognizes the plants by name, the limit above.
+- **Negative:** a plant directory whose ignore rules cover the token's
+  mark (`*.seen`, `boneli-plant-run-*`) makes every P1 run there refused
+  for its missing mark, since the real `Git::diff` does not see ignored
+  files (D9). The refusal names the mark, so the agent can choose
+  another `plant_dir`; it is never a false green.
+- **Negative:** a pod that does not close or a layer that is not
+  released voids the runs it held (D9), so a runner whose pods fail to
+  close cannot end a build `Ready` however sound the configuration is.
+  A layer the loop could not release is reported in
+  `BuildReport::cleanup`, not retried.
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller

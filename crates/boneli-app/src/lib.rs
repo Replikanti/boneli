@@ -30,6 +30,7 @@
 extern crate alloc;
 
 pub mod agent;
+pub mod build_environment;
 pub mod build_store;
 pub mod clock;
 pub mod contract;
@@ -43,6 +44,7 @@ pub mod git;
 pub mod ids;
 pub mod image;
 pub mod job;
+pub mod onboard_repo;
 pub mod path;
 pub mod replica;
 pub mod sandbox;
@@ -52,6 +54,9 @@ pub mod verifier;
 pub use agent::{
     Agent, FixRequest, PreviousTriage, ReproductionRequest, RootCauseReport, RootCauseRequest,
     TriageReport, TriageRequest, Written,
+};
+pub use build_environment::{
+    BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants, Source,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use clock::Clock;
@@ -70,6 +75,7 @@ pub use git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl};
 pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
+pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
     Adoption, AgentPolicy, CaseFailure, CaseOutcome, CatalogueImage, FailureKind,

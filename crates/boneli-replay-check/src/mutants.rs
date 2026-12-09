@@ -4328,7 +4328,9 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         prepare_fails: false,
         setup_writes: Vec::new(),
         setup_links: Vec::new(),
+        baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
+        single_pipeline: None,
     }
 }
 
