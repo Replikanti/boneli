@@ -2690,16 +2690,16 @@
    "title": "Replica prebuilt artifacts: runner-fetched files pinned by SHA-256 for prepare steps",
    "epic": null,
    "order": 105,
-   "state": "pr-review",
-   "owner": "c7a9e1ca",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 258,
    "note": "PR #258 open",
-   "updated_at": "2026-12-08T23:49:48+00:00",
+   "updated_at": "2026-12-09T03:27:48+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:31:35+00:00",
-   "issue": 243,
-   "from": "ready",
-   "to": "claimed",
-   "by": "c7a9e1ca",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T16:32:41+00:00",
    "issue": 250,
@@ -3257,6 +3249,14 @@
    "to": "done",
    "by": "27123cff",
    "note": null
+  },
+  {
+   "at": "2026-12-09T03:27:48+00:00",
+   "issue": 243,
+   "from": "pr-review",
+   "to": "done",
+   "by": "c7a9e1ca",
+   "note": null
   }
  ],
  "open": [
@@ -3278,13 +3278,12 @@
   221,
   232,
   233,
-  243,
   248,
   251,
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T01:37:46+00:00",
+ "updated_at": "2026-12-09T03:27:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
