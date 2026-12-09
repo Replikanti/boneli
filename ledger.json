@@ -2642,7 +2642,7 @@
    "title": "boneli-sandbox-linux: total disk budget over all sealed layers",
    "epic": null,
    "order": 103,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "01df9cee",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2651,7 +2651,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-09T09:48:39+00:00",
+   "updated_at": "2026-12-09T11:22:45+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T17:14:14+00:00",
-   "issue": 249,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "317e893e",
-   "note": null
-  },
   {
    "at": "2026-12-08T17:19:38+00:00",
    "issue": 243,
@@ -3257,6 +3249,14 @@
    "to": "implementing",
    "by": "dcfe580b",
    "note": "PR 1/7 merged (#263); PR 2 in progress"
+  },
+  {
+   "at": "2026-12-09T11:22:45+00:00",
+   "issue": 232,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "01df9cee",
+   "note": null
   }
  ],
  "open": [
@@ -3282,7 +3282,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-09T11:04:11+00:00",
+ "updated_at": "2026-12-09T11:22:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
