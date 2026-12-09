@@ -2812,16 +2812,16 @@
    "title": "boneli-sys: IoLevel::holds reads /proc/self/fd, wrong table on a thread with its own descriptor table",
    "epic": null,
    "order": 110,
-   "state": "pr-review",
-   "owner": "27123cff",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 260,
    "note": "PR #260 open",
-   "updated_at": "2026-12-09T00:32:09+00:00",
+   "updated_at": "2026-12-09T01:37:42+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:31:24+00:00",
-   "issue": 243,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:31:35+00:00",
    "issue": 243,
@@ -3257,6 +3249,14 @@
    "to": "plan-review",
    "by": "ce449bf7",
    "note": "M2 gate failed twice; own-time basis does not hold at 24 loops; operator decision on direction"
+  },
+  {
+   "at": "2026-12-09T01:37:42+00:00",
+   "issue": 257,
+   "from": "pr-review",
+   "to": "done",
+   "by": "27123cff",
+   "note": null
   }
  ],
  "open": [
@@ -3281,11 +3281,10 @@
   243,
   248,
   251,
-  257,
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T01:29:40+00:00",
+ "updated_at": "2026-12-09T01:37:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
