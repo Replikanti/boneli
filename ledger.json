@@ -2812,7 +2812,7 @@
    "title": "boneli-sys: IoLevel::holds reads /proc/self/fd, wrong table on a thread with its own descriptor table",
    "epic": null,
    "order": 110,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "27123cff",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2821,7 +2821,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T23:33:43+00:00",
+   "updated_at": "2026-12-09T00:02:27+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -2831,14 +2831,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T12:06:19+00:00",
-   "issue": 196,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "edd48312",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:06:41+00:00",
    "issue": 216,
@@ -3230,6 +3222,14 @@
    "to": "done",
    "by": "edd48312",
    "note": null
+  },
+  {
+   "at": "2026-12-09T00:02:27+00:00",
+   "issue": 257,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "27123cff",
+   "note": null
   }
  ],
  "open": [
@@ -3258,7 +3258,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-08T23:50:12+00:00",
+ "updated_at": "2026-12-09T00:02:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
