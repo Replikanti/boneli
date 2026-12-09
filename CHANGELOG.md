@@ -1963,6 +1963,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The replica driver (#259): the run of a suite without its
+  exclusions (Cal.diy's unit suite), printed and not judged, now also
+  prints vitest's unhandled-error block (at most 40 lines, under the line
+  `--- unhandled errors`) when vitest caught one. Before, only the line
+  naming the file reached the log, so the first unhandled error from
+  `packages/ui/components/editor/` left no cause. Five host-less tests
+  pin the filter. `replicas/cal-diy.toml` records, in a comment, why that
+  error is not excluded (2 of 143 full unit runs, both on arm64, two
+  different files named) and when #259 is re-opened; no key changes.
 - The run log names every agent job's transcript (#196, ADR-069,
   proposed; amends ADR-002, ADR-004, ADR-012, ADR-023 and ADR-053). New
   domain value `Transcript` (`Stored(EvidenceRef)`, `NotProduced`,

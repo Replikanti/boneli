@@ -369,6 +369,22 @@ fn excluded_alone(
     )
 }
 
+/// The script [`without_exclusions`] runs the suite under in the pod:
+/// the exit status of `"$@"`, its failed tests and vitest's summary,
+/// then, when vitest caught an unhandled error, at most 40 lines of its
+/// block from the first `Unhandled Errors` header on under the line
+/// `--- unhandled errors`. The run is not judged, so this block is the
+/// only place its error text and stack reach the log (#259: a first hit
+/// named a file and left no cause). The header is matched as plain text,
+/// which holds because the caller sets `NO_COLOR`; with colors the
+/// escapes around it would hide it and the block would not print.
+pub(super) const WITHOUT_EXCLUSIONS: &str = "\"$@\" >/tmp/whole.out 2>&1; s=$?; \
+     grep -E '^ FAIL |Test Files|Tests  |Errors  |Unhandled|originated in|to be greater|Cannot find' \
+     /tmp/whole.out | head -n 60; \
+     if grep -q 'Unhandled Errors' /tmp/whole.out; then echo '--- unhandled errors'; \
+     sed -n '/Unhandled Errors/,$p' /tmp/whole.out | head -n 40; fi; \
+     rm -f /tmp/whole.out; exit $s";
+
 /// A suite with exclusions on this platform: the suite, its literal
 /// variables and its exclusion arguments.
 type Excluding<'a> = (&'a Suite, Vec<(String, String)>, Vec<String>);
@@ -388,15 +404,7 @@ fn without_exclusions(
     environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
     let mut args = plain_baseline(suite);
     args.push("--reporter=dot".to_owned());
-    let out = sh_in_pod(
-        pods,
-        pod,
-        &environment,
-        "\"$@\" >/tmp/whole.out 2>&1; s=$?; \
-         grep -E '^ FAIL |Test Files|Tests  |Errors  |Unhandled|originated in|to be greater|Cannot find' \
-         /tmp/whole.out | head -n 60; rm -f /tmp/whole.out; exit $s",
-        &args,
-    );
+    let out = sh_in_pod(pods, pod, &environment, WITHOUT_EXCLUSIONS, &args);
     format!(
         "{:?}\n{}",
         out.status,

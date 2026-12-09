@@ -459,6 +459,164 @@ fn fixture_config_loads() {
     fixture_workspace();
 }
 
+/// The line `driver::WITHOUT_EXCLUSIONS` prints before vitest's
+/// unhandled errors (#259).
+const UNHANDLED_MARK: &str = "--- unhandled errors";
+
+/// The summary of a full unit run with every case passed, as
+/// `replica-acceptance` printed it on arm64 (#259, hit A).
+const SUMMARY: &str = " Test Files  413 passed | 5 skipped (418)
+      Tests  4146 passed | 47 skipped | 3 todo (4196)
+";
+
+/// vitest's block of one unhandled error as the arm64 baseline of #259's
+/// hit B printed it, without its colors (the run sets `NO_COLOR`).
+const UNHANDLED_BLOCK: &str = "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯
+
+Vitest caught 1 unhandled error during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.
+
+⎯⎯⎯⎯⎯ Uncaught Exception ⎯⎯⎯⎯⎯
+TypeError: Cannot read properties of null (reading '_location')
+ ❯ Window.get location [as location] node_modules/jsdom/lib/jsdom/browser/Window.js:392:79
+ ❯ runAnimationFrameCallbacks node_modules/jsdom/lib/jsdom/browser/Window.js:638:47
+ ❯ Timeout.<anonymous> node_modules/jsdom/lib/jsdom/browser/Window.js:614:11
+ ❯ listOnTimeout node:internal/timers:585:17
+ ❯ processTimers node:internal/timers:521:7
+
+This error originated in \"packages/ui/components/editor/plugins/AddVariablesDropdown.test.tsx\" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+
+";
+
+/// Runs `driver::WITHOUT_EXCLUSIONS` under the host's `/bin/sh -c`, its
+/// output file in `scratch` instead of the pod's `/tmp`, over a command
+/// that prints `output` and exits with `code`: what the script printed,
+/// its exit code and whether its output file is gone. It pins the
+/// filter, not vitest.
+fn without_exclusions_on(scratch: &Scratch, output: &str, code: i32) -> (String, i32, bool) {
+    const POD_FILE: &str = "/tmp/whole.out";
+    assert!(
+        driver::WITHOUT_EXCLUSIONS.contains(POD_FILE),
+        "the script no longer names {POD_FILE}"
+    );
+    let whole = scratch.path("whole.out");
+    let whole = whole.to_str().expect("a UTF-8 scratch path");
+    assert!(!whole.contains('\''), "a scratch path without a quote");
+    let sample = scratch.path("sample.out");
+    fs::write(&sample, output).expect("write the sample");
+    let script = driver::WITHOUT_EXCLUSIONS.replace(POD_FILE, &format!("'{whole}'"));
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &script,
+            "sh",
+            "/bin/sh",
+            "-c",
+            "cat \"$0\"; exit \"$1\"",
+        ])
+        .arg(&sample)
+        .arg(code.to_string())
+        .output()
+        .expect("run /bin/sh");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        String::from_utf8(out.stdout).expect("UTF-8 output"),
+        out.status.code().expect("an exit code"),
+        !Path::new(whole).exists(),
+    )
+}
+
+/// What the script printed after [`UNHANDLED_MARK`], if it printed it.
+fn unhandled_part(printed: &str) -> Option<&str> {
+    printed
+        .split_once(&format!("{UNHANDLED_MARK}\n"))
+        .map(|(_, after)| after)
+}
+
+/// A run with no unhandled error prints what it printed before #259:
+/// the summary lines, and no unhandled block.
+#[test]
+fn without_exclusions_prints_no_block_when_clean() {
+    let scratch = Scratch::new("wx-clean");
+    let (printed, code, _) = without_exclusions_on(&scratch, &format!("....\n{SUMMARY}"), 0);
+    assert_eq!(printed, SUMMARY);
+    assert_eq!(code, 0);
+    assert!(!printed.contains(UNHANDLED_MARK), "{printed}");
+}
+
+/// A run with an unhandled error prints vitest's whole block, in order,
+/// after the mark: the error, its stack and the file vitest names.
+#[test]
+fn without_exclusions_prints_the_unhandled_block() {
+    let scratch = Scratch::new("wx-block");
+    let errors = "     Errors  1 error\n";
+    let output = format!("....\n{UNHANDLED_BLOCK}{SUMMARY}{errors}");
+    let (printed, code, _) = without_exclusions_on(&scratch, &output, 1);
+    assert_eq!(code, 1);
+    let block =
+        unhandled_part(&printed).unwrap_or_else(|| panic!("no `{UNHANDLED_MARK}` in:\n{printed}"));
+    assert_eq!(block, format!("{UNHANDLED_BLOCK}{SUMMARY}{errors}"));
+    assert_eq!(printed.matches(UNHANDLED_MARK).count(), 1, "{printed}");
+}
+
+/// The block prints at most 40 lines, from the first header on, also
+/// when vitest's output holds a second one.
+#[test]
+fn without_exclusions_block_is_capped() {
+    let scratch = Scratch::new("wx-cap");
+    let header = "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯";
+    let mut output = format!("....\n{header}\n");
+    for i in 1..=200 {
+        output.push_str(&format!("noise {i}\n"));
+        if i == 10 {
+            output.push_str(&format!("{header}\n"));
+        }
+    }
+    let (printed, code, _) = without_exclusions_on(&scratch, &output, 1);
+    assert_eq!(code, 1);
+    let block =
+        unhandled_part(&printed).unwrap_or_else(|| panic!("no `{UNHANDLED_MARK}` in:\n{printed}"));
+    let lines: Vec<&str> = block.lines().collect();
+    assert_eq!(lines.len(), 40, "{block}");
+    assert_eq!(lines[0], header);
+    assert_eq!(lines[1], "noise 1");
+    assert_eq!(lines[11], header);
+    assert_eq!(lines[39], "noise 38");
+}
+
+/// The script exits with the wrapped command's status, with and without
+/// the block.
+#[test]
+fn without_exclusions_keeps_the_exit_status() {
+    let scratch = Scratch::new("wx-status");
+    let blocked = format!("{UNHANDLED_BLOCK}{SUMMARY}");
+    for (output, code) in [
+        (SUMMARY, 0),
+        (SUMMARY, 1),
+        (blocked.as_str(), 1),
+        (blocked.as_str(), 0),
+    ] {
+        let (printed, got, _) = without_exclusions_on(&scratch, output, code);
+        assert_eq!(got, code, "{printed}");
+    }
+}
+
+/// The output file is removed, also when the block is printed.
+#[test]
+fn without_exclusions_removes_its_file() {
+    let scratch = Scratch::new("wx-remove");
+    let blocked = format!("{UNHANDLED_BLOCK}{SUMMARY}");
+    for output in [SUMMARY, blocked.as_str()] {
+        let (printed, _, removed) = without_exclusions_on(&scratch, output, 1);
+        assert!(removed, "{printed}");
+    }
+}
+
 #[test]
 #[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn node_fixture_end_to_end() {

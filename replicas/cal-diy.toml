@@ -264,6 +264,18 @@ exclude_arm64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/t
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4086
+# Not excluded (#259): an unhandled error that vitest attributed to a
+# file under `packages/ui/components/editor/` ended 2 of 143 full unit
+# runs with exit 1 and every case passed, both on arm64, once in a
+# baseline and once in the run without its exclusions (replica-acceptance
+# runs 48193913753 and 48149736999). The one printed text is a jsdom
+# animation-frame timer reading `location` of a window already torn
+# down. The two hits named two different files, so no exclusion can
+# name evidence that it removes the failure (ADR-058 D5). Re-open #259
+# at the next baseline that goes red, or run without its exclusions that
+# exits 1, from such an error: the driver prints the error's block, and
+# if it names the same file again, that file is excluded with evidence.
+#
 # `CI` as Cal.diy's own CI has it (GitHub Actions sets it, on the same
 # 4-CPU ubuntu-latest runner): `googlecalendar/.../CalendarService.test.ts`
 # asserts a wall-clock ratio (native `Date` more than 5 times as fast as
