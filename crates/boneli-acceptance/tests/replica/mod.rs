@@ -782,6 +782,63 @@ fn node_fixture_end_to_end() {
         shown(&report)
     );
 
+    // One suite alone (ADR-072, D4): the baseline's command and verdict.
+    let suite = timed("suite \"node\"", || {
+        pods.test(
+            &pod,
+            &run("r1"),
+            &Selection::Suite {
+                suite: "node".to_owned(),
+            },
+        )
+    })
+    .unwrap_or_else(|e| panic!("suite: {e}"));
+    assert!(suite.green, "{}", shown(&suite));
+    assert_eq!(suite.runs.len(), 1, "{}", shown(&suite));
+    assert_eq!(suite.count(CaseOutcome::Passed), 5, "{}", shown(&suite));
+    let unknown = pods.test(
+        &pod,
+        &run("r1"),
+        &Selection::Suite {
+            suite: "Node".to_owned(),
+        },
+    );
+    assert!(
+        matches!(unknown, Err(ReplicaError::Selection { .. })),
+        "{unknown:?}"
+    );
+
+    // A planted failure through the image's own `sh`, `mktemp` and `ln`
+    // (ADR-072, D4): written once, reported by its file, and a second
+    // plant at the same path is refused.
+    let planted = RelativePath::parse("scratch/boneli-plant.test.js").expect("a path");
+    let content = "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
+                   test('boneli plant pass', () => {});\n\n\
+                   test('boneli plant fail', () => {\n  assert.strictEqual(1, 2);\n});\n";
+    timed("plant", || {
+        pods.plant(&pod, &[(planted.clone(), content.as_bytes().to_vec())])
+    })
+    .unwrap_or_else(|e| panic!("plant: {e}"));
+    let again = pods.plant(&pod, &[(planted.clone(), b"// again\n".to_vec())]);
+    assert!(
+        matches!(&again, Err(ReplicaError::Failed { .. })),
+        "{again:?}"
+    );
+    let report = timed("the planted file", || {
+        pods.test(
+            &pod,
+            &run("r2"),
+            &Selection::File {
+                file: planted.clone(),
+            },
+        )
+    })
+    .unwrap_or_else(|e| panic!("the planted file: {e}"));
+    println!("replica acceptance: the planted file: {}", shown(&report));
+    assert!(!report.green, "{}", shown(&report));
+    assert_eq!(report.count(CaseOutcome::Passed), 1, "{}", shown(&report));
+    assert_eq!(report.count(CaseOutcome::Failed), 1, "{}", shown(&report));
+
     // Single tests: a nested case and a top-level one pass; a skipped one
     // is no pass; a name with no case is `Selection`.
     for (file, name) in [

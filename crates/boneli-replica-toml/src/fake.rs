@@ -17,7 +17,11 @@
 //!   letter of `--cases=` (`p` passed, `f` failed, `e` errored, `s`
 //!   skipped), named `case <k>`, or for `n` one passed case named after
 //!   the file (Node's case for a file with no test), none without it, and
-//!   one passed case of the file `--also=<f>`. For the file
+//!   one passed case of the file `--also=<f>`. A file planted in the
+//!   workspace (`/workspace/<file>`) is read instead: one case per line
+//!   `pass <name>`, `fail <name>` or `unhandled <name>` (a passed case and
+//!   an unhandled error), all of them for [`MATCH_ALL`], else those of the
+//!   pattern's name, and exit 1 when one failed or left an unhandled error. For the file
 //!   `--named-for=<f>` it writes only a passed case named `../<f>`, as Node
 //!   names the file from a subdirectory,
 //!   and for the file `--near-for=<f>` one passed case of `<f>x` more.
@@ -26,9 +30,10 @@
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
-//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], and the
-//!   placement's [`PLACE_START`] and [`PLACE_APPEND`] on the pod's `/tmp`
-//!   files, with their faults in [`Knobs`]). `find` prints
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`],
+//!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
+//!   at the path, and the placement's [`PLACE_START`] and
+//!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`]). `find` prints
 //!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
@@ -54,7 +59,7 @@ use boneli_domain::RunId;
 
 use crate::junit::write_vitest_shape;
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
-use crate::pod::{CAT, FIND, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
+use crate::pod::{CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
@@ -183,6 +188,9 @@ pub(crate) struct Knobs {
     /// What every exec costs on the fake clock, in milliseconds; one that
     /// costs more than its wall limit times out at that limit.
     pub(crate) exec_ms: u64,
+    /// The files a pod's workspace holds when it is created, by absolute
+    /// path under `/workspace/`, empty: what a planted file finds there.
+    pub(crate) workspace_files: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -292,6 +300,81 @@ impl FakeSandbox {
             .collect()
     }
 
+    /// [`PLANT_SCRIPT`]'s rule: `$1` must name no entry at all (the fake
+    /// has files and the directories they imply; a FIFO, a link or a
+    /// device is pinned on a real shell, `plant_script_on_a_real_shell`),
+    /// and `mktemp` needs its parent to be `/workspace` or a directory
+    /// some file of the pod lies beneath.
+    fn plant(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
+        let Some(path) = args.get(3) else {
+            return result(2, Vec::new(), "sh: no path");
+        };
+        let Some(content) = environment
+            .iter()
+            .find(|(k, _)| k == PLANT_VARIABLE)
+            .map(|(_, v)| v.clone().into_bytes())
+        else {
+            return result(2, Vec::new(), "sh: C: parameter not set");
+        };
+        let beneath = |dir: &str| pod.files.keys().any(|k| k.starts_with(&format!("{dir}/")));
+        if pod.files.contains_key(path) || beneath(path) {
+            return result(
+                1,
+                Vec::new(),
+                &format!("boneli-plant: something exists at {path}"),
+            );
+        }
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        if pod.files.contains_key(parent) {
+            return result(
+                1,
+                Vec::new(),
+                "mktemp: failed to create file: Not a directory",
+            );
+        }
+        if parent != "/workspace" && !beneath(parent) {
+            return result(
+                1,
+                Vec::new(),
+                "mktemp: failed to create file: No such file or directory",
+            );
+        }
+        pod.files.insert(path.clone(), content);
+        result(0, Vec::new(), "")
+    }
+
+    /// The cases of a planted file's lines `pass <name>`, `fail <name>`
+    /// and `unhandled <name>` that `keep` takes, and the runner's exit
+    /// code: 1 when one failed or left an unhandled error, which passes
+    /// its case, else 0.
+    fn planted(file: &str, content: &[u8], keep: impl Fn(&str) -> bool) -> (Vec<TestCase>, i32) {
+        let text = String::from_utf8_lossy(content);
+        let mut cases = Vec::new();
+        let mut code = 0;
+        for line in text.lines() {
+            let Some((kind, name)) = line.split_once(' ') else {
+                continue;
+            };
+            if !keep(name) {
+                continue;
+            }
+            let outcome = match kind {
+                "pass" => CaseOutcome::Passed,
+                "fail" => {
+                    code = 1;
+                    CaseOutcome::Failed
+                }
+                "unhandled" => {
+                    code = 1;
+                    CaseOutcome::Passed
+                }
+                _ => continue,
+            };
+            cases.push(case(file, name, outcome));
+        }
+        (cases, code)
+    }
+
     fn runner(pod: &mut FakePod, args: &[String]) -> ExecResult {
         let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
         let file = flag(args, "--file=").unwrap_or("a.test.js");
@@ -300,6 +383,20 @@ impl FakeSandbox {
             let (Some(test_file), Some(pattern)) = (args.get(at + 1), args.get(at + 2)) else {
                 return result(2, Vec::new(), "--single needs a file and a pattern");
             };
+            let planted = pod.files.get(&format!("/workspace/{test_file}")).cloned();
+            if let Some(content) = planted {
+                let (planted, code) = if pattern == MATCH_ALL {
+                    Self::planted(test_file, &content, |_| true)
+                } else {
+                    let name = name_from_pattern(pattern).unwrap_or_default();
+                    Self::planted(test_file, &content, |n| n == name)
+                };
+                if let Some(path) = flag(args, "--report=") {
+                    let report = write_vitest_shape(&planted).into_bytes();
+                    pod.files.insert(String::from(path), report);
+                }
+                return result(code, Vec::new(), "");
+            }
             if pattern == MATCH_ALL && flag(args, "--named-for=") == Some(test_file.as_str()) {
                 // As Node names it from a subdirectory.
                 cases.push(case(
@@ -368,6 +465,7 @@ impl FakeSandbox {
         id: &str,
         program: &str,
         args: &[String],
+        environment: &[(String, String)],
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
         if program == SHIM {
@@ -378,7 +476,14 @@ impl FakeSandbox {
                 return Ok(result(125, Vec::new(), "shim: no program"));
             };
             let rest = args.get(at + 2..).unwrap_or_default().to_vec();
-            return self.run(inner, id, &inner_program.clone(), &rest, limits);
+            return self.run(
+                inner,
+                id,
+                &inner_program.clone(),
+                &rest,
+                environment,
+                limits,
+            );
         }
         let knobs = inner.knobs.clone();
         let health_times = &mut inner.health_times;
@@ -460,6 +565,8 @@ impl FakeSandbox {
                     }
                     file.extend_from_slice(&chunk);
                     result(0, Vec::new(), "")
+                } else if script == PLANT_SCRIPT {
+                    Self::plant(pod, args, environment)
                 } else if script == STAT_SCRIPT {
                     let at = args.get(3).map(String::as_str);
                     let stat = knobs
@@ -535,11 +642,17 @@ impl Sandbox for FakeSandbox {
         }
         inner.next += 1;
         let id = format!("fake-{}", inner.next);
+        let files = inner
+            .knobs
+            .workspace_files
+            .iter()
+            .map(|p| (p.clone(), Vec::new()))
+            .collect();
         inner.pods.insert(
             id.clone(),
             FakePod {
                 spec: spec.clone(),
-                files: BTreeMap::new(),
+                files,
                 health_tries: 0,
                 stepped: false,
                 appends: 0,
@@ -588,6 +701,7 @@ impl Sandbox for FakeSandbox {
             id.as_str(),
             &command.program,
             &command.args,
+            &command.environment,
             limits,
         )?;
         for stream in [&out.stdout, &out.stderr] {
@@ -621,10 +735,14 @@ impl Sandbox for FakeSandbox {
         Err(SandboxError::NotFound)
     }
 
-    fn export(&self, _id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
-        Err(SandboxError::Failed {
-            detail: String::from("not in the fake"),
-        })
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        // The workspace the pod was created from: nothing the fake runs
+        // writes into it but planted files, which tests read elsewhere.
+        self.inner()
+            .pods
+            .get(id.as_str())
+            .map(|p| p.spec.workspace.as_bytes().to_vec())
+            .ok_or(SandboxError::UnknownSandbox)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

@@ -17,16 +17,17 @@ use std::sync::Mutex;
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Agent, AgentPolicy, BranchName, Broker, BrokerName, CaseOutcome, CatalogueImage, CheckoutId,
-    Clock, Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError,
-    DataSnapshot, DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus,
-    FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PrepareReport,
-    PreparedId, PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport,
-    RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError, SuiteRun,
-    TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
+    Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, CaseOutcome, CatalogueImage,
+    CheckoutId, Clock, Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec,
+    DataError, DataSnapshot, DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult,
+    ExitStatus, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption,
+    ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits,
+    PrepareReport, PreparedId, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
+    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
+    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
@@ -35,7 +36,7 @@ use boneli_domain::{
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryDataSnapshot,
     MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
-    MemorySandbox, MemoryVerifier, Program, ReplicaScript, Response, ScriptedFailure,
+    MemorySandbox, MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptedFailure,
     SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
     unpack_tree,
 };
@@ -3580,6 +3581,24 @@ enum ReplicaBug {
     CloseIgnored,
     /// `release` drops a layer an open pod uses.
     ReleasesOpen,
+    /// A suite selection runs the whole baseline (ADR-072, D4).
+    SuiteRunsBaseline,
+    /// A suite name is matched after trimming blanks, dropping zero-width
+    /// spaces and folding case.
+    SuiteNameFolded,
+    /// `plant` writes nothing and succeeds.
+    PlantIgnored,
+    /// A refused `plant` reports success.
+    PlantRefusalSwallowed,
+    /// `export` of a closed pod is an empty workspace.
+    ExportAfterClose,
+    /// `adopt` keeps the input's minimums (ADR-072, D5).
+    AdoptKeepsMinimums,
+    /// `adopt` gives a configuration of the operator, whatever the input's
+    /// origin.
+    AdoptAsOperator,
+    /// A refused `adopt` gives the input back.
+    AdoptAcceptsPartial,
 }
 
 struct ReplicaMutant {
@@ -3713,6 +3732,25 @@ impl Replica for ReplicaMutant {
         run: &RunId,
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError> {
+        if let Selection::Suite { suite } = selection {
+            match self.bug {
+                ReplicaBug::SuiteRunsBaseline => {
+                    return self.inner.test(pod, run, &Selection::Baseline);
+                }
+                ReplicaBug::SuiteNameFolded => {
+                    let folded: String = suite
+                        .trim()
+                        .chars()
+                        .filter(|c| *c != '\u{200B}')
+                        .flat_map(char::to_lowercase)
+                        .collect();
+                    return self
+                        .inner
+                        .test(pod, run, &Selection::Suite { suite: folded });
+                }
+                _ => {}
+            }
+        }
         if let Selection::File { file } = selection {
             match self.bug {
                 ReplicaBug::FileBySubstring => {
@@ -3849,6 +3887,67 @@ impl Replica for ReplicaMutant {
         }
     }
 
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.inner.suites(config)
+    }
+
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        match self.bug {
+            ReplicaBug::PlantIgnored => Ok(()),
+            ReplicaBug::PlantRefusalSwallowed => match self.inner.plant(pod, files) {
+                Err(ReplicaError::Failed { .. }) => Ok(()),
+                got => got,
+            },
+            _ => self.inner.plant(pod, files),
+        }
+    }
+
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        match (self.bug, self.inner.export(pod)) {
+            (ReplicaBug::ExportAfterClose, Err(ReplicaError::UnknownPod)) => Ok(Vec::new()),
+            (_, got) => got,
+        }
+    }
+
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        match self.bug {
+            ReplicaBug::AdoptKeepsMinimums => {
+                let minimums = self
+                    .inner
+                    .suites(config)?
+                    .into_iter()
+                    .map(|s| (s.name, s.min_passed))
+                    .collect();
+                let kept = Adoption {
+                    minimums,
+                    egress: adoption.egress.clone(),
+                };
+                self.inner.adopt(config, &kept)
+            }
+            ReplicaBug::AdoptAsOperator => {
+                self.inner
+                    .adopt(config, adoption)
+                    .map(|adopted| ReplicaConfig {
+                        origin: ImageOrigin::Operator,
+                        ..adopted
+                    })
+            }
+            ReplicaBug::AdoptAcceptsPartial => match self.inner.adopt(config, adoption) {
+                Err(ReplicaError::Config { .. }) => Ok(config.clone()),
+                got => got,
+            },
+            _ => self.inner.adopt(config, adoption),
+        }
+    }
+
     fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
         self.inner.sandbox(pod)
     }
@@ -3944,6 +4043,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
             String::from("registry.npmjs.org:443"),
             String::from("binaries.prisma.sh:443"),
         ],
+        suffixes: vec![vec![String::from(".test.ts")]],
         suites: vec![replica_suite(
             "unit",
             ExitStatus::Code(0),
@@ -3963,6 +4063,9 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         command: replica_policy().max_command,
         exemptions: Vec::new(),
         prepare_fails: false,
+        setup_writes: Vec::new(),
+        setup_links: Vec::new(),
+        pipeline: Pipeline::default(),
     }
 }
 
@@ -4267,7 +4370,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         },
         min_passed: 3,
         max_live_copies: 2,
-        workspace: WorkspaceBytes::new(b"workspace".to_vec()),
+        workspace: replica_workspace(),
         egress: Some(replica_broker("egress")),
         broker: replica_broker("sql"),
         empty: Selection::Single {
@@ -4290,7 +4393,21 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             file: path("src/none.test.ts"),
         },
         runner_paths: replica_runner_paths(),
+        planted_failure: (
+            path("src/boneli-plant.test.ts"),
+            b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
+        ),
     }
+}
+
+/// A workspace of the files the baseline's cases name, as a packed tree,
+/// so `plant` has a `src` directory to write into.
+fn replica_workspace() -> WorkspaceBytes {
+    let mut tree = Tree::new();
+    for file in ["src/a.test.ts", "src/b.test.ts"] {
+        tree.insert(TreePath::from(path(file)), b"test".to_vec());
+    }
+    WorkspaceBytes::new(pack_tree(&tree))
 }
 
 // ----------------------------------------------------------------- Isolation
@@ -4814,6 +4931,23 @@ pub fn mutants() -> Vec<Mutant> {
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
         replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),
         replica("release-while-open-fails", ReplicaBug::ReleasesOpen),
+        replica(
+            "suite-selection-runs-one-suite",
+            ReplicaBug::SuiteRunsBaseline,
+        ),
+        replica("unknown-suite-is-selection", ReplicaBug::SuiteNameFolded),
+        replica("planted-failure-is-reported", ReplicaBug::PlantIgnored),
+        replica(
+            "plant-refuses-existing-path",
+            ReplicaBug::PlantRefusalSwallowed,
+        ),
+        replica("closed-pod-export-is-unknown", ReplicaBug::ExportAfterClose),
+        replica("adopt-sets-minimums", ReplicaBug::AdoptKeepsMinimums),
+        replica("adopt-keeps-the-rest", ReplicaBug::AdoptAsOperator),
+        replica(
+            "adopt-refuses-partial-minimums",
+            ReplicaBug::AdoptAcceptsPartial,
+        ),
     ]);
     all.extend(isolation_mutants());
     for &operation in contract::agent::OPERATIONS {
