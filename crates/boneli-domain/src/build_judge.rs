@@ -11,7 +11,8 @@
 //! Two pods are planted, so an unhandled error cannot hide a failure in
 //! the same run: P1 ([`PlantPod::PassFail`]) gets, per suite, one file with
 //! a passing case and three that must fail (an assertion, a failure only
-//! on the first run in the process, and a snapshot nobody recorded), P2
+//! on the first execution in the judged run, and a snapshot nobody
+//! recorded), P2
 //! ([`PlantPod::Unhandled`]) one file with a case that leaves an unhandled
 //! error. Each planted case is found in a report by its name
 //! ([`PLANT_PASS`], [`PLANT_FAIL`], [`PLANT_FLAKY`], [`PLANT_SNAPSHOT`],
@@ -28,7 +29,9 @@ pub const PLANT_PASS: &str = "boneli plant pass";
 pub const PLANT_FAIL: &str = "boneli plant fail";
 
 /// The name of the planted case that fails the first time it runs in a
-/// process and passes after: a retry turns it into a pass.
+/// judged run and passes after (it marks a token the use case planted for
+/// the run): a retry inside the run, or a rerun of the command or of the
+/// failed files, turns it into a pass.
 pub const PLANT_FLAKY: &str = "boneli plant flaky";
 
 /// The name of the planted case that asserts a snapshot nobody recorded:
@@ -188,8 +191,8 @@ impl PlantCase {
 }
 
 /// The cases of the P1 file that must be reported failed: an assertion
-/// failure, a failure only on the first run in the process (a retry turns
-/// it into a pass) and a snapshot nobody recorded (writing or updating
+/// failure, a failure only on the first execution in the judged run (a
+/// retry or a rerun turns it into a pass) and a snapshot nobody recorded (writing or updating
 /// snapshots turns it into a pass).
 pub const P1_FAILING: [PlantCase; 3] = [PlantCase::Fail, PlantCase::Flaky, PlantCase::Snapshot];
 

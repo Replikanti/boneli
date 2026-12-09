@@ -2084,17 +2084,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration checked by three green runs once, and the budget charged
   per event. `build_judge::judge` applies J3 to J6 to the nine plant runs
   of each suite: P1's file has a pass case and three that must fail (an
-  assertion, a case that fails only on its first run in the process, so
-  a retry passes it, and a snapshot nobody recorded, so writing or
-  updating snapshots passes it), P2's an unhandled rejection;
+  assertion, a case that fails only on its first execution in a judged
+  run because it marks a token planted fresh for the run, so a retry or a
+  rerun of the command passes it, and a snapshot nobody recorded, so
+  writing or updating snapshots passes it), P2's an unhandled rejection;
   `adopted_minimum` is `max(1, floor(99 × lowest / 100))` capped at
   100,000. Six new `DomainError` variants. The scenario corpus gains
   `builds()` (18 build scenarios), rendered by the replay gate in both
   processes. `boneli-app` gains the ports `EnvironmentAgent`, `Egress`
   and `BuildStore` with `replay_build`, and the plant templates
-  `NODE_TEST` and `VITEST` (196 to 446 bytes; `node:test` measured on
-  Node 22, where `--test-update-snapshots` passes the snapshot case and
-  the judge refuses it). Twelve new contract clauses
+  `NODE_TEST` and `VITEST` (196 to 869 bytes) with the token names
+  (`plant_token`); `node:test` measured on Node 22, where `cmd || cmd`
+  passes the flaky case and `--test-update-snapshots` the snapshot case,
+  and the judge refuses both. Twelve new contract clauses
   (`silent-failure-detail` for the environment agent, three for egress,
   the eight `EventStore` clauses over builds), each failed by a mutant:
   141 clauses and 184 mutant cases over all ports. `boneli-memory` gains

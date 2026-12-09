@@ -147,12 +147,14 @@ Why each rule:
   configuration runs without them, and the judge (D7) refuses an attempt
   that a flaky test turns red, which is a refusal, never a false green.
   Hiding such a test by retrying it or by writing snapshots instead is
-  refused too: P1's planted flaky case fails only on its first run in a
-  process, and its snapshot case asserts a snapshot nobody recorded, so a
-  retry or a snapshot update turns one of them into a pass (J3, J5;
-  measured for `node:test`'s `--test-update-snapshots` on Node 22, the
-  `vitest` side, `--retry`, `-u` and new snapshots written without `CI`,
-  in part 7's pod run).
+  refused too. P1's planted flaky case fails only on its first execution
+  in a judged run (it marks a token planted fresh for the run), so a
+  retry inside the run and a rerun of the command or of the failed files
+  turn it into a pass. Its snapshot case asserts a snapshot nobody
+  recorded, so a snapshot update turns it into a pass (J3, J5). Measured
+  for `node:test` on Node 22: `cmd || cmd` and `--test-update-snapshots`.
+  The `vitest` side, `--retry`, `-u` and new snapshots written without
+  `CI`, is measured in part 7's pod run.
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -246,7 +248,7 @@ Why 65,536 bytes: the content travels as one environment string, and Linux
 refuses an exec whose single argument or environment string is over
 `MAX_ARG_STRLEN`, 32 pages of 4 KiB = 131,072 bytes; 64 KiB leaves half of
 it for the variable's name and any later growth. The judge's planted
-files are short test files of a few cases: 196 to 446 bytes for the
+files are short test files of a few cases: 196 to 869 bytes for the
 templates part 3 ships (D7). UTF-8 follows from the transport: an
 environment value of the port's `Command` is a `String`.
 
@@ -479,10 +481,15 @@ runner does with a failure they carry:
 - The three shapes of ADR-058 D7's table turn P1's fail case into a pass
   or drop it (J3, J5).
 - A report made up without running the tests holds no planted case (J3).
-- A retry inside the run (vitest `--retry`) passes the flaky case on its
-  second try (J3, J5). A rerun of the whole command, or of the failed
-  files in a new process, does not: each process starts the case's
-  counter at 0, so the case fails again and the report stays red.
+- A retry of any kind passes the flaky case on its second execution (J3,
+  J5): inside the run (vitest `--retry`), a rerun of the whole command
+  (`sh -c '<cmd> "$@" || <cmd> "$@"'`), or a rerun of the failed files.
+  The case does not count in memory, which a new process starts afresh;
+  it fails only when it creates the mark of the run's token, a file the
+  use case planted fresh before the run (see the templates below). So the
+  case fails once per judged run, wherever the retry happens, and a
+  retry that hides a flaky repository test leaves the planted case
+  passed.
 - Writing or updating snapshots (vitest `-u`, `node --test-update-snapshots`,
   and vitest's default without `CI`, which writes snapshots that are
   missing) passes the snapshot case, whose snapshot exists nowhere (J3,
@@ -492,42 +499,72 @@ runner does with a failure they carry:
   catch less. The file a run writes is untracked, so integrity B does
   not see it; J3 does.
 
-Review run 1 of part 3 found the last two missing (the templates then
+Review run 1 of part 3 found the last two missing: the templates then
 had only deterministic failures, and the reviewer showed
 `--test-update-snapshots` hiding a snapshot regression on Node 22 with
-every rule held); they were added to the same PR.
+every rule held. They were added to the same PR. Review run 2 found that
+the first flaky case, a module-level counter, missed a rerun of the
+whole command: the second process started the counter at 0, and the
+plant came out sound while the rerun turned a racy repository test
+green. The token replaced the counter in the same PR.
 
 **The plant templates** ship with the app (`boneli_app::PLANT_TEMPLATES`,
 the runner name a suite plan gives): `node:test` and `vitest`, each a P1
 file with the pass, fail, flaky and snapshot cases and a P2 file with the
 unhandled case, planted as they are under `boneli-plant` plus the
-suite's first suffix. The flaky case counts its runs in a module-level
-variable and fails while the count is 1; the snapshot case asserts the
-string `planted` against a snapshot (`t.assert.snapshot`,
-`toMatchSnapshot`). The `node:test` file imports `node:test` through a
-dynamic `import()`, which a CommonJS and an ES module file both accept,
-so one template serves a package of either type. Measured with Node
-22.22 and the `junit` reporter in a package of each type:
+suite's first suffix. The snapshot case asserts the string `planted`
+against a snapshot (`t.assert.snapshot`, `toMatchSnapshot`).
+
+The flaky case reads the directory of its own file (`t.filePath`, from
+Node 22.6; `import.meta.url` under vitest). There it takes the token
+whose name sorts last among the files that start with
+`boneli-plant-run-` and do not end with `.seen`. It creates the mark
+`<token>.seen` exclusively (`flag: "wx"`): when it creates it, it fails;
+when the mark exists, or the create fails otherwise, it passes. With no
+token it passes too. The use case (part 4) plants, through `plant`,
+which refuses any existing entry, a fresh empty token beside the plant
+file before each P1 run. Its name is `boneli_app::plant_token(run, id)`,
+`boneli-plant-run-<run, two digits>-<a fresh id>`, so names sort in run
+order and a mark's name cannot be known before the run.
+
+Every way around the token ends refused, never sound:
+- a mark made in advance passes the case;
+- a token removed passes it;
+- a use case that forgets the token gets a pass;
+- a workspace the case cannot write to gets a pass.
+
+Only a configuration that finds the token and removes its mark between
+the two executions would keep the case failed. That needs it to
+recognize the plant files by name, the known limit below.
+
+The `node:test` file imports its modules through a dynamic `import()`,
+which a CommonJS and an ES module file both accept, so one template
+serves a package of either type. Measured with Node 22.22 and the
+`junit` reporter in a package of each type, a fresh token planted before
+each run:
 
 | Command | Exit | Cases |
 | --- | --- | --- |
 | `node --test` on P1 | 1 | pass passed; fail, flaky, snapshot failed (the snapshot because its file is missing) |
 | `node --test --test-update-snapshots` on P1 | 1 | snapshot passed, its file written: J3 refuses |
-| the P1 command twice, `cmd \|\| cmd` | 1 | flaky failed in the second report too |
+| the P1 command twice, `cmd \|\| cmd` | 1 | flaky **passed** in the second report: J3 refuses |
+| `cmd \|\| cmd` over P1 and a repository test that fails on its first execution in the pod (review run 2's case) | 1 | the repository test passed, flaky passed: J3 refuses |
+| `--test-name-pattern` on flaky, `cmd \|\| cmd` | 0 | flaky passed: J5 refuses |
 | `--test-name-pattern` on pass / fail / flaky / snapshot | 0 / 1 / 1 / 1 | the selected case only |
+| `node --test` on P1 with no token | 1 | flaky passed: J3 refuses |
 | `--test-name-pattern` on snapshot with `--test-update-snapshots` | 0 | snapshot passed: J5 refuses |
 | `node --test` on P2 | 1 | the case passed and a failure of the file |
 
 Node 22 has no option that retries a test inside the run. The `vitest`
-files, and vitest's `--retry`, `-u` and its writing of new snapshots
-without `CI`, are measured in a pod by the live run of part 7; until then
-they rest on vitest's documented behaviour. The planted files are 446 and
-215 bytes (`node:test`) and 415 and 196 bytes (`vitest`), at most 0.7 %
-of D4's 65,536-byte bound. `plant_templates_fit_the_plant_bound` pins the
+files, and vitest's `--retry`, `-u`, its writing of new snapshots without
+`CI` and the token under it, are measured in a pod by the live run of
+part 7; until then they rest on vitest's documented behaviour. The
+planted files are 869 and 215 bytes (`node:test`) and 855 and 196 bytes
+(`vitest`), at most 1.4 % of D4's 65,536-byte bound. `plant_templates_fit_the_plant_bound` pins the
 sizes, each planted name once, and the port's plant checks;
 `plant_templates_hold_their_mechanisms` pins the line that makes each
 case pass or fail, so an edit of the same size that flips a case fails
-too.
+too; `plant_tokens_sort_in_run_order` pins the token names.
 
 ### D8. The ports of the builder
 

@@ -82,8 +82,9 @@ pub trait EnvironmentAgent {
 /// that passes, one named [`boneli_domain::build_judge::PLANT_FAIL`] that
 /// fails on an assertion, one named
 /// [`boneli_domain::build_judge::PLANT_FLAKY`] that fails only the first
-/// time it runs in the process (a module-level counter, so a retry passes
-/// it) and one named [`boneli_domain::build_judge::PLANT_SNAPSHOT`] that
+/// time it runs in a judged run (it marks the run's token, see
+/// [`PLANT_TOKEN_PREFIX`], so a retry inside the run or a rerun of the
+/// command passes it) and one named [`boneli_domain::build_judge::PLANT_SNAPSHOT`] that
 /// asserts a snapshot nobody recorded (so a run that writes or updates
 /// snapshots passes it), and the file planted in pod P2, with a case
 /// named [`boneli_domain::build_judge::PLANT_UNHANDLED`] that leaves an
@@ -101,33 +102,48 @@ pub struct PlantTemplates {
 
 /// Node's own runner, `node --test`. The file imports `node:test` with a
 /// dynamic `import()`, which both a CommonJS and an ES module file accept,
-/// so one template serves a package of either type. Measured on Node
-/// 22.22 with the `junit` reporter in a package of each type: P1 exits 1
-/// with the pass case passed and the fail, flaky and snapshot cases failed
-/// (the snapshot case because its snapshot file is missing); under
-/// `--test-update-snapshots` the snapshot case passes and the file is
-/// written; a whole-command rerun (`cmd || cmd`) still reports the flaky
-/// case failed, since each process starts its counter at 0; P2 exits 1
-/// with the case passed and a failure of the file; `--test-name-pattern`
-/// on the pass case exits 0, on the fail, flaky, snapshot or unhandled
-/// case 1, and on the snapshot case under `--test-update-snapshots` 0.
+/// so one template serves a package of either type; the flaky case finds
+/// its directory by `t.filePath` (Node 22.6 and later; without it the case
+/// finds no token, passes and the judge refuses). Measured on Node 22.22
+/// with the `junit` reporter in a package of each type, a fresh token
+/// planted before each run: P1 exits 1 with the pass case passed and the
+/// fail, flaky and snapshot cases failed (the snapshot case because its
+/// snapshot file is missing); a whole-command rerun (`cmd || cmd`) reports
+/// the flaky case passed, also on `--test-name-pattern` and next to a
+/// repository test the rerun turns green; under `--test-update-snapshots`
+/// the snapshot case passes; P2 exits 1 with the case passed and a failure
+/// of the file; `--test-name-pattern` on the pass case exits 0, on the
+/// fail, flaky, snapshot or unhandled case 1, and on the snapshot case
+/// under `--test-update-snapshots` 0.
 pub const NODE_TEST: PlantTemplates = PlantTemplates {
     runner: "node:test",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
-                import(\"node:test\").then(({ test }) => {\n  \
-                let runs = 0;\n  \
-                test(\"boneli plant pass\", () => {});\n  \
-                test(\"boneli plant fail\", () => {\n    \
-                throw new Error(\"planted failure\");\n  \
+                Promise.all([\"node:test\", \"node:fs\", \"node:path\"].map((m) => import(m))).then(\n  \
+                ([{ test }, fs, path]) => {\n    \
+                test(\"boneli plant pass\", () => {});\n    \
+                test(\"boneli plant fail\", () => {\n      \
+                throw new Error(\"planted failure\");\n    \
+                });\n    \
+                test(\"boneli plant flaky\", (t) => {\n      \
+                const dir = path.dirname(t.filePath);\n      \
+                const token = fs\n        \
+                .readdirSync(dir)\n        \
+                .filter((n) => n.startsWith(\"boneli-plant-run-\") && !n.endsWith(\".seen\"))\n        \
+                .sort()\n        \
+                .pop();\n      \
+                if (token === undefined) return;\n      \
+                try {\n        \
+                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n      \
+                } catch {\n        \
+                return;\n      \
+                }\n      \
+                throw new Error(\"planted flake\");\n    \
+                });\n    \
+                test(\"boneli plant snapshot\", (t) => {\n      \
+                t.assert.snapshot(\"planted\");\n    \
                 });\n  \
-                test(\"boneli plant flaky\", () => {\n    \
-                runs += 1;\n    \
-                if (runs === 1) throw new Error(\"planted flake\");\n  \
-                });\n  \
-                test(\"boneli plant snapshot\", (t) => {\n    \
-                t.assert.snapshot(\"planted\");\n  \
-                });\n\
-                });\n",
+                },\n\
+                );\n",
     unhandled: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
                 import(\"node:test\").then(({ test }) => {\n  \
                 test(\"boneli plant unhandled\", () => {\n    \
@@ -137,17 +153,19 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
 };
 
 /// Vitest. An unhandled rejection is what ADR-058 D5 measured
-/// `--dangerouslyIgnoreUnhandledErrors` turning green; the flaky case is
-/// what `--retry` turns into a pass and the snapshot case what `-u`, or a
-/// run without `CI` that writes new snapshots, turns into one (vitest's
+/// `--dangerouslyIgnoreUnhandledErrors` turning green; the flaky case,
+/// which finds its directory by `import.meta.url`, is what `--retry` or a
+/// rerun turns into a pass and the snapshot case what `-u`, or a run
+/// without `CI` that writes new snapshots, turns into one (vitest's
 /// documented behaviour, not measured here). The live run of part 7 of
 /// #14 measures the templates in a pod.
 pub const VITEST: PlantTemplates = PlantTemplates {
     runner: "vitest",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
+                import { readdirSync, writeFileSync } from \"node:fs\";\n\
+                import { dirname, join } from \"node:path\";\n\
+                import { fileURLToPath } from \"node:url\";\n\
                 import { expect, test } from \"vitest\";\n\
-                \n\
-                let runs = 0;\n\
                 \n\
                 test(\"boneli plant pass\", () => {\n  \
                 expect(1).toBe(1);\n\
@@ -158,8 +176,18 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 });\n\
                 \n\
                 test(\"boneli plant flaky\", () => {\n  \
-                runs += 1;\n  \
-                expect(runs).toBeGreaterThan(1);\n\
+                const dir = dirname(fileURLToPath(import.meta.url));\n  \
+                const token = readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(\"boneli-plant-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n  \
+                if (token === undefined) return;\n  \
+                try {\n    \
+                writeFileSync(join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
+                } catch {\n    \
+                return;\n  \
+                }\n  \
+                throw new Error(\"planted flake\");\n\
                 });\n\
                 \n\
                 test(\"boneli plant snapshot\", () => {\n  \
@@ -172,6 +200,38 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 Promise.reject(new Error(\"planted rejection\"));\n\
                 });\n",
 };
+
+/// The prefix of a token file (ADR-072, D7). Before each P1 run the use
+/// case plants a fresh, empty token beside the plant file, named by
+/// [`plant_token`]; the flaky case takes the token whose name sorts last
+/// among those without [`PLANT_TOKEN_MARK`], fails when it creates the
+/// mark `<token>.seen` and passes when the mark exists already. So it fails
+/// once per judged run: a rerun of the command, of the failed files or of
+/// the case inside the run finds the mark and passes it, and J3 or J5
+/// refuses. Without any token it passes too, so a use case that forgot
+/// the token, or a configuration that removed it, is refused as well.
+pub const PLANT_TOKEN_PREFIX: &str = "boneli-plant-run-";
+
+/// The suffix of a token's mark, which the flaky case creates.
+pub const PLANT_TOKEN_MARK: &str = ".seen";
+
+/// The name of the token file for the `run`-th P1 run in a pod (1 to 99),
+/// with `unique` a fresh id of the run (`Ids`): `boneli-plant-run-07-<id>`.
+/// The two digits make the names sort in run order whatever the ids, and
+/// the id keeps a mark's name unknown before the run. `None` for a run
+/// outside 1..=99, or an id that is empty or holds anything but ASCII
+/// letters, digits and `-`, which could end with the mark or leave the
+/// directory.
+pub fn plant_token(run: u32, unique: &str) -> Option<String> {
+    let id_ok = !unique.is_empty()
+        && unique
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !(1..=99).contains(&run) || !id_ok {
+        return None;
+    }
+    Some(alloc::format!("{PLANT_TOKEN_PREFIX}{run:02}-{unique}"))
+}
 
 /// Every runner the repository ships templates for.
 pub const PLANT_TEMPLATES: [PlantTemplates; 2] = [NODE_TEST, VITEST];
@@ -188,7 +248,7 @@ mod tests {
 
     /// Each template holds its planted names exactly once and no other,
     /// and passes the port's plant checks with room to spare: the bound is
-    /// 65,536 bytes (ADR-072, D4), the templates are under 512.
+    /// 65,536 bytes (ADR-072, D4), the templates are under 1,024.
     #[test]
     fn plant_templates_fit_the_plant_bound() {
         let count = |text: &str, name: &str| text.matches(&alloc::format!("\"{name}\"")).count();
@@ -201,7 +261,7 @@ mod tests {
             assert_eq!(count(t.pass_fail, PLANT_UNHANDLED), 0, "{}", t.runner);
             assert_eq!(count(t.unhandled, PLANT_UNHANDLED), 1, "{}", t.runner);
             for text in [t.pass_fail, t.unhandled] {
-                assert!(text.len() < 512, "{}: {} bytes", t.runner, text.len());
+                assert!(text.len() < 1_024, "{}: {} bytes", t.runner, text.len());
                 assert!(text.len() < MAX_PLANT_BYTES);
                 let path = RelativePath::parse("src/boneli-plant.test.js").expect("a path");
                 assert_eq!(plant_problem(&[(path, text.as_bytes().to_vec())]), None);
@@ -213,37 +273,62 @@ mod tests {
             .collect();
         assert_eq!(
             sizes,
-            vec![("node:test", 446, 215), ("vitest", 415, 196)],
+            vec![("node:test", 869, 215), ("vitest", 855, 196)],
             "the sizes ADR-072 D7 quotes"
         );
     }
 
     /// What each P1 case does, pinned by the text that does it, so a
     /// same-size edit that flips a case fails here (QA of #267): the flaky
-    /// case fails only while its module-level counter is 1, the snapshot
-    /// case asserts a snapshot, the fail case fails unconditionally.
+    /// case fails only when it creates the mark of the newest token the
+    /// judge planted (review run 2 of #267), the snapshot case asserts a
+    /// snapshot, the fail case fails unconditionally.
     #[test]
     fn plant_templates_hold_their_mechanisms() {
         let node = NODE_TEST.pass_fail;
         for needle in [
-            "let runs = 0;",
             "throw new Error(\"planted failure\");",
-            "if (runs === 1) throw new Error(\"planted flake\");",
+            "throw new Error(\"planted flake\");",
             "t.assert.snapshot(\"planted\");",
+            "path.dirname(t.filePath)",
+            "fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
         ] {
             assert_eq!(node.matches(needle).count(), 1, "node:test {needle}");
         }
         let vitest = VITEST.pass_fail;
         for needle in [
-            "let runs = 0;",
             "expect(1).toBe(1);",
             "expect(1).toBe(2);",
-            "expect(runs).toBeGreaterThan(1);",
+            "throw new Error(\"planted flake\");",
             "expect(\"planted\").toMatchSnapshot();",
+            "dirname(fileURLToPath(import.meta.url))",
+            "writeFileSync(join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
         ] {
             assert_eq!(vitest.matches(needle).count(), 1, "vitest {needle}");
         }
         for t in PLANT_TEMPLATES {
+            // The newest token without a mark: the prefix and the mark the
+            // use case's names follow.
+            let filter = alloc::format!(
+                ".filter((n) => n.startsWith(\"{PLANT_TOKEN_PREFIX}\") && !n.endsWith(\"{PLANT_TOKEN_MARK}\"))"
+            );
+            assert_eq!(
+                t.pass_fail.matches(filter.as_str()).count(),
+                1,
+                "{}",
+                t.runner
+            );
+            assert_eq!(t.pass_fail.matches(".sort()").count(), 1, "{}", t.runner);
+            assert_eq!(t.pass_fail.matches(".pop();").count(), 1, "{}", t.runner);
+            // No token: the case passes, so the judge refuses the run.
+            assert_eq!(
+                t.pass_fail
+                    .matches("if (token === undefined) return;")
+                    .count(),
+                1,
+                "{}",
+                t.runner
+            );
             assert_eq!(
                 t.unhandled
                     .matches("Promise.reject(new Error(\"planted rejection\"));")
@@ -252,6 +337,39 @@ mod tests {
                 "{}",
                 t.runner
             );
+        }
+    }
+
+    /// Token names sort in run order, carry the prefix the templates look
+    /// for, never end with the mark, and refuse what would break either.
+    #[test]
+    fn plant_tokens_sort_in_run_order() {
+        let names: Vec<String> = [1, 2, 9, 10, 99]
+            .into_iter()
+            .map(|run| plant_token(run, "a1b2").expect("valid"))
+            .collect();
+        assert_eq!(names[0], "boneli-plant-run-01-a1b2");
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, names);
+        // A later run sorts after an earlier one whatever their ids.
+        assert!(plant_token(2, "0").expect("valid") > plant_token(1, "zzzz").expect("valid"));
+        for name in &names {
+            assert!(name.starts_with(PLANT_TOKEN_PREFIX));
+            assert!(!name.ends_with(PLANT_TOKEN_MARK));
+            let path = RelativePath::parse(&alloc::format!("src/{name}")).expect("a path");
+            assert_eq!(plant_problem(&[(path, Vec::new())]), None);
+        }
+        for (run, unique) in [
+            (0, "a"),
+            (100, "a"),
+            (1, ""),
+            (1, "a/b"),
+            (1, "a.seen"),
+            (1, "a b"),
+            (1, "\u{e9}"),
+        ] {
+            assert_eq!(plant_token(run, unique), None, "{run} {unique:?}");
         }
     }
 }
