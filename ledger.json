@@ -2642,16 +2642,16 @@
    "title": "boneli-sandbox-linux: total disk budget over all sealed layers",
    "epic": null,
    "order": 103,
-   "state": "pr-review",
-   "owner": "01df9cee",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 265,
    "note": "PR #265 open",
-   "updated_at": "2026-12-09T12:18:01+00:00",
+   "updated_at": "2026-12-09T14:32:28+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2882,14 +2882,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T17:49:55+00:00",
-   "issue": 221,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "ce449bf7",
-   "note": null
-  },
   {
    "at": "2026-12-08T18:01:22+00:00",
    "issue": 250,
@@ -3281,6 +3273,14 @@
    "to": "implementing",
    "by": "dcfe580b",
    "note": "PRs 1-2/7 merged (#263, #264); PR 3 in progress"
+  },
+  {
+   "at": "2026-12-09T14:32:28+00:00",
+   "issue": 232,
+   "from": "pr-review",
+   "to": "done",
+   "by": "01df9cee",
+   "note": null
   }
  ],
  "open": [
@@ -3300,14 +3300,13 @@
   69,
   205,
   221,
-  232,
   233,
   248,
   251,
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T13:44:46+00:00",
+ "updated_at": "2026-12-09T14:32:32+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3317,7 +3316,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796802435,
+  "at": 1796826752,
   "private": false
  },
  "schema": 2,
