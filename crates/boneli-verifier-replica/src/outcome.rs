@@ -1,0 +1,295 @@
+//! A `Selection::File` report as a `TestStatus` (ADR-065, D6), and the
+//! comparison with the run of the same file on the base that ADR-065 D1
+//! requires of every run on base plus a fix.
+//!
+//! [`file_status`] maps one report; the first row that matches wins:
+//!
+//! | # | Observation | `TestStatus` |
+//! |---|---|---|
+//! | 1 | a run's status `TimedOut` | `TimedOut` |
+//! | 2 | a run's status `Signal(_)` | `Errored` |
+//! | 3 | not exactly one run, or no case | `Unknown` |
+//! | 4 | any case `Errored` | `Errored` |
+//! | 5 | any case `Skipped` (`.skip`, `.todo`) | `Unknown` |
+//! | 6 | a case named after the file: failed, it is the runner's load failure (D1), else no test | `FailedToBuild`, else `Unknown` |
+//! | 7 | a case `Failed`, status `Code(0)` | `Unknown` (the exit and the report disagree) |
+//! | 8 | a failed case's failure is a per-test timeout | `TimedOut` |
+//! | 9 | a failed case's failure is no failed assertion | `Errored` |
+//! | 10 | a case `Failed`, every failure of every failed case an assertion | `FailedOnAssertion` |
+//! | 11 | every case `Passed`, status `Code(0)`, the report green | `Passed` |
+//! | 12 | every case `Passed`, otherwise | `Errored` with `Code(n ≠ 0)`, else `Unknown` |
+//!
+//! Row 6 only ever maps away from `FailedOnAssertion`: a file that does
+//! not load (a missing import, a syntax error) reads as one failed case
+//! named after the file in Node's and vitest's reports (D1, measured), and
+//! must not pass the reproduction gate as a reproduction.
+//!
+//! Rows 8 to 10 read what the runner wrote for each failure
+//! ([`failure_ended`]): vitest 4 and Node write every error inside a case
+//! as a `<failure>`, so `CaseOutcome::Failed` alone holds a missing export
+//! called inside the case, a timeout and a hook's error as well as a
+//! failed assertion. Only a failure the runner names an assertion is one;
+//! anything it does not name, a type this map does not know included, is
+//! no assertion, and neither is one whose message shows a missing symbol,
+//! the error a matcher or an `assert` caught included. Under vitest the
+//! last is a heuristic over message text (ADR-065 D6).
+//!
+//! [`file_status_against`] is the same map with one more rule: a report
+//! that maps to `Passed` is `Unknown` unless it reports as passed every
+//! case the base run of the same file reported, as many times
+//! (`TestReport::not_passed_from`). One report cannot show a test that
+//! never reported (a `process.exit(0)` after an `await` leaves Node's
+//! report green), so the fix gate (part 3 of #17) judges the run on base
+//! plus the fix with it, never alone.
+
+use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
+use boneli_domain::TestStatus;
+
+use boneli_app::ExitStatus;
+
+/// vitest's `type` for a failed assertion: the error's name, which its
+/// `expect`, `chai`'s `assert` and `node:assert` all throw (vitest 4.1.8
+/// and 4.1.12, ADR-065 D6).
+pub const VITEST_ASSERTION: &str = "AssertionError";
+
+/// vitest's `type` for a plain `Error`: the name of what an
+/// `expect.extend` matcher, `toSatisfy`, `toHaveBeenCalledWith`, an unmet
+/// `expect.assertions` and a snapshot mismatch throw, and of vitest's
+/// timeouts. An assertion unless its message starts with one of
+/// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
+/// decision on review run 2 of part 2).
+pub const VITEST_ERROR: &str = "Error";
+
+/// The start of vitest's message for a test past its timeout.
+pub const VITEST_TIMEOUT: &str = "Test timed out in ";
+
+/// The start of vitest's message for a hook past its timeout: a hook's
+/// error, never an assertion.
+pub const VITEST_HOOK_TIMEOUT: &str = "Hook timed out in ";
+
+/// Node's `type` for an error the test's own code threw; whether it was
+/// an assertion is in the text ([`NODE_ASSERTION_CAUSE`]).
+pub const NODE_CODE_FAILURE: &str = "testCodeFailure";
+
+/// Node's `type` for a test past its timeout.
+pub const NODE_TIMEOUT: &str = "testTimeoutFailure";
+
+/// The two lines of Node's text that name a failed `node:assert`
+/// assertion as the cause of a [`NODE_CODE_FAILURE`]: the failure type
+/// line, then the start of the cause line (Node 22.22.2 and 24.23.0).
+pub const NODE_ASSERTION_CAUSE: (&str, &str) = (
+    "  failureType: 'testCodeFailure',",
+    "  cause: AssertionError [ERR_ASSERTION]: ",
+);
+
+/// The starts of the cause's `operator` lines of an `assert.throws` and an
+/// `assert.rejects`, at the cause's property indent of four spaces.
+pub const NODE_CATCHING_OPERATORS: [&str; 2] =
+    ["    operator: 'throws'", "    operator: 'rejects'"];
+
+/// The starts of the cause's `actual` lines that name a `TypeError` or a
+/// `ReferenceError` as what the call threw.
+pub const NODE_CAUGHT_ERRORS: [&str; 2] = ["    actual: TypeError", "    actual: ReferenceError"];
+
+/// What the runtime's message says of a missing symbol: V8's words for a
+/// call of a name that is no function, a name with no binding and a `new`
+/// of a name that is no constructor (measured under vitest 4.1.12 and Node
+/// 22 and 24), then V8's words for a member read on a missing export used
+/// as an object, the loader's for a module that is not there (vitest's
+/// dynamic `import()` and `require`, Node's ESM loader) and vitest's for a
+/// missing export of a mocked module (measured under vitest 4.1.12 on Node
+/// 22.22.2, review run 3 of part 2; ADR-065 D6).
+pub const MISSING_SYMBOL: [&str; 6] = [
+    "is not a function",
+    "is not defined",
+    "is not a constructor",
+    "Cannot read properties of undefined (reading ",
+    "Cannot find module ",
+    "[vitest] No \"",
+];
+
+/// How the runner says a failure inside a case ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// A failed assertion.
+    Assertion,
+    /// The test ran past its own timeout.
+    TimedOut,
+    /// Anything else: another error inside the case, a hook's error, a
+    /// type this map does not know, or no type.
+    Other,
+}
+
+/// How one failure ended, by the runner's own words for it (ADR-065, D6).
+/// Only a `<failure>` is ever an assertion or a timeout: an `<error>` is
+/// `Other`, whatever its type. A failure whose message or text shows a
+/// missing symbol ([`MISSING_SYMBOL`]) is `Other` too, also when a
+/// matcher or an `assert` caught the error: the test called what the
+/// base lacks, and the fix would only have to add the name.
+pub fn failure_ended(failure: &CaseFailure) -> Ended {
+    if failure.kind != FailureKind::Failure {
+        return Ended::Other;
+    }
+    let message = failure.message.as_deref().unwrap_or("");
+    if missing_symbol(message) || missing_symbol(&failure.text) {
+        return Ended::Other;
+    }
+    match failure.type_name.as_deref() {
+        Some(VITEST_ASSERTION) => Ended::Assertion,
+        Some(VITEST_ERROR) if message.starts_with(VITEST_TIMEOUT) => Ended::TimedOut,
+        Some(VITEST_ERROR) if message.starts_with(VITEST_HOOK_TIMEOUT) => Ended::Other,
+        Some(VITEST_ERROR) => Ended::Assertion,
+        Some(NODE_TIMEOUT) => Ended::TimedOut,
+        Some(NODE_CODE_FAILURE) => match node_assertion(&failure.text) {
+            Some(cause) if !node_caught_error(cause) => Ended::Assertion,
+            _ => Ended::Other,
+        },
+        _ => Ended::Other,
+    }
+}
+
+/// Whether a text shows one of [`MISSING_SYMBOL`].
+fn missing_symbol(text: &str) -> bool {
+    MISSING_SYMBOL.iter().any(|needle| text.contains(needle))
+}
+
+/// Node's text from the cause line on, when it names a failed assertion
+/// as the cause: its first failure type line is [`NODE_ASSERTION_CAUSE`]'s,
+/// and the line after it starts with its cause.
+fn node_assertion(text: &str) -> Option<&str> {
+    let (failure_type, cause) = NODE_ASSERTION_CAUSE;
+    let mut at = 0;
+    let mut lines = text.split_inclusive('\n');
+    for line in lines.by_ref() {
+        at += line.len();
+        if line.strip_suffix('\n').unwrap_or(line) == failure_type {
+            break;
+        }
+    }
+    let rest = text.get(at..)?;
+    lines
+        .next()
+        .is_some_and(|l| l.starts_with(cause))
+        .then_some(rest)
+}
+
+/// Whether a failed assertion's cause is an `assert.throws` or an
+/// `assert.rejects` whose call threw a `TypeError` or a `ReferenceError`
+/// (Node's exact rule, ADR-065 D6): what Node writes for a missing
+/// symbol the assertion caught, whatever its message.
+fn node_caught_error(cause: &str) -> bool {
+    let has = |starts: &[&str]| {
+        cause
+            .split('\n')
+            .any(|line| starts.iter().any(|start| line.starts_with(start)))
+    };
+    has(&NODE_CATCHING_OPERATORS) && has(&NODE_CAUGHT_ERRORS)
+}
+
+/// How a failed case ended: a timeout if any of its failures is one; else
+/// an assertion only when it has failures and every one of them is an
+/// assertion.
+fn case_ended(case: &TestCase) -> Ended {
+    let each = || case.failures.iter().map(failure_ended);
+    if each().any(|e| e == Ended::TimedOut) {
+        Ended::TimedOut
+    } else if case.failures.is_empty() || each().any(|e| e == Ended::Other) {
+        Ended::Other
+    } else {
+        Ended::Assertion
+    }
+}
+
+/// Whether a case is the runner's own case for the file rather than a test
+/// of it: named after the file, as Node names it from its working
+/// directory (as given, absolute, from a subdirectory, relative to a
+/// package) or as vitest names a file that does not load (ADR-065, D1).
+/// The rule of `boneli-replica-toml`'s verdict, kept here because an
+/// adapter cannot depend on another: the name is the file, or one of the
+/// two ends with the other after a `/`.
+fn file_level(case: &TestCase, file: &RelativePath) -> bool {
+    let (name, file) = (case.name.as_str(), file.as_str());
+    let beneath = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    name == file || beneath(name, file) || (!name.is_empty() && beneath(file, name))
+}
+
+/// The status of one `File` report of `file` (ADR-065, D6).
+pub fn file_status(report: &TestReport, file: &RelativePath) -> TestStatus {
+    if report.runs.iter().any(|r| r.status == ExitStatus::TimedOut) {
+        return TestStatus::TimedOut;
+    }
+    if report
+        .runs
+        .iter()
+        .any(|r| matches!(r.status, ExitStatus::Signal(_)))
+    {
+        return TestStatus::Errored;
+    }
+    let [run] = report.runs.as_slice() else {
+        return TestStatus::Unknown;
+    };
+    let cases = &run.cases;
+    let any = |outcome: CaseOutcome| cases.iter().any(|c| c.outcome == outcome);
+    if cases.is_empty() {
+        return TestStatus::Unknown;
+    }
+    if any(CaseOutcome::Errored) {
+        return TestStatus::Errored;
+    }
+    if any(CaseOutcome::Skipped) {
+        return TestStatus::Unknown;
+    }
+    if let Some(own) = cases.iter().find(|c| file_level(c, file)) {
+        return if own.outcome == CaseOutcome::Failed {
+            TestStatus::FailedToBuild
+        } else {
+            TestStatus::Unknown
+        };
+    }
+    let code = match run.status {
+        ExitStatus::Code(code) => code,
+        // Rows 1 and 2 took every other status.
+        ExitStatus::TimedOut | ExitStatus::Signal(_) => return TestStatus::Unknown,
+    };
+    if any(CaseOutcome::Failed) {
+        if code == 0 {
+            return TestStatus::Unknown;
+        }
+        let ended: Vec<Ended> = cases
+            .iter()
+            .filter(|c| c.outcome == CaseOutcome::Failed)
+            .map(case_ended)
+            .collect();
+        return if ended.contains(&Ended::TimedOut) {
+            TestStatus::TimedOut
+        } else if ended.contains(&Ended::Other) {
+            TestStatus::Errored
+        } else {
+            TestStatus::FailedOnAssertion
+        };
+    }
+    match (code, report.green) {
+        (0, true) => TestStatus::Passed,
+        (0, false) => TestStatus::Unknown,
+        _ => TestStatus::Errored,
+    }
+}
+
+/// The status of a `File` report of `file` on base plus a fix, judged
+/// against the run of the same file on the base (ADR-065, D1): `Passed`
+/// only when [`file_status`] is `Passed` and every case of `base` is
+/// reported as passed as many times; otherwise a pass is `Unknown`, and
+/// any other status stays as [`file_status`] gives it.
+pub fn file_status_against(
+    after: &TestReport,
+    base: &TestReport,
+    file: &RelativePath,
+) -> TestStatus {
+    match file_status(after, file) {
+        TestStatus::Passed if !after.not_passed_from(base).is_empty() => TestStatus::Unknown,
+        status => status,
+    }
+}

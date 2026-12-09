@@ -55,6 +55,12 @@
 //! [`MAX_CASES`] cases, and more than [`MAX_ATTRIBUTES`] attributes on one
 //! element.
 //!
+//! **Failures**: every `<failure>` and `<error>` of a case reaches the port
+//! as a [`CaseFailure`], with its `type` and `message` attributes and its
+//! text (references resolved, CDATA as written, line ends read as `\n`),
+//! in report order. The reader judges none of it; the verifier tells an
+//! assertion from another error by it (#17, ADR-065 D6).
+//!
 //! **Layout**: where a case's file and name come from is decided in one
 //! place, [`case_file`]. Node's built-in `junit` reporter writes
 //! `classname="test"` and no `file` on every case (measured in a pod of the
@@ -67,7 +73,7 @@
 
 use std::fmt;
 
-use boneli_app::{CaseOutcome, TestCase};
+use boneli_app::{CaseFailure, CaseOutcome, FailureKind, TestCase};
 
 /// The most cases one report may hold, inclusive: about 16 times the
 /// estimated 6,000 of the first replica (ADR-058, D6).
@@ -110,9 +116,10 @@ pub enum Kind {
     Testsuite,
     /// `<testcase>`.
     Testcase,
-    /// `<failure>`: an assertion failed.
+    /// `<failure>`: the case failed (vitest 4 and Node write every error
+    /// inside a case as one; its `type` and text say which).
     Failure,
-    /// `<error>`: the case ended with another error.
+    /// `<error>`: the case ended with an error.
     Error,
     /// `<skipped>`: the case did not run.
     Skipped,
@@ -207,6 +214,7 @@ struct Case {
     failed: bool,
     errored: bool,
     skipped: bool,
+    failures: Vec<CaseFailure>,
 }
 
 impl Case {
@@ -431,10 +439,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The rest of a CDATA section after `<![CDATA[`.
-    fn cdata(&mut self) -> Res<()> {
+    /// The rest of a CDATA section after `<![CDATA[`, its content appended
+    /// to `sink` if there is one.
+    fn cdata(&mut self, sink: Option<&mut String>) -> Res<()> {
         match self.rest().find("]]>") {
             Some(end) => {
+                if let Some(sink) = sink {
+                    push_text(sink, &self.rest()[..end]);
+                }
                 self.pos += end + 3;
                 Ok(())
             }
@@ -442,17 +454,26 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Text up to the next `<`, checked; whether it is all whitespace.
-    fn text(&mut self) -> Res<bool> {
+    /// Text up to the next `<`, checked, and appended to `sink` with its
+    /// references resolved if there is one; whether it is all whitespace.
+    fn text(&mut self, mut sink: Option<&mut String>) -> Res<bool> {
         let mut blank = true;
         let mut scratch = String::new();
+        let mut from = self.pos;
         while let Some(b) = self.peek() {
             match b {
                 b'<' => break,
                 b'&' => {
                     blank = false;
+                    if let Some(sink) = sink.as_deref_mut() {
+                        push_text(sink, &self.text[from..self.pos]);
+                    }
                     scratch.clear();
                     self.reference(&mut scratch)?;
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.push_str(&scratch);
+                    }
+                    from = self.pos;
                 }
                 b']' if self.at("]]>") => return self.fail("]]> outside a CDATA section"),
                 _ => {
@@ -462,6 +483,9 @@ impl<'a> Reader<'a> {
                     self.pos += 1;
                 }
             }
+        }
+        if let Some(sink) = sink {
+            push_text(sink, &self.text[from..self.pos]);
         }
         Ok(blank)
     }
@@ -614,7 +638,7 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
                 return r.fail("a CDATA section outside a text element");
             }
             r.pos += 9;
-            r.cdata()?;
+            r.cdata(failure_text(&stack, &mut case))?;
         } else if r.at("<!") {
             return r.fail("a document type or other declaration");
         } else if r.at("<?") {
@@ -657,7 +681,7 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
         } else {
             let in_text = stack.last().is_some_and(|f| f.kind.holds_text());
             let start = r.pos;
-            if !r.text()? && !in_text {
+            if !r.text(failure_text(&stack, &mut case))? && !in_text {
                 r.pos = start;
                 return r.fail("text between structural elements");
             }
@@ -667,6 +691,32 @@ pub fn read(bytes: &[u8], max_bytes: u64) -> Result<Vec<TestCase>, JunitError> {
         return r.fail("a second root element");
     }
     Ok(cases)
+}
+
+/// Appends raw text to `sink` with XML 1.0's line-end rule: `\r\n` and a
+/// lone `\r` read as `\n`.
+fn push_text(sink: &mut String, raw: &str) {
+    let mut rest = raw;
+    while let Some(at) = rest.find('\r') {
+        sink.push_str(&rest[..at]);
+        sink.push('\n');
+        rest = rest[at + 1..].strip_prefix('\n').unwrap_or(&rest[at + 1..]);
+    }
+    sink.push_str(rest);
+}
+
+/// The text of the failure or error being read, if the innermost open
+/// element is one.
+fn failure_text<'c>(stack: &[Frame<'_>], case: &'c mut Option<Case>) -> Option<&'c mut String> {
+    if !stack
+        .last()
+        .is_some_and(|f| matches!(f.kind, Kind::Failure | Kind::Error))
+    {
+        return None;
+    }
+    case.as_mut()
+        .and_then(|c| c.failures.last_mut())
+        .map(|f| &mut f.text)
 }
 
 /// Why a report whose suite counts more failures and errors than it holds
@@ -731,11 +781,34 @@ fn open(
             let Some(c) = case.as_mut() else {
                 return r.fail("an outcome outside a testcase");
             };
-            match kind {
-                Kind::Failure => c.failed = true,
-                Kind::Error => c.errored = true,
-                _ => c.skipped = true,
+            let kind = match kind {
+                Kind::Failure => {
+                    c.failed = true;
+                    FailureKind::Failure
+                }
+                Kind::Error => {
+                    c.errored = true;
+                    FailureKind::Error
+                }
+                _ => {
+                    c.skipped = true;
+                    return Ok(None);
+                }
+            };
+            let mut failure = CaseFailure {
+                kind,
+                type_name: None,
+                message: None,
+                text: String::new(),
+            };
+            for (key, value) in attributes {
+                match key {
+                    "type" => failure.type_name = Some(value),
+                    "message" => failure.message = Some(value),
+                    _ => {}
+                }
             }
+            c.failures.push(failure);
         }
         _ => {}
     }
@@ -764,6 +837,7 @@ fn finish(
         file: c.file,
         name: c.name,
         outcome,
+        failures: c.failures,
     });
     Ok(())
 }
@@ -806,17 +880,31 @@ pub(crate) fn write_vitest_shape(cases: &[TestCase]) -> String {
                 escape(&c.file),
                 escape(&c.name)
             ));
-            match c.outcome {
-                CaseOutcome::Passed => {}
-                CaseOutcome::Failed => out.push_str(
-                    "            <failure message=\"expected 1 to be 2\" type=\"AssertionError\">\
-                     \nAssertionError: expected 1 to be 2 &lt;x&gt;\n            </failure>\n",
-                ),
-                CaseOutcome::Errored => out.push_str(
-                    "            <error message=\"boom\" type=\"Error\"><![CDATA[Error: boom <]]>\
-                     </error>\n",
-                ),
-                CaseOutcome::Skipped => out.push_str("            <skipped/>\n"),
+            if c.outcome == CaseOutcome::Skipped {
+                out.push_str("            <skipped/>\n");
+            }
+            for f in &c.failures {
+                let element = match f.kind {
+                    FailureKind::Failure => "failure",
+                    FailureKind::Error => "error",
+                };
+                out.push_str(&format!("            <{element}"));
+                if let Some(message) = &f.message {
+                    out.push_str(&format!(" message=\"{}\"", escape(message)));
+                }
+                if let Some(type_name) = &f.type_name {
+                    out.push_str(&format!(" type=\"{}\"", escape(type_name)));
+                }
+                // vitest writes the text raw; a CDATA section stands for
+                // reporters that wrap it in one.
+                match f.kind {
+                    FailureKind::Failure => {
+                        out.push_str(&format!(">{}</{element}>\n", escape_text(&f.text)));
+                    }
+                    FailureKind::Error => {
+                        out.push_str(&format!("><![CDATA[{}]]></{element}>\n", f.text));
+                    }
+                }
             }
             out.push_str("        </testcase>\n");
         }
@@ -824,6 +912,39 @@ pub(crate) fn write_vitest_shape(cases: &[TestCase]) -> String {
     }
     out.push_str("</testsuites>");
     out
+}
+
+/// Text content escaped: `<` and `&`, and `>` so that no `]]>` stands in
+/// it; line breaks and tabs stay raw.
+#[cfg(test)]
+fn escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The failures a test case of `outcome` carries in this crate's tests: a
+/// vitest assertion for a failed case, a vitest error for an errored one,
+/// none otherwise. The error's text has `<`, which [`write_vitest_shape`]
+/// writes in a CDATA section.
+#[cfg(test)]
+pub(crate) fn failures_for(outcome: CaseOutcome) -> Vec<CaseFailure> {
+    let one = |kind, type_name: &str, message: &str, text: &str| CaseFailure {
+        kind,
+        type_name: Some(String::from(type_name)),
+        message: Some(String::from(message)),
+        text: String::from(text),
+    };
+    match outcome {
+        CaseOutcome::Failed => vec![one(
+            FailureKind::Failure,
+            "AssertionError",
+            "expected 1 to be 2",
+            "\nAssertionError: expected 1 to be 2 <x>\n",
+        )],
+        CaseOutcome::Errored => vec![one(FailureKind::Error, "Error", "boom", "Error: boom <")],
+        CaseOutcome::Passed | CaseOutcome::Skipped => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +977,26 @@ mod tests {
             file: String::from(file),
             name: String::from(name),
             outcome,
+            failures: failures_for(outcome),
+        }
+    }
+
+    /// A failed case with the one `<failure>` the report wrote for it.
+    fn failed(
+        file: &str,
+        name: &str,
+        type_name: Option<&str>,
+        message: Option<&str>,
+        text: &str,
+    ) -> TestCase {
+        TestCase {
+            failures: vec![CaseFailure {
+                kind: FailureKind::Failure,
+                type_name: type_name.map(String::from),
+                message: message.map(String::from),
+                text: String::from(text),
+            }],
+            ..tc(file, name, CaseOutcome::Failed)
         }
     }
 
@@ -980,6 +1121,211 @@ mod tests {
         }
     }
 
+    /// Every `<failure>` and `<error>` of a case reaches the port with its
+    /// `type`, its `message` and its text, so the verifier can tell an
+    /// assertion from another error (ADR-065, D6): vitest 4 and Node write
+    /// both as a `<failure>`.
+    #[test]
+    fn junit_carries_failures() {
+        let failures = |case_body: &str| {
+            let cases = one(case_body).expect(case_body);
+            assert_eq!(cases.len(), 1);
+            cases[0].failures.clone()
+        };
+        let f = |kind, type_name: Option<&str>, message: Option<&str>, text: &str| CaseFailure {
+            kind,
+            type_name: type_name.map(String::from),
+            message: message.map(String::from),
+            text: String::from(text),
+        };
+        use FailureKind::{Error, Failure};
+        assert_eq!(failures(""), vec![]);
+        assert_eq!(failures("<skipped/>"), vec![]);
+        assert_eq!(
+            failures("<skipped type=\"todo\" message=\"true\"/>"),
+            vec![]
+        );
+        assert_eq!(failures("<failure/>"), vec![f(Failure, None, None, "")]);
+        assert_eq!(failures("<error/>"), vec![f(Error, None, None, "")]);
+        // References resolved, CDATA taken as written, `\r\n` and a lone
+        // `\r` read as `\n`, as XML 1.0 reads them; other attributes left.
+        assert_eq!(
+            failures(
+                "<failure type=\"T&amp;\" message=\"a&#10;b\" x=\"y\">l1\r\nl2\r&lt;\
+                 <![CDATA[<raw>\r\n]]>&#13;end</failure>"
+            ),
+            vec![f(
+                Failure,
+                Some("T&"),
+                Some("a\nb"),
+                "l1\nl2\n<<raw>\n\rend"
+            )]
+        );
+        // Every one, in report order, beside a skip and output.
+        assert_eq!(
+            failures(
+                "<system-out>log</system-out><failure type=\"A\">a</failure><skipped/>\
+                 <error type=\"B\"><![CDATA[b]]></error><system-err>err</system-err>"
+            ),
+            vec![
+                f(Failure, Some("A"), None, "a"),
+                f(Error, Some("B"), None, "b")
+            ]
+        );
+    }
+
+    /// The failures of real reports, cut to a few cases each (ADR-065,
+    /// D6): vitest 4.1.12 (4.1.8 writes the same) and Node 24.23.0; paths
+    /// rewritten to the pod's workspace.
+    #[test]
+    fn junit_carries_real_failures() {
+        let vitest = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>
+<testsuites name=\"vitest tests\" tests=\"3\" failures=\"3\" errors=\"0\" time=\"0.35\">
+    <testsuite name=\"test/a.test.ts\" timestamp=\"2026-12-09T09:25:10.242Z\" hostname=\"h\" tests=\"3\" failures=\"3\" errors=\"0\" skipped=\"0\" time=\"0.35\">
+        <testcase classname=\"test/a.test.ts\" name=\"missing export\" time=\"0.000609278\">
+            <failure message=\"parseDate2 is not a function\" type=\"TypeError\">
+TypeError: parseDate2 is not a function
+ \u{276f} test/a.test.ts:11:32
+            </failure>
+        </testcase>
+        <testcase classname=\"test/a.test.ts\" name=\"timeout\" time=\"0.305852668\">
+            <failure message=\"Test timed out in 300ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with &quot;testTimeout&quot;.\" type=\"Error\">
+Error: Test timed out in 300ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with &quot;testTimeout&quot;.
+ \u{276f} test/a.test.ts:13:1
+            </failure>
+        </testcase>
+        <testcase classname=\"test/a.test.ts\" name=\"throws string\" time=\"0.000275128\">
+            <failure message=\"str\">
+Unknown Error: str
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>
+";
+        let cases = read_str(vitest).expect("vitest");
+        let got: Vec<(Option<&str>, Option<&str>, &str)> = cases
+            .iter()
+            .map(|c| {
+                assert_eq!(c.outcome, CaseOutcome::Failed);
+                assert_eq!(c.failures.len(), 1);
+                let f = &c.failures[0];
+                assert_eq!(f.kind, FailureKind::Failure);
+                (
+                    f.type_name.as_deref(),
+                    f.message.as_deref(),
+                    f.text.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    Some("TypeError"),
+                    Some("parseDate2 is not a function"),
+                    "\nTypeError: parseDate2 is not a function\n \u{276f} test/a.test.ts:11:32\n            "
+                ),
+                (
+                    Some("Error"),
+                    // A line break in an attribute reads as a space.
+                    Some(
+                        "Test timed out in 300ms. If this is a long-running test, pass a \
+                         timeout value as the last argument or configure it globally with \
+                         \"testTimeout\"."
+                    ),
+                    "\nError: Test timed out in 300ms.\nIf this is a long-running test, pass a \
+                     timeout value as the last argument or configure it globally with \
+                     \"testTimeout\".\n \u{276f} test/a.test.ts:13:1\n            "
+                ),
+                (None, Some("str"), "\nUnknown Error: str\n            "),
+            ]
+        );
+        let node = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<testsuites>
+\t<testcase name=\"assert fails\" time=\"0.002321\" classname=\"test\" file=\"/workspace/t.test.mjs\" failure=\"Expected values to be strictly equal:&#10;&#10;1 !== 2&#10;\">
+\t\t<failure type=\"testCodeFailure\" message=\"Expected values to be strictly equal:&#10;&#10;1 !== 2&#10;\">
+[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+1 !== 2
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  1 !== 2
+  
+      at TestContext.&lt;anonymous> (file:///workspace/t.test.mjs:4:37) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+\t\t</failure>
+\t</testcase>
+\t<testcase name=\"timeout\" time=\"0.201663\" classname=\"test\" file=\"/workspace/t.test.mjs\" failure=\"test timed out after 200ms\">
+\t\t<failure type=\"testTimeoutFailure\" message=\"test timed out after 200ms\">
+[Error [ERR_TEST_FAILURE]: test timed out after 200ms] { code: 'ERR_TEST_FAILURE', failureType: 'testTimeoutFailure', cause: 'test timed out after 200ms' }
+\t\t</failure>
+\t</testcase>
+\t<testsuite name=\"hooked\" time=\"0.001050\" disabled=\"0\" errors=\"0\" tests=\"1\" failures=\"1\" skipped=\"0\" hostname=\"h\">
+\t\t<testcase name=\"under beforeEach\" time=\"0.000319\" classname=\"hooked\" file=\"/workspace/t.test.mjs\" failure=\"failed running beforeEach hook\">
+\t\t\t<failure type=\"hookFailed\" message=\"failed running beforeEach hook\">
+Error [ERR_TEST_FAILURE]: failed running beforeEach hook
+    at async Promise.all (index 0) {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'hookFailed',
+  cause: Error: ECONNREFUSED
+}
+\t\t\t</failure>
+\t\t</testcase>
+\t</testsuite>
+\t<!-- tests 3 -->
+</testsuites>
+";
+        let cases = read_str(node).expect("node");
+        let got: Vec<(&str, Option<&str>)> = cases
+            .iter()
+            .map(|c| {
+                assert_eq!(c.outcome, CaseOutcome::Failed);
+                assert_eq!(c.failures.len(), 1);
+                (c.name.as_str(), c.failures[0].type_name.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("assert fails", Some("testCodeFailure")),
+                ("timeout", Some("testTimeoutFailure")),
+                ("under beforeEach", Some("hookFailed")),
+            ]
+        );
+        // The cause's name is in the text, on the line after the failure
+        // type, as written.
+        let text = &cases[0].failures[0].text;
+        assert!(
+            text.contains(
+                "\n  failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Expected values to be strictly equal:\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("TestContext.<anonymous>"), "{text}");
+        assert_eq!(
+            cases[0].failures[0].message.as_deref(),
+            Some("Expected values to be strictly equal:\n\n1 !== 2\n")
+        );
+        assert!(
+            cases[2].failures[0]
+                .text
+                .contains("\n  failureType: 'hookFailed',\n  cause: Error: ECONNREFUSED\n")
+        );
+    }
+
     #[test]
     fn junit_testcase_attributes() {
         let read_case =
@@ -1029,7 +1375,7 @@ mod tests {
             read_str(text),
             Ok(vec![
                 tc("a.ts", "x", CaseOutcome::Passed),
-                tc("a.ts", "x", CaseOutcome::Failed),
+                failed("a.ts", "x", None, None, ""),
                 tc("a.ts", "x", CaseOutcome::Passed),
             ])
         );
@@ -1286,7 +1632,13 @@ AssertionError: expected 28 to be 29\n\
             read_str(text),
             Ok(vec![
                 tc(f, "dates > adds a day", CaseOutcome::Passed),
-                tc(f, "dates > leap year", CaseOutcome::Failed),
+                failed(
+                    f,
+                    "dates > leap year",
+                    Some("AssertionError"),
+                    Some("expected 28 to be 29"),
+                    "\nAssertionError: expected 28 to be 29\n\u{276f} packages/lib/a.test.ts:12:5\n"
+                ),
                 tc(f, "dates > todo", CaseOutcome::Skipped),
             ])
         );
@@ -1375,7 +1727,13 @@ Error: boom\n\
             Ok(vec![
                 tc(NO_FILE, "top level", CaseOutcome::Passed),
                 tc(NO_FILE, "deep case", CaseOutcome::Passed),
-                tc(NO_FILE, "reads", CaseOutcome::Failed),
+                failed(
+                    NO_FILE,
+                    "reads",
+                    Some("testCodeFailure"),
+                    Some("boom"),
+                    "\nError: boom\nat TestContext.<anonymous> (/workspace/test/db.test.js:9:11)\n\t\t\t"
+                ),
                 tc(NO_FILE, "skipped one", CaseOutcome::Skipped),
                 tc("test/later.test.js", "later", CaseOutcome::Passed),
             ])

@@ -1960,6 +1960,56 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   appends failed with `Cannot fork` under load, as 2 of 5
   `oci-acceptance` runs of `replica::artifact_placement` did; at 5, none
   of 1,800.
+- `boneli-verifier-replica` (part 2 of #17, ADR-065 D3 to D6, still
+  proposed): the `Verifier` adapter over the `Git` and `Replica` ports,
+  with no other dependency. `verify_citations` reads each cited path
+  once from the fetched base and compares the quote line by line, with
+  `\r\n` read as `\n` and ASCII spaces and tabs trimmed at both ends and
+  nothing else normalized; the domain's precheck is applied again, a
+  path that is no regular file or a start line past the end is
+  `Unverifiable`, and other text, a quote past the end included, is
+  `Mismatch`. `check_reproduction` requires the test to add exactly one
+  regular file, refuses a test that touches a runner path (equal,
+  beneath or above) or a babel-plugin-macros configuration or macro
+  module name, and refuses a base symlink at such a path, all before any
+  pod; then it runs the file whole in one `Verify` pod with no broker,
+  opened from the snapshot of the base with the test, closes the pod on
+  every path and maps the report to a `TestStatus` (a failed case named
+  after the file is `FailedToBuild`, a skipped case `Unknown`). A failed
+  case is `FailedOnAssertion` only when every failure the runner wrote
+  for it is a failed assertion (vitest's `type="AssertionError"` or
+  plain `Error`, which `expect.extend` matchers, `toSatisfy` and
+  `toHaveBeenCalledWith` throw, or Node's `testCodeFailure` whose cause
+  is `AssertionError [ERR_ASSERTION]`); a per-test timeout (vitest's
+  `Test timed out in`, Node's `testTimeoutFailure`) is `TimedOut`, and
+  any other error inside a case, a hook's error (vitest's `Hook timed
+  out in` included), an unknown or a missing type is `Errored`. A
+  failure whose message or text shows a missing symbol (`is not a
+  function`, `is not defined`, `is not a constructor`, a missing export
+  used as an object `Cannot read properties of undefined (reading `, a
+  missing module `Cannot find module ` from a dynamic `import()`, a
+  missing export of a mocked module `[vitest] No "`) is `Errored`
+  also when `toThrow`, `rejects`, `toMatchObject`, `assert.throws` or
+  `assert.rejects` caught it, and so is Node's `assert.throws` or
+  `assert.rejects` whose `actual` is a `TypeError` or a
+  `ReferenceError` (measured on vitest 4.1.8 and 4.1.12, Node 22.22.2,
+  22.23.4 and 24.23.0; the last three phrases on vitest 4.1.12 under
+  Node 22.22.2). For that, the `Replica` port's `TestCase` carries
+  `failures`: every `<failure>` and `<error>` of the case with its
+  `type`, `message` and text, which `boneli-replica-toml`'s reader now
+  keeps; new contract clause `case-failures-are-carried`, failed by a
+  mutant that drops them. A product crash whose message carries these
+  words cannot be reproduced yet and is refused by design (ADR-065 D6;
+  structural fix tracked in #266). ADR-065 D6 requires of part 3 that
+  the reproduction run and the third run, both on base plus the test,
+  agree on the status and on each case's failure classification, else
+  the result is `Unknown`, so a one-off fault of the environment never
+  counts as a fixed bug. The babel-plugin-macros name rule also refuses names the
+  plugin's resolver reaches from a `./macro.js` or `./macro.cjs` import
+  (`macro.js.js`, `macro.cjs.js`, `macro.js.ts`).
+  `outcome::file_status_against` applies ADR-065 D1's comparison with
+  the base run of the same file for the fix gate. `verify_fix` fails
+  closed until part 3. Nothing wires the crate yet (#32).
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`

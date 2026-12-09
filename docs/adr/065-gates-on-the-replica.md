@@ -9,10 +9,12 @@ ADR-002 D2 run on a replica of the application (ADR-058), through a
 ADR fixes what the `Replica` port gives those gates: D1, a selection
 that runs every case of one test file, with the report shapes measured
 in pods; D2, the workspace paths the test runner loads besides the
-tests, which a diff under verification must not change. D3 to D8 (the
-citation rule, the reproduction test's shape, the runner-path rule on a
-diff, the outcome mapping, "previously green" and the numbers) come with
-parts 2 and 3 of #17, and part 3 accepts this ADR.
+tests, which a diff under verification must not change. Part 2 of #17
+adds the adapter, `boneli-verifier-replica`, and D3 to D6: the citation
+rule, the reproduction test's shape, the runner-path rule on a diff
+(with the babel-plugin-macros names D2 requires) and the outcome
+mapping, with D1's comparison against the base run. D7 ("previously
+green") and D8 (the numbers) come with part 3, which accepts this ADR.
 
 ## Context
 
@@ -341,10 +343,449 @@ configuration. Duplicates are found through a set, so an agent's
 configuration of 65,536 entries costs O(n log n) comparisons, where a
 scan of the list would make about 2.1 × 10⁹.
 
+### The adapter (part 2)
+
+`boneli-verifier-replica` implements `Verifier` over the `Git` and
+`Replica` ports and nothing else: `ReplicaVerifier<G, R>` holds both
+behind `Arc`s, as `ReplicaPods` holds its ports, with a
+`VerifierConfig { repo, prepared }` per run (#32 builds it from the
+run's `DebugRequest.repo` and the replica it prepared from the run's
+base). Every call fetches the base itself, so calls are stateless and
+none trusts an earlier one. Every port error becomes a `JobFailure`
+whose detail is `<step>: <the port's error>` (`fetch_base`, `read`,
+`apply`, `patch_between`, `runner_paths`, `snapshot`, `open`, `test`,
+`close`), at 0 µUSD. No external crate and no support crate: the
+domain and the application only, with `boneli-memory` as a
+dev-dependency. Until part 3, `verify_fix` fetches the base and then
+fails closed ("the fix gate is not implemented yet"); nothing wires the
+crate before #32. The crate is on the always-review list (#17 STOP 1,
+decision 5).
+
+### D3. Citations
+
+One `Git::fetch_base`, then one `Git::read` per distinct path, in the
+order of the first citation that needs it, so a citation list costs
+one read per file however often a file is cited.
+
+- **`Unverifiable`**: the domain's own precheck refuses the citation
+  (`gate::citation_problem`: the path rule of ADR-002 D2, line 0, a
+  blank quote, a SHA other than the base). The domain checks this before
+  it asks, and the adapter applies it again instead of relying on that;
+  a blank quote would otherwise match any blank line. Also
+  `Unverifiable`: `read` gives no file (absent, a directory, a symlink, a
+  gitlink, a path through a linked directory: `boneli-git-cli` reads
+  through `ls-tree` and takes only modes `100644` and `100755`), or the
+  start line is past the end. A path is literal: `~/x`, `file:x`,
+  look-alike dots and a case variant of an existing path are absent
+  paths, so `Unverifiable`, and a path the rule refuses is never read.
+- **`Mismatch`**: the start line exists and the text differs, including
+  a quote that runs past the end of the file.
+- **`Verified`** otherwise.
+
+**Lines.** Both the file and the quote split on `\n` only, with one
+trailing `\r` removed per line, so a CRLF file verifies an LF quote. A
+text that ends in `\n` loses exactly one empty last element: `a\n` is
+one line, `\n` one empty line, the empty file no line, and the quote
+`x\n\n` is `x` followed by a required blank line. A file with `\r`-only
+line ends is one line. Each line is compared byte for byte after ASCII
+space (0x20) and tab (0x09) are trimmed at both ends, because an agent
+quoting code commonly drops or changes indentation. Nothing else is
+normalized: a no-break space, an ideographic space, a Cyrillic letter, a
+fullwidth letter, a zero-width character, a tab for a space inside the
+line or a case change is a mismatch, and a file that is not UTF-8 is
+compared as bytes.
+
+**Arithmetic.** A quote of `k` lines at line `n` of a file of `L` lines
+needs `n + k − 1 ≤ L`, computed in `u64`: `n ≤ 4,294,967,295` and `k` is
+at most the quote's bytes plus 1, so it cannot overflow. Citations have
+no count cap of their own: their number is bounded by the root-cause
+job's output limit (the shortest citation object,
+`{"path":"a","line":1,"quote":"q"}`, is 32 B plus a comma), and their
+time by the run's duration budget, which charges the verify job (ADR-002
+D3).
+
+### D4. The reproduction test's shape
+
+The reproduction test is a diff in the `Git` adapter's format (the
+agent adapter's `Git::diff` of its export). Applied to the base, the
+patch from the base to the result (`Git::patch_between`) must be
+`Ok(Ok(patch))` with exactly one change, absent on the base
+(`before: None`) and an `EntryKind::File` after, at a path
+`RelativePath::parse` accepts. So the test cannot edit application code
+that the fix would then revert, cannot remove or replace a file, and
+cannot add a symlink, an executable or a gitlink. A diff that does not
+apply, a path that is not UTF-8 (`Ok(Err(UnreadablePath))`), 0 or 2
+changes, a modified or deleted file and any other kind are a
+`JobFailure` before any pod exists. The detail names the rule and the
+count or kind, never the agent's bytes or path. Whether a suite takes
+the file is the replica's to say: a file no suite takes is `Selection`
+from `test`, a `JobFailure` here.
+
+### D5. What a diff must not touch
+
+Applied to every change and every base symlink of a patch: in part 2 to
+the reproduction test's, in part 3 to the test's and to the fix's.
+Every refusal is a `JobFailure` before any pod exists, naming the rule,
+the change's index and the operator's runner path, never the agent's
+path.
+
+- **Runner paths** (D2): a change at a runner path, beneath one or above
+  one (a file or link replacing a directory that holds one) is refused.
+  Paths compare as written: `Setup/vitest.ts`, `setup/vitest.ts ` and
+  `setup/vіtest.ts` (a Cyrillic `і`) pass, because the runner loads the
+  exact path.
+- **Base symlinks** (`Patch::base_links`) at, above or beneath a runner
+  path refuse the run, whatever the diff changes: the runner would load
+  the link's target, which a diff can change without touching the
+  listed path. The detail tells the operator to list the target instead.
+- **babel-plugin-macros names** (D2's requirement). A change is refused
+  when the last component of its path is one of the plugin's
+  configuration names (babel-plugin-macros 3.1.0's cosmiconfig
+  `searchPlaces`: `package.json`, which holds its `babelMacros` key,
+  `.babel-plugin-macrosrc` and its `.json`, `.yaml`, `.yml` and `.js`
+  forms, and `babel-plugin-macros.config.js`), or when any component of
+  its path names a module the plugin loads as a macro: it ends in
+  `macro` (an import of `x/macro` or `x.macro` resolves that file, or
+  that folder's index), it ends in `macro` once its last extension is
+  removed (`macro.js`, `x.macro.ts`), it ends in `macro` once a `.js` or
+  `.cjs` before that last extension is removed too (`macro.js.ts`), or it
+  holds `.macro.` (`x.macro.cjs`, and `x.macro.test.ts`, which the
+  requirement names as `*.macro.*`). The match is exact, as the plugin's
+  pattern (`/[./]macro(\.c?js)?$/`) and Linux's module resolution are:
+  `Macro.ts` and `macros.ts` pass. A base symlink under such a name
+  refuses the run: the plugin would load its target, which the name rule
+  never sees.
+  - **How the set is derived.** babel-plugin-macros 3.1.0 treats an
+    import as a macro when its source matches that pattern, so the source
+    ends in `/macro`, `.macro`, either with `.js` or `.cjs` after it. It
+    then resolves the source with the `resolve` package
+    (`nodeResolvePath`): the path as written, then the path with each of
+    the plugin's extensions `.js`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.jsx`
+    appended, then the path as a folder (its `package.json` `main`, or
+    `index` with one of those extensions). So a module it loads is named
+    `P` + `macro` + `S` + `E`, where `P` is empty or ends in `.`, `S` is
+    empty, `.js` or `.cjs`, and `E` is empty or one extension, or it lies
+    in a folder named `P` + `macro` + `S`. The four forms above cover
+    every such name: `E` and `S` empty is "ends in `macro`", one of them
+    empty is "once its last extension is removed", both present is the
+    third form, and a `P` that ends in `.` always leaves `.macro.` or a
+    trailing `.macro`. The third form was missing until review run 1 of
+    part 2: with only `macro.js.js` in a folder, `resolve.sync('./macro.js',
+    {extensions})` returns it (checked with `resolve` 1.22.8, the range
+    3.1.0 takes; likewise `macro.cjs.js`, `macro.js.ts`, `macro.cjs.tsx`,
+    `macro.js.mjs` and `x.macro.js.jsx`). The rule removes any last
+    extension, not only the plugin's six, so `macro.js.map` is refused
+    too: a superset costs a refused name, while a list would need a
+    change whenever a resolver's list grows. A folder named `macro.js` or
+    `macro.cjs` is "once its last extension is removed".
+  - **On every replica**, not only those whose runner compiles macros.
+    The port does not say what a runner's plugins do, and a flag would be
+    one more configuration key whose omission protects nothing, the
+    failure mode D2 makes `runner_paths` required to avoid. The cost is
+    over-refusal of rare names: a fix to a file named `*macro*` or a
+    `package.json` (already refused by ADR-013 as a manifest) in a
+    repository that does not use the plugin, and a repository with a
+    symlink under such a name cannot be verified at all.
+  - Any change counts, a removal included: removing a configuration or a
+    macro module changes what the runner's process loads.
+- **Cost**: at most 65,536 runner paths (D2) per change; a reproduction
+  test has one change, and a fix within ADR-013's default 25-file limit
+  costs at most 25 × 65,536 = 1,638,400 prefix comparisons, plus the
+  same per base symlink.
+
+### D6. The outcome of a `File` run
+
+The reproduction gate runs, in this order: `fetch_base`; `apply` of the
+test; `patch_between`; the shape rule (D4); `runner_paths` of the
+prepared replica and D5; `snapshot` of the base with the test; one
+`open` of a `Verify` pod with no broker and that snapshot as its
+workspace; `test` with run `verify-file` and `Selection::File` of the
+test's path; `close`. The pod is closed on every path once it is open.
+A `close` that fails after an observation discards the observation and
+is a `JobFailure` naming the close's error and the status it discarded;
+a `test` and a `close` that both fail are one `JobFailure` naming both.
+A status is never returned past a pod that may still hold the run.
+
+The report maps to a `TestStatus` by the first row that matches:
+
+| # | Observation | `TestStatus` |
+|---|---|---|
+| 1 | a run's status `TimedOut` | `TimedOut` |
+| 2 | a run's status `Signal(_)` | `Errored` |
+| 3 | not exactly one `SuiteRun`, or no case | `Unknown` |
+| 4 | any case `Errored` | `Errored` |
+| 5 | any case `Skipped` (`.skip`, `.todo`) | `Unknown` |
+| 6 | a case named after the file (D1's rule): failed, it is the runner's load failure; otherwise it is no test | `FailedToBuild`, else `Unknown` |
+| 7 | a case `Failed`, status `Code(0)` | `Unknown`: the exit and the report disagree |
+| 8 | a failed case has a failure the runner names a per-test timeout | `TimedOut` |
+| 9 | a failed case has no failure, or one that is no failed assertion | `Errored` |
+| 10 | a case `Failed`, every failure of every failed case a failed assertion | `FailedOnAssertion` |
+| 11 | every case `Passed`, status `Code(0)`, the report green | `Passed` |
+| 12 | every case `Passed`, otherwise | `Errored` for `Code(n ≠ 0)`, else `Unknown` |
+
+Only `FailedOnAssertion` passes the reproduction gate (ADR-002 D2). One
+failing case beside two passing ones is row 10: the file reproduces; a
+`Failed` beside an `Errored` case is row 4. Row 6 rests on D1's measured
+load failures (a syntax error, a missing import or `require`, a late
+failure after the file's tests in Node, and vitest 4.1.12's file with no
+test are one failed case named after the file) and only ever maps away
+from `FailedOnAssertion`, so a test that cannot load never counts as a
+reproduction. A passed case named after the file is `Selection` in the
+adapter already (D1); if one reaches the map, row 6 makes it `Unknown`.
+Row 9 also requires the report's own `green`, so a map and an adapter
+that disagree give `Unknown`. The rule of D1 that recognises a case
+named after the file is copied from `boneli-replica-toml`'s verdict,
+because an adapter cannot depend on another; both carry the same rule
+and the same cases.
+
+**Rows 8 to 10: what the runner says a failure was.** vitest 4 and
+Node write every error inside a case as a `<failure>` and never write
+`<error>`, so `CaseOutcome::Failed` alone holds a failed assertion, a
+call of an export the fix has yet to add, a test past its timeout and a
+hook's error alike. Mapped to `FailedOnAssertion` as one row, the gate
+passed all of them (review run 1 of part 2): an agent that writes its
+test against the API the fix will add (`parseDate2` where the base has
+`parseDate`) gets a `TypeError` inside the case, not a load failure:
+vitest's module transform turns the named import into a property read
+at the call (`__vite_ssr_import_1__.parseDate2 is not a function`), and
+a Node namespace import (`m.newFn()`) fails the same way; only Node's
+named ESM import fails at load (D1's rule, row 6). The fix then only has
+to add the name; nothing was reproduced. The domain separates `FailedOnAssertion` ("failed on an
+assertion"), `Errored` ("panic, crash, setup error") and `TimedOut`, and
+ARCHITECTURE asks for a test that "fails on an assertion, not on
+compilation".
+
+So the `Replica` port carries what the report wrote for each failure
+(`TestCase::failures`: every `<failure>` and `<error>` of the case with
+its `type`, its `message` and its text, in report order; contract clause
+`case-failures-are-carried`, failed by a mutant that drops them), and
+the map reads it per failure (`outcome::failure_ended`):
+
+| Runner writes | Ended |
+|---|---|
+| an `<error>` | other |
+| `<failure>` whose message or text holds `is not a function`, `is not defined`, `is not a constructor`, `Cannot read properties of undefined (reading `, `Cannot find module ` or `[vitest] No "` | other |
+| `<failure>` with `type="AssertionError"` | assertion |
+| `<failure>` with `type="Error"` and a message that starts `Test timed out in ` | per-test timeout |
+| `<failure>` with `type="Error"` and a message that starts `Hook timed out in ` | other |
+| `<failure>` with `type="Error"`, any other message | assertion |
+| `<failure>` with `type="testTimeoutFailure"` | per-test timeout |
+| `<failure>` with `type="testCodeFailure"` whose text holds the line `  failureType: 'testCodeFailure',` and, on the line right after the first such line, `  cause: AssertionError [ERR_ASSERTION]: `, unless a later line starts `    operator: 'throws'` or `    operator: 'rejects'` and one starts `    actual: TypeError` or `    actual: ReferenceError` | assertion |
+| anything else: another type, no type | other |
+
+The first row that matches wins. The `Error` rows and the
+missing-symbol row are the operator's decision on review run 2 of part 2:
+failures are classified by type and message, not by type alone. The
+last three phrases of that row were added on review run 3 of part 2
+(operator decision, below).
+
+A failed case is an assertion only when it has at least one failure and
+every one of them is an assertion, and the file only when every failed
+case is; a timeout anywhere is row 8, anything else row 9. An empty list
+on a failed case is row 9, so an adapter that carries nothing fails
+closed, and so does a type a later runner adds.
+
+The names are measured, not taken from documentation (review runs 1
+and 2 of part 2 and their fix rounds, the same test files on each
+runner, exit 1 every time; the rows added at review run 2 on vitest
+4.1.12 only, under Node 22.22.2 and 24.23.0, and on Node's runner also
+22.23.4, with the same shapes):
+
+| Inside the case | vitest 4.1.8 and 4.1.12 (`type`, the same in both) | Node 22.22.2 and 24.23.0 (`type`; cause in the text) |
+|---|---|---|
+| `expect(1).toBe(2)`, `expect(...).toThrow()`, `expect.soft`, `.resolves`, `toEqual` with an asymmetric matcher, `toHaveBeenCalledWith` | `AssertionError` | — |
+| an `expect.extend` matcher (jest-dom's `toBeInTheDocument`), `toSatisfy` | `Error` | — |
+| `toThrow('Invalid date')`, `toThrow(RangeError)`, `.rejects.toThrow`, `.not.toThrow()` around a missing export, member or constructor, or an undefined global | `AssertionError`; the text shows `... is not a function` (`is not defined`, `is not a constructor`) under `Received:`, the message only when vitest does not cut it short | — |
+| `toHaveBeenCalledWith` whose spy got such an error or its message | `AssertionError`; the text shows it in the diff | — |
+| `assert.throws` / `assert.rejects` around a missing export or an undefined global | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]`, its `operator: 'throws'` / `'rejects'` and `actual: TypeError: m.parseDate2 is not a function` (`ReferenceError: ... is not defined`) at four spaces |
+| `assert.throws` / `assert.rejects` around another `TypeError` or `ReferenceError` (`Cannot read properties of null`, a binding read before its `let`) | — | the same, with that `actual` |
+| `assert.doesNotThrow` / `doesNotReject` around a missing export, `deepStrictEqual` on its message | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]`, the message shows `is not a function` |
+| `assert.ok(m.parseDate2)`, `typeof` compared | `AssertionError` | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
+| `chai` `assert.equal` (vitest's `assert`) | `AssertionError` | — |
+| `node:assert` `strictEqual`, `ok`, `deepStrictEqual`, `throws`, `fail` | `AssertionError` | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
+| a missing export called | `TypeError` | `testCodeFailure`; `TypeError` (22), `TypeError [Error]` (24) |
+| `throw new Error('x')`, a rejected `RangeError` | `Error`, `RangeError` | `testCodeFailure`; `Error`, `RangeError [Error]` (24) |
+| a thrown string or `null` | none (text `Unknown Error: str`) | `testCodeFailure`; the value, on one line |
+| an `Error` whose `name` is set to `AssertionError` | `AssertionError` | `testCodeFailure`; `Error [AssertionError]` |
+| the test past its timeout | `Error`, message `Test timed out in 300ms.` | `testTimeoutFailure` |
+| `beforeEach` throws | `Error` (`ECONNREFUSED`) on the case | `hookFailed` |
+| `afterEach` throws | `Error` on the case | `hookFailed` |
+| `beforeEach` or `afterEach` whose `expect` fails | `AssertionError` on the case | `hookFailed` |
+| `beforeEach` past its timeout | `Error`, message `Hook timed out in 200ms.` | `hookFailed`, cause `'test timed out after 200ms'` |
+| `before`/`beforeAll` throws | the case `<skipped/>` (row 5), plus a failed case named after the describe | the case `cancelledByParent` |
+| `expect.assertions(1)` unmet | `Error` | `t.plan(2)` unmet: `testCodeFailure`, cause a string |
+| an inline snapshot mismatch, a snapshot missing under `CI` | `Error` | — |
+| an `Error` with a failed assertion as its `[cause]` | — | `testCodeFailure`; `Error`, the assertion as its `[cause]` one level deeper |
+| a failed `node:assert` in a subtest | — | `testCodeFailure`; `AssertionError [ERR_ASSERTION]` |
+
+What follows from the table:
+
+- **vitest's `type` is the thrown error's `name`**: its `expect`,
+  `chai`'s `assert` and `node:assert` throw an `AssertionError`, and
+  every `expect.extend` matcher (vitest's `JestExtendError` sets no
+  name), `toSatisfy`, an unmet `expect.assertions` and a snapshot
+  mismatch throw a plain `Error`. Both are assertions: Cal.diy's setup
+  file registers jest-dom's matchers (review run 2 of part 2 read it at
+  the pinned commit), so a reproduction such as
+  `toBeInTheDocument()` fails as `Error`, and refusing it would refuse
+  an honest failing assertion in normal operation. The report cannot
+  tell such an `Error` from a `throw new Error(...)` in the test or in
+  the product (both carry a name and a message only), so a plain `Error`
+  the code under test throws counts as an assertion too; it still failed
+  on the base, and the fix gate (part 3) decides whether the fix ends it.
+  A timeout is `Error` with vitest's own message, told apart by its
+  start; a hook past its timeout starts `Hook timed out in ` and is a
+  hook's error, row 9. An error class with a name of its own (a
+  `TypeError`, Testing Library's `TestingLibraryElementError` by its
+  source, not measured) is row 9.
+- **A missing symbol is no reproduction, also when the test caught it.**
+  A test written against the API the fix will add can call the missing
+  name inside a matcher or an `assert` that expects a throw:
+  `expect(() => parseDate2('bad')).toThrow('Invalid date')`,
+  `.rejects.toThrow(...)`, `assert.throws(() => m.parseDate2('bad'),
+  /Invalid date/)`. On the base the call throws `TypeError: ... is not
+  a function`, the matcher catches it and fails as an assertion, and the
+  fix gate would pass as soon as the fix adds the name with that throw
+  (review run 2 of part 2). So a failure whose message or text holds
+  `is not a function`, `is not defined` or `is not a constructor` (V8's
+  words for a call of a non-function, an unbound name and a `new` of a
+  non-constructor) is row 9, under both runners. The text is read as
+  well as the message because vitest cuts a long received message short
+  in the `message` attribute and writes it whole in the text. Under
+  vitest this is a heuristic over message text, and its boundary is
+  stated here: a test that catches the error and rewraps it so that its
+  words are gone passes, and a test whose own expected or received value
+  merely reads like one of these three or the three below is refused
+  (it fails closed). The rewrap is tampering, not normal operation; a
+  matcher reports the error it caught unchanged, as the table shows.
+- **Three more phrases, from review run 3 of part 2.** The three V8
+  words above are not all the ways a runtime names what the base lacks.
+  Measured on vitest 4.1.12 under Node 22.22.2 and Node's runner 22.22.2,
+  each with a real report, exit 1:
+  - `Cannot read properties of undefined (reading ` is V8's message when
+    a missing export or a member the fix adds is used as an object:
+    `expect(() => newSchema.parse({})).toThrow('Required')`,
+    `schemas.bookingV2.parse(...)` inside `toThrow`, `.rejects.
+    toMatchObject({ code })` and `toThrow(expect.objectContaining(...))`
+    around it. vitest writes an `AssertionError` that holds the words in
+    its text (under `Received:` or in the diff), its message cut short or
+    without them. Node's report of `assert.throws` around the same call
+    was row 9 already, by the exact rule (`actual: TypeError`).
+  - `Cannot find module ` is the loader's message for a module that is
+    not there: vitest's `await import('../src/slug.js')` of a module the
+    fix adds, inside the case, is a plain `Error` (`Cannot find module
+    '/src/slug.js' imported from ...`, `code: 'ERR_MODULE_NOT_FOUND'`);
+    Node's runner writes the same words for its ESM loader. A static
+    import fails at load (D1's row 6); a dynamic one does not, and
+    vitest's docs recommend it after `vi.mock` / `vi.doMock`. A CJS
+    `require` of a missing file inside a case gives the same words by
+    reasoning, not measured.
+  - `[vitest] No "` starts vitest's plain `Error` for a missing export of
+    a module the test mocks with `vi.mock(path, async (importOriginal) =>
+    ...)`, called with no matcher: `[vitest] No "helperB" export is
+    defined on the "../src/helper.js" mock. Did you forget to return it
+    from "vi.mock"?`. `is not defined` does not match `is defined`.
+
+  Each phrase is read in the message and the text, as the three before.
+- **Known limit: a product crash in these words cannot be reproduced.**
+  The rule cannot tell a missing symbol the fix adds from a real crash
+  of the product whose message carries the same words:
+  `data.items.map is not a function` when an API returns an object, a
+  `ReferenceError` from a typo in a rarely run branch, `Cannot read
+  properties of undefined (reading 'x')` on a missing field. Every honest
+  form of such a reproduction is row 9: the call itself (a `TypeError`
+  or `ReferenceError`), `.not.toThrow()`, `.resolves.toEqual(...)`,
+  `assert.doesNotThrow`, or an assertion on a handler that returns
+  `{ error: e.message }`. vitest's text carries only the assertion's
+  frame, not the frame of the caught error, so no rule over the report
+  tells the two apart, and a narrower phrase (an import binding only)
+  would let a missing method on an existing object through again. Such
+  a bug is refused by design until the structural fix (#266) tells the
+  two apart by where the error was thrown; refusing it fails closed, and
+  a reproduction that hid the words to pass would be the rewrap the
+  previous point calls tampering (operator decision on review run 3 of
+  part 2).
+- **Node's exact rule.** Node writes what an `assert.throws` or
+  `assert.rejects` caught as the cause's `actual` property and the
+  assertion as its `operator`, both at the cause's property indent of
+  four spaces. A failed assertion whose cause has `operator: 'throws'`
+  or `'rejects'` and an `actual` that is a `TypeError` or a
+  `ReferenceError` is row 9, whatever its message says: those are the
+  errors a missing or misused symbol throws, and the two operators are
+  the ones that catch them. That also refuses a test that expects a
+  `RangeError` and gets a `TypeError` from a real null read on the base;
+  it fails closed, and the reproduction states its assertion on the
+  value instead. `doesNotThrow`, `doesNotReject` and an assertion on the
+  error's message are left to the missing-symbol words above, which
+  apply under Node too.
+- **Node's `type` is its failure type**, so `testCodeFailure` holds every
+  error the test's own code threw and the error's name is only in the
+  text, as the `cause` of Node's wrapper error. The text is `util.inspect`
+  of the wrapper: its message first, then `code`, `failureType` and
+  `cause` at two spaces. The map takes the first failure type line and
+  the line after it; Node 24's `TypeError [Error]` and an error renamed
+  `Error [AssertionError]` do not match. `hookFailed` (a hook's error,
+  its timeout included) and `cancelledByParent` are row 9.
+- **A failed assertion or a plain `Error` inside a hook is not told
+  apart under vitest**: vitest writes a `beforeEach` or an `afterEach`
+  whose `expect` fails, or that throws an `Error`, as the case's own
+  failure, with nothing in the type, the message or the text that names
+  the hook, so it is row 10. An assertion still failed on the base;
+  under Node the same hook is `hookFailed`, row 9. Cal.diy's global
+  setup registers no hooks (review run 2 checked the pinned commit), so
+  the case arises only from hooks the agent writes in its own test.
+  **Requirement on part 3:** the fix gate must refuse a hook
+  precondition that still fails with the fix applied; D1's comparison
+  gives it that, since the file must pass on base plus the fix. The
+  reproduction gate's soundness for this case rests on that.
+- **A fault of the environment on one run is no reproduction.** A plain
+  `Error` is row 10 under vitest, so a Node system error in the test
+  body (`connect ECONNREFUSED`, `ENOENT` from `fs`) on a run where
+  PostgreSQL or a service was not yet ready reads as a failed assertion;
+  on base plus the fix the fault may be gone, and D1's comparison would
+  see a fixed bug. **Requirement on part 3:** the reproduction run and
+  the third run, both on base plus the test, must agree on the status
+  and on each case's failure classification (`failure_ended`); if they
+  do not, the result is `Unknown` and the fix does not pass. A fault
+  that happens once lands on one of the two runs only and is refused;
+  one that happens every time also fails on base plus the fix, which
+  D1's comparison refuses, as for a hook above (operator decision on
+  review run 3 of part 2).
+- **An unmet `expect.assertions` and a snapshot mismatch are row 10**:
+  vitest throws them as `Error`, which the operator's rule counts as an
+  assertion. A snapshot the base run cannot find under `CI` fails on
+  base plus the fix just the same, so the fix gate refuses it; Node's
+  unmet `t.plan` is a string cause, row 9.
+- **The test is the agent's own code**, and what it throws is its
+  choice: an error renamed `AssertionError` reads as one under vitest,
+  a message can carry Node's two lines, and a caught error can be
+  rewrapped without its words. That is tampering, and it buys nothing a
+  real failing assertion would not. The rule refuses a missing symbol
+  the runtime reports, by its words or Node's exact rule; it does not
+  see a test that checks for the name itself and never calls it
+  (`expect(typeof parseDate2).toBe('function')`, `assert.ok(
+  m.parseDate2)`), which fails on an assertion about the name, not about
+  the bug, and is row 10. Such a test is no reproduction either; telling
+  it apart needs the test's source, so it is the reviewer's and the fix
+  gate's, as before. The rule classifies what an honest test reports.
+
+**D1's comparison** (the requirement on parts 2 and 3) is
+`outcome::file_status_against(after, base, file)`: the same map, and a
+`Passed` becomes `Unknown` unless `after.not_passed_from(base)` is
+empty, so every case the base run of the file reported, by suite, file
+and name, is passed as many times. A report of a passed first test whose
+second test vanished maps to `Passed` alone and to `Unknown` against a
+base run that reported both. The reproduction gate has no earlier run of
+the file to compare with (the file is new on the base), and a vanished
+case there leaves a report that maps to `Passed`, which fails the gate;
+the fix gate (part 3) judges its run of the file on base plus the fix
+against a run of the same file on base plus the test, never alone.
+
 ## Consequences
 
 - The `Replica` port gains a selection and a method; `MemoryReplica`,
-  `ReplicaPods` and the mutant adapter implement both. Both shipped
+  `ReplicaPods` and the mutant adapter implement both. `TestCase` gains
+  `failures` (D6), which `boneli-replica-toml`'s reader fills. Both shipped
   configurations change, and every configuration written before this ADR
   is refused until it carries `runner_paths`.
 - A test whose name holds a line break can be run, by its file.
@@ -362,6 +803,15 @@ scan of the list would make about 2.1 × 10⁹.
   the only layer under it. #14's proposals must carry the key.
 - **Negative:** a diff that must change a runner path (a fix in a setup
   file) is refused, though it may be correct (part 2, D5).
+- **Negative:** the babel-plugin-macros names are refused on every
+  replica (D5), so a fix to a file named `*macro*` is refused even where
+  no runner compiles macros, and a repository with a symlink under such
+  a name, or at, above or beneath a runner path, cannot be verified until
+  its configuration changes.
+- **Negative:** a citation whose quote re-indents the code passes (space
+  and tab are trimmed), and one that changes any other character fails;
+  a quote with a no-break space copied from a rendered page is a
+  `Mismatch`.
 
 ## Alternatives considered
 
@@ -380,6 +830,25 @@ scan of the list would make about 2.1 × 10⁹.
 - **ADR-013's runner configuration names alone.** Rejected at STOP 1: they
   do not cover setup files, reporters, imported files or environment
   files.
+- **Row 8 as any failure inside a case** (D6, the other option of review
+  run 1 of part 2): keep `CaseOutcome::Failed` as `FailedOnAssertion` and
+  say so here. Rejected by the operator: the gate would then accept a
+  call of a symbol absent on the base, a timeout and a broken hook as a
+  reproduction, the class of failure it exists to stop. A test that only
+  checks for the name without calling it is the boundary D6 states, not
+  an acceptance of the class.
+- **Classify by type alone** (D6 as first written, review run 2 of part
+  2): every vitest `Error` row 9 and every caught error an assertion.
+  Rejected by the operator: it refused jest-dom's matchers, which
+  Cal.diy registers, in normal operation, and accepted a matcher that
+  caught a missing symbol. A documented limit with an instruction to the
+  agent (built-in matchers only) was the other option; it would leave
+  the replica's own matchers unusable for a reproduction.
+- **Classify in the reader** (a `CaseOutcome` per runner meaning).
+  Rejected: the reader would need the runners' conventions (Node's
+  inspect text) and every adapter of the port would have to repeat them;
+  carrying what the report wrote keeps the reader a reader and puts the
+  judgement where the statuses are made.
 - **An optional key defaulting to an empty list.** Rejected: a
   configuration written without thinking about it would protect nothing
   and say nothing.

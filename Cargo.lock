@@ -247,6 +247,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "boneli-verifier-replica"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-domain",
+ "boneli-memory",
+]
+
+[[package]]
 name = "boneli-workspace"
 version = "0.0.0"
 

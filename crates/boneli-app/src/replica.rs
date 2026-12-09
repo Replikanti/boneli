@@ -10,7 +10,8 @@
 //! pod from the sealed layer for the agent or for the gates, `run_data`
 //! gives every run its own copy of the template database (ADR-048, D5), and
 //! `test` runs a selection and says whether it is green. Mapping a
-//! [`CaseOutcome`] to the domain's `TestStatus` is the verifier's (#17).
+//! [`CaseOutcome`] and its [`CaseFailure`]s to the domain's `TestStatus` is
+//! the verifier's (#17).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -311,12 +312,43 @@ pub fn adopted_values(
 pub enum CaseOutcome {
     /// It passed.
     Passed,
-    /// An assertion failed.
+    /// The report wrote a failure for it. Not always a failed assertion:
+    /// vitest 4 and Node write every error inside a case as a failure,
+    /// and only the case's [`CaseFailure`]s say which it was.
     Failed,
-    /// It ended with an error other than a failed assertion.
+    /// The report wrote an error for it and no failure.
     Errored,
     /// It did not run.
     Skipped,
+}
+
+/// How a report wrote a [`CaseFailure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FailureKind {
+    /// As a failure (JUnit's `<failure>`).
+    Failure,
+    /// As an error (JUnit's `<error>`).
+    Error,
+}
+
+/// A failure or an error a report gives a case, as the runner wrote it.
+/// [`CaseOutcome`] alone cannot tell an assertion from another error:
+/// vitest 4 and Node write both as a failure, and say which it was only
+/// in these fields, which the verifier reads (#17, ADR-065 D6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseFailure {
+    /// How the report wrote it.
+    pub kind: FailureKind,
+    /// The runner's type for it (JUnit's `type`), `None` where the report
+    /// writes none: vitest's error name (`AssertionError`, `TypeError`),
+    /// Node's failure type (`testCodeFailure`, `testTimeoutFailure`).
+    pub type_name: Option<String>,
+    /// Its message (JUnit's `message`), `None` where the report writes
+    /// none.
+    pub message: Option<String>,
+    /// Its text, with line ends as `\n`; empty where the report writes
+    /// none. Node writes the error's name here only.
+    pub text: String,
 }
 
 /// One case of a report.
@@ -328,6 +360,10 @@ pub struct TestCase {
     pub name: String,
     /// How it ended.
     pub outcome: CaseOutcome,
+    /// Every failure and error the report gives the case, in report
+    /// order: none for a passed or skipped case, at least one for a failed
+    /// or errored one.
+    pub failures: Vec<CaseFailure>,
 }
 
 /// One suite's run: how its command ended and the cases its report holds.
@@ -644,6 +680,7 @@ mod tests {
             file: String::new(),
             name: String::from(name),
             outcome,
+            failures: Vec::new(),
         };
         let report = |suite: &str, cases: Vec<TestCase>, green| TestReport {
             runs: vec![SuiteRun {
@@ -720,6 +757,7 @@ mod tests {
             file: String::from("a.test.ts"),
             name: String::from("a"),
             outcome,
+            failures: Vec::new(),
         }
     }
 

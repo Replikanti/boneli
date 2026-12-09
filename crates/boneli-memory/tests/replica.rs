@@ -3,21 +3,38 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName,
-    ExitStatus, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun,
-    TestCase, TreePath, WorkspaceBytes,
+    Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage,
+    ContainerName, ExitStatus, FailureKind, ImageExemption, ImageOrigin, Limits, Phase, PodLimits,
+    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    Selection, SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
     MemoryReplica, Pipeline, ReplicaScript, Surface, Tree, pack_tree, unpack_tree,
 };
 
+/// A case as a report gives it: a failed or errored case with the one
+/// failure or error the report wrote for it, a passed or skipped one with
+/// none.
 fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    let kind = match outcome {
+        CaseOutcome::Failed => Some(FailureKind::Failure),
+        CaseOutcome::Errored => Some(FailureKind::Error),
+        CaseOutcome::Passed | CaseOutcome::Skipped => None,
+    };
     TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures: kind
+            .map(|kind| CaseFailure {
+                kind,
+                type_name: Some(String::from("AssertionError")),
+                message: Some(String::from("expected 1 to be 2")),
+                text: String::new(),
+            })
+            .into_iter()
+            .collect(),
     }
 }
 

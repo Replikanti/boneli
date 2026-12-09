@@ -5242,9 +5242,9 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        Adoption, CaseOutcome, CatalogueImage, MAX_ADOPTED_MIN_PASSED, PreparedId, PulledExemption,
-        Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo, TestCase,
-        TestReport,
+        Adoption, CaseOutcome, CatalogueImage, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId,
+        PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo,
+        TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5270,6 +5270,7 @@ pub mod replica {
         "failed-single-is-never-green",
         "skipped-single-is-never-green",
         "failed-file-is-never-green",
+        "case-failures-are-carried",
         "skipped-file-is-never-green",
         "empty-file-is-never-green",
         "file-report-holds-only-its-file",
@@ -5470,6 +5471,7 @@ pub mod replica {
         failed_single_is_never_green(&make())?;
         skipped_single_is_never_green(&make())?;
         failed_file_is_never_green(&make())?;
+        case_failures_are_carried(&make())?;
         skipped_file_is_never_green(&make())?;
         empty_file_is_never_green(&make())?;
         file_report_holds_only_its_file(&make())?;
@@ -6308,6 +6310,42 @@ pub mod replica {
         })?;
         ensure(!report.green, PORT, clause, || {
             format!("a file with a failed or errored case is green: {report:?}")
+        })
+    }
+
+    /// Every case carries the failures and errors its report wrote, so the
+    /// verifier can tell a failed assertion from another error inside a
+    /// case (ADR-065, D6): a failed case at least one failure, an errored
+    /// case at least one error and no failure, a passed or skipped case
+    /// none. An adapter that drops them leaves every failed case looking
+    /// like no assertion at best, and fails here.
+    fn case_failures_are_carried<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "case-failures-are-carried";
+        file_fixture(clause, "failing file", &r.failing_file)?;
+        let (_, pod) = opened(r, clause, &r.failing)?;
+        let report = call(
+            clause,
+            "test",
+            r.adapter
+                .test(&pod, &run_id("failing-file"), &r.failing_file),
+        )?;
+        ensure(failures(&report) > 0, PORT, clause, || {
+            format!("fixture: the failing file needs a failed or errored case: {report:?}")
+        })?;
+        let kinds = |c: &TestCase, kind| c.failures.iter().filter(|f| f.kind == kind).count();
+        let wrong = report
+            .runs
+            .iter()
+            .flat_map(|run| run.cases.iter())
+            .find(|c| match c.outcome {
+                CaseOutcome::Failed => kinds(c, FailureKind::Failure) == 0,
+                CaseOutcome::Errored => {
+                    kinds(c, FailureKind::Error) == 0 || kinds(c, FailureKind::Failure) > 0
+                }
+                CaseOutcome::Passed | CaseOutcome::Skipped => !c.failures.is_empty(),
+            });
+        ensure(wrong.is_none(), PORT, clause, || {
+            format!("a case whose failures do not match its outcome: {wrong:?}")
         })
     }
 

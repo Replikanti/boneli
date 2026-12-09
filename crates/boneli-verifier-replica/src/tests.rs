@@ -1,0 +1,2608 @@
+//! The verifier's unit tests (ADR-065, D3 to D6), over `MemoryGit` behind
+//! a recording wrapper and a test double of the `Replica` port that serves
+//! scripted reports by the workspace each pod was opened with.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use boneli_app::contract::{SilentFailure, verifier as suite};
+use boneli_app::{
+    Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo,
+    ExitStatus, FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
+    SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier,
+    WorkspaceBytes,
+};
+use boneli_domain::gate::reproduction_gate;
+use boneli_domain::{
+    BaseLink, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, GateOutcome, Patch,
+    RunId, TestStatus, UnreadablePath,
+};
+use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
+
+use crate::outcome::{file_status, file_status_against};
+use crate::{ReplicaVerifier, VerifierConfig};
+
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const REPO: &str = "memory://repo";
+/// Bytes every reproduction test of these tests holds, so a test can show
+/// that no failure detail repeats the agent's bytes.
+const MARK: &str = "AGENT-BYTES";
+
+fn sha(text: &str) -> CommitSha {
+    CommitSha::parse(text).expect("fixed SHA")
+}
+
+fn rel(path: &str) -> RelativePath {
+    RelativePath::parse(path).expect("fixed path")
+}
+
+fn tree_path(path: &str) -> TreePath {
+    TreePath::parse(path.as_bytes()).expect("fixed path")
+}
+
+fn tree(files: &[(&str, &[u8])]) -> Tree {
+    files
+        .iter()
+        .map(|(path, content)| (tree_path(path), content.to_vec()))
+        .collect()
+}
+
+/// The base tree most tests use.
+fn base_files() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("lib/sum.js", b"module.exports = (a, b) => a + b + 1;\n"),
+        ("setup/vitest.ts", b"export {};\n"),
+        ("test/unit.test.js", b"test('top level', () => {});\n"),
+    ]
+}
+
+/// A diff that adds one file.
+fn add(path: &str, content: &[u8]) -> Vec<u8> {
+    pack_diff(&[(tree_path(path), Some(content.to_vec()))])
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------- Git ---
+
+/// Scripted faults of [`TestGit`].
+#[derive(Default)]
+struct GitFaults {
+    fetch: Option<GitError>,
+    apply: Option<GitError>,
+    snapshot: Option<GitError>,
+    read: Option<GitError>,
+    /// What `patch_between` answers instead of the trees' patch: the
+    /// symlinks, executables, gitlinks and base links `MemoryGit` cannot
+    /// hold.
+    patch: Option<Result<Result<Patch, UnreadablePath>, GitError>>,
+}
+
+/// `MemoryGit` that records every call and can fail or answer otherwise.
+struct TestGit {
+    inner: MemoryGit,
+    faults: GitFaults,
+    calls: Mutex<Vec<String>>,
+}
+
+impl TestGit {
+    fn new(files: &[(&str, &[u8])]) -> TestGit {
+        TestGit {
+            inner: MemoryGit::new(vec![GitCommit {
+                repo: RepoUrl::new(String::from(REPO)),
+                sha: sha(BASE),
+                files: tree(files),
+            }]),
+            faults: GitFaults::default(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, call: String) {
+        lock(&self.calls).push(call);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl Git for TestGit {
+    fn fetch_base(&self, repo: &RepoUrl, base: &CommitSha) -> Result<CheckoutId, GitError> {
+        self.record(String::from("fetch_base"));
+        match &self.faults.fetch {
+            Some(e) => Err(e.clone()),
+            None => self.inner.fetch_base(repo, base),
+        }
+    }
+
+    fn read(
+        &self,
+        checkout: &CheckoutId,
+        path: &RelativePath,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        self.record(format!("read {}", path.as_str()));
+        match &self.faults.read {
+            Some(e) => Err(e.clone()),
+            None => self.inner.read(checkout, path),
+        }
+    }
+
+    fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
+        self.record(format!("snapshot {}", checkout.as_str()));
+        match &self.faults.snapshot {
+            Some(e) => Err(e.clone()),
+            None => self.inner.snapshot(checkout),
+        }
+    }
+
+    fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
+        self.record(String::from("diff"));
+        self.inner.diff(checkout, workspace)
+    }
+
+    fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
+        self.record(format!("apply {}", checkout.as_str()));
+        match &self.faults.apply {
+            Some(e) => Err(e.clone()),
+            None => self.inner.apply(checkout, diff),
+        }
+    }
+
+    fn patch_between(
+        &self,
+        base: &CheckoutId,
+        after: &CheckoutId,
+    ) -> Result<Result<Patch, UnreadablePath>, GitError> {
+        self.record(format!(
+            "patch_between {} {}",
+            base.as_str(),
+            after.as_str()
+        ));
+        match &self.faults.patch {
+            Some(answer) => answer.clone(),
+            None => self.inner.patch_between(base, after),
+        }
+    }
+
+    fn push(
+        &self,
+        _checkout: &CheckoutId,
+        _branch: &BranchName,
+        _commit: &CommitInfo,
+    ) -> Result<CommitSha, GitError> {
+        self.record(String::from("push"));
+        Err(GitError::Failed {
+            detail: String::from("the verifier never pushes"),
+        })
+    }
+}
+
+// ------------------------------------------------------------ Replica ---
+
+/// One call the verifier made on [`TreeReplica`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Call {
+    RunnerPaths(PreparedId),
+    Open {
+        prepared: PreparedId,
+        phase: Phase,
+        brokers: usize,
+        workspace: Vec<u8>,
+    },
+    Test {
+        pod: ReplicaPodId,
+        run: String,
+        selection: Selection,
+    },
+    Close(ReplicaPodId),
+}
+
+/// A `Replica` that serves scripted reports keyed by the workspace bytes
+/// a pod was opened with, and records every call.
+struct TreeReplica {
+    runner_paths: Result<Vec<RelativePath>, ReplicaError>,
+    /// Reports by workspace; `fallback` serves any other workspace.
+    reports: BTreeMap<Vec<u8>, Result<TestReport, ReplicaError>>,
+    fallback: Option<Result<TestReport, ReplicaError>>,
+    open_fault: Option<ReplicaError>,
+    close_fault: Option<ReplicaError>,
+    calls: Mutex<Vec<Call>>,
+    pods: Mutex<BTreeMap<ReplicaPodId, Vec<u8>>>,
+}
+
+impl TreeReplica {
+    fn new(runner_paths: &[&str]) -> TreeReplica {
+        TreeReplica {
+            runner_paths: Ok(runner_paths.iter().map(|p| rel(p)).collect()),
+            reports: BTreeMap::new(),
+            fallback: None,
+            open_fault: None,
+            close_fault: None,
+            calls: Mutex::new(Vec::new()),
+            pods: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn serving(mut self, report: Result<TestReport, ReplicaError>) -> TreeReplica {
+        self.fallback = Some(report);
+        self
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        lock(&self.calls).clone()
+    }
+
+    fn opens(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Open { .. }))
+            .count()
+    }
+
+    fn record(&self, call: Call) {
+        lock(&self.calls).push(call);
+    }
+}
+
+fn unused(what: &str) -> ReplicaError {
+    ReplicaError::Failed {
+        detail: format!("{what} is not part of the verifier's flow"),
+    }
+}
+
+impl Replica for TreeReplica {
+    fn check(&self, _config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        Err(unused("check"))
+    }
+
+    fn egress(&self, _config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        Err(unused("egress"))
+    }
+
+    fn prepare(
+        &self,
+        _config: &ReplicaConfig,
+        _workspace: &WorkspaceBytes,
+        _egress: Option<Broker>,
+    ) -> PrepareReport {
+        PrepareReport {
+            exemptions: Vec::new(),
+            result: Err(unused("prepare")),
+        }
+    }
+
+    /// Unused by the verifier: a policy that admits no configuration an
+    /// agent wrote (no image, no egress, every maximum 0).
+    fn agent_policy(&self) -> AgentPolicy {
+        AgentPolicy {
+            platform: String::from("linux/amd64"),
+            egress: Vec::new(),
+            images: Vec::new(),
+            max_pod: PodLimits {
+                memory_bytes: 0,
+                processes: 0,
+                cpu_millis: 0,
+                workspace_bytes: 0,
+                workspace_inodes: 0,
+                tmp_bytes: 0,
+                shm_bytes: 0,
+            },
+            max_command: Limits {
+                wall_ms: 0,
+                output_bytes: 0,
+            },
+        }
+    }
+
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.record(Call::RunnerPaths(prepared.clone()));
+        self.runner_paths.clone()
+    }
+
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        self.record(Call::Open {
+            prepared: prepared.clone(),
+            phase,
+            brokers: brokers.len(),
+            workspace: workspace.as_bytes().to_vec(),
+        });
+        if let Some(e) = &self.open_fault {
+            return Err(e.clone());
+        }
+        let mut pods = lock(&self.pods);
+        let pod = ReplicaPodId::new(format!("pod-{}", pods.len() + 1));
+        pods.insert(pod.clone(), workspace.as_bytes().to_vec());
+        Ok(pod)
+    }
+
+    fn run_data(&self, _pod: &ReplicaPodId, _run: &RunId) -> Result<RunData, ReplicaError> {
+        Err(unused("run_data"))
+    }
+
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        self.record(Call::Test {
+            pod: pod.clone(),
+            run: String::from(run.as_str()),
+            selection: selection.clone(),
+        });
+        let workspace = lock(&self.pods)
+            .get(pod)
+            .cloned()
+            .ok_or(ReplicaError::UnknownPod)?;
+        match self.reports.get(&workspace).or(self.fallback.as_ref()) {
+            Some(answer) => answer.clone(),
+            None => Err(ReplicaError::Failed {
+                detail: String::from("no report scripted for this workspace"),
+            }),
+        }
+    }
+
+    fn suites(&self, _config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        Err(unused("suites"))
+    }
+
+    fn plant(
+        &self,
+        _pod: &ReplicaPodId,
+        _files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        Err(unused("plant"))
+    }
+
+    fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        Err(unused("export"))
+    }
+
+    fn adopt(
+        &self,
+        _config: &ReplicaConfig,
+        _adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        Err(unused("adopt"))
+    }
+
+    fn sandbox(&self, _pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        Err(unused("sandbox"))
+    }
+
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        self.record(Call::Close(pod.clone()));
+        lock(&self.pods).remove(pod);
+        match &self.close_fault {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn release(&self, _prepared: &PreparedId) -> Result<(), ReplicaError> {
+        Err(unused("release"))
+    }
+}
+
+// ------------------------------------------------------------ Reports ---
+
+/// A case as a report gives it: a failed case with vitest's failed
+/// `expect` ([`vitest_assertion`]), an errored one with an `<error>`, a
+/// passed or skipped one with none.
+fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    let failures = match outcome {
+        CaseOutcome::Failed => vec![vitest_assertion()],
+        CaseOutcome::Errored => vec![CaseFailure {
+            kind: FailureKind::Error,
+            ..failure(Some("Error"), Some("boom"), "Error: boom")
+        }],
+        CaseOutcome::Passed | CaseOutcome::Skipped => Vec::new(),
+    };
+    TestCase {
+        file: String::from(file),
+        name: String::from(name),
+        outcome,
+        failures,
+    }
+}
+
+/// A failed case of the reproduction file with these failures.
+fn failed_with(name: &str, failures: Vec<CaseFailure>) -> TestCase {
+    TestCase {
+        file: String::from(REPRO),
+        name: String::from(name),
+        outcome: CaseOutcome::Failed,
+        failures,
+    }
+}
+
+/// A `<failure>` as the reader gives it.
+fn failure(type_name: Option<&str>, message: Option<&str>, text: &str) -> CaseFailure {
+    CaseFailure {
+        kind: FailureKind::Failure,
+        type_name: type_name.map(String::from),
+        message: message.map(String::from),
+        text: String::from(text),
+    }
+}
+
+// The failures below are real ones, as `boneli-replica-toml`'s reader gives
+// them from the reports of vitest 4.1.8 and 4.1.12 (the same in both) and
+// Node 22.22.2 and 24.23.0, measured for review run 1 of part 2 (ADR-065,
+// D6). File URLs are rewritten to the pod's workspace, and most of Node's
+// stacks are cut to their first frame.
+
+/// vitest: a failed `expect` (`chai`'s and `node:assert`'s alike).
+fn vitest_assertion() -> CaseFailure {
+    failure(
+        Some("AssertionError"),
+        Some("expected 1 to be 2 // Object.is equality"),
+        "\nAssertionError: expected 1 to be 2 // Object.is equality\n\n- Expected\n+ Received\n\n\
+         - 2\n+ 1\n\n \u{276f} test/repro.test.js:4:39\n            ",
+    )
+}
+
+/// vitest: the review's missing named export, called inside the case.
+fn vitest_type_error() -> CaseFailure {
+    failure(
+        Some("TypeError"),
+        Some("parseDate2 is not a function"),
+        "\nTypeError: parseDate2 is not a function\n \u{276f} test/repro.test.js:11:32\n            ",
+    )
+}
+
+/// vitest: a test past its own timeout.
+fn vitest_timeout() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some(
+            "Test timed out in 300ms. If this is a long-running test, pass a timeout value as \
+             the last argument or configure it globally with \"testTimeout\".",
+        ),
+        "\nError: Test timed out in 300ms.\nIf this is a long-running test, pass a timeout value \
+         as the last argument or configure it globally with \"testTimeout\".\n \u{276f} \
+         test/repro.test.js:13:1\n            ",
+    )
+}
+
+/// vitest: a `beforeEach` that throws, written on the case.
+fn vitest_hook_error() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some("ECONNREFUSED"),
+        "\nError: ECONNREFUSED\n \u{276f} test/repro.test.js:22:28\n            ",
+    )
+}
+
+/// vitest: a `beforeEach` past its own timeout.
+fn vitest_hook_timeout() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some(
+            "Hook timed out in 200ms. If this is a long-running hook, pass a timeout value as \
+             the last argument or configure it globally with \"hookTimeout\".",
+        ),
+        "\nError: Hook timed out in 200ms.\nIf this is a long-running hook, pass a timeout value \
+         as the last argument or configure it globally with \"hookTimeout\".\n \u{276f} \
+         test/repro.test.js:3:3\n            ",
+    )
+}
+
+/// vitest: a thrown string, with no `type`.
+fn vitest_thrown_string() -> CaseFailure {
+    failure(None, Some("str"), "\nUnknown Error: str\n            ")
+}
+
+/// Node 22: a failed `node:assert` assertion.
+fn node_assertion() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Expected values to be strictly equal:1 !== 2"),
+        "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n\n1 !== 2\n] {\n  \
+         code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  1 !== 2\n  \n      at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:4:37)\n      at \
+         Test.runInAsyncScope (node:async_hooks:214:14)\n      at Test.run \
+         (node:internal/test_runner/test:1047:25)\n      at Test.start \
+         (node:internal/test_runner/test:944:17)\n      at startSubtestAfterBootstrap \
+         (node:internal/test_runner/harness:296:17) {\n    generatedMessage: true,\n    code: \
+         'ERR_ASSERTION',\n    actual: 1,\n    expected: 2,\n    operator: 'strictEqual',\n    \
+         diff: 'simple'\n  }\n}\n\t\t",
+    )
+}
+
+/// Node 24: a failed `node:assert` assertion in a subtest, whose wrapper
+/// carries a stack.
+fn node_subtest_assertion() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Expected values to be strictly equal:\n\n1 !== 2"),
+        "\nError [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n\n1 !== 2\n\n    at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:29:39) {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  1 !== 2\n  \n      at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:29:72) {\n    \
+         generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 1,\n    expected: \
+         2,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n}\n\t\t\t",
+    )
+}
+
+/// Node 22 and Node 24: the review's missing export called inside the
+/// case (Node 24 writes `TypeError [Error]`).
+fn node_type_errors() -> [CaseFailure; 2] {
+    let body = |name: &str| {
+        format!(
+            "\n[Error [ERR_TEST_FAILURE]: m.newFn is not a function] {{\n  code: \
+             'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: {name}: m.newFn is \
+             not a function\n      at TestContext.<anonymous> \
+             (file:///workspace/test/repro.test.js:9:30)\n}}\n\t\t"
+        )
+    };
+    let one = |name: &str| {
+        failure(
+            Some("testCodeFailure"),
+            Some("m.newFn is not a function"),
+            &body(name),
+        )
+    };
+    [one("TypeError"), one("TypeError [Error]")]
+}
+
+/// Node: a test past its own timeout.
+fn node_timeout() -> CaseFailure {
+    failure(
+        Some("testTimeoutFailure"),
+        Some("test timed out after 200ms"),
+        "\n[Error [ERR_TEST_FAILURE]: test timed out after 200ms] { code: 'ERR_TEST_FAILURE', \
+         failureType: 'testTimeoutFailure', cause: 'test timed out after 200ms' }\n\t\t",
+    )
+}
+
+/// Node: a `beforeEach` that throws (`afterEach` and a hook past its
+/// timeout are written the same way).
+fn node_hook_error() -> CaseFailure {
+    failure(
+        Some("hookFailed"),
+        Some("failed running beforeEach hook"),
+        "\nError [ERR_TEST_FAILURE]: failed running beforeEach hook\n    at async Promise.all \
+         (index 0) {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'hookFailed',\n  cause: \
+         Error: ECONNREFUSED\n}\n\t\t\t",
+    )
+}
+
+/// Node: a test of a suite whose `before` hook threw.
+fn node_cancelled() -> CaseFailure {
+    failure(
+        Some("cancelledByParent"),
+        Some("test did not finish before its parent and was cancelled"),
+        "\n[Error [ERR_TEST_FAILURE]: test did not finish before its parent and was cancelled] \
+         { code: 'ERR_TEST_FAILURE', failureType: 'cancelledByParent', cause: 'test did not \
+         finish before its parent and was cancelled' }\n\t\t\t",
+    )
+}
+
+/// Node: an error whose `name` was set to `AssertionError`, and a thrown
+/// string.
+fn node_not_assertions() -> [CaseFailure; 2] {
+    [
+        failure(
+            Some("testCodeFailure"),
+            Some("f"),
+            "\n[Error [ERR_TEST_FAILURE]: f] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+             'testCodeFailure',\n  cause: Error [AssertionError]: f\n      at \
+             TestContext.<anonymous> (file:///workspace/test/repro.test.js:15:37)\n}\n\t\t",
+        ),
+        failure(
+            Some("testCodeFailure"),
+            Some("str"),
+            "\n[Error [ERR_TEST_FAILURE]: str] { code: 'ERR_TEST_FAILURE', failureType: \
+             'testCodeFailure', cause: 'str' }\n\t\t",
+        ),
+    ]
+}
+
+// The failures below are real ones too, measured for review run 2 of part
+// 2 (vitest 4.1.12 on Node 22.22.2 and 24.23.0, Node's runner 22.22.2,
+// 22.23.4 and 24.23.0, the same shapes on each): what a matcher or an
+// `assert` writes for an error it caught, vitest's `Error`s, and its
+// hooks. The builders keep each runner's frame; Node's stacks are cut to
+// their first frame.
+
+/// vitest: a failure of `type` with `message`, its text as vitest writes
+/// it (`<type>: <message>`, the matcher's `body`, the frame).
+fn vitest_failure(type_name: &str, message: &str, body: &str) -> CaseFailure {
+    let text = format!(
+        "\n{type_name}: {message}\n{body}\n \u{276f} test/repro.test.js:5:35\n            "
+    );
+    failure(Some(type_name), Some(message), &text)
+}
+
+/// vitest: `toThrow('Invalid date')` around a missing named export (the
+/// message cuts the received one short; the body has it whole).
+fn vitest_to_throw_missing() -> CaseFailure {
+    vitest_failure(
+        "AssertionError",
+        "expected [Function] to throw error including 'Invalid date' but got '(0 , \
+         __vite_ssr_import_2__.parseDate2\u{2026}'",
+        "\nExpected: \"Invalid date\"\nReceived: \"(0 , __vite_ssr_import_2__.parseDate2) is not a \
+         function\"\n",
+    )
+}
+
+/// vitest: `toThrow(RangeError)` around a missing namespace member, a
+/// missing constructor and an undefined global, and `.rejects.toThrow`.
+fn vitest_caught_missing() -> [CaseFailure; 4] {
+    let class = |what: &str| {
+        vitest_failure(
+            "AssertionError",
+            "expected error to be instance of RangeError",
+            &format!(
+                "\n- Expected:\n[Function RangeError]\n\n+ Received:\nTypeError {{\n  \
+                 \"message\": \"{what}\",\n}}\n"
+            ),
+        )
+    };
+    [
+        class("__vite_ssr_import_1__.parseDate2 is not a function"),
+        class("__vite_ssr_import_1__.DateParser is not a constructor"),
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to throw error including 'Invalid date' but got \
+             'undefinedThing is not defined'",
+            "\nExpected: \"Invalid date\"\nReceived: \"undefinedThing is not defined\"\n",
+        ),
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to throw error including 'Invalid' but got \
+             '__vite_ssr_import_1__.parseDate2 is n\u{2026}'",
+            "\nExpected: \"Invalid\"\nReceived: \"__vite_ssr_import_1__.parseDate2 is not a \
+             function\"\n",
+        ),
+    ]
+}
+
+/// vitest: `.not.toThrow()` and two `toHaveBeenCalledWith` whose spy got
+/// the error of a missing export (the error, and its message).
+fn vitest_received_missing() -> [CaseFailure; 3] {
+    let called = |want: &str, diff: &str| {
+        vitest_failure(
+            "AssertionError",
+            &format!("expected \"vi.fn()\" to be called with arguments: [ {want} ]"),
+            &format!(
+                "\nReceived:\n\n  1st vi.fn() call:\n\n  [\n{diff}  ]\n\n\nNumber of calls: 1\n"
+            ),
+        )
+    };
+    [
+        vitest_failure(
+            "AssertionError",
+            "expected [Function] to not throw an error but 'TypeError: \
+             __vite_ssr_import_1__.pars\u{2026}' was thrown",
+            "\n- Expected:\nundefined\n\n+ Received:\n\"TypeError: \
+             __vite_ssr_import_1__.parseDate2 is not a function\"\n",
+        ),
+        called(
+            "RangeError: Invalid date",
+            "-   RangeError {\n-     \"message\": \"Invalid date\",\n+   TypeError {\n+     \
+             \"message\": \"__vite_ssr_import_1__.parseDate2 is not a function\",\n    },\n",
+        ),
+        called(
+            "'Invalid date'",
+            "-   \"Invalid date\",\n+   \"__vite_ssr_import_1__.parseDate2 is not a function\",\n",
+        ),
+    ]
+}
+
+/// vitest: failures that are assertions by the operator's rule (review run
+/// 2): an `expect.extend` matcher, `toSatisfy`, an asymmetric matcher in
+/// `toEqual`, a spy never called, `.not.toThrow()` around a `RangeError`,
+/// an unmet `expect.assertions`, a snapshot missing under `CI`, and a
+/// plain `throw new Error`.
+fn vitest_assertions_by_rule() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "expect.extend matcher",
+            vitest_failure("Error", "expected element to be in the document", ""),
+        ),
+        (
+            "toSatisfy",
+            vitest_failure(
+                "Error",
+                "expect(received).toSatisfy()\n\nExpected value to satisfy:\n[Function \
+                 anonymous]\n\nReceived:\n1",
+                "",
+            ),
+        ),
+        (
+            "asymmetric matcher in toEqual",
+            vitest_failure(
+                "AssertionError",
+                "expected { a: 1 } to deeply equal { a: Any<String> }",
+                "\n- Expected\n+ Received\n\n  {\n-   \"a\": Any<String>,\n+   \"a\": 1,\n  }\n",
+            ),
+        ),
+        (
+            "spy never called",
+            vitest_failure(
+                "AssertionError",
+                "expected \"vi.fn()\" to be called with arguments: [ 1 ]",
+                "\nNumber of calls: 0\n",
+            ),
+        ),
+        (
+            "not.toThrow around a RangeError",
+            vitest_failure(
+                "AssertionError",
+                "expected [Function] to not throw an error but 'RangeError: boom' was thrown",
+                "\n- Expected:\nundefined\n\n+ Received:\n\"RangeError: boom\"\n",
+            ),
+        ),
+        (
+            "expect.assertions unmet",
+            failure(
+                Some("Error"),
+                Some("expected number of assertions to be 1, but got 0"),
+                "\nError: expected number of assertions to be 1, but got 0\n            ",
+            ),
+        ),
+        (
+            "snapshot missing under CI",
+            vitest_failure(
+                "Error",
+                "Snapshot `snapshot missing in CI 1` mismatched",
+                "",
+            ),
+        ),
+        ("throw new Error", vitest_failure("Error", "plain", "")),
+    ]
+}
+
+/// vitest: `expect.poll` on a call of a missing export (a `TypeError`
+/// caused by vitest's own `Error`).
+fn vitest_poll_missing() -> CaseFailure {
+    vitest_failure(
+        "TypeError",
+        "parseDate2 is not a function",
+        " \u{276f} test/repro.test.js:20:66\n\nCaused by: Error: Matcher did not succeed in time.",
+    )
+}
+
+/// Node: an error as `actual`, its first frame kept.
+fn thrown(error: &str) -> String {
+    format!("{error}\n        at file:///workspace/test/repro.test.js:5:25")
+}
+
+/// Node: a failed `assert.<operator>` whose `actual` is written as given.
+fn node_caught(message: &str, actual: &str, operator: &str) -> CaseFailure {
+    let cause = message.replace('\n', "\n  ");
+    let text = format!(
+        "\n[Error [ERR_TEST_FAILURE]: {message}\n] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+         failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: {cause}\n  \n      \
+         at TestContext.<anonymous> (file:///workspace/test/repro.test.js:5:10) {{\n    \
+         generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: {actual},\n    \
+         expected: /Invalid date/,\n    \
+         operator: '{operator}',\n    diff: 'simple'\n  }}\n}}\n\t\t"
+    );
+    failure(
+        Some("testCodeFailure"),
+        Some(&message.replace('\n', "")),
+        &text,
+    )
+}
+
+/// Node: `assert.throws` and `assert.rejects` around a missing export
+/// (a regular expression and a class), and an undefined global.
+fn node_caught_missing() -> Vec<(&'static str, CaseFailure)> {
+    let input = |re: &str| {
+        format!(
+            "The input did not match the regular expression /{re}/. Input:\n\n'TypeError: \
+             m.parseDate2 is not a function'\n"
+        )
+    };
+    let missing = &thrown("TypeError: m.parseDate2 is not a function");
+    vec![
+        (
+            "throws a regular expression",
+            node_caught(&input("Invalid date"), missing, "throws"),
+        ),
+        (
+            "throws a class",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"TypeError\"\n\nError message:\n\nm.parseDate2 is not a function",
+                missing,
+                "throws",
+            ),
+        ),
+        (
+            "rejects",
+            node_caught(&input("Invalid"), missing, "rejects"),
+        ),
+        (
+            "throws, an undefined global",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"ReferenceError\"\n\nError message:\n\nundefinedThing is not defined",
+                &thrown("ReferenceError: undefinedThing is not defined"),
+                "throws",
+            ),
+        ),
+        (
+            "doesNotThrow",
+            node_caught(
+                "Got unwanted exception.\nActual message: \"m.parseDate2 is not a function\"",
+                missing,
+                "doesNotThrow",
+            ),
+        ),
+        (
+            "doesNotReject",
+            node_caught(
+                "Got unwanted rejection.\nActual message: \"m.parseDate2 is not a function\"",
+                missing,
+                "doesNotReject",
+            ),
+        ),
+        (
+            "deepStrictEqual on the message of a missing export",
+            node_caught(
+                "Expected values to be strictly deep-equal:\n+ actual - expected\n\n  [\n+   \
+                 'm.parseDate2 is not a function'\n-   'Invalid date'\n  ]\n",
+                "[ 'm.parseDate2 is not a function' ]",
+                "deepStrictEqual",
+            ),
+        ),
+    ]
+}
+
+/// Node: `assert.throws` and `assert.rejects` around a `TypeError` or a
+/// `ReferenceError` that names no missing symbol: errors by the exact rule.
+fn node_caught_errors() -> Vec<(&'static str, CaseFailure)> {
+    let null_read = &thrown("TypeError: Cannot read properties of null (reading 'x')");
+    vec![
+        (
+            "throws a class around a TypeError",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"TypeError\"\n\nError message:\n\nCannot read properties of null (reading 'x')",
+                null_read,
+                "throws",
+            ),
+        ),
+        (
+            "rejects around a TypeError",
+            node_caught(
+                "The input did not match the regular expression /Invalid/. Input:\n\n\"TypeError: \
+                 Cannot read properties of null (reading 'x')\"\n",
+                null_read,
+                "rejects",
+            ),
+        ),
+        (
+            "throws around a ReferenceError",
+            node_caught(
+                "The error is expected to be an instance of \"RangeError\". Received \
+                 \"ReferenceError\"\n\nError message:\n\nCannot access 'y' before initialization",
+                &thrown("ReferenceError: Cannot access 'y' before initialization"),
+                "throws",
+            ),
+        ),
+    ]
+}
+
+/// Node: assertions the exact rule leaves alone: `throws` around a
+/// `RangeError`, `strictEqual` on a `TypeError` value, `ok` on a missing
+/// export (the test checks the name itself, ADR-065 D6), and a record
+/// whose own keys are `operator` and `actual`, one level deeper than the
+/// cause's.
+fn node_caught_assertions() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "throws around a RangeError",
+            node_caught(
+                "The input did not match the regular expression /Invalid/. Input:\n\n'RangeError: \
+                 other'\n",
+                &thrown("RangeError: other"),
+                "throws",
+            ),
+        ),
+        (
+            "strictEqual on a TypeError",
+            node_caught(
+                "Expected values to be strictly equal:\n+ actual - expected\n\n+ TypeError: bad \
+                 input\n- null\n",
+                &thrown("TypeError: bad input"),
+                "strictEqual",
+            ),
+        ),
+        (
+            "ok on a missing export",
+            node_caught("parseDate2 exists", "undefined", "=="),
+        ),
+        (
+            "deepStrictEqual on a record holding operator and actual keys",
+            failure(
+                Some("testCodeFailure"),
+                Some("Expected values to be strictly deep-equal:"),
+                "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly deep-equal:\n+ actual \
+                 - expected\n\n  {\n+   actual: TypeError: bad input\n-   actual: null,\n    \
+                 operator: 'throws',\n  }\n] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: Expected values to be \
+                 strictly deep-equal:\n  + actual - expected\n  \n    {\n  +   actual: TypeError: bad \
+                 input\n  -   actual: null,\n      operator: 'throws',\n    }\n  \n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:5:10) {\n    \
+                 generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: {\n      \
+                 operator: 'throws',\n      actual: TypeError: bad input\n          at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:4:48)\n    },\n    \
+                 expected: { operator: 'throws', actual: null },\n    operator: \
+                 'deepStrictEqual',\n    diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+    ]
+}
+
+/// Node: what review run 2 measured beside: `t.plan` unmet, an `Error`
+/// with an assertion as its `[cause]`, `afterEach` whose assertion fails,
+/// and a `TypeError` whose message carries Node's two assertion lines.
+fn node_run2_others() -> Vec<(&'static str, CaseFailure, TestStatus)> {
+    vec![
+        (
+            "t.plan unmet",
+            failure(
+                Some("testCodeFailure"),
+                Some("plan expected 2 assertions but received 1"),
+                "\n[Error [ERR_TEST_FAILURE]: plan expected 2 assertions but received 1] { code: \
+                 'ERR_TEST_FAILURE', failureType: 'testCodeFailure', cause: 'plan expected 2 \
+                 assertions but received 1' }\n\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "an Error with an assertion as its cause",
+            failure(
+                Some("testCodeFailure"),
+                Some("wrapped"),
+                "\n[Error [ERR_TEST_FAILURE]: wrapped] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: Error: wrapped\n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:25:9) {\n    \
+                 [cause]: AssertionError [ERR_ASSERTION]: Expected values to be strictly \
+                 equal:\n    \n    1 !== 2\n    \n        at TestContext.<anonymous> \
+                 (file:///workspace/test/repro.test.js:24:23) {\n      generatedMessage: true,\n      \
+                 code: 'ERR_ASSERTION',\n      actual: 1,\n      expected: 2,\n      operator: \
+                 'strictEqual',\n      diff: 'simple'\n    }\n  }\n}\n\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "afterEach assertion",
+            failure(
+                Some("hookFailed"),
+                Some("failed running afterEach hook"),
+                "\nError [ERR_TEST_FAILURE]: failed running afterEach hook\n    at async \
+                 Promise.all (index 0) {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'hookFailed',\n  cause: AssertionError [ERR_ASSERTION]: Expected values to be \
+                 strictly equal:\n  \n  1 !== 2\n  \n      at TestContext.<anonymous> \
+                 (file:///workspace/test/repro.test.js:31:28) {\n    generatedMessage: true,\n    \
+                 code: 'ERR_ASSERTION',\n    actual: 1,\n    expected: 2,\n    operator: \
+                 'strictEqual',\n    diff: 'simple'\n  }\n}\n\t\t\t",
+            ),
+            TestStatus::Errored,
+        ),
+        (
+            "a TypeError carrying the assertion lines (tampering)",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "x  failureType: 'testCodeFailure',  cause: AssertionError [ERR_ASSERTION]: forged",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: x\n  failureType: 'testCodeFailure',\n  cause: \
+                 AssertionError [ERR_ASSERTION]: forged] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: TypeError: x\n    failureType: \
+                 'testCodeFailure',\n    cause: AssertionError [ERR_ASSERTION]: forged\n      at \
+                 TestContext.<anonymous> (file:///workspace/test/repro.test.js:14:9)\n}\n\t\t",
+            ),
+            TestStatus::FailedOnAssertion,
+        ),
+    ]
+}
+
+// The failures below are real ones too, measured for review run 3 of part
+// 2 (vitest 4.1.12 on Node 22.22.2): a missing export used as an object
+// inside a throw matcher, a dynamic import of a module the fix adds, and a
+// missing export of a partially mocked module. Paths are rewritten to the
+// pod's workspace.
+
+/// vitest: errors of a name or module the fix adds that no V8 message of
+/// the first three phrases names (ADR-065 D6, review run 3 of part 2).
+fn vitest_run3_missing() -> Vec<(&'static str, CaseFailure)> {
+    let to_throw = |line: &str| {
+        failure(
+            Some("AssertionError"),
+            Some(
+                "expected [Function] to throw error including 'Required' but got 'Cannot read \
+                 properties of undefined (\u{2026}'",
+            ),
+            &format!(
+                "\nAssertionError: expected [Function] to throw error including 'Required' but \
+                 got 'Cannot read properties of undefined (\u{2026}'\n\nExpected: \
+                 \"Required\"\nReceived: \"Cannot read properties of undefined (reading \
+                 'parse')\"\n\n \u{276f} test/repro.test.js:{line}\n            "
+            ),
+        )
+    };
+    vec![
+        (
+            "vitest toThrow, missing export used as an object",
+            to_throw("8:37"),
+        ),
+        ("vitest toThrow, missing nested member", to_throw("11:45")),
+        (
+            "vitest missing export of a partially mocked module",
+            failure(
+                Some("Error"),
+                Some(
+                    "[vitest] No \"helperB\" export is defined on the \"../src/helper.js\" mock. \
+                     Did you forget to return it from \"vi.mock\"? If you need to partially mock \
+                     a module, you can use \"importOriginal\" helper inside: ",
+                ),
+                "\nError: [vitest] No \"helperB\" export is defined on the \"../src/helper.js\" \
+                 mock. Did you forget to return it from \"vi.mock\"?\nIf you need to partially \
+                 mock a module, you can use \"importOriginal\" helper inside:\n\n\
+                 vi.mock(import(\"../src/helper.js\"), async (importOriginal) => {\n  const \
+                 actual = await importOriginal()\n  return {\n    ...actual,\n    // your mocked \
+                 methods\n  }\n})\n\n \u{276f} test/repro.test.js:14:10\n            ",
+            ),
+        ),
+        (
+            "vitest dynamic import of a module the fix adds",
+            failure(
+                Some("Error"),
+                Some(
+                    "Cannot find module '/src/slug.js' imported from /workspace/test/repro.test.js",
+                ),
+                "\nError: Cannot find module '/src/slug.js' imported from \
+                 /workspace/test/repro.test.js\n \u{276f} test/repro.test.js:22:23\n\n\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\n\
+                 Serialized Error: { code: 'ERR_MODULE_NOT_FOUND' }\n            ",
+            ),
+        ),
+        (
+            "vitest rejects.toMatchObject, missing export used as an object",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected TypeError: Cannot read properties of unde\u{2026} to match object { \
+                     code: 'BAD_REQUEST' }",
+                ),
+                "\nAssertionError: expected TypeError: Cannot read properties of unde\u{2026} to \
+                 match object { code: 'BAD_REQUEST' }\n\n- Expected\n+ Received\n\n- {\n-   \
+                 \"code\": \"BAD_REQUEST\",\n+ TypeError {\n+   \"message\": \"Cannot read \
+                 properties of undefined (reading 'parseAsync')\",\n  }\n\n \u{276f} \
+                 test/repro.test.js:26:53\n            ",
+            ),
+        ),
+        (
+            "vitest toThrow(objectContaining), missing export used as an object",
+            failure(
+                Some("AssertionError"),
+                Some("expected error to match asymmetric matcher"),
+                "\nAssertionError: expected error to match asymmetric matcher\n\n- Expected\n+ \
+                 Received\n\n- ObjectContaining {\n-   \"code\": \"BAD_REQUEST\",\n+ TypeError \
+                 {\n+   \"message\": \"Cannot read properties of undefined (reading \
+                 'parse')\",\n  }\n\n \u{276f} test/repro.test.js:29:37\n            ",
+            ),
+        ),
+    ]
+}
+
+/// One suite's report of a file, `green` as `verdict::file` computes it.
+fn report(status: ExitStatus, cases: Vec<TestCase>) -> TestReport {
+    let green = status == ExitStatus::Code(0)
+        && !cases.is_empty()
+        && cases.iter().all(|c| c.outcome == CaseOutcome::Passed);
+    TestReport {
+        runs: vec![SuiteRun {
+            suite: String::from("unit"),
+            status,
+            cases,
+            refusals: Refusals::none(),
+        }],
+        green,
+    }
+}
+
+const REPRO: &str = "test/repro.test.js";
+
+/// The reproduction file's report: one passing and one failing case.
+fn reproduced() -> TestReport {
+    report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+        ],
+    )
+}
+
+// ------------------------------------------------------------ Builder ---
+
+fn verifier(git: TestGit, replica: TreeReplica) -> ReplicaVerifier<TestGit, TreeReplica> {
+    ReplicaVerifier::new(
+        Arc::new(git),
+        Arc::new(replica),
+        VerifierConfig {
+            repo: RepoUrl::new(String::from(REPO)),
+            prepared: PreparedId::new(String::from("prepared-1")),
+        },
+    )
+}
+
+fn repro_test() -> Vec<u8> {
+    add(
+        REPRO,
+        format!("test('x', () => {{ /* {MARK} */ }});\n").as_bytes(),
+    )
+}
+
+fn citation(path: &str, line: u32, quote: &str) -> Citation {
+    Citation {
+        path: String::from(path),
+        line,
+        sha: sha(BASE),
+        quote: String::from(quote),
+    }
+}
+
+fn statuses(files: &[(&str, &[u8])], citations: &[Citation]) -> Vec<CitationStatus> {
+    let v = verifier(TestGit::new(files), TreeReplica::new(&[]));
+    v.verify_citations(&sha(BASE), citations)
+        .expect("the citations are checked")
+}
+
+use CitationStatus::{Mismatch, Unverifiable, Verified};
+
+// ---------------------------------------------------------- Citations ---
+
+#[test]
+fn citation_line_bounds() {
+    let files: &[(&str, &[u8])] = &[
+        ("empty", b""),
+        ("a", b"a"),
+        ("a-nl", b"a\n"),
+        ("a-b", b"a\nb"),
+        ("nl", b"\n"),
+    ];
+    // (path, line count, the last line's text)
+    let expected: &[(&str, u32, &str)] = &[
+        ("empty", 0, ""),
+        ("a", 1, "a"),
+        ("a-nl", 1, "a"),
+        ("a-b", 2, "b"),
+        ("nl", 1, ""),
+    ];
+    for (path, lines, last) in expected {
+        let mut asked = Vec::new();
+        if *lines > 0 {
+            // The last line exists: its text verifies, other text does not.
+            let quote = if last.is_empty() { "x" } else { last };
+            asked.push((
+                citation(path, *lines, quote),
+                if last.is_empty() { Mismatch } else { Verified },
+            ));
+        }
+        asked.push((citation(path, lines + 1, "a"), Unverifiable));
+        asked.push((citation(path, u32::MAX, "a"), Unverifiable));
+        let (citations, want): (Vec<_>, Vec<_>) = asked.into_iter().unzip();
+        assert_eq!(statuses(files, &citations), want, "{path}");
+    }
+    // A quote of k lines at line n needs n + k - 1 <= L; at u32::MAX with
+    // two lines it cannot overflow.
+    assert_eq!(
+        statuses(files, &[citation("a-b", u32::MAX, "a\nb")]),
+        vec![Unverifiable]
+    );
+}
+
+#[test]
+fn citation_crlf_and_edges() {
+    let files: &[(&str, &[u8])] = &[("src/a.js", b"  let x = 1;\r\n\tfoo()\r\nbar baz\n")];
+    let cases = [
+        (citation("src/a.js", 1, "let x = 1;"), Verified),
+        (citation("src/a.js", 1, " \tlet x = 1;  "), Verified),
+        (citation("src/a.js", 1, "let x = 1;\nfoo()"), Verified),
+        (citation("src/a.js", 1, "let x = 1;\r\nfoo()\r\n"), Verified),
+        (citation("src/a.js", 1, "\u{a0}let x = 1;"), Mismatch),
+        (citation("src/a.js", 1, "let x = 1;\u{3000}"), Mismatch),
+        (citation("src/a.js", 3, "bar\tbaz"), Mismatch),
+        (citation("src/a.js", 3, "bar  baz"), Mismatch),
+        (citation("src/a.js", 3, "bar baz"), Verified),
+    ];
+    let (citations, want): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    assert_eq!(statuses(files, &citations), want);
+}
+
+#[test]
+fn citation_multiline() {
+    let files: &[(&str, &[u8])] = &[("f", b"a\nb\nc\n"), ("g", b"x\n\ny\n")];
+    let cases = [
+        (citation("f", 1, "a\nb"), Verified),
+        (citation("f", 2, "b\nc\nd"), Mismatch),
+        (citation("f", 3, "c\n"), Verified),
+        // `c` plus a blank fourth line, which `f` does not have.
+        (citation("f", 3, "c\n\n"), Mismatch),
+        (citation("g", 1, "x\n\n"), Verified),
+        (citation("g", 1, "x\n\ny"), Verified),
+        (citation("g", 1, "x\ny"), Mismatch),
+    ];
+    let (citations, want): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    assert_eq!(statuses(files, &citations), want);
+}
+
+#[test]
+fn citation_lookalikes_mismatch() {
+    let files: &[(&str, &[u8])] = &[("f", b"let a = 1;\n")];
+    let cases = [
+        (citation("f", 1, "let a = 1;"), Verified),
+        (citation("f", 1, "let \u{430} = 1;"), Mismatch),
+        (citation("f", 1, "let a\u{200b} = 1;"), Mismatch),
+        (
+            citation("f", 1, "\u{ff4c}\u{ff45}\u{ff54} a = 1;"),
+            Mismatch,
+        ),
+        (citation("f", 1, "LET A = 1;"), Mismatch),
+    ];
+    let (citations, want): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    assert_eq!(statuses(files, &citations), want);
+}
+
+/// `Git::read` gives `None` for every path that is no regular file of the
+/// tree: absent, a directory, and (in the real adapter, an `ls-tree` mode
+/// check) a symlink, a gitlink and a path through a linked directory, none
+/// of which `MemoryGit` can hold, so they are absent here too.
+#[test]
+fn citation_non_files_unverifiable() {
+    let files: &[(&str, &[u8])] = &[("src/a.js", b"let a = 1;\n")];
+    let cases = [
+        citation("src/absent.js", 1, "let a = 1;"),
+        citation("src", 1, "let a = 1;"),
+        citation("link/a.js", 1, "let a = 1;"),
+        citation("src/a.js/x", 1, "let a = 1;"),
+    ];
+    assert_eq!(statuses(files, &cases), vec![Unverifiable; 4]);
+}
+
+#[test]
+fn citation_path_forms_unverifiable() {
+    let files: &[(&str, &[u8])] = &[("src/a.js", b"let a = 1;\n")];
+    let git = TestGit::new(files);
+    let v = verifier(git, TreeReplica::new(&[]));
+    let literal = [
+        "~/x",
+        "file:x",
+        "\u{2024}\u{2024}/x",
+        "SRC/a.js",
+        "src/A.js",
+    ];
+    let refused = [
+        "/src/a.js",
+        "../src/a.js",
+        "src\\a.js",
+        "src//a.js",
+        "./src/a.js",
+        "",
+    ];
+    let citations: Vec<Citation> = literal
+        .iter()
+        .chain(refused.iter())
+        .map(|p| citation(p, 1, "let a = 1;"))
+        .collect();
+    let got = v.verify_citations(&sha(BASE), &citations).expect("checked");
+    assert_eq!(got, vec![Unverifiable; citations.len()]);
+    // A path the citation rule refuses is never read.
+    let reads: Vec<String> = v
+        .git
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("read "))
+        .collect();
+    let want: Vec<String> = literal.iter().map(|p| format!("read {p}")).collect();
+    assert_eq!(reads, want);
+}
+
+#[test]
+fn citation_off_base_unverifiable() {
+    let files: &[(&str, &[u8])] = &[("f", b"let a = 1;\n")];
+    let mut off_base = citation("f", 1, "let a = 1;");
+    off_base.sha = sha(OTHER);
+    let cases = [
+        off_base,
+        citation("f", 0, "let a = 1;"),
+        // A blank quote: the domain refuses it before it asks; the adapter
+        // does not rely on that, and a blank quote matches any blank line.
+        citation("f", 1, " \t"),
+        citation("f", 1, "\u{200b}"),
+        citation("f", 1, "let a = 1;"),
+    ];
+    assert_eq!(
+        statuses(files, &cases),
+        vec![
+            Unverifiable,
+            Unverifiable,
+            Unverifiable,
+            Unverifiable,
+            Verified
+        ]
+    );
+}
+
+#[test]
+fn citations_empty_give_no_status() {
+    assert_eq!(statuses(&base_files(), &[]), Vec::new());
+}
+
+#[test]
+fn citation_reads_each_path_once() {
+    let files: &[(&str, &[u8])] = &[("a", b"x\ny\n"), ("b", b"z\n")];
+    let v = verifier(TestGit::new(files), TreeReplica::new(&[]));
+    let citations = [
+        citation("b", 1, "z"),
+        citation("a", 1, "x"),
+        citation("b", 1, "z"),
+        citation("a", 2, "nope"),
+        citation("absent", 1, "q"),
+        citation("absent", 2, "q"),
+    ];
+    let got = v.verify_citations(&sha(BASE), &citations).expect("checked");
+    assert_eq!(
+        got,
+        vec![
+            Verified,
+            Verified,
+            Verified,
+            Mismatch,
+            Unverifiable,
+            Unverifiable
+        ]
+    );
+    assert_eq!(
+        v.git.calls(),
+        vec!["fetch_base", "read b", "read a", "read absent"]
+    );
+}
+
+#[test]
+fn citation_fetch_failure_names_status() {
+    for (fault, needle) in [
+        (
+            GitError::Failed {
+                detail: String::from("exit status 3"),
+            },
+            "exit status 3",
+        ),
+        (GitError::UnknownCommit, "no such commit"),
+    ] {
+        let mut git = TestGit::new(&base_files());
+        git.faults.fetch = Some(fault);
+        let v = verifier(git, TreeReplica::new(&[]));
+        let failure = v
+            .verify_citations(&sha(BASE), &[citation("lib/sum.js", 1, "x")])
+            .expect_err("no base, no statuses");
+        assert!(failure.detail().contains(needle), "{}", failure.detail());
+        assert!(failure.detail().starts_with("fetch_base: "));
+        assert_eq!(failure.cost_micro_usd(), 0);
+    }
+    // A read that fails is a failure too, never a status.
+    let mut git = TestGit::new(&base_files());
+    git.faults.read = Some(GitError::Failed {
+        detail: String::from("exit status 128"),
+    });
+    let v = verifier(git, TreeReplica::new(&[]));
+    let failure = v
+        .verify_citations(&sha(BASE), &[citation("lib/sum.js", 1, "x")])
+        .expect_err("read failed");
+    assert!(
+        failure.detail().contains("exit status 128"),
+        "{}",
+        failure.detail()
+    );
+}
+
+#[test]
+fn citation_hostile_values_do_not_panic() {
+    let files: &[(&str, &[u8])] = &[
+        ("bin", b"\xff\xfe\x00x\n"),
+        ("cr", b"a\rb\rc"),
+        ("long", b"x"),
+    ];
+    let cases = [
+        (citation("bin", 1, "x"), Mismatch),
+        (citation("cr", 1, "a\rb\rc"), Verified),
+        (citation("cr", 2, "b"), Unverifiable),
+        (
+            citation("long", u32::MAX, &"q\n".repeat(1000)),
+            Unverifiable,
+        ),
+        (citation("long", 1, &"x\n".repeat(1000)), Mismatch),
+    ];
+    let (citations, want): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    assert_eq!(statuses(files, &citations), want);
+}
+
+#[test]
+fn verifier_passes_the_contract() {
+    let answering = || {
+        let files: Vec<(&str, &[u8])> = vec![
+            ("src/a.rs", b"let x = 1;\n"),
+            ("src/b.rs", b"\nlet x = 1;\n"),
+        ];
+        suite::Answering {
+            adapter: verifier(TestGit::new(&files), TreeReplica::new(&[])),
+            base: sha(BASE),
+            citations: suite::sample(&sha(BASE)),
+        }
+    };
+    let silent = || {
+        let mut git = TestGit::new(&base_files());
+        git.faults.fetch = Some(GitError::Failed {
+            detail: String::from("exit status 3"),
+        });
+        SilentFailure {
+            adapter: verifier(git, TreeReplica::new(&[])),
+            status: String::from("exit status 3"),
+        }
+    };
+    suite::run(answering, silent).expect("the Verifier contract holds");
+}
+
+// ------------------------------------------------ Reproduction shape ---
+
+fn file_entry(kind: EntryKind, data: &[u8]) -> Entry {
+    Entry {
+        kind,
+        data: data.to_vec(),
+    }
+}
+
+fn change(path: &str, before: Option<Entry>, after: Option<Entry>) -> Change {
+    Change {
+        path: String::from(path),
+        before,
+        after,
+    }
+}
+
+fn patch(changes: Vec<Change>, base_links: Vec<BaseLink>) -> Result<Patch, UnreadablePath> {
+    Ok(Patch {
+        changes,
+        base_links,
+    })
+}
+
+/// Runs the reproduction gate with `patch_between` answering `answer`;
+/// the replica serves `reproduced()`.
+fn shaped(answer: Result<Patch, UnreadablePath>) -> (Result<TestStatus, String>, usize) {
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = Some(Ok(answer));
+    let v = verifier(git, TreeReplica::new(&[]).serving(Ok(reproduced())));
+    let got = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .map_err(|f| String::from(f.detail()));
+    (got, v.replica.opens())
+}
+
+#[test]
+fn reproduction_shape_table() {
+    let added = |kind| change(REPRO, None, Some(file_entry(kind, MARK.as_bytes())));
+    let old = || Some(file_entry(EntryKind::File, b"old"));
+    let rows: Vec<(&str, Result<Patch, UnreadablePath>, &str)> = vec![
+        ("no change", patch(vec![], vec![]), "0 changes"),
+        (
+            "two files",
+            patch(
+                vec![
+                    added(EntryKind::File),
+                    change(
+                        "test/two.test.js",
+                        None,
+                        Some(file_entry(EntryKind::File, b"x")),
+                    ),
+                ],
+                vec![],
+            ),
+            "2 changes",
+        ),
+        (
+            "modified",
+            patch(
+                vec![change(
+                    REPRO,
+                    old(),
+                    Some(file_entry(EntryKind::File, MARK.as_bytes())),
+                )],
+                vec![],
+            ),
+            "existing path",
+        ),
+        (
+            "deleted",
+            patch(vec![change(REPRO, old(), None)], vec![]),
+            "existing path",
+        ),
+        (
+            "symlink",
+            patch(vec![added(EntryKind::Symlink)], vec![]),
+            "Symlink",
+        ),
+        (
+            "executable",
+            patch(vec![added(EntryKind::Executable)], vec![]),
+            "Executable",
+        ),
+        (
+            "gitlink",
+            patch(vec![added(EntryKind::Gitlink)], vec![]),
+            "Gitlink",
+        ),
+        (
+            "not UTF-8",
+            Err(UnreadablePath::Change { index: 0 }),
+            "not UTF-8",
+        ),
+        (
+            "uncitable path",
+            patch(
+                vec![change(
+                    "test/a\\b.test.js",
+                    None,
+                    Some(file_entry(EntryKind::File, b"x")),
+                )],
+                vec![],
+            ),
+            "citation rule",
+        ),
+    ];
+    for (what, answer, needle) in rows {
+        let (got, opens) = shaped(answer);
+        let detail = got.expect_err(what);
+        assert!(detail.contains("reproduction test"), "{what}: {detail}");
+        assert!(detail.contains(needle), "{what}: {detail}");
+        assert!(!detail.contains(MARK), "{what}: {detail}");
+        assert!(!detail.contains("a\\b"), "{what}: {detail}");
+        assert_eq!(opens, 0, "{what}: no pod before the shape holds");
+    }
+    // Exactly one added regular file runs.
+    let (got, opens) = shaped(patch(vec![added(EntryKind::File)], vec![]));
+    assert_eq!(got, Ok(TestStatus::FailedOnAssertion));
+    assert_eq!(opens, 1);
+}
+
+#[test]
+fn reproduction_diff_that_does_not_apply_fails() {
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Ok(reproduced())),
+    );
+    // Removes a file the base does not have.
+    let diff = pack_diff(&[(tree_path("absent.js"), None)]);
+    let failure = v
+        .check_reproduction(&sha(BASE), &diff)
+        .expect_err("does not apply");
+    assert!(
+        failure.detail().starts_with("apply: "),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(v.replica.opens(), 0);
+    let failure = v
+        .check_reproduction(&sha(BASE), b"\x00\x00\x00")
+        .expect_err("not a diff");
+    assert!(
+        failure.detail().starts_with("apply: "),
+        "{}",
+        failure.detail()
+    );
+}
+
+// ------------------------------------------------------- Runner paths ---
+
+fn with_runner_paths(
+    runner: &[&str],
+    answer: Option<Result<Patch, UnreadablePath>>,
+    test: &[u8],
+) -> (Result<TestStatus, String>, usize) {
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = answer.map(Ok);
+    let v = verifier(git, TreeReplica::new(runner).serving(Ok(reproduced())));
+    let got = v
+        .check_reproduction(&sha(BASE), test)
+        .map_err(|f| String::from(f.detail()));
+    (got, v.replica.opens())
+}
+
+#[test]
+fn reproduction_runner_path_table() {
+    // `vitest.config.ts` is absent on the base, as in Cal.diy: a new file
+    // there would replace the configuration. `setup/vitest.ts` exists, so
+    // a test at it changes a file and the shape rule refuses it first.
+    let runner = [
+        "setup/vitest.ts",
+        "node_modules/vitest/vitest.mjs",
+        "vitest.config.ts",
+    ];
+    let (got, _) = with_runner_paths(&runner, None, &add("setup/vitest.ts", MARK.as_bytes()));
+    let detail = got.expect_err("an existing runner path");
+    assert!(detail.contains("existing path"), "{detail}");
+    for (path, refused) in [
+        ("vitest.config.ts", true),
+        ("vitest.config.ts/x.test.ts", true),
+        ("setup/vitest.ts/x.test.js", true),
+        ("setup", true),
+        ("node_modules/vitest/vitest.mjs", true),
+        ("node_modules/x.test.js", false),
+        ("node_modules/vitest/vitest.mjs.test.js", false),
+        ("Setup/vitest.ts", false),
+        ("setup/vitest.ts ", false),
+        ("setup/v\u{456}test.ts", false),
+        ("setup/other.test.ts", false),
+        ("setupx/vitest.ts", false),
+    ] {
+        let (got, opens) = with_runner_paths(&runner, None, &add(path, MARK.as_bytes()));
+        if refused {
+            let detail = got.expect_err(path);
+            assert!(detail.contains("runner path"), "{path}: {detail}");
+            assert!(!detail.contains(MARK), "{path}: {detail}");
+            assert_eq!(opens, 0, "{path}");
+        } else {
+            assert_eq!(got, Ok(TestStatus::FailedOnAssertion), "{path}");
+            assert_eq!(opens, 1, "{path}");
+        }
+    }
+    // A base link at, above or beneath a runner path refuses the run,
+    // whatever the diff changes.
+    let one_file = || change(REPRO, None, Some(file_entry(EntryKind::File, b"x")));
+    for (link, refused) in [
+        ("setup", true),
+        ("setup/vitest.ts", true),
+        ("node_modules/vitest/vitest.mjs/x", true),
+        ("node_modules", true),
+        ("lib/link.js", false),
+        ("setup2", false),
+    ] {
+        let links = vec![BaseLink {
+            path: String::from(link),
+            target: b"elsewhere".to_vec(),
+        }];
+        let (got, opens) =
+            with_runner_paths(&runner, Some(patch(vec![one_file()], links)), &repro_test());
+        if refused {
+            let detail = got.expect_err(link);
+            assert!(
+                detail.contains("list the link's target"),
+                "{link}: {detail}"
+            );
+            assert_eq!(opens, 0, "{link}");
+        } else {
+            assert_eq!(got, Ok(TestStatus::FailedOnAssertion), "{link}");
+        }
+    }
+}
+
+/// babel-plugin-macros loads its configuration and every `*macro` import
+/// in the runner's process (ADR-065, D2), so such names are refused by
+/// name in every diff, on every replica.
+#[test]
+fn reproduction_macro_names_table() {
+    for (path, refused) in [
+        ("src/.babel-plugin-macrosrc", true),
+        (".babel-plugin-macrosrc.json", true),
+        ("a/b/.babel-plugin-macrosrc.yaml", true),
+        ("a/.babel-plugin-macrosrc.yml", true),
+        ("a/.babel-plugin-macrosrc.js", true),
+        ("a/babel-plugin-macros.config.js", true),
+        ("packages/x/package.json", true),
+        ("src/foo.macro.ts", true),
+        ("src/foo.macro.js", true),
+        ("src/foo.macro.cjs", true),
+        ("src/macro.js", true),
+        ("src/macro", true),
+        ("src/lingui-macro.ts", true),
+        ("src/macro/index.ts", true),
+        ("src/x.macro/index.js", true),
+        ("src/foo.macro.test.ts", true),
+        // An import `./macro.js` or `./macro.cjs` matches the plugin's
+        // pattern, and its resolver appends one of its extensions when no
+        // such file exists (review run 1 of part 2; ADR-065 D5).
+        ("src/macro.js.js", true),
+        ("src/macro.cjs.js", true),
+        ("src/macro.js.ts", true),
+        ("src/macro.cjs.tsx", true),
+        ("src/macro.js.mjs", true),
+        ("src/macro.cjs.cjs", true),
+        ("src/macro.js.jsx", true),
+        ("src/x.macro.js.jsx", true),
+        ("src/macro.cjs/index.ts", true),
+        ("src/macro.ts.js", false),
+        ("src/macros.js.js", false),
+        ("src/Macro.js.js", false),
+        ("src/Macro.ts", false),
+        ("src/macros.ts", false),
+        ("src/macrology.test.ts", false),
+        ("src/.babel-plugin-macrosrc.toml", false),
+        ("src/package.json5", false),
+        ("test/repro.test.js", false),
+    ] {
+        let (got, opens) = with_runner_paths(&[], None, &add(path, MARK.as_bytes()));
+        if refused {
+            let detail = got.expect_err(path);
+            assert!(detail.contains("babel-plugin-macros"), "{path}: {detail}");
+            assert!(!detail.contains(MARK), "{path}: {detail}");
+            assert_eq!(opens, 0, "{path}");
+        } else {
+            assert_eq!(got, Ok(TestStatus::FailedOnAssertion), "{path}");
+        }
+    }
+    // A base link under such a name points the runner at a file the name
+    // rule never sees.
+    for (link, refused) in [
+        ("src/foo.macro.js", true),
+        ("src/macro", true),
+        ("a/.babel-plugin-macrosrc.js", true),
+        ("src/foo.js", false),
+    ] {
+        let links = vec![BaseLink {
+            path: String::from(link),
+            target: b"real.js".to_vec(),
+        }];
+        let one = change(REPRO, None, Some(file_entry(EntryKind::File, b"x")));
+        let (got, _) = with_runner_paths(&[], Some(patch(vec![one], links)), &repro_test());
+        assert_eq!(got.is_err(), refused, "{link}: {got:?}");
+    }
+}
+
+#[test]
+fn reproduction_replica_errors_are_job_failures() {
+    let errors = || {
+        vec![
+            ReplicaError::Config {
+                detail: String::from("cfg"),
+            },
+            ReplicaError::Prepare {
+                detail: String::from("prep"),
+            },
+            ReplicaError::Unhealthy {
+                service: String::from("db"),
+                detail: String::from("tries"),
+            },
+            ReplicaError::Setup {
+                detail: String::from("step"),
+            },
+            ReplicaError::Data {
+                detail: String::from("copies"),
+            },
+            ReplicaError::NoReport {
+                detail: String::from("disagree"),
+            },
+            ReplicaError::Selection {
+                detail: String::from("no suite takes the file"),
+            },
+            ReplicaError::UnknownPrepared,
+            ReplicaError::UnknownPod,
+            ReplicaError::Failed {
+                detail: String::from("boom"),
+            },
+        ]
+    };
+    for error in errors() {
+        let text = error.to_string();
+        // At `runner_paths`.
+        let mut replica = TreeReplica::new(&[]).serving(Ok(reproduced()));
+        replica.runner_paths = Err(error.clone());
+        let v = verifier(TestGit::new(&base_files()), replica);
+        let failure = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .expect_err(&text);
+        assert_eq!(failure.detail(), format!("runner_paths: {text}"));
+        assert_eq!(v.replica.opens(), 0);
+        // At `open`: no pod, nothing to close.
+        let mut replica = TreeReplica::new(&[]).serving(Ok(reproduced()));
+        replica.open_fault = Some(error.clone());
+        let v = verifier(TestGit::new(&base_files()), replica);
+        let failure = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .expect_err(&text);
+        assert_eq!(failure.detail(), format!("open: {text}"));
+        assert!(
+            !v.replica
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Close(_)))
+        );
+        // At `test`: the pod is closed all the same.
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Err(error.clone())),
+        );
+        let failure = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .expect_err(&text);
+        assert_eq!(failure.detail(), format!("test: {text}"));
+        assert!(matches!(v.replica.calls().last(), Some(Call::Close(_))));
+    }
+    // Git steps after the fetch fail as their step.
+    for step in ["apply", "snapshot"] {
+        let mut git = TestGit::new(&base_files());
+        let fault = Some(GitError::Failed {
+            detail: String::from("exit status 128"),
+        });
+        match step {
+            "apply" => git.faults.apply = fault,
+            _ => git.faults.snapshot = fault,
+        }
+        let v = verifier(git, TreeReplica::new(&[]).serving(Ok(reproduced())));
+        let failure = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .expect_err(step);
+        assert!(
+            failure.detail().starts_with(&format!("{step}: ")),
+            "{}",
+            failure.detail()
+        );
+        assert!(failure.detail().contains("exit status 128"));
+        assert_eq!(v.replica.opens(), 0);
+    }
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = Some(Err(GitError::UnknownCheckout));
+    let v = verifier(git, TreeReplica::new(&[]).serving(Ok(reproduced())));
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("patch");
+    assert_eq!(failure.detail(), "patch_between: unknown checkout");
+}
+
+// ------------------------------------------------------------ Outcome ---
+
+#[test]
+fn reproduction_outcome_table() {
+    use CaseOutcome::{Errored, Failed, Passed, Skipped};
+    use ExitStatus::{Code, Signal, TimedOut};
+    let file = rel(REPRO);
+    let c = |name: &str, outcome| case(REPRO, name, outcome);
+    let rows: Vec<(&str, TestReport, TestStatus)> = vec![
+        (
+            "1 timed out",
+            report(TimedOut, vec![c("a", Failed)]),
+            TestStatus::TimedOut,
+        ),
+        (
+            "2 signal",
+            report(Signal(9), vec![c("a", Passed)]),
+            TestStatus::Errored,
+        ),
+        (
+            "3 two runs",
+            TestReport {
+                runs: vec![reproduced().runs[0].clone(), reproduced().runs[0].clone()],
+                green: false,
+            },
+            TestStatus::Unknown,
+        ),
+        (
+            "3 no run",
+            TestReport {
+                runs: vec![],
+                green: false,
+            },
+            TestStatus::Unknown,
+        ),
+        ("3 no case", report(Code(1), vec![]), TestStatus::Unknown),
+        (
+            "4 errored",
+            report(Code(1), vec![c("a", Failed), c("b", Errored)]),
+            TestStatus::Errored,
+        ),
+        (
+            "5 skipped",
+            report(Code(1), vec![c("a", Failed), c("b", Skipped)]),
+            TestStatus::Unknown,
+        ),
+        (
+            "6 vitest load failure",
+            report(Code(1), vec![c(REPRO, Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 node load failure",
+            report(Code(1), vec![case("", REPRO, Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 node, absolute",
+            report(
+                Code(1),
+                vec![case("", "/workspace/test/repro.test.js", Failed)],
+            ),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 node, from a subdirectory",
+            report(Code(1), vec![case("", "../test/repro.test.js", Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 node, relative to a package",
+            report(Code(1), vec![case("", "repro.test.js", Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 late failure after a pass",
+            report(Code(1), vec![c("a", Passed), case("", REPRO, Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+        (
+            "6 a passed file-named case is no test",
+            report(Code(0), vec![c(REPRO, Passed)]),
+            TestStatus::Unknown,
+        ),
+        (
+            "7 failed, exit 0",
+            report(Code(0), vec![c("a", Failed)]),
+            TestStatus::Unknown,
+        ),
+        ("10 failed", reproduced(), TestStatus::FailedOnAssertion),
+        (
+            "10 one failing, two passing",
+            report(
+                Code(1),
+                vec![c("a", Passed), c("b", Failed), c("c", Passed)],
+            ),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "10 failed, another code",
+            report(Code(2), vec![c("a", Failed)]),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "11 passed",
+            report(Code(0), vec![c("a", Passed), c("b", Passed)]),
+            TestStatus::Passed,
+        ),
+        (
+            "11 passed but not green",
+            TestReport {
+                green: false,
+                ..report(Code(0), vec![c("a", Passed)])
+            },
+            TestStatus::Unknown,
+        ),
+        (
+            "12 passed, exit 1",
+            report(Code(1), vec![c("a", Passed)]),
+            TestStatus::Errored,
+        ),
+    ];
+    for (what, report, want) in rows {
+        assert_eq!(file_status(&report, &file), want, "{what}");
+    }
+    // Through the gate: a scripted report reaches the domain as mapped.
+    for (scripted, want) in [
+        (reproduced(), TestStatus::FailedOnAssertion),
+        (
+            report(Code(1), vec![c(REPRO, Failed)]),
+            TestStatus::FailedToBuild,
+        ),
+    ] {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(scripted)),
+        );
+        assert_eq!(v.check_reproduction(&sha(BASE), &repro_test()), Ok(want));
+    }
+}
+
+/// ADR-065 D6 rows 8 to 10: a failed case is a failed assertion only when
+/// every failure the runner wrote for it says so. vitest 4 and Node write
+/// every error inside a case as a `<failure>`, so a test that calls an
+/// export the fix has yet to add, times out or fails in a hook would
+/// otherwise pass the reproduction gate (review run 1 of part 2). Review
+/// run 2's rows: a missing symbol a matcher or an `assert` caught is no
+/// assertion, and vitest's plain `Error` is one unless it is a timeout.
+#[test]
+fn reproduction_failure_types_table() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let file = rel(REPRO);
+    let one = |f: CaseFailure| vec![failed_with("repro", vec![f])];
+    let [node_type_22, node_type_24] = node_type_errors();
+    let [node_renamed, node_string] = node_not_assertions();
+    let mut as_error = vitest_assertion();
+    as_error.kind = FailureKind::Error;
+    let mut unknown = vitest_assertion();
+    unknown.type_name = Some(String::from("assertionError"));
+    // The two rows below must not show a missing symbol, which would make
+    // them errors whatever the cause lines say.
+    let mut cause_in_message = node_type_22.clone();
+    cause_in_message.message = Some(String::from("x"));
+    cause_in_message.text = String::from(
+        "\n[Error [ERR_TEST_FAILURE]: x\n  cause: AssertionError [ERR_ASSERTION]: x] {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: TypeError: x\n}\n",
+    );
+    // Node writes a cause's later message lines at the cause's own
+    // indent, so only the line right after the failure type names it.
+    let mut cause_later = node_type_22.clone();
+    cause_later.message = Some(String::from("x"));
+    cause_later.text = cause_later
+        .text
+        .replace("m.newFn is not a function", "x")
+        .replace(
+            "  cause: TypeError: x\n",
+            "  cause: TypeError: x\n  cause: AssertionError [ERR_ASSERTION]: x\n",
+        );
+    let mut no_failure_type = node_assertion();
+    no_failure_type.text = no_failure_type
+        .text
+        .replace("  failureType: 'testCodeFailure',\n", "");
+    let rows: Vec<(&str, Vec<TestCase>, TestStatus)> = vec![
+        (
+            "vitest expect",
+            one(vitest_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest expect after a pass",
+            vec![
+                case(REPRO, "passes", Passed),
+                failed_with("repro", vec![vitest_assertion()]),
+            ],
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest missing export",
+            one(vitest_type_error()),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest timeout",
+            one(vitest_timeout()),
+            TestStatus::TimedOut,
+        ),
+        // A plain `Error` is an assertion under vitest (review run 2), a
+        // hook's among them: the fix gate's (ADR-065 D6).
+        (
+            "vitest beforeEach throws",
+            one(vitest_hook_error()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest hook timeout",
+            one(vitest_hook_timeout()),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest thrown string, no type",
+            one(vitest_thrown_string()),
+            TestStatus::Errored,
+        ),
+        (
+            "node 22 assert",
+            one(node_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "node 24 subtest assert",
+            one(node_subtest_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "node 22 missing export",
+            one(node_type_22),
+            TestStatus::Errored,
+        ),
+        (
+            "node 24 missing export",
+            one(node_type_24),
+            TestStatus::Errored,
+        ),
+        ("node timeout", one(node_timeout()), TestStatus::TimedOut),
+        ("node hook", one(node_hook_error()), TestStatus::Errored),
+        (
+            "node cancelled by parent",
+            one(node_cancelled()),
+            TestStatus::Errored,
+        ),
+        (
+            "node error renamed AssertionError",
+            one(node_renamed),
+            TestStatus::Errored,
+        ),
+        ("node thrown string", one(node_string), TestStatus::Errored),
+        (
+            "node assertion marker only in the message",
+            one(cause_in_message),
+            TestStatus::Errored,
+        ),
+        (
+            "node assertion line after the cause",
+            one(cause_later),
+            TestStatus::Errored,
+        ),
+        (
+            "node assertion without its failure type line",
+            one(no_failure_type),
+            TestStatus::Errored,
+        ),
+        ("unknown type", one(unknown), TestStatus::Errored),
+        ("no type", one(failure(None, None, "")), TestStatus::Errored),
+        (
+            "an assertion as an <error>",
+            one(as_error),
+            TestStatus::Errored,
+        ),
+        (
+            "a failed case with no failure",
+            vec![failed_with("repro", Vec::new())],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and an error on one case",
+            vec![failed_with(
+                "repro",
+                vec![vitest_assertion(), vitest_type_error()],
+            )],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and an error on two cases",
+            vec![
+                failed_with("a", vec![vitest_assertion()]),
+                failed_with("b", vec![vitest_type_error()]),
+            ],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and a timeout",
+            vec![
+                failed_with("a", vec![node_assertion()]),
+                failed_with("b", vec![node_timeout()]),
+            ],
+            TestStatus::TimedOut,
+        ),
+        (
+            "an error and a timeout",
+            vec![
+                failed_with("a", vec![vitest_type_error()]),
+                failed_with("b", vec![vitest_timeout()]),
+            ],
+            TestStatus::TimedOut,
+        ),
+    ];
+    let mut rows = rows;
+    let [
+        to_throw_member,
+        to_throw_constructor,
+        to_throw_global,
+        rejects,
+    ] = vitest_caught_missing();
+    let [not_to_throw, called_with_error, called_with_message] = vitest_received_missing();
+    let mut missing_in_message_only = vitest_to_throw_missing();
+    missing_in_message_only.message = Some(String::from("x is not a constructor"));
+    missing_in_message_only.text = String::new();
+    let mut before_each_expect = vitest_assertion();
+    before_each_expect.message = Some(String::from("expected undefined to be defined"));
+    before_each_expect.text = String::from(
+        "\nAssertionError: expected undefined to be defined\n \u{276f} test/repro.test.js:27:47\n            ",
+    );
+    for (what, failure, want) in [
+        (
+            "vitest toThrow, missing export",
+            vitest_to_throw_missing(),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow class, missing member",
+            to_throw_member,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow class, missing constructor",
+            to_throw_constructor,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toThrow, undefined global",
+            to_throw_global,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest rejects.toThrow, missing member",
+            rejects,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest not.toThrow, missing member",
+            not_to_throw,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toHaveBeenCalledWith, the error",
+            called_with_error,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest toHaveBeenCalledWith, its message",
+            called_with_message,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest missing symbol in the message only",
+            missing_in_message_only,
+            TestStatus::Errored,
+        ),
+        (
+            "vitest expect.poll, missing member",
+            vitest_poll_missing(),
+            TestStatus::Errored,
+        ),
+        // vitest cannot tell a hook's `expect` from the case's (ADR-065 D6).
+        (
+            "vitest beforeEach expect",
+            before_each_expect,
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest afterEach expect",
+            vitest_assertion(),
+            TestStatus::FailedOnAssertion,
+        ),
+    ] {
+        rows.push((what, one(failure), want));
+    }
+    rows.push((
+        "vitest expect.soft, then a missing export",
+        vec![failed_with(
+            "repro",
+            vec![vitest_assertion(), vitest_type_error()],
+        )],
+        TestStatus::Errored,
+    ));
+    for (what, failure) in vitest_run3_missing() {
+        rows.push((what, one(failure), TestStatus::Errored));
+    }
+    // vitest's timeouts are told by the start of the message only: the
+    // same words further in are a plain `Error`, an assertion.
+    for (what, message) in [
+        (
+            "vitest Error naming a test timeout mid-message",
+            "upstream said: Test timed out in 300ms.",
+        ),
+        (
+            "vitest Error naming a hook timeout mid-message",
+            "upstream said: Hook timed out in 200ms.",
+        ),
+    ] {
+        rows.push((
+            what,
+            one(vitest_failure("Error", message, "")),
+            TestStatus::FailedOnAssertion,
+        ));
+    }
+    // Row 8 before row 9 within one case too.
+    rows.push((
+        "a timeout and an error on one case",
+        vec![failed_with(
+            "repro",
+            vec![vitest_type_error(), vitest_timeout()],
+        )],
+        TestStatus::TimedOut,
+    ));
+    rows.push((
+        "vitest AssertionError without a message",
+        one(failure(
+            Some("AssertionError"),
+            None,
+            "\nAssertionError\n \u{276f} test/repro.test.js:4:39\n            ",
+        )),
+        TestStatus::FailedOnAssertion,
+    ));
+    for (what, failure) in vitest_assertions_by_rule() {
+        rows.push((what, one(failure), TestStatus::FailedOnAssertion));
+    }
+    for (what, failure) in node_caught_missing()
+        .into_iter()
+        .chain(node_caught_errors())
+    {
+        rows.push((what, one(failure), TestStatus::Errored));
+    }
+    for (what, failure) in node_caught_assertions() {
+        rows.push((what, one(failure), TestStatus::FailedOnAssertion));
+    }
+    for (what, failure, want) in node_run2_others() {
+        rows.push((what, one(failure), want));
+    }
+    // Every row is checked before the test fails, so a run names them all.
+    let mut wrong = Vec::new();
+    for (what, cases, want) in rows {
+        let got = file_status(&report(Code(1), cases.clone()), &file);
+        if got != want {
+            wrong.push(format!("{what}: {got:?}, want {want:?}"));
+        }
+        // Row 7 comes first: under exit 0 every one of them is `Unknown`.
+        let got = file_status(&report(Code(0), cases), &file);
+        if got != TestStatus::Unknown {
+            wrong.push(format!("{what}, exit 0: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Through the gate: the review's missing export and timeouts reach the
+    // domain as mapped, and its reproduction gate fails them.
+    for (failure, want) in [
+        (vitest_type_error(), TestStatus::Errored),
+        (vitest_timeout(), TestStatus::TimedOut),
+        (node_type_errors()[1].clone(), TestStatus::Errored),
+        (node_timeout(), TestStatus::TimedOut),
+        (vitest_hook_timeout(), TestStatus::Errored),
+        (vitest_to_throw_missing(), TestStatus::Errored),
+        (node_caught_missing()[0].1.clone(), TestStatus::Errored),
+        (node_caught_errors()[0].1.clone(), TestStatus::Errored),
+    ] {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(report(Code(1), one(failure)))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(want));
+        assert!(matches!(reproduction_gate(want), GateOutcome::Fail(_)));
+    }
+}
+
+/// ADR-065 D1: a run of the file on base plus a fix counts as passed only
+/// when every case the run on base reported is passed as often. The pair
+/// is the review's: the second test exits the process after an `await`,
+/// so only the first is reported, passed, with exit 0.
+#[test]
+fn outcome_against_base_run() {
+    use CaseOutcome::{Failed, Passed};
+    use ExitStatus::Code;
+    let file = rel(REPRO);
+    let node = |name: &str, outcome| case("", name, outcome);
+    let base = report(
+        Code(1),
+        vec![
+            node("passes", Passed),
+            node("repro", Failed),
+            node("repro", Failed),
+        ],
+    );
+    let vanished = report(Code(0), vec![node("passes", Passed)]);
+    assert_eq!(
+        file_status(&vanished, &file),
+        TestStatus::Passed,
+        "alone it is green"
+    );
+    assert_eq!(
+        file_status_against(&vanished, &base, &file),
+        TestStatus::Unknown
+    );
+    let once = report(Code(0), vec![node("passes", Passed), node("repro", Passed)]);
+    assert_eq!(
+        file_status_against(&once, &base, &file),
+        TestStatus::Unknown
+    );
+    let fixed = report(
+        Code(0),
+        vec![
+            node("passes", Passed),
+            node("repro", Passed),
+            node("repro", Passed),
+        ],
+    );
+    assert_eq!(
+        file_status_against(&fixed, &base, &file),
+        TestStatus::Passed
+    );
+    // A new passing case beside them changes nothing.
+    let more = report(
+        Code(0),
+        vec![
+            node("passes", Passed),
+            node("repro", Passed),
+            node("repro", Passed),
+            node("new", Passed),
+        ],
+    );
+    assert_eq!(file_status_against(&more, &base, &file), TestStatus::Passed);
+    // What is no pass on its own stays as it is.
+    let failing = report(Code(1), vec![node("passes", Passed), node("repro", Failed)]);
+    assert_eq!(
+        file_status_against(&failing, &base, &file),
+        TestStatus::FailedOnAssertion
+    );
+    // A case moved to another suite does not stand in for the one that
+    // vanished.
+    let mut moved = fixed.clone();
+    moved.runs[0].suite = String::from("integration");
+    assert_eq!(
+        file_status_against(&moved, &base, &file),
+        TestStatus::Unknown
+    );
+}
+
+/// The gate side of the same shape: a reproduction file whose second test
+/// vanished is green on its own, so it is no reproduction, and the
+/// domain's gate fails it.
+#[test]
+fn reproduction_vanished_case_is_no_reproduction() {
+    let vanished = report(
+        ExitStatus::Code(0),
+        vec![case("", "passes first", CaseOutcome::Passed)],
+    );
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Ok(vanished)),
+    );
+    let status = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect("observed");
+    assert_eq!(status, TestStatus::Passed);
+    assert!(matches!(reproduction_gate(status), GateOutcome::Fail(_)));
+    assert_eq!(
+        reproduction_gate(TestStatus::FailedOnAssertion),
+        GateOutcome::Pass
+    );
+}
+
+// --------------------------------------------------------------- Pods ---
+
+#[test]
+fn reproduction_pod_is_verify_without_brokers() {
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(reproduced())),
+    );
+    let test = repro_test();
+    assert_eq!(
+        v.check_reproduction(&sha(BASE), &test),
+        Ok(TestStatus::FailedOnAssertion)
+    );
+    let mut files = tree(&base_files());
+    files.insert(
+        tree_path(REPRO),
+        format!("test('x', () => {{ /* {MARK} */ }});\n").into_bytes(),
+    );
+    let prepared = PreparedId::new(String::from("prepared-1"));
+    let pod = ReplicaPodId::new(String::from("pod-1"));
+    assert_eq!(
+        v.replica.calls(),
+        vec![
+            Call::RunnerPaths(prepared.clone()),
+            Call::Open {
+                prepared,
+                phase: Phase::Verify,
+                brokers: 0,
+                workspace: pack_tree(&files),
+            },
+            Call::Test {
+                pod: pod.clone(),
+                run: String::from("verify-file"),
+                selection: Selection::File { file: rel(REPRO) },
+            },
+            Call::Close(pod),
+        ]
+    );
+    // The Git side, in order: the base, the test on it, the patch between
+    // them and the snapshot of the tree with the test, nothing else.
+    assert_eq!(
+        v.git.calls(),
+        vec![
+            "fetch_base",
+            "apply checkout-1",
+            "patch_between checkout-1 checkout-2",
+            "snapshot checkout-2",
+        ]
+    );
+    // Every call fetches again: a second call trusts nothing of the first.
+    assert_eq!(
+        v.check_reproduction(&sha(BASE), &test),
+        Ok(TestStatus::FailedOnAssertion)
+    );
+    assert_eq!(v.git.calls()[4], "fetch_base");
+    assert_eq!(v.replica.opens(), 2);
+}
+
+#[test]
+fn reproduction_pod_closed_on_every_path() {
+    let close_fault = || {
+        Some(ReplicaError::Failed {
+            detail: String::from("destroy failed"),
+        })
+    };
+    // The test fails: the pod is closed, the failure is the test's.
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Err(ReplicaError::NoReport {
+            detail: String::from("disagree"),
+        })),
+    );
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("test");
+    assert!(
+        failure.detail().starts_with("test: "),
+        "{}",
+        failure.detail()
+    );
+    assert!(matches!(v.replica.calls().last(), Some(Call::Close(_))));
+    // The close fails after an observation: the observation is discarded.
+    let mut replica = TreeReplica::new(&[]).serving(Ok(reproduced()));
+    replica.close_fault = close_fault();
+    let v = verifier(TestGit::new(&base_files()), replica);
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("no observation past a failed close");
+    assert!(
+        failure.detail().starts_with("close: "),
+        "{}",
+        failure.detail()
+    );
+    assert!(failure.detail().contains("destroy failed"));
+    assert!(
+        failure.detail().contains("FailedOnAssertion"),
+        "{}",
+        failure.detail()
+    );
+    // Both fail: both are reported.
+    let mut replica = TreeReplica::new(&[]).serving(Err(ReplicaError::Data {
+        detail: String::from("copy bound"),
+    }));
+    replica.close_fault = close_fault();
+    let v = verifier(TestGit::new(&base_files()), replica);
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("both");
+    assert!(
+        failure.detail().starts_with("test: "),
+        "{}",
+        failure.detail()
+    );
+    assert!(failure.detail().contains("copy bound"));
+    assert!(failure.detail().contains("close: "));
+    assert!(failure.detail().contains("destroy failed"));
+    let closes = v
+        .replica
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Close(_)))
+        .count();
+    assert_eq!(closes, 1);
+}
+
+#[test]
+fn fix_gate_fails_closed_until_part_three() {
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Ok(reproduced())),
+    );
+    let failure = v
+        .verify_fix(&sha(BASE), &repro_test(), &repro_test())
+        .expect_err("no fix passes");
+    assert!(
+        failure.detail().contains("not implemented"),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(v.replica.opens(), 0);
+    assert_eq!(v.git.calls(), vec!["fetch_base"]);
+}

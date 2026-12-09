@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseOutcome, CatalogueImage, ExitStatus, ImageOrigin, Limits,
-    MAX_ADOPTED_CONFIG_BYTES, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
-    Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, WorkspaceBytes, adopted_values,
-    plant_problem,
+    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExitStatus,
+    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, Phase, PodLimits, PrepareReport,
+    PreparedId, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
+    TreePath, WorkspaceBytes, adopted_values, plant_problem,
 };
 use boneli_domain::RunId;
 
@@ -493,10 +493,31 @@ fn planted_cases(
                 file: String::from(file),
                 name: String::from(name),
                 outcome,
+                failures: planted_failures(outcome),
             });
         }
     }
     out
+}
+
+/// The failure a planted case carries: one for a failed case, as a report
+/// writes an assertion, none for a passed one (ADR-065 D6).
+fn planted_failures(outcome: CaseOutcome) -> Vec<CaseFailure> {
+    match outcome {
+        CaseOutcome::Failed => vec![CaseFailure {
+            kind: FailureKind::Failure,
+            type_name: Some(String::from("AssertionError")),
+            message: Some(String::from("planted failure")),
+            text: String::new(),
+        }],
+        CaseOutcome::Errored => vec![CaseFailure {
+            kind: FailureKind::Error,
+            type_name: Some(String::from("Error")),
+            message: Some(String::from("planted error")),
+            text: String::new(),
+        }],
+        CaseOutcome::Passed | CaseOutcome::Skipped => Vec::new(),
+    }
 }
 
 fn unhandled(suite: &str) -> ReplicaError {

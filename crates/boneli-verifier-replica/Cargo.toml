@@ -1,0 +1,30 @@
+[package]
+name = "boneli-verifier-replica"
+description = "Boneli adapter: the Verifier port on the Git and Replica ports, citations against the base tree and one new test file run whole in Verify pods (ADR-065)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Adapter crate: the domain and the application, both members (ADR-065).
+# No external edge and no support crate: tools/architecture.toml and
+# deny.toml stay as they are.
+[dependencies]
+# `Citation`, `CitationStatus`, `TestStatus`, `FixChecks`, `CommitSha`,
+# `RunId` and the patch model `Patch`/`Change`/`EntryKind` the gates
+# observe; `gate::citation_problem`, the domain's own precheck, which the
+# citation rule applies again instead of trusting it (ADR-065, D3).
+boneli-domain.workspace = true
+# The `Verifier` port this crate adapts, and the `Git` and `Replica` ports
+# it runs on (ADR-004, D3; ADR-065).
+boneli-app.workspace = true
+
+[dev-dependencies]
+# `MemoryGit` and its diff format, the `Git` the unit tests and the
+# `Verifier` contract suite run over (ADR-004).
+boneli-memory.workspace = true
