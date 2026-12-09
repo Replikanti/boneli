@@ -1,6 +1,6 @@
 # ADR-070: Replica artifacts: runner-fetched files pinned by SHA-256
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-08
 
 #243. A replica configuration may declare prebuilt files that the runner
@@ -360,3 +360,10 @@ seed's wall limit (1,800,000 ms) and comments.
 Part 3 is green three times on both legs of `replica-acceptance`, with
 the measured rows of D5 and D7 entered. *Met:* runs 48190070253,
 48192149745 and 48193913753, green on both legs, numbers in D5 and D7.
+*Held:* the D5 row "Peak tasks of an append: 4" does not hold on the
+runners. In `oci-acceptance` on part 3's PR, `replica::artifact_placement`
+(a Prepare pod of `processes = 4`, the loader's minimum for one
+container) failed 2 of 4 runs with `boneli-artifact: 0: Cannot fork`,
+once on x86_64 at chunk 0 (run 48192149699) and once on arm64 at chunk 1
+(run 48201489252). The row stays open until the operator decides how
+the limit or the placement changes; the ADR stays proposed until then.
