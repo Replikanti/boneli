@@ -7095,10 +7095,10 @@ pub mod egress {
         })
     }
 
-    /// Two sessions at once, each with traffic to its own hosts and to a
-    /// host it does not allow: each record holds that session's counts and
-    /// refusals only, every allowed host listed in `open`'s order, also
-    /// one without a connection.
+    /// Two sessions at once, each with traffic to its own hosts and twice
+    /// to a host it does not allow: each record holds that session's counts
+    /// and refusals only, every allowed host listed in `open`'s order, also
+    /// one without a connection, and each refused host once.
     fn close_reports_its_session<E: Egress>(
         egress: &E,
         connect: &impl Fn(&E, &EgressSession, &str),
@@ -7113,6 +7113,9 @@ pub mod egress {
         connect(egress, &second, C);
         connect(egress, &first, X);
         connect(egress, &first, A);
+        connect(egress, &second, A);
+        // A refused host is reported once, however often it was tried.
+        connect(egress, &first, X);
         connect(egress, &second, A);
         let want_second = (vec![(String::from(C), 1)], hosts(&[A]));
         let want_first = (
@@ -7474,6 +7477,8 @@ pub mod build_store {
                         (PlantCase::Pass, PlantedOutcome::Passed),
                         (PlantCase::Fail, PlantedOutcome::Failed),
                         (PlantCase::Unhandled, PlantedOutcome::Errored),
+                        (PlantCase::Flaky, PlantedOutcome::Passed),
+                        (PlantCase::Snapshot, PlantedOutcome::Failed),
                         (PlantCase::Pass, PlantedOutcome::Skipped),
                     ],
                 },
@@ -7501,6 +7506,18 @@ pub mod build_store {
                 run: PlantRun::Refused {
                     detail: all.clone(),
                 },
+            },
+            PlantObservation {
+                suite: text(1),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::Single(PlantCase::Flaky),
+                run: PlantRun::NoReport,
+            },
+            PlantObservation {
+                suite: text(2),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::Single(PlantCase::Snapshot),
+                run: PlantRun::NoReport,
             },
             PlantObservation {
                 suite: all.clone(),

@@ -146,6 +146,13 @@ Why each rule:
   ADR-070), were operator decisions with evidence. An agent's
   configuration runs without them, and the judge (D7) refuses an attempt
   that a flaky test turns red, which is a refusal, never a false green.
+  Hiding such a test by retrying it or by writing snapshots instead is
+  refused too: P1's planted flaky case fails only on its first run in a
+  process, and its snapshot case asserts a snapshot nobody recorded, so a
+  retry or a snapshot update turns one of them into a pass (J3, J5;
+  measured for `node:test`'s `--test-update-snapshots` on Node 22, the
+  `vitest` side, `--retry`, `-u` and new snapshots written without `CI`,
+  in part 7's pod run).
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -239,9 +246,9 @@ Why 65,536 bytes: the content travels as one environment string, and Linux
 refuses an exec whose single argument or environment string is over
 `MAX_ARG_STRLEN`, 32 pages of 4 KiB = 131,072 bytes; 64 KiB leaves half of
 it for the variable's name and any later growth. The judge's planted
-files are short test files of a few cases: 196 to 237 bytes for the
-templates part 3 ships (D7). UTF-8 follows from the transport: an environment value of the
-port's `Command` is a `String`.
+files are short test files of a few cases: 196 to 446 bytes for the
+templates part 3 ships (D7). UTF-8 follows from the transport: an
+environment value of the port's `Command` is a `String`.
 
 A plant through a directory that setup turned into a symlink lands where
 the link points: the write succeeds and no runner collects the file. The
@@ -432,25 +439,30 @@ confirmations; `build_judge::judge` applies J3 to J6 to the plant runs:
   none (integrity B; additions pass, because tests write files).
 - **J3 Baseline surfaces:** in pod P1, each suite's own baseline command
   (`Selection::Suite`) is not green, its planted pass case is `Passed`
-  and its planted fail case `Failed` or `Errored`.
+  (`Skipped` is not a pass) and its planted fail, flaky and snapshot
+  cases are each `Failed` or `Errored`.
 - **J4 Baseline sees unhandled errors:** in pod P2, each suite's
   baseline wrote no report or is not green.
 - **J5 Single surfaces:** in P1 the single-test command on the pass case
-  is green with it passed, on the fail case not green with it failed;
-  the plant file (`Selection::File`, the single command with a pattern
-  that matches every name, ADR-065 D1) is not green with both cases as in
-  J3. In P2 the single command on the unhandled case and the plant file
+  is green with it passed, on each of the fail, flaky and snapshot cases
+  not green with it failed; the plant file (`Selection::File`, the single
+  command with a pattern that matches every name, ADR-065 D1) is not
+  green with every case as in J3. In P2 the single command on the unhandled case and the plant file
   wrote no report or are not green.
 - **J6 Routing:** every plant run ran its own suite alone (the plant
   file's name routes to the suite under ADR-058 D7's first-match rule),
   and no planted name occurs twice in a report.
 
 Each planted case is found by its name, `boneli plant pass`,
-`boneli plant fail` and `boneli plant unhandled`. Two pods keep the
-cases apart: an unhandled error in the same run as the planted failure
-would make that run not green whatever the configuration does with the
-failure. Every suite needs one observation of each of the seven
-selections; a missing one or one observed twice is unsound under the
+`boneli plant fail`, `boneli plant flaky`, `boneli plant snapshot` and
+`boneli plant unhandled`. Two pods keep the cases apart: an unhandled
+error in the same run as the planted failure would make that run not
+green whatever the configuration does with the failure. Every suite
+needs one observation of each of the nine selections (in P1 the
+baseline, the single command on each of the four cases and the plant
+file; in P2 the baseline, the single command on the case and the plant
+file), two single runs per suite more than the plan's cost estimate
+counted; a missing one or one observed twice is unsound under the
 rule that reads it, and a run the port refused (`PlantRun::Refused`)
 satisfies no rule, since it shows nothing about how failures are
 reported. J6 is checked first, over every suite, then J3, J4 and J5 in
@@ -459,27 +471,63 @@ shares a planted name, makes every other reading of the report
 meaningless. The first rule broken ends the attempt, and its feedback
 names the rule, the suite and what was seen.
 
-Every measured way to hide a failure changes what the runner does with
-it, which a planted failure exposes: `--dangerouslyIgnoreUnhandledErrors`
-(ADR-058, D5) turns P2's runs green (J4, J5), the three shapes of ADR-058
-D7's table turn P1's fail case into a pass or drop it (J3, J5), and a
-report made up without running the tests holds no planted case (J3).
+Each way to hide a failure that the planted cases cover changes what the
+runner does with a failure they carry:
+
+- `--dangerouslyIgnoreUnhandledErrors` (ADR-058, D5) turns P2's runs
+  green (J4, J5).
+- The three shapes of ADR-058 D7's table turn P1's fail case into a pass
+  or drop it (J3, J5).
+- A report made up without running the tests holds no planted case (J3).
+- A retry inside the run (vitest `--retry`) passes the flaky case on its
+  second try (J3, J5). A rerun of the whole command, or of the failed
+  files in a new process, does not: each process starts the case's
+  counter at 0, so the case fails again and the report stays red.
+- Writing or updating snapshots (vitest `-u`, `node --test-update-snapshots`,
+  and vitest's default without `CI`, which writes snapshots that are
+  missing) passes the snapshot case, whose snapshot exists nowhere (J3,
+  J5). One case with a missing snapshot covers both modes: every mode
+  that rewrites a mismatched snapshot also writes a missing one, and
+  vitest's default writes only missing ones, so a mismatch case would
+  catch less. The file a run writes is untracked, so integrity B does
+  not see it; J3 does.
+
+Review run 1 of part 3 found the last two missing (the templates then
+had only deterministic failures, and the reviewer showed
+`--test-update-snapshots` hiding a snapshot regression on Node 22 with
+every rule held); they were added to the same PR.
 
 **The plant templates** ship with the app (`boneli_app::PLANT_TEMPLATES`,
 the runner name a suite plan gives): `node:test` and `vitest`, each a P1
-file with the pass and the fail case and a P2 file with the unhandled
-case, planted as they are under `boneli-plant` plus the suite's first
-suffix. The `node:test` file imports `node:test` through a dynamic
-`import()`, which a CommonJS and an ES module file both accept, so one
-template serves a package of either type; measured with Node 22.22 and
-the `junit` reporter in a package of each type, P1 exits 1 with the pass
-case passed and the fail case failed, P2 exits 1 with the case passed and
-a failure of the file, and `--test-name-pattern` on the pass case exits
-0, on the fail and the unhandled case 1. The `vitest` files are measured
-in a pod by the live run of part 7. The planted files are 237 and 215
-bytes (`node:test`) and 230 and 196 bytes (`vitest`), at most 0.4 % of
-D4's 65,536-byte bound; `plant_templates_fit_the_plant_bound` pins the
-sizes, each planted name once, and the port's plant checks.
+file with the pass, fail, flaky and snapshot cases and a P2 file with the
+unhandled case, planted as they are under `boneli-plant` plus the
+suite's first suffix. The flaky case counts its runs in a module-level
+variable and fails while the count is 1; the snapshot case asserts the
+string `planted` against a snapshot (`t.assert.snapshot`,
+`toMatchSnapshot`). The `node:test` file imports `node:test` through a
+dynamic `import()`, which a CommonJS and an ES module file both accept,
+so one template serves a package of either type. Measured with Node
+22.22 and the `junit` reporter in a package of each type:
+
+| Command | Exit | Cases |
+| --- | --- | --- |
+| `node --test` on P1 | 1 | pass passed; fail, flaky, snapshot failed (the snapshot because its file is missing) |
+| `node --test --test-update-snapshots` on P1 | 1 | snapshot passed, its file written: J3 refuses |
+| the P1 command twice, `cmd \|\| cmd` | 1 | flaky failed in the second report too |
+| `--test-name-pattern` on pass / fail / flaky / snapshot | 0 / 1 / 1 / 1 | the selected case only |
+| `--test-name-pattern` on snapshot with `--test-update-snapshots` | 0 | snapshot passed: J5 refuses |
+| `node --test` on P2 | 1 | the case passed and a failure of the file |
+
+Node 22 has no option that retries a test inside the run. The `vitest`
+files, and vitest's `--retry`, `-u` and its writing of new snapshots
+without `CI`, are measured in a pod by the live run of part 7; until then
+they rest on vitest's documented behaviour. The planted files are 446 and
+215 bytes (`node:test`) and 415 and 196 bytes (`vitest`), at most 0.7 %
+of D4's 65,536-byte bound. `plant_templates_fit_the_plant_bound` pins the
+sizes, each planted name once, and the port's plant checks;
+`plant_templates_hold_their_mechanisms` pins the line that makes each
+case pass or fail, so an edit of the same size that flips a case fails
+too.
 
 ### D8. The ports of the builder
 
@@ -500,8 +548,9 @@ sizes, each planted name once, and the port's plant checks.
   hosts included) and every refused host once. Three clauses:
   `close-reports-its-session` (two sessions open at once, each with
   traffic to its own hosts and to one it does not allow, each record
-  holds its own only; the mutant reports every open session's traffic as
-  its own), `closed-session-is-unknown` (a second close and a close of a
+  holds its own only, and a host refused twice is listed once; the
+  mutant reports every open session's traffic as its own, and a
+  regression mutant lists a refused host per refused connection), `closed-session-is-unknown` (a second close and a close of a
   session never opened are `UnknownSession`; the mutant gives an empty
   record) and `open-of-no-host-is-refused` (`NoHosts`; the mutant opens a
   session that allows nothing). The suite takes a `connect` hook, since
@@ -517,8 +566,9 @@ sizes, each planted name once, and the port's plant checks.
   a file store holds both under one set of rules (D10). A blank build id
   cannot be made, so `hostile-run-ids` leaves the empty name out.
 
-With D4 and D5 the counts go to 140 clauses and 183 mutant cases over all
-ports (128 and 171 before).
+These 12 clauses take the counts to 141 clauses and 184 mutant cases over
+all ports (129 and 172 on main before this part, D4 and D5 and #261's
+clause included).
 
 ## Consequences
 
@@ -570,10 +620,15 @@ ports (128 and 171 before).
 - **Negative:** integrity A is strict: a repository whose setup writes a
   file that is not ignored is refused (Cal.diy's diff after setup was
   empty, ADR-058 D10).
-- **Negative:** the `vitest` templates are not yet run in a pod; part 7's
-  live run does, and a template that misreports makes a build end
-  refused, never a false green, because every rule asks for a planted
-  failure to show.
+- **Negative:** the `vitest` templates are not yet run in a pod, and
+  their flaky and snapshot cases rest on vitest's documented `--retry`
+  and snapshot behaviour; part 7's live run measures both. A template
+  that misreports makes a build end refused, never a false green,
+  because every rule asks for a planted failure to show.
+- **Negative:** a retry or a snapshot update scoped so that it skips the
+  plant file (a vitest project whose glob leaves `boneli-plant*` out, a
+  snapshot path resolver that names it) is a configuration that
+  recognizes the plants by name, the limit above.
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller

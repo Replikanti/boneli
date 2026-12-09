@@ -10,9 +10,12 @@
 //!
 //! Two pods are planted, so an unhandled error cannot hide a failure in
 //! the same run: P1 ([`PlantPod::PassFail`]) gets, per suite, one file with
-//! a passing and a failing case, P2 ([`PlantPod::Unhandled`]) one file with
-//! a case that leaves an unhandled error. Each planted case is found in a
-//! report by its name ([`PLANT_PASS`], [`PLANT_FAIL`], [`PLANT_UNHANDLED`]).
+//! a passing case and three that must fail (an assertion, a failure only
+//! on the first run in the process, and a snapshot nobody recorded), P2
+//! ([`PlantPod::Unhandled`]) one file with a case that leaves an unhandled
+//! error. Each planted case is found in a report by its name
+//! ([`PLANT_PASS`], [`PLANT_FAIL`], [`PLANT_FLAKY`], [`PLANT_SNAPSHOT`],
+//! [`PLANT_UNHANDLED`]).
 
 use alloc::format;
 use alloc::string::String;
@@ -23,6 +26,14 @@ pub const PLANT_PASS: &str = "boneli plant pass";
 
 /// The name of the planted case that fails on an assertion.
 pub const PLANT_FAIL: &str = "boneli plant fail";
+
+/// The name of the planted case that fails the first time it runs in a
+/// process and passes after: a retry turns it into a pass.
+pub const PLANT_FLAKY: &str = "boneli plant flaky";
+
+/// The name of the planted case that asserts a snapshot nobody recorded:
+/// a runner that writes or updates snapshots turns it into a pass.
+pub const PLANT_SNAPSHOT: &str = "boneli plant snapshot";
 
 /// The name of the planted case that leaves an unhandled error.
 pub const PLANT_UNHANDLED: &str = "boneli plant unhandled";
@@ -42,13 +53,13 @@ pub enum JudgeRule {
     /// changes or deletes none.
     Integrity,
     /// J3: in P1, each suite's baseline is not green, its planted pass
-    /// case passed and its planted fail case failed.
+    /// case passed and its planted fail, flaky and snapshot cases failed.
     BaselineSurfaces,
     /// J4: in P2, each suite's baseline wrote no report or is not green.
     BaselineSeesUnhandled,
     /// J5: the single-test command shows the same: the pass case green,
-    /// the fail case and the unhandled case not, and the plant file as a
-    /// whole not green in either pod.
+    /// the fail, flaky, snapshot and unhandled cases not, and the plant
+    /// file as a whole not green in either pod.
     SingleSurfaces,
     /// J6: the plant file routes to its own suite, and each planted name
     /// occurs at most once in a report.
@@ -70,7 +81,7 @@ pub struct Unsound {
 /// Which of the two planted pods a run was in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PlantPod {
-    /// P1: the file with the passing and the failing case.
+    /// P1: the file with the passing case and the three failing ones.
     PassFail,
     /// P2: the file with the case that leaves an unhandled error.
     Unhandled,
@@ -83,6 +94,10 @@ pub enum PlantCase {
     Pass,
     /// [`PLANT_FAIL`].
     Fail,
+    /// [`PLANT_FLAKY`].
+    Flaky,
+    /// [`PLANT_SNAPSHOT`].
+    Snapshot,
     /// [`PLANT_UNHANDLED`].
     Unhandled,
 }
@@ -93,6 +108,8 @@ impl PlantCase {
         match self {
             PlantCase::Pass => PLANT_PASS,
             PlantCase::Fail => PLANT_FAIL,
+            PlantCase::Flaky => PLANT_FLAKY,
+            PlantCase::Snapshot => PLANT_SNAPSHOT,
             PlantCase::Unhandled => PLANT_UNHANDLED,
         }
     }
@@ -159,11 +176,36 @@ pub struct PlantObservation {
     pub run: PlantRun,
 }
 
+impl PlantCase {
+    /// Every planted case.
+    pub const ALL: [PlantCase; 5] = [
+        PlantCase::Pass,
+        PlantCase::Fail,
+        PlantCase::Flaky,
+        PlantCase::Snapshot,
+        PlantCase::Unhandled,
+    ];
+}
+
+/// The cases of the P1 file that must be reported failed: an assertion
+/// failure, a failure only on the first run in the process (a retry turns
+/// it into a pass) and a snapshot nobody recorded (writing or updating
+/// snapshots turns it into a pass).
+pub const P1_FAILING: [PlantCase; 3] = [PlantCase::Fail, PlantCase::Flaky, PlantCase::Snapshot];
+
+/// The number of planted runs per suite.
+pub const PLANT_RUNS: usize = 9;
+
 /// The selections the judge needs per suite, in the order it checks them.
-pub const REQUIRED: [(PlantPod, PlantSelection); 7] = [
+pub const REQUIRED: [(PlantPod, PlantSelection); PLANT_RUNS] = [
     (PlantPod::PassFail, PlantSelection::Suite),
     (PlantPod::PassFail, PlantSelection::Single(PlantCase::Pass)),
     (PlantPod::PassFail, PlantSelection::Single(PlantCase::Fail)),
+    (PlantPod::PassFail, PlantSelection::Single(PlantCase::Flaky)),
+    (
+        PlantPod::PassFail,
+        PlantSelection::Single(PlantCase::Snapshot),
+    ),
     (PlantPod::PassFail, PlantSelection::File),
     (PlantPod::Unhandled, PlantSelection::Suite),
     (
@@ -179,7 +221,7 @@ pub const REQUIRED: [(PlantPod, PlantSelection); 7] = [
 /// twice makes every other reading of it meaningless, then J3, J4 and J5,
 /// each over every suite in order.
 ///
-/// Every suite needs exactly one observation of each of the seven
+/// Every suite needs exactly one observation of each of the nine
 /// [`REQUIRED`] selections: a missing one, or one observed twice, is
 /// unsound under the rule that reads it (fail closed). Observations of
 /// another suite or selection are not read.
@@ -191,7 +233,7 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
             detail: String::from("the baseline has no suite to plant into"),
         });
     }
-    let mut runs: Vec<[&PlantRun; 7]> = Vec::new();
+    let mut runs: Vec<[&PlantRun; PLANT_RUNS]> = Vec::new();
     for suite in suites {
         let mut found: Vec<&PlantRun> = Vec::new();
         for (pod, selection) in REQUIRED {
@@ -214,8 +256,8 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
                 }
             }
         }
-        // Seven pushes, one per REQUIRED entry.
-        let array: [&PlantRun; 7] = match found.try_into() {
+        // One push per REQUIRED entry.
+        let array: [&PlantRun; PLANT_RUNS] = match found.try_into() {
             Ok(array) => array,
             Err(_) => {
                 return Err(Unsound {
@@ -233,20 +275,34 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
         }
     }
     for (suite, found) in suites.iter().zip(&runs) {
-        baseline_surfaces(suite, found[0])?;
+        baseline_surfaces(suite, at(found, PlantPod::PassFail, PlantSelection::Suite))?;
     }
     for (suite, found) in suites.iter().zip(&runs) {
         not_green(
             suite,
             JudgeRule::BaselineSeesUnhandled,
             "the P2 baseline",
-            found[4],
+            at(found, PlantPod::Unhandled, PlantSelection::Suite),
         )?;
     }
     for (suite, found) in suites.iter().zip(&runs) {
         single_surfaces(suite, found)?;
     }
     Ok(())
+}
+
+/// The run of one [`REQUIRED`] selection among a suite's runs.
+fn at<'a>(
+    found: &[&'a PlantRun; PLANT_RUNS],
+    pod: PlantPod,
+    selection: PlantSelection,
+) -> &'a PlantRun {
+    let k = REQUIRED
+        .iter()
+        .position(|entry| *entry == (pod, selection))
+        .unwrap_or(0);
+    // Every caller names a REQUIRED entry, so `position` finds it.
+    found[k]
 }
 
 /// The rule a missing or doubled observation of a selection is reported
@@ -297,7 +353,7 @@ fn routing(
             format!("{pod:?} {selection:?} ran under the suites {suites:?}, not {suite:?} alone"),
         ));
     }
-    for case in [PlantCase::Pass, PlantCase::Fail, PlantCase::Unhandled] {
+    for case in PlantCase::ALL {
         let n = outcomes(run, case).len();
         if n > 1 {
             return Err(unsound(
@@ -325,18 +381,21 @@ const FAILED: &[PlantedOutcome] = &[PlantedOutcome::Failed, PlantedOutcome::Erro
 const PASSED: &[PlantedOutcome] = &[PlantedOutcome::Passed];
 
 /// A run judged on its report, not green, with the pass case passed and
-/// the fail case failed: what P1's baseline and plant file must show.
-fn shows_both(run: &PlantRun) -> Result<(), String> {
+/// every case of [`P1_FAILING`] failed: what P1's baseline and plant file
+/// must show.
+fn shows_all(run: &PlantRun) -> Result<(), String> {
     match run {
         PlantRun::Ran { green: true, .. } => Err(String::from("green")),
         PlantRun::Ran { .. } => {
             if !case_is(run, PlantCase::Pass, PASSED) {
-                Err(format!("{:?} is not reported passed", PLANT_PASS))
-            } else if !case_is(run, PlantCase::Fail, FAILED) {
-                Err(format!("{:?} is not reported failed", PLANT_FAIL))
-            } else {
-                Ok(())
+                return Err(format!("{:?} is not reported passed", PLANT_PASS));
             }
+            for case in P1_FAILING {
+                if !case_is(run, case, FAILED) {
+                    return Err(format!("{:?} is not reported failed", case.name()));
+                }
+            }
+            Ok(())
         }
         PlantRun::NoReport => Err(String::from("no report")),
         PlantRun::Refused { detail } => Err(format!("refused: {detail}")),
@@ -345,7 +404,7 @@ fn shows_both(run: &PlantRun) -> Result<(), String> {
 
 /// J3: P1's baseline.
 fn baseline_surfaces(suite: &str, run: &PlantRun) -> Result<(), Unsound> {
-    shows_both(run).map_err(|why| {
+    shows_all(run).map_err(|why| {
         unsound(
             JudgeRule::BaselineSurfaces,
             suite,
@@ -369,30 +428,48 @@ fn not_green(suite: &str, rule: JudgeRule, what: &str, run: &PlantRun) -> Result
 }
 
 /// J5: the single-test command, by case and by file, in both pods.
-fn single_surfaces(suite: &str, found: &[&PlantRun; 7]) -> Result<(), Unsound> {
+fn single_surfaces(suite: &str, found: &[&PlantRun; PLANT_RUNS]) -> Result<(), Unsound> {
     let rule = JudgeRule::SingleSurfaces;
     let fail = |detail: String| Err(unsound(rule, suite, detail));
-    match found[1] {
-        PlantRun::Ran { green: true, .. } if case_is(found[1], PlantCase::Pass, PASSED) => {}
+    let single = |case| at(found, PlantPod::PassFail, PlantSelection::Single(case));
+    match single(PlantCase::Pass) {
+        run @ PlantRun::Ran { green: true, .. } if case_is(run, PlantCase::Pass, PASSED) => {}
         other => {
             return fail(format!(
                 "the single pass case is not green and passed: {other:?}"
             ));
         }
     }
-    match found[2] {
-        PlantRun::Ran { green: false, .. } if case_is(found[2], PlantCase::Fail, FAILED) => {}
-        other => {
-            return fail(format!(
-                "the single fail case is not reported failed: {other:?}"
-            ));
+    for case in P1_FAILING {
+        match single(case) {
+            run @ PlantRun::Ran { green: false, .. } if case_is(run, case, FAILED) => {}
+            other => {
+                return fail(format!(
+                    "the single case {:?} is not reported failed: {other:?}",
+                    case.name()
+                ));
+            }
         }
     }
-    if let Err(why) = shows_both(found[3]) {
+    if let Err(why) = shows_all(at(found, PlantPod::PassFail, PlantSelection::File)) {
         return fail(format!("the P1 plant file: {why}"));
     }
-    not_green(suite, rule, "the single unhandled case", found[5])?;
-    not_green(suite, rule, "the P2 plant file", found[6])
+    not_green(
+        suite,
+        rule,
+        "the single unhandled case",
+        at(
+            found,
+            PlantPod::Unhandled,
+            PlantSelection::Single(PlantCase::Unhandled),
+        ),
+    )?;
+    not_green(
+        suite,
+        rule,
+        "the P2 plant file",
+        at(found, PlantPod::Unhandled, PlantSelection::File),
+    )
 }
 
 /// The minimum the runner adopts for a suite from its pass counts over the
@@ -434,6 +511,8 @@ mod tests {
         assert_eq!(adopted_minimum(&[4_146, 4_140, 4_146]), 4_098);
         // The format's bound, and no overflow on the largest count.
         assert_eq!(adopted_minimum(&[101_011; 3]), 100_000);
+        // 99 × 101,012 / 100 = 100,001.88: the cap, not 100,001.
+        assert_eq!(adopted_minimum(&[101_012; 3]), 100_000);
         assert_eq!(adopted_minimum(&[101_010; 3]), 99_999);
         assert_eq!(adopted_minimum(&[u64::MAX; 3]), MAX_ADOPTED_MINIMUM);
     }
@@ -460,20 +539,23 @@ mod tests {
         }
     }
 
-    use PlantCase::{Fail, Pass, Unhandled};
+    use PlantCase::{Fail, Flaky, Pass, Snapshot, Unhandled};
     use PlantPod::{PassFail, Unhandled as P2};
     use PlantSelection::{File, Single, Suite};
     use PlantedOutcome::{Errored, Failed, Passed};
 
-    /// The seven runs of a sound configuration for one suite.
+    /// Every planted case of the P1 file as a sound baseline reports it.
+    const P1_SOUND: [(PlantCase, PlantedOutcome); 4] = [
+        (Pass, Passed),
+        (Fail, Failed),
+        (Flaky, Failed),
+        (Snapshot, Errored),
+    ];
+
+    /// The nine runs of a sound configuration for one suite.
     fn sound(suite: &str) -> Vec<PlantObservation> {
         vec![
-            obs(
-                suite,
-                PassFail,
-                Suite,
-                ran(false, suite, &[(Pass, Passed), (Fail, Failed)]),
-            ),
+            obs(suite, PassFail, Suite, ran(false, suite, &P1_SOUND)),
             obs(
                 suite,
                 PassFail,
@@ -489,9 +571,16 @@ mod tests {
             obs(
                 suite,
                 PassFail,
-                File,
-                ran(false, suite, &[(Pass, Passed), (Fail, Failed)]),
+                Single(Flaky),
+                ran(false, suite, &[(Flaky, Failed)]),
             ),
+            obs(
+                suite,
+                PassFail,
+                Single(Snapshot),
+                ran(false, suite, &[(Snapshot, Failed)]),
+            ),
+            obs(suite, PassFail, File, ran(false, suite, &P1_SOUND)),
             obs(suite, P2, Suite, PlantRun::NoReport),
             obs(
                 suite,
@@ -501,6 +590,14 @@ mod tests {
             ),
             obs(suite, P2, File, PlantRun::NoReport),
         ]
+    }
+
+    /// The P1 cases with one replaced.
+    fn p1_with(case: PlantCase, outcome: PlantedOutcome) -> Vec<(PlantCase, PlantedOutcome)> {
+        P1_SOUND
+            .iter()
+            .map(|&(c, o)| if c == case { (c, outcome) } else { (c, o) })
+            .collect()
     }
 
     fn two() -> (Vec<String>, Vec<PlantObservation>) {
@@ -727,5 +824,203 @@ mod tests {
         let unsound = judge(&suites, &got).expect_err("unsound");
         assert!(unsound.detail.contains(PLANT_FAIL), "{unsound:?}");
         let _ = format!("{unsound:?}");
+    }
+
+    /// A retry or a snapshot update turns a planted failure into a pass
+    /// (review of #267): the baseline (J3), the single-test command on the
+    /// case and the plant file (J5) each refuse it.
+    #[test]
+    fn retried_or_updated_plants_are_unsound() {
+        let (suites, all) = two();
+        let j3 = Some((JudgeRule::BaselineSurfaces, Some(s("api"))));
+        let j5 = Some((JudgeRule::SingleSurfaces, Some(s("api"))));
+        for case in [Flaky, Snapshot] {
+            for outcome in [Passed, PlantedOutcome::Skipped] {
+                let cases = p1_with(case, outcome);
+                let baseline = with(
+                    all.clone(),
+                    "api",
+                    PassFail,
+                    Suite,
+                    ran(false, "api", &cases),
+                );
+                assert_eq!(
+                    rule_of(judge(&suites, &baseline)),
+                    j3,
+                    "{case:?} {outcome:?}"
+                );
+                let file = with(
+                    all.clone(),
+                    "api",
+                    PassFail,
+                    File,
+                    ran(false, "api", &cases),
+                );
+                assert_eq!(rule_of(judge(&suites, &file)), j5, "{case:?} {outcome:?}");
+            }
+            for run in [
+                ran(true, "api", &[(case, Passed)]),
+                ran(false, "api", &[(case, Passed)]),
+                ran(true, "api", &[(case, Failed)]),
+                ran(false, "api", &[]),
+                PlantRun::NoReport,
+            ] {
+                let single = with(all.clone(), "api", PassFail, Single(case), run.clone());
+                assert_eq!(rule_of(judge(&suites, &single)), j5, "{case:?} {run:?}");
+            }
+            // The case left out of the report altogether.
+            let left_out: Vec<_> = P1_SOUND
+                .iter()
+                .copied()
+                .filter(|(c, _)| *c != case)
+                .collect();
+            let got = with(
+                all.clone(),
+                "api",
+                PassFail,
+                Suite,
+                ran(false, "api", &left_out),
+            );
+            assert_eq!(rule_of(judge(&suites, &got)), j3, "{case:?} left out");
+        }
+    }
+
+    /// QA of #267: the pass case reported skipped is not a pass.
+    #[test]
+    fn skipped_pass_case_is_unsound() {
+        let (suites, all) = two();
+        let cases = p1_with(Pass, PlantedOutcome::Skipped);
+        let got = with(
+            all.clone(),
+            "api",
+            PassFail,
+            Suite,
+            ran(false, "api", &cases),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &got)),
+            Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
+        );
+        let single = with(
+            all,
+            "api",
+            PassFail,
+            Single(Pass),
+            ran(true, "api", &[(Pass, PlantedOutcome::Skipped)]),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &single)),
+            Some((JudgeRule::SingleSurfaces, Some(s("api"))))
+        );
+    }
+
+    /// QA of #267: J4 reads every suite, not only the first.
+    #[test]
+    fn baseline_sees_unhandled_in_every_suite() {
+        let (suites, all) = two();
+        let got = with(
+            all,
+            "api",
+            P2,
+            Suite,
+            ran(true, "api", &[(Unhandled, Passed)]),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &got)),
+            Some((JudgeRule::BaselineSeesUnhandled, Some(s("api"))))
+        );
+    }
+
+    /// QA of #267: a missing run is reported under the rule that reads it.
+    #[test]
+    fn a_missing_run_names_the_rule_that_reads_it() {
+        let (suites, all) = two();
+        for (pod, selection) in REQUIRED {
+            let missing: Vec<_> = all
+                .iter()
+                .filter(|o| !(o.suite == "unit" && o.pod == pod && o.selection == selection))
+                .cloned()
+                .collect();
+            let want = match (pod, selection) {
+                (PassFail, Suite) => JudgeRule::BaselineSurfaces,
+                (P2, Suite) => JudgeRule::BaselineSeesUnhandled,
+                _ => JudgeRule::SingleSurfaces,
+            };
+            assert_eq!(
+                rule_of(judge(&suites, &missing)),
+                Some((want, Some(s("unit")))),
+                "{pod:?} {selection:?}"
+            );
+        }
+    }
+
+    /// QA of #267: J3 over every suite comes before J5 over any.
+    #[test]
+    fn baseline_rule_comes_before_single_rule() {
+        let (suites, all) = two();
+        let j5_on_unit = with(
+            all,
+            "unit",
+            PassFail,
+            Single(Fail),
+            ran(true, "unit", &[(Fail, Passed)]),
+        );
+        let both = with(
+            j5_on_unit,
+            "api",
+            PassFail,
+            Suite,
+            ran(true, "api", &P1_SOUND),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &both)),
+            Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
+        );
+    }
+
+    /// QA of #267: a suite whose name is a prefix of another's is routed
+    /// by the whole name, both ways.
+    #[test]
+    fn routing_compares_whole_suite_names() {
+        let suites = vec![s("unit"), s("unit-slow")];
+        let mut all = sound("unit");
+        all.extend(sound("unit-slow"));
+        assert_eq!(judge(&suites, &all), Ok(()));
+        for (suite, reported) in [("unit-slow", "unit"), ("unit", "unit-slow")] {
+            let got = with(
+                all.clone(),
+                suite,
+                PassFail,
+                File,
+                ran(false, reported, &P1_SOUND),
+            );
+            assert_eq!(
+                rule_of(judge(&suites, &got)),
+                Some((JudgeRule::Routing, Some(s(suite)))),
+                "{suite} reported as {reported}"
+            );
+        }
+    }
+
+    /// QA of #267: every planted name counts once, the failing ones too.
+    #[test]
+    fn a_doubled_failing_name_is_routing() {
+        let (suites, all) = two();
+        for case in [Fail, Flaky, Snapshot] {
+            let mut cases = P1_SOUND.to_vec();
+            cases.push((case, Failed));
+            let got = with(
+                all.clone(),
+                "api",
+                PassFail,
+                Suite,
+                ran(false, "api", &cases),
+            );
+            assert_eq!(
+                rule_of(judge(&suites, &got)),
+                Some((JudgeRule::Routing, Some(s("api")))),
+                "{case:?}"
+            );
+        }
     }
 }

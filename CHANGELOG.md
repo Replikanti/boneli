@@ -2082,18 +2082,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the agent as `AttemptFeedback` (rule or step, suite, per-suite passes,
   refused hosts) for at most `attempts` (1 to 32) attempts, an operator's
   configuration checked by three green runs once, and the budget charged
-  per event. `build_judge::judge` applies J3 to J6 to the seven plant runs
-  of each suite; `adopted_minimum` is `max(1, floor(99 × lowest / 100))`
-  capped at 100,000. Six new `DomainError` variants. The scenario corpus
-  gains `builds()` (17 build scenarios), rendered by the replay gate in
-  both processes. `boneli-app` gains the ports `EnvironmentAgent`,
-  `Egress` and `BuildStore` with `replay_build`, and the plant templates
-  `NODE_TEST` and `VITEST` (196 to 237 bytes; `node:test` measured on
-  Node 22). Twelve new contract clauses (`silent-failure-detail` for the
-  environment agent, three for egress, the eight `EventStore` clauses
-  over builds), each failed by a mutant: 140 clauses and 183 mutant cases
-  over all ports. `boneli-memory` gains `MemoryEnvironmentAgent`,
-  `MemoryEgress` and `MemoryBuildStore`.
+  per event. `build_judge::judge` applies J3 to J6 to the nine plant runs
+  of each suite: P1's file has a pass case and three that must fail (an
+  assertion, a case that fails only on its first run in the process, so
+  a retry passes it, and a snapshot nobody recorded, so writing or
+  updating snapshots passes it), P2's an unhandled rejection;
+  `adopted_minimum` is `max(1, floor(99 × lowest / 100))` capped at
+  100,000. Six new `DomainError` variants. The scenario corpus gains
+  `builds()` (18 build scenarios), rendered by the replay gate in both
+  processes. `boneli-app` gains the ports `EnvironmentAgent`, `Egress`
+  and `BuildStore` with `replay_build`, and the plant templates
+  `NODE_TEST` and `VITEST` (196 to 446 bytes; `node:test` measured on
+  Node 22, where `--test-update-snapshots` passes the snapshot case and
+  the judge refuses it). Twelve new contract clauses
+  (`silent-failure-detail` for the environment agent, three for egress,
+  the eight `EventStore` clauses over builds), each failed by a mutant:
+  141 clauses and 184 mutant cases over all ports. `boneli-memory` gains
+  `MemoryEnvironmentAgent`, `MemoryEgress` and `MemoryBuildStore`.
 
 ### Changed
 

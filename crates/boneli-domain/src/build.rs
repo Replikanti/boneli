@@ -909,7 +909,7 @@ mod tests {
     }
 
     fn sound(suite: &str) -> Vec<PlantObservation> {
-        use PlantCase::{Fail, Pass, Unhandled};
+        use PlantCase::{Fail, Flaky, Pass, Snapshot, Unhandled};
         use PlantPod::{PassFail, Unhandled as P2};
         use PlantSelection::{File, Single, Suite};
         use PlantedOutcome::{Failed, Passed};
@@ -924,23 +924,26 @@ mod tests {
             selection,
             run,
         };
-        vec![
-            obs(
-                PassFail,
-                Suite,
-                ran(false, &[(Pass, Passed), (Fail, Failed)]),
-            ),
+        let p1 = [
+            (Pass, Passed),
+            (Fail, Failed),
+            (Flaky, Failed),
+            (Snapshot, Failed),
+        ];
+        let mut all = vec![
+            obs(PassFail, Suite, ran(false, &p1)),
             obs(PassFail, Single(Pass), ran(true, &[(Pass, Passed)])),
-            obs(PassFail, Single(Fail), ran(false, &[(Fail, Failed)])),
-            obs(
-                PassFail,
-                File,
-                ran(false, &[(Pass, Passed), (Fail, Failed)]),
-            ),
+        ];
+        for case in [Fail, Flaky, Snapshot] {
+            all.push(obs(PassFail, Single(case), ran(false, &[(case, Failed)])));
+        }
+        all.extend([
+            obs(PassFail, File, ran(false, &p1)),
             obs(P2, Suite, PlantRun::NoReport),
             obs(P2, Single(Unhandled), PlantRun::NoReport),
             obs(P2, File, PlantRun::NoReport),
-        ]
+        ]);
+        all
     }
 
     fn planted(observations: Vec<PlantObservation>, usage: Usage) -> BuildEvent {
@@ -1350,8 +1353,9 @@ mod tests {
         let mut events = confirmed_path();
         let mut observations = sound("unit");
         observations.extend(sound("api"));
-        // The fail case reported as passed in the api baseline.
-        observations[7].run = PlantRun::Ran {
+        // The fail case reported as passed in the api baseline (index 9:
+        // the first of api's nine runs).
+        observations[9].run = PlantRun::Ran {
             green: false,
             suites: vec![s("api")],
             cases: vec![
@@ -1550,5 +1554,198 @@ mod tests {
                 got: 2
             })
         );
+    }
+
+    /// QA of #267: the adopted minimum and the `Ready` range come from the
+    /// lowest of the three runs wherever it falls, not from the trial or
+    /// the first two runs.
+    #[test]
+    fn minimums_come_from_the_lowest_of_three_runs() {
+        for (runs, low) in [([12, 10, 11], 10), ([12, 11, 10], 10), ([11, 12, 10], 10)] {
+            let events = vec![
+                requested(BuildSource::Agent),
+                proposed(1),
+                tried(green(runs[0], 50)),
+                confirmed(2, green(runs[1], 50)),
+                confirmed(3, green(runs[2], 50)),
+                sound_plants(),
+            ];
+            let (b, commands) = feed(build(1), events);
+            assert_eq!(
+                commands,
+                vec![BuildCommand::Adopt {
+                    config: config(1),
+                    minimums: vec![(s("unit"), 9), (s("api"), 49)],
+                    egress: vec![s("registry.npmjs.org:443"), s("registry.yarnpkg.com:443")],
+                }],
+                "{runs:?}"
+            );
+            let (b, _) = feed(b, vec![adopted()]);
+            assert_eq!(
+                done(&b),
+                BuildOutcome::Ready {
+                    config: reference("evidence/adopted"),
+                    agent: true,
+                    passed: vec![(s("unit"), low, 12), (s("api"), 50, 50)],
+                },
+                "{runs:?}"
+            );
+        }
+    }
+
+    /// QA of #267: a `JobFailed` is charged like any event, and its
+    /// crossing ends the build over budget.
+    #[test]
+    fn job_failed_usage_is_charged() {
+        let (b, _) = feed(build(2), confirmed_path());
+        let (b, _) = feed(
+            b,
+            vec![BuildEvent::JobFailed {
+                detail: s("pod creation failed"),
+                usage: JOB,
+            }],
+        );
+        assert_eq!(
+            b.spent(),
+            Usage {
+                cost_micro_usd: 5_000,
+                duration_ms: 500
+            }
+        );
+        let id = BuildId::new(s("build-2")).expect("not blank");
+        let mut tight = limits(2);
+        // The path spends 400 ms; the failed job's 100 ms cross 450.
+        tight.budget.duration_ms = 450;
+        let b = Build::new(id, tight).expect("valid limits");
+        let (b, _) = feed(b, confirmed_path());
+        let (b, commands) = feed(
+            b,
+            vec![BuildEvent::JobFailed {
+                detail: s("pod creation failed"),
+                usage: JOB,
+            }],
+        );
+        assert!(commands.is_empty());
+        assert!(
+            matches!(done(&b), BuildOutcome::OverBudget(_)),
+            "{:?}",
+            b.stage()
+        );
+    }
+
+    /// QA of #267: every command of a later attempt names that attempt
+    /// (deviation 1 of the PR: the pods' run names come from it).
+    #[test]
+    fn later_attempts_name_themselves() {
+        let (b, _) = feed(
+            build(2),
+            vec![
+                requested(BuildSource::Agent),
+                proposed(1),
+                tried(refused(TrialStep::Prepare)),
+                proposed(2),
+            ],
+        );
+        let (b, commands) = feed(b, vec![tried(green(10, 5))]);
+        assert_eq!(
+            commands,
+            vec![BuildCommand::Confirm {
+                attempt: 2,
+                config: config(2),
+                run: 2
+            }]
+        );
+        let (b, commands) = feed(b, vec![confirmed(2, green(10, 5))]);
+        assert_eq!(
+            commands,
+            vec![BuildCommand::Confirm {
+                attempt: 2,
+                config: config(2),
+                run: 3
+            }]
+        );
+        let (_, commands) = feed(b, vec![confirmed(3, green(10, 5))]);
+        assert_eq!(
+            commands,
+            vec![BuildCommand::Plant {
+                attempt: 2,
+                config: config(2),
+                plans: plans()
+            }]
+        );
+    }
+
+    /// QA of #267: a green trial refused for its suite list keeps its
+    /// passes in the feedback.
+    #[test]
+    fn a_refused_green_trial_keeps_its_passes() {
+        let doubled = vec![(s("unit"), 10), (s("unit"), 3)];
+        let (b, _) = feed(
+            build(2),
+            vec![
+                requested(BuildSource::Agent),
+                proposed(1),
+                tried(TrialResult::Green {
+                    passed: doubled.clone(),
+                }),
+            ],
+        );
+        let feedback = &b.feedback()[0];
+        assert!(
+            matches!(&feedback.refusal, AttemptRefusal::Unsound(u) if u.rule == JudgeRule::Repeat),
+            "{feedback:?}"
+        );
+        assert_eq!(feedback.passed, doubled);
+    }
+
+    /// QA of #267: a confirmation's integrity refusal names its run.
+    #[test]
+    fn integrity_names_the_run() {
+        for run in [2, 3] {
+            let mut events = confirmed_path();
+            events.truncate(2 + usize::try_from(run).expect("small"));
+            let last = events.len() - 1;
+            events[last] = confirmed(run, refused(TrialStep::Integrity));
+            let (b, _) = feed(build(1), events);
+            match &b.feedback()[0].refusal {
+                AttemptRefusal::Unsound(u) => {
+                    assert_eq!(u.rule, JudgeRule::Integrity);
+                    assert!(u.detail.starts_with(&format!("run {run}: ")), "{u:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// QA of #267: the judge reads the trial's suites, not the plans the
+    /// proposal named: a suite the trial ran without a plan has no plant
+    /// run and is unsound.
+    #[test]
+    fn the_trial_s_suites_are_judged_not_the_plans() {
+        let (b, _) = feed(
+            build(1),
+            vec![
+                requested(BuildSource::Agent),
+                BuildEvent::ProposalWritten {
+                    proposal: Proposal::Config {
+                        config: config(1),
+                        suites: plans().into_iter().take(1).collect(),
+                    },
+                    usage: JOB,
+                },
+                tried(green(10, 5)),
+                confirmed(2, green(10, 5)),
+                confirmed(3, green(10, 5)),
+                planted(sound("unit"), JOB),
+            ],
+        );
+        assert_eq!(done(&b), BuildOutcome::Exhausted { attempts: 1 });
+        match &b.feedback()[0].refusal {
+            AttemptRefusal::Unsound(u) => {
+                assert_eq!(u.rule, JudgeRule::BaselineSurfaces);
+                assert_eq!(u.suite.as_deref(), Some("api"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

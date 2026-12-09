@@ -1161,13 +1161,13 @@ fn b_confirmed(run: u32, result: TrialResult) -> BuildEvent {
     }
 }
 
-/// The seven planted runs of the suite `unit`; `fail` is how the P1
-/// baseline reports the planted fail case.
-fn b_plants(fail: PlantedOutcome, usage: Usage) -> BuildEvent {
-    use PlantCase::{Fail, Pass, Unhandled};
+/// The nine planted runs of the suite `unit`, sound except that the P1
+/// baseline reports the case `broken.0` as `broken.1`.
+fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
+    use PlantCase::{Fail, Flaky, Pass, Snapshot, Unhandled};
     use PlantPod::{PassFail, Unhandled as P2};
     use PlantSelection::{File, Single, Suite};
-    use PlantedOutcome::{Failed, Passed};
+    use PlantedOutcome::{Errored, Failed, Passed};
     let ran = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
         green,
         suites: vec![String::from("unit")],
@@ -1179,30 +1179,43 @@ fn b_plants(fail: PlantedOutcome, usage: Usage) -> BuildEvent {
         selection,
         run,
     };
+    let p1 = vec![
+        (Pass, Passed),
+        (Fail, Failed),
+        (Flaky, Failed),
+        (Snapshot, Errored),
+    ];
+    let baseline = p1
+        .iter()
+        .map(|&(c, o)| if c == broken.0 { (c, broken.1) } else { (c, o) })
+        .collect();
     BuildEvent::PlantsFinished {
         observations: vec![
-            obs(
-                PassFail,
-                Suite,
-                ran(false, vec![(Pass, Passed), (Fail, fail)]),
-            ),
+            obs(PassFail, Suite, ran(false, baseline)),
             obs(PassFail, Single(Pass), ran(true, vec![(Pass, Passed)])),
             obs(PassFail, Single(Fail), ran(false, vec![(Fail, Failed)])),
+            obs(PassFail, Single(Flaky), ran(false, vec![(Flaky, Failed)])),
             obs(
                 PassFail,
-                File,
-                ran(false, vec![(Pass, Passed), (Fail, Failed)]),
+                Single(Snapshot),
+                ran(false, vec![(Snapshot, Errored)]),
             ),
+            obs(PassFail, File, ran(false, p1)),
             obs(P2, Suite, PlantRun::NoReport),
             obs(
                 P2,
                 Single(Unhandled),
-                ran(false, vec![(Unhandled, PlantedOutcome::Errored)]),
+                ran(false, vec![(Unhandled, Errored)]),
             ),
             obs(P2, File, ran(false, vec![(Unhandled, Passed)])),
         ],
         usage,
     }
+}
+
+/// The planted runs of a sound configuration.
+fn b_sound_plants(usage: Usage) -> BuildEvent {
+    b_plants((PlantCase::Fail, PlantedOutcome::Failed), usage)
 }
 
 fn b_adopted() -> BuildEvent {
@@ -1245,7 +1258,7 @@ fn b_sample(kind: BuildEventKind) -> BuildEvent {
         BuildEventKind::ProposalWritten => b_proposed(1),
         BuildEventKind::TrialFinished => b_tried(vec![], b_green(1)),
         BuildEventKind::ConfirmationFinished => b_confirmed(2, b_green(1)),
-        BuildEventKind::PlantsFinished => b_plants(PlantedOutcome::Failed, JOB),
+        BuildEventKind::PlantsFinished => b_sound_plants(JOB),
         BuildEventKind::Adopted => b_adopted(),
         BuildEventKind::JobFailed => b_failed(FAILURE),
     }
@@ -1273,7 +1286,7 @@ fn b_rejections(prefix: Vec<BuildEvent>, waits_for: Option<BuildEventKind>) -> V
 /// every build `DomainError` an event can cause.
 pub fn builds() -> Vec<BuildScenario> {
     let mut adopted_path = b_confirmed_path();
-    adopted_path.extend([b_plants(PlantedOutcome::Failed, JOB), b_adopted()]);
+    adopted_path.extend([b_sound_plants(JOB), b_adopted()]);
     // One scenario per waiting state: the path up to it, then every kind
     // it rejects.
     let rejecting = [
@@ -1301,12 +1314,20 @@ pub fn builds() -> Vec<BuildScenario> {
     flaky[4] = b_confirmed(3, b_refused(TrialStep::Baseline));
     flaky.push(b_asked("Which image has Python 3.12?"));
     let mut over = b_confirmed_path();
-    over.push(b_plants(
-        PlantedOutcome::Failed,
-        usage(0, BUDGET.duration_ms),
-    ));
+    over.push(b_sound_plants(usage(0, BUDGET.duration_ms)));
     let mut unsound_plants = b_confirmed_path();
-    unsound_plants.push(b_plants(PlantedOutcome::Passed, JOB));
+    unsound_plants.push(b_plants((PlantCase::Fail, PlantedOutcome::Passed), JOB));
+    // A retry turns the flaky case into a pass, then a snapshot update the
+    // snapshot case (review of #267): each attempt goes back to the agent.
+    let mut retried = b_confirmed_path();
+    retried.push(b_plants((PlantCase::Flaky, PlantedOutcome::Passed), JOB));
+    retried.extend([
+        b_proposed(2),
+        b_tried(vec![], b_green(62)),
+        b_confirmed(2, b_green(62)),
+        b_confirmed(3, b_green(62)),
+        b_plants((PlantCase::Snapshot, PlantedOutcome::Passed), JOB),
+    ]);
     let mut wrong_run = b_confirmed_path();
     wrong_run.truncate(3);
     wrong_run.extend([
@@ -1358,6 +1379,7 @@ pub fn builds() -> Vec<BuildScenario> {
         ),
         b_scenario("build-flaky-then-question", flaky),
         b_scenario("build-unsound-plants", unsound_plants),
+        b_scenario("build-retried-plants", retried),
         b_scenario("build-wrong-run", wrong_run),
         b_scenario(
             "build-blank-fields",
@@ -2893,6 +2915,7 @@ mod tests {
             ("build-exhausted", "exhausted"),
             ("build-flaky-then-question", "question"),
             ("build-unsound-plants", "propose"),
+            ("build-retried-plants", "propose"),
             ("build-wrong-run", "propose"),
             ("build-blank-fields", "failed"),
             ("build-over-budget", "over-budget"),

@@ -324,6 +324,9 @@ enum EgressBug {
     CloseTwiceOk,
     /// `open` of no host opens a session that allows nothing.
     OpensNothing,
+    /// `close` lists a refused host once per refused connection, read
+    /// from the log (QA of #267).
+    RefusedPerConnection,
 }
 
 struct EgressMutant {
@@ -376,6 +379,13 @@ impl Egress for EgressMutant {
         Mutex::lock(&self.closed)
             .expect("not poisoned")
             .push(session.id.clone());
+        if matches!(self.bug, EgressBug::RefusedPerConnection) {
+            record.refused = String::from_utf8_lossy(&record.log)
+                .lines()
+                .filter_map(|line| line.strip_prefix("refuse "))
+                .map(String::from)
+                .collect();
+        }
         if matches!(self.bug, EgressBug::MergedRecords) {
             let others: Vec<EgressSession> = Mutex::lock(&self.sessions)
                 .expect("not poisoned")
@@ -5523,6 +5533,10 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // that creates its pod before it checks, then refuses.
         mutant("Replica", "check-agrees-with-prepare", || {
             contract::replica::run(|| replicas(ReplicaBug::PodBeforeCheck), &ReplicaPods)
+        }),
+        // QA of #267: a refused host listed once per refused connection.
+        mutant("Egress", "close-reports-its-session", || {
+            egress_suite(EgressBug::RefusedPerConnection)
         }),
     ];
     all.extend(isolation_regressions());
