@@ -112,7 +112,8 @@ pub struct AgentPolicy {
     /// be.
     pub max_pod: PodLimits,
     /// The most a command's wall time (a step's, a suite's, a service's
-    /// health wait) and its output or report bound may be.
+    /// whole health wait, which ends by its `health_ms`) and its output or
+    /// report bound may be.
     pub max_command: Limits,
 }
 

@@ -5324,12 +5324,28 @@ pub mod replica {
         pub agent_failing: ReplicaConfig,
         /// An `Operator` configuration `check` accepts, with the same egress
         /// as [`Replicas::config`], that names
-        /// [`Replicas::outside_image`]. The same bytes with the origin
-        /// `Agent` must be refused (ADR-072, D2).
+        /// [`Replicas::outside_image`] and is otherwise within
+        /// `agent_policy`. The same bytes with the origin `Agent` must be
+        /// refused (ADR-072, D2).
         pub outside_catalogue: ReplicaConfig,
         /// An image `agent_policy` does not list, which
         /// [`Replicas::outside_catalogue`] names.
         pub outside_image: CatalogueImage,
+        /// An `Operator` configuration `check` accepts, whose images are in
+        /// `agent_policy`'s catalogue and whose limits are within its
+        /// maxima, with at least one egress host `agent_policy` does not
+        /// list. The same bytes with the origin `Agent` must be refused
+        /// (ADR-072, D2).
+        pub outside_egress: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, otherwise within
+        /// `agent_policy`, with one pod limit above `max_pod`. The same
+        /// bytes with the origin `Agent` must be refused (ADR-072, D2).
+        pub over_pod: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, otherwise within
+        /// `agent_policy`, with one command's wall time or output bound
+        /// above `max_command`. The same bytes with the origin `Agent` must
+        /// be refused (ADR-072, D2).
+        pub over_command: ReplicaConfig,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
         /// whose command writes its report, and a later one whose command
@@ -5752,54 +5768,114 @@ pub mod replica {
         Ok(())
     }
 
-    /// An `Agent` configuration that names an image outside
-    /// `agent_policy().images` is `Config` with a detail in `check`,
-    /// `egress` and `prepare`, and that `prepare` pulls nothing and creates
-    /// no pod, while the same bytes as the operator's pass (ADR-072, D2,
-    /// D3): the catalogue the agent is told is the one the loader holds it
-    /// to.
+    /// The four sub-checks of `agent-policy-bounds-check`, one per part of
+    /// the policy an agent's configuration can leave; each violation
+    /// detail starts with its name, a fixture's with `fixture:` (ADR-072,
+    /// D2).
+    pub const POLICY_CHECKS: &[&str] = &["catalogue", "egress", "pod-limits", "command-limits"];
+
+    /// An `Agent` configuration outside `agent_policy()` is `Config` with a
+    /// detail in `check`, `egress` and `prepare`, and that `prepare` pulls
+    /// nothing and creates no pod, while the same bytes as the operator's
+    /// pass (ADR-072, D2, D3): the policy the agent is told is the one the
+    /// adapter holds it to, every part of it. Four configurations, each
+    /// outside in one part: an image the catalogue does not list, an
+    /// egress host the policy does not list, a pod limit and a command
+    /// limit above the maxima.
     fn agent_policy_bounds_check<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
     ) -> Result<(), Violation> {
         let clause = "agent-policy-bounds-check";
+        let [catalogue, egress, pod_limits, command_limits] = POLICY_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
         let policy = r.adapter.agent_policy();
         ensure(
-            r.outside_catalogue.origin == ImageOrigin::Operator
-                && !policy.images.contains(&r.outside_image),
+            !policy.images.contains(&r.outside_image),
             PORT,
             clause,
             || {
                 format!(
-                    "fixture: the configuration outside the catalogue must be the operator's \
-                     ({:?}) and name an image agent_policy does not list ({:?} in {:?})",
-                    r.outside_catalogue.origin, r.outside_image, policy.images
+                    "fixture: {catalogue}: the configuration outside the catalogue must name an \
+                 image agent_policy does not list ({:?} in {:?})",
+                    r.outside_image, policy.images
                 )
             },
         )?;
-        let accepted = r.adapter.check(&r.outside_catalogue);
+        refused_as_agent(r, probe, catalogue, &r.outside_catalogue)?;
+        let hosts = r.adapter.egress(&r.outside_egress);
+        ensure(
+            matches!(&hosts, Ok(h) if h.iter().any(|h| !policy.egress.contains(h))),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: {egress}: egress of the operator's configuration outside the \
+                     policy's egress gave {hosts:?}, expected a host {:?} does not list",
+                    policy.egress
+                )
+            },
+        )?;
+        refused_as_agent(r, probe, egress, &r.outside_egress)?;
+        for (sub, config) in [(pod_limits, &r.over_pod), (command_limits, &r.over_command)] {
+            let hosts = r.adapter.egress(config);
+            ensure(
+                matches!(&hosts, Ok(h) if h.iter().all(|h| policy.egress.contains(h))),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "fixture: {sub}: egress of the operator's configuration above a maximum \
+                         gave {hosts:?}, expected hosts {:?} lists",
+                        policy.egress
+                    )
+                },
+            )?;
+            refused_as_agent(r, probe, sub, config)?;
+        }
+        Ok(())
+    }
+
+    /// The operator's `config` passes `check`, and the same bytes as an
+    /// agent's are `Config` with a detail in `check`, `egress` and
+    /// `prepare`, which reports no exemption and creates no pod; each
+    /// violation detail starts with `sub`, a fixture's with `fixture:`.
+    fn refused_as_agent<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+        sub: &str,
+        config: &ReplicaConfig,
+    ) -> Result<(), Violation> {
+        let clause = "agent-policy-bounds-check";
+        ensure(config.origin == ImageOrigin::Operator, PORT, clause, || {
+            format!(
+                "fixture: {sub}: the configuration must be the operator's, not {:?}",
+                config.origin
+            )
+        })?;
+        let accepted = r.adapter.check(config);
         ensure(accepted.is_ok(), PORT, clause, || {
             format!(
-                "fixture: check of the operator's configuration outside the catalogue gave \
-                 {accepted:?}; the clause needs one check accepts"
+                "fixture: {sub}: check of the operator's configuration gave {accepted:?}; the \
+                 clause needs one check accepts"
             )
         })?;
         let agent = ReplicaConfig {
-            bytes: r.outside_catalogue.bytes.clone(),
+            bytes: config.bytes.clone(),
             origin: ImageOrigin::Agent,
         };
         let checked = r.adapter.check(&agent);
         ensure(refused_with_detail(&checked), PORT, clause, || {
             format!(
-                "check of an agent's configuration naming {:?} gave {checked:?}, expected \
-                 Config with a detail",
-                r.outside_image
+                "{sub}: check of the agent's configuration outside the policy gave {checked:?}, \
+                 expected Config with a detail"
             )
         })?;
         let egress = r.adapter.egress(&agent);
         ensure(refused_with_detail(&egress), PORT, clause, || {
             format!(
-                "egress of an agent's configuration outside the catalogue gave {egress:?}, \
+                "{sub}: egress of the agent's configuration outside the policy gave {egress:?}, \
                  expected Config with a detail"
             )
         })?;
@@ -5811,15 +5887,15 @@ pub mod replica {
             clause,
             || {
                 format!(
-                    "prepare of an agent's configuration outside the catalogue gave {got:?}, \
-                     expected Config with a detail and no exemption"
+                    "{sub}: prepare of the agent's configuration outside the policy gave \
+                     {got:?}, expected Config with a detail and no exemption"
                 )
             },
         )?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
             format!(
-                "prepare of an agent's configuration outside the catalogue created {} pods",
+                "{sub}: prepare of the agent's configuration outside the policy created {} pods",
                 after.saturating_sub(before)
             )
         })

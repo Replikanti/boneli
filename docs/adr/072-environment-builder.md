@@ -8,7 +8,8 @@ replica configuration (ADR-058), the runner tries it, and the result goes
 back to the agent until a proposal is green and passes a judge, the agent
 asks a question, or the budget ends. This ADR decides what the runner
 lets such a configuration do, how the judge decides that it reports
-failures, and how the result is adopted.
+failures, and how the result is adopted. It amends ADR-058 D9's health
+wait (D2); ADR-058 itself is unchanged.
 
 The issue lands in seven pull requests, and each adds its decisions here:
 
@@ -93,8 +94,9 @@ Three contract clauses, each with a mutant in `boneli-replay-check`:
 and so it is by a `prepare` that fails at a step after its pulls),
 `operator-prepare-reports-none` (the operator's configuration and the
 agent fixture's own bytes entered as the operator's report none) and
-`agent-policy-bounds-check` (D3). The counts go to 120 clauses and 159
-mutant cases over all ports (117 and 156 before).
+`agent-policy-bounds-check` (D3, four sub-checks, a mutant each). The
+counts go to 120 clauses and 162 mutant cases over all ports (117 and 156
+before).
 
 ### D2. What the loader holds an agent's configuration to
 
@@ -120,6 +122,15 @@ configures no policy refuses every agent configuration (fail closed). An
 `Operator` configuration is not held to any of it. The egress list
 (ADR-058, D3) and the artifact refusal (ADR-070, D2) stay where they
 were.
+
+`health_ms` bounds a service's whole health wait, for every origin. ADR-058
+D9 started the last try at or before `health_ms` and bounded each try by
+10 s or `health_ms`, so a wait could run to `health_ms` plus up to
+`min(health_ms, 10 s)`, past `max_command.wall_ms`. The wait now starts no
+try at or after `health_ms` from the first, also when a sleep overran,
+and bounds each try by the time left (still at most 10 s). An operator
+configuration loses only the try that started at `health_ms` and the time
+a last try ran past it; Cal.diy and Documenso both set 120,000 ms.
 
 Why each rule:
 
@@ -152,10 +163,17 @@ max_pod, max_command }` returns what the adapter's loader admits from an
 `Agent` configuration. The builder hands exactly this to the agent (D9),
 so what the agent is told and what `check` enforces cannot drift apart:
 the contract clause `agent-policy-bounds-check` requires that an agent
-configuration naming an image outside `agent_policy().images` is `Config`
-in `check`, `egress` and `prepare`, that this `prepare` pulls nothing and
-creates no pod, and that the same bytes pass as the operator's. Its mutant
-enforces a catalogue with one image more than the one it reports.
+configuration outside the policy is `Config` in `check`, `egress` and
+`prepare`, that this `prepare` pulls nothing and creates no pod, and that
+the same bytes pass as the operator's. It does so for each part of the
+policy, a sub-check and a fixture each: an image outside `images`, an
+egress host outside `egress`, a pod limit above `max_pod` and a command
+limit above `max_command`. Its four mutants enforce a catalogue with one
+image more, an egress list with one host more, no pod maximum and no
+command maximum than they report. `MemoryReplica` holds its scripts to
+the whole policy too: a script states its images, egress and largest pod
+and command limits, and its default policy refuses every agent
+configuration.
 
 `agent_policy` offers no artifact, since an agent declares none (ADR-070,
 D2). `[tests] runner_paths` is a required key for every origin already

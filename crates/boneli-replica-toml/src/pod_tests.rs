@@ -456,6 +456,12 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         },
         outside_catalogue: edited(&image("node", '1').digest, &image("node", '3').digest),
         outside_image: image("node", '3'),
+        outside_egress: edited(
+            r#"egress = ["registry.npmjs.org:443"]"#,
+            r#"egress = ["registry.npmjs.org:443", "example.org:443"]"#,
+        ),
+        over_pod: edited("processes = 64", "processes = 65"),
+        over_command: edited("wall_ms = 60000", "wall_ms = 60001"),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
@@ -1003,8 +1009,8 @@ fn discovery_results_are_checked() {
 
 /// The health command runs every 500 ms from the first try: healthy on
 /// the first try needs no sleep, on the third it opens; never healthy with
-/// `health_ms` 1,500 runs the try at 1,500 ms and none after it, and is
-/// `Unhealthy` with the count and the last output.
+/// `health_ms` 1,500 runs the try at 1,000 ms and none at or after the
+/// deadline, and is `Unhealthy` with the count and the last output.
 #[test]
 fn health_polls_until_deadline() {
     let rig = Rig::new();
@@ -1020,13 +1026,60 @@ fn health_polls_until_deadline() {
     let got = rig.open(&green());
     assert!(
         matches!(&got, Err(ReplicaError::Unhealthy { service, detail })
-            if service == "postgres" && detail.starts_with("4 tries")
+            if service == "postgres" && detail.starts_with("3 tries")
                 && detail.contains("no response")),
         "{got:?}"
     );
-    assert_eq!(rig.sandbox.health_times(), [0, 500, 1000, 1500]);
+    assert_eq!(rig.sandbox.health_times(), [0, 500, 1000]);
     assert_eq!(HEALTH_INTERVAL_MS, 500);
     assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// The wait never runs past `health_ms` from its first try, so an
+/// agent's `health_ms` at `max_command.wall_ms` holds the operator's
+/// maximum (ADR-072, D2): each try's wall limit is the time left, and no
+/// try starts once none is left. At 700 ms per try the tries start at 0,
+/// 700 and 1,400 ms with 1,500, 800 and 100 ms; the last times out at
+/// 1,500 ms and the wait ends there.
+#[test]
+fn health_wait_ends_at_health_ms() {
+    let rig = Rig::knobs(|k| {
+        k.health_ok_after = 100;
+        k.exec_ms = 700;
+    });
+    let got = rig.open(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Unhealthy { detail, .. })
+            if detail.starts_with("3 tries in 1500 ms, health_ms 1500")),
+        "{got:?}"
+    );
+    let walls: Vec<u64> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } if command.program == "/fake/health" => Some(limits.wall_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walls, [1_500, 800, 100]);
+}
+
+/// A sleep that overruns the deadline leaves no try: with every sleep
+/// 1,200 ms long, the wait after the first try ends at 1,700 ms of a
+/// `health_ms` of 1,500 and starts no second try.
+#[test]
+fn health_sleep_past_deadline_starts_no_try() {
+    let rig = Rig::knobs(|k| k.health_ok_after = 100);
+    rig.timer.oversleep(1_200);
+    let got = rig.open(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Unhealthy { detail, .. }) if detail.starts_with("1 tries in 1700 ms")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.health_times(), [0]);
 }
 
 /// A health try that times out is a failed try, not the end of the wait.

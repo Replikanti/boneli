@@ -88,7 +88,14 @@ fn mutant_table_covers_every_clause() {
             ],
         ),
         ("DataSnapshot", contract::data::CLAUSES, &[]),
-        ("Replica", contract::replica::CLAUSES, &[]),
+        (
+            "Replica",
+            contract::replica::CLAUSES,
+            &[(
+                "agent-policy-bounds-check",
+                contract::replica::POLICY_CHECKS,
+            )],
+        ),
         // The isolation suite (ADR-055): every clause has sub-checks.
         (
             "Sandbox",

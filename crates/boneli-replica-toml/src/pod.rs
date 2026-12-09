@@ -88,9 +88,10 @@ pub const FIND: &str = "/usr/bin/find";
 /// The time between the starts of two health tries.
 pub const HEALTH_INTERVAL_MS: u64 = 500;
 
-/// The wall limit of one health try, or `health_ms` where that is shorter:
-/// `pg_isready` answers in milliseconds, and a try that hangs is a failed
-/// try, not the end of the wait (a hang bound, not a target).
+/// The wall limit of one health try, or the time left of `health_ms` where
+/// that is shorter: `pg_isready` answers in milliseconds, and a try that
+/// hangs is a failed try, not the end of the wait (a hang bound, not a
+/// target).
 pub const HEALTH_TRY_WALL_MS: u64 = 10_000;
 
 /// The output limit of a health try and of the adapter's own small
@@ -1013,9 +1014,11 @@ where
 
     /// Runs a service's health command every [`HEALTH_INTERVAL_MS`] from the
     /// start of the wait until one exits 0. A try is started while its
-    /// start lies at or before `health_ms` from the first; one that times
-    /// out or exits otherwise is a failed try. No try left is `Unhealthy`
-    /// with the count and the last try's end.
+    /// start lies before `health_ms` from the first, bounded by the time
+    /// left, so the wait ends by `health_ms` and an agent's `health_ms` at
+    /// `max_command.wall_ms` keeps the operator's maximum (ADR-072, D2);
+    /// one that times out or exits otherwise is a failed try. No try left
+    /// is `Unhealthy` with the count and the last try's end.
     fn health(
         &self,
         id: &SandboxId,
@@ -1024,15 +1027,22 @@ where
     ) -> Result<(), ReplicaError> {
         let args = render_all(&service.health.args, none)?;
         let environment = render_environment(&service.environment, none)?;
-        let limits = Limits {
-            wall_ms: service.health_ms.clamp(1, HEALTH_TRY_WALL_MS),
-            output_bytes: SMALL_OUTPUT_BYTES,
-        };
         let start = self.timer.now_ms();
         let mut tries: u64 = 0;
         loop {
             let at = self.timer.now_ms();
             tries += 1;
+            // The first try starts at 0 and every later one before the
+            // deadline (checked below, after the sleep too), so at least
+            // 1 ms is left.
+            let left = service
+                .health_ms
+                .saturating_sub(at.saturating_sub(start))
+                .max(1);
+            let limits = Limits {
+                wall_ms: left.min(HEALTH_TRY_WALL_MS),
+                output_bytes: SMALL_OUTPUT_BYTES,
+            };
             let out = self
                 .exec(
                     id,
@@ -1051,25 +1061,30 @@ where
             if out.status == ExitStatus::Code(0) {
                 return Ok(());
             }
+            let unhealthy = || ReplicaError::Unhealthy {
+                service: service.name.clone(),
+                detail: cap_detail(format!(
+                    "{tries} tries in {} ms, health_ms {}; the last: {}",
+                    self.timer.now_ms().saturating_sub(start),
+                    service.health_ms,
+                    ended(&out)
+                )),
+            };
             // The next try starts an interval after this one started, or
             // now if this one took longer.
             let next = at
                 .saturating_add(HEALTH_INTERVAL_MS)
                 .max(self.timer.now_ms());
-            if next.saturating_sub(start) > service.health_ms {
-                return Err(ReplicaError::Unhealthy {
-                    service: service.name.clone(),
-                    detail: cap_detail(format!(
-                        "{tries} tries in {} ms, health_ms {}; the last: {}",
-                        self.timer.now_ms().saturating_sub(start),
-                        service.health_ms,
-                        ended(&out)
-                    )),
-                });
+            if next.saturating_sub(start) >= service.health_ms {
+                return Err(unhealthy());
             }
             let now = self.timer.now_ms();
             if next > now {
                 self.timer.sleep_ms(next - now);
+            }
+            // A sleep that overran the deadline leaves no time to try.
+            if self.timer.now_ms().saturating_sub(start) >= service.health_ms {
+                return Err(unhealthy());
             }
         }
     }

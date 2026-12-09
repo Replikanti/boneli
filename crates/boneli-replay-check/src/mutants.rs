@@ -3525,6 +3525,13 @@ enum ReplicaBug {
     /// The loader holds an agent's configuration to a catalogue that lists
     /// one image more than the one `agent_policy` reports (ADR-072, D3).
     EnforcesAnotherCatalogue,
+    /// The loader holds an agent's egress to a list with one host more
+    /// than the one `agent_policy` reports.
+    EnforcesAnotherEgress,
+    /// The loader holds an agent's pod limits to no maximum.
+    SkipsPodMaxima,
+    /// The loader holds an agent's command limits to no maximum.
+    SkipsCommandMaxima,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
     /// Every run of every pod gets the first run's data.
@@ -3648,7 +3655,10 @@ impl Replica for ReplicaMutant {
 
     fn agent_policy(&self) -> AgentPolicy {
         match self.bug {
-            ReplicaBug::EnforcesAnotherCatalogue => replica_policy(),
+            ReplicaBug::EnforcesAnotherCatalogue
+            | ReplicaBug::EnforcesAnotherEgress
+            | ReplicaBug::SkipsPodMaxima
+            | ReplicaBug::SkipsCommandMaxima => replica_policy(),
             _ => self.inner.agent_policy(),
         }
     }
@@ -3944,6 +3954,8 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         runner_paths: replica_runner_paths(),
         artifacts: false,
         images: Vec::new(),
+        pod: replica_policy().max_pod,
+        command: replica_policy().max_command,
         exemptions: Vec::new(),
         prepare_fails: false,
     }
@@ -3965,6 +3977,19 @@ fn replica_outside() -> CatalogueImage {
         image: String::from("library/node"),
         digest: format!("sha256:{}", "3".repeat(64)),
     }
+}
+
+/// An egress host outside the fixtures' policy.
+fn replica_outside_host() -> String {
+    String::from("example.org:443")
+}
+
+/// [`replica_agent_script`] of [`replica_node`] changed by `change`: one
+/// part of it outside the fixtures' policy.
+fn replica_outside_script(change: fn(&mut ReplicaScript)) -> ReplicaScript {
+    let mut s = replica_agent_script(replica_node(), false);
+    change(&mut s);
+    s
 }
 
 /// What the store reports for [`replica_node`] pulled as an agent's.
@@ -4111,8 +4136,27 @@ fn replica_broker(name: &str) -> Broker {
 
 fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
     let mut policy = replica_policy();
-    if let ReplicaBug::EnforcesAnotherCatalogue = bug {
-        policy.images.push(replica_outside());
+    match bug {
+        ReplicaBug::EnforcesAnotherCatalogue => policy.images.push(replica_outside()),
+        ReplicaBug::EnforcesAnotherEgress => policy.egress.push(replica_outside_host()),
+        ReplicaBug::SkipsPodMaxima => {
+            policy.max_pod = PodLimits {
+                memory_bytes: u64::MAX,
+                processes: u32::MAX,
+                cpu_millis: u32::MAX,
+                workspace_bytes: u64::MAX,
+                workspace_inodes: u64::MAX,
+                tmp_bytes: u64::MAX,
+                shm_bytes: u64::MAX,
+            };
+        }
+        ReplicaBug::SkipsCommandMaxima => {
+            policy.max_command = Limits {
+                wall_ms: u64::MAX,
+                output_bytes: u64::MAX,
+            };
+        }
+        _ => {}
     }
     contract::replica::Replicas {
         adapter: ReplicaMutant {
@@ -4157,6 +4201,18 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     b"replica-outside".to_vec(),
                     replica_agent_script(replica_outside(), false),
                 ),
+                (
+                    b"replica-outside-egress".to_vec(),
+                    replica_outside_script(|s| s.egress.push(replica_outside_host())),
+                ),
+                (
+                    b"replica-over-pod".to_vec(),
+                    replica_outside_script(|s| s.pod.memory_bytes += 1),
+                ),
+                (
+                    b"replica-over-command".to_vec(),
+                    replica_outside_script(|s| s.command.output_bytes += 1),
+                ),
             ])
             .with_policy(policy),
             extra_pods: Mutex::new(0),
@@ -4175,6 +4231,9 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         agent_failing: replica_agent_config(b"replica-agent-failing"),
         outside_catalogue: replica_config(b"replica-outside"),
         outside_image: replica_outside(),
+        outside_egress: replica_config(b"replica-outside-egress"),
+        over_pod: replica_config(b"replica-over-pod"),
+        over_command: replica_config(b"replica-over-command"),
         silent: replica_config(b"replica-silent"),
         silent_single: Selection::Single {
             file: path("src/s.test.ts"),
@@ -4580,6 +4639,11 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_policy_check = |sub, bug| {
+        sub_mutant("Replica", "agent-policy-bounds-check", sub, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -4690,10 +4754,10 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::DropsFailedExemptions,
         ),
         replica("operator-prepare-reports-none", ReplicaBug::ExemptsOperator),
-        replica(
-            "agent-policy-bounds-check",
-            ReplicaBug::EnforcesAnotherCatalogue,
-        ),
+        replica_policy_check("catalogue", ReplicaBug::EnforcesAnotherCatalogue),
+        replica_policy_check("egress", ReplicaBug::EnforcesAnotherEgress),
+        replica_policy_check("pod-limits", ReplicaBug::SkipsPodMaxima),
+        replica_policy_check("command-limits", ReplicaBug::SkipsCommandMaxima),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),

@@ -63,15 +63,33 @@ pub(crate) const SHIM: &str = "/run/boneli/shim";
 /// The shell of the fake data adapter.
 pub(crate) const SHELL: &str = "/bin/sh";
 
-/// A clock that moves only when the adapter sleeps.
+/// A clock that moves only when the adapter sleeps (or an exec costs
+/// time, [`Knobs::exec_ms`]).
 #[derive(Debug, Default)]
 pub(crate) struct FakeTimer {
     now: Mutex<u64>,
+    /// What every sleep adds to the time asked for, as a loaded host's
+    /// sleep can.
+    oversleep: Mutex<u64>,
 }
 
 impl FakeTimer {
     pub(crate) fn now(&self) -> u64 {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every later sleep of the adapter lasts `ms` longer than asked.
+    pub(crate) fn oversleep(&self, ms: u64) {
+        *self
+            .oversleep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ms;
+    }
+
+    /// Moves the clock by `ms`: an exec's cost, never longer.
+    fn advance(&self, ms: u64) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.saturating_add(ms);
     }
 }
 
@@ -81,8 +99,11 @@ impl Timer for Arc<FakeTimer> {
     }
 
     fn sleep_ms(&self, ms: u64) {
-        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-        *now = now.saturating_add(ms);
+        let extra = *self
+            .oversleep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.advance(ms.saturating_add(extra));
     }
 }
 
@@ -541,7 +562,7 @@ impl Sandbox for FakeSandbox {
         });
         if let Some(clock) = &self.clock {
             let ms = inner.knobs.exec_ms;
-            clock.sleep_ms(ms.min(limits.wall_ms));
+            clock.advance(ms.min(limits.wall_ms));
             if ms > limits.wall_ms {
                 return Ok(ExecResult {
                     status: ExitStatus::TimedOut,

@@ -63,6 +63,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         runner_paths: runner_paths(),
         artifacts: false,
         images: Vec::new(),
+        pod: policy().max_pod,
+        command: policy().max_command,
         exemptions: Vec::new(),
         prepare_fails: false,
     }
@@ -131,6 +133,30 @@ fn agent_script(image: CatalogueImage, prepare_fails: bool) -> ReplicaScript {
         prepare_fails,
         ..script(3)
     }
+}
+
+/// [`agent_script`] of [`node`] with one egress host the policy does not
+/// list.
+fn outside_egress_script() -> ReplicaScript {
+    let mut s = agent_script(node(), false);
+    s.egress.push(String::from("example.org:443"));
+    s
+}
+
+/// [`agent_script`] of [`node`] with one pod limit a step above the
+/// policy's maximum.
+fn over_pod_script() -> ReplicaScript {
+    let mut s = agent_script(node(), false);
+    s.pod.processes += 1;
+    s
+}
+
+/// [`agent_script`] of [`node`] with a command's wall time a step above the
+/// policy's maximum.
+fn over_command_script() -> ReplicaScript {
+    let mut s = agent_script(node(), false);
+    s.command.wall_ms += 1;
+    s
 }
 
 /// [`script`] with operator artifacts (ADR-070, D2).
@@ -242,6 +268,9 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
             agent_script(node(), true),
         ),
         (b"replica-outside".to_vec(), agent_script(outside(), false)),
+        (b"replica-outside-egress".to_vec(), outside_egress_script()),
+        (b"replica-over-pod".to_vec(), over_pod_script()),
+        (b"replica-over-command".to_vec(), over_command_script()),
     ]
 }
 
@@ -258,6 +287,9 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         agent_failing: agent(b"replica-agent-failing"),
         outside_catalogue: config(b"replica-outside"),
         outside_image: outside(),
+        outside_egress: config(b"replica-outside-egress"),
+        over_pod: config(b"replica-over-pod"),
+        over_command: config(b"replica-over-command"),
         silent: config(b"replica-silent"),
         silent_single: Selection::Single {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
@@ -725,14 +757,16 @@ fn agent_artifact_fixture_and_memory_rule() {
     assert_eq!(a.pods_created(), 0);
 }
 
-/// Fixtures that would make the exemption and catalogue clauses vacuous
+/// Fixtures that would make the exemption and policy clauses vacuous
 /// (ADR-072): agent fixtures of the operator, no exemption, a failing
 /// prepare that succeeds, an outside image the policy lists, an outside
-/// configuration that is the agent's or that `check` refuses.
+/// configuration that is the agent's or that `check` refuses, an outside
+/// egress fixture whose hosts the policy lists, an over-maximum fixture
+/// with a host outside the policy.
 #[test]
 fn exemption_and_catalogue_fixtures_are_not_vacuous() {
     type Change = fn(&mut contract::replica::Replicas<MemoryReplica>);
-    let changes: [(&str, Change); 6] = [
+    let changes: [(&str, Change); 10] = [
         ("prepare-reports-exemptions", |r| {
             r.agent.origin = ImageOrigin::Operator;
         }),
@@ -746,6 +780,18 @@ fn exemption_and_catalogue_fixtures_are_not_vacuous() {
         }),
         ("agent-policy-bounds-check", |r| {
             r.outside_catalogue = config(b"no such configuration");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.outside_egress = config(b"replica-agent");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.outside_egress = agent(b"replica-outside-egress");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.over_pod = config(b"replica-outside-egress");
+        }),
+        ("agent-policy-bounds-check", |r| {
+            r.over_command = agent(b"replica-over-command");
         }),
     ];
     for (clause, change) in changes {
@@ -797,6 +843,80 @@ fn memory_exemption_and_catalogue_rules() {
         bare.check(&agent(b"replica-agent")),
         Err(ReplicaError::Config { .. })
     ));
-    // A script that names no image has nothing for the catalogue to judge.
-    assert!(bare.check(&agent(b"replica")).is_ok());
+    // Without a policy every configuration an agent wrote is refused, one
+    // that names no image too: its egress and its limits are outside.
+    let ws = &r.workspace;
+    assert!(matches!(
+        bare.check(&agent(b"replica")),
+        Err(ReplicaError::Config { .. })
+    ));
+    assert!(matches!(
+        bare.egress(&agent(b"replica")),
+        Err(ReplicaError::Config { .. })
+    ));
+    let got = bare.prepare(&agent(b"replica"), ws, egress());
+    assert!(
+        matches!(got.result, Err(ReplicaError::Config { .. })),
+        "{got:?}"
+    );
+    assert_eq!(bare.pods_created(), 0);
+    assert!(bare.check(&config(b"replica")).is_ok());
+}
+
+/// The in-memory maxima (ADR-072, D2): a pod limit or a command limit one
+/// above the policy's maximum is refused, before any pod, with the key in
+/// the detail; a script at every maximum passes.
+#[test]
+fn memory_agent_maxima_inclusive() {
+    let r = replicas();
+    let a = &r.adapter;
+    for (bytes, key) in [
+        (&b"replica-over-pod"[..], "processes"),
+        (b"replica-over-command", "wall_ms"),
+    ] {
+        let got = a.check(&agent(bytes));
+        assert!(
+            matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains(key)),
+            "{got:?}"
+        );
+        let got = a.prepare(&agent(bytes), &r.workspace, Some(broker("egress")));
+        assert!(
+            matches!(got.result, Err(ReplicaError::Config { .. })),
+            "{got:?}"
+        );
+        assert!(a.check(&config(bytes)).is_ok());
+    }
+    assert_eq!(a.pods_created(), 0);
+    assert_eq!(script(3).pod, policy().max_pod);
+    assert_eq!(script(3).command, policy().max_command);
+    assert!(a.check(&agent(b"replica-agent")).is_ok());
+}
+
+/// The in-memory policy holds egress as it holds the catalogue (ADR-072,
+/// D2): an agent's configuration whose egress host the policy does not
+/// list is refused in `check`, `egress` and `prepare`, before any pod;
+/// the same bytes as the operator's pass.
+#[test]
+fn memory_agent_egress_outside_policy_refused() {
+    let narrow = AgentPolicy {
+        egress: Vec::new(),
+        ..policy()
+    };
+    let a = MemoryReplica::new(configs()).with_policy(narrow);
+    let ws = WorkspaceBytes::new(b"workspace".to_vec());
+    fn refused<T>(got: &Result<T, ReplicaError>) -> bool {
+        matches!(got, Err(ReplicaError::Config { detail }) if detail.contains("registry.npmjs.org:443"))
+    }
+    let got = a.check(&agent(b"replica-agent"));
+    assert!(refused(&got), "{got:?}");
+    let got = a.egress(&agent(b"replica-agent"));
+    assert!(refused(&got), "{got:?}");
+    let got = a.prepare(&agent(b"replica-agent"), &ws, Some(broker("egress")));
+    assert!(refused(&got.result), "{got:?}");
+    assert!(got.exemptions.is_empty());
+    assert_eq!(a.pods_created(), 0);
+    assert_eq!(
+        a.egress(&config(b"replica-agent")),
+        Ok(vec![String::from("registry.npmjs.org:443")])
+    );
 }

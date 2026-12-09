@@ -39,6 +39,15 @@ pub struct ReplicaScript {
     /// The images it names. As a configuration an agent wrote, each must
     /// be in the adapter's [`AgentPolicy::images`] (ADR-072, D2).
     pub images: Vec<CatalogueImage>,
+    /// The largest pod limits it sets, key by key over its prepare and
+    /// run pods. As a configuration an agent wrote, each must be at most
+    /// the adapter's [`AgentPolicy::max_pod`] (ADR-072, D2).
+    pub pod: PodLimits,
+    /// The largest wall time any of its commands may take (a step's, a
+    /// suite's, a service's health wait) and the largest output or report
+    /// bound it sets. As a configuration an agent wrote, each must be at
+    /// most the adapter's [`AgentPolicy::max_command`] (ADR-072, D2).
+    pub command: Limits,
     /// What `prepare` reports as the exemptions of its pulls, for a
     /// configuration an agent wrote only: an operator's references are
     /// never exempted (ADR-032 S5).
@@ -106,8 +115,8 @@ impl Default for MemoryReplica {
 }
 
 /// The policy of an adapter built without one: `linux/amd64`, no image,
-/// no egress and every maximum 0, so every configuration an agent wrote
-/// that names an image is refused.
+/// no egress and every maximum 0, below any limit a configuration sets
+/// (ADR-058), so every configuration an agent wrote is refused.
 fn refusing_policy() -> AgentPolicy {
     AgentPolicy {
         platform: String::from("linux/amd64"),
@@ -131,7 +140,7 @@ fn refusing_policy() -> AgentPolicy {
 
 impl MemoryReplica {
     /// An adapter that knows these configurations, under a policy that
-    /// admits no image from an agent.
+    /// admits no configuration an agent wrote.
     pub fn new(configs: Vec<(Vec<u8>, ReplicaScript)>) -> MemoryReplica {
         MemoryReplica {
             configs,
@@ -144,8 +153,8 @@ impl MemoryReplica {
     }
 
     /// The adapter under this policy: `agent_policy` gives it, and a
-    /// configuration an agent wrote may name only its images (ADR-072,
-    /// D3).
+    /// configuration an agent wrote may name only its images and egress
+    /// hosts and set no limit above its maxima (ADR-072, D2, D3).
     pub fn with_policy(mut self, policy: AgentPolicy) -> MemoryReplica {
         self.policy = policy;
         self
@@ -157,9 +166,9 @@ impl MemoryReplica {
     }
 
     /// The configuration's script, for `check`, `egress` and `prepare`:
-    /// unknown bytes are refused, and so are a script with artifacts or an
-    /// image outside the policy whose configuration an agent wrote
-    /// (ADR-070, D2; ADR-072, D2).
+    /// unknown bytes are refused, and so is a script whose configuration
+    /// an agent wrote with artifacts or outside the policy (ADR-070, D2;
+    /// ADR-072, D2).
     fn script(&self, config: &ReplicaConfig) -> Result<usize, ReplicaError> {
         let index = self
             .configs
@@ -175,19 +184,8 @@ impl MemoryReplica {
                 ),
             });
         }
-        if config.origin == ImageOrigin::Agent
-            && let Some(outside) = self.configs[index]
-                .1
-                .images
-                .iter()
-                .find(|image| !self.policy.images.contains(image))
-        {
-            return Err(ReplicaError::Config {
-                detail: format!(
-                    "{}@{} is not in the operator's catalogue for configurations an agent wrote",
-                    outside.image, outside.digest
-                ),
-            });
+        if config.origin == ImageOrigin::Agent {
+            agent_rules(&self.configs[index].1, &self.policy)?;
         }
         Ok(index)
     }
@@ -232,6 +230,65 @@ impl MemoryReplica {
         entry.copies.push((run.clone(), data.clone()));
         Ok(data)
     }
+}
+
+/// The policy's rules for a configuration an agent wrote (ADR-072, D2):
+/// its images in the catalogue, its egress hosts in the policy's list, and
+/// no limit above the maxima; a limit at its maximum passes.
+fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
+    let refuse = |detail: String| ReplicaError::Config {
+        detail: format!("{detail} for configurations an agent wrote"),
+    };
+    if let Some(outside) = script
+        .images
+        .iter()
+        .find(|image| !policy.images.contains(image))
+    {
+        return Err(refuse(format!(
+            "{}@{} is not in the operator's catalogue",
+            outside.image, outside.digest
+        )));
+    }
+    if let Some(host) = script.egress.iter().find(|h| !policy.egress.contains(h)) {
+        return Err(refuse(format!(
+            "egress {host} is not in the operator's list"
+        )));
+    }
+    let (pod, max) = (&script.pod, &policy.max_pod);
+    let pod_keys = [
+        ("memory_bytes", pod.memory_bytes, max.memory_bytes),
+        (
+            "processes",
+            u64::from(pod.processes),
+            u64::from(max.processes),
+        ),
+        (
+            "cpu_millis",
+            u64::from(pod.cpu_millis),
+            u64::from(max.cpu_millis),
+        ),
+        ("workspace_bytes", pod.workspace_bytes, max.workspace_bytes),
+        (
+            "workspace_inodes",
+            pod.workspace_inodes,
+            max.workspace_inodes,
+        ),
+        ("tmp_bytes", pod.tmp_bytes, max.tmp_bytes),
+        ("shm_bytes", pod.shm_bytes, max.shm_bytes),
+    ];
+    let (command, most) = (&script.command, &policy.max_command);
+    let command_keys = [
+        ("wall_ms", command.wall_ms, most.wall_ms),
+        ("output_bytes", command.output_bytes, most.output_bytes),
+    ];
+    for (key, value, max) in pod_keys.into_iter().chain(command_keys) {
+        if value > max {
+            return Err(refuse(format!(
+                "{key} {value} is above the operator's maximum {max}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_failure(case: &TestCase) -> bool {
