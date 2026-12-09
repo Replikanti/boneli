@@ -2514,16 +2514,16 @@
    "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
    "epic": null,
    "order": 98,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "ce449bf7",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "M2 gate failed twice; own-time basis does not hold at 24 loops; operator decision on direction",
-   "updated_at": "2026-12-09T09:21:52+00:00",
+   "pr": 269,
+   "note": "PR #269 open",
+   "updated_at": "2026-12-09T21:01:33+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2882,14 +2882,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T22:50:50+00:00",
-   "issue": 243,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "c7a9e1ca",
-   "note": "PR 2/3 merged (#256); PR 3 Documenso + re-measure next"
-  },
   {
    "at": "2026-12-08T23:20:22+00:00",
    "issue": 221,
@@ -3281,6 +3273,14 @@
    "to": "implementing",
    "by": "826ce4c2",
    "note": "PR 1 #239 + PR 2 #261 merged; PR 3 plan approved (3a port+format, 3b gate); implementing 3a"
+  },
+  {
+   "at": "2026-12-09T21:01:33+00:00",
+   "issue": 221,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #269 open"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T20:31:13+00:00",
+ "updated_at": "2026-12-09T21:01:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3316,7 +3316,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796826752,
+  "at": 1796850093,
   "private": false
  },
  "schema": 2,
