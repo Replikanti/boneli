@@ -574,7 +574,7 @@ runner as an operator artifact and placed into the Prepare pod (ADR-070),
 Documenso's own seed (its guard checked on the real image), the whole
 vitest suite of `packages/lib` with no exclusion, single tests and the
 data copies; it prints the fetch, the placement and the data-step time
-of every `open`; `oci-acceptance` runs it too. The
+of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`

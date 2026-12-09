@@ -42,8 +42,11 @@ shm_bytes = 67108864
 # The run pods (two containers): the dependency layers are mounted, not
 # copied, so the workspace holds the checkout and the generated Prisma
 # client (176-177 MB exported after setup). The pod peaked at 0.76-0.79 GB
-# (ADR-068, D5); 4 GiB is the smallest whole GiB that holds its memory
-# file systems (1 GiB + 2 x (1 GiB + 64 MiB)).
+# without the seed (ADR-068, D5) and at 1.32-1.42 GB with it (ADR-070,
+# D7); 4 GiB is the smallest whole GiB that holds its memory file systems
+# (1 GiB + 2 x (1 GiB + 64 MiB)). The database container's /tmp holds the
+# seeded template, two copies and max_wal_size: 409 MB of its 1 GiB
+# (ADR-048's sizing rule, ADR-070 D7).
 [limits.run]
 memory_bytes = 4294967296
 processes = 1024
@@ -196,11 +199,14 @@ environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/lo
 # <file>` and still exits 0, so the guard turns that line into exit 1: a
 # partial seed fails the open instead of passing as a template.
 # Both database URLs are the seed database's and equal, so the Prisma
-# package's `getDatabaseUrl` adds no `pgbouncer` parameter.
+# package's `getDatabaseUrl` adds no `pgbouncer` parameter. It took
+# 10.4-13.8 s on the runners and 28.5-38.0 s on a loaded dev host
+# (ADR-070, D7); 600 s, as the other Prisma commands, is a hang bound 43
+# times the runners' slowest.
 [[data.step]]
 container = "app"
 run = ["/bin/sh", "-c", "cd packages/prisma && /usr/local/bin/node /workspace/node_modules/tsx/dist/cli.mjs ./seed-database.ts > /tmp/boneli-seed.log 2>&1; s=$?; /bin/cat /tmp/boneli-seed.log; [ \"$s\" -eq 0 ] || exit \"$s\"; if /bin/grep -qF '[SEEDING]: Seed failed for' /tmp/boneli-seed.log; then echo 'a seed file failed' >&2; exit 1; fi", "seed"]
-wall_ms = 1800000
+wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", NEXT_PRIVATE_DATABASE_URL = "{seed_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{seed_url}" }
 
