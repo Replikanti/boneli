@@ -2788,16 +2788,16 @@
    "title": "replica(cal-diy): unit baseline NoReport from unhandled vi.waitFor rejections in reschedule.test.ts",
    "epic": null,
    "order": 109,
-   "state": "pr-review",
-   "owner": "e15a24db",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 253,
    "note": "STOP 2: #17 requirement + Editor.test.tsx follow-up",
-   "updated_at": "2026-12-08T22:17:18+00:00",
+   "updated_at": "2026-12-09T00:21:41+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -2834,7 +2834,7 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2843,7 +2843,7 @@
    "parked": null,
    "pr": null,
    "note": "waits on #250 (PR #253): same exclusion list and ADR-071",
-   "updated_at": "2026-12-09T00:11:49+00:00",
+   "updated_at": "2026-12-09T00:21:44+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2858,22 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:14:10+00:00",
-   "issue": 251,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-08T16:14:10+00:00",
-   "issue": 250,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-08T16:14:34+00:00",
    "issue": 250,
@@ -3257,6 +3241,22 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-09T00:21:41+00:00",
+   "issue": 250,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e15a24db",
+   "note": null
+  },
+  {
+   "at": "2026-12-09T00:21:44+00:00",
+   "issue": 259,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3280,13 +3280,12 @@
   233,
   243,
   248,
-  250,
   251,
   257,
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:11:49+00:00",
+ "updated_at": "2026-12-09T00:21:44+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
