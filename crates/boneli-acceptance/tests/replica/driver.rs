@@ -53,7 +53,9 @@ use boneli_replica_toml::{Arch, ArtifactFetch, Config, LoadPolicy, ReplicaPods, 
 use boneli_sandbox_linux::tree::{
     FIEMAP_ABOVE_BYTES, MAX_SEAL_NODES, ONE_EXTENT_BYTES, SEAL_METADATA_BUDGET, most_extents,
 };
-use boneli_sandbox_linux::{DEFAULT_LAYER_DISK_BUDGET, LinuxSandbox};
+use boneli_sandbox_linux::{
+    DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, LinuxSandbox,
+};
 
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
@@ -1405,6 +1407,15 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
          {DEFAULT_LAYER_DISK_BUDGET} B (ADR-064)"
     );
     assert!(!charges.is_empty() && charges.iter().all(|c| *c <= DEFAULT_LAYER_DISK_BUDGET));
+    let disk = linux.layer_disk();
+    println!(
+        "replica acceptance: sealed layers hold {} B of the {} B total layer disk budget \
+         (ADR-073); sealing {} B, removing {} B",
+        disk.kept, disk.budget, disk.sealing, disk.removing
+    );
+    assert_eq!(disk.budget, DEFAULT_TOTAL_LAYER_DISK_BUDGET);
+    assert!(disk.kept <= DEFAULT_TOTAL_LAYER_DISK_BUDGET);
+    assert_eq!((disk.sealing, disk.removing), (0, 0));
     extent_classes(&scratch.path("sandbox/layers"));
     if let Some((path, sha256)) = checks.sealed_file {
         let at: Vec<&Path> = layer.found.iter().map(|(rel, _)| rel.as_path()).collect();

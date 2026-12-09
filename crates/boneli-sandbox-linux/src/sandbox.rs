@@ -21,7 +21,7 @@ use crate::config::{
     require_no_swap, runner_cgroup, runner_uid,
 };
 use crate::faults::Faults;
-use crate::layers::{Layers, conflict, inodes, remove};
+use crate::layers::{LayerDisk, Layers, conflict, inodes, remove};
 use crate::outcome::KILL_BOUND;
 use crate::pod::{Builder, Leftover, Parts, Pod, ReadCaps, Torn, failed, lock};
 use crate::preflight::{self, FAST_COMMIT_PROBES, Sources};
@@ -82,6 +82,7 @@ impl fmt::Debug for LinuxSandbox {
             .field("shim", &self.shim)
             .field("overridden", &self.overridden())
             .field("layer_disk_budget", &self.layer_disk_budget)
+            .field("layer_disk", &self.layers.disk())
             .finish_non_exhaustive()
     }
 }
@@ -156,7 +157,7 @@ impl LinuxSandbox {
         }
         Ok(LinuxSandbox {
             parent: config.parent,
-            layers: Layers::new(layers_dir(&root)),
+            layers: Layers::new(layers_dir(&root), config.total_layer_disk_budget),
             root,
             rootfs: config.rootfs,
             host: config.host,
@@ -185,6 +186,14 @@ impl LinuxSandbox {
     /// adapter never issued.
     pub fn layer_charge(&self, layer: &LayerRef) -> Option<u64> {
         self.layers.charge(layer)
+    }
+
+    /// The total layer disk budget and what holds it, read at one moment
+    /// (ADR-073, D5): the charges of the live layers, the grants of the
+    /// seals in progress and the charges of directories not removed yet.
+    /// Their sum is never more than the budget.
+    pub fn layer_disk(&self) -> LayerDisk {
+        self.layers.disk()
     }
 
     /// The host preflight of a `create` (ADR-042, D9): `Failed` with every
@@ -222,8 +231,11 @@ impl LinuxSandbox {
         })
     }
 
-    /// Tries again to end the pods that were left, and whether none is left.
+    /// Tries again to end the pods that were left and to remove the layer
+    /// directories whose removal failed (ADR-073, D4), and whether no pod
+    /// is left.
     fn sweep(&self) -> bool {
+        self.layers.retry_removals();
         let mut leftovers = lock(&self.leftovers);
         leftovers.retain_mut(|left| !left.retry(&self.layers));
         leftovers.is_empty()
@@ -394,7 +406,15 @@ impl Sandbox for LinuxSandbox {
         let caps = *pod
             .seal_caps()
             .ok_or_else(|| failed(String::from("the Prepare pod has no seal caps")))?;
-        let (layer, dir) = self.layers.reserve();
+        // The grant of the total (ADR-073, D2), after the directories a
+        // release or a failed seal left were tried again. A total that
+        // leaves no room for one node refuses here: no layer number, no
+        // directory, no freeze.
+        self.layers.retry_removals();
+        let sealing = self.layers.begin(self.layer_disk_budget).map_err(failed)?;
+        self.faults.seal_granted();
+        let dir = sealing.dir().to_path_buf();
+        let budget = sealing.budget();
         let sealed = pod.read(&self.faults, |root| {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -402,14 +422,7 @@ impl Sandbox for LinuxSandbox {
                 .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
             // Stops early once a destroy began (ADR-057); the destroy's
             // `Failed` then stands for the operation, as for an exec.
-            let copied = tree::copy_tree(
-                root,
-                paths,
-                &dir,
-                &caps,
-                pod.destroying_flag(),
-                self.layer_disk_budget,
-            );
+            let copied = tree::copy_tree(root, paths, &dir, &caps, pod.destroying_flag(), budget);
             self.faults.copied(&copied);
             Ok(copied?)
         });
@@ -418,12 +431,11 @@ impl Sandbox for LinuxSandbox {
         // more than `tree::FIEMAP_ABOVE_BYTES`, which its extent count
         // needs (ADR-064, D1).
         let sealed = sealed.and_then(|charge| durable(&dir).map(|()| charge));
+        // The unused part of the grant goes back with the layer; a failed
+        // seal's whole grant once its partial directory is gone (D3).
         match sealed {
-            Ok(charge) => {
-                self.layers.add(layer.clone(), dir, paths.to_vec(), charge);
-                Ok(layer)
-            }
-            Err(error) => Err(match remove(&dir) {
+            Ok(charge) => Ok(sealing.commit(paths.to_vec(), charge)),
+            Err(error) => Err(match sealing.abandon() {
                 Ok(()) => error,
                 Err(also) => failed(format!("{error}; the partial copy: {also}")),
             }),

@@ -272,8 +272,10 @@ systemd-run --user --scope -q -p Delegate=yes \
   `seal_disk_budget_on_real_file_systems` seals 2,000-node samples on
   each, prints every charge next to what the file system's used bytes
   grew by, which it must cover, with the extents `filefrag` counts and
-  the seal's time, and refuses a sample over a
-  budget of half its charge (ADR-064). `BONELI_SANDBOX_LINUX_DISK_EXPECT`
+  the seal's time, refuses a sample over a
+  budget of half its charge (ADR-064), and under a total of 3/2 of that
+  sample's charge seals it once, refuses it a second time and seals it
+  again after a release (ADR-073). `BONELI_SANDBOX_LINUX_DISK_EXPECT`
   names the fixtures the run must find, exactly; where both are unset
   the test prints `skipped:` and passes.
 - `linux_sandbox_passes_contract` is the `Sandbox` contract suite on the

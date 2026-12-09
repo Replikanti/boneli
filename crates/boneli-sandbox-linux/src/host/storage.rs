@@ -414,6 +414,8 @@ fn destroy_stops_a_seal() {
         "the walk stopped before its end: {copies:?}"
     );
     assert_eq!(host.layer_dirs(), 0, "no partial layer");
+    // The stopped seal's grant is back (ADR-073, D3).
+    assert_eq!(host.adapter.layer_disk(), total_disk(0, 0, 0));
     let mounts = with_layers(&[&LayerRef::new(String::from("layer-1"))]);
     let why = detail(host.adapter.create(&mounts));
     assert!(why.contains("unknown or released"), "{why}");
@@ -1015,6 +1017,317 @@ fn seal_over_disk_budget_leaves_no_layer() {
     assert_eq!(host.layer_dirs(), 0);
 }
 
+/// The default total and what holds it.
+fn total_disk(kept: u64, sealing: u64, removing: u64) -> crate::LayerDisk {
+    crate::LayerDisk {
+        budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
+        kept,
+        sealing,
+        removing,
+    }
+}
+
+/// The total `budget` with only `kept` held.
+fn kept(budget: u64, kept: u64) -> crate::LayerDisk {
+    crate::LayerDisk {
+        budget,
+        kept,
+        sealing: 0,
+        removing: 0,
+    }
+}
+
+/// The parenthetical of a refusal by the total (ADR-073); the per-layer
+/// budget's is "(the layer disk budget)".
+const BY_TOTAL: &str = "(the total layer disk budget; this seal was granted";
+
+/// ADR-073 (AC 2 to AC 4 of #232): a total that holds each of two layers
+/// alone but not both. Layer A, `a/f` of 400 KiB, is charged at least
+/// 434,688 (3 nodes and its blocks with 1/32) and at most 493,824 (ext4's
+/// directory blocks and an extent for every block past the first); layer
+/// B, `b/f` of 700 KiB, at least 751,488 and at most 849,024. A seals;
+/// B is refused by the total and leaves only A's directory; once A is
+/// released B seals, and then A is refused; `layer_disk` follows every
+/// step.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn total_budget_refuses_the_second_layer() {
+    const TOTAL: u64 = 1 << 20;
+    let _runs = shared();
+    let host = Host::with_total("total-second", DEFAULT_LAYER_DISK_BUDGET, TOTAL);
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir a b && perl -e 'print \"x\" x 409600' > a/f && \
+         perl -e 'print \"x\" x 716800' > b/f",
+    );
+    let a = host
+        .adapter
+        .seal(&id, &[path("a")])
+        .unwrap_or_else(|e| panic!("seal a: {e}"));
+    let a_charge = host.adapter.layer_charge(&a).expect("a live layer");
+    assert!((434_688..=493_824).contains(&a_charge), "{a_charge}");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, a_charge));
+    let why = detail(host.adapter.seal(&id, &[path("b")]));
+    assert!(
+        why.contains(&format!("{BY_TOTAL} {} bytes of it)", TOTAL - a_charge)),
+        "{why}"
+    );
+    assert!(why.contains(&format!("more than {TOTAL} bytes")), "{why}");
+    assert_eq!(host.layer_dirs(), 1, "only A's directory");
+    assert_eq!(frozen(&host, &id), "0");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, a_charge));
+    // Freed room is usable again.
+    host.adapter.release(&a).expect("release a");
+    assert_eq!(host.layer_dirs(), 0);
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, 0));
+    let b = host
+        .adapter
+        .seal(&id, &[path("b")])
+        .unwrap_or_else(|e| panic!("seal b: {e}"));
+    let b_charge = host.adapter.layer_charge(&b).expect("a live layer");
+    assert!((751_488..=849_024).contains(&b_charge), "{b_charge}");
+    assert!(a_charge + b_charge > TOTAL, "{a_charge} + {b_charge}");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, b_charge));
+    report(&format!(
+        "total_budget_refuses_the_second_layer: A charged {a_charge} B, B {b_charge} B, \
+         total {TOTAL} B"
+    ));
+    // With B kept, A is refused the same way.
+    let why = detail(host.adapter.seal(&id, &[path("a")]));
+    assert!(
+        why.contains(&format!("{BY_TOTAL} {} bytes of it)", TOTAL - b_charge)),
+        "{why}"
+    );
+    assert_eq!(host.layer_dirs(), 1);
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, b_charge));
+    host.adapter.destroy(&id).expect("destroy");
+    host.adapter.release(&b).expect("release b");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, 0));
+}
+
+/// ADR-073 D2: two seals at once share the total by their grants. With
+/// 1 MiB per layer and 1.5 MiB in all, seal A (`deps/f` of 1 byte) holds
+/// its 1 MiB grant while it waits; seal B of another pod (`deps/f` of
+/// 600 KiB, charged at least 633,600) gets the other 512 KiB, is refused
+/// by the total and leaves no directory. A then commits and gives back
+/// what it did not use, and B seals.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn concurrent_seals_share_the_total() {
+    const LAYER: u64 = 1 << 20;
+    const TOTAL: u64 = 3 << 19;
+    let _runs = shared();
+    let host = Host::with_total("total-concurrent", LAYER, TOTAL);
+    let first = host.pod(&prepare());
+    host.sh(&first, "mkdir deps && printf x > deps/f");
+    let second = host.pod(&prepare());
+    host.sh(
+        &second,
+        "mkdir deps && perl -e 'print \"x\" x 614400' > deps/f",
+    );
+    host.adapter.faults.inject(Fault::NextSealWaits);
+    let (a, a_disk) = std::thread::scope(|s| {
+        let a = s.spawn(|| host.adapter.seal(&first, &[path("deps")]));
+        until("seal A holds its grant", || {
+            host.adapter.faults.seal_waiting()
+        });
+        let held = host.adapter.layer_disk();
+        assert_eq!(
+            held,
+            crate::LayerDisk {
+                budget: TOTAL,
+                kept: 0,
+                sealing: LAYER,
+                removing: 0,
+            }
+        );
+        let why = detail(host.adapter.seal(&second, &[path("deps")]));
+        assert!(
+            why.contains(&format!("{BY_TOTAL} {} bytes of it)", TOTAL - LAYER)),
+            "{why}"
+        );
+        assert_eq!(host.layer_dirs(), 0, "B left nothing, A has not begun");
+        assert_eq!(host.adapter.layer_disk(), held, "B's grant is back");
+        host.adapter.faults.clear();
+        let a = a.join().expect("no panic");
+        (a, host.adapter.layer_disk())
+    });
+    let a = a.unwrap_or_else(|e| panic!("seal a: {e}"));
+    let a_charge = host.adapter.layer_charge(&a).expect("a live layer");
+    assert!(a_charge < LAYER, "{a_charge}");
+    assert_eq!(a_disk, kept(TOTAL, a_charge), "A's unused grant is back");
+    let b = host
+        .adapter
+        .seal(&second, &[path("deps")])
+        .unwrap_or_else(|e| panic!("seal b: {e}"));
+    let b_charge = host.adapter.layer_charge(&b).expect("a live layer");
+    // Past the 512 KiB B was granted while A held its grant.
+    assert!(b_charge >= 633_600, "{b_charge}");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, a_charge + b_charge));
+    for id in [&first, &second] {
+        host.adapter.destroy(id).expect("destroy");
+    }
+    for layer in [&a, &b] {
+        host.adapter.release(layer).expect("release");
+    }
+    assert_eq!(host.layer_dirs(), 0);
+}
+
+/// ADR-073 D2: a total of 0 under the default per-layer budget refuses
+/// before writing: no copy, no layer directory, no freeze, and no layer
+/// number taken. A total of exactly one node is granted: the copy charges
+/// the layer directory and refuses the first path's directory by the
+/// total. A per-layer budget of 0 with a total of 0 is ADR-064's own
+/// refusal, after one copy.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn total_budget_zero_refuses_before_writing() {
+    let _runs = shared();
+    let cases: [(u64, u64, &str); 3] = [
+        (
+            DEFAULT_LAYER_DISK_BUDGET,
+            0,
+            "release a layer first (ADR-073)",
+        ),
+        (
+            DEFAULT_LAYER_DISK_BUDGET,
+            crate::tree::NODE_METADATA_CHARGE,
+            "(the total layer disk budget; this seal was granted 4096 bytes of it)",
+        ),
+        (0, 0, "(the layer disk budget)"),
+    ];
+    for (layer, total, want) in cases {
+        let host = Host::with_total("total-zero", layer, total);
+        let id = host.pod(&prepare());
+        host.sh(&id, "mkdir deps && printf x > deps/f");
+        let why = detail(host.adapter.seal(&id, &[path("deps")]));
+        assert!(why.contains(want), "{layer} {total}: {why}");
+        let copies = host.adapter.faults.take_copies();
+        let before_writing = layer > 0 && total == 0;
+        assert_eq!(copies.is_empty(), before_writing, "{copies:?}");
+        if before_writing {
+            assert!(
+                why.contains("hold 0 bytes of the 0-byte total layer disk budget"),
+                "{why}"
+            );
+        } else {
+            assert_eq!(copies.len(), 1, "{copies:?}");
+        }
+        assert_eq!(host.layer_dirs(), 0, "{layer} {total}");
+        assert_eq!(frozen(&host, &id), "0");
+        assert_eq!(host.adapter.layer_disk(), kept(total, 0));
+        // A refusal before writing took no layer number: a later grant
+        // would be `layer-1` (checked by the ledger's unit tests); here no
+        // handle names a layer.
+        let why = detail(
+            host.adapter
+                .create(&with_layers(&[&LayerRef::new(String::from("layer-1"))])),
+        );
+        assert!(why.contains("unknown or released"), "{why}");
+        host.adapter.destroy(&id).expect("destroy");
+    }
+}
+
+/// ADR-073 D4: a destroy only unmounts. A layer a destroyed pod mounted
+/// keeps its charge in the total until `release`.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn destroy_keeps_the_charge_until_release() {
+    let _runs = shared();
+    let host = Host::new("total-destroy");
+    let layer = sealed(&host);
+    let charge = host.adapter.layer_charge(&layer).expect("a live layer");
+    assert_eq!(host.adapter.layer_disk(), total_disk(charge, 0, 0));
+    let id = host.pod(&with_layers(&[&layer]));
+    host.sh(&id, "cat deps/lib/code");
+    assert_eq!(host.adapter.layer_disk(), total_disk(charge, 0, 0));
+    host.adapter.destroy(&id).expect("destroy");
+    assert_eq!(host.adapter.layer_disk(), total_disk(charge, 0, 0));
+    assert_eq!(host.layer_dirs(), 1);
+    host.adapter.release(&layer).expect("release");
+    assert_eq!(host.adapter.layer_disk(), total_disk(0, 0, 0));
+    assert_eq!(host.layer_dirs(), 0);
+}
+
+/// ADR-073 D3 and D4: a release whose removal fails keeps the layer's
+/// charge as `removing`, and the adapter tries the removal again. With the
+/// layers directory at mode 0500 no layer directory can be unlinked. A
+/// (`a/f` of 400 KiB) and B (`b/f` of 700 KiB) do not fit the 1 MiB total
+/// together, as in `total_budget_refuses_the_second_layer`: B seals only
+/// once the seal itself removed A's directory. B's failed removal is then
+/// finished by the next `create`.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn failed_layer_removal_is_retried_by_seal_and_create() {
+    const TOTAL: u64 = 1 << 20;
+    let _runs = shared();
+    let host = Host::with_total("total-retry", DEFAULT_LAYER_DISK_BUDGET, TOTAL);
+    let layers = host.root.join("layers");
+    let mode = |mode: u32| {
+        fs::set_permissions(&layers, fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir a b && perl -e 'print \"x\" x 409600' > a/f && \
+         perl -e 'print \"x\" x 716800' > b/f",
+    );
+    let a = host
+        .adapter
+        .seal(&id, &[path("a")])
+        .unwrap_or_else(|e| panic!("seal a: {e}"));
+    let a_charge = host.adapter.layer_charge(&a).expect("a live layer");
+    mode(0o500);
+    let why = detail(host.adapter.release(&a));
+    assert!(why.contains("remove"), "{why}");
+    assert_eq!(
+        host.layer_dirs(),
+        1,
+        "a run as root removes it: this test needs a user"
+    );
+    assert_eq!(host.adapter.layer_charge(&a), None, "unknown from here on");
+    assert_eq!(
+        host.adapter.layer_disk(),
+        crate::LayerDisk {
+            budget: TOTAL,
+            kept: 0,
+            sealing: 0,
+            removing: a_charge,
+        }
+    );
+    mode(0o700);
+    // The seal retries A's removal before its grant, so B fits.
+    let b = host
+        .adapter
+        .seal(&id, &[path("b")])
+        .unwrap_or_else(|e| panic!("seal b: {e}"));
+    let b_charge = host.adapter.layer_charge(&b).expect("a live layer");
+    assert!(a_charge + b_charge > TOTAL, "{a_charge} + {b_charge}");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, b_charge));
+    assert_eq!(host.layer_dirs(), 1, "only B's directory");
+    mode(0o500);
+    let why = detail(host.adapter.release(&b));
+    assert!(why.contains("remove"), "{why}");
+    mode(0o700);
+    assert_eq!(
+        host.adapter.layer_disk(),
+        crate::LayerDisk {
+            budget: TOTAL,
+            kept: 0,
+            sealing: 0,
+            removing: b_charge,
+        }
+    );
+    // A create retries B's removal.
+    let other = host.pod(&prepare());
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, 0));
+    assert_eq!(host.layer_dirs(), 0);
+    for id in [&id, &other] {
+        host.adapter.destroy(id).expect("destroy");
+    }
+}
+
 /// The directory of the disk fixtures of CI's `sandbox` legs (ADR-064):
 /// file systems loop-mounted as root on the throwaway runner, listed in
 /// its file `fixtures`. Unset or empty, `seal_disk_budget_on_real_file_systems`
@@ -1224,7 +1537,9 @@ fn block_bytes(dir: &Path) -> u64 {
 /// printed with the share per node beyond `st_blocks`, the figure the
 /// fixed charge stands for. (b) AC 2 of #208: the 1-byte-file sample, under
 /// every cap of ADR-057 D1, sealed by an adapter whose budget is half its
-/// charge, is refused and leaves nothing.
+/// charge, is refused and leaves nothing. (c) ADR-073 (#232): under a total
+/// of 3/2 of that sample's charge one such layer seals, a second is refused
+/// by the total and leaves no directory, and after a release it seals.
 #[test]
 #[ignore = "host: loop-mounted file systems (CI's disk fixtures)"]
 fn seal_disk_budget_on_real_file_systems() {
@@ -1335,6 +1650,40 @@ fn seal_disk_budget_on_real_file_systems() {
         report(&format!(
             "seal_disk_budget_on_real_file_systems: {name}: refused under {budget} B: {refusal}"
         ));
+        drop(host);
+
+        // (c) ADR-073: a total of 3/2 of the f1 sample's charge holds one
+        // such layer, not two; a release makes room again.
+        let total = f1_charge / 2 * 3;
+        let host = Host::with_total_at(
+            "disk-total",
+            Some(fixture.root("total")),
+            DEFAULT_LAYER_DISK_BUDGET,
+            total,
+        );
+        let id = disk_pod(&host);
+        disk_sample(&host, &id, "f1");
+        let first = host
+            .adapter
+            .seal(&id, &[path("f1")])
+            .unwrap_or_else(|e| panic!("{name}: seal f1 under the total: {e}"));
+        let charge = host.adapter.layer_charge(&first).expect("a live layer");
+        let refusal = detail(host.adapter.seal(&id, &[path("f1")]));
+        assert!(refusal.contains(BY_TOTAL), "{name}: {refusal}");
+        assert_eq!(host.layer_dirs(), 1, "{name}: no second directory");
+        assert_eq!(host.adapter.layer_disk(), kept(total, charge), "{name}");
+        host.adapter.release(&first).expect("release");
+        let again = host
+            .adapter
+            .seal(&id, &[path("f1")])
+            .unwrap_or_else(|e| panic!("{name}: seal f1 after the release: {e}"));
+        report(&format!(
+            "seal_disk_budget_on_real_file_systems: {name}: total {total} B: f1 charged \
+             {charge} B, the second refused: {refusal}"
+        ));
+        host.adapter.destroy(&id).expect("destroy");
+        host.adapter.release(&again).expect("release");
+        assert_eq!(host.adapter.layer_disk(), kept(total, 0), "{name}");
     }
     report(&format!(
         "seal_disk_budget_on_real_file_systems: {} fixtures",

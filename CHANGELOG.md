@@ -2011,6 +2011,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `suffixes`, `setup_writes`, `setup_links` and a `Pipeline` (whether a
   planted failure or unhandled error reaches the report, or the report
   is made up), the test runner the judge's tests run against.
+- `boneli-sandbox-linux` (#232, ADR-073): a total disk budget over all
+  sealed layers of an adapter, `LinuxSandboxConfig::total_layer_disk_budget`
+  (new field; default `DEFAULT_TOTAL_LAYER_DISK_BUDGET`, 25 GiB =
+  26,843,545,600 bytes). Each seal is granted the smaller of the
+  per-layer budget and the room the kept layers, the seals in progress
+  and the directories not yet removed leave; it gives back what its layer
+  did not use, a failed seal its whole grant once its partial directory
+  is gone, and a refusal past the grant names the total
+  (`Problem::TotalDiskBudget`). A seal that would be granted less than
+  4,096 bytes is refused before it writes. Only `release` frees room,
+  once the layer's directory is gone; a directory that cannot be removed
+  stays charged until a later `create`, `release`, `destroy` or `seal`
+  removes it. `LinuxSandbox::layer_disk` reports the total and what holds
+  it (`LayerDisk`), and `tree::copy_tree` takes a `tree::SealBudget`.
 
 ### Changed
 

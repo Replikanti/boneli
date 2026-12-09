@@ -42,8 +42,8 @@ use boneli_oci::{
     StoreConfig, TlsDial,
 };
 use boneli_sandbox_linux::{
-    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig,
-    Rootfs, RootfsError,
+    DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs,
+    LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
 };
 use boneli_sys::Parent;
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, PathRule, Workspace};
@@ -358,6 +358,7 @@ pub fn agent_sandbox(scratch: &Scratch, image: &NodeImage) -> LinuxSandbox {
         },
         shim: Some(shim),
         layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
+        total_layer_disk_budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
     })
     .unwrap_or_else(|e| panic!("new: {e}"))
 }

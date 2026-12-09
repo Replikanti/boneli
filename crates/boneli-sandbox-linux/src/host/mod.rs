@@ -34,8 +34,8 @@ use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC};
 
 use crate::tree::Workspace;
 use crate::{
-    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs, LinuxSandbox, LinuxSandboxConfig,
-    Rootfs, RootfsError,
+    DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs,
+    LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
 };
 
 mod contract;
@@ -381,25 +381,47 @@ impl Host {
         change: impl FnOnce(&Scratch, BTreeMap<String, Vec<PathBuf>>) -> BTreeMap<String, Vec<PathBuf>>,
         shim: impl FnOnce(&Scratch) -> PathBuf,
     ) -> Host {
-        Host::build_at(tag, parent, change, shim, None, DEFAULT_LAYER_DISK_BUDGET)
+        Host::build_at(
+            tag,
+            parent,
+            change,
+            shim,
+            None,
+            DEFAULT_LAYER_DISK_BUDGET,
+            DEFAULT_TOTAL_LAYER_DISK_BUDGET,
+        )
     }
 
     /// An adapter whose sealed layers have the disk budget `budget`
     /// (ADR-064), with its root at `root`, a path that does not exist yet,
     /// or in the scratch directory.
     fn with_disk(tag: &str, root: Option<PathBuf>, budget: u64) -> Host {
+        Host::with_total_at(tag, root, budget, DEFAULT_TOTAL_LAYER_DISK_BUDGET)
+    }
+
+    /// An adapter whose sealed layers have the disk budget `layer` each and
+    /// `total` together (ADR-073), with its root in the scratch directory.
+    fn with_total(tag: &str, layer: u64, total: u64) -> Host {
+        Host::with_total_at(tag, None, layer, total)
+    }
+
+    /// [`Host::with_total`] with its root at `root`, a path that does not
+    /// exist yet, or in the scratch directory.
+    fn with_total_at(tag: &str, root: Option<PathBuf>, layer: u64, total: u64) -> Host {
         Host::build_at(
             tag,
             parent(),
             |_, images| images,
             |_| PathBuf::new(),
             root,
-            budget,
+            layer,
+            total,
         )
     }
 
     /// [`Host::build`] with the root at `root`, or in the scratch directory,
-    /// and the layer disk budget `budget`.
+    /// the layer disk budget `budget` and the total layer disk budget
+    /// `total`.
     fn build_at(
         tag: &str,
         parent: Parent,
@@ -407,6 +429,7 @@ impl Host {
         shim: impl FnOnce(&Scratch) -> PathBuf,
         root: Option<PathBuf>,
         budget: u64,
+        total: u64,
     ) -> Host {
         let scratch = Scratch::new(tag);
         let base = scratch.path("base");
@@ -436,6 +459,7 @@ impl Host {
             host: overrides(),
             shim,
             layer_disk_budget: budget,
+            total_layer_disk_budget: total,
         })
         .unwrap_or_else(|e| panic!("new: {e}"));
         Host {
