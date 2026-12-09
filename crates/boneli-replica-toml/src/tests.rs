@@ -2585,6 +2585,7 @@ fn artifact_table_forms_agree() {
          sha256 = \"{PIN_ARM64}\"\nbytes = 1000\n"
     ));
     assert_eq!(accepted(&inline), accepted(&sub));
+}
 
 /// The shipped `replicas/cal-diy.toml`, loaded as the operator's (#250).
 fn cal_diy() -> Config {
