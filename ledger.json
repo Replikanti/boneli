@@ -2514,7 +2514,7 @@
    "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
    "epic": null,
    "order": 98,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "ce449bf7",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2523,7 +2523,7 @@
    "parked": null,
    "pr": null,
    "note": "M2 gate failed twice; own-time basis does not hold at 24 loops; operator decision on direction",
-   "updated_at": "2026-12-09T01:28:29+00:00",
+   "updated_at": "2026-12-09T09:21:52+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:39:41+00:00",
-   "issue": 198,
-   "from": "pr-review",
-   "to": "done",
-   "by": "3416f4ef",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:39:52+00:00",
    "issue": 221,
@@ -3257,6 +3249,14 @@
    "to": "done",
    "by": "f73e548a",
    "note": null
+  },
+  {
+   "at": "2026-12-09T09:21:52+00:00",
+   "issue": 221,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "ce449bf7",
+   "note": null
   }
  ],
  "open": [
@@ -3282,7 +3282,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-09T08:16:37+00:00",
+ "updated_at": "2026-12-09T09:21:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
