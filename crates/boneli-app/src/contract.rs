@@ -5242,9 +5242,9 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        Adoption, CaseOutcome, CatalogueImage, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId,
-        PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo,
-        TestCase, TestReport,
+        Adoption, CaseOutcome, CatalogueImage, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED,
+        PreparedId, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
+        SuiteInfo, TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5260,6 +5260,7 @@ pub mod replica {
         "operator-prepare-reports-none",
         "agent-policy-bounds-check",
         "runner-paths-are-declared",
+        "excluded-files-are-declared",
         "run-data-is-per-run",
         "live-copies-are-bounded",
         "empty-selection-is-never-green",
@@ -5360,6 +5361,8 @@ pub mod replica {
         /// `agent_policy`, that excludes a test on an architecture
         /// (`exclude_amd64` or `exclude_arm64` in the format). The same
         /// bytes with the origin `Agent` must be refused (ADR-072, D2).
+        /// On the adapter's platform it excludes at least one file, which
+        /// [`Replicas::excluded_files`] lists (ADR-065, D7).
         pub with_exclusion: ReplicaConfig,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
@@ -5434,6 +5437,11 @@ pub mod replica {
         /// declares, then those its suite commands name, as the adapter
         /// orders them; not empty (ADR-065, D2).
         pub runner_paths: Vec<RelativePath>,
+        /// What `excluded_files` of [`Replicas::with_exclusion`] gives on
+        /// the adapter's platform: for each suite that excludes files
+        /// there, in the configuration's order, those files; at least one
+        /// file. [`Replicas::config`] excludes none there (ADR-065, D7).
+        pub excluded_files: Vec<ExcludedFiles>,
         /// A file no pod of [`Replicas::config`] holds, in a directory its
         /// workspace has, whose `File` selection after `plant` reports a
         /// failed or errored case of it: a planted known failure (ADR-072,
@@ -5461,6 +5469,7 @@ pub mod replica {
         operator_prepare_reports_none(&make())?;
         agent_policy_bounds_check(&make(), probe)?;
         runner_paths_are_declared(&make())?;
+        excluded_files_are_declared(&make())?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
         empty_selection_is_never_green(&make())?;
@@ -5967,6 +5976,47 @@ pub mod replica {
             clause,
             || format!("runner_paths of a released layer gave {gone:?}, expected UnknownPrepared"),
         )
+    }
+
+    /// `excluded_files` of a prepared configuration is exactly the files
+    /// its exclusions keep out of the baseline on the adapter's platform,
+    /// by suite, no file more and none dropped: the fix gate runs each of
+    /// them alone (ADR-065, D7), so a dropped one is a file whose tests a
+    /// fix can break unseen. A configuration that excludes nothing lists
+    /// nothing, and a released handle is `UnknownPrepared`.
+    fn excluded_files_are_declared<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "excluded-files-are-declared";
+        ensure(
+            r.excluded_files.iter().any(|e| !e.files.is_empty()),
+            PORT,
+            clause,
+            || String::from("fixture: the configuration excludes no file; the clause needs one"),
+        )?;
+        let prepared = prepare(r, clause, &r.with_exclusion)?;
+        let got = r.adapter.excluded_files(&prepared);
+        ensure(got.as_ref() == Ok(&r.excluded_files), PORT, clause, || {
+            format!(
+                "excluded_files of the excluding configuration gave {got:?}, expected {:?}",
+                r.excluded_files
+            )
+        })?;
+        call(clause, "release", r.adapter.release(&prepared))?;
+        let gone = r.adapter.excluded_files(&prepared);
+        ensure(
+            gone == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "excluded_files of a released layer gave {gone:?}, expected UnknownPrepared"
+                )
+            },
+        )?;
+        let plain = prepare(r, clause, &r.config)?;
+        let none = r.adapter.excluded_files(&plain);
+        ensure(none == Ok(Vec::new()), PORT, clause, || {
+            format!("excluded_files of a configuration that excludes nothing gave {none:?}")
+        })
     }
 
     /// Every run has its own data, and the same run gets the same data

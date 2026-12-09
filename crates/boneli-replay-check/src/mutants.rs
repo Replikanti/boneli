@@ -21,7 +21,7 @@ use boneli_app::{
     CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, Command as SandboxCommand,
     CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress,
     EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
-    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
+    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind,
     FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
     ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits,
     PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
@@ -3885,6 +3885,8 @@ enum ReplicaBug {
     SkipsExclusions,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
+    /// `excluded_files` drops the last file of the last suite.
+    ExcludedFilesDropLast,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -4040,6 +4042,21 @@ impl Replica for ReplicaMutant {
             (ReplicaBug::RunnerPathsDropLast, Ok(mut paths)) => {
                 paths.pop();
                 Ok(paths)
+            }
+            (_, got) => got,
+        }
+    }
+
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        match (self.bug, self.inner.excluded_files(prepared)) {
+            (ReplicaBug::ExcludedFilesDropLast, Ok(mut suites)) => {
+                if let Some(last) = suites.last_mut() {
+                    last.files.pop();
+                    if last.files.is_empty() {
+                        suites.pop();
+                    }
+                }
+                Ok(suites)
             }
             (_, got) => got,
         }
@@ -4432,6 +4449,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         )],
         no_report: Vec::new(),
         runner_paths: replica_runner_paths(),
+        excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
         images: Vec::new(),
@@ -4539,6 +4557,28 @@ fn replica_runner_paths() -> Vec<RelativePath> {
         path("vitest.config.mts"),
         path("node_modules/vitest/vitest.mjs"),
     ]
+}
+
+/// The cases of the files [`replica_excluded_files`] lists, two in one
+/// file, so the last file has a case the baseline never reports.
+fn replica_excluded() -> Vec<SuiteRun> {
+    vec![replica_suite(
+        "unit",
+        ExitStatus::Code(0),
+        vec![
+            replica_case("src/slow.test.ts", "waits", CaseOutcome::Passed),
+            replica_case("src/slow.test.ts", "times out", CaseOutcome::Passed),
+            replica_case("src/flaky-alone.test.ts", "retries", CaseOutcome::Passed),
+        ],
+    )]
+}
+
+/// Two files the unit suite excludes.
+fn replica_excluded_files() -> Vec<ExcludedFiles> {
+    vec![ExcludedFiles {
+        suite: String::from("unit"),
+        files: vec![path("src/slow.test.ts"), path("src/flaky-alone.test.ts")],
+    }]
 }
 
 /// The unit suite, then a second suite with a minimum of 1 that exits 0
@@ -4699,14 +4739,19 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     b"replica-over-command".to_vec(),
                     replica_outside_script(|s| s.command.output_bytes += 1),
                 ),
-                (
-                    b"replica-exclusion".to_vec(),
+                (b"replica-exclusion".to_vec(), {
+                    // The mutant's loader does not see the keys.
+                    let skips = matches!(bug, ReplicaBug::SkipsExclusions);
                     ReplicaScript {
-                        // The mutant's loader does not see the key.
-                        exclusions: !matches!(bug, ReplicaBug::SkipsExclusions),
+                        exclusions: !skips,
+                        excluded: if skips {
+                            Vec::new()
+                        } else {
+                            replica_excluded()
+                        },
                         ..replica_agent_script(replica_node(), false)
-                    },
-                ),
+                    }
+                }),
             ])
             .with_policy(policy),
             extra_pods: Mutex::new(0),
@@ -4771,6 +4816,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             file: path("src/none.test.ts"),
         },
         runner_paths: replica_runner_paths(),
+        excluded_files: replica_excluded_files(),
         planted_failure: (
             path("src/boneli-plant.test.ts"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
@@ -5269,6 +5315,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica_policy_check("command-limits", ReplicaBug::SkipsCommandMaxima),
         replica_policy_check("exclusions", ReplicaBug::SkipsExclusions),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
+        replica(
+            "excluded-files-are-declared",
+            ReplicaBug::ExcludedFilesDropLast,
+        ),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
         replica("empty-selection-is-never-green", ReplicaBug::EmptyIsGreen),

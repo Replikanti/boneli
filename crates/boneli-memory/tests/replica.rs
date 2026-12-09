@@ -4,9 +4,9 @@
 use boneli_app::contract;
 use boneli_app::{
     Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage,
-    ContainerName, ExitStatus, FailureKind, ImageExemption, ImageOrigin, Limits, Phase, PodLimits,
-    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    Selection, SuiteRun, TestCase, TreePath, WorkspaceBytes,
+    ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption, ImageOrigin, Limits,
+    Phase, PodLimits, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
@@ -81,6 +81,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         suites: suites(),
         no_report: Vec::new(),
         runner_paths: runner_paths(),
+        excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
         images: Vec::new(),
@@ -186,12 +187,35 @@ fn over_command_script() -> ReplicaScript {
     s
 }
 
-/// [`agent_script`] of [`node`] that excludes a test on an architecture.
+/// [`agent_script`] of [`node`] that excludes a test on an architecture,
+/// two files of the unit suite.
 fn exclusion_script() -> ReplicaScript {
     ReplicaScript {
         exclusions: true,
+        excluded: excluded(),
         ..agent_script(node(), false)
     }
+}
+
+/// The cases of the two files [`excluded_files`] lists.
+fn excluded() -> Vec<SuiteRun> {
+    vec![suite(
+        "unit",
+        ExitStatus::Code(0),
+        vec![
+            case("src/slow.test.ts", "waits", CaseOutcome::Passed),
+            case("src/slow.test.ts", "times out", CaseOutcome::Passed),
+            case("src/alone.test.ts", "alone", CaseOutcome::Passed),
+        ],
+    )]
+}
+
+/// The files [`exclusion_script`] excludes.
+fn excluded_files() -> Vec<ExcludedFiles> {
+    vec![ExcludedFiles {
+        suite: String::from("unit"),
+        files: vec![path("src/slow.test.ts"), path("src/alone.test.ts")],
+    }]
 }
 
 /// [`script`] with operator artifacts (ADR-070, D2).
@@ -369,6 +393,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
             file: path("src/none.test.ts"),
         },
         runner_paths: runner_paths(),
+        excluded_files: excluded_files(),
         planted_failure: (path("src/boneli-plant.test.ts"), planted_failure()),
     }
 }
@@ -597,6 +622,7 @@ fn file_and_runner_path_fixtures_are_not_vacuous() {
             };
         }),
         ("runner-paths-are-declared", |r| r.runner_paths.clear()),
+        ("excluded-files-are-declared", |r| r.excluded_files.clear()),
         ("file-report-holds-only-its-file", |r| {
             r.foreign_file = Selection::Baseline;
         }),
@@ -659,7 +685,91 @@ fn memory_file_selection() {
     );
 }
 
-/// One pass among many skipped cases does not carry a suite whose
+/// The excluded files' cases never reach a baseline or a suite run, and
+/// a file or a single test of them is served from them; `excluded_files`
+/// lists them per suite, and an agent's configuration with any is
+/// refused, also when it sets no exclusion (#17, ADR-065 D7).
+#[test]
+fn memory_excluded_files() {
+    let r = replicas();
+    let a = &r.adapter;
+    let ws = &r.workspace;
+    let prepared = a
+        .prepare(&r.with_exclusion, ws, Some(broker("egress")))
+        .result
+        .expect("prepared");
+    assert_eq!(a.excluded_files(&prepared), Ok(excluded_files()));
+    let pod = a
+        .open(&prepared, Phase::Verify, ws, vec![])
+        .expect("opened");
+    let run = |name: &str| RunId::new(String::from(name));
+    let excluded_case = |report: &boneli_app::TestReport| {
+        report
+            .runs
+            .iter()
+            .flat_map(|s| &s.cases)
+            .any(|c| c.file == "src/slow.test.ts" || c.file == "src/alone.test.ts")
+    };
+    let baseline = a
+        .test(&pod, &run("r1"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(!excluded_case(&baseline), "{baseline:?}");
+    let unit = a
+        .test(
+            &pod,
+            &run("r1"),
+            &Selection::Suite {
+                suite: String::from("unit"),
+            },
+        )
+        .expect("suite");
+    assert!(!excluded_case(&unit), "{unit:?}");
+    let slow = a
+        .test(
+            &pod,
+            &run("r1"),
+            &Selection::File {
+                file: path("src/slow.test.ts"),
+            },
+        )
+        .expect("file");
+    assert!(slow.green, "{slow:?}");
+    assert_eq!(slow.runs[0].suite, "unit");
+    assert_eq!(slow.count(CaseOutcome::Passed), 2);
+    let alone = a
+        .test(
+            &pod,
+            &run("r1"),
+            &Selection::Single {
+                file: path("src/alone.test.ts"),
+                name: String::from("alone"),
+            },
+        )
+        .expect("single");
+    assert!(alone.green, "{alone:?}");
+    a.close(&pod).expect("closed");
+    a.release(&prepared).expect("released");
+    let listed_only = ReplicaScript {
+        excluded: excluded(),
+        ..agent_script(node(), false)
+    };
+    let adapter = MemoryReplica::new(vec![(b"listed".to_vec(), listed_only)]).with_policy(policy());
+    let agent = ReplicaConfig {
+        bytes: b"listed".to_vec(),
+        origin: ImageOrigin::Agent,
+    };
+    assert!(
+        matches!(adapter.check(&agent), Err(ReplicaError::Config { .. })),
+        "an agent's configuration with excluded files"
+    );
+    let operator = ReplicaConfig {
+        origin: ImageOrigin::Operator,
+        ..agent
+    };
+    assert_eq!(adapter.check(&operator), Ok(()));
+}
+
+/// One pass among many skipped cases does not carry a suite whose/// One pass among many skipped cases does not carry a suite whose
 /// minimum is higher, though the other suites pass (ADR-058, D7).
 #[test]
 fn one_pass_among_skips_is_below_the_minimum() {

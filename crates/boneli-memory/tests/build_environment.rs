@@ -19,7 +19,7 @@ use boneli_app::{
     ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, RunnerPlants,
     Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase, TreePath,
 };
-use boneli_app::{BuildLog, BuildStart, StoreError};
+use boneli_app::{BuildLog, BuildStart, ExcludedFiles, StoreError};
 use boneli_domain::{
     AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildId,
     BuildOutcome, BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun,
@@ -1313,6 +1313,9 @@ impl Replica for Faulty<'_> {
     }
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
         self.inner.runner_paths(prepared)
+    }
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.inner.excluded_files(prepared)
     }
     fn open(
         &self,

@@ -194,6 +194,17 @@ pub struct SuiteInfo {
     pub min_passed: u64,
 }
 
+/// The test files one suite's exclusion keeps out of its baseline on one
+/// platform, as [`Replica::excluded_files`] gives them (#17, ADR-065 D7).
+/// [`Selection::File`] routes each of them to this suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludedFiles {
+    /// The suite's name.
+    pub suite: String,
+    /// The files, in the configuration's order; never empty.
+    pub files: Vec<RelativePath>,
+}
+
 /// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
 /// suite's minimum of passed cases, by suite name, and the prepare egress
 /// entries the configuration keeps.
@@ -581,6 +592,16 @@ pub trait Replica {
     /// one beneath one, because the code there writes the report they
     /// judge. An unknown handle is `UnknownPrepared`.
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError>;
+
+    /// The test files the baseline leaves out on the platform the layer
+    /// was prepared for, from its configuration (#17, ADR-065 D7): for
+    /// each suite that excludes files there, in the configuration's
+    /// order, the files its exclusion keeps out. A suite that excludes
+    /// none is not listed. The fix gate runs each of them alone with
+    /// [`Selection::File`], which routes it to that suite, so a file the
+    /// configuration excludes is never taken as covered by its suite. An
+    /// unknown handle is `UnknownPrepared`.
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError>;
 
     /// Opens an `Agent` or `Verify` pod from the prepared layer with
     /// `workspace` copied in: starts the services and waits for them,

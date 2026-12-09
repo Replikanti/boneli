@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExitStatus,
+    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles, ExitStatus,
     FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
     PLANT_TOKEN_PREFIX, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
     RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
@@ -113,6 +113,13 @@ pub struct ReplicaScript {
     /// What `runner_paths` gives for a layer prepared from it (ADR-065,
     /// D2).
     pub runner_paths: Vec<RelativePath>,
+    /// The cases of the test files the baseline leaves out, by suite
+    /// (#17, ADR-065 D7): a baseline and a suite run never report them,
+    /// a single test or a file is served from them, and `excluded_files`
+    /// lists their files per suite, in this order. A script with any is
+    /// refused as a configuration an agent wrote, as with
+    /// [`ReplicaScript::exclusions`].
+    pub excluded: Vec<SuiteRun>,
     /// It declares operator artifacts, so it is refused as a
     /// configuration an agent wrote (ADR-070, D2).
     pub artifacts: bool,
@@ -537,7 +544,7 @@ fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), Repli
             outside.image, outside.digest
         )));
     }
-    if script.exclusions {
+    if script.exclusions || !script.excluded.is_empty() {
         return Err(refuse(String::from(
             "an exclude_amd64 or exclude_arm64 key is not allowed",
         )));
@@ -621,15 +628,21 @@ fn selected(suite: String, cases: Vec<TestCase>) -> TestReport {
     }
 }
 
-/// The first suite with a case `keep` takes, and those cases.
+/// The first suite with a case `keep` takes, and those cases: the
+/// baseline's suites first, then the excluded files' (a test run alone
+/// takes no exclusion).
 fn first_with(
     script: &ReplicaScript,
     keep: impl Fn(&TestCase) -> bool,
 ) -> Option<(String, Vec<TestCase>)> {
-    script.suites.iter().find_map(|suite| {
-        let cases: Vec<TestCase> = suite.cases.iter().filter(|c| keep(c)).cloned().collect();
-        (!cases.is_empty()).then(|| (suite.suite.clone(), cases))
-    })
+    script
+        .suites
+        .iter()
+        .chain(&script.excluded)
+        .find_map(|suite| {
+            let cases: Vec<TestCase> = suite.cases.iter().filter(|c| keep(c)).cloned().collect();
+            (!cases.is_empty()).then(|| (suite.suite.clone(), cases))
+        })
 }
 
 fn no_report(suite: &str) -> ReplicaError {
@@ -1025,6 +1038,40 @@ impl Replica for MemoryReplica {
             .copied()
             .ok_or(ReplicaError::UnknownPrepared)?;
         Ok(self.entry(&state, index).runner_paths.clone())
+    }
+
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        let state = lock(&self.state);
+        let index = state
+            .prepared
+            .get(prepared)
+            .copied()
+            .ok_or(ReplicaError::UnknownPrepared)?;
+        let mut out: Vec<ExcludedFiles> = Vec::new();
+        for run in &self.entry(&state, index).excluded {
+            let at = match out.iter().position(|e| e.suite == run.suite) {
+                Some(at) => at,
+                None => {
+                    out.push(ExcludedFiles {
+                        suite: run.suite.clone(),
+                        files: Vec::new(),
+                    });
+                    out.len() - 1
+                }
+            };
+            for case in &run.cases {
+                let file = RelativePath::parse(&case.file).map_err(|why| {
+                    failed(format!(
+                        "an excluded case's file {:?} is no relative path: {why:?}",
+                        case.file
+                    ))
+                })?;
+                if !out[at].files.contains(&file) {
+                    out[at].files.push(file);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn open(

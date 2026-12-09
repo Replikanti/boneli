@@ -13,8 +13,11 @@ tests, which a diff under verification must not change. Part 2 of #17
 adds the adapter, `boneli-verifier-replica`, and D3 to D6: the citation
 rule, the reproduction test's shape, the runner-path rule on a diff
 (with the babel-plugin-macros names D2 requires) and the outcome
-mapping, with D1's comparison against the base run. D7 ("previously
-green") and D8 (the numbers) come with part 3, which accepts this ADR.
+mapping, with D1's comparison against the base run. Part 3a adds what
+the fix gate needs from the port and the format: D7's excluded files and
+D8's bound of live copies, which amends ADR-058 D8. Part 3b adds the fix
+gate itself to D7 ("previously green") and D8's measured numbers, and
+accepts this ADR.
 
 ## Context
 
@@ -781,8 +784,134 @@ case there leaves a report that maps to `Passed`, which fails the gate;
 the fix gate (part 3) judges its run of the file on base plus the fix
 against a run of the same file on base plus the test, never alone.
 
+### D7. Excluded files (part 3a)
+
+The fix gate (part 3b) compares the baseline on the base with the
+baseline on base plus the fix, case by case. A suite's exclusion
+(`exclude_amd64`, `exclude_arm64`, ADR-058 D5) keeps test files out of
+both baselines, so a fix that breaks only an excluded file would pass
+unseen; ADR-071 recorded that gap for `reschedule.test.ts`. The gate
+therefore runs every excluded file alone, with `Selection::File`, on the
+base and on base plus the fix (#17 STOP 1 of part 3, decision 3: not
+clean on the base is `Unknown`, clean on the base but not with the fix
+is `Failed`). For that it must know the files.
+
+- **The port**: `Replica::excluded_files(&PreparedId) ->
+  Result<Vec<ExcludedFiles>, ReplicaError>`, with `ExcludedFiles {
+  suite, files }`: for each suite that excludes files on the platform
+  the layer was prepared for, in the configuration's order, the files
+  its exclusion keeps out of the baseline. A suite that excludes none is
+  not listed, so a configuration without an exclusion gives an empty
+  list. `Selection::File` routes each file to that suite. An unknown or
+  released handle is `UnknownPrepared`.
+- **The format**: two optional suite keys, `excluded_files_amd64` and
+  `excluded_files_arm64` (#17 STOP 1 of part 3, decision 2). Each of the
+  following is `Config` at the key's path:
+  - the key is missing while the same architecture's `exclude_*` is
+    set, or set while that `exclude_*` is missing;
+  - it is empty;
+  - an entry breaks the `RelativePath` rule (D2's wording), or starts
+    with `-`: the file becomes a whole argument of the suite's `single`
+    command, where a runner reads it as an option;
+  - a file is listed twice by one suite, or by two suites of one
+    architecture (named before the route rule below, which would refuse
+    the second listing anyway, so the refusal names both suites);
+  - an entry routes to another suite: the first suite in file order with
+    a suffix the file ends with must be the one that lists it, or no
+    suite takes it at all. This is checked once every suite is read;
+  - an architecture lists more than `MAX_EXCLUDED_FILES` = 6 files over
+    all its suites (D8);
+  - with `[data]`, `max_live_copies` is below 2 plus that architecture's
+    count (D8).
+
+  A look-alike (a Cyrillic `а`, a directory name with a trailing space)
+  is taken as written, as in D2: the gate reads each file at the base
+  first, and a file that is not there is a `JobFailure` that names the
+  suite and the file (part 3b).
+- **Why listed by the operator, not derived from the arguments.** The
+  arguments are the runner's own flags: vitest's `--exclude` takes a
+  glob, Node's `--test-skip-pattern` a name pattern, and the loader
+  checks only their shape (ADR-058 D5). Reading them would mean
+  evaluating a glob against a tree the loader does not have, or mapping
+  a name pattern to files, both runner-specific. The operator who writes
+  the exclusion knows which files it is for (ADR-071 names one), and the
+  replica acceptance checks the list at the pinned commit: the baseline
+  reports none of the listed files, and each runs alone through the
+  port.
+- **Why required next to `exclude_*`.** A configuration that excludes
+  but lists nothing would let the gate take the excluded files as
+  covered by their suite's baseline, which is the gap this decision
+  closes. An empty list is refused for the same reason: an exclusion
+  that keeps out no test file has no business in the configuration.
+- **Why per architecture.** Exclusions are per architecture (ADR-058
+  D5, deasync on x64 only), and so are the files they keep out.
+- **An agent's configuration** carries neither key: the rule that
+  refuses `exclude_*` in it (ADR-072 D2) refuses it at the exclusion
+  first, and a list without an exclusion is refused by the format rule
+  above, at the list.
+- **Shipped**: Cal.diy lists
+  `packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts`
+  on both architectures (ADR-071); Documenso and the Node fixture exclude
+  nothing. `excluded-files-are-declared` is a new clause: the fixture's
+  excluding configuration gives exactly its declared list, a
+  configuration without an exclusion gives none, and a released handle
+  is `UnknownPrepared`. Its mutant drops the last file. The contract
+  then counts 142 clauses and 185 mutant cases over all ports (141 and
+  184 before; `mutant_table_covers_every_clause` prints them).
+- **The acceptance** (`tests/replica/driver.rs`) requires
+  `excluded_files` of the prepared layer to equal the replica's own list
+  of files the baseline must not report (Cal.diy: the reschedule file;
+  Documenso: none), and after the baseline runs `Selection::File` of
+  each listed file and prints its time and report. That report must
+  hold only the file's cases under its suite; a `NoReport` is printed as
+  such, not failed, because a file excluded for a late rejection may end
+  that way (ADR-071) and the acceptance must not turn its flake into its
+  own. These lines give D8 the measured time of one excluded file run as
+  the gate runs it.
+
+### D8. The bound of live copies (part 3a)
+
+A data copy lives until its pod closes (ADR-058, ADR-048 D5). The fix
+gate (part 3b) opens three `Verify` pods one after another, and the last
+one, base plus the fix, makes one copy for the run of the reproduction
+test, one for the baseline and one for each excluded file of the
+platform: 2 + n. A replica whose `max_live_copies` is below that fails
+every fix gate with `Data` in that pod, after the paid agent jobs ran.
+The loader refuses it instead:
+
+- **`max_live_copies` ≥ 2 + n** with `[data]`, per architecture, where
+  n is that architecture's count of excluded files. With no exclusion
+  this means at least 2, so the lower bound of the key moves from 1 to 2
+  (`MIN_LIVE_COPIES`). This amends ADR-058 D8's range of 1 to 8. ADR-058
+  is accepted and stays as written (docs/adr/README, lifecycle); this
+  decision is the record that replaces its lower bound, as ADR-071 is
+  for its D10. No shipped replica used 1, so none is refused by it.
+- **At most 6 excluded files per architecture** (`MAX_EXCLUDED_FILES`):
+  ADR-058 D8 caps `max_live_copies` at 8, so 2 + n ≤ 8 gives n ≤ 6. At 7,
+  every fix on a replica with data would fail in the last pod. The cap
+  applies without `[data]` too, so the bound does not depend on whether
+  the replica has a database, and a replica that gains one later does
+  not become unloadable by its list.
+- **Cal.diy** (n = 1 on both legs): `max_live_copies` 2 → 3. Sizing by
+  ADR-048 (F ≥ c × S + W) at 3: 3 × 17,973,775 B + 134,217,728 B =
+  188,139,053 B, against 998,498,304 B free in `/tmp/pgdata` on both
+  legs (replica-acceptance run 48331731025): the template could grow
+  about 16-fold, to (998,498,304 − 134,217,728) / 3 = 288,093,525 B,
+  before the sizing fails. The acceptance
+  checks the rule at its own configured value and now requires every
+  run up to the bound to get its copy and the next one to get `Data`.
+  Documenso and the fixture keep 2.
+
 ## Consequences
 
+- Part 3a: the `Replica` port gains `excluded_files`, and the format
+  two optional keys that are required next to `exclude_*` (D7). A
+  configuration with `[data]` and `max_live_copies = 1` is refused at
+  load, and one that excludes needs a copy more per excluded file (D8).
+- **Negative:** the operator keeps `excluded_files_*` in step with the
+  exclusion arguments by hand; the loader cannot read a glob, and the
+  replica acceptance checks the list at the pinned commit only. At a
+  later base a glob can keep out a file the list does not name (D7).
 - The `Replica` port gains a selection and a method; `MemoryReplica`,
   `ReplicaPods` and the mutant adapter implement both. `TestCase` gains
   `failures` (D6), which `boneli-replica-toml`'s reader fills. Both shipped
@@ -849,6 +978,17 @@ against a run of the same file on base plus the test, never alone.
   inspect text) and every adapter of the port would have to repeat them;
   carrying what the report wrote keeps the reader a reader and puts the
   judgement where the statuses are made.
+- **Excluded files derived from the exclusion arguments** (D7).
+  Rejected: they are runner flags (a glob for vitest, a name pattern for
+  Node) whose meaning the loader does not know (ADR-058 D5).
+- **Run each suite again without its exclusions instead of each file
+  alone** (D7). Rejected: that brings back the failure the exclusion
+  exists for, 1 in 41 full unit runs on x86_64 for Cal.diy, while the
+  file alone passed every measured run (ADR-071).
+- **No loader rule on `max_live_copies`; the gate fails with `Data`**
+  (D8). Rejected: the failure would come in the last pod of every fix
+  gate, after the agent jobs were paid for, where the loader can refuse
+  the configuration before any pod exists.
 - **An optional key defaulting to an empty list.** Rejected: a
   configuration written without thinking about it would protect nothing
   and say nothing.
