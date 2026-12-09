@@ -46,9 +46,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::{
     CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
-    ImageError, ImageExemption, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled, Refusals,
-    RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
-    SnapshotId, SnapshotSource, TestCase,
+    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled,
+    Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
+    ServiceRefusals, SnapshotId, SnapshotSource, TestCase,
 };
 use boneli_domain::RunId;
 
@@ -63,15 +63,33 @@ pub(crate) const SHIM: &str = "/run/boneli/shim";
 /// The shell of the fake data adapter.
 pub(crate) const SHELL: &str = "/bin/sh";
 
-/// A clock that moves only when the adapter sleeps.
+/// A clock that moves only when the adapter sleeps (or an exec costs
+/// time, [`Knobs::exec_ms`]).
 #[derive(Debug, Default)]
 pub(crate) struct FakeTimer {
     now: Mutex<u64>,
+    /// What every sleep adds to the time asked for, as a loaded host's
+    /// sleep can.
+    oversleep: Mutex<u64>,
 }
 
 impl FakeTimer {
     pub(crate) fn now(&self) -> u64 {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every later sleep of the adapter lasts `ms` longer than asked.
+    pub(crate) fn oversleep(&self, ms: u64) {
+        *self
+            .oversleep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ms;
+    }
+
+    /// Moves the clock by `ms`: an exec's cost, never longer.
+    fn advance(&self, ms: u64) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.saturating_add(ms);
     }
 }
 
@@ -81,8 +99,11 @@ impl Timer for Arc<FakeTimer> {
     }
 
     fn sleep_ms(&self, ms: u64) {
-        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-        *now = now.saturating_add(ms);
+        let extra = *self
+            .oversleep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.advance(ms.saturating_add(extra));
     }
 }
 
@@ -541,7 +562,7 @@ impl Sandbox for FakeSandbox {
         });
         if let Some(clock) = &self.clock {
             let ms = inner.knobs.exec_ms;
-            clock.sleep_ms(ms.min(limits.wall_ms));
+            clock.advance(ms.min(limits.wall_ms));
             if ms > limits.wall_ms {
                 return Ok(ExecResult {
                     status: ExitStatus::TimedOut,
@@ -680,8 +701,13 @@ struct ImagesInner {
     pulls: Vec<ImageRef>,
     /// The root filesystems the store holds.
     held: BTreeSet<String>,
-    /// Repositories an operator exemption lets in.
-    exempt: BTreeSet<String>,
+    /// Repositories an operator exemption lets in, with that exemption.
+    exempt: BTreeMap<String, ImageExemption>,
+    /// The store breaks its contract and reports exemptions for operator
+    /// references too.
+    exempts_operator: bool,
+    /// Repositories whose pull fails with `NotFound`.
+    missing: BTreeSet<String>,
     /// Pulls hand out another root filesystem than before.
     moved: bool,
 }
@@ -718,9 +744,38 @@ impl FakeImages {
         self.inner().moved = true;
     }
 
-    /// From now on the repository `name` is let in by an exemption.
+    /// From now on the repository `name`, chosen by an agent, is let in
+    /// by the exemption `docker.io` + `library/` (ADR-032's preset).
     pub(crate) fn exempt(&self, name: &str) {
-        self.inner().exempt.insert(String::from(name));
+        self.exempt_as(name, "docker.io", "library/");
+    }
+
+    /// From now on the repository `name`, chosen by an agent, is let in
+    /// by the exemption `registry` + `scope`.
+    pub(crate) fn exempt_as(&self, name: &str, registry: &str, scope: &str) {
+        self.inner().exempt.insert(
+            String::from(name),
+            ImageExemption {
+                registry: String::from(registry),
+                scope: String::from(scope),
+            },
+        );
+    }
+
+    /// From now on a pull of the repository `name` fails with `NotFound`.
+    pub(crate) fn fail_on(&self, name: &str) {
+        self.inner().missing.insert(String::from(name));
+    }
+
+    /// From now on no exemption lets the repository `name` in.
+    pub(crate) fn unexempt(&self, name: &str) {
+        self.inner().exempt.remove(name);
+    }
+
+    /// From now on the store reports exemptions for operator references
+    /// too, which the `ImageStore` contract forbids.
+    pub(crate) fn exempt_operator_too(&self) {
+        self.inner().exempts_operator = true;
     }
 }
 
@@ -728,7 +783,7 @@ impl ImageStore for FakeImages {
     fn pull(&self, image: &ImageRef) -> Result<Pulled, ImageError> {
         let mut inner = self.inner();
         inner.pulls.push(image.clone());
-        if self.fails {
+        if self.fails || inner.missing.contains(&image.name) {
             return Err(ImageError::NotFound);
         }
         let rootfs = if inner.moved {
@@ -737,10 +792,11 @@ impl ImageStore for FakeImages {
             format!("rootfs:{}", image.name)
         };
         inner.held.insert(rootfs.clone());
-        let exemption = inner.exempt.contains(&image.name).then(|| ImageExemption {
-            registry: String::from("docker.io"),
-            scope: String::from("library/"),
-        });
+        let exemption = if image.origin == ImageOrigin::Agent || inner.exempts_operator {
+            inner.exempt.get(&image.name).cloned()
+        } else {
+            None
+        };
         Ok(Pulled {
             rootfs: RootfsRef::new(rootfs),
             exemption,

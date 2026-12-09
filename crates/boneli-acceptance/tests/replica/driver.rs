@@ -1284,6 +1284,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     );
     let prepared = timed("prepare (install through the egress, seal)", || {
         pods.prepare(&config, &workspace, Some(egress.broker()))
+            .result
     })
     .unwrap_or_else(|e| {
         // The egress's side of a failed install: its connection log and
