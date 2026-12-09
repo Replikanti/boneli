@@ -148,8 +148,8 @@
    "state": "implementing",
    "owner": "6aa4b29a",
    "pr": 239,
-   "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate",
-   "updated_at": "2026-12-09T00:03:34+00:00",
+   "note": "PR 1 merged (#239); PR 2 (boneli-verifier-replica, citations + reproduction gate) implementing",
+   "updated_at": "2026-12-09T00:03:55+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2834,14 +2834,6 @@
   {
    "at": "2026-12-08T16:06:47+00:00",
    "issue": 248,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-08T16:06:47+00:00",
-   "issue": 248,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -3230,6 +3222,14 @@
    "to": "implementing",
    "by": "6aa4b29a",
    "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate"
+  },
+  {
+   "at": "2026-12-09T00:03:55+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "6aa4b29a",
+   "note": "PR 1 merged (#239); PR 2 (boneli-verifier-replica, citations + reproduction gate) implementing"
   }
  ],
  "open": [
@@ -3258,7 +3258,7 @@
   257
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:03:34+00:00",
+ "updated_at": "2026-12-09T00:03:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
