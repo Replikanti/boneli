@@ -2522,8 +2522,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 269,
-   "note": "PR #269 open",
-   "updated_at": "2026-12-09T21:01:33+00:00",
+   "note": "STOP 2: 3 QA warnings for the operator",
+   "updated_at": "2026-12-09T21:42:41+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2882,14 +2882,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T23:20:22+00:00",
-   "issue": 221,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "ce449bf7",
-   "note": null
-  },
   {
    "at": "2026-12-08T23:28:44+00:00",
    "issue": 249,
@@ -3281,6 +3273,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #269 open"
+  },
+  {
+   "at": "2026-12-09T21:42:41+00:00",
+   "issue": 221,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "ce449bf7",
+   "note": "STOP 2: 3 QA warnings for the operator"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T21:30:46+00:00",
+ "updated_at": "2026-12-09T21:42:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
