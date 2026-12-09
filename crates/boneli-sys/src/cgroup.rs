@@ -2580,12 +2580,30 @@ mod tests {
                 )
             };
             assert!(low >= 0, "open: {}", std::io::Error::last_os_error());
-            // SAFETY: fcntl duplicates a descriptor of this thread's table
-            // to the lowest free number from 900 up.
-            let high = unsafe { libc::fcntl(low, libc::F_DUPFD_CLOEXEC, 900) };
+            // The highest number the soft limit allows, at most 1023: the
+            // leader's table fills from the bottom, so it is the one least
+            // likely to be open there too, and it does not grow this
+            // table's copy past 1,024 entries on a host with a high limit.
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit writes one rlimit into the struct given.
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+            assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
+            let target = RawFd::try_from(limit.rlim_cur.min(1024)).unwrap_or(1024) - 1;
             assert!(
-                high >= 900,
-                "F_DUPFD_CLOEXEC: {}",
+                target > low,
+                "no free descriptor number above {low} below the soft limit {}",
+                limit.rlim_cur
+            );
+            // SAFETY: fcntl duplicates a descriptor of this thread's table
+            // to the lowest free number from target up.
+            let high = unsafe { libc::fcntl(low, libc::F_DUPFD_CLOEXEC, target) };
+            assert!(
+                high == target,
+                "F_DUPFD_CLOEXEC to {target} under the soft limit {} gave {high}: {}",
+                limit.rlim_cur,
                 std::io::Error::last_os_error()
             );
             // SAFETY: low is this thread's own descriptor, closed once.
