@@ -598,6 +598,7 @@ fn runner_swap_refused_without_override() {
             },
             shim: None,
             layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
+            total_layer_disk_budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
         };
         LinuxSandbox::new_in(config, Ok(scratch.path("no-cgroup")), Sources::host())
     };

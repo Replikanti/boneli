@@ -54,6 +54,11 @@ pub(crate) enum Fault {
     /// The name files are left unwritten, as a control for what the
     /// write-back removes from the page cache.
     SkipWriteBack,
+    /// The next seal past its grant of the total waits there, holding the
+    /// grant, until [`Faults::clear`] (ADR-073); once.
+    NextSealWaits,
+    /// A seal took [`Fault::NextSealWaits`] and waits.
+    SealWaiting,
 }
 
 /// The injected faults.
@@ -96,6 +101,31 @@ impl Faults {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&fault)
+    }
+
+    /// Takes `fault` out of the set, and whether it was there.
+    fn take(&self, fault: Fault) -> bool {
+        let mut set = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+        let had = set.remove(&fault);
+        if had && fault == Fault::NextSealWaits {
+            set.insert(Fault::SealWaiting);
+        }
+        had
+    }
+
+    /// A seal took its grant of the total: under [`Fault::NextSealWaits`]
+    /// it waits until [`Faults::clear`], holding the grant.
+    pub(crate) fn seal_granted(&self) {
+        if self.take(Fault::NextSealWaits) {
+            while self.has(Fault::SealWaiting) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Whether a seal waits under [`Fault::NextSealWaits`].
+    pub(crate) fn seal_waiting(&self) -> bool {
+        self.has(Fault::SealWaiting)
     }
 
     pub(crate) fn exec_started(&self, child: &mut Child, destroying: &AtomicBool) {
@@ -233,6 +263,8 @@ impl Faults {
 #[cfg(not(test))]
 impl Faults {
     pub(crate) fn copied(&self, _: &Result<u64, TreeError>) {}
+
+    pub(crate) fn seal_granted(&self) {}
 
     pub(crate) fn exec_started(&self, _: &mut Child, _: &AtomicBool) {}
 

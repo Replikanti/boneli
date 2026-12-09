@@ -465,7 +465,7 @@ the layer directory, and `layer-1` unknown to a later `create`.
   kept at once times the budget, plus one node's blocks per seal in
   progress. A total over all layers of an adapter is not bounded here:
   that is the planned follow-up #232, a runner-wide budget over the
-  layers the adapter keeps at once.
+  layers the adapter keeps at once. ADR-073 bounds the total.
 - **What the budget does not cover** (carried over from ADR-057's
   not-measured list, and not measured here): file systems, block sizes
   and mkfs options outside the seven fixtures (64 KiB blocks charge more,

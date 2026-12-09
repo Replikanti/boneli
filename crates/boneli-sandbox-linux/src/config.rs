@@ -107,10 +107,21 @@ pub struct LinuxSandboxConfig {
     /// The most disk one sealed layer may take, in bytes, as the seal
     /// charges it (ADR-064): every node 4,096 bytes and its blocks with
     /// 1/32 of them on top. A seal past it fails closed and adds no
-    /// layer. Per layer: the layers kept at once take up to their number
-    /// times this. A value below 4,096, 0 included, refuses every seal.
+    /// layer. Per layer: what all layers kept at once take is bounded by
+    /// [`LinuxSandboxConfig::total_layer_disk_budget`]. A value below
+    /// 4,096, 0 included, refuses every seal.
     /// [`DEFAULT_LAYER_DISK_BUDGET`] is the default the ADR derives.
     pub layer_disk_budget: u64,
+    /// The most disk all sealed layers of the adapter may take at once, in
+    /// bytes, as their seals charge them (ADR-073): the layers kept, the
+    /// seals in progress and the directories not removed yet. Each seal is
+    /// granted the smaller of `layer_disk_budget` and the room left when
+    /// it starts, gives back what its layer did not use when it ends, and
+    /// fails closed past its grant; only `release` frees room, once the
+    /// layer's directory is gone. A value below `layer_disk_budget` binds
+    /// in its place; one below 4,096 refuses every seal before it writes.
+    /// [`DEFAULT_TOTAL_LAYER_DISK_BUDGET`] is the default the ADR derives.
+    pub total_layer_disk_budget: u64,
 }
 
 /// The default of [`LinuxSandboxConfig::layer_disk_budget`]: 12 GiB,
@@ -125,6 +136,19 @@ pub struct LinuxSandboxConfig {
 /// larger one.
 pub const DEFAULT_LAYER_DISK_BUDGET: u64 = 12 << 30;
 
+/// The default of [`LinuxSandboxConfig::total_layer_disk_budget`]: 25 GiB,
+/// 26,843,545,600 bytes (ADR-073, D1), twice the per-layer default and
+/// 1 GiB. The smallest whole GiB at or above what one run of the runner
+/// keeps at once at worst: the agent binary's layer (claude 2.1.332 for
+/// linux-x64, 402,325,736 bytes, charged 414,974,080 on 4 KiB blocks,
+/// derived), one dependency layer kept and one being sealed, both at the
+/// full per-layer budget, 26,184,777,856 in all. 24 GiB misses that by the
+/// binary's layer. Far below the hosted runners' free disk less the image
+/// cache's default (70,853,779,456, measured), above which the disk would
+/// fill before the budget binds. A runner with concurrent jobs or one
+/// that keeps layers across runs needs a larger one.
+pub const DEFAULT_TOTAL_LAYER_DISK_BUDGET: u64 = 2 * DEFAULT_LAYER_DISK_BUDGET + (1 << 30);
+
 impl fmt::Debug for LinuxSandboxConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinuxSandboxConfig")
@@ -133,6 +157,7 @@ impl fmt::Debug for LinuxSandboxConfig {
             .field("host", &self.host)
             .field("shim", &self.shim)
             .field("layer_disk_budget", &self.layer_disk_budget)
+            .field("total_layer_disk_budget", &self.total_layer_disk_budget)
             .finish_non_exhaustive()
     }
 }

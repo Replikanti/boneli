@@ -51,7 +51,8 @@ use boneli_replica_toml::{
     ArtifactFetch, DataAdapter, DataPlan, EGRESS_BROKER, LoadPolicy, Parts, ReplicaPods, load,
 };
 use boneli_sandbox_linux::{
-    DEFAULT_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox, LinuxSandboxConfig, SHIM_PATH,
+    DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox,
+    LinuxSandboxConfig, SHIM_PATH,
 };
 
 mod cal;
@@ -373,6 +374,7 @@ fn linux_sandbox(
             },
             shim: Some(shim),
             layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
+            total_layer_disk_budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
         })
         .unwrap_or_else(|e| panic!("new: {e}")),
     )

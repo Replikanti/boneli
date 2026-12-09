@@ -1485,6 +1485,7 @@ fn prepare_cost_child(parent_path: &Path) {
         },
         shim: None,
         layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
+        total_layer_disk_budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
     })
     .unwrap_or_else(|e| panic!("new: {e}"));
 

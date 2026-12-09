@@ -11,7 +11,7 @@ reasons for every rule are in `docs/adr/042-linux-sandbox-pods.md` and
 `docs/adr/007-sandbox-runtime-id-mapping-and-seccomp-policy.md`.
 
 Until `boneli-runner` exists (#32), the adapter is the library call
-`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim, layer_disk_budget })`,
+`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim, layer_disk_budget, total_layer_disk_budget })`,
 and the host tests and the real-image pod (`boneli-acceptance`) are its
 callers.
 
@@ -301,9 +301,24 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   which first writes that file back, so the seal waits for the write-back
   of each such file in turn, while the pod is frozen. A seal past
   the budget fails closed and leaves no layer;
-  `LinuxSandbox::layer_charge` reports a live layer's charge. The budget is per layer: the layers kept at once take
-  up to their number times it, plus one node's blocks per seal in
-  progress. On a file system with 64 KiB blocks a small file is charged
+  `LinuxSandbox::layer_charge` reports a live layer's charge. The budget
+  is per layer. The total layer disk budget,
+  `total_layer_disk_budget` (default `DEFAULT_TOTAL_LAYER_DISK_BUDGET`,
+  25 GiB = 26,843,545,600 bytes, twice the per-layer default and 1 GiB:
+  the agent binary's layer and two dependency layers at the full
+  per-layer budget), bounds all layers of the adapter together
+  (ADR-073): each seal is granted the smaller of the per-layer budget
+  and the room the kept layers, other seals and directories not yet
+  removed leave, gives back what its layer did not use, and fails closed
+  past its grant ("the total layer disk budget"); a seal that would get
+  less than 4,096 bytes is refused before it writes ("release a layer
+  first"). Only `release` frees room, once the layer's directory is
+  gone; `destroy` only unmounts, and the adapter never evicts a layer.
+  `LinuxSandbox::layer_disk` reports the total and what holds it. The
+  layers take at most the total plus one node's blocks per seal in
+  progress. The total is per adapter, so per runner process: raise it
+  for a runner with concurrent jobs or one that keeps layers across
+  runs. On a file system with 64 KiB blocks a small file is charged
   16 times what 4 KiB blocks give (Cal.diy's tree alone about 19.6 GB,
   derived), so raise the budget there. The per-node figures below are
   why the charge has its fixed share. The largest allocation measured per

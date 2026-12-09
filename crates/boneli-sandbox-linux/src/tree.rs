@@ -179,32 +179,88 @@ pub fn data_charge(bytes: u64) -> Option<u64> {
     bytes.checked_add(bytes.div_ceil(DATA_CHECKSUM_DIVISOR))
 }
 
+/// What a seal's disk charge is bounded by (ADR-073, D2): the per-layer
+/// budget (ADR-064) and the grant the seal took of the adapter's total
+/// layer disk budget, at most the per-layer budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealBudget {
+    /// The per-layer budget,
+    /// [`LinuxSandboxConfig::layer_disk_budget`](crate::LinuxSandboxConfig::layer_disk_budget).
+    pub layer: u64,
+    /// The total layer disk budget,
+    /// [`LinuxSandboxConfig::total_layer_disk_budget`](crate::LinuxSandboxConfig::total_layer_disk_budget).
+    pub total: u64,
+    /// What the seal was granted of the total.
+    pub granted: u64,
+}
+
+impl SealBudget {
+    /// The per-layer budget `budget` alone: a grant of all of it.
+    pub fn layer_only(budget: u64) -> SealBudget {
+        SealBudget {
+            layer: budget,
+            total: u64::MAX,
+            granted: budget,
+        }
+    }
+
+    /// The bound the charge may reach: the smaller of the two.
+    fn limit(&self) -> u64 {
+        self.granted.min(self.layer)
+    }
+
+    /// The refusal past [`SealBudget::limit`]: the total's where the grant
+    /// is below the per-layer budget, else the per-layer budget's, also
+    /// on a tie.
+    pub(crate) fn over(&self) -> Problem {
+        if self.granted < self.layer {
+            Problem::TotalDiskBudget {
+                max: self.total,
+                granted: self.granted,
+            }
+        } else {
+            Problem::DiskBudget { max: self.layer }
+        }
+    }
+}
+
 /// A seal's disk charge against its budget (ADR-064): every node's fixed
 /// [`NODE_METADATA_CHARGE`] and the [`data_charge`] of its blocks. The
-/// running total never passes the budget: a charge that would is refused,
-/// and so is one past 2^64.
+/// running total never passes the bound, the smaller of the per-layer
+/// budget and the seal's grant of the total (ADR-073): a charge that would
+/// is refused, and so is one past 2^64.
 #[derive(Debug)]
 pub(crate) struct DiskMeter {
-    budget: u64,
+    budget: SealBudget,
     charged: u64,
 }
 
 impl DiskMeter {
-    pub(crate) fn new(budget: u64) -> DiskMeter {
+    pub(crate) fn new(budget: SealBudget) -> DiskMeter {
         DiskMeter { budget, charged: 0 }
+    }
+
+    /// The refusal past the bound, naming the bound that binds.
+    fn over(&self) -> Problem {
+        self.budget.over()
     }
 
     /// Adds `charge`, which is `None` when it passed 2^64 already.
     fn add(&mut self, charge: Option<u64>) -> Result<(), Problem> {
-        let over = Problem::DiskBudget { max: self.budget };
         let total = charge
             .and_then(|c| self.charged.checked_add(c))
-            .ok_or_else(|| over.clone())?;
-        if total > self.budget {
-            return Err(over);
+            .ok_or_else(|| self.over())?;
+        if total > self.budget.limit() {
+            return Err(self.over());
         }
         self.charged = total;
         Ok(())
+    }
+
+    /// Adds `charge` bytes as they are, for the tests of the bound.
+    #[cfg(test)]
+    pub(crate) fn add_exact(&mut self, charge: u64) -> Result<(), Problem> {
+        self.add(Some(charge))
     }
 
     /// The fixed charge of a node about to be created.
@@ -228,9 +284,9 @@ impl DiskMeter {
         self.add(extents.saturating_sub(1).checked_mul(EXTENT_CHARGE))
     }
 
-    /// What the budget leaves.
+    /// What the bound leaves.
     fn room(&self) -> u64 {
-        self.budget.saturating_sub(self.charged)
+        self.budget.limit().saturating_sub(self.charged)
     }
 
     /// The total charged.
@@ -336,6 +392,16 @@ pub enum Problem {
         /// The budget.
         max: u64,
     },
+    /// The layer would make the adapter's sealed layers take more disk
+    /// than the total layer disk budget, as their seals charge them: the
+    /// seal's grant of the total ran out before the per-layer budget
+    /// (ADR-073).
+    TotalDiskBudget {
+        /// The total.
+        max: u64,
+        /// What this seal was granted of it.
+        granted: u64,
+    },
     /// The seal's target is not a new, empty directory of mode 0700.
     Target,
     /// A seal's walk stopped here because the pod is being destroyed
@@ -379,6 +445,12 @@ impl fmt::Display for Problem {
                 f,
                 "makes the layer take more than {max} bytes of disk as the seal charges it \
                  (the layer disk budget)"
+            ),
+            Problem::TotalDiskBudget { max, granted } => write!(
+                f,
+                "makes the sealed layers take more than {max} bytes of disk as their seals \
+                 charge them (the total layer disk budget; this seal was granted {granted} \
+                 bytes of it)"
             ),
             Problem::Target => {
                 f.write_str("the target is not a new, empty directory of mode 0700")
@@ -637,17 +709,19 @@ pub(crate) fn export_measured(
 /// lies beneath it; a file of more than [`ONE_EXTENT_BYTES`] also
 /// [`EXTENT_CHARGE`] for each extent past its first, the [`most_extents`]
 /// of its blocks up to [`FIEMAP_ABOVE_BYTES`] and the extents FIEMAP
-/// counts above. A node whose fixed charge does not fit is not
-/// created, a file's data is copied only up to the room left, and the
-/// copy fails with [`Problem::DiskBudget`] at the first charge past the
-/// budget. Returns the layer's charge.
+/// counts above. The bound is the smaller of `budget`'s per-layer budget
+/// and its grant of the total (ADR-073). A node whose fixed charge does not
+/// fit is not created, a file's data is copied only up to the room left,
+/// and the copy fails at the first charge past the bound, with
+/// [`Problem::TotalDiskBudget`] where the grant is below the per-layer
+/// budget, else with [`Problem::DiskBudget`]. Returns the layer's charge.
 pub fn copy_tree(
     root: BorrowedFd<'_>,
     paths: &[RelativePath],
     target: &Path,
     caps: &Caps,
     stop: &AtomicBool,
-    budget: u64,
+    budget: SealBudget,
 ) -> Result<u64, TreeError> {
     if paths.is_empty() {
         return Err(TreeError::at(b"", Problem::NoPaths));
@@ -1062,12 +1136,7 @@ impl Sink for CopyInto<'_> {
             // Past the byte cap the walk refuses it; past a smaller room,
             // the budget does. On a tie the byte cap wins.
             if room < limit {
-                return Err(TreeError::at(
-                    path,
-                    Problem::DiskBudget {
-                        max: self.meter.budget,
-                    },
-                ));
+                return Err(TreeError::at(path, self.meter.over()));
             }
             return Ok(n);
         }
