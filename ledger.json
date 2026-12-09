@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "6aa4b29a",
-   "pr": 239,
-   "note": "PR 1 merged (#239); PR 2 (boneli-verifier-replica, citations + reproduction gate) implementing",
-   "updated_at": "2026-12-09T00:03:55+00:00",
+   "pr": 261,
+   "note": "PR 1 merged (#239); PR 2 #261 in QA + review",
+   "updated_at": "2026-12-09T00:44:20+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2859,14 +2859,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T16:15:38+00:00",
-   "issue": 251,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "5f020ad5",
-   "note": "NO-GO: issue waits for a recurrence (full output + host load); no change until then"
-  },
-  {
    "at": "2026-12-08T16:31:21+00:00",
    "issue": 204,
    "from": "pr-review",
@@ -3257,6 +3249,14 @@
    "to": "plan-review",
    "by": "f73e548a",
    "note": null
+  },
+  {
+   "at": "2026-12-09T00:44:20+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "6aa4b29a",
+   "note": "PR 1 merged (#239); PR 2 #261 in QA + review"
   }
  ],
  "open": [
@@ -3285,7 +3285,7 @@
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:34:05+00:00",
+ "updated_at": "2026-12-09T00:44:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
