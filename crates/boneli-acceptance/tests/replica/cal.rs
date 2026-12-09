@@ -5,7 +5,12 @@
 
 use boneli_app::TestCase;
 
-use super::driver::{Checks, end_to_end};
+use super::driver::{Checks, Probe, end_to_end};
+
+/// The file the unit baseline excludes on both legs (ADR-071, D1): its
+/// helper leaves `vi.waitFor` unawaited, and a late rejection fails a run
+/// whose cases all passed.
+const RESCHEDULE: &str = "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts";
 
 /// A title that holds ` > ` itself, which the report's join cannot tell
 /// from a describe block (ADR-058, D7): the configured command turns every
@@ -29,7 +34,7 @@ pub(super) fn cal_diy() {
             first_of: &["integration"],
             singles: &[("title with ` > `", arrow)],
             not_green: &[],
-            unreported: &[],
+            unreported: &[RESCHEDULE],
             not_sealed: None,
             // A describe title that ends in a space at the pinned commit.
             two_spaces: true,
@@ -42,6 +47,10 @@ pub(super) fn cal_diy() {
             ],
             // The default `include` takes every directory.
             scratch_dir: "boneli-scratch",
+            rejection_probe: Some(Probe {
+                suite: "unit",
+                file: "packages/boneli-probe/unhandled-rejection.test.ts",
+            }),
         },
     );
 }

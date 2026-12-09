@@ -560,7 +560,10 @@ exec. Its `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
 the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and
-bytes and `memory.peak`; it needs about 14 GB of memory (13.4-13.6 GB
+bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
+unit baseline on both legs and a planted probe file that checks an
+unhandled rejection under the unit suite's exclusions is still
+`NoReport` (ADR-071); it needs about 14 GB of memory (13.4-13.6 GB
 measured on the hosted runners) and 10 GB of disk and takes about 10
 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`

@@ -218,8 +218,9 @@ runner_paths = ["vitest.config.ts", "vitest.config.mts", "packages/testing/src/s
 # - `--no-cache`: vitest's results cache lives in the sealed, read-only
 #   `node_modules`.
 # `min_passed`: 99 % of the passed cases measured on both legs (62, 114,
-# 4,146; ADR-058, D10), rounded down; a suite that loses more than 1 %
-# of its passes is not green.
+# 4,128 with `reschedule.test.ts` excluded; ADR-058 D10, ADR-071),
+# rounded down; a suite that loses more than 1 % of its passes is not
+# green.
 # A single test: vitest's `-t` matches the describe blocks and the name
 # joined by spaces, while its report joins them by ` > `, and a title can
 # hold ` > ` itself (`returns null for hours > 14`), so the command turns
@@ -251,9 +252,18 @@ name = "unit"
 suffixes = [".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".test.js", ".spec.js"]
 baseline = ["/usr/local/bin/node", "/workspace/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4", "--no-cache", "--reporter=dot", "--reporter=junit", "--outputFile.junit={junit}"]
 single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%' > '*}}'(?: | > )'; p=${{p#*' > '}};; *) q=$q$p; break;; esac; done; exec /usr/local/bin/node /workspace/node_modules/vitest/vitest.mjs run --maxWorkers=4 --no-cache \"$1\" -t \"$q\" --reporter=junit \"$3\"", "single", "{test_file}", "{test_name_pattern}", "--outputFile.junit={junit}"]
+# Excluded on both legs (ADR-071): its round-robin cases call a helper
+# that leaves up to three `vi.waitFor` (timeout 1,000 ms) unawaited, so
+# when an email takes longer the rejection lands after the case passed,
+# and vitest exits 1 with a clean report (`NoReport`). Seen in runner run
+# 48038292553 (x86_64, 1 of 41 full unit runs there) and in 2 of 2 runs
+# on the dev host; its 18 cases pass on their own. The exact path from
+# the root: `--exclude` takes a glob, and the glob must match the file.
+exclude_amd64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
+exclude_arm64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
 wall_ms = 2400000
 output_bytes = 8388608
-min_passed = 4104
+min_passed = 4086
 # `CI` as Cal.diy's own CI has it (GitHub Actions sets it, on the same
 # 4-CPU ubuntu-latest runner): `googlecalendar/.../CalendarService.test.ts`
 # asserts a wall-clock ratio (native `Date` more than 5 times as fast as
