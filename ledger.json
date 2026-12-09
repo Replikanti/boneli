@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "dcfe580b",
-   "pr": 263,
+   "pr": 264,
    "note": "PR 1/7 merged (#263); PR 2 in progress",
-   "updated_at": "2026-12-09T11:04:11+00:00",
+   "updated_at": "2026-12-09T11:46:27+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2859,14 +2859,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T17:19:38+00:00",
-   "issue": 243,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "c7a9e1ca",
-   "note": null
-  },
-  {
    "at": "2026-12-08T17:20:41+00:00",
    "issue": 32,
    "from": "plan-review",
@@ -3257,6 +3249,14 @@
    "to": "implementing",
    "by": "01df9cee",
    "note": null
+  },
+  {
+   "at": "2026-12-09T11:46:27+00:00",
+   "issue": 14,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "dcfe580b",
+   "note": null
   }
  ],
  "open": [
@@ -3282,7 +3282,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-09T11:22:45+00:00",
+ "updated_at": "2026-12-09T11:46:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
