@@ -91,14 +91,21 @@ pub const NODE_CATCHING_OPERATORS: [&str; 2] =
 /// `ReferenceError` as what the call threw.
 pub const NODE_CAUGHT_ERRORS: [&str; 2] = ["    actual: TypeError", "    actual: ReferenceError"];
 
-/// What a JavaScript engine's message says of a missing symbol: a call of
-/// a name that is no function, a name with no binding, a `new` of a name
-/// that is no constructor (V8, measured under vitest 4.1.12 and Node 22
-/// and 24; ADR-065 D6).
-pub const MISSING_SYMBOL: [&str; 3] = [
+/// What the runtime's message says of a missing symbol: V8's words for a
+/// call of a name that is no function, a name with no binding and a `new`
+/// of a name that is no constructor (measured under vitest 4.1.12 and Node
+/// 22 and 24), then V8's words for a member read on a missing export used
+/// as an object, the loader's for a module that is not there (vitest's
+/// dynamic `import()` and `require`, Node's ESM loader) and vitest's for a
+/// missing export of a mocked module (measured under vitest 4.1.12 on Node
+/// 22.22.2, review run 3 of part 2; ADR-065 D6).
+pub const MISSING_SYMBOL: [&str; 6] = [
     "is not a function",
     "is not defined",
     "is not a constructor",
+    "Cannot read properties of undefined (reading ",
+    "Cannot find module ",
+    "[vitest] No \"",
 ];
 
 /// How the runner says a failure inside a case ended.

@@ -1985,16 +1985,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   any other error inside a case, a hook's error (vitest's `Hook timed
   out in` included), an unknown or a missing type is `Errored`. A
   failure whose message or text shows a missing symbol (`is not a
-  function`, `is not defined`, `is not a constructor`) is `Errored`
-  also when `toThrow`, `rejects`, `assert.throws` or `assert.rejects`
-  caught it, and so is Node's `assert.throws` or `assert.rejects` whose
-  `actual` is a `TypeError` or a `ReferenceError` (measured on vitest
-  4.1.8 and 4.1.12, Node 22.22.2, 22.23.4 and 24.23.0). For
-  that, the `Replica` port's `TestCase` carries `failures`: every
-  `<failure>` and `<error>` of the case with its `type`, `message` and
-  text, which `boneli-replica-toml`'s reader now keeps; new contract
-  clause `case-failures-are-carried`, failed by a mutant that drops
-  them. The babel-plugin-macros name rule also refuses names the
+  function`, `is not defined`, `is not a constructor`, a missing export
+  used as an object `Cannot read properties of undefined (reading `, a
+  missing module `Cannot find module ` from a dynamic `import()`, a
+  missing export of a mocked module `[vitest] No "`) is `Errored`
+  also when `toThrow`, `rejects`, `toMatchObject`, `assert.throws` or
+  `assert.rejects` caught it, and so is Node's `assert.throws` or
+  `assert.rejects` whose `actual` is a `TypeError` or a
+  `ReferenceError` (measured on vitest 4.1.8 and 4.1.12, Node 22.22.2,
+  22.23.4 and 24.23.0; the last three phrases on vitest 4.1.12 under
+  Node 22.22.2). For that, the `Replica` port's `TestCase` carries
+  `failures`: every `<failure>` and `<error>` of the case with its
+  `type`, `message` and text, which `boneli-replica-toml`'s reader now
+  keeps; new contract clause `case-failures-are-carried`, failed by a
+  mutant that drops them. A product crash whose message carries these
+  words cannot be reproduced yet and is refused by design (ADR-065 D6;
+  structural fix tracked in #266). ADR-065 D6 requires of part 3 that
+  the reproduction run and the third run, both on base plus the test,
+  agree on the status and on each case's failure classification, else
+  the result is `Unknown`, so a one-off fault of the environment never
+  counts as a fixed bug. The babel-plugin-macros name rule also refuses names the
   plugin's resolver reaches from a `./macro.js` or `./macro.cjs` import
   (`macro.js.js`, `macro.cjs.js`, `macro.js.ts`).
   `outcome::file_status_against` applies ADR-065 D1's comparison with

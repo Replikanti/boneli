@@ -564,7 +564,7 @@ the map reads it per failure (`outcome::failure_ended`):
 | Runner writes | Ended |
 |---|---|
 | an `<error>` | other |
-| `<failure>` whose message or text holds `is not a function`, `is not defined` or `is not a constructor` | other |
+| `<failure>` whose message or text holds `is not a function`, `is not defined`, `is not a constructor`, `Cannot read properties of undefined (reading `, `Cannot find module ` or `[vitest] No "` | other |
 | `<failure>` with `type="AssertionError"` | assertion |
 | `<failure>` with `type="Error"` and a message that starts `Test timed out in ` | per-test timeout |
 | `<failure>` with `type="Error"` and a message that starts `Hook timed out in ` | other |
@@ -575,7 +575,9 @@ the map reads it per failure (`outcome::failure_ended`):
 
 The first row that matches wins. The `Error` rows and the
 missing-symbol row are the operator's decision on review run 2 of part 2:
-failures are classified by type and message, not by type alone.
+failures are classified by type and message, not by type alone. The
+last three phrases of that row were added on review run 3 of part 2
+(operator decision, below).
 
 A failed case is an assertion only when it has at least one failure and
 every one of them is an assertion, and the file only when every failed
@@ -653,9 +655,56 @@ What follows from the table:
   vitest this is a heuristic over message text, and its boundary is
   stated here: a test that catches the error and rewraps it so that its
   words are gone passes, and a test whose own expected or received value
-  merely reads like one of the three is refused (it fails closed). The
-  rewrap is tampering, not normal operation; a matcher reports the
-  error it caught unchanged, as the table shows.
+  merely reads like one of these three or the three below is refused
+  (it fails closed). The rewrap is tampering, not normal operation; a
+  matcher reports the error it caught unchanged, as the table shows.
+- **Three more phrases, from review run 3 of part 2.** The three V8
+  words above are not all the ways a runtime names what the base lacks.
+  Measured on vitest 4.1.12 under Node 22.22.2 and Node's runner 22.22.2,
+  each with a real report, exit 1:
+  - `Cannot read properties of undefined (reading ` is V8's message when
+    a missing export or a member the fix adds is used as an object:
+    `expect(() => newSchema.parse({})).toThrow('Required')`,
+    `schemas.bookingV2.parse(...)` inside `toThrow`, `.rejects.
+    toMatchObject({ code })` and `toThrow(expect.objectContaining(...))`
+    around it. vitest writes an `AssertionError` that holds the words in
+    its text (under `Received:` or in the diff), its message cut short or
+    without them. Node's report of `assert.throws` around the same call
+    was row 9 already, by the exact rule (`actual: TypeError`).
+  - `Cannot find module ` is the loader's message for a module that is
+    not there: vitest's `await import('../src/slug.js')` of a module the
+    fix adds, inside the case, is a plain `Error` (`Cannot find module
+    '/src/slug.js' imported from ...`, `code: 'ERR_MODULE_NOT_FOUND'`);
+    Node's runner writes the same words for its ESM loader. A static
+    import fails at load (D1's row 6); a dynamic one does not, and
+    vitest's docs recommend it after `vi.mock` / `vi.doMock`. A CJS
+    `require` of a missing file inside a case gives the same words by
+    reasoning, not measured.
+  - `[vitest] No "` starts vitest's plain `Error` for a missing export of
+    a module the test mocks with `vi.mock(path, async (importOriginal) =>
+    ...)`, called with no matcher: `[vitest] No "helperB" export is
+    defined on the "../src/helper.js" mock. Did you forget to return it
+    from "vi.mock"?`. `is not defined` does not match `is defined`.
+
+  Each phrase is read in the message and the text, as the three before.
+- **Known limit: a product crash in these words cannot be reproduced.**
+  The rule cannot tell a missing symbol the fix adds from a real crash
+  of the product whose message carries the same words:
+  `data.items.map is not a function` when an API returns an object, a
+  `ReferenceError` from a typo in a rarely run branch, `Cannot read
+  properties of undefined (reading 'x')` on a missing field. Every honest
+  form of such a reproduction is row 9: the call itself (a `TypeError`
+  or `ReferenceError`), `.not.toThrow()`, `.resolves.toEqual(...)`,
+  `assert.doesNotThrow`, or an assertion on a handler that returns
+  `{ error: e.message }`. vitest's text carries only the assertion's
+  frame, not the frame of the caught error, so no rule over the report
+  tells the two apart, and a narrower phrase (an import binding only)
+  would let a missing method on an existing object through again. Such
+  a bug is refused by design until the structural fix (#266) tells the
+  two apart by where the error was thrown; refusing it fails closed, and
+  a reproduction that hid the words to pass would be the rewrap the
+  previous point calls tampering (operator decision on review run 3 of
+  part 2).
 - **Node's exact rule.** Node writes what an `assert.throws` or
   `assert.rejects` caught as the cause's `actual` property and the
   assertion as its `operator`, both at the cause's property indent of
@@ -689,6 +738,19 @@ What follows from the table:
   precondition that still fails with the fix applied; D1's comparison
   gives it that, since the file must pass on base plus the fix. The
   reproduction gate's soundness for this case rests on that.
+- **A fault of the environment on one run is no reproduction.** A plain
+  `Error` is row 10 under vitest, so a Node system error in the test
+  body (`connect ECONNREFUSED`, `ENOENT` from `fs`) on a run where
+  PostgreSQL or a service was not yet ready reads as a failed assertion;
+  on base plus the fix the fault may be gone, and D1's comparison would
+  see a fixed bug. **Requirement on part 3:** the reproduction run and
+  the third run, both on base plus the test, must agree on the status
+  and on each case's failure classification (`failure_ended`); if they
+  do not, the result is `Unknown` and the fix does not pass. A fault
+  that happens once lands on one of the two runs only and is refused;
+  one that happens every time also fails on base plus the fix, which
+  D1's comparison refuses, as for a hook above (operator decision on
+  review run 3 of part 2).
 - **An unmet `expect.assertions` and a snapshot mismatch are row 10**:
   vitest throws them as `Error`, which the operator's rule counts as an
   assertion. A snapshot the base run cannot find under `CI` fails on

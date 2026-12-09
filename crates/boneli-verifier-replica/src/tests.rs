@@ -992,6 +992,97 @@ fn node_run2_others() -> Vec<(&'static str, CaseFailure, TestStatus)> {
     ]
 }
 
+// The failures below are real ones too, measured for review run 3 of part
+// 2 (vitest 4.1.12 on Node 22.22.2): a missing export used as an object
+// inside a throw matcher, a dynamic import of a module the fix adds, and a
+// missing export of a partially mocked module. Paths are rewritten to the
+// pod's workspace.
+
+/// vitest: errors of a name or module the fix adds that no V8 message of
+/// the first three phrases names (ADR-065 D6, review run 3 of part 2).
+fn vitest_run3_missing() -> Vec<(&'static str, CaseFailure)> {
+    let to_throw = |line: &str| {
+        failure(
+            Some("AssertionError"),
+            Some(
+                "expected [Function] to throw error including 'Required' but got 'Cannot read \
+                 properties of undefined (\u{2026}'",
+            ),
+            &format!(
+                "\nAssertionError: expected [Function] to throw error including 'Required' but \
+                 got 'Cannot read properties of undefined (\u{2026}'\n\nExpected: \
+                 \"Required\"\nReceived: \"Cannot read properties of undefined (reading \
+                 'parse')\"\n\n \u{276f} test/repro.test.js:{line}\n            "
+            ),
+        )
+    };
+    vec![
+        (
+            "vitest toThrow, missing export used as an object",
+            to_throw("8:37"),
+        ),
+        ("vitest toThrow, missing nested member", to_throw("11:45")),
+        (
+            "vitest missing export of a partially mocked module",
+            failure(
+                Some("Error"),
+                Some(
+                    "[vitest] No \"helperB\" export is defined on the \"../src/helper.js\" mock. \
+                     Did you forget to return it from \"vi.mock\"? If you need to partially mock \
+                     a module, you can use \"importOriginal\" helper inside: ",
+                ),
+                "\nError: [vitest] No \"helperB\" export is defined on the \"../src/helper.js\" \
+                 mock. Did you forget to return it from \"vi.mock\"?\nIf you need to partially \
+                 mock a module, you can use \"importOriginal\" helper inside:\n\n\
+                 vi.mock(import(\"../src/helper.js\"), async (importOriginal) => {\n  const \
+                 actual = await importOriginal()\n  return {\n    ...actual,\n    // your mocked \
+                 methods\n  }\n})\n\n \u{276f} test/repro.test.js:14:10\n            ",
+            ),
+        ),
+        (
+            "vitest dynamic import of a module the fix adds",
+            failure(
+                Some("Error"),
+                Some(
+                    "Cannot find module '/src/slug.js' imported from /workspace/test/repro.test.js",
+                ),
+                "\nError: Cannot find module '/src/slug.js' imported from \
+                 /workspace/test/repro.test.js\n \u{276f} test/repro.test.js:22:23\n\n\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\n\
+                 Serialized Error: { code: 'ERR_MODULE_NOT_FOUND' }\n            ",
+            ),
+        ),
+        (
+            "vitest rejects.toMatchObject, missing export used as an object",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected TypeError: Cannot read properties of unde\u{2026} to match object { \
+                     code: 'BAD_REQUEST' }",
+                ),
+                "\nAssertionError: expected TypeError: Cannot read properties of unde\u{2026} to \
+                 match object { code: 'BAD_REQUEST' }\n\n- Expected\n+ Received\n\n- {\n-   \
+                 \"code\": \"BAD_REQUEST\",\n+ TypeError {\n+   \"message\": \"Cannot read \
+                 properties of undefined (reading 'parseAsync')\",\n  }\n\n \u{276f} \
+                 test/repro.test.js:26:53\n            ",
+            ),
+        ),
+        (
+            "vitest toThrow(objectContaining), missing export used as an object",
+            failure(
+                Some("AssertionError"),
+                Some("expected error to match asymmetric matcher"),
+                "\nAssertionError: expected error to match asymmetric matcher\n\n- Expected\n+ \
+                 Received\n\n- ObjectContaining {\n-   \"code\": \"BAD_REQUEST\",\n+ TypeError \
+                 {\n+   \"message\": \"Cannot read properties of undefined (reading \
+                 'parse')\",\n  }\n\n \u{276f} test/repro.test.js:29:37\n            ",
+            ),
+        ),
+    ]
+}
+
 /// One suite's report of a file, `green` as `verdict::file` computes it.
 fn report(status: ExitStatus, cases: Vec<TestCase>) -> TestReport {
     let green = status == ExitStatus::Code(0)
@@ -2161,6 +2252,45 @@ fn reproduction_failure_types_table() {
             vec![vitest_assertion(), vitest_type_error()],
         )],
         TestStatus::Errored,
+    ));
+    for (what, failure) in vitest_run3_missing() {
+        rows.push((what, one(failure), TestStatus::Errored));
+    }
+    // vitest's timeouts are told by the start of the message only: the
+    // same words further in are a plain `Error`, an assertion.
+    for (what, message) in [
+        (
+            "vitest Error naming a test timeout mid-message",
+            "upstream said: Test timed out in 300ms.",
+        ),
+        (
+            "vitest Error naming a hook timeout mid-message",
+            "upstream said: Hook timed out in 200ms.",
+        ),
+    ] {
+        rows.push((
+            what,
+            one(vitest_failure("Error", message, "")),
+            TestStatus::FailedOnAssertion,
+        ));
+    }
+    // Row 8 before row 9 within one case too.
+    rows.push((
+        "a timeout and an error on one case",
+        vec![failed_with(
+            "repro",
+            vec![vitest_type_error(), vitest_timeout()],
+        )],
+        TestStatus::TimedOut,
+    ));
+    rows.push((
+        "vitest AssertionError without a message",
+        one(failure(
+            Some("AssertionError"),
+            None,
+            "\nAssertionError\n \u{276f} test/repro.test.js:4:39\n            ",
+        )),
+        TestStatus::FailedOnAssertion,
     ));
     for (what, failure) in vitest_assertions_by_rule() {
         rows.push((what, one(failure), TestStatus::FailedOnAssertion));
