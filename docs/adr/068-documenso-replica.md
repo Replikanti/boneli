@@ -120,6 +120,8 @@ excluded on both legs (ADR-058, D5) with `--exclude` globs relative to
 that run and 4 `it.skip`. The evidence ADR-058 D5 asks for is printed run
 by run: `replica::documenso` runs the suite again without its exclusions
 after the baseline, and each excluded file on its own (D5 below).
+ADR-070 lifts this exclusion: the binary is an operator artifact the
+runner fetches, and both files run in the baseline.
 
 The operator chose this at #204 STOP 1, decision 1. Why, against the
 alternatives:
@@ -163,7 +165,8 @@ to load into. Zero users is expected, not an error. The operator chose
 this at #204 STOP 1, decision 2; #243 restores the seed and must
 measure its time per `open`, because every pod runs it (planning saw it
 create 600 of its 1,000 documents in about 14 minutes on a loaded host
-and end without finishing).
+and end without finishing). ADR-070 D7 restores the seed, with the binary
+in place, and records its time per `open`.
 
 ### D4. The numbers
 

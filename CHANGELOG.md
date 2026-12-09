@@ -1936,7 +1936,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `agent-config-declares-no-artifact`, failed by a mutant: 116 clauses
   and 144 mutant cases over all ports. `MemoryReplica`'s scripts gain
   `artifacts`. `replica::artifact_placement` places a 200,000-byte
-  artifact in a real `node:22` Prepare pod of 4 processes.
+  artifact in a real `node:22` Prepare pod of 5 processes.
+- Replica artifacts, part 3 of 3 (#243, ADR-070 accepted): Documenso.
+  `replicas/documenso.toml` declares the `@documenso/skia-canvas` release
+  asset of each platform as an operator artifact, pinned by the length
+  and SHA-256 the package itself pins, with
+  `release-assets.githubusercontent.com` as its one redirect host; a
+  prepare step gunzips it to `lib/skia.node`, which is sealed with
+  `node_modules`. The two test files ADR-068 excluded run again (586 of
+  590 cases pass on both legs, `min_passed` 586), and the data steps run
+  Documenso's own seed after the migrations, with a guard that turns its
+  swallowed `[SEEDING]: Seed failed for` line into exit 1 (8.8 to
+  15.2 s per `open` on the runners). `replica::documenso` checks the
+  sealed `skia.node` by its decompressed hash, the seeded counts of a
+  fresh copy, the guard on the real image and a skia-canvas case as a
+  single test, and prints the fetch, the placement and the data-step
+  time of every `open`. ADR-068's two known limits point to ADR-070.
+  A configuration with artifacts needs `limits.prepare.processes` of at
+  least 5, one more than the minimum for one container: an append holds
+  the anchor, the exec's first stage until the runner reaps it, and
+  `sh`, `printf`'s subshell and `base64` at once. Measured in a real
+  pod (ADR-070, D5): `pids.peak` 5, and at 4 processes 9 of 1,800
+  appends failed with `Cannot fork` under load, as 2 of 5
+  `oci-acceptance` runs of `replica::artifact_placement` did; at 5, none
+  of 1,800.
 
 ### Changed
 

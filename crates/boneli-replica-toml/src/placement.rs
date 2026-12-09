@@ -9,10 +9,10 @@
 //! The adapters share no code (ADR-001), so the encoder and its known
 //! answers are copied from `boneli-data-postgres`'s transport.
 //!
-//! An append runs at most 4 tasks at once: the container's anchor, `sh`,
-//! the `printf` subshell and `base64`, which is the loader's minimum for a
-//! one-container pod (containers + 3, ADR-050), so artifacts need no larger
-//! `processes` limit.
+//! An append holds up to [`PEAK_TASKS`] tasks of the Prepare pod at once,
+//! one more than the loader's minimum for a one-container pod
+//! (containers + 3, ADR-050), so a configuration with artifacts needs
+//! that many `processes` (ADR-070, D5).
 
 /// The raw bytes of one chunk. Linux caps one exec argument at 32 pages,
 /// 131,072 bytes with its NUL (`MAX_ARG_STRLEN`), and 4 KiB pages give the
@@ -36,6 +36,15 @@ pub(crate) const PLACE_START: &str =
 
 /// Appends one chunk. `$1`: the destination; `$2`: the chunk in base64.
 pub(crate) const PLACE_APPEND: &str = "printf '%s' \"$2\" | /usr/bin/base64 -d >> \"$1\"";
+
+/// The tasks of the Prepare pod while an append runs, at most: the anchor
+/// of its one container; the exec's first stage, which the runner reaps
+/// only after the second stage was let go (ADR-042 D3), so it is still
+/// charged to the pod while the line starts (ADR-050); and the line's own
+/// three, `sh`, the subshell that runs `printf` and `base64`, since a
+/// shell forks both sides of a pipeline. ADR-070, D5 has the measured
+/// peak.
+pub(crate) const PEAK_TASKS: u32 = 5;
 
 /// The standard base64 alphabet (RFC 4648, §4).
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

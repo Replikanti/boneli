@@ -11,7 +11,11 @@
 //! records, the sealed layer's nodes and bytes as the seal's walk counts
 //! them (ADR-057, D1), the per-suite case counts and exclusions, the
 //! report layout of vitest's `junit` reporter (ADR-058, D6), the
-//! delegated cgroup's `memory.peak` and `df` before and after.
+//! delegated cgroup's `memory.peak` and `df` before and after. For
+//! operator artifacts (ADR-070) it prints each connection of the fetch
+//! with its bytes and time and a summary of the placement's execs, and
+//! for the data steps their time per `open`, the template's size and the
+//! sizing rule's free and needed bytes.
 //!
 //! Whole files run as `Selection::File` (ADR-065, D1): the file of each
 //! of the replica's own single tests and of a name with two spaces in a
@@ -24,10 +28,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     CaseOutcome, Command, ExecResult, ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits,
@@ -37,11 +42,14 @@ use boneli_app::{
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
+use boneli_http::{IdleCheck, Transport};
+use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::OciImageStore;
+use boneli_replica_toml::artifact::ArtifactTimeouts;
 use boneli_replica_toml::config::{Argv, Suite};
 use boneli_replica_toml::template::Values;
 use boneli_replica_toml::verdict::{self, SuiteOutput, file_test};
-use boneli_replica_toml::{Arch, Config, LoadPolicy, ReplicaPods, junit, load};
+use boneli_replica_toml::{Arch, ArtifactFetch, Config, LoadPolicy, ReplicaPods, junit, load};
 use boneli_sandbox_linux::tree::{
     FIEMAP_ABOVE_BYTES, MAX_SEAL_NODES, ONE_EXTENT_BYTES, SEAL_METADATA_BUDGET, most_extents,
 };
@@ -51,7 +59,7 @@ use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, psql, pull_images, run, shim_copy, single, timed,
 };
-use crate::{Scratch, parent, platform, workspace_plus};
+use crate::{Scratch, dial, parent, platform, workspace_plus};
 
 /// The scratch files of the File shapes (ADR-065, D1), by name within
 /// [`Checks::scratch_dir`]: a failed assertion after a passing case, a
@@ -105,6 +113,14 @@ pub(super) type FreshCopy = (&'static str, &'static str, fn(&str) -> bool);
 /// baseline is meant.
 pub(super) type Pick = (&'static str, fn(&TestCase) -> bool);
 
+/// A file the sealed layers must hold exactly once: its path from the
+/// layer root, and its lower-case hex SHA-256 on amd64 and on arm64.
+pub(super) type SealedFile = (&'static str, [&'static str; 2]);
+
+/// A check of the replica's own in an open pod: the adapter, the pod and
+/// the loaded configuration.
+pub(super) type InPod = fn(&Pods, &ReplicaPodId, &Config);
+
 /// What one replica's acceptance checks beyond the shared sequence.
 pub(super) struct Checks {
     /// `psql` in the database container's image.
@@ -125,8 +141,11 @@ pub(super) struct Checks {
     pub not_green: &'static [(&'static str, &'static str, &'static str)],
     /// Files the baseline must not report (they are excluded).
     pub unreported: &'static [&'static str],
-    /// A file name no sealed layer may hold.
-    pub not_sealed: Option<&'static str>,
+    /// A file the sealed layers must hold exactly once: its path from the
+    /// layer root, and its SHA-256 on amd64 and on arm64.
+    pub sealed_file: Option<SealedFile>,
+    /// More checks in the first open pod, after the data copies.
+    pub in_pod: Option<InPod>,
     /// Whether the baseline must hold a passed case whose name has two
     /// spaces in a row, whose file then runs whole (ADR-065, D1).
     pub two_spaces: bool,
@@ -207,6 +226,9 @@ const KEEP: &str = "BONELI_REPLICA_KEEP_OUTPUT";
 #[derive(Clone)]
 struct Seen {
     what: String,
+    /// Whether it is a data step: a command with the seed database's URL
+    /// in its environment.
+    data_step: bool,
     millis: u64,
     status: String,
     stdout: usize,
@@ -424,7 +446,7 @@ fn literal_environment(suite: &Suite) -> Vec<(String, String)> {
 }
 
 /// The adapter's sandbox, printing and keeping every exec it makes.
-struct Recorder {
+pub(super) struct Recorder {
     pod: Arc<LinuxSandbox>,
     suites: Vec<Named>,
     seen: Mutex<Vec<Seen>>,
@@ -433,6 +455,11 @@ struct Recorder {
     /// The disk charge of every layer sealed, as the seal counted it
     /// (ADR-064).
     charges: Mutex<Vec<u64>>,
+    /// The artifacts' destinations (ADR-070, D1), whose read-back is a
+    /// `cat` that is not a report.
+    artifacts: Vec<String>,
+    /// `/` and the seed database's name: a data step's URL ends in it.
+    seed_suffix: String,
 }
 
 impl Recorder {
@@ -456,6 +483,20 @@ impl Recorder {
                 .iter()
                 .all(|pair| command.environment.contains(pair))
         };
+        // The placement's lines (ADR-070, D4): the script, the name
+        // `boneli-artifact` as `$0`, the destination and, to append, a
+        // chunk.
+        if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-artifact") {
+            let kind = if words.len() == 5 { "start" } else { "append" };
+            return format!("artifact {kind}");
+        }
+        if words.first().is_some_and(|w| w.ends_with("/cat"))
+            && words
+                .last()
+                .is_some_and(|w| self.artifacts.iter().any(|a| a == w))
+        {
+            return String::from("artifact read-back");
+        }
         for named in &self.suites {
             for (kind, head) in [("baseline", &named.baseline), ("single", &named.single)] {
                 if words.len() >= head.len()
@@ -527,9 +568,14 @@ impl Sandbox for Recorder {
         let result = self.pod.exec(id, command, limits);
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let what = self.what(command);
+        let data_step = command
+            .environment
+            .iter()
+            .any(|(_, v)| v.ends_with(&self.seed_suffix));
         let seen = match &result {
             Ok(out) => Seen {
                 what,
+                data_step,
                 millis,
                 status: format!("{:?}", out.status),
                 stdout: out.stdout.len(),
@@ -538,6 +584,7 @@ impl Sandbox for Recorder {
             },
             Err(e) => Seen {
                 what,
+                data_step,
                 millis,
                 status: format!("error: {e}"),
                 stdout: 0,
@@ -545,18 +592,22 @@ impl Sandbox for Recorder {
                 pod_peak: pod_peak(),
             },
         };
-        println!(
-            "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod memory.peak \
-             {} B (limits {} ms, {} B)",
-            seen.what,
-            millis as f64 / 1_000.0,
-            seen.status,
-            seen.stdout,
-            seen.stderr,
-            seen.pod_peak,
-            limits.wall_ms,
-            limits.output_bytes
-        );
+        // A placement's appends are summed after the prepare, not printed
+        // one by one: 127 of them for a 12 MB artifact.
+        if seen.what != "artifact append" || seen.status != "Code(0)" {
+            println!(
+                "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod \
+                 memory.peak {} B (limits {} ms, {} B)",
+                seen.what,
+                millis as f64 / 1_000.0,
+                seen.status,
+                seen.stdout,
+                seen.stderr,
+                seen.pod_peak,
+                limits.wall_ms,
+                limits.output_bytes
+            );
+        }
         if let Ok(out) = &result
             && out.status != ExitStatus::Code(0)
             && !seen.what.starts_with("pg_isready")
@@ -637,7 +688,146 @@ impl Sandbox for Recorder {
     }
 }
 
-type Pods = ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
+/// One connection of an artifact fetch (ADR-070, D3): its host, when it
+/// was dialed, the bytes read from it and when the last of them arrived.
+#[derive(Clone)]
+struct Hop {
+    host: String,
+    dialed: Instant,
+    bytes: u64,
+    last: Option<Instant>,
+}
+
+/// The runner's real dial (`TlsDial`), with every connection's bytes and
+/// time kept: what the fetch of each artifact cost.
+struct CountingDial {
+    inner: Box<dyn Dial>,
+    hops: Arc<Mutex<Vec<Hop>>>,
+}
+
+impl Dial for CountingDial {
+    fn dial(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        let dialed = Instant::now();
+        let stream = self.inner.dial(host, port, deadline)?;
+        let mut hops = self.hops.lock().unwrap_or_else(PoisonError::into_inner);
+        hops.push(Hop {
+            host: host.to_owned(),
+            dialed,
+            bytes: 0,
+            last: None,
+        });
+        Ok(Box::new(Counted {
+            inner: stream,
+            hops: Arc::clone(&self.hops),
+            at: hops.len() - 1,
+        }))
+    }
+}
+
+/// A connection of [`CountingDial`].
+struct Counted {
+    inner: Box<dyn Stream>,
+    hops: Arc<Mutex<Vec<Hop>>>,
+    at: usize,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let mut hops = self.hops.lock().unwrap_or_else(PoisonError::into_inner);
+            hops[self.at].bytes += n as u64;
+            hops[self.at].last = Some(Instant::now());
+        }
+        Ok(n)
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Transport for Counted {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+}
+
+impl IdleCheck for Counted {
+    fn is_idle(&mut self) -> io::Result<Option<bool>> {
+        self.inner.is_idle()
+    }
+}
+
+/// The fetch, from its connections: each with its bytes and the time
+/// from its dial to its last byte, and the whole from the first dial to
+/// the last byte.
+fn fetch_summary(hops: &[Hop]) -> String {
+    let mut out: Vec<String> = hops
+        .iter()
+        .map(|h| {
+            let ms = h
+                .last
+                .map_or(0.0, |l| l.duration_since(h.dialed).as_secs_f64() * 1_000.0);
+            format!("{} {} B in {ms:.0} ms", h.host, h.bytes)
+        })
+        .collect();
+    if let (Some(first), Some(last)) = (hops.first(), hops.iter().filter_map(|h| h.last).max()) {
+        out.push(format!(
+            "{:.0} ms in all",
+            last.duration_since(first.dialed).as_secs_f64() * 1_000.0
+        ));
+    }
+    out.join(", ")
+}
+
+/// The placement's execs among `seen` (ADR-070, D4): the start, the
+/// appends and the read-back, each kind's count, sum and slowest.
+fn placement_summary(seen: &[Seen]) -> String {
+    ["artifact start", "artifact append", "artifact read-back"]
+        .iter()
+        .map(|kind| {
+            let of: Vec<u64> = seen
+                .iter()
+                .filter(|s| s.what == *kind)
+                .map(|s| s.millis)
+                .collect();
+            format!(
+                "{kind} {} exec(s), {:.2} s in all, slowest {:.3} s",
+                of.len(),
+                of.iter().sum::<u64>() as f64 / 1_000.0,
+                of.iter().max().copied().unwrap_or(0) as f64 / 1_000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The data steps among `seen`, the execs of one `open`: each by name
+/// and time, and their sum in milliseconds.
+fn data_steps(seen: &[Seen]) -> (String, u64) {
+    let steps: Vec<&Seen> = seen.iter().filter(|s| s.data_step).collect();
+    let sum = steps.iter().map(|s| s.millis).sum();
+    let each = steps
+        .iter()
+        .map(|s| format!("{} {:.1} s", s.what, s.millis as f64 / 1_000.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (each, sum)
+}
+
+pub(super) type Pods =
+    ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
 
 /// The sealed layers as [`sealed`] counts them.
 struct Sealed {
@@ -651,8 +841,9 @@ struct Sealed {
     /// install's tree took of the prepare pod's workspace tmpfs, which
     /// keeps a file in whole pages.
     pages: u64,
-    /// The files and symlinks named `forbidden`, wherever they lie.
-    found: Vec<PathBuf>,
+    /// The files and symlinks named `wanted`, wherever they lie: from
+    /// the layer root, and on the host.
+    found: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The regular files of the sealed layers under `layers` by the bytes of
@@ -715,8 +906,8 @@ fn extent_classes(layers: &Path) {
 
 /// The nodes and bytes of the sealed layers under `layers`, counted as
 /// the seal's walk counts them (ADR-057, D1; ADR-042, D5), and the
-/// files named `forbidden`.
-fn sealed(layers: &Path, forbidden: Option<&str>) -> Sealed {
+/// files named `wanted`.
+fn sealed(layers: &Path, wanted: Option<&str>) -> Sealed {
     let (mut nodes, mut bytes, mut files, mut pages) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut found = Vec::new();
     for layer in fs::read_dir(layers).expect("the layer directory") {
@@ -741,8 +932,8 @@ fn sealed(layers: &Path, forbidden: Option<&str>) -> Sealed {
                     meta.size()
                 };
                 files += 1;
-                if forbidden.is_some_and(|name| entry.file_name() == name) {
-                    found.push(rel.to_path_buf());
+                if wanted.is_some_and(|name| entry.file_name() == name) {
+                    found.push((rel.to_path_buf(), path.clone()));
                 }
                 nodes += 1;
                 bytes += 17 + rel.as_os_str().len() as u64 + data;
@@ -1027,14 +1218,21 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             .map(|c| (c.image.as_str(), c.digest.as_str())),
     );
     let linux = linux_sandbox(&scratch, &store, shim);
+    let data = loaded.data.as_ref().expect("a [data] table");
     let recorder = Arc::new(Recorder {
         pod: Arc::clone(&linux),
         suites: Named::of(&loaded),
         seen: Mutex::new(Vec::new()),
         report: Mutex::new(Vec::new()),
         charges: Mutex::new(Vec::new()),
+        artifacts: loaded
+            .prepare
+            .artifacts
+            .iter()
+            .map(|a| a.destination.clone())
+            .collect(),
+        seed_suffix: format!("/{}", data.seed_database),
     });
-    let data = loaded.data.as_ref().expect("a [data] table");
     let db = loaded
         .containers
         .iter()
@@ -1046,8 +1244,19 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         platform: platform().to_owned(),
         origin: ImageOrigin::Operator,
     };
-    let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&recorder), &linux, &store, db)).expect("the parts");
+    // The runner's own dial for the artifacts (ADR-070, D3), counted.
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let mut parts = parts(Arc::clone(&recorder), &linux, &store, db);
+    parts.artifacts = Some(ArtifactFetch {
+        dial: Box::new(CountingDial {
+            inner: dial(),
+            hops: Arc::clone(&hops),
+        }),
+        timeouts: ArtifactTimeouts::default(),
+    });
+    let pods: Pods = ReplicaPods::new(parts).expect("the parts");
+    // The data-step time of every `open`, in milliseconds.
+    let mut opens: Vec<u64> = Vec::new();
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -1080,6 +1289,41 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         panic!("prepare: {e}")
     });
     held.prepared.push(prepared.clone());
+    // The artifacts of this platform: fetched on the runner, then placed
+    // before the first step (ADR-070, D3 and D4).
+    let hops = hops.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for a in &loaded.prepare.artifacts {
+        println!(
+            "replica acceptance: artifact {} on {}: {:?}",
+            a.name,
+            platform(),
+            a.source_on(arch).map(|s| (s.url.to_string(), s.bytes))
+        );
+    }
+    println!(
+        "replica acceptance: artifact fetch: {} connection(s): {}",
+        hops.len(),
+        fetch_summary(&hops)
+    );
+    println!(
+        "replica acceptance: artifact placement: {}",
+        placement_summary(&recorder.seen())
+    );
+    let placed = loaded
+        .prepare
+        .artifacts
+        .iter()
+        .filter(|a| a.source_on(arch).is_some())
+        .count();
+    assert_eq!(
+        recorder
+            .seen()
+            .iter()
+            .filter(|s| s.what == "artifact read-back")
+            .count(),
+        placed,
+        "one read-back per artifact of this platform"
+    );
     // The runner paths (ADR-065, D2) through the port: the declared ones
     // and those the suite commands name.
     let runner_paths: Vec<String> = pods
@@ -1125,7 +1369,15 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         hosts.keys().all(|h| allow.contains(h)),
         "{hosts:?} against {allow:?}"
     );
-    let layer = sealed(&scratch.path("sandbox/layers"), checks.not_sealed);
+    // The pod never reached GitHub: the artifacts came from the runner.
+    assert!(
+        hosts.keys().all(|h| !h.contains("github")),
+        "a GitHub host in the egress records: {hosts:?}"
+    );
+    let wanted = checks
+        .sealed_file
+        .map(|(path, _)| path.rsplit('/').next().unwrap_or(path));
+    let layer = sealed(&scratch.path("sandbox/layers"), wanted);
     let budget = loaded.prepare_limits.workspace_bytes + SEAL_METADATA_BUDGET;
     println!(
         "replica acceptance: sealed {} nodes ({} files and symlinks) of at most \
@@ -1145,22 +1397,76 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     );
     assert!(!charges.is_empty() && charges.iter().all(|c| *c <= DEFAULT_LAYER_DISK_BUDGET));
     extent_classes(&scratch.path("sandbox/layers"));
-    if let Some(name) = checks.not_sealed {
+    if let Some((path, sha256)) = checks.sealed_file {
+        let at: Vec<&Path> = layer.found.iter().map(|(rel, _)| rel.as_path()).collect();
+        println!("replica acceptance: sealed files named like {path}: {at:?}");
+        assert_eq!(at, [Path::new(path)], "exactly one, at {path}");
+        let bytes = fs::read(&layer.found[0].1).expect("read the sealed file");
+        let got = super::hex(&Sha256::digest(&bytes));
         println!(
-            "replica acceptance: sealed files named {name}: {:?}",
-            layer.found
+            "replica acceptance: sealed {path}: {} B, SHA-256 {got}",
+            bytes.len()
         );
-        assert!(layer.found.is_empty(), "{name} sealed at {:?}", layer.found);
+        assert_eq!(got, sha256[usize::from(arch == Arch::Arm64)], "{path}");
     }
 
     // An offline Verify pod: PostgreSQL, the setup, the data steps, the
     // template.
+    let mark = recorder.seen().len();
     let pod = timed(
         "open (PostgreSQL, health, setup, data steps, snapshot, sizing)",
         || pods.open(&prepared, Phase::Verify, &workspace, vec![]),
     )
     .unwrap_or_else(|e| panic!("open: {e}"));
     held.open.push(pod.clone());
+    let (each, millis) = data_steps(&recorder.seen()[mark..]);
+    println!(
+        "replica acceptance: data steps of this open: {each}; {:.1} s in all",
+        millis as f64 / 1_000.0
+    );
+    opens.push(millis);
+    // The template against ADR-048's sizing rule, as the adapter read it
+    // at the end of `open`: before any copy, the only database besides
+    // the server's own.
+    let maintenance = data
+        .url
+        .render(&Values {
+            database: Some(data.maintenance_database.clone()),
+            ..Values::default()
+        })
+        .expect("the maintenance database's URL");
+    let sizes = psql(
+        &pods,
+        &pod,
+        checks.psql,
+        &maintenance,
+        "SELECT datname || ' ' || pg_database_size(datname) || ' ' || \
+         pg_size_bytes(current_setting('max_wal_size')) || ' ' || \
+         current_setting('data_directory') FROM pg_database \
+         WHERE datname NOT IN ('postgres', 'template0', 'template1')",
+    );
+    let fields: Vec<&str> = sizes.split(' ').collect();
+    assert_eq!(fields.len(), 4, "one template: {sizes:?}");
+    let (size, wal) = (
+        fields[1].parse::<u64>().expect("a size"),
+        fields[2].parse::<u64>().expect("max_wal_size"),
+    );
+    let stat = exec(
+        &pods,
+        &pod,
+        data.container.as_str(),
+        "/bin/sh",
+        &["-c", "exec stat -f -c '%a %S' -- \"$1\"", "sh", fields[3]],
+    );
+    let (blocks, block) = stat.split_once(' ').expect("stat -f");
+    let free = blocks.parse::<u64>().expect("blocks") * block.parse::<u64>().expect("bsize");
+    let need = data.max_live_copies * size + wal;
+    println!(
+        "replica acceptance: template {} {size} B; sizing rule (ADR-048): {free} B free in {}, \
+         need {} x {size} + max_wal_size {wal} = {need} B",
+        fields[0], fields[3], data.max_live_copies
+    );
+    assert!(free >= need);
     println!(
         "replica acceptance: in the pod: node {}, vitest {}, prisma {}",
         exec(&pods, &pod, "app", "/usr/local/bin/node", &["--version"]),
@@ -1406,6 +1712,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         let third = pods.run_data(&pod, &run("r3"));
         assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
     });
+    if let Some(check) = checks.in_pod {
+        check(&pods, &pod, &loaded);
+    }
 
     // Single tests from the baseline: the most deeply nested case, the
     // first case of the suites `checks` names, the longest name and the
@@ -1646,11 +1955,18 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             .map(|(p, text)| (p.as_str(), text.as_bytes().to_vec()))
             .collect(),
     );
+    let mark = recorder.seen().len();
     let spod = timed("open (the scratch files' pod)", || {
         pods.open(&prepared, Phase::Verify, &scratch_workspace, vec![])
     })
     .unwrap_or_else(|e| panic!("open the scratch pod: {e}"));
     held.open.push(spod.clone());
+    let (each, millis) = data_steps(&recorder.seen()[mark..]);
+    println!(
+        "replica acceptance: data steps of this open: {each}; {:.1} s in all",
+        millis as f64 / 1_000.0
+    );
+    opens.push(millis);
     for (path, _) in &scratch_files {
         let path = path.as_str();
         let got = timed(&format!("file {path}"), || {
@@ -1767,6 +2083,13 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
     }
     df("after", &[&scratch.path(""), Path::new("/tmp")]);
+    println!(
+        "replica acceptance: data steps per open: {:?} s",
+        opens
+            .iter()
+            .map(|m| *m as f64 / 1_000.0)
+            .collect::<Vec<_>>()
+    );
     println!(
         "replica acceptance: total {:.1} s",
         total.elapsed().as_secs_f64()

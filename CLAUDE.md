@@ -553,10 +553,11 @@ PostgreSQL, a database copy per run and Node's `junit` reporter; it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::artifact_placement` places an operator artifact
 of 200,000 bytes, served by an in-test fake origin, into a real `node:22`
-Prepare pod of 4 processes with the image's own `sh`, `mkdir` and
-`base64`, checks it with `sha256sum` in a step and reads the sealed copy
-in a `Verify` pod (ADR-070, D4); it prints the time of every placement
-exec. Its `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
+Prepare pod of 5 processes, the loader's minimum with artifacts
+(ADR-070, D5), with the image's own `sh`, `mkdir` and `base64`, checks
+it with `sha256sum` in a step and reads the sealed copy in a `Verify`
+pod (ADR-070, D4); it prints the time of every placement exec. Its
+`replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
 the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and
@@ -568,11 +569,13 @@ measured on the hosted runners) and 10 GB of disk and takes about 10
 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
-(`tests/replica/driver.rs`): `npm ci` through the egress, a template
-from the migrations, the vitest suite of `packages/lib` with the two
-files that load the skia-canvas binary excluded and their evidence
-printed, single tests and the data copies; `oci-acceptance` runs it too
-(about 3 to 4 minutes). The
+(`tests/replica/driver.rs`): the skia-canvas binary fetched on the
+runner as an operator artifact and placed into the Prepare pod (ADR-070),
+`npm ci` through the egress, a template from the migrations and
+Documenso's own seed (its guard checked on the real image), the whole
+vitest suite of `packages/lib` with no exclusion, single tests and the
+data copies; it prints the fetch, the placement and the data-step time
+of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`

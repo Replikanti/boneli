@@ -35,7 +35,8 @@ pub(super) fn cal_diy() {
             singles: &[("title with ` > `", arrow)],
             not_green: &[],
             unreported: &[RESCHEDULE],
-            not_sealed: None,
+            sealed_file: None,
+            in_pod: None,
             // A describe title that ends in a space at the pinned commit.
             two_spaces: true,
             // The present files of the derivation in `cal-diy.toml`

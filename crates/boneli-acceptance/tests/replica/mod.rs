@@ -23,10 +23,10 @@
 //! `artifact_placement` prepares a configuration with one operator
 //! artifact of 200,000 bytes (3 chunks) that an in-test fake origin
 //! serves (ADR-070, D4) in the smallest Prepare pod the format allows
-//! (`processes = 4`), with the real image's `sh`, `mkdir` and `base64`;
-//! its steps check the placed file with `sha256sum` and copy it into a
-//! sealed directory, which a `Verify` pod then reads. It prints the time
-//! of every placement exec.
+//! with artifacts (`processes = 5`, D5), with the real image's `sh`,
+//! `mkdir` and `base64`; its steps check the placed file with `sha256sum`
+//! and copy it into a sealed directory, which a `Verify` pod then reads.
+//! It prints the time of every placement exec.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -981,8 +981,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A configuration of `node:22` alone, offline, in the smallest Prepare
-/// pod the format allows (`processes = 4`: the anchor and three tasks of
-/// an exec), with one artifact pinned to `sha256`.
+/// pod the format allows with artifacts (`processes = 5`: the anchor, the
+/// exec's first stage until it is reaped and the append's `sh`, `printf`
+/// subshell and `base64`; ADR-070, D5), with one artifact pinned to
+/// `sha256`.
 fn artifact_config(sha256: &str) -> String {
     format!(
         r#"format = 1
@@ -995,7 +997,7 @@ digest = "{NODE}"
 
 [limits.prepare]
 memory_bytes = 536870912
-processes = 4
+processes = 5
 cpu_millis = 1000
 workspace_bytes = 67108864
 workspace_inodes = 1000

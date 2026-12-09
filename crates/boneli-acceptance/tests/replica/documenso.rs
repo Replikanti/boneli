@@ -1,18 +1,36 @@
-//! Documenso as a replica (#204; ADR-068, ADR-058): the configuration
-//! shipped in `replicas/documenso.toml` through the shared sequence of
-//! `driver.rs`. The `@documenso/skia-canvas` binary stays out of the
-//! replica (ADR-068, D2): the two test files that load it are excluded on
-//! both legs, the sealed layer must not hold it, and the template is the
-//! schema from the migrations, with no seed (D3). The file of the name
-//! with `"` runs whole, and each selection below that must not be green
-//! is no pass as a file either (ADR-065, D1).
+//! Documenso as a replica (#204, ADR-068; #243, ADR-070): the
+//! configuration shipped in `replicas/documenso.toml` through the shared
+//! sequence of `driver.rs`. The `@documenso/skia-canvas` binary comes as
+//! an operator artifact the runner fetches (ADR-070): the sealed layer
+//! must hold exactly one `skia.node`, the gunzipped asset of this
+//! platform, the two test files that load it run in the baseline with no
+//! exclusion, and a case of one of them runs as a single test. The
+//! template is the schema from the migrations and Documenso's own seed
+//! (ADR-070, D7), whose guard is checked on the real image. The files of
+//! the name with `"` and of the skia-canvas case run whole, and each
+//! selection below that must not be green is no pass as a file either
+//! (ADR-065, D1).
 
-use boneli_app::TestCase;
+use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase};
+use boneli_replica_toml::Config;
 
-use super::driver::{Checks, end_to_end};
+use super::driver::{Checks, Pods, end_to_end};
 
-/// The excluded file whose case runs as a single test below.
+/// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
+/// back with the artifact).
 const OVERLAY: &str = "packages/lib/server-only/pdf/insert-page-overlay.test.ts";
+
+/// The skia-canvas binary as the gunzip step leaves it, from the layer
+/// root, with the SHA-256 of the decompressed asset on amd64
+/// (`linux-x64-glibc.gz`, 30,463,600 B) and on arm64
+/// (`linux-arm64-glibc.gz`, 30,472,680 B), measured while planning #243.
+const SKIA_NODE: (&str, [&str; 2]) = (
+    "node_modules/@documenso/skia-canvas/lib/skia.node",
+    [
+        "901e90e9bbd880b169a9ddc44cd70f77cb7bf5335a8b3a965ad98f0cc0bff0e1",
+        "6ba45872acfef7ba4069d546f26c1b7ad248d8b2ebba052bbc009bf4d795accd",
+    ],
+);
 
 /// A name that holds `"`, which the report writes as `&quot;` (85 of the
 /// 580 report names when #204 was planned).
@@ -20,11 +38,135 @@ fn quoted(case: &TestCase) -> bool {
     case.name == "sanitizeBrandingCss > blocked properties > strips the \"position\" property"
 }
 
-/// The migrations of the pinned commit, all applied and finished: from
+/// A case of a file that loads the skia-canvas binary: green alone only
+/// with the binary in place.
+fn overlay(case: &TestCase) -> bool {
+    case.file == OVERLAY
+        && case.name == "insertPageOverlays > aligns with the client on a standard page"
+}
+
+/// The finished migrations, the users, the documents and the teams of a
+/// fresh copy, in one line.
+const SEEDED: &str = "SELECT \
+     (SELECT count(*) FROM _prisma_migrations \
+      WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) || ' ' || \
+     (SELECT count(*) FROM \"User\") || ' ' || \
+     (SELECT count(*) FROM \"Envelope\" WHERE type = 'DOCUMENT') || ' ' || \
+     (SELECT count(*) FROM \"Team\")";
+
+/// The migrations of the pinned commit, all applied and finished (from
 /// `20230404095503_initial_migration` to
-/// `20261117040008_add_field_group_id_external_id`, 171 at `17e302a1`.
-fn all_migrations(answer: &str) -> bool {
-    answer == "171"
+/// `20261117040008_add_field_group_id_external_id`, 171 at `17e302a1`),
+/// and the rows the seed made, as measured on both legs (ADR-070, D7):
+/// 5 users, 1,019 documents (the 1,000 of `medium-account-seed.ts` and 19
+/// of `initial-seed.ts`) and 5 teams. A partial seed, or one that added
+/// no row, has other counts.
+fn seeded(answer: &str) -> bool {
+    answer == "171 5 1019 5"
+}
+
+/// One command in the `app` container, its status and its output.
+fn status(pods: &Pods, pod: &ReplicaPodId, program: &str, args: &[&str]) -> (ExitStatus, String) {
+    let id = pods.sandbox(pod).expect("the pod's sandbox");
+    let out = pods
+        .sandbox_port()
+        .exec(
+            &id,
+            &Command {
+                container: crate::name("app"),
+                program: program.to_owned(),
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                environment: vec![],
+            },
+            &Limits {
+                wall_ms: 120_000,
+                output_bytes: 1 << 20,
+            },
+        )
+        .unwrap_or_else(|e| panic!("exec {program}: {e}"));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status, text)
+}
+
+/// Writes `seed` as `packages/prisma/seed-database.ts` under a root of
+/// its own in `/tmp` and runs the guard `$1` from that root, as the data
+/// step runs it from the workspace.
+const STAND_IN: &str = "/bin/rm -rf /tmp/boneli-guard && \
+     /bin/mkdir -p /tmp/boneli-guard/packages/prisma && \
+     printf '%s' \"$2\" > /tmp/boneli-guard/packages/prisma/seed-database.ts && \
+     cd /tmp/boneli-guard && exec /bin/sh -c \"$1\" seed";
+
+/// The seed step's guard (ADR-070, D7) on the real image and its own
+/// `tsx`: the shipped script, run with a stand-in for `seed-database.ts`.
+/// The line it looks for is the one the pinned `seed-database.ts` logs
+/// for a failed file; a stand-in that logs it and exits 0 fails the step,
+/// one that does not passes, and the program's own failure keeps its
+/// exit status.
+fn seed_guard(pods: &Pods, pod: &ReplicaPodId, config: &Config) {
+    let data = config.data.as_ref().expect("a [data] table");
+    let step = data
+        .steps
+        .iter()
+        .find(|s| {
+            s.run
+                .args
+                .iter()
+                .any(|a| a.literal().is_some_and(|l| l.contains("seed-database.ts")))
+        })
+        .expect("the seed step");
+    let args: Vec<String> = step.run.args.iter().filter_map(|a| a.literal()).collect();
+    assert_eq!(step.run.program, "/bin/sh");
+    assert_eq!(args.len(), step.run.args.len(), "a literal command");
+    assert_eq!(args[0], "-c");
+    let guard = args[1].as_str();
+    let (source, text) = status(
+        pods,
+        pod,
+        "/bin/grep",
+        &[
+            "-cF",
+            "[SEEDING]: Seed failed for ",
+            "/workspace/packages/prisma/seed-database.ts",
+        ],
+    );
+    assert_eq!(
+        source,
+        ExitStatus::Code(0),
+        "the pinned seed's line: {text}"
+    );
+    for (why, seed, expected) in [
+        (
+            "a seed file failed and the seed exited 0",
+            "console.log('[SEEDING]: initial-seed.ts');\n\
+             console.log('[SEEDING]: Seed failed for initial-seed.ts');\n\
+             console.log('Database seeded');\nprocess.exit(0);\n",
+            1,
+        ),
+        (
+            "every seed file passed",
+            "console.log('[SEEDING]: initial-seed.ts');\n\
+             console.log('Database seeded');\nprocess.exit(0);\n",
+            0,
+        ),
+        (
+            "the seed exited 3",
+            "console.error('failed');\nprocess.exit(3);\n",
+            3,
+        ),
+    ] {
+        let (got, text) = status(
+            pods,
+            pod,
+            "/bin/sh",
+            &["-c", STAND_IN, "guard", guard, seed],
+        );
+        println!("replica acceptance: seed guard, {why}: {got:?}");
+        assert_eq!(got, ExitStatus::Code(expected), "{why}: {text}");
+    }
 }
 
 pub(super) fn documenso() {
@@ -32,23 +174,14 @@ pub(super) fn documenso() {
         "documenso.toml",
         &Checks {
             psql: "/usr/lib/postgresql/15/bin/psql",
-            fresh_copy: (
-                "SELECT count(*) FROM _prisma_migrations \
-                 WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL",
-                "finished migrations",
-                all_migrations,
-            ),
+            fresh_copy: (SEEDED, "migrations, users, documents, teams", seeded),
             nested_in: "lib",
             first_of: &[],
-            singles: &[("name with `\"`", quoted)],
+            singles: &[
+                ("name with `\"`", quoted),
+                ("a case that loads skia-canvas", overlay),
+            ],
             not_green: &[
-                // An excluded file runs whole when one of its cases is
-                // selected (ADR-058, D5), and fails on the missing binary.
-                (
-                    "a case of an excluded file",
-                    OVERLAY,
-                    "insertPageOverlays > aligns with the client on a standard page",
-                ),
                 // A file outside `--dir packages/lib`: vitest finds no file.
                 (
                     "a file outside packages/lib",
@@ -56,11 +189,9 @@ pub(super) fn documenso() {
                     "absent > case",
                 ),
             ],
-            unreported: &[
-                OVERLAY,
-                "packages/lib/server-only/pdf/generate-partial-signed-pdf.test.ts",
-            ],
-            not_sealed: Some("skia.node"),
+            unreported: &[],
+            sealed_file: Some(SKIA_NODE),
+            in_pod: Some(seed_guard),
             // Printed, not required: whether a name holds two spaces.
             two_spaces: false,
             // The present files of the derivation in `documenso.toml`

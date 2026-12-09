@@ -22,6 +22,7 @@ use boneli_toml::{Table, Value};
 
 use crate::artifact::{self, ArtifactUrl};
 use crate::junit::WORKSPACE_PREFIX;
+use crate::placement;
 use crate::template::{Placeholder, Template, escape_for_detail};
 
 /// The longest configuration, inclusive: 256 KiB.
@@ -950,7 +951,7 @@ fn prepare(
     containers: &[Container],
     origin: ImageOrigin,
     policy: &LoadPolicy,
-    tmp_bytes: u64,
+    limits: &PodLimits,
 ) -> Res<Prepare> {
     let k = Keys::new(
         as_table("prepare", value)?,
@@ -991,9 +992,22 @@ fn prepare(
     let egress_port =
         u16::try_from(port).map_err(|_| refuse(&k.path("egress_port"), "too large"))?;
     let artifacts = match artifact_value {
-        Some(v) => artifacts(&k.path("artifact"), v, tmp_bytes)?,
+        Some(v) => artifacts(&k.path("artifact"), v, limits.tmp_bytes)?,
         None => Vec::new(),
     };
+    // An append holds one task more than the loader's minimum for the
+    // Prepare pod's one container (ADR-070, D5).
+    if !artifacts.is_empty() && limits.processes < placement::PEAK_TASKS {
+        return Err(refuse(
+            "limits.prepare.processes",
+            format!(
+                "{} is below {}: placing an artifact holds the anchor, the exec's first stage \
+                 until it is reaped, and sh, printf's subshell and base64 at once (ADR-070, D5)",
+                limits.processes,
+                placement::PEAK_TASKS
+            ),
+        ));
+    }
     let steps = steps(
         &k.path("step"),
         k.required("step")?,
@@ -1660,7 +1674,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         &containers,
         config.origin,
         policy,
-        prepare_limits.tmp_bytes,
+        &prepare_limits,
     )?;
     let setup = match k.optional("setup") {
         None => Vec::new(),
