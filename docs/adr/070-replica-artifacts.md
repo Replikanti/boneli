@@ -1,6 +1,6 @@
 # ADR-070: Replica artifacts: runner-fetched files pinned by SHA-256
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 #243. A replica configuration may declare prebuilt files that the runner
@@ -389,5 +389,5 @@ the loader's minimum for one container) failed 2 of 5 runs with
 48192149699) and once on arm64 at chunk 1 (run 48201489252). The count
 had left out the exec's first stage; the row now says 5, measured, and
 the loader refuses a configuration with artifacts below
-`limits.prepare.processes = 5` (D5). The ADR stays proposed until
-`oci-acceptance` is green on both legs with the new minimum.
+`limits.prepare.processes = 5` (D5). *Met:* `oci-acceptance` run
+48211981134 is green on both legs with the new minimum.

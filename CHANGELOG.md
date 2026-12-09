@@ -1937,7 +1937,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and 144 mutant cases over all ports. `MemoryReplica`'s scripts gain
   `artifacts`. `replica::artifact_placement` places a 200,000-byte
   artifact in a real `node:22` Prepare pod of 5 processes.
-- Replica artifacts, part 3 of 3 (#243, ADR-070): Documenso.
+- Replica artifacts, part 3 of 3 (#243, ADR-070 accepted): Documenso.
   `replicas/documenso.toml` declares the `@documenso/skia-canvas` release
   asset of each platform as an operator artifact, pinned by the length
   and SHA-256 the package itself pins, with
