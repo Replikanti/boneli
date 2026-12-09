@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "f73e548a",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "waits on #250 (PR #253): same exclusion list and ADR-071",
-   "updated_at": "2026-12-09T00:21:44+00:00",
+   "note": "",
+   "updated_at": "2026-12-09T00:21:59+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:14:34+00:00",
-   "issue": 250,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e15a24db",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T16:14:34+00:00",
    "issue": 251,
@@ -3257,6 +3249,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-09T00:21:59+00:00",
+   "issue": 259,
+   "from": "ready",
+   "to": "claimed",
+   "by": "f73e548a",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3285,7 +3285,7 @@
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:21:44+00:00",
+ "updated_at": "2026-12-09T00:21:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
