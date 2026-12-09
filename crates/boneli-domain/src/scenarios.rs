@@ -13,12 +13,24 @@
 //! transcripts `evidence/transcript-<job>`; the transcript scenarios run
 //! the other three cases and the rule for a `JobFailed` that names one
 //! where no model runs (ADR-069, D2).
+//!
+//! [`builds`] is the corpus of the environment build (ADR-072, D6), folded
+//! by [`fold_build`] the same way: every outcome, every refusal that goes
+//! back to the agent and every rejected (state, event) pair.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::budget::{Budget, Usage};
+use crate::build::{
+    Build, BuildBudget, BuildId, BuildSource, BuildStage, EgressSummary, ExemptionRecord,
+    SuitePlan, TrialResult, TrialStep,
+};
+use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
+use crate::build_judge::{
+    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+};
 use crate::command::RunCommand;
 use crate::error::DomainError;
 use crate::event::{EventKind, RunEvent, TriageVerdict};
@@ -982,6 +994,400 @@ pub fn all() -> Vec<Scenario> {
             with(head(4), vec![proposed(citations(), usage(7_001, 100))]),
         ),
     ]
+}
+
+// ------------------------------------------------------------- Builds
+
+/// One named event sequence of an environment build (ADR-072, D6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildScenario {
+    /// Unique, `[a-z0-9-]+`.
+    pub name: &'static str,
+    /// The build's limits.
+    pub limits: BuildBudget,
+    /// The events, in order.
+    pub events: Vec<BuildEvent>,
+}
+
+/// The result of folding one build scenario.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildTrace {
+    /// One entry per event.
+    pub entries: Vec<BuildTraceEntry>,
+    /// The build after the last event.
+    pub build: Build,
+}
+
+/// What one event did to a build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildTraceEntry {
+    /// What the build waited for before the event.
+    pub expected: Option<BuildEventKind>,
+    /// The event's kind.
+    pub got: BuildEventKind,
+    /// The commands, or the error; on an error the build stays as it was.
+    pub result: Result<Vec<BuildCommand>, DomainError>,
+    /// The stage after the event.
+    pub stage: BuildStage,
+}
+
+/// Folds a build scenario as [`fold`] folds a run: a new build, then every
+/// event through [`Build::handle`]; only the build's constructors can fail
+/// the fold.
+pub fn fold_build(scenario: &BuildScenario) -> Result<BuildTrace, DomainError> {
+    let id = BuildId::new(String::from(scenario.name))?;
+    let mut build = Build::new(id, scenario.limits)?;
+    let mut entries = Vec::with_capacity(scenario.events.len());
+    for event in &scenario.events {
+        let expected = build.expects();
+        let got = event.kind();
+        let result = match build.clone().handle(event.clone()) {
+            Ok((next, commands)) => {
+                build = next;
+                Ok(commands)
+            }
+            Err(error) => Err(error),
+        };
+        entries.push(BuildTraceEntry {
+            expected,
+            got,
+            result,
+            stage: build.stage(),
+        });
+    }
+    Ok(BuildTrace { entries, build })
+}
+
+/// The limits of every build scenario that does not test them.
+pub(crate) const BUILD_LIMITS: BuildBudget = BuildBudget {
+    attempts: 3,
+    budget: BUDGET,
+};
+
+fn build_config(n: u32) -> EvidenceRef {
+    EvidenceRef::from_corpus(match n {
+        1 => "evidence/config-1",
+        2 => "evidence/config-2",
+        _ => "evidence/config-3",
+    })
+}
+
+fn b_requested(source: BuildSource) -> BuildEvent {
+    BuildEvent::Requested {
+        commit: base(),
+        source,
+    }
+}
+
+fn b_operator() -> BuildSource {
+    BuildSource::Operator {
+        config: EvidenceRef::from_corpus("evidence/operator-config"),
+    }
+}
+
+fn b_plans() -> Vec<SuitePlan> {
+    vec![SuitePlan {
+        suite: String::from("unit"),
+        runner: String::from("vitest"),
+        plant_dir: String::from("src"),
+    }]
+}
+
+fn b_proposed(n: u32) -> BuildEvent {
+    BuildEvent::ProposalWritten {
+        proposal: Proposal::Config {
+            config: build_config(n),
+            suites: b_plans(),
+        },
+        usage: JOB,
+    }
+}
+
+fn b_asked(text: &str) -> BuildEvent {
+    BuildEvent::ProposalWritten {
+        proposal: Proposal::Question {
+            text: String::from(text),
+        },
+        usage: JOB,
+    }
+}
+
+fn b_green(passed: u64) -> TrialResult {
+    TrialResult::Green {
+        passed: vec![(String::from("unit"), passed)],
+    }
+}
+
+fn b_refused(step: TrialStep) -> TrialResult {
+    TrialResult::Refused {
+        step,
+        detail: String::from(FAILURE),
+    }
+}
+
+fn b_exemption() -> ExemptionRecord {
+    ExemptionRecord {
+        container: String::from("app"),
+        image: String::from("library/node"),
+        digest: String::from(
+            "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb",
+        ),
+        registry: String::from("docker.io"),
+        scope: String::from("library/"),
+    }
+}
+
+fn b_tried(exemptions: Vec<ExemptionRecord>, result: TrialResult) -> BuildEvent {
+    BuildEvent::TrialFinished {
+        exemptions,
+        egress: Some(EgressSummary {
+            log: EvidenceRef::from_corpus("evidence/egress-log"),
+            connections: vec![
+                (String::from("registry.npmjs.org:443"), 7),
+                (String::from("registry.yarnpkg.com:443"), 0),
+            ],
+            refused: vec![String::from("github.com:443")],
+        }),
+        result,
+        usage: JOB,
+    }
+}
+
+fn b_confirmed(run: u32, result: TrialResult) -> BuildEvent {
+    BuildEvent::ConfirmationFinished {
+        run,
+        result,
+        usage: JOB,
+    }
+}
+
+/// The seven planted runs of the suite `unit`; `fail` is how the P1
+/// baseline reports the planted fail case.
+fn b_plants(fail: PlantedOutcome, usage: Usage) -> BuildEvent {
+    use PlantCase::{Fail, Pass, Unhandled};
+    use PlantPod::{PassFail, Unhandled as P2};
+    use PlantSelection::{File, Single, Suite};
+    use PlantedOutcome::{Failed, Passed};
+    let ran = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
+        green,
+        suites: vec![String::from("unit")],
+        cases,
+    };
+    let obs = |pod, selection, run| PlantObservation {
+        suite: String::from("unit"),
+        pod,
+        selection,
+        run,
+    };
+    BuildEvent::PlantsFinished {
+        observations: vec![
+            obs(
+                PassFail,
+                Suite,
+                ran(false, vec![(Pass, Passed), (Fail, fail)]),
+            ),
+            obs(PassFail, Single(Pass), ran(true, vec![(Pass, Passed)])),
+            obs(PassFail, Single(Fail), ran(false, vec![(Fail, Failed)])),
+            obs(
+                PassFail,
+                File,
+                ran(false, vec![(Pass, Passed), (Fail, Failed)]),
+            ),
+            obs(P2, Suite, PlantRun::NoReport),
+            obs(
+                P2,
+                Single(Unhandled),
+                ran(false, vec![(Unhandled, PlantedOutcome::Errored)]),
+            ),
+            obs(P2, File, ran(false, vec![(Unhandled, Passed)])),
+        ],
+        usage,
+    }
+}
+
+fn b_adopted() -> BuildEvent {
+    BuildEvent::Adopted {
+        config: EvidenceRef::from_corpus("evidence/adopted-config"),
+        usage: JOB,
+    }
+}
+
+fn b_failed(detail: &str) -> BuildEvent {
+    BuildEvent::JobFailed {
+        detail: String::from(detail),
+        usage: JOB,
+    }
+}
+
+/// Through the trial and both confirmations of attempt 1.
+fn b_confirmed_path() -> Vec<BuildEvent> {
+    vec![
+        b_requested(BuildSource::Agent),
+        b_proposed(1),
+        b_tried(vec![b_exemption()], b_green(62)),
+        b_confirmed(2, b_green(62)),
+        b_confirmed(3, b_green(61)),
+    ]
+}
+
+fn b_scenario(name: &'static str, events: Vec<BuildEvent>) -> BuildScenario {
+    BuildScenario {
+        name,
+        limits: BUILD_LIMITS,
+        events,
+    }
+}
+
+/// One event of every build kind.
+fn b_sample(kind: BuildEventKind) -> BuildEvent {
+    match kind {
+        BuildEventKind::Requested => b_requested(BuildSource::Agent),
+        BuildEventKind::ProposalWritten => b_proposed(1),
+        BuildEventKind::TrialFinished => b_tried(vec![], b_green(1)),
+        BuildEventKind::ConfirmationFinished => b_confirmed(2, b_green(1)),
+        BuildEventKind::PlantsFinished => b_plants(PlantedOutcome::Failed, JOB),
+        BuildEventKind::Adopted => b_adopted(),
+        BuildEventKind::JobFailed => b_failed(FAILURE),
+    }
+}
+
+/// `prefix`, then one event of every kind the state after it rejects.
+fn b_rejections(prefix: Vec<BuildEvent>, waits_for: Option<BuildEventKind>) -> Vec<BuildEvent> {
+    let accepted = |kind: BuildEventKind| match waits_for {
+        None => false,
+        Some(BuildEventKind::Requested) => kind == BuildEventKind::Requested,
+        Some(expected) => kind == expected || kind == BuildEventKind::JobFailed,
+    };
+    let mut events = prefix;
+    events.extend(
+        BuildEventKind::ALL
+            .into_iter()
+            .filter(|&k| !accepted(k))
+            .map(b_sample),
+    );
+    events
+}
+
+/// Every build scenario, in a fixed order: each outcome, each refusal
+/// that goes back to the agent, every rejected (state, event) pair and
+/// every build `DomainError` an event can cause.
+pub fn builds() -> Vec<BuildScenario> {
+    let mut adopted_path = b_confirmed_path();
+    adopted_path.extend([b_plants(PlantedOutcome::Failed, JOB), b_adopted()]);
+    // One scenario per waiting state: the path up to it, then every kind
+    // it rejects.
+    let rejecting = [
+        ("build-rejects-at-intake", BuildEventKind::Requested),
+        ("build-rejects-at-propose", BuildEventKind::ProposalWritten),
+        ("build-rejects-at-try", BuildEventKind::TrialFinished),
+        (
+            "build-rejects-at-confirm",
+            BuildEventKind::ConfirmationFinished,
+        ),
+        ("build-rejects-at-plant", BuildEventKind::PlantsFinished),
+        ("build-rejects-at-adopt", BuildEventKind::Adopted),
+    ];
+    let prefix_len = [0, 1, 2, 3, 5, 6];
+    let rejections: Vec<BuildScenario> = rejecting
+        .into_iter()
+        .zip(prefix_len)
+        .map(|((name, waits), n)| {
+            let mut prefix = adopted_path.clone();
+            prefix.truncate(n);
+            b_scenario(name, b_rejections(prefix, Some(waits)))
+        })
+        .collect();
+    let mut flaky = b_confirmed_path();
+    flaky[4] = b_confirmed(3, b_refused(TrialStep::Baseline));
+    flaky.push(b_asked("Which image has Python 3.12?"));
+    let mut over = b_confirmed_path();
+    over.push(b_plants(
+        PlantedOutcome::Failed,
+        usage(0, BUDGET.duration_ms),
+    ));
+    let mut unsound_plants = b_confirmed_path();
+    unsound_plants.push(b_plants(PlantedOutcome::Passed, JOB));
+    let mut wrong_run = b_confirmed_path();
+    wrong_run.truncate(3);
+    wrong_run.extend([
+        b_confirmed(3, b_green(62)),
+        b_confirmed(2, b_refused(TrialStep::Integrity)),
+    ]);
+    let mut done_rejects = adopted_path.clone();
+    done_rejects.extend(BuildEventKind::ALL.into_iter().map(b_sample));
+    vec![
+        b_scenario("build-agent-ready", adopted_path),
+        b_scenario(
+            "build-operator-ready",
+            vec![
+                b_requested(b_operator()),
+                b_tried(vec![], b_green(5)),
+                b_confirmed(2, b_green(5)),
+                b_confirmed(3, b_green(5)),
+            ],
+        ),
+        b_scenario(
+            "build-operator-refused",
+            vec![
+                b_requested(b_operator()),
+                b_proposed(1),
+                b_tried(vec![b_exemption()], b_green(5)),
+                b_tried(vec![], b_refused(TrialStep::Check)),
+            ],
+        ),
+        b_scenario(
+            "build-question-first",
+            vec![
+                b_requested(BuildSource::Agent),
+                b_asked("\u{200B}"),
+                b_asked("\u{3164}"),
+                b_asked("Which image has Python 3.12?"),
+            ],
+        ),
+        b_scenario(
+            "build-exhausted",
+            vec![
+                b_requested(BuildSource::Agent),
+                b_proposed(1),
+                b_tried(vec![], b_refused(TrialStep::Prepare)),
+                b_proposed(2),
+                b_tried(vec![], b_refused(TrialStep::Integrity)),
+                b_proposed(3),
+                b_tried(vec![], TrialResult::Green { passed: vec![] }),
+            ],
+        ),
+        b_scenario("build-flaky-then-question", flaky),
+        b_scenario("build-unsound-plants", unsound_plants),
+        b_scenario("build-wrong-run", wrong_run),
+        b_scenario(
+            "build-blank-fields",
+            vec![
+                b_requested(BuildSource::Agent),
+                b_proposed(1),
+                b_tried(
+                    vec![],
+                    TrialResult::Refused {
+                        step: TrialStep::Open,
+                        detail: String::from(" "),
+                    },
+                ),
+                b_failed("\u{FEFF}"),
+                b_failed(FAILURE),
+            ],
+        ),
+        BuildScenario {
+            name: "build-over-budget",
+            limits: BuildBudget {
+                attempts: 1,
+                budget: BUDGET,
+            },
+            events: over,
+        },
+        b_scenario("build-rejects-when-done", done_rejects),
+    ]
+    .into_iter()
+    .chain(rejections)
+    .collect()
 }
 
 /// The default path with every agent result `NotProduced`: an adapter that
@@ -2454,6 +2860,122 @@ mod tests {
                 })
                 .collect();
             assert_eq!(trace.run.transcripts(), want.as_slice(), "{name}");
+        }
+    }
+
+    /// Where a build ended, as a label.
+    fn end_of(stage: &BuildStage) -> &'static str {
+        use crate::build::BuildOutcome;
+        match stage {
+            BuildStage::Done(BuildOutcome::Ready { .. }) => "ready",
+            BuildStage::Done(BuildOutcome::Question { .. }) => "question",
+            BuildStage::Done(BuildOutcome::Exhausted { .. }) => "exhausted",
+            BuildStage::Done(BuildOutcome::Failed { .. }) => "failed",
+            BuildStage::Done(BuildOutcome::OverBudget(_)) => "over-budget",
+            BuildStage::Propose => "propose",
+            BuildStage::Try => "try",
+            BuildStage::Confirm => "confirm",
+            BuildStage::Plant => "plant",
+            BuildStage::Adopt => "adopt",
+            BuildStage::Intake => "other",
+        }
+    }
+
+    /// Every build scenario ends where it should, the corpus names are
+    /// unique, and every build error an event can cause occurs in it.
+    #[test]
+    fn every_build_scenario_matches_its_expectation() {
+        let want: BTreeMap<&str, &str> = [
+            ("build-agent-ready", "ready"),
+            ("build-operator-ready", "ready"),
+            ("build-operator-refused", "exhausted"),
+            ("build-question-first", "question"),
+            ("build-exhausted", "exhausted"),
+            ("build-flaky-then-question", "question"),
+            ("build-unsound-plants", "propose"),
+            ("build-wrong-run", "propose"),
+            ("build-blank-fields", "failed"),
+            ("build-over-budget", "over-budget"),
+            ("build-rejects-when-done", "ready"),
+            ("build-rejects-at-intake", "other"),
+            ("build-rejects-at-propose", "propose"),
+            ("build-rejects-at-try", "try"),
+            ("build-rejects-at-confirm", "confirm"),
+            ("build-rejects-at-plant", "plant"),
+            ("build-rejects-at-adopt", "adopt"),
+        ]
+        .into_iter()
+        .collect();
+        let corpus = builds();
+        let names: BTreeSet<&str> = corpus.iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), corpus.len(), "duplicate build scenario names");
+        assert_eq!(
+            names,
+            want.keys().copied().collect(),
+            "unlisted build scenario"
+        );
+        let mut errors = BTreeSet::new();
+        for scenario in &corpus {
+            let trace = fold_build(scenario).expect("valid limits");
+            for entry in &trace.entries {
+                match &entry.result {
+                    Err(DomainError::UnexpectedBuildEvent { .. }) => errors.insert("unexpected"),
+                    Err(DomainError::BlankBuildField(_)) => errors.insert("blank"),
+                    Err(DomainError::OperatorExemption) => errors.insert("exemption"),
+                    Err(DomainError::WrongConfirmationRun { .. }) => errors.insert("run"),
+                    Err(other) => panic!("{}: {other:?}", scenario.name),
+                    Ok(_) => false,
+                };
+            }
+            assert_eq!(
+                end_of(&trace.build.stage()),
+                want[scenario.name],
+                "{}",
+                scenario.name
+            );
+        }
+        assert_eq!(
+            errors,
+            ["unexpected", "blank", "exemption", "run"]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    /// Every rejected (state, event) pair of a build is in the corpus.
+    #[test]
+    fn build_rejections_cover_every_pair() {
+        let corpus = builds();
+        let mut pairs = BTreeSet::new();
+        for scenario in &corpus {
+            for entry in fold_build(scenario).expect("valid limits").entries {
+                if let Err(DomainError::UnexpectedBuildEvent { expected, got }) = entry.result {
+                    pairs.insert((expected, got));
+                }
+            }
+        }
+        let waits = [
+            None,
+            Some(BuildEventKind::Requested),
+            Some(BuildEventKind::ProposalWritten),
+            Some(BuildEventKind::TrialFinished),
+            Some(BuildEventKind::ConfirmationFinished),
+            Some(BuildEventKind::PlantsFinished),
+            Some(BuildEventKind::Adopted),
+        ];
+        for waiting in waits {
+            for got in BuildEventKind::ALL {
+                let accepted = match waiting {
+                    None => false,
+                    Some(BuildEventKind::Requested) => got == BuildEventKind::Requested,
+                    Some(kind) => got == kind || got == BuildEventKind::JobFailed,
+                };
+                assert_eq!(
+                    pairs.contains(&(waiting, got)),
+                    !accepted,
+                    "{waiting:?} / {got:?}"
+                );
+            }
         }
     }
 }

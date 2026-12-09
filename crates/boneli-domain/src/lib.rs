@@ -16,6 +16,11 @@
 //! returns the next run and its [`RunCommand`]s. [`scenarios`] is the event
 //! corpus the unit tests and the two-process replay gate fold.
 //!
+//! [`Build`] is the environment build (ADR-072, D6): [`Build::handle`]
+//! takes a [`BuildEvent`] and returns [`BuildCommand`]s, and
+//! [`build_judge`] holds the judge's rules for a configuration an agent
+//! wrote (D7).
+//!
 //! [`patch_policy`] judges a fix diff before it is verified: size,
 //! forbidden paths, binaries, symlinks and disabled tests (ADR-013). The
 //! run asks for it with `CheckPatch` after `FixWritten` and gates on the
@@ -37,6 +42,9 @@
 extern crate alloc;
 
 pub mod budget;
+pub mod build;
+pub mod build_event;
+pub mod build_judge;
 pub mod command;
 pub mod error;
 pub mod event;
@@ -51,6 +59,16 @@ pub mod scenarios;
 pub mod values;
 
 pub use budget::{Budget, BudgetDimension, Overrun, Usage};
+pub use build::{
+    AttemptFeedback, AttemptRefusal, Build, BuildBudget, BuildId, BuildOutcome, BuildSource,
+    BuildStage, EgressSummary, ExemptionRecord, GREEN_RUNS, MAX_BUILD_ATTEMPTS, SuitePlan,
+    TrialResult, TrialStep,
+};
+pub use build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
+pub use build_judge::{
+    JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+    Unsound, adopted_minimum, judge,
+};
 pub use command::RunCommand;
 pub use error::DomainError;
 pub use event::{EventKind, RunEvent, TriageVerdict};

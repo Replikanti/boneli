@@ -29,10 +29,10 @@ pub mod isolation;
 pub mod mutants;
 
 use boneli_domain::patch_corpus::PatchCase;
-use boneli_domain::scenarios::{Scenario, all, fold};
+use boneli_domain::scenarios::{BuildScenario, Scenario, all, builds, fold, fold_build};
 use boneli_domain::{
-    Budget, CommitSha, DomainError, EvidenceRef, Run, RunCommand, RunEvent, RunId, patch_corpus,
-    patch_policy,
+    Budget, Build, BuildBudget, BuildId, CommitSha, DomainError, EvidenceRef, Run, RunCommand,
+    RunEvent, RunId, patch_corpus, patch_policy,
 };
 
 /// The first line of the binary's output.
@@ -108,9 +108,29 @@ pub fn render_scenarios(scenarios: &[Scenario]) -> Result<String, DomainError> {
     Ok(out)
 }
 
+/// For each build scenario (ADR-072, D6), in the given order:
+/// `build-scenario <name>`, the trace's pretty `Debug`, then
+/// `display <k>: <error>` for every entry `k` whose result is an error, as
+/// [`render_scenarios`] renders runs.
+pub fn render_build_scenarios(scenarios: &[BuildScenario]) -> Result<String, DomainError> {
+    let mut out = String::new();
+    for scenario in scenarios {
+        let trace = fold_build(scenario)?;
+        // Writing to a String cannot fail.
+        let _ = write!(out, "build-scenario {}\n{trace:#?}\n", scenario.name);
+        for (k, entry) in trace.entries.iter().enumerate() {
+            if let Err(error) = &entry.result {
+                let _ = writeln!(out, "display {k}: {error}");
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The `DomainError` variants that only constructors return:
-/// `Run::new` with a zero limit, `CommitSha::parse` of a malformed name and
-/// `EvidenceRef::parse` of a blank reference.
+/// `Run::new` and `Build::new` with a zero limit, `Build::new` with
+/// attempts out of range, `BuildId::new` of a blank id, `CommitSha::parse`
+/// of a malformed name and `EvidenceRef::parse` of a blank reference.
 fn constructor_errors() -> Vec<DomainError> {
     let id = || RunId::new(String::from("replay-check"));
     let zero_cost = Budget {
@@ -126,6 +146,18 @@ fn constructor_errors() -> Vec<DomainError> {
         Run::new(id(), zero_duration).err(),
         CommitSha::parse("not a sha").err(),
         EvidenceRef::parse("\u{200B}").err(),
+        BuildId::new(String::from("\u{200B}")).err(),
+        BuildId::new(String::from("replay-check"))
+            .and_then(|id| {
+                Build::new(
+                    id,
+                    BuildBudget {
+                        attempts: 33,
+                        budget: zero_cost,
+                    },
+                )
+            })
+            .err(),
     ]
     .into_iter()
     .flatten()
@@ -143,6 +175,7 @@ pub const RENDERED_FMT_IMPLS: &[&str] = &["error.rs: impl fmt::Display for Domai
 pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "data.rs: impl fmt::Display for DataError {",
     "debug_ticket.rs: impl fmt::Display for DebugTicketError {",
+    "egress.rs: impl fmt::Display for EgressError {",
     "evidence.rs: impl fmt::Display for EvidenceError {",
     "git.rs: impl fmt::Display for GitError {",
     "image.rs: impl fmt::Display for ImageError {",
@@ -171,12 +204,14 @@ pub fn render_patch_cases(cases: &[PatchCase]) -> String {
 }
 
 /// The domain section ([`render_scenarios`] over the whole corpus, in
-/// [`all`] order, then [`render_patch_cases`] over
+/// [`all`] order, then [`render_build_scenarios`] over [`builds`], then
+/// [`render_patch_cases`] over
 /// [`patch_corpus::cases`]), then the app section ([`app::render_app`] over
 /// [`app::scenarios`]), then [`app::render_app_errors`], then the
 /// violation of every contract mutant ([`mutants::render_violations`]).
 pub fn render() -> Result<String, DomainError> {
     let mut out = render_scenarios(&all())?;
+    out.push_str(&render_build_scenarios(&builds())?);
     out.push_str(&render_patch_cases(&patch_corpus::cases()));
     out.push_str(&app::render_app(&app::scenarios()));
     out.push_str(&app::render_app_errors());

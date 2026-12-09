@@ -6977,6 +6977,645 @@ pub mod replica {
     }
 }
 
+/// The `EnvironmentAgent` suite (ADR-072, D8).
+pub mod environment_agent {
+    use super::*;
+    use crate::environment::{EnvironmentAgent, EnvironmentRequest};
+    use crate::replica::AgentPolicy;
+    use crate::sandbox::{Limits, PodLimits};
+
+    const PORT: &str = "EnvironmentAgent";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &["silent-failure-detail"];
+
+    /// The operations `silent-failure-detail` checks.
+    pub const OPERATIONS: &[&str] = &["propose_environment"];
+
+    /// The request the suite sends: attempt 1 at the suite's base, an
+    /// empty policy, the runner `node:test`.
+    pub fn sample(base: &CommitSha) -> EnvironmentRequest {
+        EnvironmentRequest {
+            commit: base.clone(),
+            attempt: 1,
+            policy: AgentPolicy {
+                platform: String::from("linux/amd64"),
+                egress: Vec::new(),
+                images: Vec::new(),
+                max_pod: PodLimits {
+                    memory_bytes: 0,
+                    processes: 0,
+                    cpu_millis: 0,
+                    workspace_bytes: 0,
+                    workspace_inodes: 0,
+                    tmp_bytes: 0,
+                    shm_bytes: 0,
+                },
+                max_command: Limits {
+                    wall_ms: 0,
+                    output_bytes: 0,
+                },
+            },
+            runners: vec![String::from("node:test")],
+            previous: Vec::new(),
+            last_config: None,
+        }
+    }
+
+    /// Checks every clause: `silent` gives an adapter set up to fail the
+    /// job with no error output and its status.
+    pub fn run<A: EnvironmentAgent>(
+        silent: impl Fn() -> SilentFailure<A>,
+    ) -> Result<(), Violation> {
+        let base = sample_base(PORT, "silent-failure-detail")?;
+        let fixture = silent();
+        let result = fixture.adapter.propose_environment(&sample(&base));
+        silent_detail(PORT, OPERATIONS[0], result, &fixture.status)
+    }
+}
+
+/// The `Egress` suite (ADR-072, D8).
+pub mod egress {
+    use super::*;
+    use crate::egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
+
+    const PORT: &str = "Egress";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &[
+        "close-reports-its-session",
+        "closed-session-is-unknown",
+        "open-of-no-host-is-refused",
+    ];
+
+    const A: &str = "a.example:443";
+    const B: &str = "b.example:443";
+    const C: &str = "c.example:443";
+    const X: &str = "x.example:443";
+
+    fn hosts(names: &[&str]) -> Vec<String> {
+        names.iter().map(|h| String::from(*h)).collect()
+    }
+
+    /// Checks every clause; each clause gets a fresh adapter from `make`.
+    /// `connect` makes one connection through the session's broker to the
+    /// host, as only the adapter's own test knows how (the in-memory
+    /// adapter records it; a real one connects through the proxy to a
+    /// local origin the test serves under that name).
+    pub fn run<E: Egress>(
+        make: impl Fn() -> E,
+        connect: impl Fn(&E, &EgressSession, &str),
+    ) -> Result<(), Violation> {
+        close_reports_its_session(&make(), &connect)?;
+        closed_session_is_unknown(&make())?;
+        open_of_no_host_is_refused(&make())
+    }
+
+    fn opened<E: Egress>(
+        egress: &E,
+        clause: &'static str,
+        names: &[&str],
+    ) -> Result<EgressSession, Violation> {
+        egress
+            .open(&hosts(names))
+            .map_err(|e| violation(PORT, clause, format!("open of {names:?} failed: {e:?}")))
+    }
+
+    fn closed<E: Egress>(
+        egress: &E,
+        clause: &'static str,
+        session: &EgressSession,
+    ) -> Result<EgressRecord, Violation> {
+        egress.close(session).map_err(|e| {
+            violation(
+                PORT,
+                clause,
+                format!("close of {:?} failed: {e:?}", session.id),
+            )
+        })
+    }
+
+    /// Two sessions at once, each with traffic to its own hosts and to a
+    /// host it does not allow: each record holds that session's counts and
+    /// refusals only, every allowed host listed in `open`'s order, also
+    /// one without a connection.
+    fn close_reports_its_session<E: Egress>(
+        egress: &E,
+        connect: &impl Fn(&E, &EgressSession, &str),
+    ) -> Result<(), Violation> {
+        let clause = "close-reports-its-session";
+        let first = opened(egress, clause, &[A, B])?;
+        let second = opened(egress, clause, &[C])?;
+        ensure(first.id != second.id, PORT, clause, || {
+            format!("two sessions share the handle {:?}", first.id)
+        })?;
+        connect(egress, &first, A);
+        connect(egress, &second, C);
+        connect(egress, &first, X);
+        connect(egress, &first, A);
+        connect(egress, &second, A);
+        let want_second = (vec![(String::from(C), 1)], hosts(&[A]));
+        let want_first = (
+            vec![(String::from(A), 2), (String::from(B), 0)],
+            hosts(&[X]),
+        );
+        for (session, want) in [(&second, want_second), (&first, want_first)] {
+            let record = closed(egress, clause, session)?;
+            let got = (record.connections, record.refused);
+            ensure(got == want, PORT, clause, || {
+                format!(
+                    "{:?} reported (connections, refused) {got:?}, expected {want:?}",
+                    session.id
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn closed_session_is_unknown<E: Egress>(egress: &E) -> Result<(), Violation> {
+        let clause = "closed-session-is-unknown";
+        let session = opened(egress, clause, &[A])?;
+        closed(egress, clause, &session)?;
+        let again = egress.close(&session);
+        ensure(
+            again == Err(EgressError::UnknownSession),
+            PORT,
+            clause,
+            || format!("a second close gave {again:?}, expected UnknownSession"),
+        )?;
+        let never = EgressSession {
+            id: EgressSessionId::new(String::from("contract-never-opened")),
+            broker: session.broker.clone(),
+        };
+        let got = egress.close(&never);
+        ensure(
+            got == Err(EgressError::UnknownSession),
+            PORT,
+            clause,
+            || format!("close of a session never opened gave {got:?}, expected UnknownSession"),
+        )
+    }
+
+    fn open_of_no_host_is_refused<E: Egress>(egress: &E) -> Result<(), Violation> {
+        let clause = "open-of-no-host-is-refused";
+        let got = egress.open(&[]);
+        ensure(got == Err(EgressError::NoHosts), PORT, clause, || {
+            format!("open of no host gave {got:?}, expected NoHosts")
+        })
+    }
+}
+
+/// The `BuildStore` suite (ADR-072, D8): the clauses of the
+/// [`event_store`] suite, over builds.
+pub mod build_store {
+    use super::*;
+    use crate::build_store::{BuildLog, BuildStart, BuildStore};
+    use crate::store::StoreError;
+    use boneli_domain::{
+        BuildBudget, BuildEvent, BuildId, BuildSource, EgressSummary, ExemptionRecord, PlantCase,
+        PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, Proposal, SuitePlan,
+        TrialResult, TrialStep, Usage,
+    };
+
+    const PORT: &str = "BuildStore";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &[
+        "create-then-load",
+        "append-order",
+        "duplicates-kept",
+        "runs-isolated",
+        "unknown-run",
+        "create-twice",
+        "round-trip",
+        "hostile-run-ids",
+    ];
+
+    /// Checks every clause; each clause gets a fresh store from `make`.
+    pub fn run<S: BuildStore>(make: impl Fn() -> S) -> Result<(), Violation> {
+        create_then_load(&make())?;
+        append_order(&make())?;
+        duplicates_kept(&make())?;
+        runs_isolated(&make())?;
+        unknown_run(&make())?;
+        create_twice(&make())?;
+        round_trip(&make())?;
+        hostile_run_ids(&make())
+    }
+
+    fn id(clause: &'static str, text: &str) -> Result<BuildId, Violation> {
+        fixed(PORT, clause, BuildId::new(String::from(text)))
+    }
+
+    fn start(attempts: u32) -> BuildStart {
+        BuildStart {
+            limits: BuildBudget {
+                attempts,
+                budget: Budget {
+                    cost_micro_usd: 1_000_000,
+                    duration_ms: 600_000,
+                },
+            },
+        }
+    }
+
+    fn marker(n: usize) -> BuildEvent {
+        BuildEvent::JobFailed {
+            detail: format!("event-{n}"),
+            usage: Usage::default(),
+        }
+    }
+
+    fn log(start: BuildStart, events: Vec<BuildEvent>) -> BuildLog {
+        BuildLog { start, events }
+    }
+
+    fn call(
+        clause: &'static str,
+        what: &str,
+        result: Result<(), StoreError>,
+    ) -> Result<(), Violation> {
+        result.map_err(|error| violation(PORT, clause, format!("{what} failed: {error:?}")))
+    }
+
+    fn expect_log(
+        store: &dyn BuildStore,
+        clause: &'static str,
+        build: &BuildId,
+        want: &BuildLog,
+    ) -> Result<(), Violation> {
+        match store.load(build) {
+            Ok(got) => ensure(&got == want, PORT, clause, || {
+                format!("{build:?} loaded as {got:?}, expected {want:?}")
+            }),
+            Err(error) => Err(violation(
+                PORT,
+                clause,
+                format!("loading {build:?} failed: {error:?}"),
+            )),
+        }
+    }
+
+    fn create_then_load(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "create-then-load";
+        let a = id(clause, "contract-a")?;
+        call(clause, "create", store.create(&a, &start(1)))?;
+        expect_log(store, clause, &a, &log(start(1), vec![]))
+    }
+
+    fn append_order(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "append-order";
+        let a = id(clause, "contract-a")?;
+        call(clause, "create", store.create(&a, &start(1)))?;
+        for n in 1..=3 {
+            call(clause, "append", store.append(&a, &marker(n)))?;
+        }
+        let want = log(start(1), vec![marker(1), marker(2), marker(3)]);
+        expect_log(store, clause, &a, &want)
+    }
+
+    fn duplicates_kept(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "duplicates-kept";
+        let a = id(clause, "contract-a")?;
+        call(clause, "create", store.create(&a, &start(1)))?;
+        call(clause, "append", store.append(&a, &marker(1)))?;
+        call(clause, "append", store.append(&a, &marker(1)))?;
+        expect_log(
+            store,
+            clause,
+            &a,
+            &log(start(1), vec![marker(1), marker(1)]),
+        )
+    }
+
+    fn runs_isolated(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "runs-isolated";
+        let (a, b) = (id(clause, "contract-a")?, id(clause, "contract-b")?);
+        call(clause, "create", store.create(&a, &start(1)))?;
+        call(clause, "create", store.create(&b, &start(2)))?;
+        call(clause, "append", store.append(&a, &marker(1)))?;
+        call(clause, "append", store.append(&b, &marker(2)))?;
+        call(clause, "append", store.append(&a, &marker(3)))?;
+        expect_log(
+            store,
+            clause,
+            &a,
+            &log(start(1), vec![marker(1), marker(3)]),
+        )?;
+        expect_log(store, clause, &b, &log(start(2), vec![marker(2)]))
+    }
+
+    fn unknown_run(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "unknown-run";
+        let (a, b) = (id(clause, "contract-a")?, id(clause, "contract-b")?);
+        call(clause, "create", store.create(&a, &start(1)))?;
+        let expect_unknown = |what: &str, result: Result<(), StoreError>| {
+            ensure(result == Err(StoreError::UnknownRun), PORT, clause, || {
+                format!("{what} of a build never created gave {result:?}, expected UnknownRun")
+            })
+        };
+        expect_unknown("load", store.load(&b).map(|_| ()))?;
+        expect_unknown("append", store.append(&b, &marker(1)))?;
+        expect_unknown("load after append", store.load(&b).map(|_| ()))?;
+        expect_log(store, clause, &a, &log(start(1), vec![]))
+    }
+
+    fn create_twice(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "create-twice";
+        let a = id(clause, "contract-a")?;
+        call(clause, "create", store.create(&a, &start(1)))?;
+        call(clause, "append", store.append(&a, &marker(1)))?;
+        let again = store.create(&a, &start(2));
+        ensure(
+            again == Err(StoreError::AlreadyExists),
+            PORT,
+            clause,
+            || format!("a second create gave {again:?}, expected AlreadyExists"),
+        )?;
+        expect_log(store, clause, &a, &log(start(1), vec![marker(1)]))
+    }
+
+    /// Texts a serializing store tends to break: NUL, a BOM in front of
+    /// text, quotes, backslash, newline and a character outside the BMP.
+    const TEXTS: [&str; 6] = [
+        "\u{0}",
+        "\u{FEFF}x",
+        "\"quoted\"",
+        "back\\slash",
+        "new\nline",
+        "\u{1F600}",
+    ];
+
+    /// One event of every kind and every shape of its payload: each source,
+    /// proposal, trial step and result, egress present and absent, every
+    /// pod, selection, planted run and outcome, empty lists, and zero and
+    /// `u64::MAX` usage and counts.
+    pub(crate) fn every_build_event(base: &CommitSha) -> Result<Vec<BuildEvent>, Violation> {
+        let clause = "round-trip";
+        let reference = |text: &str| fixed(PORT, clause, EvidenceRef::parse(text));
+        let max = Usage {
+            cost_micro_usd: u64::MAX,
+            duration_ms: u64::MAX,
+        };
+        let zero = Usage::default();
+        let all: String = TEXTS.into_iter().collect();
+        let text = |k: usize| String::from(TEXTS[k]);
+        let plan = SuitePlan {
+            suite: text(0),
+            runner: text(1),
+            plant_dir: text(2),
+        };
+        let exemption = ExemptionRecord {
+            container: text(3),
+            image: text(4),
+            digest: text(5),
+            registry: text(0),
+            scope: all.clone(),
+        };
+        let egress = EgressSummary {
+            log: reference(TEXTS[2])?,
+            connections: vec![(text(0), u64::MAX), (text(5), 0)],
+            refused: vec![text(4), all.clone()],
+        };
+        let mut events = vec![
+            BuildEvent::Requested {
+                commit: base.clone(),
+                source: BuildSource::Agent,
+            },
+            BuildEvent::Requested {
+                commit: base.clone(),
+                source: BuildSource::Operator {
+                    config: reference(TEXTS[1])?,
+                },
+            },
+            BuildEvent::ProposalWritten {
+                proposal: Proposal::Config {
+                    config: reference(TEXTS[3])?,
+                    suites: vec![plan.clone(), plan],
+                },
+                usage: max,
+            },
+            BuildEvent::ProposalWritten {
+                proposal: Proposal::Config {
+                    config: reference(TEXTS[4])?,
+                    suites: vec![],
+                },
+                usage: zero,
+            },
+            BuildEvent::ProposalWritten {
+                proposal: Proposal::Question { text: all.clone() },
+                usage: zero,
+            },
+        ];
+        for (k, step) in [
+            TrialStep::Check,
+            TrialStep::Prepare,
+            TrialStep::Open,
+            TrialStep::Integrity,
+            TrialStep::Baseline,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            events.push(BuildEvent::TrialFinished {
+                exemptions: if k == 0 {
+                    vec![exemption.clone()]
+                } else {
+                    vec![]
+                },
+                egress: (k % 2 == 0).then(|| egress.clone()),
+                result: TrialResult::Refused {
+                    step,
+                    detail: text(k),
+                },
+                usage: if k == 0 { max } else { zero },
+            });
+        }
+        events.extend([
+            BuildEvent::TrialFinished {
+                exemptions: vec![exemption.clone(), exemption],
+                egress: Some(egress),
+                result: TrialResult::Green {
+                    passed: vec![(text(5), u64::MAX), (all.clone(), 0)],
+                },
+                usage: zero,
+            },
+            BuildEvent::TrialFinished {
+                exemptions: vec![],
+                egress: None,
+                result: TrialResult::Green { passed: vec![] },
+                usage: zero,
+            },
+            BuildEvent::ConfirmationFinished {
+                run: u32::MAX,
+                result: TrialResult::Green {
+                    passed: vec![(text(1), 1)],
+                },
+                usage: max,
+            },
+            BuildEvent::ConfirmationFinished {
+                run: 0,
+                result: TrialResult::Refused {
+                    step: TrialStep::Baseline,
+                    detail: all.clone(),
+                },
+                usage: zero,
+            },
+        ]);
+        let observations = vec![
+            PlantObservation {
+                suite: text(0),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::Suite,
+                run: PlantRun::Ran {
+                    green: true,
+                    suites: vec![text(1), text(2)],
+                    cases: vec![
+                        (PlantCase::Pass, PlantedOutcome::Passed),
+                        (PlantCase::Fail, PlantedOutcome::Failed),
+                        (PlantCase::Unhandled, PlantedOutcome::Errored),
+                        (PlantCase::Pass, PlantedOutcome::Skipped),
+                    ],
+                },
+            },
+            PlantObservation {
+                suite: text(3),
+                pod: PlantPod::Unhandled,
+                selection: PlantSelection::Single(PlantCase::Unhandled),
+                run: PlantRun::Ran {
+                    green: false,
+                    suites: vec![],
+                    cases: vec![],
+                },
+            },
+            PlantObservation {
+                suite: text(4),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::Single(PlantCase::Pass),
+                run: PlantRun::NoReport,
+            },
+            PlantObservation {
+                suite: text(5),
+                pod: PlantPod::Unhandled,
+                selection: PlantSelection::Single(PlantCase::Fail),
+                run: PlantRun::Refused {
+                    detail: all.clone(),
+                },
+            },
+            PlantObservation {
+                suite: all.clone(),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::File,
+                run: PlantRun::NoReport,
+            },
+        ];
+        events.extend([
+            BuildEvent::PlantsFinished {
+                observations,
+                usage: max,
+            },
+            BuildEvent::PlantsFinished {
+                observations: vec![],
+                usage: zero,
+            },
+            BuildEvent::Adopted {
+                config: reference(TEXTS[5])?,
+                usage: zero,
+            },
+            BuildEvent::JobFailed {
+                detail: all,
+                usage: max,
+            },
+        ]);
+        Ok(events)
+    }
+
+    fn round_trip(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "round-trip";
+        let base = sample_base(PORT, clause)?;
+        let events = every_build_event(&base)?;
+        let (a, b) = (
+            id(clause, "build-\u{0}\u{FEFF}x\"\\\n\u{1F600}")?,
+            id(clause, "contract-b")?,
+        );
+        let widest = BuildStart {
+            limits: BuildBudget {
+                attempts: u32::MAX,
+                budget: Budget {
+                    cost_micro_usd: u64::MAX,
+                    duration_ms: u64::MAX,
+                },
+            },
+        };
+        call(clause, "create", store.create(&a, &widest))?;
+        call(clause, "create", store.create(&b, &start(1)))?;
+        for event in &events {
+            call(clause, "append", store.append(&a, event))?;
+        }
+        expect_log(store, clause, &a, &log(widest, events))?;
+        expect_log(store, clause, &b, &log(start(1), vec![]))
+    }
+
+    /// Victims named after the last components of the hostile names.
+    const VICTIMS: [&str; 4] = ["x", "a", "b", "abs"];
+
+    /// The hostile names of [`hostile_names`] that are not blank: a blank
+    /// build id cannot be made (ADR-072, D6).
+    fn hostile_build_names() -> Vec<String> {
+        hostile_names()
+            .into_iter()
+            .filter(|name| !is_blank(name))
+            .collect()
+    }
+
+    fn hostile_run_ids(store: &dyn BuildStore) -> Result<(), Violation> {
+        let clause = "hostile-run-ids";
+        let mut want: Vec<(BuildId, BuildLog)> = Vec::new();
+        for (k, victim) in VICTIMS.into_iter().enumerate() {
+            let build = id(clause, victim)?;
+            call(clause, "create", store.create(&build, &start(1)))?;
+            call(clause, "append", store.append(&build, &marker(k)))?;
+            want.push((build, log(start(1), vec![marker(k)])));
+        }
+        let mut rejected = Vec::new();
+        for (k, name) in hostile_build_names().into_iter().enumerate() {
+            let build = id(clause, &name)?;
+            let attempts = u32::try_from(k % 32).unwrap_or(0) + 1;
+            let own = start(attempts);
+            match store.create(&build, &own) {
+                Ok(()) => {
+                    call(clause, "append", store.append(&build, &marker(100 + k)))?;
+                    want.push((build, log(own, vec![marker(100 + k)])));
+                }
+                Err(StoreError::InvalidRunId) => rejected.push(build),
+                Err(error) => {
+                    return Err(violation(
+                        PORT,
+                        clause,
+                        format!("create {build:?} gave {error:?}, expected Ok or InvalidRunId"),
+                    ));
+                }
+            }
+        }
+        for (build, log) in &want {
+            expect_log(store, clause, build, log)?;
+        }
+        for build in rejected {
+            let loaded = store.load(&build);
+            let appended = store.append(&build, &marker(0));
+            let refused =
+                |e: &StoreError| matches!(e, StoreError::InvalidRunId | StoreError::UnknownRun);
+            ensure(
+                loaded.as_ref().is_err_and(refused) && appended.as_ref().is_err_and(refused),
+                PORT,
+                clause,
+                || format!("rejected {build:?}, then load gave {loaded:?} and append {appended:?}"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7004,6 +7643,16 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_covers_every_build_event_kind() {
+        use boneli_domain::BuildEventKind;
+        let base = CommitSha::parse(BASE).expect("the suite's base is valid");
+        let events = build_store::every_build_event(&base).expect("the fixtures are valid");
+        let kinds: BTreeSet<BuildEventKind> = events.iter().map(|e| e.kind()).collect();
+        let all: BTreeSet<BuildEventKind> = BuildEventKind::ALL.into_iter().collect();
+        assert_eq!(kinds, all);
+    }
+
+    #[test]
     fn clause_names_are_unique_per_suite() {
         for clauses in [
             event_store::CLAUSES,
@@ -7018,6 +7667,9 @@ mod tests {
             image::CLAUSES,
             data::CLAUSES,
             replica::CLAUSES,
+            environment_agent::CLAUSES,
+            egress::CLAUSES,
+            build_store::CLAUSES,
         ] {
             let unique: BTreeSet<&str> = clauses.iter().copied().collect();
             assert_eq!(unique.len(), clauses.len(), "{clauses:?}");

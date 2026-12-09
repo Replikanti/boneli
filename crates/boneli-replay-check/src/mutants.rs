@@ -17,28 +17,31 @@ use std::sync::Mutex;
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, CaseFailure, CaseOutcome,
-    CatalogueImage, CheckoutId, Clock, Command as SandboxCommand, CommitInfo, ContainerName,
-    ContainerSpec, DataError, DataSnapshot, DatabaseCopy, EventStore, Evidence, EvidenceError,
-    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
-    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
-    Phase, PodLimits, PrepareReport, PreparedId, PullRequest, Pulled, PulledExemption, Refusal,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
-    SnapshotSource, StoreError, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, TriageReport,
-    TriageRequest, Verifier, WorkspaceBytes, Written,
+    Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
+    CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, Command as SandboxCommand,
+    CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress,
+    EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
+    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
+    FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
+    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PrepareReport,
+    PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
+    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
+    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, Written,
 };
 use boneli_domain::{
-    Budget, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks,
-    Patch, RunEvent, RunId, TestStatus, Ticket, Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
+    EntryKind, EvidenceRef, FixChecks, Patch, Proposal, RunEvent, RunId, TestStatus, Ticket,
+    Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
-    AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryDataSnapshot,
-    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
-    MemorySandbox, MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptedFailure,
-    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
-    unpack_tree,
+    AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
+    MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
+    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryVerifier,
+    Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds, StepClock, Tree,
+    VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -190,6 +193,227 @@ impl EventStore for StoreMutant {
             })),
             _ => self.inner.load(&key),
         }
+    }
+}
+
+// ---------------------------------------------------------------- BuildStore
+
+/// A `BuildStore` broken as [`StoreMutant`] breaks an `EventStore`, one
+/// [`StoreBug`] each (ADR-072, D8).
+struct BuildStoreMutant {
+    bug: StoreBug,
+    inner: MemoryBuildStore,
+    first: Mutex<Option<BuildId>>,
+}
+
+fn build_store_mutant(bug: StoreBug) -> impl Fn() -> BuildStoreMutant {
+    move || BuildStoreMutant {
+        bug,
+        inner: MemoryBuildStore::new(),
+        first: Mutex::new(None),
+    }
+}
+
+fn some_build_start() -> BuildStart {
+    BuildStart {
+        limits: BuildBudget {
+            attempts: 1,
+            budget: Budget {
+                cost_micro_usd: 1,
+                duration_ms: 1,
+            },
+        },
+    }
+}
+
+impl BuildStoreMutant {
+    fn key(&self, id: &BuildId) -> BuildId {
+        match self.bug {
+            StoreBug::LastComponent => {
+                let last = id.as_str().rsplit('/').next().unwrap_or_default();
+                BuildId::new(last.to_owned()).unwrap_or_else(|_| id.clone())
+            }
+            StoreBug::SharedLog => {
+                let mut first = Mutex::lock(&self.first).expect("not poisoned");
+                first.get_or_insert_with(|| id.clone()).clone()
+            }
+            _ => id.clone(),
+        }
+    }
+
+    fn ensure_created(&self, key: &BuildId) -> Result<(), StoreError> {
+        if self.inner.load(key).is_err() {
+            self.inner.create(key, &some_build_start())?;
+        }
+        Ok(())
+    }
+}
+
+impl BuildStore for BuildStoreMutant {
+    fn create(&self, id: &BuildId, start: &BuildStart) -> Result<(), StoreError> {
+        let key = self.key(id);
+        match self.bug {
+            StoreBug::LazyCreate => Ok(()),
+            StoreBug::CreateTwiceOk | StoreBug::SharedLog => match self.inner.create(&key, start) {
+                Err(StoreError::AlreadyExists) => Ok(()),
+                other => other,
+            },
+            _ => self.inner.create(&key, start),
+        }
+    }
+
+    fn append(&self, id: &BuildId, event: &BuildEvent) -> Result<(), StoreError> {
+        let key = self.key(id);
+        match self.bug {
+            StoreBug::LazyCreate | StoreBug::UnknownIsEmpty => {
+                self.ensure_created(&key)?;
+                self.inner.append(&key, event)
+            }
+            StoreBug::DropsDuplicates => {
+                let last = self.inner.load(&key)?.events.last().cloned();
+                if last.as_ref() == Some(event) {
+                    Ok(())
+                } else {
+                    self.inner.append(&key, event)
+                }
+            }
+            StoreBug::StripsNul => match event {
+                BuildEvent::ProposalWritten {
+                    proposal: Proposal::Question { text },
+                    usage,
+                } => self.inner.append(
+                    &key,
+                    &BuildEvent::ProposalWritten {
+                        proposal: Proposal::Question {
+                            text: text.replace('\0', ""),
+                        },
+                        usage: *usage,
+                    },
+                ),
+                _ => self.inner.append(&key, event),
+            },
+            _ => self.inner.append(&key, event),
+        }
+    }
+
+    fn load(&self, id: &BuildId) -> Result<BuildLog, StoreError> {
+        let key = self.key(id);
+        match self.bug {
+            StoreBug::Reversed => self.inner.load(&key).map(|mut log| {
+                log.events.reverse();
+                log
+            }),
+            StoreBug::UnknownIsEmpty => Ok(self.inner.load(&key).unwrap_or(BuildLog {
+                start: some_build_start(),
+                events: vec![],
+            })),
+            _ => self.inner.load(&key),
+        }
+    }
+}
+
+// -------------------------------------------------------------------- Egress
+
+/// Which `Egress` clause the mutant breaks.
+#[derive(Clone, Copy, Debug)]
+enum EgressBug {
+    /// `close` reports the connections of every session still open as its
+    /// own, as a proxy that keeps one log for all of them.
+    MergedRecords,
+    /// A second `close` gives an empty record.
+    CloseTwiceOk,
+    /// `open` of no host opens a session that allows nothing.
+    OpensNothing,
+}
+
+struct EgressMutant {
+    bug: EgressBug,
+    inner: MemoryEgress,
+    /// Every session opened, for `MergedRecords`, and every one closed.
+    sessions: Mutex<Vec<EgressSession>>,
+    closed: Mutex<Vec<EgressSessionId>>,
+}
+
+fn egress_mutant(bug: EgressBug) -> impl Fn() -> EgressMutant {
+    move || EgressMutant {
+        bug,
+        inner: MemoryEgress::new(),
+        sessions: Mutex::new(Vec::new()),
+        closed: Mutex::new(Vec::new()),
+    }
+}
+
+impl Egress for EgressMutant {
+    fn open(&self, hosts: &[String]) -> Result<EgressSession, EgressError> {
+        let session = match (self.bug, hosts.is_empty()) {
+            (EgressBug::OpensNothing, true) => {
+                let session = self.inner.open(&[String::from("nothing.invalid:443")])?;
+                EgressSession {
+                    id: session.id,
+                    broker: session.broker,
+                }
+            }
+            _ => self.inner.open(hosts)?,
+        };
+        Mutex::lock(&self.sessions)
+            .expect("not poisoned")
+            .push(session.clone());
+        Ok(session)
+    }
+
+    fn close(&self, session: &EgressSession) -> Result<EgressRecord, EgressError> {
+        let closed_before = Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .contains(&session.id);
+        if closed_before && matches!(self.bug, EgressBug::CloseTwiceOk) {
+            return Ok(EgressRecord {
+                log: Vec::new(),
+                connections: Vec::new(),
+                refused: Vec::new(),
+            });
+        }
+        let mut record = self.inner.close(session)?;
+        Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .push(session.id.clone());
+        if matches!(self.bug, EgressBug::MergedRecords) {
+            let others: Vec<EgressSession> = Mutex::lock(&self.sessions)
+                .expect("not poisoned")
+                .iter()
+                .filter(|s| s.id != session.id)
+                .cloned()
+                .collect();
+            for other in others {
+                if self.inner.open_sessions().contains(&other.id) {
+                    let theirs = self.inner.close(&other)?;
+                    record
+                        .connections
+                        .extend(theirs.connections.iter().cloned());
+                    record.refused.extend(theirs.refused.iter().cloned());
+                }
+            }
+        }
+        Ok(record)
+    }
+}
+
+fn egress_suite(bug: EgressBug) -> Result<(), Violation> {
+    contract::egress::run(egress_mutant(bug), |egress, session, host| {
+        egress.inner.connect(session, host)
+    })
+}
+
+// --------------------------------------------------------- EnvironmentAgent
+
+/// An environment agent whose failures drop their status.
+struct StatusDroppingEnvironmentAgent(MemoryEnvironmentAgent);
+
+impl EnvironmentAgent for StatusDroppingEnvironmentAgent {
+    fn propose_environment(
+        &self,
+        request: &EnvironmentRequest,
+    ) -> Result<ProposalReport, JobFailure> {
+        self.0.propose_environment(request).map_err(without_status)
     }
 }
 
@@ -4979,6 +5203,33 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::AdoptAcceptsPartial,
         ),
     ]);
+    let build_store = |clause, bug| {
+        mutant("BuildStore", clause, move || {
+            contract::build_store::run(build_store_mutant(bug))
+        })
+    };
+    let egress = |clause, bug| mutant("Egress", clause, move || egress_suite(bug));
+    all.extend([
+        build_store("create-then-load", StoreBug::LazyCreate),
+        build_store("append-order", StoreBug::Reversed),
+        build_store("duplicates-kept", StoreBug::DropsDuplicates),
+        build_store("runs-isolated", StoreBug::SharedLog),
+        build_store("unknown-run", StoreBug::UnknownIsEmpty),
+        build_store("create-twice", StoreBug::CreateTwiceOk),
+        build_store("round-trip", StoreBug::StripsNul),
+        build_store("hostile-run-ids", StoreBug::LastComponent),
+        egress("close-reports-its-session", EgressBug::MergedRecords),
+        egress("closed-session-is-unknown", EgressBug::CloseTwiceOk),
+        egress("open-of-no-host-is-refused", EgressBug::OpensNothing),
+    ]);
+    for &operation in contract::environment_agent::OPERATIONS {
+        all.push(silent_mutant("EnvironmentAgent", operation, || {
+            contract::environment_agent::run(|| SilentFailure {
+                adapter: StatusDroppingEnvironmentAgent(MemoryEnvironmentAgent::new(fails())),
+                status: String::from(STATUS),
+            })
+        }));
+    }
     all.extend(isolation_mutants());
     for &operation in contract::agent::OPERATIONS {
         all.push(silent_mutant("Agent", operation, move || {
@@ -5868,7 +6119,16 @@ pub fn blank_status_violations() -> Vec<(&'static str, Result<(), Violation>)> {
         },
         &contract::sample_ticket(),
     );
-    vec![("Agent", agent), ("Verifier", verifier), ("Forge", forge)]
+    let environment = contract::environment_agent::run(|| SilentFailure {
+        adapter: MemoryEnvironmentAgent::new(vec![Response::Fail(blank("\u{3164}"))]),
+        status: String::from("\u{3164}"),
+    });
+    vec![
+        ("Agent", agent),
+        ("Verifier", verifier),
+        ("Forge", forge),
+        ("EnvironmentAgent", environment),
+    ]
 }
 
 /// For each mutant: `mutant <port> <clause> <operation>` and the pretty
