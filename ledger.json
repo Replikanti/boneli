@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "826ce4c2",
    "pr": 261,
-   "note": "PR 1 #239 + PR 2 #261 merged; PR 3 re-plan at STOP 1",
-   "updated_at": "2026-12-09T19:18:18+00:00",
+   "note": "PR 1 #239 + PR 2 #261 merged; PR 3 plan approved (3a port+format, 3b gate); implementing 3a",
+   "updated_at": "2026-12-09T20:31:13+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2883,14 +2883,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T22:17:18+00:00",
-   "issue": 250,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "e15a24db",
-   "note": "STOP 2: #17 requirement + Editor.test.tsx follow-up"
-  },
-  {
    "at": "2026-12-08T22:50:50+00:00",
    "issue": 243,
    "from": "pr-review",
@@ -3281,6 +3273,14 @@
    "to": "plan-review",
    "by": "826ce4c2",
    "note": "PR 1 #239 + PR 2 #261 merged; PR 3 re-plan at STOP 1"
+  },
+  {
+   "at": "2026-12-09T20:31:13+00:00",
+   "issue": 17,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "826ce4c2",
+   "note": "PR 1 #239 + PR 2 #261 merged; PR 3 plan approved (3a port+format, 3b gate); implementing 3a"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T19:18:18+00:00",
+ "updated_at": "2026-12-09T20:31:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
