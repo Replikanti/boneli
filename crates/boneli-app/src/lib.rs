@@ -49,6 +49,7 @@ pub mod path;
 pub mod replica;
 pub mod sandbox;
 pub mod store;
+pub mod tally;
 pub mod verifier;
 
 pub use agent::{
@@ -90,4 +91,8 @@ pub use sandbox::{
     overlapping_paths,
 };
 pub use store::{EventStore, RunLog, RunStart, StoreError, replay};
+pub use tally::{
+    MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER, Tally, TallyError, TallyRecord,
+    TallySession, TallySessionId,
+};
 pub use verifier::Verifier;

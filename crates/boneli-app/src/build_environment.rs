@@ -4,6 +4,7 @@
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::fmt::Write as _;
@@ -38,6 +39,7 @@ use crate::replica::{
 };
 use crate::sandbox::{Phase, WorkspaceBytes};
 use crate::store::StoreError;
+use crate::tally::{MAX_TALLY_LINE_BYTES, Tally, TallyRecord, TallySession};
 
 /// The ports one build drives.
 pub struct BuildEnvironment<'a> {
@@ -49,6 +51,8 @@ pub struct BuildEnvironment<'a> {
     pub git: &'a dyn Git,
     /// The prepare's egress sessions.
     pub egress: &'a dyn Egress,
+    /// Counts the planted cases' executions in pod P1 (D12).
+    pub tally: &'a dyn Tally,
     /// The build logs.
     pub builds: &'a dyn BuildStore,
     /// Configurations and egress logs.
@@ -228,6 +232,8 @@ struct Session {
     layer: Option<(u32, PreparedId)>,
     /// The configuration `Adopt` wrote.
     adopted: Option<ReplicaConfig>,
+    /// Every layer a step could not release, for `BuildReport::cleanup`.
+    cleanup: Vec<String>,
     /// The latest clock reading (ADR-004, D5).
     last: Option<u64>,
 }
@@ -462,11 +468,12 @@ impl BuildEnvironment<'_> {
             base: None,
             layer: None,
             adopted: None,
+            cleanup: Vec::new(),
             last: None,
         };
         let mut commands = first.clone();
         let driven = self.drive(&id, build, first, &mut session, &mut commands);
-        let mut cleanup = Vec::new();
+        let mut cleanup = core::mem::take(&mut session.cleanup);
         if let Some((_, layer)) = session.layer.take()
             && let Err(error) = self.replica.release(&layer)
         {
@@ -475,10 +482,7 @@ impl BuildEnvironment<'_> {
                 layer.as_str()
             ));
         }
-        let build = driven?;
-        if let Some(kind) = build.expects() {
-            return Err(BuildEnvironmentError::Stalled(kind));
-        }
+        let build = finished(driven?)?;
         let config = match build.stage() {
             BuildStage::Done(BuildOutcome::Ready { agent: true, .. }) => session.adopted,
             BuildStage::Done(BuildOutcome::Ready { agent: false, .. }) => operator,
@@ -724,8 +728,18 @@ impl BuildEnvironment<'_> {
         let egress = match opened.map(|s| self.close_egress(&s)).transpose() {
             Ok(egress) => egress,
             Err(detail) => {
-                if let Ok(prepared) = &report.result {
-                    let _ = self.replica.release(prepared);
+                // The layer the prepare made has no later step to release
+                // it: a failure here is named in the detail and kept for
+                // `cleanup` (review run 1 of #268).
+                if let Ok(prepared) = &report.result
+                    && let Err(error) = self.replica.release(prepared)
+                {
+                    let note = format!(
+                        "releasing the prepared layer {:?} failed: {error}",
+                        prepared.as_str()
+                    );
+                    session.cleanup.push(note.clone());
+                    return Err(format!("{detail}; {note}"));
                 }
                 return Err(detail);
             }
@@ -792,7 +806,13 @@ impl BuildEnvironment<'_> {
         match session.layer.take() {
             Some((_, layer)) => match self.replica.release(&layer) {
                 Ok(()) => result,
-                Err(error) => amended(result, "releasing the prepared layer", &error),
+                Err(error) => {
+                    session.cleanup.push(format!(
+                        "releasing the prepared layer {:?} failed: {error}",
+                        layer.as_str()
+                    ));
+                    amended(result, "releasing the prepared layer", &error)
+                }
             },
             None => result,
         }
@@ -984,11 +1004,26 @@ impl BuildEnvironment<'_> {
                 PlantPod::PassFail => "p1",
                 PlantPod::Unhandled => "p2",
             };
+            // P1 takes the tally's broker, and so is an `Agent` pod: the
+            // sandbox gives a `Verify` pod none (ADR-042, D2; D12). P2's
+            // case reports nothing and stays `Verify`.
+            let tally = match pod_kind {
+                PlantPod::PassFail => Some(
+                    self.tally
+                        .open()
+                        .map_err(|e| format!("opening the tally failed: {e}"))?,
+                ),
+                PlantPod::Unhandled => None,
+            };
+            let (phase, brokers) = match &tally {
+                Some(t) => (Phase::Agent, vec![t.broker.clone()]),
+                None => (Phase::Verify, Vec::new()),
+            };
             let pod = match self.replica.open(
                 &layer,
-                Phase::Verify,
+                phase,
                 &WorkspaceBytes::new(workspace.clone()),
-                Vec::new(),
+                brokers,
             ) {
                 Ok(pod) => pod,
                 Err(error) => {
@@ -1002,9 +1037,14 @@ impl BuildEnvironment<'_> {
                             &detail,
                         );
                     }
+                    if let Some(t) = &tally {
+                        self.close_tally(t)?;
+                    }
                     continue;
                 }
             };
+            // Each P1 observation that a token was planted for, by index.
+            let mut counted: Vec<(usize, String)> = Vec::new();
             let files: Vec<(RelativePath, Vec<u8>)> = spots
                 .iter()
                 .map(|spot| {
@@ -1031,10 +1071,10 @@ impl BuildEnvironment<'_> {
                 let mut tokens = 0u32;
                 for spot in &spots {
                     for selection in selections {
-                        let mark = if pod_kind == PlantPod::PassFail {
+                        let token = if pod_kind == PlantPod::PassFail {
                             tokens = tokens.saturating_add(1);
                             match self.plant_token(&pod, spot, tokens, &token_ids()) {
-                                Ok(mark) => Some(mark),
+                                Ok(token) => Some(token),
                                 Err(detail) => {
                                     refuse(
                                         &mut observations,
@@ -1062,8 +1102,8 @@ impl BuildEnvironment<'_> {
                             },
                         };
                         let mut observed = plant_run(self.replica.test(&pod, &run, &chosen));
-                        if let Some(mark) =
-                            mark.as_ref().filter(|_| reports_flaky_failed(&observed))
+                        if let Some((_, mark)) =
+                            token.as_ref().filter(|_| reports_flaky_failed(&observed))
                         {
                             observed = self.marked(&pod, &base, mark).map_or_else(
                                 |detail| PlantRun::Refused {
@@ -1071,6 +1111,9 @@ impl BuildEnvironment<'_> {
                                 },
                                 |()| observed,
                             );
+                        }
+                        if let Some((name, _)) = token {
+                            counted.push((observations.len(), name));
                         }
                         observations.push(PlantObservation {
                             suite: spot.suite.clone(),
@@ -1087,9 +1130,27 @@ impl BuildEnvironment<'_> {
                     &format!("closing the {tag} pod failed: {error}"),
                 );
             }
+            // The tally is read once the pod is gone, so no execution can
+            // add a line after it.
+            if let Some(t) = &tally {
+                let record = self.close_tally(t)?;
+                for (index, token) in counted {
+                    if let Some(o) = observations.get_mut(index) {
+                        o.run = tallied(
+                            core::mem::replace(&mut o.run, PlantRun::NoReport),
+                            &token,
+                            &record,
+                        );
+                    }
+                }
+            }
         }
         session.layer = None;
         if let Err(error) = self.replica.release(&layer) {
+            session.cleanup.push(format!(
+                "releasing the prepared layer {:?} failed: {error}",
+                layer.as_str()
+            ));
             void(
                 &mut observations,
                 &format!("releasing the prepared layer failed: {error}"),
@@ -1139,23 +1200,39 @@ impl BuildEnvironment<'_> {
     }
 
     /// Plants the `n`-th token of the pod beside the spot's plant file and
-    /// gives the path of its mark.
+    /// gives its name and the path of its mark.
     fn plant_token(
         &self,
         pod: &ReplicaPodId,
         spot: &PlantSpot<'_>,
         n: u32,
         unique: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, String), String> {
         let name = plant_token(n, unique)
             .ok_or_else(|| format!("no token name for run {n} of the pod"))?;
+        // Its longest tally line, `<name> snapshot`, must reach the runner
+        // whole (D12).
+        let longest = name.len() + 1 + tally_word(PlantCase::Snapshot).len();
+        if longest > MAX_TALLY_LINE_BYTES {
+            return Err(format!(
+                "the token {name:?} makes a {longest}-byte tally line, over the \
+                 {MAX_TALLY_LINE_BYTES}-byte tally line bound"
+            ));
+        }
         let token = joined(&spot.dir, &name);
         let path = RelativePath::parse(&token)
             .map_err(|e| format!("the token {token:?} is no workspace path: {e:?}"))?;
         self.replica
             .plant(pod, &[(path, Vec::new())])
             .map_err(|e| format!("planting the token {token:?} failed: {e}"))?;
-        Ok(format!("{token}{PLANT_TOKEN_MARK}"))
+        Ok((name, format!("{token}{PLANT_TOKEN_MARK}")))
+    }
+
+    /// Ends a tally session; a failure is the runner's (`JobFailed`).
+    fn close_tally(&self, session: &TallySession) -> Result<TallyRecord, String> {
+        self.tally
+            .close(session)
+            .map_err(|e| format!("closing the tally failed: {e}"))
     }
 
     /// The pod's workspace holds `mark` (review run 3 of #267): the flaky
@@ -1202,6 +1279,74 @@ impl BuildEnvironment<'_> {
     }
 }
 
+/// The word a planted case reports to the tally with (D12): the last word
+/// of its name, `pass`, `fail`, `flaky`, `snapshot` or `unhandled`.
+pub fn tally_word(case: PlantCase) -> &'static str {
+    let name = case.name();
+    name.rsplit(' ').next().unwrap_or(name)
+}
+
+/// A P1 run as the tally saw it (D12): every planted case the report
+/// holds as run (passed, failed or errored) reported exactly once for the
+/// run's `token`, and no case more than once. Anything else, and a record
+/// that dropped lines, turns a run with a report into a refused one; a run
+/// without one is left as it is.
+fn tallied(run: PlantRun, token: &str, record: &TallyRecord) -> PlantRun {
+    let PlantRun::Ran { cases, .. } = &run else {
+        return run;
+    };
+    let refused = |detail: String| PlantRun::Refused {
+        detail: cap_detail(detail),
+    };
+    if !record.complete {
+        return refused(format!(
+            "the tally's record is incomplete (it dropped lines), so the executions of this              run's planted cases (token {token:?}) cannot be counted"
+        ));
+    }
+    for case in [
+        PlantCase::Pass,
+        PlantCase::Fail,
+        PlantCase::Flaky,
+        PlantCase::Snapshot,
+    ] {
+        let want = format!("{token} {}", tally_word(case));
+        let n = record.lines.iter().filter(|l| **l == want).count();
+        if n > 1 {
+            return refused(format!(
+                "the planted case {:?} ran {n} times in this run (token {token:?}): the command \
+                 retried or reran it, which would also retry a failing repository test",
+                case.name()
+            ));
+        }
+        let claimed = cases.iter().any(|(c, o)| {
+            *c == case
+                && matches!(
+                    o,
+                    PlantedOutcome::Passed | PlantedOutcome::Failed | PlantedOutcome::Errored
+                )
+        });
+        if claimed && n == 0 {
+            return refused(format!(
+                "the report holds the planted case {:?} as run, but it never reported to the \
+                 tally for this run's token {token:?}: it did not run in the pod, or the command \
+                 cut it off its socket",
+                case.name()
+            ));
+        }
+    }
+    run
+}
+
+/// The build the commands left, if it is done: one that still waits for
+/// an event when no command is left is `Stalled` (D9). The domain gives a
+/// command for every state that waits, so only a change there reaches it.
+fn finished(build: Build) -> Result<Build, BuildEnvironmentError> {
+    match build.expects() {
+        Some(kind) => Err(BuildEnvironmentError::Stalled(kind)),
+        None => Ok(build),
+    }
+}
+
 /// Whether a report gives the flaky case failed or errored: the only
 /// reading of a run that the missing mark of its token can turn from sound
 /// to unsound. A run that gives it otherwise, or not at all, breaks J3 or
@@ -1228,5 +1373,30 @@ fn void(observations: &mut [PlantObservation], detail: &str) {
         o.run = PlantRun::Refused {
             detail: cap_detail(format!("{detail}; the run, which gave {was}, is discarded")),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boneli_domain::{Budget, BuildBudget, BuildEventKind};
+
+    /// QA of #268 (M12): a build that still waits is `Stalled`, naming
+    /// what it waits for; no build of the domain gets there today.
+    #[test]
+    fn a_waiting_build_is_stalled() {
+        let budget = BuildBudget {
+            attempts: 1,
+            budget: Budget {
+                cost_micro_usd: 1,
+                duration_ms: 1,
+            },
+        };
+        let id = BuildId::new(String::from("b")).expect("an id");
+        let waiting = Build::new(id, budget).expect("a build");
+        assert!(matches!(
+            finished(waiting),
+            Err(BuildEnvironmentError::Stalled(BuildEventKind::Requested))
+        ));
     }
 }

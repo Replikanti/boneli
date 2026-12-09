@@ -43,6 +43,9 @@ pub struct Onboarded {
     pub config: Option<ReplicaConfig>,
     /// Each suite's lowest and highest pass count of a `Ready` build.
     pub passed: Vec<(String, u64, u64)>,
+    /// What could not be cleaned up after the build ended
+    /// ([`crate::BuildReport::cleanup`]): a layer that may be left behind.
+    pub cleanup: Vec<String>,
 }
 
 impl OnboardRepo<'_> {
@@ -80,6 +83,7 @@ impl OnboardRepo<'_> {
             outcome,
             config: report.config,
             passed,
+            cleanup: report.cleanup,
         })
     }
 }

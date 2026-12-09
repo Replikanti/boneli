@@ -8,23 +8,28 @@
 //! JavaScript ones.
 
 use boneli_app::{
+    Adoption, Broker, Ids, Phase, PrepareReport, PreparedId, Replica, ReplicaError, ReplicaPodId,
+    RunData, SandboxId, Selection, SuiteInfo, TestReport, WorkspaceBytes,
+};
+use boneli_app::{
     AgentPolicy, BranchName, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest,
     BuildStore, CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, CommitInfo, ContainerName,
     Egress, EgressError, EgressRecord, EgressSession, EnvironmentProposal, ExitStatus, FailureKind,
     Git, GitError, ImageExemption, ImageOrigin, Limits, OnboardRepo, OnboardRequest, PodLimits,
     ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, RunnerPlants,
-    Source, SuiteRun, TestCase, TreePath,
+    Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase, TreePath,
 };
 use boneli_domain::{
     AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildOutcome,
-    BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun, PlantSelection,
+    BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun, PlantSelection, RunId,
     SuitePlan, TrialStep, UnreadablePath,
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, Pipeline, ReplicaScript, Response, ScriptedFailure, SequentialIds, StepClock,
-    Surface, Tree,
+    MemoryReplica, MemoryTally, Pipeline, ReplicaScript, Response, ScriptedFailure, SequentialIds,
+    StepClock, Surface, Tree,
 };
+use std::sync::Arc;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const REPO: &str = "memory://repo";
@@ -234,9 +239,34 @@ impl Git for UnreadableGit {
 }
 
 /// The adapters of one test.
+/// The tally the replica's pods report to, as the builder's port; a test
+/// may make its records incomplete.
+struct SharedTally {
+    inner: Arc<MemoryTally>,
+    incomplete: bool,
+    /// Every line of every closed session.
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl Tally for SharedTally {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        self.inner.open()
+    }
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        let mut record = self.inner.close(session)?;
+        record.complete &= !self.incomplete;
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(record.lines.iter().cloned());
+        Ok(record)
+    }
+}
+
 struct Harness {
     agent: MemoryEnvironmentAgent,
     replica: MemoryReplica,
+    tally: SharedTally,
     git: Box<dyn Git>,
     egress: Box<dyn Egress>,
     builds: MemoryBuildStore,
@@ -249,9 +279,17 @@ fn harness(
     configs: Vec<(Vec<u8>, ReplicaScript)>,
     responses: Vec<Response<ProposalReport>>,
 ) -> Harness {
+    let tally = Arc::new(MemoryTally::new());
     Harness {
         agent: MemoryEnvironmentAgent::new(responses),
-        replica: MemoryReplica::new(configs).with_policy(policy()),
+        replica: MemoryReplica::new(configs)
+            .with_policy(policy())
+            .with_tally(Arc::clone(&tally)),
+        tally: SharedTally {
+            inner: tally,
+            incomplete: false,
+            seen: std::sync::Mutex::new(Vec::new()),
+        },
         git: Box::new(MemoryGit::new(vec![GitCommit {
             repo: RepoUrl::new(s(REPO)),
             sha: commit(),
@@ -287,15 +325,30 @@ fn request(source: Source, attempts: u32) -> BuildRequest {
 
 impl Harness {
     fn builder(&self) -> BuildEnvironment<'_> {
+        self.builder_on(&self.replica)
+    }
+
+    /// The builder on another `Replica` in front of the harness's.
+    fn builder_on<'a>(&'a self, replica: &'a dyn Replica) -> BuildEnvironment<'a> {
+        self.builder_with(replica, &self.ids)
+    }
+
+    /// The builder on another `Replica` and other `Ids`.
+    fn builder_with<'a>(
+        &'a self,
+        replica: &'a dyn Replica,
+        ids: &'a dyn Ids,
+    ) -> BuildEnvironment<'a> {
         BuildEnvironment {
             agent: &self.agent,
-            replica: &self.replica,
+            replica,
             git: self.git.as_ref(),
             egress: self.egress.as_ref(),
+            tally: &self.tally,
             builds: &self.builds,
             evidence: &self.evidence,
             clock: &self.clock,
-            ids: &self.ids,
+            ids,
         }
     }
 
@@ -305,6 +358,10 @@ impl Harness {
         let report = self.builder().run(request).expect("a finished build");
         assert_eq!(self.replica.open_pods(), 0, "every pod closed");
         assert_eq!(self.replica.prepared_layers(), 0, "every layer released");
+        assert!(
+            self.tally.inner.open_sessions().is_empty(),
+            "every tally session closed"
+        );
         assert!(report.cleanup.is_empty(), "{:?}", report.cleanup);
         let log = self.builds.load(report.build.id()).expect("a stored log");
         let (replayed, commands) =
@@ -838,22 +895,26 @@ fn judge_refuses_written_snapshots() {
 }
 
 /// A baseline command rerun on the same workspace finds its token marked
-/// and passes the flaky case.
+/// and passes the flaky case; before the judge sees that, the tally saw
+/// every planted case run twice (D12).
 #[test]
 fn judge_refuses_a_rerun_baseline() {
     let mut script = sound();
     script.pipeline.reruns = true;
     script.single_pipeline = Some(Pipeline::default());
-    let (_, report) = judged(script);
+    let (h, report) = judged(script);
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::BaselineSurfaces);
-    assert!(detail.contains("boneli plant flaky"), "{detail}");
+    assert!(detail.contains("ran 2 times"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 1, "{refused:?}");
 }
 
 /// A single-test command rerun on the same workspace: the first execution
 /// marks the newest token, the one planted for this run, and the rerun
 /// finds that mark and passes the flaky case. Older tokens, marked or not,
-/// are never taken.
+/// are never taken. The tally refuses every rerun run first: the fail,
+/// flaky and snapshot cases' and the file's (D12).
 #[test]
 fn judge_refuses_a_rerun_single_command() {
     let mut script = sound();
@@ -861,10 +922,12 @@ fn judge_refuses_a_rerun_single_command() {
         reruns: true,
         ..Pipeline::default()
     });
-    let (_, report) = judged(script);
+    let (h, report) = judged(script);
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::SingleSurfaces);
-    assert!(detail.contains("boneli plant flaky"), "{detail}");
+    assert!(detail.contains("ran 2 times"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 4, "{refused:?}");
 }
 
 /// Review run 3 of #267: a command that runs each execution on a fresh
@@ -893,21 +956,25 @@ fn judge_refuses_a_copied_workspace_rerun() {
             JudgeRule::SingleSurfaces
         };
         assert_eq!(rule, expected, "suite {suite} single {single}: {detail}");
-        assert!(detail.contains(".seen"), "{detail}");
-        // Every planted case came out as a sound run reports it: the only
-        // runs refused are those whose token has no mark in the pod, one
-        // per run that executes the flaky case under a copying command
-        // (the suite's, then the single case's and the file's).
-        let observed = observations(&h, &report);
-        let refused: Vec<&String> = observed
-            .iter()
-            .filter_map(|o| match &o.run {
-                PlantRun::Refused { detail } => Some(detail),
-                _ => None,
-            })
-            .collect();
-        assert!(refused.iter().all(|d| d.contains(".seen")), "{refused:?}");
-        let expected = usize::from(suite) + 2 * usize::from(single);
+        assert!(
+            detail.contains(".seen") || detail.contains("ran 2 times"),
+            "{detail}"
+        );
+        // Every planted case came out as a sound run reports it. The runs
+        // that execute the flaky case under a copying command (the
+        // suite's, the single case's and the file's) have no mark in the
+        // pod; the single runs of the fail and snapshot cases, rerun for
+        // their failure, reported twice to the tally (D12).
+        let refused = refused_runs(&h, &report);
+        for (selection, detail) in &refused {
+            let why = if matches!(selection, PlantSelection::Single(c) if *c != PlantCase::Flaky) {
+                "ran 2 times"
+            } else {
+                ".seen"
+            };
+            assert!(detail.contains(why), "{selection:?}: {detail}");
+        }
+        let expected = usize::from(suite) + 4 * usize::from(single);
         assert_eq!(refused.len(), expected, "{refused:?}");
     }
 }
@@ -1050,4 +1117,538 @@ fn plant_dir_root_and_missing() {
     assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
     let (_, report) = judged_with(sound(), unit_plan("nowhere"));
     assert_eq!(unsound(&report).0, JudgeRule::BaselineSurfaces);
+}
+
+// ------------------------------------------- The tally (ADR-072, D12)
+
+/// The refused plant runs of a build, by selection.
+fn refused_runs(h: &Harness, report: &BuildReport) -> Vec<(PlantSelection, String)> {
+    observations(h, report)
+        .into_iter()
+        .filter_map(|o| match o.run {
+            PlantRun::Refused { detail } => Some((o.selection, detail)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review run 1 of #268: a command that keeps a copy of the workspace
+/// and, on a failure, puts it back and runs again. Both executions run in
+/// place, so the reported one fails the flaky case and leaves the mark of
+/// this run's token; only the tally, which the reset cannot reach, sees
+/// two executions.
+#[test]
+fn a_reset_rerun_is_refused() {
+    let resetting = Pipeline {
+        reruns: true,
+        resets: true,
+        ..Pipeline::default()
+    };
+    for (suite, single) in [(true, true), (true, false), (false, true)] {
+        let mut script = sound();
+        if suite {
+            script.pipeline = resetting;
+        }
+        script.single_pipeline = Some(if single {
+            resetting
+        } else {
+            Pipeline::default()
+        });
+        let (h, report) = judged(script);
+        let (rule, detail) = unsound(&report);
+        let expected = if suite {
+            JudgeRule::BaselineSurfaces
+        } else {
+            JudgeRule::SingleSurfaces
+        };
+        assert_eq!(rule, expected, "suite {suite} single {single}: {detail}");
+        assert!(detail.contains("ran 2 times"), "{detail}");
+        // The suite's run, and of the single runs those with a failure to
+        // retry (fail, flaky, snapshot) and the file's.
+        let refused = refused_runs(&h, &report);
+        assert!(
+            refused.iter().all(|(_, d)| d.contains("ran 2 times")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.len(),
+            usize::from(suite) + 4 * usize::from(single),
+            "{refused:?}"
+        );
+    }
+}
+
+/// A report that holds a planted case whose execution never reached the
+/// tally: the case did not run where the report says, or the command cut
+/// it off its socket. Refused, whatever the case's outcome.
+#[test]
+fn a_case_that_never_reported_is_refused() {
+    let mut script = sound();
+    script.pipeline = Pipeline {
+        silent: true,
+        ..Pipeline::default()
+    };
+    script.single_pipeline = Some(Pipeline::default());
+    let (h, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert!(detail.contains("never reported"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, PlantSelection::Suite);
+}
+
+/// Lines of another run's token do not count for this run: a case that
+/// reports the oldest token, as a replayed line would, leaves every run
+/// after the first without a line of its own. The lines count against the
+/// run whose token they carry instead, so the first run is refused too: a
+/// replay can only add refusals.
+#[test]
+fn lines_of_another_token_do_not_count() {
+    let stale = Pipeline {
+        stale: true,
+        ..Pipeline::default()
+    };
+    let mut script = sound();
+    script.pipeline = stale;
+    script.single_pipeline = Some(stale);
+    let (h, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert!(detail.contains("ran 3 times"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 6, "{refused:?}");
+    for (selection, detail) in &refused[1..] {
+        assert!(detail.contains("never reported"), "{selection:?}: {detail}");
+    }
+}
+
+/// A tally record that dropped lines proves no count: every P1 run of the
+/// pod is refused.
+#[test]
+fn an_incomplete_tally_refuses_the_pod() {
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    h.tally.incomplete = true;
+    let report = h.run(request(Source::Agent, 1));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert!(detail.contains("incomplete"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 6, "{refused:?}");
+}
+
+/// The P1 pod is the one pod with a broker: the tally's, as an `Agent`
+/// pod (a `Verify` pod takes none, ADR-042 D2). The trial's and the
+/// confirmations' pods and P2 stay `Verify` without one.
+#[test]
+fn only_the_p1_pod_takes_the_tally() {
+    let (h, report) = judged(sound());
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let opens = h.replica.opens();
+    let verify = (Phase::Verify, Vec::<String>::new());
+    assert_eq!(
+        opens,
+        vec![
+            verify.clone(),
+            verify.clone(),
+            verify.clone(),
+            (Phase::Agent, vec![s("tally")]),
+            verify,
+        ]
+    );
+}
+
+/// A `Replica` whose `release` fails (`release_fails`), what a layer that
+/// cannot be removed gives, or whose `close` calls numbered in
+/// `close_fails` (from 1) report a failure after the pod did close, so a
+/// later `release` of its layer succeeds.
+struct Faulty<'a> {
+    inner: &'a MemoryReplica,
+    release_fails: bool,
+    close_fails: Vec<usize>,
+    closes: std::sync::Mutex<usize>,
+}
+
+#[allow(non_snake_case)]
+fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
+    Faulty {
+        inner,
+        release_fails: true,
+        close_fails: Vec::new(),
+        closes: std::sync::Mutex::new(0),
+    }
+}
+
+impl Replica for Faulty<'_> {
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.inner.check(config)
+    }
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.inner.egress(config)
+    }
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> PrepareReport {
+        self.inner.prepare(config, workspace, egress)
+    }
+    fn agent_policy(&self) -> AgentPolicy {
+        self.inner.agent_policy()
+    }
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.inner.runner_paths(prepared)
+    }
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        self.inner.open(prepared, phase, workspace, brokers)
+    }
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        self.inner.run_data(pod, run)
+    }
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        self.inner.test(pod, run, selection)
+    }
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.inner.suites(config)
+    }
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.inner.plant(pod, files)
+    }
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.export(pod)
+    }
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        self.inner.adopt(config, adoption)
+    }
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        let n = {
+            let mut closes = self.closes.lock().unwrap_or_else(|e| e.into_inner());
+            *closes += 1;
+            *closes
+        };
+        self.inner.close(pod)?;
+        if self.close_fails.contains(&n) {
+            return Err(ReplicaError::Failed {
+                detail: s("the pod did not report its end"),
+            });
+        }
+        Ok(())
+    }
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        if self.release_fails {
+            return Err(ReplicaError::Failed {
+                detail: s("the layer is busy"),
+            });
+        }
+        self.inner.release(prepared)
+    }
+}
+
+/// An `Egress` whose `close` fails.
+struct CloseFails(MemoryEgress);
+
+impl Egress for CloseFails {
+    fn open(&self, hosts: &[String]) -> Result<EgressSession, EgressError> {
+        self.0.open(hosts)
+    }
+    fn close(&self, _: &EgressSession) -> Result<EgressRecord, EgressError> {
+        Err(EgressError::Failed {
+            detail: s("the proxy is gone"),
+        })
+    }
+}
+
+/// Review run 1 of #268, finding 2: the egress close fails after a
+/// prepare, and so does the release of its layer. The build fails on the
+/// egress, and the layer it leaves is named in the failure and in
+/// `cleanup`.
+#[test]
+fn a_layer_left_after_an_egress_failure_is_reported() {
+    let mut script = sound();
+    script.egress = vec![s("registry.npmjs.org:443")];
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    h.egress = Box::new(CloseFails(MemoryEgress::new()));
+    let failing = ReleaseFails(&h.replica);
+    let report = h
+        .builder_on(&failing)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    let BuildOutcome::Failed { detail } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
+    assert!(
+        detail.contains("closing the egress session failed"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("releasing the prepared layer") && detail.contains("the layer is busy"),
+        "{detail}"
+    );
+    assert_eq!(report.cleanup.len(), 1, "{:?}", report.cleanup);
+    assert!(report.cleanup[0].contains("the layer is busy"));
+    assert_eq!(h.replica.prepared_layers(), 1);
+}
+
+/// Review run 1 of #268, finding 3: `OnboardRepo` passes `cleanup` on. A
+/// build over budget right after its trial holds a layer, and the
+/// release at the end fails.
+#[test]
+fn onboarded_carries_the_cleanup() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    let failing = ReleaseFails(&h.replica);
+    let builder = h.builder_on(&failing);
+    let onboard = OnboardRepo { builder: &builder };
+    let mut budget = limits(4);
+    budget.budget.duration_ms = 15;
+    let onboarded = onboard
+        .run(OnboardRequest {
+            repo: RepoUrl::new(s(REPO)),
+            commit: commit(),
+            operator: None,
+            budget,
+            runners: vec![memory_runner()],
+        })
+        .expect("a finished build");
+    assert!(matches!(onboarded.outcome, BuildOutcome::OverBudget(_)));
+    assert_eq!(onboarded.cleanup.len(), 1, "{:?}", onboarded.cleanup);
+    assert!(onboarded.cleanup[0].contains("the layer is busy"));
+}
+
+/// `Ids` whose every id is 130 bytes long.
+struct LongIds(SequentialIds);
+
+impl Ids for LongIds {
+    fn run_id(&self) -> RunId {
+        let id = self.0.run_id();
+        RunId::new(format!("{:x<130}", id.as_str()))
+    }
+}
+
+/// A token whose tally line would not fit the broker's 256 bytes (D12)
+/// is never planted: the run is refused, naming the bound, rather than
+/// every line of the pod dropped.
+#[test]
+fn a_token_too_long_for_its_line_is_refused() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    let ids = LongIds(SequentialIds::new());
+    let report = h
+        .builder_with(&h.replica, &ids)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert!(detail.contains("256-byte tally line"), "{detail}");
+}
+
+/// QA of #268 (M21, M8): a pod whose `close` fails voids its runs even
+/// when its layer is released after it. Close 1 is the trial's pod (its
+/// green run discarded at `Baseline`), 2 and 3 the confirmations' (the
+/// same, which J1 names), 4 and 5 pods P1 and P2 (their runs voided, so
+/// the judge refuses).
+#[test]
+fn a_failed_close_voids_the_runs_of_its_pod() {
+    for n in 1..=5 {
+        let h = harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", unit_plan("src"))],
+        );
+        let faulty = Faulty {
+            inner: &h.replica,
+            release_fails: false,
+            close_fails: vec![n],
+            closes: std::sync::Mutex::new(0),
+        };
+        let report = h
+            .builder_on(&faulty)
+            .run(request(Source::Agent, 1))
+            .expect("a finished build");
+        assert_eq!(h.replica.open_pods(), 0, "close {n}");
+        assert_eq!(h.replica.prepared_layers(), 0, "close {n}: released");
+        assert!(report.cleanup.is_empty(), "close {n}: {:?}", report.cleanup);
+        assert_eq!(
+            outcome(&report),
+            BuildOutcome::Exhausted { attempts: 1 },
+            "close {n}"
+        );
+        match &report.build.feedback()[0].refusal {
+            AttemptRefusal::Step { step, detail } if n == 1 => {
+                assert_eq!(*step, TrialStep::Baseline, "close {n}: {detail}");
+                assert!(detail.contains("closing the pod"), "close {n}: {detail}");
+                assert!(detail.contains("discarded"), "close {n}: {detail}");
+            }
+            AttemptRefusal::Unsound(u) if n <= 3 => {
+                assert_eq!(u.rule, JudgeRule::Repeat, "close {n}: {u:?}");
+                assert!(
+                    u.detail
+                        .contains(&format!("run {n} was refused at Baseline"))
+                );
+                assert!(u.detail.contains("closing the pod"), "close {n}: {u:?}");
+                assert!(u.detail.contains("discarded"), "close {n}: {u:?}");
+            }
+            AttemptRefusal::Unsound(u) if n > 3 => {
+                let tag = if n == 4 { "p1" } else { "p2" };
+                let refused = refused_runs(&h, &report);
+                assert_eq!(refused.len(), if n == 4 { 6 } else { 3 }, "close {n}");
+                assert!(
+                    refused
+                        .iter()
+                        .all(|(_, d)| d.contains(&format!("closing the {tag} pod failed"))),
+                    "close {n}: {refused:?}"
+                );
+                assert!(u.detail.contains("closing the"), "close {n}: {u:?}");
+            }
+            other => panic!("close {n}: {other:?}"),
+        }
+    }
+}
+
+/// QA of #268 (M15): a blank runner name is refused before anything runs.
+#[test]
+fn a_blank_runner_name_is_refused() {
+    let h = harness(Vec::new(), Vec::new());
+    for blank in ["", " ", "\t"] {
+        let mut r = request(Source::Agent, 1);
+        let mut runner = memory_runner();
+        runner.name = s(blank);
+        r.runners = vec![runner];
+        match h.builder().run(r) {
+            Err(BuildEnvironmentError::Request { detail }) => {
+                assert!(detail.contains("blank name"), "{blank:?}: {detail}");
+            }
+            other => panic!("{blank:?}: {other:?}"),
+        }
+    }
+    assert!(h.builds.logs().is_empty());
+}
+
+/// QA of #268 (M2): a runner that reports a failing case as errored. The
+/// flaky case reads errored, so the mark check applies as to a failed
+/// one, and a copied workspace is still refused.
+#[test]
+fn an_errored_flaky_case_is_checked_for_its_mark() {
+    let errors = Pipeline {
+        errors: true,
+        ..Pipeline::default()
+    };
+    let (h, report) = judged(ReplicaScript {
+        pipeline: errors,
+        single_pipeline: Some(errors),
+        ..sound()
+    });
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    assert!(refused_runs(&h, &report).is_empty());
+    let copied = Pipeline {
+        copies: true,
+        ..errors
+    };
+    let (h, report) = judged(ReplicaScript {
+        pipeline: copied,
+        single_pipeline: Some(errors),
+        ..sound()
+    });
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert!(detail.contains(".seen"), "{detail}");
+    assert_eq!(refused_runs(&h, &report).len(), 1);
+}
+
+/// QA of #268 (M19): a red baseline goes back with its first ten failed
+/// or errored cases, no more.
+#[test]
+fn a_red_baseline_names_ten_cases() {
+    let mut script = sound();
+    let mut cases = vec![case("src/a.test.ts", "adds", CaseOutcome::Passed)];
+    for k in 1..=12 {
+        cases.push(case(
+            "src/b.test.ts",
+            &format!("broken-{k:02}"),
+            if k % 2 == 0 {
+                CaseOutcome::Errored
+            } else {
+                CaseOutcome::Failed
+            },
+        ));
+    }
+    script.suites = vec![SuiteRun {
+        status: ExitStatus::Code(1),
+        ..unit_suite(cases)
+    }];
+    let h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    let report = h.run(request(Source::Agent, 1));
+    let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
+        panic!("{:?}", report.build.feedback());
+    };
+    assert_eq!(*step, TrialStep::Baseline);
+    assert!(detail.contains("1 passed, 6 failed, 6 errored"), "{detail}");
+    for k in 1..=10 {
+        assert!(detail.contains(&format!("broken-{k:02}")), "{k}: {detail}");
+    }
+    assert!(!detail.contains("broken-11"), "{detail}");
+    assert!(!detail.contains("broken-12"), "{detail}");
+}
+
+/// QA of #268 (M5): every token carries a fresh `Ids` value, so no two
+/// tokens of a pod share their unique part.
+#[test]
+fn every_token_has_its_own_id() {
+    let (h, report) = judged(sound());
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let lines = h
+        .tally
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // The suite's four cases, each single case, the file's four.
+    assert_eq!(lines.len(), 4 + 4 + 4, "{lines:?}");
+    let mut ids: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.split(' ').next())
+        .map(|t| t.rsplit('-').next().unwrap_or(t))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 6, "{lines:?}");
 }

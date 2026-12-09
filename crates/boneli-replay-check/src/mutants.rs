@@ -28,8 +28,8 @@ use boneli_app::{
     RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
     RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
     SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
-    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
-    WorkspaceBytes, Written,
+    SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TallySessionId, TestCase,
+    TestReport, TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -39,9 +39,9 @@ use boneli_domain::{
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
-    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryVerifier,
-    Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds, StepClock, Tree,
-    VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
+    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
+    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds,
+    StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -410,6 +410,82 @@ impl Egress for EgressMutant {
 fn egress_suite(bug: EgressBug) -> Result<(), Violation> {
     contract::egress::run(egress_mutant(bug), |egress, session, host| {
         egress.inner.connect(session, host)
+    })
+}
+
+// --------------------------------------------------------------------- Tally
+
+/// Which `Tally` clause the mutant breaks.
+#[derive(Clone, Copy, Debug)]
+enum TallyBug {
+    /// One socket for every session: each session's lines land in the
+    /// session opened first, as a tally that listens once.
+    SharedSocket,
+    /// A second `close` gives an empty record.
+    CloseTwiceOk,
+    /// The record is always complete, as a tally that drops what does not
+    /// fit and says nothing.
+    AlwaysComplete,
+}
+
+struct TallyMutant {
+    bug: TallyBug,
+    inner: MemoryTally,
+    /// The first session opened, for `SharedSocket`, and every one closed.
+    first: Mutex<Option<TallySession>>,
+    closed: Mutex<Vec<TallySessionId>>,
+}
+
+fn tally_mutant(bug: TallyBug) -> impl Fn() -> TallyMutant {
+    move || TallyMutant {
+        bug,
+        inner: MemoryTally::new(),
+        first: Mutex::new(None),
+        closed: Mutex::new(Vec::new()),
+    }
+}
+
+impl Tally for TallyMutant {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        let session = self.inner.open()?;
+        let mut first = Mutex::lock(&self.first).expect("not poisoned");
+        if first.is_none() {
+            *first = Some(session.clone());
+        }
+        Ok(session)
+    }
+
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        let closed_before = Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .contains(&session.id);
+        if closed_before && matches!(self.bug, TallyBug::CloseTwiceOk) {
+            return Ok(TallyRecord {
+                lines: Vec::new(),
+                complete: true,
+            });
+        }
+        let mut record = self.inner.close(session)?;
+        Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .push(session.id.clone());
+        if matches!(self.bug, TallyBug::AlwaysComplete) {
+            record.complete = true;
+        }
+        Ok(record)
+    }
+}
+
+fn tally_suite(bug: TallyBug) -> Result<(), Violation> {
+    contract::tally::run(tally_mutant(bug), |tally, session, bytes| {
+        let target = match tally.bug {
+            TallyBug::SharedSocket => Mutex::lock(&tally.first)
+                .expect("not poisoned")
+                .clone()
+                .unwrap_or_else(|| session.clone()),
+            _ => session.clone(),
+        };
+        tally.inner.send(&target, bytes)
     })
 }
 
@@ -5221,6 +5297,7 @@ pub fn mutants() -> Vec<Mutant> {
         })
     };
     let egress = |clause, bug| mutant("Egress", clause, move || egress_suite(bug));
+    let tally = |clause, bug| mutant("Tally", clause, move || tally_suite(bug));
     all.extend([
         build_store("create-then-load", StoreBug::LazyCreate),
         build_store("append-order", StoreBug::Reversed),
@@ -5233,6 +5310,9 @@ pub fn mutants() -> Vec<Mutant> {
         egress("close-reports-its-session", EgressBug::MergedRecords),
         egress("closed-session-is-unknown", EgressBug::CloseTwiceOk),
         egress("open-of-no-host-is-refused", EgressBug::OpensNothing),
+        tally("close-reports-its-session", TallyBug::SharedSocket),
+        tally("closed-session-is-unknown", TallyBug::CloseTwiceOk),
+        tally("dropped-lines-make-it-incomplete", TallyBug::AlwaysComplete),
     ]);
     for &operation in contract::environment_agent::OPERATIONS {
         all.push(silent_mutant("EnvironmentAgent", operation, || {

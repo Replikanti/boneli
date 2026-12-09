@@ -43,7 +43,7 @@ fn every_clause_is_killed() {
 #[test]
 fn mutant_table_covers_every_clause() {
     type SubChecks = &'static [(&'static str, &'static [&'static str])];
-    let suites: [(&str, &[&str], SubChecks); 16] = [
+    let suites: [(&str, &[&str], SubChecks); 17] = [
         ("EventStore", contract::event_store::CLAUSES, &[]),
         ("Evidence", contract::evidence::CLAUSES, &[]),
         ("Clock", contract::clock::CLAUSES, &[]),
@@ -97,6 +97,7 @@ fn mutant_table_covers_every_clause() {
             )],
         ),
         ("Egress", contract::egress::CLAUSES, &[]),
+        ("Tally", contract::tally::CLAUSES, &[]),
         ("BuildStore", contract::build_store::CLAUSES, &[]),
         (
             "Replica",

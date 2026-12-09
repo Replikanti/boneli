@@ -189,6 +189,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "sandbox.rs: impl fmt::Display for SpecProblem {",
     "sandbox.rs: impl fmt::Display for SandboxError {",
     "store.rs: impl fmt::Display for StoreError {",
+    "tally.rs: impl fmt::Display for TallyError {",
 ];
 
 /// For each case, in the given order: `patch-case <name>` and the pretty

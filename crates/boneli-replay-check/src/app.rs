@@ -31,8 +31,8 @@ use boneli_app::{
     DebugReport, DebugRequest, DebugTicket, DebugTicketError, EgressError, EventStore, Evidence,
     EvidenceError, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure,
     PreviousRunError, PullRequest, RelativePath, ReplicaError, RepoUrl, ReproductionRequest,
-    RootCauseReport, RootCauseRequest, RunLog, RunStart, SandboxError, StoreError, TreePath,
-    TriageReport, TriageRequest, Verifier, Written,
+    RootCauseReport, RootCauseRequest, RunLog, RunStart, SandboxError, StoreError, TallyError,
+    TreePath, TriageReport, TriageRequest, Verifier, Written,
 };
 use boneli_app::{
     BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
@@ -848,6 +848,15 @@ pub fn render_app_errors() -> String {
         },
     ];
     for error in egress {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    let tally = [
+        TallyError::UnknownSession,
+        TallyError::Failed {
+            detail: unavailable(),
+        },
+    ];
+    for error in tally {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     // The pod spec problems of ADR-042 (D2), every variant.

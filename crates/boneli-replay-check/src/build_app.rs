@@ -14,7 +14,7 @@
 //! fail. The two-process replay renders it with the rest ([`render`]).
 
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, BuildEnvironment, BuildEnvironmentError, BuildLog,
@@ -24,7 +24,8 @@ use boneli_app::{
     Ids, ImageExemption, ImageOrigin, JobFailure, Limits, Phase, PodLimits, PrepareReport,
     PreparedId, ProposalReport, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig,
     ReplicaError, ReplicaPodId, RepoUrl, RunData, RunnerPlants, SandboxId, Selection, Source,
-    StoreError, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, WorkspaceBytes,
+    StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase,
+    TestReport, TreePath, WorkspaceBytes,
 };
 use boneli_app::{Broker, CaseOutcome};
 use boneli_domain::{
@@ -33,7 +34,7 @@ use boneli_domain::{
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, Pipeline, ReplicaScript, Response, SequentialIds, StepClock, Tree,
+    MemoryReplica, MemoryTally, Pipeline, ReplicaScript, Response, SequentialIds, StepClock, Tree,
 };
 
 use crate::app::{FAULT, every_evidence_error, every_git_error, every_store_error};
@@ -93,6 +94,10 @@ pub enum BuildCall {
     EgressOpen,
     /// `Egress::close`.
     EgressClose,
+    /// `Tally::open`.
+    TallyOpen,
+    /// `Tally::close`.
+    TallyClose,
     /// `Git::fetch_base`.
     FetchBase,
     /// `Git::read`.
@@ -167,6 +172,22 @@ pub fn every_egress_error() -> Vec<EgressError> {
     all
 }
 
+/// Every `TallyError` variant, chained the same way.
+pub fn every_tally_error() -> Vec<TallyError> {
+    let mut all = Vec::new();
+    let mut next = Some(TallyError::UnknownSession);
+    while let Some(error) = next {
+        next = match &error {
+            TallyError::UnknownSession => Some(TallyError::Failed {
+                detail: String::from(FAULT),
+            }),
+            TallyError::Failed { .. } => None,
+        };
+        all.push(error);
+    }
+    all
+}
+
 /// How an injected fault fails a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildFaultKind {
@@ -177,6 +198,8 @@ pub enum BuildFaultKind {
     Replica(ReplicaError),
     /// An egress call returns this error.
     Egress(EgressError),
+    /// A tally call returns this error.
+    Tally(TallyError),
     /// A git call returns this error.
     Git(GitError),
     /// A build-store call returns this error.
@@ -195,6 +218,7 @@ impl BuildFaultKind {
             BuildFaultKind::Fails => String::from("fails"),
             BuildFaultKind::Replica(e) => format!("replica-{e:?}"),
             BuildFaultKind::Egress(e) => format!("egress-{e:?}"),
+            BuildFaultKind::Tally(e) => format!("tally-{e:?}"),
             BuildFaultKind::Git(e) => format!("git-{e:?}"),
             BuildFaultKind::Store(e) => format!("store-{e:?}"),
             BuildFaultKind::Evidence(e) => format!("evidence-{e:?}"),
@@ -233,6 +257,10 @@ impl BuildCall {
             BuildCall::EgressOpen | BuildCall::EgressClose => every_egress_error()
                 .into_iter()
                 .map(BuildFaultKind::Egress)
+                .collect(),
+            BuildCall::TallyOpen | BuildCall::TallyClose => every_tally_error()
+                .into_iter()
+                .map(BuildFaultKind::Tally)
                 .collect(),
             BuildCall::FetchBase
             | BuildCall::Read
@@ -310,6 +338,8 @@ pub struct BuildPlayed {
     pub prepared_layers: usize,
     /// The egress sessions still open after the last request.
     pub open_sessions: usize,
+    /// The tally sessions still open after the last request.
+    pub open_tally_sessions: usize,
 }
 
 #[derive(Debug, Default)]
@@ -367,6 +397,17 @@ impl<P> Recording<'_, P> {
     ) -> Result<T, EgressError> {
         match self.recorder.record(call) {
             Some(BuildFaultKind::Egress(error)) => Err(error),
+            _ => run(),
+        }
+    }
+
+    fn tally<T>(
+        &self,
+        call: BuildCall,
+        run: impl FnOnce() -> Result<T, TallyError>,
+    ) -> Result<T, TallyError> {
+        match self.recorder.record(call) {
+            Some(BuildFaultKind::Tally(error)) => Err(error),
             _ => run(),
         }
     }
@@ -508,6 +549,16 @@ impl Egress for Recording<'_, ConnectingEgress> {
     }
 }
 
+/// The scenario's tally: the one the replica's pods report to.
+impl Tally for Recording<'_, Arc<MemoryTally>> {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        self.tally(BuildCall::TallyOpen, || self.inner.open())
+    }
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        self.tally(BuildCall::TallyClose, || self.inner.close(session))
+    }
+}
+
 impl Git for Recording<'_, MemoryGit> {
     fn fetch_base(&self, repo: &RepoUrl, base: &CommitSha) -> Result<CheckoutId, GitError> {
         self.git(BuildCall::FetchBase, || self.inner.fetch_base(repo, base))
@@ -608,8 +659,15 @@ pub fn play(scenario: &BuildAppScenario) -> BuildPlayed {
         inner: MemoryEnvironmentAgent::new(scenario.agent.clone()),
         recorder: &recorder,
     };
+    let reported = Arc::new(MemoryTally::new());
     let replica = Recording {
-        inner: MemoryReplica::new(scenario.configs.clone()).with_policy(policy()),
+        inner: MemoryReplica::new(scenario.configs.clone())
+            .with_policy(policy())
+            .with_tally(Arc::clone(&reported)),
+        recorder: &recorder,
+    };
+    let tally = Recording {
+        inner: reported,
         recorder: &recorder,
     };
     let git = Recording {
@@ -646,6 +704,7 @@ pub fn play(scenario: &BuildAppScenario) -> BuildPlayed {
         replica: &replica,
         git: &git,
         egress: &egress,
+        tally: &tally,
         builds: &builds,
         evidence: &evidence,
         clock: &clock,
@@ -672,6 +731,7 @@ pub fn play(scenario: &BuildAppScenario) -> BuildPlayed {
         open_pods: replica.inner.open_pods(),
         prepared_layers: replica.inner.prepared_layers(),
         open_sessions: egress.inner.0.open_sessions().len(),
+        open_tally_sessions: tally.inner.open_sessions().len(),
     }
 }
 

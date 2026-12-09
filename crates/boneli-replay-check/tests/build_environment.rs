@@ -72,9 +72,10 @@ fn hand_written_outcomes() {
             (
                 played.open_pods,
                 played.prepared_layers,
-                played.open_sessions
+                played.open_sessions,
+                played.open_tally_sessions
             ),
-            (0, 0, 0),
+            (0, 0, 0, 0),
             "{}",
             scenario.name
         );
@@ -104,6 +105,8 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         BuildCall::Release,
         BuildCall::EgressOpen,
         BuildCall::EgressClose,
+        BuildCall::TallyOpen,
+        BuildCall::TallyClose,
         BuildCall::FetchBase,
         BuildCall::Snapshot,
         BuildCall::Diff,
@@ -140,19 +143,20 @@ fn the_matrix_covers_every_call_the_builder_makes() {
 
 /// What a faulted call may leave behind: the pod whose close failed, the
 /// layer whose release failed or that this pod still uses, the egress
-/// session whose close failed.
-fn may_leave(scenario: &BuildAppScenario) -> (usize, usize, usize) {
+/// session and the tally session whose close failed.
+fn may_leave(scenario: &BuildAppScenario) -> (usize, usize, usize, usize) {
     let call = scenario.fault.as_ref().map(|f| f.call);
     (
         usize::from(call == Some(BuildCall::Close)),
         usize::from(matches!(call, Some(BuildCall::Release | BuildCall::Close))),
         usize::from(call == Some(BuildCall::EgressClose)),
+        usize::from(call == Some(BuildCall::TallyClose)),
     )
 }
 
 /// Every fault ends the build closed: no panic, no stalled build, no
 /// `Ready`, every pod closed and every layer released that the adapters
-/// let go of, a layer left behind named in `cleanup` or in a refusal, and
+/// let go of, a layer left behind named in `cleanup`, and
 /// every stored log replays to the build `run` returned.
 #[test]
 fn every_fault_fails_closed() {
@@ -171,10 +175,11 @@ fn every_fault_fails_closed() {
             .expect("the base exists")
             .1;
         let name = &scenario.name;
-        let (pods, layers, sessions) = may_leave(&scenario);
+        let (pods, layers, sessions, tallies) = may_leave(&scenario);
         assert!(played.open_pods <= pods, "{name}: {played:?}");
         assert!(played.prepared_layers <= layers, "{name}: {played:?}");
         assert!(played.open_sessions <= sessions, "{name}: {played:?}");
+        assert!(played.open_tally_sessions <= tallies, "{name}: {played:?}");
         let result = &played.results[0];
         match result {
             Ok(report) => {
@@ -187,16 +192,13 @@ fn every_fault_fails_closed() {
                     assert_eq!(played.logs, base.logs, "{name}: a fault ended Ready");
                     invisible += 1;
                 }
-                // A layer left behind is named: in `cleanup` or in the
-                // refusal of the run it voided.
-                if played.prepared_layers > 0 {
-                    let said = format!("{report:?}");
-                    assert!(
-                        !report.cleanup.is_empty()
-                            || said.contains("releasing the prepared layer failed"),
-                        "{name}: {report:?}"
-                    );
-                }
+                // A layer left behind is named in `cleanup` (review run 1
+                // of #268), and `cleanup` names nothing that was released.
+                assert_eq!(
+                    report.cleanup.len(),
+                    played.prepared_layers,
+                    "{name}: {report:?}"
+                );
                 let (id, log) = played
                     .logs
                     .iter()
