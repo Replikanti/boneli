@@ -2828,25 +2828,33 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 259,
+   "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
+   "epic": null,
+   "order": 111,
+   "state": "claimed",
+   "owner": "e3846740",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-09T00:10:20+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:06:47+00:00",
-   "issue": 248,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-08T16:06:55+00:00",
-   "issue": 14,
-   "from": "ready",
-   "to": "claimed",
-   "by": "dcfe580b",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-08T16:06:55+00:00",
    "issue": 249,
@@ -3230,6 +3238,22 @@
    "to": "implementing",
    "by": "6aa4b29a",
    "note": "PR 1 merged (#239); PR 2 (boneli-verifier-replica, citations + reproduction gate) implementing"
+  },
+  {
+   "at": "2026-12-09T00:10:20+00:00",
+   "issue": 259,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-09T00:10:20+00:00",
+   "issue": 259,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e3846740",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3255,10 +3279,11 @@
   248,
   250,
   251,
-  257
+  257,
+  259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:03:55+00:00",
+ "updated_at": "2026-12-09T00:10:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
