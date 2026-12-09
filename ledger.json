@@ -2642,16 +2642,16 @@
    "title": "boneli-sandbox-linux: total disk budget over all sealed layers",
    "epic": null,
    "order": 103,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "01df9cee",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T19:07:36+00:00",
+   "note": "",
+   "updated_at": "2026-12-09T09:34:56+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -2858,14 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:40:00+00:00",
-   "issue": 14,
-   "from": "plan-review",
-   "to": "plan-review",
-   "by": "dispatch",
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
-  },
   {
    "at": "2026-12-08T16:52:17+00:00",
    "issue": 243,
@@ -3257,6 +3249,14 @@
    "to": "implementing",
    "by": "dcfe580b",
    "note": null
+  },
+  {
+   "at": "2026-12-09T09:34:56+00:00",
+   "issue": 232,
+   "from": "ready",
+   "to": "claimed",
+   "by": "01df9cee",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3282,7 +3282,7 @@
   251
  ],
  "xopen": [],
- "updated_at": "2026-12-09T09:34:48+00:00",
+ "updated_at": "2026-12-09T09:34:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
