@@ -146,10 +146,10 @@
    "epic": 25,
    "order": 24,
    "state": "implementing",
-   "owner": "6aa4b29a",
+   "owner": "826ce4c2",
    "pr": 261,
-   "note": "PR 1 #239 + PR 2 #261 merged; next PR 3: fix gate (third run, excluded files after #253)",
-   "updated_at": "2026-12-09T15:21:05+00:00",
+   "note": "taken over from 6aa4b29a",
+   "updated_at": "2026-12-09T18:57:10+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2883,14 +2883,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T19:07:36+00:00",
-   "issue": 232,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-08T19:54:45+00:00",
    "issue": 249,
    "from": "implementing",
@@ -3281,6 +3273,14 @@
    "to": "implementing",
    "by": "dcfe580b",
    "note": "PRs 1-3/7 merged (#263, #264, #267); PR 4 in progress"
+  },
+  {
+   "at": "2026-12-09T18:57:10+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "826ce4c2",
+   "note": "taken over from 6aa4b29a"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T18:18:02+00:00",
+ "updated_at": "2026-12-09T18:57:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
