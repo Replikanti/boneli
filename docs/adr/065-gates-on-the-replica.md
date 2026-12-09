@@ -9,10 +9,12 @@ ADR-002 D2 run on a replica of the application (ADR-058), through a
 ADR fixes what the `Replica` port gives those gates: D1, a selection
 that runs every case of one test file, with the report shapes measured
 in pods; D2, the workspace paths the test runner loads besides the
-tests, which a diff under verification must not change. D3 to D8 (the
-citation rule, the reproduction test's shape, the runner-path rule on a
-diff, the outcome mapping, "previously green" and the numbers) come with
-parts 2 and 3 of #17, and part 3 accepts this ADR.
+tests, which a diff under verification must not change. Part 2 of #17
+adds the adapter, `boneli-verifier-replica`, and D3 to D6: the citation
+rule, the reproduction test's shape, the runner-path rule on a diff
+(with the babel-plugin-macros names D2 requires) and the outcome
+mapping, with D1's comparison against the base run. D7 ("previously
+green") and D8 (the numbers) come with part 3, which accepts this ADR.
 
 ## Context
 
@@ -341,6 +343,186 @@ configuration. Duplicates are found through a set, so an agent's
 configuration of 65,536 entries costs O(n log n) comparisons, where a
 scan of the list would make about 2.1 × 10⁹.
 
+### The adapter (part 2)
+
+`boneli-verifier-replica` implements `Verifier` over the `Git` and
+`Replica` ports and nothing else: `ReplicaVerifier<G, R>` holds both
+behind `Arc`s, as `ReplicaPods` holds its ports, with a
+`VerifierConfig { repo, prepared }` per run (#32 builds it from the
+run's `DebugRequest.repo` and the replica it prepared from the run's
+base). Every call fetches the base itself, so calls are stateless and
+none trusts an earlier one. Every port error becomes a `JobFailure`
+whose detail is `<step>: <the port's error>` (`fetch_base`, `read`,
+`apply`, `patch_between`, `runner_paths`, `snapshot`, `open`, `test`,
+`close`), at 0 µUSD. No external crate and no support crate: the
+domain and the application only, with `boneli-memory` as a
+dev-dependency. Until part 3, `verify_fix` fetches the base and then
+fails closed ("the fix gate is not implemented yet"); nothing wires the
+crate before #32. The crate is on the always-review list (#17 STOP 1,
+decision 5).
+
+### D3. Citations
+
+One `Git::fetch_base`, then one `Git::read` per distinct path, in the
+order of the first citation that needs it, so a citation list costs
+one read per file however often a file is cited.
+
+- **`Unverifiable`**: the domain's own precheck refuses the citation
+  (`gate::citation_problem`: the path rule of ADR-002 D2, line 0, a
+  blank quote, a SHA other than the base). The domain checks this before
+  it asks, and the adapter applies it again instead of relying on that;
+  a blank quote would otherwise match any blank line. Also
+  `Unverifiable`: `read` gives no file (absent, a directory, a symlink, a
+  gitlink, a path through a linked directory: `boneli-git-cli` reads
+  through `ls-tree` and takes only modes `100644` and `100755`), or the
+  start line is past the end. A path is literal: `~/x`, `file:x`,
+  look-alike dots and a case variant of an existing path are absent
+  paths, so `Unverifiable`, and a path the rule refuses is never read.
+- **`Mismatch`**: the start line exists and the text differs, including
+  a quote that runs past the end of the file.
+- **`Verified`** otherwise.
+
+**Lines.** Both the file and the quote split on `\n` only, with one
+trailing `\r` removed per line, so a CRLF file verifies an LF quote. A
+text that ends in `\n` loses exactly one empty last element: `a\n` is
+one line, `\n` one empty line, the empty file no line, and the quote
+`x\n\n` is `x` followed by a required blank line. A file with `\r`-only
+line ends is one line. Each line is compared byte for byte after ASCII
+space (0x20) and tab (0x09) are trimmed at both ends, because an agent
+quoting code commonly drops or changes indentation. Nothing else is
+normalized: a no-break space, an ideographic space, a Cyrillic letter, a
+fullwidth letter, a zero-width character, a tab for a space inside the
+line or a case change is a mismatch, and a file that is not UTF-8 is
+compared as bytes.
+
+**Arithmetic.** A quote of `k` lines at line `n` of a file of `L` lines
+needs `n + k − 1 ≤ L`, computed in `u64`: `n ≤ 4,294,967,295` and `k` is
+at most the quote's bytes plus 1, so it cannot overflow. Citations have
+no count cap of their own: their number is bounded by the root-cause
+job's output limit (the shortest citation object,
+`{"path":"a","line":1,"quote":"q"}`, is 32 B plus a comma), and their
+time by the run's duration budget, which charges the verify job (ADR-002
+D3).
+
+### D4. The reproduction test's shape
+
+The reproduction test is a diff in the `Git` adapter's format (the
+agent adapter's `Git::diff` of its export). Applied to the base, the
+patch from the base to the result (`Git::patch_between`) must be
+`Ok(Ok(patch))` with exactly one change, absent on the base
+(`before: None`) and an `EntryKind::File` after, at a path
+`RelativePath::parse` accepts. So the test cannot edit application code
+that the fix would then revert, cannot remove or replace a file, and
+cannot add a symlink, an executable or a gitlink. A diff that does not
+apply, a path that is not UTF-8 (`Ok(Err(UnreadablePath))`), 0 or 2
+changes, a modified or deleted file and any other kind are a
+`JobFailure` before any pod exists. The detail names the rule and the
+count or kind, never the agent's bytes or path. Whether a suite takes
+the file is the replica's to say: a file no suite takes is `Selection`
+from `test`, a `JobFailure` here.
+
+### D5. What a diff must not touch
+
+Applied to every change and every base symlink of a patch: in part 2 to
+the reproduction test's, in part 3 to the test's and to the fix's.
+Every refusal is a `JobFailure` before any pod exists, naming the rule,
+the change's index and the operator's runner path, never the agent's
+path.
+
+- **Runner paths** (D2): a change at a runner path, beneath one or above
+  one (a file or link replacing a directory that holds one) is refused.
+  Paths compare as written: `Setup/vitest.ts`, `setup/vitest.ts ` and
+  `setup/vіtest.ts` (a Cyrillic `і`) pass, because the runner loads the
+  exact path.
+- **Base symlinks** (`Patch::base_links`) at, above or beneath a runner
+  path refuse the run, whatever the diff changes: the runner would load
+  the link's target, which a diff can change without touching the
+  listed path. The detail tells the operator to list the target instead.
+- **babel-plugin-macros names** (D2's requirement). A change is refused
+  when the last component of its path is one of the plugin's
+  configuration names (babel-plugin-macros 3.1.0's cosmiconfig
+  `searchPlaces`: `package.json`, which holds its `babelMacros` key,
+  `.babel-plugin-macrosrc` and its `.json`, `.yaml`, `.yml` and `.js`
+  forms, and `babel-plugin-macros.config.js`), or when any component of
+  its path names a module the plugin loads as a macro: it ends in
+  `macro` (an import of `x/macro` or `x.macro` resolves that file, or
+  that folder's index), it ends in `macro` once its last extension is
+  removed (`macro.js`, `x.macro.ts`), or it holds `.macro.`
+  (`x.macro.cjs`, and `x.macro.test.ts`, which the requirement names as
+  `*.macro.*`). The match is exact, as the plugin's pattern
+  (`/[./]macro(\.c?js)?$/`) and Linux's module resolution are: `Macro.ts`
+  and `macros.ts` pass. A base symlink under such a name refuses the run:
+  the plugin would load its target, which the name rule never sees.
+  - **On every replica**, not only those whose runner compiles macros.
+    The port does not say what a runner's plugins do, and a flag would be
+    one more configuration key whose omission protects nothing, the
+    failure mode D2 makes `runner_paths` required to avoid. The cost is
+    over-refusal of rare names: a fix to a file named `*macro*` or a
+    `package.json` (already refused by ADR-013 as a manifest) in a
+    repository that does not use the plugin, and a repository with a
+    symlink under such a name cannot be verified at all.
+  - Any change counts, a removal included: removing a configuration or a
+    macro module changes what the runner's process loads.
+- **Cost**: at most 65,536 runner paths (D2) per change; a reproduction
+  test has one change, and a fix within ADR-013's default 25-file limit
+  costs at most 25 × 65,536 = 1,638,400 prefix comparisons, plus the
+  same per base symlink.
+
+### D6. The outcome of a `File` run
+
+The reproduction gate runs, in this order: `fetch_base`; `apply` of the
+test; `patch_between`; the shape rule (D4); `runner_paths` of the
+prepared replica and D5; `snapshot` of the base with the test; one
+`open` of a `Verify` pod with no broker and that snapshot as its
+workspace; `test` with run `verify-file` and `Selection::File` of the
+test's path; `close`. The pod is closed on every path once it is open.
+A `close` that fails after an observation discards the observation and
+is a `JobFailure` naming the close's error and the status it discarded;
+a `test` and a `close` that both fail are one `JobFailure` naming both.
+A status is never returned past a pod that may still hold the run.
+
+The report maps to a `TestStatus` by the first row that matches:
+
+| # | Observation | `TestStatus` |
+|---|---|---|
+| 1 | a run's status `TimedOut` | `TimedOut` |
+| 2 | a run's status `Signal(_)` | `Errored` |
+| 3 | not exactly one `SuiteRun`, or no case | `Unknown` |
+| 4 | any case `Errored` | `Errored` |
+| 5 | any case `Skipped` (`.skip`, `.todo`) | `Unknown` |
+| 6 | a case named after the file (D1's rule): failed, it is the runner's load failure; otherwise it is no test | `FailedToBuild`, else `Unknown` |
+| 7 | a case `Failed`, status `Code(0)` | `Unknown`: the exit and the report disagree |
+| 8 | a case `Failed`, status `Code(n ≠ 0)` | `FailedOnAssertion` |
+| 9 | every case `Passed`, status `Code(0)`, the report green | `Passed` |
+| 10 | every case `Passed`, otherwise | `Errored` for `Code(n ≠ 0)`, else `Unknown` |
+
+Only `FailedOnAssertion` passes the reproduction gate (ADR-002 D2). One
+failing case beside two passing ones is row 8: the file reproduces; a
+`Failed` beside an `Errored` case is row 4. Row 6 rests on D1's measured
+load failures (a syntax error, a missing import or `require`, a late
+failure after the file's tests in Node, and vitest 4.1.12's file with no
+test are one failed case named after the file) and only ever maps away
+from `FailedOnAssertion`, so a test that cannot load never counts as a
+reproduction. A passed case named after the file is `Selection` in the
+adapter already (D1); if one reaches the map, row 6 makes it `Unknown`.
+Row 9 also requires the report's own `green`, so a map and an adapter
+that disagree give `Unknown`. The rule of D1 that recognises a case
+named after the file is copied from `boneli-replica-toml`'s verdict,
+because an adapter cannot depend on another; both carry the same rule
+and the same cases.
+
+**D1's comparison** (the requirement on parts 2 and 3) is
+`outcome::file_status_against(after, base, file)`: the same map, and a
+`Passed` becomes `Unknown` unless `after.not_passed_from(base)` is
+empty, so every case the base run of the file reported, by suite, file
+and name, is passed as many times. A report of a passed first test whose
+second test vanished maps to `Passed` alone and to `Unknown` against a
+base run that reported both. The reproduction gate has no earlier run of
+the file to compare with (the file is new on the base), and a vanished
+case there leaves a report that maps to `Passed`, which fails the gate;
+the fix gate (part 3) judges its run of the file on base plus the fix
+against a run of the same file on base plus the test, never alone.
+
 ## Consequences
 
 - The `Replica` port gains a selection and a method; `MemoryReplica`,
@@ -362,6 +544,15 @@ scan of the list would make about 2.1 × 10⁹.
   the only layer under it. #14's proposals must carry the key.
 - **Negative:** a diff that must change a runner path (a fix in a setup
   file) is refused, though it may be correct (part 2, D5).
+- **Negative:** the babel-plugin-macros names are refused on every
+  replica (D5), so a fix to a file named `*macro*` is refused even where
+  no runner compiles macros, and a repository with a symlink under such
+  a name, or at, above or beneath a runner path, cannot be verified until
+  its configuration changes.
+- **Negative:** a citation whose quote re-indents the code passes (space
+  and tab are trimmed), and one that changes any other character fails;
+  a quote with a no-break space copied from a rendered page is a
+  `Mismatch`.
 
 ## Alternatives considered
 

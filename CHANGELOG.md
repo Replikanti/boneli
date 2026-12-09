@@ -1960,6 +1960,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   appends failed with `Cannot fork` under load, as 2 of 5
   `oci-acceptance` runs of `replica::artifact_placement` did; at 5, none
   of 1,800.
+- `boneli-verifier-replica` (part 2 of #17, ADR-065 D3 to D6, still
+  proposed): the `Verifier` adapter over the `Git` and `Replica` ports,
+  with no other dependency. `verify_citations` reads each cited path
+  once from the fetched base and compares the quote line by line, with
+  `\r\n` read as `\n` and ASCII spaces and tabs trimmed at both ends and
+  nothing else normalized; the domain's precheck is applied again, a
+  path that is no regular file or a start line past the end is
+  `Unverifiable`, and other text, a quote past the end included, is
+  `Mismatch`. `check_reproduction` requires the test to add exactly one
+  regular file, refuses a test that touches a runner path (equal,
+  beneath or above) or a babel-plugin-macros configuration or macro
+  module name, and refuses a base symlink at such a path, all before any
+  pod; then it runs the file whole in one `Verify` pod with no broker,
+  opened from the snapshot of the base with the test, closes the pod on
+  every path and maps the report to a `TestStatus` (a failed case named
+  after the file is `FailedToBuild`, a skipped case `Unknown`).
+  `outcome::file_status_against` applies ADR-065 D1's comparison with
+  the base run of the same file for the fix gate. `verify_fix` fails
+  closed until part 3. Nothing wires the crate yet (#32).
 
 ### Changed
 

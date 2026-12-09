@@ -1,0 +1,137 @@
+//! Boneli adapter: the `Verifier` port on the `Git` and `Replica` ports
+//! (#17, ADR-065; ADR-004 D3; `docs/ARCHITECTURE.md`, "Debugging line").
+//!
+//! Every observation the gates of ADR-002 D2 decide on comes from here, so
+//! every rule fails closed: what the verifier cannot tell is `Unknown`,
+//! `Unverifiable` or a [`JobFailure`], never a pass.
+//!
+//! - **Citations** (ADR-065, D3): one `Git::fetch_base`, then one
+//!   `Git::read` per distinct path, and each quote compared line by line
+//!   with the file at the base ([`citations`]).
+//! - **The reproduction gate**: the reproduction test is exactly one new
+//!   regular file (D4, [`shape`]); neither it nor any change of a diff may
+//!   touch a path the test runner loads, nor a name babel-plugin-macros
+//!   loads as code (D5, [`runner_paths`]); the file runs whole
+//!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
+//!   `Git::snapshot` of the base with the test applied and nothing else;
+//!   and its report maps to a `TestStatus` (D6, [`outcome`]).
+//! - **The fix gate** comes with part 3 of #17; until then `verify_fix`
+//!   fails closed.
+//!
+//! Every call fetches the base itself, so calls are stateless and none
+//! trusts an earlier one. The verifier spends no provider budget: every
+//! failure costs 0 µUSD.
+#![doc(test(attr(forbid(unsafe_code))))]
+
+mod citations;
+pub mod outcome;
+mod reproduction;
+mod runner_paths;
+mod shape;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use boneli_app::{
+    CheckoutId, Git, GitError, JobFailure, PreparedId, Replica, ReplicaError, RepoUrl, Verifier,
+};
+use boneli_domain::{Citation, CitationStatus, CommitSha, FixChecks, TestStatus};
+
+/// What one run's verifier works on: the run's repository and the replica
+/// prepared from the run's base. Both are per run: the composition root
+/// (#32) builds a verifier from the run's `DebugRequest.repo` and the
+/// layer it prepared for that base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifierConfig {
+    /// The repository the base is fetched from.
+    pub repo: RepoUrl,
+    /// The replica prepared from the run's base; every pod opens from it,
+    /// and its runner paths are the ones the diffs are checked against.
+    pub prepared: PreparedId,
+}
+
+/// The `Verifier` port on a `Git` and a `Replica` (ADR-065).
+pub struct ReplicaVerifier<G: ?Sized, R: ?Sized> {
+    git: Arc<G>,
+    replica: Arc<R>,
+    config: VerifierConfig,
+}
+
+impl<G: ?Sized, R: ?Sized> std::fmt::Debug for ReplicaVerifier<G, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaVerifier")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: Git + ?Sized, R: Replica + ?Sized> ReplicaVerifier<G, R> {
+    /// A verifier for one run.
+    pub fn new(git: Arc<G>, replica: Arc<R>, config: VerifierConfig) -> ReplicaVerifier<G, R> {
+        ReplicaVerifier {
+            git,
+            replica,
+            config,
+        }
+    }
+
+    /// Fetches the base: the first step of every call.
+    fn fetch(&self, base: &CommitSha) -> Result<CheckoutId, JobFailure> {
+        self.git
+            .fetch_base(&self.config.repo, base)
+            .map_err(|e| git_failure("fetch_base", &e))
+    }
+}
+
+/// A failure of one step: the step's name and the port's error. The
+/// detail is never blank: the step's name is not.
+pub(crate) fn failure(step: &str, error: &str) -> JobFailure {
+    JobFailure::new(&format!("{step}: {error}"), "", 0)
+}
+
+pub(crate) fn git_failure(step: &str, error: &GitError) -> JobFailure {
+    failure(step, &error.to_string())
+}
+
+pub(crate) fn replica_failure(step: &str, error: &ReplicaError) -> JobFailure {
+    failure(step, &error.to_string())
+}
+
+impl<G: Git + ?Sized, R: Replica + ?Sized> Verifier for ReplicaVerifier<G, R> {
+    fn check_reproduction(&self, base: &CommitSha, test: &[u8]) -> Result<TestStatus, JobFailure> {
+        let checkout = self.fetch(base)?;
+        reproduction::check(
+            &*self.git,
+            &*self.replica,
+            &self.config.prepared,
+            &checkout,
+            test,
+        )
+    }
+
+    fn verify_citations(
+        &self,
+        base: &CommitSha,
+        citations: &[Citation],
+    ) -> Result<Vec<CitationStatus>, JobFailure> {
+        let checkout = self.fetch(base)?;
+        citations::verify(&*self.git, &checkout, base, citations)
+    }
+
+    fn verify_fix(
+        &self,
+        base: &CommitSha,
+        _diff: &[u8],
+        _test: &[u8],
+    ) -> Result<FixChecks, JobFailure> {
+        // The base is fetched first, so a base that cannot be had fails
+        // with its own cause; the gate itself is part 3 of #17 and fails
+        // closed until then. Nothing wires this crate before #32.
+        self.fetch(base)?;
+        Err(failure(
+            "verify_fix",
+            "the fix gate is not implemented yet, so no fix passes it",
+        ))
+    }
+}
