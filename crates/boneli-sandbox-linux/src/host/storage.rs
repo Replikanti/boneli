@@ -1250,6 +1250,84 @@ fn destroy_keeps_the_charge_until_release() {
     assert_eq!(host.layer_dirs(), 0);
 }
 
+/// ADR-073 D3 and D4: a release whose removal fails keeps the layer's
+/// charge as `removing`, and the adapter tries the removal again. With the
+/// layers directory at mode 0500 no layer directory can be unlinked. A
+/// (`a/f` of 400 KiB) and B (`b/f` of 700 KiB) do not fit the 1 MiB total
+/// together, as in `total_budget_refuses_the_second_layer`: B seals only
+/// once the seal itself removed A's directory. B's failed removal is then
+/// finished by the next `create`.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn failed_layer_removal_is_retried_by_seal_and_create() {
+    const TOTAL: u64 = 1 << 20;
+    let _runs = shared();
+    let host = Host::with_total("total-retry", DEFAULT_LAYER_DISK_BUDGET, TOTAL);
+    let layers = host.root.join("layers");
+    let mode = |mode: u32| {
+        fs::set_permissions(&layers, fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    let id = host.pod(&prepare());
+    host.sh(
+        &id,
+        "mkdir a b && perl -e 'print \"x\" x 409600' > a/f && \
+         perl -e 'print \"x\" x 716800' > b/f",
+    );
+    let a = host
+        .adapter
+        .seal(&id, &[path("a")])
+        .unwrap_or_else(|e| panic!("seal a: {e}"));
+    let a_charge = host.adapter.layer_charge(&a).expect("a live layer");
+    mode(0o500);
+    let why = detail(host.adapter.release(&a));
+    assert!(why.contains("remove"), "{why}");
+    assert_eq!(
+        host.layer_dirs(),
+        1,
+        "a run as root removes it: this test needs a user"
+    );
+    assert_eq!(host.adapter.layer_charge(&a), None, "unknown from here on");
+    assert_eq!(
+        host.adapter.layer_disk(),
+        crate::LayerDisk {
+            budget: TOTAL,
+            kept: 0,
+            sealing: 0,
+            removing: a_charge,
+        }
+    );
+    mode(0o700);
+    // The seal retries A's removal before its grant, so B fits.
+    let b = host
+        .adapter
+        .seal(&id, &[path("b")])
+        .unwrap_or_else(|e| panic!("seal b: {e}"));
+    let b_charge = host.adapter.layer_charge(&b).expect("a live layer");
+    assert!(a_charge + b_charge > TOTAL, "{a_charge} + {b_charge}");
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, b_charge));
+    assert_eq!(host.layer_dirs(), 1, "only B's directory");
+    mode(0o500);
+    let why = detail(host.adapter.release(&b));
+    assert!(why.contains("remove"), "{why}");
+    mode(0o700);
+    assert_eq!(
+        host.adapter.layer_disk(),
+        crate::LayerDisk {
+            budget: TOTAL,
+            kept: 0,
+            sealing: 0,
+            removing: b_charge,
+        }
+    );
+    // A create retries B's removal.
+    let other = host.pod(&prepare());
+    assert_eq!(host.adapter.layer_disk(), kept(TOTAL, 0));
+    assert_eq!(host.layer_dirs(), 0);
+    for id in [&id, &other] {
+        host.adapter.destroy(id).expect("destroy");
+    }
+}
+
 /// The directory of the disk fixtures of CI's `sandbox` legs (ADR-064):
 /// file systems loop-mounted as root on the throwaway runner, listed in
 /// its file `fixtures`. Unset or empty, `seal_disk_budget_on_real_file_systems`
