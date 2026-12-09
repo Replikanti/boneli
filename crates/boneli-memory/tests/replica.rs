@@ -3,17 +3,35 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, ExitStatus, ImageOrigin, Phase, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, Selection, SuiteRun, TestCase, WorkspaceBytes,
+    Broker, BrokerName, CaseFailure, CaseOutcome, ExitStatus, FailureKind, ImageOrigin, Phase,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, Selection, SuiteRun, TestCase,
+    WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{MemoryReplica, ReplicaScript};
 
+/// A case as a report gives it: a failed or errored case with the one
+/// failure or error the report wrote for it, a passed or skipped one with
+/// none.
 fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    let kind = match outcome {
+        CaseOutcome::Failed => Some(FailureKind::Failure),
+        CaseOutcome::Errored => Some(FailureKind::Error),
+        CaseOutcome::Passed | CaseOutcome::Skipped => None,
+    };
     TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures: kind
+            .map(|kind| CaseFailure {
+                kind,
+                type_name: Some(String::from("AssertionError")),
+                message: Some(String::from("expected 1 to be 2")),
+                text: String::new(),
+            })
+            .into_iter()
+            .collect(),
     }
 }
 

@@ -211,6 +211,7 @@ fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures: crate::junit::failures_for(outcome),
     }
 }
 

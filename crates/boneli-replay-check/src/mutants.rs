@@ -17,15 +17,15 @@ use std::sync::Mutex;
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Agent, BranchName, Broker, BrokerName, CaseOutcome, CheckoutId, Clock,
+    Agent, BranchName, Broker, BrokerName, CaseFailure, CaseOutcome, CheckoutId, Clock,
     Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
-    DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FixRequest, Forge,
-    ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore,
-    JobFailure, LayerRef, Limits, Phase, PodLimits, PreparedId, PullRequest, Pulled, Refusal,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
-    SnapshotSource, StoreError, SuiteRun, TestCase, TestReport, TreePath, TriageReport,
+    DatabaseCopy, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
+    FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
+    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PreparedId, PullRequest,
+    Pulled, Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog,
+    RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals,
+    SnapshotId, SnapshotSource, StoreError, SuiteRun, TestCase, TestReport, TreePath, TriageReport,
     TriageRequest, Verifier, WorkspaceBytes, Written,
 };
 use boneli_domain::{
@@ -3544,6 +3544,8 @@ enum ReplicaBug {
     SkippedSinglePasses,
     /// A file is judged by its first case only.
     FileFirstCaseOnly,
+    /// A file's report drops what its cases' failures were.
+    DropsFailures,
     /// A file counts a skipped case as a pass.
     SkippedFilePasses,
     /// A file whose report holds no case is green.
@@ -3781,6 +3783,16 @@ impl Replica for ReplicaMutant {
                     .is_some_and(|c| c.outcome == CaseOutcome::Passed);
                 Ok(TestReport { green, ..report })
             }
+            (ReplicaBug::DropsFailures, Ok(mut report))
+                if matches!(selection, Selection::File { .. }) =>
+            {
+                for run in &mut report.runs {
+                    for case in &mut run.cases {
+                        case.failures.clear();
+                    }
+                }
+                Ok(report)
+            }
             (ReplicaBug::SkippedFilePasses, Ok(report))
                 if matches!(selection, Selection::File { .. })
                     && report.runs.iter().all(|run| {
@@ -3875,11 +3887,28 @@ fn is_failure(case: &TestCase) -> bool {
     matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
 }
 
+/// A case as a report gives it: a failed or errored case with the one
+/// failure or error the report wrote for it, a passed or skipped one with
+/// none.
 fn replica_case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    let kind = match outcome {
+        CaseOutcome::Failed => Some(FailureKind::Failure),
+        CaseOutcome::Errored => Some(FailureKind::Error),
+        CaseOutcome::Passed | CaseOutcome::Skipped => None,
+    };
     TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures: kind
+            .map(|kind| CaseFailure {
+                kind,
+                type_name: Some(String::from("AssertionError")),
+                message: Some(String::from("expected 1 to be 2")),
+                text: String::new(),
+            })
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -4578,6 +4607,7 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::SkippedSinglePasses,
         ),
         replica("failed-file-is-never-green", ReplicaBug::FileFirstCaseOnly),
+        replica("case-failures-are-carried", ReplicaBug::DropsFailures),
         replica("skipped-file-is-never-green", ReplicaBug::SkippedFilePasses),
         replica("empty-file-is-never-green", ReplicaBug::EmptyFileIsGreen),
         replica(

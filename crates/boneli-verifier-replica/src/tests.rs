@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
-    BranchName, Broker, CaseOutcome, CheckoutId, CommitInfo, ExitStatus, Git, GitError, Phase,
-    PreparedId, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RepoUrl, RunData, SandboxId, Selection, SuiteRun, TestCase, TestReport, TreePath, Verifier,
-    WorkspaceBytes,
+    BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo, ExitStatus, FailureKind,
+    Git, GitError, Phase, PreparedId, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SuiteRun, TestCase, TestReport, TreePath,
+    Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::reproduction_gate;
 use boneli_domain::{
@@ -346,12 +346,219 @@ impl Replica for TreeReplica {
 
 // ------------------------------------------------------------ Reports ---
 
+/// A case as a report gives it: a failed case with vitest's failed
+/// `expect` ([`vitest_assertion`]), an errored one with an `<error>`, a
+/// passed or skipped one with none.
 fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+    let failures = match outcome {
+        CaseOutcome::Failed => vec![vitest_assertion()],
+        CaseOutcome::Errored => vec![CaseFailure {
+            kind: FailureKind::Error,
+            ..failure(Some("Error"), Some("boom"), "Error: boom")
+        }],
+        CaseOutcome::Passed | CaseOutcome::Skipped => Vec::new(),
+    };
     TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures,
     }
+}
+
+/// A failed case of the reproduction file with these failures.
+fn failed_with(name: &str, failures: Vec<CaseFailure>) -> TestCase {
+    TestCase {
+        file: String::from(REPRO),
+        name: String::from(name),
+        outcome: CaseOutcome::Failed,
+        failures,
+    }
+}
+
+/// A `<failure>` as the reader gives it.
+fn failure(type_name: Option<&str>, message: Option<&str>, text: &str) -> CaseFailure {
+    CaseFailure {
+        kind: FailureKind::Failure,
+        type_name: type_name.map(String::from),
+        message: message.map(String::from),
+        text: String::from(text),
+    }
+}
+
+// The failures below are real ones, as `boneli-replica-toml`'s reader gives
+// them from the reports of vitest 4.1.8 and 4.1.12 (the same in both) and
+// Node 22.22.2 and 24.23.0, measured for review run 1 of part 2 (ADR-065,
+// D6). File URLs are rewritten to the pod's workspace, and most of Node's
+// stacks are cut to their first frame.
+
+/// vitest: a failed `expect` (`chai`'s and `node:assert`'s alike).
+fn vitest_assertion() -> CaseFailure {
+    failure(
+        Some("AssertionError"),
+        Some("expected 1 to be 2 // Object.is equality"),
+        "\nAssertionError: expected 1 to be 2 // Object.is equality\n\n- Expected\n+ Received\n\n\
+         - 2\n+ 1\n\n \u{276f} test/repro.test.js:4:39\n            ",
+    )
+}
+
+/// vitest: the review's missing named export, called inside the case.
+fn vitest_type_error() -> CaseFailure {
+    failure(
+        Some("TypeError"),
+        Some("parseDate2 is not a function"),
+        "\nTypeError: parseDate2 is not a function\n \u{276f} test/repro.test.js:11:32\n            ",
+    )
+}
+
+/// vitest: a test past its own timeout.
+fn vitest_timeout() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some(
+            "Test timed out in 300ms. If this is a long-running test, pass a timeout value as \
+             the last argument or configure it globally with \"testTimeout\".",
+        ),
+        "\nError: Test timed out in 300ms.\nIf this is a long-running test, pass a timeout value \
+         as the last argument or configure it globally with \"testTimeout\".\n \u{276f} \
+         test/repro.test.js:13:1\n            ",
+    )
+}
+
+/// vitest: a `beforeEach` that throws, written on the case.
+fn vitest_hook_error() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some("ECONNREFUSED"),
+        "\nError: ECONNREFUSED\n \u{276f} test/repro.test.js:22:28\n            ",
+    )
+}
+
+/// vitest: a `beforeEach` past its own timeout.
+fn vitest_hook_timeout() -> CaseFailure {
+    failure(
+        Some("Error"),
+        Some(
+            "Hook timed out in 200ms. If this is a long-running hook, pass a timeout value as \
+             the last argument or configure it globally with \"hookTimeout\".",
+        ),
+        "\nError: Hook timed out in 200ms.\nIf this is a long-running hook, pass a timeout value \
+         as the last argument or configure it globally with \"hookTimeout\".\n \u{276f} \
+         test/repro.test.js:3:3\n            ",
+    )
+}
+
+/// vitest: a thrown string, with no `type`.
+fn vitest_thrown_string() -> CaseFailure {
+    failure(None, Some("str"), "\nUnknown Error: str\n            ")
+}
+
+/// Node 22: a failed `node:assert` assertion.
+fn node_assertion() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Expected values to be strictly equal:1 !== 2"),
+        "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n\n1 !== 2\n] {\n  \
+         code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  1 !== 2\n  \n      at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:4:37)\n      at \
+         Test.runInAsyncScope (node:async_hooks:214:14)\n      at Test.run \
+         (node:internal/test_runner/test:1047:25)\n      at Test.start \
+         (node:internal/test_runner/test:944:17)\n      at startSubtestAfterBootstrap \
+         (node:internal/test_runner/harness:296:17) {\n    generatedMessage: true,\n    code: \
+         'ERR_ASSERTION',\n    actual: 1,\n    expected: 2,\n    operator: 'strictEqual',\n    \
+         diff: 'simple'\n  }\n}\n\t\t",
+    )
+}
+
+/// Node 24: a failed `node:assert` assertion in a subtest, whose wrapper
+/// carries a stack.
+fn node_subtest_assertion() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Expected values to be strictly equal:\n\n1 !== 2"),
+        "\nError [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n\n1 !== 2\n\n    at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:29:39) {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  1 !== 2\n  \n      at \
+         TestContext.<anonymous> (file:///workspace/test/repro.test.js:29:72) {\n    \
+         generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 1,\n    expected: \
+         2,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n}\n\t\t\t",
+    )
+}
+
+/// Node 22 and Node 24: the review's missing export called inside the
+/// case (Node 24 writes `TypeError [Error]`).
+fn node_type_errors() -> [CaseFailure; 2] {
+    let body = |name: &str| {
+        format!(
+            "\n[Error [ERR_TEST_FAILURE]: m.newFn is not a function] {{\n  code: \
+             'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: {name}: m.newFn is \
+             not a function\n      at TestContext.<anonymous> \
+             (file:///workspace/test/repro.test.js:9:30)\n}}\n\t\t"
+        )
+    };
+    let one = |name: &str| {
+        failure(
+            Some("testCodeFailure"),
+            Some("m.newFn is not a function"),
+            &body(name),
+        )
+    };
+    [one("TypeError"), one("TypeError [Error]")]
+}
+
+/// Node: a test past its own timeout.
+fn node_timeout() -> CaseFailure {
+    failure(
+        Some("testTimeoutFailure"),
+        Some("test timed out after 200ms"),
+        "\n[Error [ERR_TEST_FAILURE]: test timed out after 200ms] { code: 'ERR_TEST_FAILURE', \
+         failureType: 'testTimeoutFailure', cause: 'test timed out after 200ms' }\n\t\t",
+    )
+}
+
+/// Node: a `beforeEach` that throws (`afterEach` and a hook past its
+/// timeout are written the same way).
+fn node_hook_error() -> CaseFailure {
+    failure(
+        Some("hookFailed"),
+        Some("failed running beforeEach hook"),
+        "\nError [ERR_TEST_FAILURE]: failed running beforeEach hook\n    at async Promise.all \
+         (index 0) {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'hookFailed',\n  cause: \
+         Error: ECONNREFUSED\n}\n\t\t\t",
+    )
+}
+
+/// Node: a test of a suite whose `before` hook threw.
+fn node_cancelled() -> CaseFailure {
+    failure(
+        Some("cancelledByParent"),
+        Some("test did not finish before its parent and was cancelled"),
+        "\n[Error [ERR_TEST_FAILURE]: test did not finish before its parent and was cancelled] \
+         { code: 'ERR_TEST_FAILURE', failureType: 'cancelledByParent', cause: 'test did not \
+         finish before its parent and was cancelled' }\n\t\t\t",
+    )
+}
+
+/// Node: an error whose `name` was set to `AssertionError`, and a thrown
+/// string.
+fn node_not_assertions() -> [CaseFailure; 2] {
+    [
+        failure(
+            Some("testCodeFailure"),
+            Some("f"),
+            "\n[Error [ERR_TEST_FAILURE]: f] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+             'testCodeFailure',\n  cause: Error [AssertionError]: f\n      at \
+             TestContext.<anonymous> (file:///workspace/test/repro.test.js:15:37)\n}\n\t\t",
+        ),
+        failure(
+            Some("testCodeFailure"),
+            Some("str"),
+            "\n[Error [ERR_TEST_FAILURE]: str] { code: 'ERR_TEST_FAILURE', failureType: \
+             'testCodeFailure', cause: 'str' }\n\t\t",
+        ),
+    ]
 }
 
 /// One suite's report of a file, `green` as `verdict::file` computes it.
@@ -968,6 +1175,21 @@ fn reproduction_macro_names_table() {
         ("src/macro/index.ts", true),
         ("src/x.macro/index.js", true),
         ("src/foo.macro.test.ts", true),
+        // An import `./macro.js` or `./macro.cjs` matches the plugin's
+        // pattern, and its resolver appends one of its extensions when no
+        // such file exists (review run 1 of part 2; ADR-065 D5).
+        ("src/macro.js.js", true),
+        ("src/macro.cjs.js", true),
+        ("src/macro.js.ts", true),
+        ("src/macro.cjs.tsx", true),
+        ("src/macro.js.mjs", true),
+        ("src/macro.cjs.cjs", true),
+        ("src/macro.js.jsx", true),
+        ("src/x.macro.js.jsx", true),
+        ("src/macro.cjs/index.ts", true),
+        ("src/macro.ts.js", false),
+        ("src/macros.js.js", false),
+        ("src/Macro.js.js", false),
         ("src/Macro.ts", false),
         ("src/macros.ts", false),
         ("src/macrology.test.ts", false),
@@ -1192,9 +1414,9 @@ fn reproduction_outcome_table() {
             report(Code(0), vec![c("a", Failed)]),
             TestStatus::Unknown,
         ),
-        ("8 failed", reproduced(), TestStatus::FailedOnAssertion),
+        ("10 failed", reproduced(), TestStatus::FailedOnAssertion),
         (
-            "8 one failing, two passing",
+            "10 one failing, two passing",
             report(
                 Code(1),
                 vec![c("a", Passed), c("b", Failed), c("c", Passed)],
@@ -1202,17 +1424,17 @@ fn reproduction_outcome_table() {
             TestStatus::FailedOnAssertion,
         ),
         (
-            "8 failed, another code",
+            "10 failed, another code",
             report(Code(2), vec![c("a", Failed)]),
             TestStatus::FailedOnAssertion,
         ),
         (
-            "9 passed",
+            "11 passed",
             report(Code(0), vec![c("a", Passed), c("b", Passed)]),
             TestStatus::Passed,
         ),
         (
-            "9 passed but not green",
+            "11 passed but not green",
             TestReport {
                 green: false,
                 ..report(Code(0), vec![c("a", Passed)])
@@ -1220,7 +1442,7 @@ fn reproduction_outcome_table() {
             TestStatus::Unknown,
         ),
         (
-            "10 passed, exit 1",
+            "12 passed, exit 1",
             report(Code(1), vec![c("a", Passed)]),
             TestStatus::Errored,
         ),
@@ -1241,6 +1463,204 @@ fn reproduction_outcome_table() {
             TreeReplica::new(&[]).serving(Ok(scripted)),
         );
         assert_eq!(v.check_reproduction(&sha(BASE), &repro_test()), Ok(want));
+    }
+}
+
+/// ADR-065 D6 rows 8 to 10: a failed case is a failed assertion only when
+/// every failure the runner wrote for it says so. vitest 4 and Node write
+/// every error inside a case as a `<failure>`, so a test that calls an
+/// export the fix has yet to add, times out or fails in a hook would
+/// otherwise pass the reproduction gate (review run 1 of part 2).
+#[test]
+fn reproduction_failure_types_table() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let file = rel(REPRO);
+    let one = |f: CaseFailure| vec![failed_with("repro", vec![f])];
+    let [node_type_22, node_type_24] = node_type_errors();
+    let [node_renamed, node_string] = node_not_assertions();
+    let mut as_error = vitest_assertion();
+    as_error.kind = FailureKind::Error;
+    let mut unknown = vitest_assertion();
+    unknown.type_name = Some(String::from("assertionError"));
+    let mut cause_in_message = node_type_22.clone();
+    cause_in_message.text = String::from(
+        "\n[Error [ERR_TEST_FAILURE]: x\n  cause: AssertionError [ERR_ASSERTION]: x] {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: TypeError: x\n}\n",
+    );
+    // Node writes a cause's later message lines at the cause's own
+    // indent, so only the line right after the failure type names it.
+    let mut cause_later = node_type_22.clone();
+    cause_later.text = cause_later.text.replace(
+        "  cause: TypeError: m.newFn is not a function\n",
+        "  cause: TypeError: m.newFn is not a function\n  cause: AssertionError [ERR_ASSERTION]: \
+         x\n",
+    );
+    let mut no_failure_type = node_assertion();
+    no_failure_type.text = no_failure_type
+        .text
+        .replace("  failureType: 'testCodeFailure',\n", "");
+    let rows: Vec<(&str, Vec<TestCase>, TestStatus)> = vec![
+        (
+            "vitest expect",
+            one(vitest_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest expect after a pass",
+            vec![
+                case(REPRO, "passes", Passed),
+                failed_with("repro", vec![vitest_assertion()]),
+            ],
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "vitest missing export",
+            one(vitest_type_error()),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest timeout",
+            one(vitest_timeout()),
+            TestStatus::TimedOut,
+        ),
+        (
+            "vitest beforeEach throws",
+            one(vitest_hook_error()),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest hook timeout",
+            one(vitest_hook_timeout()),
+            TestStatus::Errored,
+        ),
+        (
+            "vitest thrown string, no type",
+            one(vitest_thrown_string()),
+            TestStatus::Errored,
+        ),
+        (
+            "node 22 assert",
+            one(node_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "node 24 subtest assert",
+            one(node_subtest_assertion()),
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "node 22 missing export",
+            one(node_type_22),
+            TestStatus::Errored,
+        ),
+        (
+            "node 24 missing export",
+            one(node_type_24),
+            TestStatus::Errored,
+        ),
+        ("node timeout", one(node_timeout()), TestStatus::TimedOut),
+        ("node hook", one(node_hook_error()), TestStatus::Errored),
+        (
+            "node cancelled by parent",
+            one(node_cancelled()),
+            TestStatus::Errored,
+        ),
+        (
+            "node error renamed AssertionError",
+            one(node_renamed),
+            TestStatus::Errored,
+        ),
+        ("node thrown string", one(node_string), TestStatus::Errored),
+        (
+            "node assertion marker only in the message",
+            one(cause_in_message),
+            TestStatus::Errored,
+        ),
+        (
+            "node assertion line after the cause",
+            one(cause_later),
+            TestStatus::Errored,
+        ),
+        (
+            "node assertion without its failure type line",
+            one(no_failure_type),
+            TestStatus::Errored,
+        ),
+        ("unknown type", one(unknown), TestStatus::Errored),
+        ("no type", one(failure(None, None, "")), TestStatus::Errored),
+        (
+            "an assertion as an <error>",
+            one(as_error),
+            TestStatus::Errored,
+        ),
+        (
+            "a failed case with no failure",
+            vec![failed_with("repro", Vec::new())],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and an error on one case",
+            vec![failed_with(
+                "repro",
+                vec![vitest_assertion(), vitest_type_error()],
+            )],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and an error on two cases",
+            vec![
+                failed_with("a", vec![vitest_assertion()]),
+                failed_with("b", vec![vitest_type_error()]),
+            ],
+            TestStatus::Errored,
+        ),
+        (
+            "an assertion and a timeout",
+            vec![
+                failed_with("a", vec![node_assertion()]),
+                failed_with("b", vec![node_timeout()]),
+            ],
+            TestStatus::TimedOut,
+        ),
+        (
+            "an error and a timeout",
+            vec![
+                failed_with("a", vec![vitest_type_error()]),
+                failed_with("b", vec![vitest_timeout()]),
+            ],
+            TestStatus::TimedOut,
+        ),
+    ];
+    for (what, cases, want) in rows {
+        assert_eq!(
+            file_status(&report(Code(1), cases.clone()), &file),
+            want,
+            "{what}"
+        );
+        // Row 7 comes first: under exit 0 every one of them is `Unknown`.
+        assert_eq!(
+            file_status(&report(Code(0), cases), &file),
+            TestStatus::Unknown,
+            "{what}, exit 0"
+        );
+    }
+    // Through the gate: the review's missing export and timeouts reach the
+    // domain as mapped, and its reproduction gate fails them.
+    for (failure, want) in [
+        (vitest_type_error(), TestStatus::Errored),
+        (vitest_timeout(), TestStatus::TimedOut),
+        (node_type_errors()[1].clone(), TestStatus::Errored),
+        (node_timeout(), TestStatus::TimedOut),
+        (vitest_hook_error(), TestStatus::Errored),
+    ] {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(report(Code(1), one(failure)))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(want));
+        assert!(matches!(reproduction_gate(want), GateOutcome::Fail(_)));
     }
 }
 

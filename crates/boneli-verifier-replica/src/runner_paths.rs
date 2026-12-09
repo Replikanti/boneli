@@ -52,14 +52,23 @@ fn related(path: &str, runner: &str) -> bool {
 /// load as a macro: it ends in `macro` (an import of `x/macro` or
 /// `x.macro` resolves this file or this folder's index), it ends in
 /// `macro` once its last extension is removed (`x.macro.ts`, `macro.js`),
-/// or it holds `.macro.` (`x.macro.cjs`, `x.macro.test.ts`). Exact, as
-/// the plugin's pattern and Linux's module resolution are: `Macro` is
-/// another name.
+/// or once a `.js` or `.cjs` before that extension is removed too (an
+/// import of `./macro.js` resolves `macro.js.ts` when no `macro.js`
+/// exists), or it holds `.macro.` (`x.macro.cjs`, `x.macro.test.ts`).
+/// Exact, as the plugin's pattern and Linux's module resolution are:
+/// `Macro` is another name.
 fn macro_component(component: &str) -> bool {
     let stem = component
         .rsplit_once('.')
         .map_or(component, |(stem, _)| stem);
-    component.ends_with("macro") || stem.ends_with("macro") || component.contains(".macro.")
+    let source = [".js", ".cjs"]
+        .iter()
+        .find_map(|ext| stem.strip_suffix(ext))
+        .unwrap_or(stem);
+    component.ends_with("macro")
+        || stem.ends_with("macro")
+        || source.ends_with("macro")
+        || component.contains(".macro.")
 }
 
 /// Why `path` is a name babel-plugin-macros loads, if it is.
@@ -147,10 +156,22 @@ mod tests {
             "x.macro.ts",
             "lingui-macro.tsx",
             "a.macro.test.ts",
+            "macro.js.js",
+            "macro.cjs.ts",
+            "x-macro.js.tsx",
         ] {
             assert!(macro_component(yes), "{yes}");
         }
-        for no in ["macros", "Macro.ts", "macrology.ts", "x.ts", ""] {
+        for no in [
+            "macros",
+            "Macro.ts",
+            "macrology.ts",
+            "x.ts",
+            "",
+            "macro.ts.js",
+            "macro.mjs.js",
+            "macros.js.js",
+        ] {
             assert!(!macro_component(no), "{no}");
         }
     }

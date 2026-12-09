@@ -1626,6 +1626,7 @@ fn file_selection_refuses_other_files_and_globbed_file_less_cases() {
                         file: String::from(*f),
                         name: String::from(*n),
                         outcome: *o,
+                        failures: crate::junit::failures_for(*o),
                     })
                     .collect::<Vec<_>>(),
             )

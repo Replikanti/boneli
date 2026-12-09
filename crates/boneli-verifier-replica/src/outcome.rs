@@ -13,14 +13,24 @@
 //! | 5 | any case `Skipped` (`.skip`, `.todo`) | `Unknown` |
 //! | 6 | a case named after the file: failed, it is the runner's load failure (D1), else no test | `FailedToBuild`, else `Unknown` |
 //! | 7 | a case `Failed`, status `Code(0)` | `Unknown` (the exit and the report disagree) |
-//! | 8 | a case `Failed`, status `Code(n ≠ 0)` | `FailedOnAssertion` |
-//! | 9 | every case `Passed`, status `Code(0)`, the report green | `Passed` |
-//! | 10 | every case `Passed`, otherwise | `Errored` with `Code(n ≠ 0)`, else `Unknown` |
+//! | 8 | a failed case's failure is a per-test timeout | `TimedOut` |
+//! | 9 | a failed case's failure is no failed assertion | `Errored` |
+//! | 10 | a case `Failed`, every failure of every failed case an assertion | `FailedOnAssertion` |
+//! | 11 | every case `Passed`, status `Code(0)`, the report green | `Passed` |
+//! | 12 | every case `Passed`, otherwise | `Errored` with `Code(n ≠ 0)`, else `Unknown` |
 //!
 //! Row 6 only ever maps away from `FailedOnAssertion`: a file that does
 //! not load (a missing import, a syntax error) reads as one failed case
 //! named after the file in Node's and vitest's reports (D1, measured), and
 //! must not pass the reproduction gate as a reproduction.
+//!
+//! Rows 8 to 10 read what the runner wrote for each failure
+//! ([`failure_ended`]): vitest 4 and Node write every error inside a case
+//! as a `<failure>`, so `CaseOutcome::Failed` alone holds a missing export
+//! called inside the case, a timeout and a hook's error as well as a
+//! failed assertion. Only a failure the runner names an assertion is one;
+//! anything it does not name, a type this map does not know included, is
+//! no assertion.
 //!
 //! [`file_status_against`] is the same map with one more rule: a report
 //! that maps to `Passed` is `Unknown` unless it reports as passed every
@@ -30,10 +40,89 @@
 //! report green), so the fix gate (part 3 of #17) judges the run on base
 //! plus the fix with it, never alone.
 
-use boneli_app::{CaseOutcome, RelativePath, TestCase, TestReport};
+use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
 
 use boneli_app::ExitStatus;
+
+/// vitest's `type` for a failed assertion: the error's name, which its
+/// `expect`, `chai`'s `assert` and `node:assert` all throw (vitest 4.1.8
+/// and 4.1.12, ADR-065 D6).
+pub const VITEST_ASSERTION: &str = "AssertionError";
+
+/// vitest's `type` for a test past its timeout, and the start of its
+/// message. A hook past its timeout starts with `Hook timed out in `: a
+/// hook's error.
+pub const VITEST_TIMEOUT: (&str, &str) = ("Error", "Test timed out in ");
+
+/// Node's `type` for an error the test's own code threw; whether it was
+/// an assertion is in the text ([`NODE_ASSERTION_CAUSE`]).
+pub const NODE_CODE_FAILURE: &str = "testCodeFailure";
+
+/// Node's `type` for a test past its timeout.
+pub const NODE_TIMEOUT: &str = "testTimeoutFailure";
+
+/// The two lines of Node's text that name a failed `node:assert`
+/// assertion as the cause of a [`NODE_CODE_FAILURE`]: the failure type
+/// line, then the start of the cause line (Node 22.22.2 and 24.23.0).
+pub const NODE_ASSERTION_CAUSE: (&str, &str) = (
+    "  failureType: 'testCodeFailure',",
+    "  cause: AssertionError [ERR_ASSERTION]: ",
+);
+
+/// How the runner says a failure inside a case ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// A failed assertion.
+    Assertion,
+    /// The test ran past its own timeout.
+    TimedOut,
+    /// Anything else: another error inside the case, a hook's error, a
+    /// type this map does not know, or no type.
+    Other,
+}
+
+/// How one failure ended, by the runner's own words for it (ADR-065, D6).
+/// Only a `<failure>` is ever an assertion or a timeout: an `<error>` is
+/// `Other`, whatever its type.
+pub fn failure_ended(failure: &CaseFailure) -> Ended {
+    if failure.kind != FailureKind::Failure {
+        return Ended::Other;
+    }
+    let message = failure.message.as_deref().unwrap_or("");
+    match failure.type_name.as_deref() {
+        Some(VITEST_ASSERTION) => Ended::Assertion,
+        Some(t) if t == VITEST_TIMEOUT.0 && message.starts_with(VITEST_TIMEOUT.1) => {
+            Ended::TimedOut
+        }
+        Some(NODE_TIMEOUT) => Ended::TimedOut,
+        Some(NODE_CODE_FAILURE) if node_assertion(&failure.text) => Ended::Assertion,
+        _ => Ended::Other,
+    }
+}
+
+/// Whether Node's text names a failed assertion as the cause: its first
+/// failure type line is [`NODE_ASSERTION_CAUSE`]'s, and the line after it
+/// starts with its cause.
+fn node_assertion(text: &str) -> bool {
+    let (failure_type, cause) = NODE_ASSERTION_CAUSE;
+    let mut lines = text.split('\n');
+    lines.any(|line| line == failure_type) && lines.next().is_some_and(|l| l.starts_with(cause))
+}
+
+/// How a failed case ended: a timeout if any of its failures is one; else
+/// an assertion only when it has failures and every one of them is an
+/// assertion.
+fn case_ended(case: &TestCase) -> Ended {
+    let each = || case.failures.iter().map(failure_ended);
+    if each().any(|e| e == Ended::TimedOut) {
+        Ended::TimedOut
+    } else if case.failures.is_empty() || each().any(|e| e == Ended::Other) {
+        Ended::Other
+    } else {
+        Ended::Assertion
+    }
+}
 
 /// Whether a case is the runner's own case for the file rather than a test
 /// of it: named after the file, as Node names it from its working
@@ -90,8 +179,18 @@ pub fn file_status(report: &TestReport, file: &RelativePath) -> TestStatus {
         ExitStatus::TimedOut | ExitStatus::Signal(_) => return TestStatus::Unknown,
     };
     if any(CaseOutcome::Failed) {
-        return if code == 0 {
-            TestStatus::Unknown
+        if code == 0 {
+            return TestStatus::Unknown;
+        }
+        let ended: Vec<Ended> = cases
+            .iter()
+            .filter(|c| c.outcome == CaseOutcome::Failed)
+            .map(case_ended)
+            .collect();
+        return if ended.contains(&Ended::TimedOut) {
+            TestStatus::TimedOut
+        } else if ended.contains(&Ended::Other) {
+            TestStatus::Errored
         } else {
             TestStatus::FailedOnAssertion
         };

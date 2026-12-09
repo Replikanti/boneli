@@ -1003,6 +1003,7 @@ fn tc(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
         file: String::from(file),
         name: String::from(name),
         outcome,
+        failures: crate::junit::failures_for(outcome),
     }
 }
 
@@ -1068,7 +1069,7 @@ fn single_test_takes_skipped_neighbours() {
     // The selected case skipped or failed is still not green.
     for outcome in [CaseOutcome::Skipped, CaseOutcome::Failed] {
         let mut cases = cases.clone();
-        cases[1].outcome = outcome;
+        cases[1] = tc(&cases[1].file, &cases[1].name, outcome);
         let status = if outcome == CaseOutcome::Failed {
             ExitStatus::Code(1)
         } else {
@@ -1090,7 +1091,7 @@ fn single_test_takes_skipped_neighbours() {
         CaseOutcome::Errored,
     ] {
         let mut cases = cases.clone();
-        cases[0].outcome = outcome;
+        cases[0] = tc(&cases[0].file, &cases[0].name, outcome);
         let got = single_of(&cases, ExitStatus::Code(0));
         assert!(
             matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("not skipped")),

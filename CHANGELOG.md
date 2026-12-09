@@ -1975,7 +1975,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pod; then it runs the file whole in one `Verify` pod with no broker,
   opened from the snapshot of the base with the test, closes the pod on
   every path and maps the report to a `TestStatus` (a failed case named
-  after the file is `FailedToBuild`, a skipped case `Unknown`).
+  after the file is `FailedToBuild`, a skipped case `Unknown`). A failed
+  case is `FailedOnAssertion` only when every failure the runner wrote
+  for it is a failed assertion (vitest's `type="AssertionError"`, or
+  Node's `testCodeFailure` whose cause is `AssertionError
+  [ERR_ASSERTION]`); a per-test timeout (vitest's `Test timed out in`,
+  Node's `testTimeoutFailure`) is `TimedOut`, and any other error inside
+  a case, a hook's error, an unknown or a missing type is `Errored`
+  (measured on vitest 4.1.8 and 4.1.12, Node 22.22.2 and 24.23.0). For
+  that, the `Replica` port's `TestCase` carries `failures`: every
+  `<failure>` and `<error>` of the case with its `type`, `message` and
+  text, which `boneli-replica-toml`'s reader now keeps; new contract
+  clause `case-failures-are-carried`, failed by a mutant that drops
+  them. The babel-plugin-macros name rule also refuses names the
+  plugin's resolver reaches from a `./macro.js` or `./macro.cjs` import
+  (`macro.js.js`, `macro.cjs.js`, `macro.js.ts`).
   `outcome::file_status_against` applies ADR-065 D1's comparison with
   the base run of the same file for the fix gate. `verify_fix` fails
   closed until part 3. Nothing wires the crate yet (#32).
