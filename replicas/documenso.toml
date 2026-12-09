@@ -200,7 +200,7 @@ environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/lo
 # partial seed fails the open instead of passing as a template.
 # Both database URLs are the seed database's and equal, so the Prisma
 # package's `getDatabaseUrl` adds no `pgbouncer` parameter. It took
-# 10.4-13.8 s on the runners and 28.5-38.0 s on a loaded dev host
+# 8.0-13.8 s on the runners and 28.5-38.0 s on a loaded dev host
 # (ADR-070, D7); 600 s, as the other Prisma commands, is a hang bound 43
 # times the runners' slowest.
 [[data.step]]

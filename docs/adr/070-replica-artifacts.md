@@ -1,6 +1,6 @@
 # ADR-070: Replica artifacts: runner-fetched files pinned by SHA-256
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 #243. A replica configuration may declare prebuilt files that the runner
@@ -220,8 +220,28 @@ in all. Full-chunk appends in a real pod are slower than ADR-056 D7's
 3.5 to 6.6 ms: at 9.8 to 31.9 ms per append, either measured asset's
 127 chunks take 1.2 to 4.1 s (inferred), still 10 to 34 times inside its
 41.9 s placement deadline. The `oci-acceptance` legs print the same
-lines on both architectures. Part 3 adds the fetch and placement times
-of the Documenso runs on both legs.
+lines on both architectures.
+
+Measured in part 3, `replica::documenso` on the hosted runners of
+`replica-acceptance` (4 CPUs; x86_64 and arm64), 2026-12-09, runs
+48190070253, 48192149745 and 48193913753, each value per run in that
+order:
+
+| Measured | x86_64 | arm64 |
+| --- | --- | --- |
+| Fetch, first dial to last byte | 572, 509, 664 ms | 1,019, 649, 844 ms |
+| Connections | github.com (5,733-5,738 B), then release-assets.githubusercontent.com (12,396,530-12,396,532 B) | the same hosts (5,734-5,745 B, then 12,480,693-12,480,694 B) |
+| Placement appends (127) | 2.90, 1.53, 3.58 s; slowest 27, 13, 56 ms | 2.60, 1.63, 1.71 s; slowest 21, 14, 16 ms |
+| Start line, read-back | 14-29 ms, 20-33 ms | 14-21 ms, 18-28 ms |
+| gunzip step | 0.2 s | 0.2 s |
+| Sealed `skia.node` | 30,463,600 B, SHA-256 `901e90e9…` | 30,472,680 B, SHA-256 `6ba45872…` |
+
+The fetch took 0.51 to 1.02 s, 100 to 200 times inside the arm64
+asset's 101.9 s deadline, and the placement at most 3.6 s, 11.7 times
+inside its 41.9 s deadline. The redirect went to the one listed host in
+every run. The pod's egress records held only registry.npmjs.org and
+binaries.prisma.sh (22 connections, none refused) in every run: no
+GitHub host.
 
 ### D6. Signatures: a known limit
 
@@ -248,18 +268,61 @@ the median data-step time per `open` exceeds 300 s over three runs on
 either leg, part 3 stops for the operator with the numbers. 300 s is the
 slowest Documenso job of ADR-068 D5 (4 min 30 s) rounded up to whole
 minutes; past it the seed alone outweighs today's whole acceptance.
-Part 3 enters the measured times here.
+
+The step runs `seed-database.ts` through the lockfile's `tsx` from the
+Prisma package's directory, with both database URLs set to the seed
+database, as `prisma db seed` would; the guard keeps the exit status of
+a failing program and turns the logged line into exit 1 when the
+program exits 0. The acceptance runs the shipped guard on the real
+image with three stand-ins for `seed-database.ts` (a logged failed file
+with exit 0 must give 1, a clean run 0, exit 3 must stay 3), and checks
+that the pinned `seed-database.ts` still logs that line.
+
+Measured in the three runs of D5, per `open` (each run opens two pods):
+
+| Measured | x86_64 | arm64 |
+| --- | --- | --- |
+| Data steps per `open` (migrations and seed) | 11.5, 11.6; 11.2, 11.2; 9.0, 9.1 s | 15.1, 15.2; 8.8, 8.8; 8.8, 8.8 s |
+| Median over the six opens | 11.2 s | 8.8 s |
+| Seed alone | 10.4-10.5, 10.3, 8.2 s | 13.8, 8.0, 8.0 s |
+| Fresh copy: migrations, users, documents, teams | 171, 5, 1,019, 5 | the same |
+| Template (`pg_database_size`) | 137,388,547-137,536,003 B | 137,404,931-137,658,883 B |
+| Sizing rule (ADR-048) | 409.0-409.3 MB needed (2 copies and 128 MiB of WAL) of 778.4-778.5 MB free | 409.0-409.5 MB of 778.2-778.5 MB |
+| Run pod `memory.peak` | 1.32-1.36 GB | 1.36-1.42 GB |
+| Baseline | 590 cases: 586 passed, 4 skipped (`it.skip`) | the same |
+
+The median is 11.2 s on x86_64 and 8.8 s on arm64, 27 and 34 times
+below the 300 s stop rule, so the seed stays in every `open` and part 3
+did not stop. The dev host took 28.5 and 38.0 s for the seed under its
+own load (one run, 2026-12-09). The 1,019 documents are the 1,000 of
+`medium-account-seed.ts` and 19 of `initial-seed.ts` (the difference,
+not counted apart). The counts are the same on both legs in every run,
+so the acceptance requires them exactly: a partial seed that the guard
+missed would show as other counts. The passed count is the same on both
+legs in every run and is the configuration's `min_passed` (586, the
+exact count by ADR-068 D4's rule); no exclusion is left on either leg.
+The run pod's peak grew from ADR-068's 0.76-0.79 GB to 1.32-1.42 GB, 3.0
+times inside its 4 GiB, and the template takes 409 MB of the database
+container's 1 GiB `/tmp` by the sizing rule, so no limit of ADR-068 D4
+changes. The seed's wall limit is 600 s, as the other Prisma commands:
+43 times the slowest measured seed.
+
+Run 48190070253 ran at the previous commit, which differs only in the
+seed's wall limit (1,800,000 ms) and comments.
 
 ## Consequences
 
-- The Documenso replica can place the skia-canvas binary, bring back the
-  two excluded test files and seed its template (part 3).
+- The Documenso replica places the skia-canvas binary, runs the two
+  formerly excluded test files (586 of 590 cases pass on both legs, the
+  other 4 are `it.skip`) and seeds its template in every `open`, at
+  8.8 to 15.2 s per `open` on the runners (D7).
 - The runner makes network requests outside the egress proxy and its
   log. They go only to hosts the operator named in a configuration
   (the URL's host and its `redirect_hosts`), on port 443, with verified
   TLS and revocation checks, and the bytes are pinned.
 - Every `prepare` fetches again: there is no artifact cache. For the one
-  artifact needed that is about 12.4 MB and 1.8 to 4.2 s per prepare.
+  artifact needed that is about 12.4 MB, 0.51 to 1.02 s on the runners
+  (D5) and 1.8 to 4.2 s from the dev host, per prepare.
 - If GitHub moves its asset host, every fetch fails closed and names the
   host until the operator edits `redirect_hosts`.
 - A distroless first container cannot take artifacts (D4).
@@ -295,4 +358,5 @@ Part 3 enters the measured times here.
 ## Accept when
 
 Part 3 is green three times on both legs of `replica-acceptance`, with
-the measured rows of D5 and D7 entered.
+the measured rows of D5 and D7 entered. *Met:* runs 48190070253,
+48192149745 and 48193913753, green on both legs, numbers in D5 and D7.

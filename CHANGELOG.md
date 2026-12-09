@@ -1937,6 +1937,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and 144 mutant cases over all ports. `MemoryReplica`'s scripts gain
   `artifacts`. `replica::artifact_placement` places a 200,000-byte
   artifact in a real `node:22` Prepare pod of 4 processes.
+- Replica artifacts, part 3 of 3 (#243, ADR-070 accepted): Documenso.
+  `replicas/documenso.toml` declares the `@documenso/skia-canvas` release
+  asset of each platform as an operator artifact, pinned by the length
+  and SHA-256 the package itself pins, with
+  `release-assets.githubusercontent.com` as its one redirect host; a
+  prepare step gunzips it to `lib/skia.node`, which is sealed with
+  `node_modules`. The two test files ADR-068 excluded run again (586 of
+  590 cases pass on both legs, `min_passed` 586), and the data steps run
+  Documenso's own seed after the migrations, with a guard that turns its
+  swallowed `[SEEDING]: Seed failed for` line into exit 1 (8.8 to
+  15.2 s per `open` on the runners). `replica::documenso` checks the
+  sealed `skia.node` by its decompressed hash, the seeded counts of a
+  fresh copy, the guard on the real image and a skia-canvas case as a
+  single test, and prints the fetch, the placement and the data-step
+  time of every `open`. ADR-068's two known limits point to ADR-070.
 
 ### Changed
 
