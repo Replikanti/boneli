@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "claimed",
-   "owner": "e3846740",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-09T00:10:20+00:00",
+   "note": "waits on #250 (PR #253): same exclusion list and ADR-071",
+   "updated_at": "2026-12-09T00:11:49+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2858,22 +2858,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T16:06:55+00:00",
-   "issue": 249,
-   "from": "ready",
-   "to": "claimed",
-   "by": "317e893e",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-08T16:14:04+00:00",
-   "issue": 234,
-   "from": "pr-review",
-   "to": "done",
-   "by": "e53b43c9",
-   "note": null
-  },
   {
    "at": "2026-12-08T16:14:10+00:00",
    "issue": 251,
@@ -3257,6 +3241,22 @@
    "to": "claimed",
    "by": "e3846740",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-09T00:11:49+00:00",
+   "issue": 259,
+   "from": "claimed",
+   "to": "ready",
+   "by": "e3846740",
+   "note": "waits on #250 (PR #253): same exclusion list and ADR-071"
+  },
+  {
+   "at": "2026-12-09T00:11:49+00:00",
+   "issue": 259,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3286,7 +3286,7 @@
   259
  ],
  "xopen": [],
- "updated_at": "2026-12-09T00:11:44+00:00",
+ "updated_at": "2026-12-09T00:11:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
