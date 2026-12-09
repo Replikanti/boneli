@@ -220,11 +220,21 @@ processes: more boundary code for a deployment that does not exist yet.
   seal at its grant, no timing), `total_budget_zero_refuses_before_writing`,
   `destroy_keeps_the_charge_until_release`, `destroy_stops_a_seal` (its
   grant is back), and case (c) of `seal_disk_budget_on_real_file_systems`
-  on each of the 7 disk fixtures (a total of 3/2 of the f1 sample's
-  charge holds one such layer, not two, and a release makes room again).
+  on every disk fixture (a total of 3/2 of the f1 sample's charge holds
+  one such layer, not two, and a release makes room again). Measured on
+  this PR's CI: (c) held on all 7 fixtures of the x86_64 leg and all 6 of
+  the arm64 leg (xfs with parent pointers is x86_64 only), and
+  `total_budget_refuses_the_second_layer` charged A 443,136 and B 759,936
+  bytes on both legs, inside the bounds the test states.
 - **Replica acceptance** prints what the sealed layers hold of the
   default total after the seal and asserts that nothing is still being
-  sealed or removed.
+  sealed or removed. Measured on this PR (replica-acceptance run
+  48298666417): Cal.diy 5,635,479,680 (x86_64) and 5,592,114,944
+  (arm64), Documenso 3,134,667,392 and 3,083,265,408 bytes of the
+  26,843,545,600, so 21.0 % and 11.7 % of the total at most, each with
+  nothing left sealing or removing. These differ from the planning
+  figures of run 48257021303 (Context) by at most 35,328 bytes, so D1's
+  arithmetic stands.
 
 ## Alternatives considered
 
