@@ -292,6 +292,8 @@ mod tests {
             "t.assert.snapshot(\"planted\");",
             "path.dirname(t.filePath)",
             "fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
+            // A mark that exists already passes the case (QA of #267).
+            "} catch {\n        return;\n      }\n      throw new Error(\"planted flake\");",
         ] {
             assert_eq!(node.matches(needle).count(), 1, "node:test {needle}");
         }
@@ -303,6 +305,7 @@ mod tests {
             "expect(\"planted\").toMatchSnapshot();",
             "dirname(fileURLToPath(import.meta.url))",
             "writeFileSync(join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
+            "} catch {\n    return;\n  }\n  throw new Error(\"planted flake\");",
         ] {
             assert_eq!(vitest.matches(needle).count(), 1, "vitest {needle}");
         }
@@ -352,6 +355,12 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(sorted, names);
+        // Ids hold dashes (QA of #267), never underscores.
+        assert_eq!(
+            plant_token(3, "run-7f3a-2").as_deref(),
+            Some("boneli-plant-run-03-run-7f3a-2")
+        );
+        assert_eq!(plant_token(3, "run_7f3a"), None);
         // A later run sorts after an earlier one whatever their ids.
         assert!(plant_token(2, "0").expect("valid") > plant_token(1, "zzzz").expect("valid"));
         for name in &names {
