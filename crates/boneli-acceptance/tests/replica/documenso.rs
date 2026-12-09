@@ -73,6 +73,7 @@ pub(super) fn documenso() {
             ],
             // Within `--dir packages/lib`, in no directory of the checkout.
             scratch_dir: "packages/lib/boneli-scratch",
+            rejection_probe: None,
         },
     );
 }
