@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "6aa4b29a",
    "pr": 261,
-   "note": "PR 1 merged (#239); PR 2 #261 in QA + review",
-   "updated_at": "2026-12-09T00:44:20+00:00",
+   "note": "PR 1 #239 + PR 2 #261 merged; next PR 3: fix gate (third run, excluded files after #253)",
+   "updated_at": "2026-12-09T15:21:05+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2883,14 +2883,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T18:55:19+00:00",
-   "issue": 243,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "c7a9e1ca",
-   "note": null
-  },
-  {
    "at": "2026-12-08T19:07:33+00:00",
    "issue": 208,
    "from": "pr-review",
@@ -3281,6 +3273,14 @@
    "to": "pr-review",
    "by": "dcfe580b",
    "note": null
+  },
+  {
+   "at": "2026-12-09T15:21:05+00:00",
+   "issue": 17,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "6aa4b29a",
+   "note": "PR 1 #239 + PR 2 #261 merged; next PR 3: fix gate (third run, excluded files after #253)"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T14:46:16+00:00",
+ "updated_at": "2026-12-09T15:21:05+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
