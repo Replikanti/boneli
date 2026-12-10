@@ -2738,7 +2738,7 @@
    "title": "Cal.diy baseline: handleMarkNoShow flake on x86_64",
    "epic": null,
    "order": 107,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "1a8fea98",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2747,7 +2747,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-10T22:34:30+00:00",
+   "updated_at": "2026-12-10T22:41:45+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2932,14 +2932,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T18:58:49+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "826ce4c2",
-   "note": "PR 1 #239 + PR 2 #261 merged; re-planning PR 3 (fix gate, third run, excluded files) — plan stale"
-  },
   {
    "at": "2026-12-09T19:16:54+00:00",
    "issue": 14,
@@ -3331,6 +3323,14 @@
    "to": "stopped",
    "by": "23d6d242",
    "note": "NO-GO: acceptance is an ADR based on customer evidence; boneli-cloud/docs/discovery/notes/ holds only TEMPLATE.md. Needs customer discovery (STRATEGY.md open question) first."
+  },
+  {
+   "at": "2026-12-10T22:41:45+00:00",
+   "issue": 248,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "1a8fea98",
+   "note": null
   }
  ],
  "open": [
@@ -3355,7 +3355,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:36:15+00:00",
+ "updated_at": "2026-12-10T22:41:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
