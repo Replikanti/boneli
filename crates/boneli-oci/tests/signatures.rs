@@ -3863,6 +3863,70 @@ fn pinned_required_agent_pull_warm_makes_no_request() {
     }
 }
 
+/// A pin covers its registry too: with `library/app` pinned at the index
+/// on `ghcr.io` only, the agent's warm `docker.io` pull of the same
+/// repository and digest still fetches the named document from Docker
+/// Hub (ADR-032 S6, one manifest request); a pin on `docker.io` serves it
+/// with none.
+#[test]
+fn pin_covers_only_its_registry() {
+    for (registry, requests) in [("ghcr.io", 1), ("docker.io", 0)] {
+        let (hub, pushed) = app_hub();
+        let fake = hub_fake(hub);
+        let tmp = TempDir::new("pin-registry");
+        let mut config = config_with(
+            &fake,
+            pinning(official(), vec![pin(registry, REPO, &pushed.index)]),
+        );
+        config.registries.push(
+            Registry::new(
+                "ghcr.io",
+                "ghcr.io",
+                &["ghcr.io"],
+                &[".githubusercontent.com"],
+            )
+            .expect("registry"),
+        );
+        let store = OciImageStore::open(&tmp.path().join("store"), config).expect("open");
+        store
+            .pull(&image_ref(REPO, &pushed.index))
+            .expect("operator");
+        let before = fake.seen().len();
+        let got = store.pull(&agent_ref(REPO, &pushed.index)).expect("agent");
+        assert_eq!(got.rootfs.as_str(), pushed.manifest);
+        let new = targets(&fake.seen()[before..]);
+        assert_eq!(new.len(), requests, "{registry}: {new:?}");
+        if requests == 1 {
+            assert_eq!(new, [format!("/v2/{REPO}/manifests/{}", pushed.index)]);
+        }
+    }
+}
+
+/// `with_agent_pins` replaces the pins of an earlier call, as
+/// `with_agent_exemptions` replaces exemptions: after pinning the index
+/// and then the platform manifest alone, the agent's warm pull of the
+/// index asks for it again (ADR-032 S6) and that of the manifest does not.
+#[test]
+fn agent_pins_replace_earlier_ones() {
+    let (hub, pushed) = app_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pins-replaced");
+    let policy = pinning(
+        official_pinned(&pushed.index),
+        vec![pin("docker.io", REPO, &pushed.manifest)],
+    );
+    let store = open_with(&tmp.path().join("store"), &fake, policy);
+    store
+        .pull(&image_ref(REPO, &pushed.index))
+        .expect("operator");
+    for (digest, requests) in [(&pushed.index, 1), (&pushed.manifest, 0)] {
+        let before = fake.seen().len();
+        store.pull(&agent_ref(REPO, digest)).expect("agent");
+        let new = targets(&fake.seen()[before..]);
+        assert_eq!(new.len(), requests, "{digest}: {new:?}");
+    }
+}
+
 /// Pins are refused (`InvalidPolicy`) when a repository or digest breaks
 /// the grammar of ADR-009 D9 (nothing is normalized), the registry is
 /// blank, or a triple repeats; a bare `node`, the same pair in two

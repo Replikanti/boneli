@@ -151,7 +151,12 @@ pub enum Selection {
     /// holds no case, or only skipped ones, is never green.
     Baseline,
     /// One test: the case `name` in the file `file`. The report must hold
-    /// at least one case and only cases of exactly this file and name.
+    /// at least one case of exactly this file and name; any other case
+    /// must be skipped, or be the runner's own failed or errored case for
+    /// this file, named after it (ADR-065 D1), which Node 22 writes for an
+    /// unhandled error of the file beside the selected case (ADR-072,
+    /// D15). Any other case that ran makes it `Selection`. A report that
+    /// holds such a file failure is never green.
     Single {
         /// The test file, relative to the workspace.
         file: RelativePath,
