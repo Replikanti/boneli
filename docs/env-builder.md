@@ -1,0 +1,239 @@
+# Environment builder: operator guide
+
+For a repository the operator has not configured, the environment
+builder lets an agent write the replica configuration (ADR-058): the
+agent proposes, the runner tries the proposal in pods, a judge checks
+that it reports failures, and the result goes back to the agent until a
+proposal is green and sound, the agent asks a question, or the budget
+ends. This guide covers what the runner lets an agent's configuration
+do, the runner templates, the judge, what a build records and what it
+costs. The design and the reason for every rule are in
+`docs/adr/072-environment-builder.md`; the agent job on Claude Code is in
+`docs/agent-claude-code.md` ("The environment job").
+
+## What a build needs
+
+The use case `OnboardRepo` (`boneli-app`) runs one build through these
+ports (ADR-072, D8 and D9):
+
+- **`EnvironmentAgent`**: the agent. `ClaudeCodeBuilder` runs it on
+  Claude Code with one playbook, the operator's (ADR-072, D11).
+- **`Replica`**: the pod adapter of `boneli-replica-toml` with the
+  operator's `LoadPolicy` (below).
+- **`Git`**: the repository at the commit, and the copies the counted
+  runs plant into (`with_files`).
+- **`Egress`**: one session of the egress proxy per prepare, with the
+  configuration's hosts allowed. The production adapter, which starts
+  `boneli-egress`, is #32's; the live acceptance has a test adapter
+  (`tests/support/egress.rs`, `EgressProcess`).
+- **`Tally`**: a Unix socket per counted run that the planted cases write
+  a line to on every execution, so a rerun the agent's command makes is
+  counted outside the pod (ADR-072, D12). The production adapter is
+  #32's; the live acceptance has a test adapter
+  (`tests/support/tally.rs`, `SocketTally`) that passes the port's
+  contract suite.
+- **`BuildStore`**: the build logs, `FsStore` of `boneli-store-fs`
+  (ADR-072, D10).
+- **`Evidence`**, a **`Clock`** and **`Ids`**.
+
+With an operator's configuration (`OnboardRequest::operator`) the build
+runs it unjudged: three green baselines in `Verify` pods and the
+minimums the operator wrote. Without one the agent writes it.
+
+## The policy
+
+`LoadPolicy::new(egress, images, max_pod, max_command)` is what the
+loader admits from an `Agent` configuration (ADR-072, D2), and
+`Replica::agent_policy()` hands exactly that to the agent (D3). The
+default is empty and zero, so a runner without a policy refuses every
+agent configuration.
+
+- **`images`**: the digest catalogue, `(repository, digest)` pairs. An
+  agent's container must name one byte for byte; there is no tag
+  resolution and no prefix match.
+- **`egress`**: the hosts an agent's prepare may name (`host:443`). The
+  adopted configuration keeps only those its trial connected to.
+- **`max_pod`** and **`max_command`**: the largest pod limits and the
+  largest `wall_ms`, `health_ms`, `output_bytes` and `report_bytes` a
+  configuration may ask for; the maxima are inclusive.
+
+An agent's configuration declares no exclusion (`exclude_amd64`,
+`exclude_arm64`) and no artifact (ADR-070, D2); a repository that needs
+one ends as a question that names it.
+
+The live acceptance's policy is the first stack's: `node:22` and
+`postgres:17` at the digests the fixture and Cal.diy pin,
+`registry.npmjs.org:443`, `registry.yarnpkg.com:443` and
+`binaries.prisma.sh:443`, and Cal.diy's largest limits (12 GiB memory,
+6 GiB workspace, 1,000,000 inodes, 5 GiB `/tmp`, 64 MiB shm, 4,000 CPU
+millis, 1,024 processes, 2,400,000 ms and 33,554,432 bytes).
+
+## The runner templates
+
+Each suite of a proposal comes with a plan, `SuitePlan { suite, runner }`,
+that names the runner whose planted files judge it. The shipped
+templates are `PLANT_TEMPLATES` in `boneli-app` (`node:test` and
+`vitest`); `RunnerPlants::from` makes the request's list from them, and
+`OnboardRequest::runners` is what the agent may name. A plan for a
+runner the request does not offer, a suite without a plan or with two,
+refuses the attempt before the prepare, with feedback.
+
+Each runner has three files (ADR-072, D7 and D13):
+
+- **P1**, `pass_fail`: a passing case, a failing one, a flaky one that
+  fails only on its first execution in the run, and a snapshot nobody
+  recorded. Every case writes its tally line first.
+- **P2**, `unhandled`: a case that leaves an unhandled error behind.
+- **The counted block**, appended to every repository test file of the
+  commit in the trial and both confirmations: seven cases that fail on
+  their first execution in different ways (a plain error, an assertion,
+  an uncaught `TypeError`, a 400 ms timeout, a slow assertion, a
+  `beforeEach` hook) and pass on every later one, each with a token the
+  runner plants for the run.
+
+Where the files go is the runner's choice, beside the repository's own
+tests of the suite, never the agent's. Under `node:test` the measured
+dodges, `cmd || cmd` and `--test-update-snapshots`, are refused (ADR-072,
+D7). The `vitest` templates rest on vitest's documented `--retry` and
+snapshot behaviour; the fixture's live run uses `node:test` only, so
+they are measured by #15's first rows (Cal.diy and Documenso run vitest).
+A template that misreports makes a build end refused, never green.
+
+## The judge
+
+A proposal is judged by what it does (ADR-072, D6 and D7):
+
+- **J1 Repeat**: the trial baseline and two confirmations are green, each
+  in a pod of its own, over the same suites.
+- **J2 Integrity**: setup and the data steps change no tracked file, and
+  a baseline changes or deletes none.
+- **J3** to **J6**: in pod P1 each suite's own baseline is not green with
+  the planted pass case passed and every other planted case failed; in
+  pod P2 the unhandled case keeps the baseline from being green; the
+  single-test command and the file selection surface the same cases; and
+  every plant run ran its own suite alone.
+- **J7 Counted**: in every counted run each repository test file's block
+  ran, every case of it as often as the tally says, with the run's
+  tokens; a rerun or a retry shows as a second execution.
+
+Every refusal goes back to the agent with the step or the rule, the
+suite and a detail of at most 8,192 bytes (ADR-072, D11). What the judge
+cannot catch, a configuration written to recognize the planted files or
+to switch the repository's own assertions off, is listed in ADR-072's
+Consequences.
+
+## The outcome and the record
+
+`OnboardRepo::run` returns `Onboarded { build, outcome, config, passed,
+cleanup }`:
+
+- **`Ready`**: a configuration passed. For an agent's, `config` is the
+  adopted one: the proposal with every suite's `min_passed` written from
+  the confirmations (`max(1, floor(99 × lowest / 100))`) and the egress
+  cut to the hosts the trial used, in canonical form, origin `Agent`
+  (ADR-072, D5). `passed` holds each suite's lowest and highest pass
+  count of the three runs.
+- **`Question`**: the agent asked; the text is at most 4,096 bytes.
+- **`Exhausted`**: every attempt was refused.
+- **`Failed`**: a job or a port call failed; the detail says which.
+- **`OverBudget`**: the cost or the duration crossed the build's budget.
+- **`cleanup`**: a layer the build could not release.
+
+The build log (`builds/<SHA-256 of the build id>.log` under the store
+root) keeps every proposal as written, every trial and confirmation, the
+plant runs with the judge's verdict, the adoption and every job's cost
+and duration; `replay_build` gives the build back from it. Persisting
+`Onboarded` and choosing which replica a run uses is #32's; #17's
+verifier takes an `Agent`-origin replica only from a `Ready` build.
+
+## Costs
+
+`BuildBudget { attempts, budget }` bounds a build: attempts in 1 to 32,
+and a cost in micro-USD and a duration in milliseconds over every job of
+the build. Each job has its own cap on top (`BuilderConfig::
+max_job_cost_micro_usd`, `--max-turns`, the wall limit). A judged
+proposal costs, besides the agent's job, two confirmation pods, two
+plant pods and the plant runs: per suite one baseline and four single
+runs in P1, one baseline and one single run in P2, and two file runs.
+
+The live acceptance's budget: model `sonnet`, `--max-turns 40`, 2 USD and
+30 min per job, 16 attempts, 32 USD and 30,000,000 ms per build (16 × (30
+min + 1 min of pods) + 3 min of first pulls, rounded up). Measured on the
+fixture: TBD-live.
+
+## The live acceptance
+
+`boneli-acceptance`'s `env_builder::fixture` (target
+`boneli_acceptance_claude_code`) makes a `file://` repository from
+`fixtures/replica-node` without its `replica.toml` and `hidden/`, checks
+on the tree that neither is there, and runs `OnboardRepo` on it twice on
+the real adapters: with the hand configuration (`Operator`) and without
+it, where `ClaudeCodeBuilder` proposes on the real API (`Agent`). Then it
+runs one baseline of each `Ready` configuration and each test file alone,
+each in a `Verify` pod of its own, and compares the files with a passed
+case. It passes when both
+builds are `Ready`, the agent's within 16 attempts, every test file with
+a passed case under the hand configuration has one under the agent's,
+and the agent configuration's lowest per-suite pass counts add up to at
+least the hand configuration's minimums.
+
+It is `#[ignore]`d, in no workflow, and run by hand: it calls the model
+and may cost up to 32 USD. It needs a prepared host
+(`CLAUDE.md`, "Host tests"), the static shim, `boneli-egress`, the pinned
+Claude Code binary, the subscription token in a file and the playbook.
+
+- **The token** (`BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`): as for the Claude
+  Code live test (`docs/agent-claude-code.md`, "The token").
+- **The playbook** (`BONELI_LIVE_ENV_PLAYBOOK_DIR`): a directory with
+  `system.md` and `task.md`, the environment job's system text and task.
+  Each file is read under the token file's rules: an absolute path, a
+  regular file (no symlink) owned by the user who runs the test, mode
+  0600 or 0400, UTF-8, at most 131,071 bytes, and the pair under the
+  adapter's playbook rules (`check_playbook`). Playbooks are the
+  operator's and are never part of this repository.
+
+```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+cargo build --release --locked -p boneli-egress
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<absolute path, mode 0600> \
+  BONELI_LIVE_ENV_PLAYBOOK_DIR=<absolute path of system.md and task.md> \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact env_builder::fixture
+```
+
+It prints one block between `==== boneli env-builder measurements (live)
+begin ====` and its `end` line, then fails naming every criterion that
+did not hold. It never prints a proposal, a question, a transcript, the
+token or a playbook text; the playbook is named by the first 64 bits of
+the SHA-256 of its two texts (`playbook.version`). The lines:
+
+- `run.*`, `pin.version`, `playbook.version`: the settings of the run.
+- `setup_ms`: the image pulls and the binary layer.
+- `fixture.*`: the commit, its files and the hand configuration's sum of
+  minimums.
+- `operator.*` and `agent.*`: each build's outcome, attempts, wall
+  time, cost and duration, the adopted configuration's origin and size,
+  each refused attempt's step or rule (the detail cut to 160 bytes), the
+  build log's events by kind and its replay, the pods (prepares and pods
+  opened by phase), each `Replica` call's count and wall time, the export
+  sizes, the judge's last attempt (`judge.last_attempt`: the two
+  confirmations and the plant pods), each prepare's egress record and
+  the tally sessions.
+- `operator.check*` and `agent.check*`: the extra baseline of each
+  `Ready` configuration, by suite and by file.
+- `agent.job.<n>`: each environment job's status, turns, charge,
+  permission denials and refused calls.
+- `agent.api_egress`: the API connections of every job.
+- `build_logs.bytes`: the size of the build logs.
+
+`agent::env_builder::scripted_fixture` in the sandbox target runs the
+same rig without the model: a scripted agent proposes the hand
+configuration as its own. It runs in `oci-acceptance` with the other pod
+tests, so the pods, the tally inside them, the templates, the judge and
+the adoption are checked on every change to `boneli-acceptance` before a
+paid run.

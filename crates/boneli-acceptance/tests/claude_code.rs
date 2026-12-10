@@ -19,7 +19,7 @@
 //!   BONELI_EGRESS_BINARY=target/release/boneli-egress \
 //!   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
 //!   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
-//!   -- --ignored --nocapture
+//!   -- --ignored --nocapture --exact live_jobs_edit_and_store_transcripts
 //! ```
 //!
 //! A missing variable fails the test and names it; the test never skips.
@@ -34,7 +34,12 @@
 //!
 //! The file rules of the token run in every `cargo test` here, on
 //! temporary files with no network.
+//!
+//! The target also holds the env builder's live acceptance,
+//! `env_builder::fixture` (ADR-072, part 8; `docs/env-builder.md`), which
+//! costs up to 32 USD: the command above names this test exactly.
 
+mod env_builder;
 mod support;
 
 use std::ffi::OsString;
@@ -166,13 +171,10 @@ fn file_problem(meta: &fs::Metadata, uid: u32) -> Option<TokenFileError> {
     (mode != 0o600 && mode != 0o400).then_some(TokenFileError::Mode(mode))
 }
 
-/// Reads the token from `path` under the rules: absolute; `lstat`, open,
-/// `fstat` naming the same device and inode, the rules on both; at most
-/// [`MAX_TOKEN_BYTES`] and one newline read; one trailing `\n` removed
-/// (the form `claude setup-token`'s output takes when saved with `echo`),
-/// nothing else trimmed. Returns the token and its text, which the test
-/// only searches for; the buffer is wiped on every refusal.
-fn read_token_file(path: &Path) -> Result<(OauthToken, String), TokenFileError> {
+/// Opens `path` under the token file's rules: absolute; `lstat`, open,
+/// `fstat` naming the same device and inode, the rules on both. The env
+/// builder's playbook files are opened the same way (`env_builder`).
+fn open_private(path: &Path) -> Result<File, TokenFileError> {
     if !path.is_absolute() {
         return Err(TokenFileError::NotAbsolute);
     }
@@ -191,6 +193,17 @@ fn read_token_file(path: &Path) -> Result<(OauthToken, String), TokenFileError> 
     if let Some(problem) = file_problem(&opened, uid) {
         return Err(problem);
     }
+    Ok(file)
+}
+
+/// Reads the token from `path` under the rules: absolute; `lstat`, open,
+/// `fstat` naming the same device and inode, the rules on both; at most
+/// [`MAX_TOKEN_BYTES`] and one newline read; one trailing `\n` removed
+/// (the form `claude setup-token`'s output takes when saved with `echo`),
+/// nothing else trimmed. Returns the token and its text, which the test
+/// only searches for; the buffer is wiped on every refusal.
+fn read_token_file(path: &Path) -> Result<(OauthToken, String), TokenFileError> {
+    let file = open_private(path)?;
     let cap = MAX_TOKEN_BYTES as u64 + 1;
     let mut bytes = Vec::with_capacity(MAX_TOKEN_BYTES + 2);
     if let Err(e) = file.take(cap + 1).read_to_end(&mut bytes) {

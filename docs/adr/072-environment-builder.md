@@ -166,7 +166,7 @@ Why each rule:
   recorded, so a snapshot update turns it into a pass (J3, J5). Measured
   for `node:test` on Node 22: `cmd || cmd` and `--test-update-snapshots`.
   The `vitest` side, `--retry`, `-u` and new snapshots written without
-  `CI`, is measured in part 9's pod run.
+  `CI`, is measured by #15's first rows (D14).
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -584,8 +584,8 @@ each run:
 
 Node 22 has no option that retries a test inside the run. The `vitest`
 files, and vitest's `--retry`, `-u`, its writing of new snapshots without
-`CI` and the token under it, are measured in a pod by the live run of
-part 9; until then they rest on vitest's documented behaviour. With the
+`CI` and the token under it, are measured in a pod by #15's first rows
+(D14); until then they rest on vitest's documented behaviour. With the
 tally line of D12 and the own-name token filter of D13 the planted files
 are 1,401 (P1), 2,224 (the counted block, D13) and 215 bytes (P2) for
 `node:test` and 1,287, 2,077 and 196 bytes for `vitest`, at most 3.4 % of D4's
@@ -625,7 +625,7 @@ file is pinned by the same four tests.
   session that allows nothing). The suite takes a `connect` hook, since
   only the adapter's own test knows how to make a connection through it;
   the production adapter, which starts `boneli-egress`, is #32's, and
-  part 9 adds a test adapter.
+  part 9 adds a test adapter (`EgressProcess`, D14).
 - **`BuildStore`** (`create`, `append`, `load` of `BuildLog { start:
   BuildStart { limits }, events }`) and `replay_build`, as `EventStore`
   and `replay` keep runs (ADR-004, D1). Its suite has the eight clauses
@@ -1277,7 +1277,8 @@ execution, a socket server at the path and a fresh token:
 | `--test-name-pattern` on pass / flaky | 1, of the selected case only | the selected case |
 | `node --test` with no socket | 0 | every P1 case failed |
 
-The `vitest` file has the same statement and is measured by part 9.
+The `vitest` file has the same statement and is measured by #15's first
+rows (D14).
 
 **The count.** The use case opens a tally session before pod P1 and opens
 P1 as an `Agent` pod with that broker as its only one: the sandbox gives
@@ -1891,7 +1892,115 @@ file to its first execution (measured above), so a suite of n files on
 w workers takes about 0.9 · n / w s more: about 100 s per run for
 Cal.diy's 451 files on its 4 workers. These are derived from the
 measurements named, not measured on the replicas; part 9's live run
-measures them.
+measures them on the fixture (D14).
+
+### D14. The live acceptance (part 9)
+
+`env_builder::fixture`, in the `boneli_acceptance_claude_code` target so
+the host-setup AppArmor block does not change, is the one live test
+(STOP 1 of #14, decision 6). It runs by hand, never in a workflow, with
+the subscription token from a file under #12's rules.
+
+- **The repository.** The test commits `fixtures/replica-node` without
+  `replica.toml` and `hidden/` into a `file://` repository and asserts on
+  the fetched tree, before any pod, that neither is there and that a
+  test file is: the agent cannot copy the answer. `replica.toml` deeper
+  down is another project's and passes.
+- **Two builds.** `OnboardRepo` runs with the hand configuration
+  (`Operator`), then without it (`Agent`, `ClaudeCodeBuilder` on the real
+  API), on the real `Replica` (the pod adapter with the acceptance
+  policy), `Git`, `BuildStore` (`FsStore`), and the two test adapters
+  below; each `Replica` call is timed through a wrapper, so the block
+  shows the pods per phase and the judge's share.
+- **The per-file criterion by a check run.** A counted run's reports hold
+  the planted blocks' cases in every repository test file, so its
+  per-file counts say nothing about the repository's own tests, and
+  Node's junit reporter writes no file for a case at all. The test runs
+  one more baseline of each `Ready` configuration and each test file
+  alone (`Selection::File`), each in a `Verify` pod of its own (a pod
+  holds at most `max_live_copies` data copies), nothing planted, and
+  compares the files with a passed case; "Accept when" reads them
+  there.
+- **`EgressProcess`**, the test adapter of D8's `Egress`: a
+  `boneli-egress` process per session on a socket of its own, its log
+  read on `close`. A connection is an `allowed` record, which the proxy
+  writes before it resolves the name, so the contract's reserved
+  `.example` hosts count without a tunnel; refused hosts are listed
+  once. It passes D8's three clauses on the real proxy
+  (`egress_process_passes_contract`, in `oci-acceptance`).
+- **`SocketTally`**, the test adapter of D12's `Tally`: a listening Unix
+  socket and a thread per session that polls the open connections, the
+  listener and a wake-up end, reads the ready connections first and then
+  accepts one connection per round, so a connection that ended frees its
+  place before the next is taken; over the cap of 64 a connection is
+  closed at once and the record marked incomplete. Lines follow D12's
+  bounds. On `close` the backlog is drained and the open connections
+  read for up to `TALLY_CLOSE_WAIT_MS`. The contract's
+  `connections-are-bounded` holds 64 connections, writes one more and
+  ends the held ones; a writer that does not wait can reach the backlog
+  before the session accepted the earlier ones, so the test's writer
+  waits until the session counted each connection
+  (`SocketTally::accepted`). It passes D12's five clauses in every
+  `cargo test` (40 of 40 in a loop); without the cap or the line bound
+  it fails `connections-are-bounded` and `dropped-lines-make-it-
+  incomplete`. The production adapters of both ports are #32's.
+- **A scripted run first.** `agent::env_builder::scripted_fixture` runs
+  the same rig with a scripted agent that proposes the hand
+  configuration as its own under `node:test`, in `oci-acceptance` on
+  both architectures, so the pods, the tally inside them, the templates,
+  the judge and the adoption are checked before a paid run; it must end
+  `Ready` on the first attempt.
+- **The playbook** comes from `BONELI_LIVE_ENV_PLAYBOOK_DIR`, `system.md`
+  and `task.md`, each under the token file's rules (absolute, a regular
+  file owned by the test's uid, mode 0600 or 0400), at most
+  `MAX_TASK_BYTES` (131,071), UTF-8 and under `check_playbook`. Its
+  version is `sha256-` and the first 16 hex digits of the SHA-256 of
+  the system text, a NUL and the task: it names the texts in the block
+  and the build log without a byte of them, and keeps the marker
+  `[playbook env-builder-live <version>]` at 51 bytes, which every text
+  must reach (`check_playbook`); 64 bits tell the operator's versions
+  apart, nothing relies on them for integrity.
+- **What it prints.** One block between marker lines: the settings, each
+  build's outcome, attempts, cost and duration, each refused attempt's
+  step or rule with its detail cut to 160 bytes, the pods per phase, the
+  judge's last attempt, the export sizes, the egress and tally records,
+  each job's turns and charge, the API connections and the build logs'
+  size. Never a proposal, a question's text, a transcript, the token or
+  a playbook text; a line that holds the token or a playbook text
+  suppresses the block and fails the run.
+
+**The budget** (chosen, the plan's): model `sonnet`, `--max-turns 40`,
+2 USD and 30 min per job; 16 attempts (D6) and 32 USD, 16 × 2 USD; a
+duration of 30,000,000 ms, 16 × (30 min + 1 min of pods) + 3 min of
+first pulls = 499 min, rounded up to 500. The fixture's pods took
+seconds on the dev host (ADR-058 D9) and its pulls up to 165 s, so the
+attempts and the cost end a build before the clock does.
+
+**The `vitest` templates are not measured here.** The fixture's one
+suite runs `node:test`, so the live run plants no vitest file. The
+measurements D2, D7 and D12 left to this part for vitest (`--retry`,
+`-u`, snapshots written without `CI`, the counted block) move to #15's
+first rows, Cal.diy and Documenso, which run vitest; until then they
+rest on vitest's documented behaviour, refused and never green when
+they misreport.
+
+**Measured** (the dev host, Linux 7.3, x86_64; one run):
+
+| What | Value |
+|------|-------|
+| Agent build outcome, attempts | TBD-live |
+| Agent build cost, duration | TBD-live |
+| Each environment job: turns, charge | TBD-live |
+| Refused attempts by step or rule | TBD-live |
+| Operator build outcome, wall time | TBD-live |
+| Judge cost of the adopted attempt (2 confirmations + plant pods) | TBD-live |
+| Pods opened per phase | TBD-live |
+| Export sizes and time | TBD-live |
+| Counted cases' cost per test file (D13's 0.9 s estimate) | TBD-live |
+| Per-suite pass counts, adopted minimums vs the hand minimums (5) | TBD-live |
+| Files with a passed case, hand vs agent check run | TBD-live |
+| API connections, refused hosts | TBD-live |
+| Build logs' size | TBD-live |
 
 ### D15. The file's own failure in a single test, and the catalogue pinned in the store (part 8)
 
@@ -2123,7 +2232,8 @@ per build.
   empty, ADR-058 D10).
 - **Negative:** the `vitest` templates are not yet run in a pod, and
   their flaky and snapshot cases rest on vitest's documented `--retry`
-  and snapshot behaviour; part 9's live run measures both. A template
+  and snapshot behaviour; the fixture runs `node:test` only, so #15's
+  first rows, Cal.diy and Documenso, measure both (D14). A template
   that misreports makes a build end refused, never a false green,
   because every rule asks for a planted failure to show.
 - **Negative:** a retry or a snapshot update scoped so that it skips the

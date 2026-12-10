@@ -2281,6 +2281,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   acceptance's store pins `support::AGENT_CATALOGUE`, which also holds
   `POSTGRES` now, and `oci-acceptance` checks that a second pull of each
   pinned image opens no connection.
+- The environment builder, part 9 of 9 (#14, ADR-072 D14): the live
+  acceptance `env_builder::fixture` in `boneli_acceptance_claude_code`
+  runs `OnboardRepo` on the real adapters on a `file://` repository made
+  from `fixtures/replica-node` without `replica.toml` and `hidden/`
+  (asserted on the tree first), with the hand configuration and with
+  `ClaudeCodeBuilder` on the real API (`sonnet`, `--max-turns 40`, 2 USD
+  and 30 min per job, 16 attempts, 32 USD), then one `Verify` baseline of
+  each `Ready` configuration and of each test file alone for the per-file
+  check, and prints one block
+  of measurements, never a proposal, question, transcript, token or
+  playbook text. The playbook comes from `BONELI_LIVE_ENV_PLAYBOOK_DIR`
+  (`system.md`, `task.md`) under the token file's rules, which, with the
+  fixture tree's, run in every `cargo test`. Test adapters:
+  `EgressProcess` (the `Egress` port over `boneli-egress`, its contract
+  suite in `oci-acceptance`) and `SocketTally` (the `Tally` port on Unix
+  sockets, one poll loop accepting one connection per round, its
+  contract suite in every `cargo test`); the build logs go to `FsStore`.
+  The sandbox target's `agent::env_builder::scripted_fixture` runs the
+  same rig with a scripted agent in `oci-acceptance`. Operator guide
+  `docs/env-builder.md`; the Claude Code live command now names its test
+  exactly, since the target holds the costlier env builder run too.
 
 ### Changed
 

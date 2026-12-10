@@ -30,6 +30,7 @@ dependencies = [
  "boneli-oci",
  "boneli-replica-toml",
  "boneli-sandbox-linux",
+ "boneli-store-fs",
  "boneli-sys",
  "boneli-workspace",
 ]

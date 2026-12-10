@@ -9,7 +9,13 @@
 //!   delegated cgroup parent, scratch directories, `node:22`, the sandbox
 //!   with the static shim, the `file://` fixture repository and its
 //!   `GitCli`, an evidence store in memory and the pinned binary;
-//! - [`egress`]: the real `boneli-egress` on a socket of its own;
+//! - [`egress`]: the real `boneli-egress` on a socket of its own, and
+//!   `EgressProcess`, the `Egress` port over it (ADR-072, D8);
+//! - [`tally`]: `SocketTally`, the `Tally` port on Unix sockets (ADR-072,
+//!   D12);
+//! - [`env_builder`]: the env builder's rig on the real adapters, run by
+//!   the live test with the real agent and by the sandbox target with a
+//!   scripted one (ADR-072, part 8);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -17,8 +23,10 @@
 #![allow(dead_code)]
 
 pub mod egress;
+pub mod env_builder;
 pub mod live;
 pub mod plants;
+pub mod tally;
 
 use std::fs;
 use std::os::fd::OwnedFd;
