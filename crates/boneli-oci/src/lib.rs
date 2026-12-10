@@ -68,7 +68,12 @@
 //! ([`AgentExemption::docker_official_images`] is the documented
 //! first-stack one), and is `Failed` before any request otherwise. The
 //! pull reports the exemption that admitted it ([`Lease::exemption`],
-//! `boneli_app::Pulled::exemption`).
+//! `boneli_app::Pulled::exemption`). The document such a reference names
+//! is fetched from its own repository on every pull (ADR-032, S6), unless
+//! the operator pinned exactly its registry, repository and digest
+//! ([`AgentPin`], ADR-072 D15): a pinned reference is served from the kept
+//! documents as the operator's is, so its warm pull makes no request. A
+//! pin admits nothing.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod auth;
@@ -105,7 +110,8 @@ pub use lease::Lease;
 pub use limits::{Budget, Limits};
 pub use manifest::{Descriptor, Document, Entry, ImageConfig, Index, Layer, Manifest};
 pub use policy::{
-    AgentExemption, Decision, ExemptScope, PolicyRule, RepoScope, Requirement, SignaturePolicy,
+    AgentExemption, AgentPin, Decision, ExemptScope, PolicyRule, RepoScope, Requirement,
+    SignaturePolicy,
 };
 pub use reference::{Digest, Platform, Reference, RegistryHost, Repository};
 pub use registry::{

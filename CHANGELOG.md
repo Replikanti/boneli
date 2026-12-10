@@ -2313,6 +2313,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keep two logs. The `BuildStore` contract round trip now carries
   `TrialStep::Planted`, and `boneli-replay-check` replays the build
   corpus's logs from disk.
+- The environment builder, part 8 of 9 (#14, ADR-072 D15 b): agent pins
+  in `boneli-oci`. `SignaturePolicy::with_agent_pins` takes the
+  operator's catalogue pairs as `AgentPin { registry, repository, digest
+  }` (repository and digest by ADR-009 D9's grammar, nothing normalized;
+  a blank registry or a repeated triple is `InvalidPolicy`, and `open`
+  refuses a pin of a registry it does not pull from). An agent's
+  reference to exactly a pinned triple is served from the kept documents
+  as the operator's is, so its warm pull makes no request, also in a
+  later build; a cold one sends today's requests byte for byte. A pin
+  admits nothing, and every unpinned agent reference keeps ADR-032 S6's
+  request. A 16-attempt build now sends 0 registry requests on a warm
+  store and 4 manifest requests on a cold one, 194 before. The
+  acceptance's store pins `support::AGENT_CATALOGUE`, which also holds
+  `POSTGRES` now, and `oci-acceptance` checks that a second pull of each
+  pinned image opens no connection.
 
 ### Changed
 
@@ -2762,6 +2777,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - README: the status section says what is on `main` (the crates of the
   runner, no release, the command-line program still open) instead of
   "early design".
+- The environment builder, part 8 of 9 (#14, ADR-072 D15 a):
+  `verdict::single` also takes a failed or errored case of the selected
+  file named after it (ADR-065 D1's `file_level`), Node 22's report of
+  an unhandled error of the file under its name filter, and such a
+  report is not green; it was `Selection`, so J5 refused every sound
+  `node:test` configuration. Green now also needs no failed or errored
+  case anywhere in the report, which changes no green verdict (pinned
+  over 108 reports). `verdict::file` is unchanged. New contract clause
+  `single-file-failure-is-not-green`: 150 clauses and 194 mutant cases.
+  `MemoryReplica` models Node's shape (`Pipeline::unhandled_shape`,
+  `UnhandledShape::FileCase`), and `node_fixture_end_to_end` runs the P2
+  file's single command in the pinned `node:22`. The live acceptance is
+  part 9 now.
 
 ### Fixed
 

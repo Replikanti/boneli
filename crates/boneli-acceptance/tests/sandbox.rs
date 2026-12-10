@@ -80,12 +80,9 @@ use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, Workspace};
 use starvation::witness::{Reader, Witness};
 use starvation::{Expiry, Factor, Judgement, Outcome, Scale, Verdict};
 use support::{
-    NODE, OciRootfs, Scratch, TreeRule, dial, environment, name, parent, platform, print_refusals,
+    NODE, OciRootfs, POSTGRES, Scratch, TreeRule, dial, environment, name, parent, platform,
+    print_refusals,
 };
-
-/// `library/postgres:17`, the index boneli-oci's acceptance pins (measured
-/// 2026-11-16, ADR-009); `NODE` is in `support`.
-const POSTGRES: &str = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac";
 
 /// The image's `postgres` user, and the pod's (ADR-007 D1: one id).
 const USER: u32 = 999;

@@ -102,10 +102,16 @@ fn mutant_table_covers_every_clause() {
         (
             "Replica",
             contract::replica::CLAUSES,
-            &[(
-                "agent-policy-bounds-check",
-                contract::replica::POLICY_CHECKS,
-            )],
+            &[
+                (
+                    "agent-policy-bounds-check",
+                    contract::replica::POLICY_CHECKS,
+                ),
+                (
+                    "single-file-failure-is-not-green",
+                    contract::replica::FILE_FAILURE_CHECKS,
+                ),
+            ],
         ),
         // The isolation suite (ADR-055): every clause has sub-checks.
         (

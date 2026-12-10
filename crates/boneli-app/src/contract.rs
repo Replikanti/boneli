@@ -5420,6 +5420,7 @@ pub mod replica {
         "nonzero-exit-is-never-green",
         "failed-single-is-never-green",
         "skipped-single-is-never-green",
+        "single-file-failure-is-not-green",
         "failed-file-is-never-green",
         "case-failures-are-carried",
         "skipped-file-is-never-green",
@@ -5549,6 +5550,15 @@ pub mod replica {
         /// A single test of [`Replicas::skipped_suite`] whose case is
         /// skipped.
         pub skipped_single: Selection,
+        /// A configuration `check` accepts, with the same egress as
+        /// [`Replicas::config`], whose runner writes, for
+        /// [`Replicas::file_failure_single`], a report that holds the
+        /// selected case passed and one failed or errored case named
+        /// exactly after the selected file: Node 22's report of an
+        /// unhandled error of the file (ADR-072, D15).
+        pub file_failure: ReplicaConfig,
+        /// The single test of [`Replicas::file_failure`].
+        pub file_failure_single: Selection,
         /// The sum of the suites' minimums of passing cases of
         /// [`Replicas::config`].
         pub min_passed: u64,
@@ -5629,6 +5639,7 @@ pub mod replica {
         nonzero_exit_is_never_green(&make())?;
         failed_single_is_never_green(&make())?;
         skipped_single_is_never_green(&make())?;
+        single_file_failure_is_not_green(&make())?;
         failed_file_is_never_green(&make())?;
         case_failures_are_carried(&make())?;
         skipped_file_is_never_green(&make())?;
@@ -6595,6 +6606,69 @@ pub mod replica {
             clause,
             || format!("a file whose report holds no case gave {got:?}, expected Selection"),
         )
+    }
+
+    /// The two sub-checks of `single-file-failure-is-not-green`; each
+    /// violation detail starts with its name, a fixture's with `fixture:`
+    /// (ADR-072, D15).
+    pub const FILE_FAILURE_CHECKS: &[&str] = &["reported", "not-green"];
+
+    /// A single test whose selected case passed, in a report that also
+    /// holds the runner's own failed case named after the selected file
+    /// (Node 22's report of an unhandled error of the file), is a report,
+    /// not `Selection`, and it is not green (ADR-072, D15): the file's
+    /// failure is the selection's, and J5's P2 rule reads it as surfaced.
+    fn single_file_failure_is_not_green<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "single-file-failure-is-not-green";
+        let [reported, not_green] = FILE_FAILURE_CHECKS else {
+            return Err(violation(PORT, clause, String::from("two sub-checks")));
+        };
+        let Selection::Single { file, name } = &r.file_failure_single else {
+            return Err(violation(
+                PORT,
+                clause,
+                format!(
+                    "fixture: the selection {:?} is not a single test",
+                    r.file_failure_single
+                ),
+            ));
+        };
+        let (_, pod) = opened(r, clause, &r.file_failure)?;
+        let report = match r
+            .adapter
+            .test(&pod, &run_id("file-failure"), &r.file_failure_single)
+        {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(violation(
+                    PORT,
+                    clause,
+                    format!(
+                        "{reported}: a single test whose report also holds the runner's failed \
+                         case named after its file gave {error:?}, expected a report"
+                    ),
+                ));
+            }
+        };
+        let cases = || report.runs.iter().flat_map(|run| run.cases.iter());
+        let selected = cases().any(|c| c.name == *name && c.outcome == CaseOutcome::Passed);
+        let file_case = cases().any(|c| {
+            c.name == file.as_str()
+                && matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+        });
+        ensure(selected && file_case, PORT, clause, || {
+            format!(
+                "fixture: the report needs the selected case {name:?} passed and a failed or \
+                 errored case named {:?}: {report:?}",
+                file.as_str()
+            )
+        })?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "{not_green}: a single test whose report holds the runner's failed case named \
+                 after its file is green: {report:?}"
+            )
+        })
     }
 
     /// A `File` selection judges the selected file alone: its report holds

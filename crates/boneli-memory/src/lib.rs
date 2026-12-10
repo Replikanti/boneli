@@ -56,6 +56,7 @@ pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpa
 pub use image::MemoryImageStore;
 pub use replica::{
     MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy, ReplicaScript, Rerun, SetupCopy, Surface,
+    UnhandledShape,
 };
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::{MemoryBuildStore, MemoryEventStore};

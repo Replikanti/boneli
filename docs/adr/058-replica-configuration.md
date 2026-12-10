@@ -867,7 +867,9 @@ passed count, the same on both legs (62, 114 and 4,146), rounded down:
 - **Negative:** every `open` pulls its images again: warm that is no
   request for an operator's configuration and one manifest request per
   image for an agent's (ADR-032 S6), and an image trimmed since `prepare`
-  is fetched again, which costs the registry's time (D9).
+  is fetched again, which costs the registry's time (D9). ADR-072 D15
+  makes a warm pull of an agent's image that the store pins no request
+  either.
 
 ## Alternatives considered
 

@@ -44,6 +44,7 @@ use boneli_app::{
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::RunId;
+use boneli_domain::build_judge::PLANT_UNHANDLED;
 use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_replica_toml::artifact::ArtifactTimeouts;
@@ -848,6 +849,71 @@ fn node_fixture_end_to_end() {
     assert!(!report.green, "{}", shown(&report));
     assert_eq!(report.count(CaseOutcome::Passed), 1, "{}", shown(&report));
     assert_eq!(report.count(CaseOutcome::Failed), 1, "{}", shown(&report));
+
+    // The judge's P2 file under the single command (ADR-072, D15): Node
+    // reports the unhandled rejection as a failed case named after the
+    // file beside the selected case, passed, and exits 1. A report that
+    // is not green, not `Selection`; and so is the whole file.
+    let unhandled = RelativePath::parse("scratch/boneli-unhandled.test.js").expect("a path");
+    pods.plant(
+        &pod,
+        &[(
+            unhandled.clone(),
+            boneli_app::NODE_TEST.unhandled.as_bytes().to_vec(),
+        )],
+    )
+    .unwrap_or_else(|e| panic!("plant the unhandled case: {e}"));
+    let report = timed("single on the unhandled case", || {
+        pods.test(
+            &pod,
+            &run("r2"),
+            &Selection::Single {
+                file: unhandled.clone(),
+                name: String::from(PLANT_UNHANDLED),
+            },
+        )
+    })
+    .unwrap_or_else(|e| panic!("single on the unhandled case: {e}"));
+    println!(
+        "replica acceptance: single on the unhandled case: {}",
+        shown(&report)
+    );
+    assert!(!report.green, "{}", shown(&report));
+    let cases: Vec<_> = report.runs.iter().flat_map(|r| &r.cases).collect();
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.name == PLANT_UNHANDLED && c.outcome == CaseOutcome::Passed),
+        "{}",
+        shown(&report)
+    );
+    let file_cases: Vec<_> = cases.iter().filter(|c| c.name != PLANT_UNHANDLED).collect();
+    assert_eq!(file_cases.len(), 1, "{}", shown(&report));
+    // Named as given or from `/`, as ADR-065 D1 reads Node's name.
+    let name = file_cases[0].name.as_str();
+    assert!(
+        name == unhandled.as_str() || name.ends_with(&format!("/{}", unhandled.as_str())),
+        "{}",
+        shown(&report)
+    );
+    assert_eq!(
+        file_cases[0].outcome,
+        CaseOutcome::Failed,
+        "{}",
+        shown(&report)
+    );
+    let whole = timed("the unhandled file", || {
+        pods.test(
+            &pod,
+            &run("r2"),
+            &Selection::File {
+                file: unhandled.clone(),
+            },
+        )
+    })
+    .unwrap_or_else(|e| panic!("the unhandled file: {e}"));
+    println!("replica acceptance: the unhandled file: {}", shown(&whole));
+    assert!(!whole.green, "{}", shown(&whole));
 
     // Single tests: a nested case and a top-level one pass; a skipped one
     // is no pass; a name with no case is `Selection`.

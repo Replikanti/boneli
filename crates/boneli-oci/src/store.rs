@@ -31,6 +31,13 @@
 //! [`OciImageStore::trim`] keeps the accounted bytes under the store's
 //! budget by evicting what was used least recently and is not pinned
 //! (ADR-025, D4 to D7).
+//!
+//! Documents are kept by digest, not by repository. An operator's
+//! reference is served them warm with no request (D8); an agent's fetches
+//! the document it names from its own repository on every pull (ADR-032,
+//! S6), unless the operator pinned exactly its registry, repository and
+//! digest in [`StoreConfig::signatures`] (ADR-072, D15): a pinned agent
+//! reference is served as the operator's is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -156,9 +163,13 @@ pub struct StoreConfig {
     /// operator chose, and refuses every reference an agent chose before
     /// any request (ADR-032). Its agent exemptions are the only way an
     /// agent's image passes unchecked, and only the operator sets them,
-    /// here, before `open`: no port operation adds or widens one. `open`
-    /// refuses a rule or an exemption for a registry that is not among
-    /// `registries` or `default_registry`.
+    /// here, before `open`: no port operation adds or widens one. Its
+    /// agent pins (ADR-072, D15) let a warm pull of an agent's reference
+    /// to a pinned registry, repository and digest be served from the
+    /// kept documents with no request, as the operator's reference is;
+    /// they admit nothing. `open` refuses a rule, an exemption or a pin
+    /// for a registry that is not among `registries` or
+    /// `default_registry`.
     pub signatures: SignaturePolicy,
 }
 
@@ -342,9 +353,10 @@ impl OciImageStore {
     ///   here rather than in a pull;
     /// - then the store is trimmed to `config.cache_budget`, so a lowered
     ///   budget applies at once (ADR-025, D6). A budget of 0, and a
-    ///   signature rule or an agent exemption for a registry the store
-    ///   does not pull from (`Error::InvalidPolicy`, ADR-029, ADR-032),
-    ///   are refused first, before anything is created.
+    ///   signature rule, an agent exemption or an agent pin for a registry
+    ///   the store does not pull from (`Error::InvalidPolicy`, ADR-029,
+    ///   ADR-032, ADR-072 D15), are refused first, before anything is
+    ///   created.
     pub fn open(root: &Path, config: StoreConfig) -> Result<OciImageStore, Error> {
         if config.cache_budget == 0 {
             return Err(Error::InvalidLimits("cache budget"));
@@ -354,8 +366,8 @@ impl OciImageStore {
                 && !config.registries.iter().any(|r| r.name() == *name)
         }) {
             return Err(Error::InvalidPolicy(format!(
-                "a signature rule or agent exemption names the registry {unknown:?}, which the \
-                 store does not pull from"
+                "a signature rule, agent exemption or agent pin names the registry {unknown:?}, \
+                 which the store does not pull from"
             )));
         }
         let resolved =
@@ -658,6 +670,14 @@ impl OciImageStore {
             }),
             Decision::Unchecked | Decision::Required(_) => None,
         };
+        // A pin is read only once the reference is admitted, and admits
+        // nothing itself (ADR-072, D15).
+        let pinned = image.origin == ImageOrigin::Agent
+            && self.config.signatures.pinned(
+                registry.name(),
+                reference.repository(),
+                reference.digest(),
+            );
         let mut client = Client::new(
             registry,
             &*self.config.dial,
@@ -666,17 +686,26 @@ impl OciImageStore {
         );
         // Every detail from here on is passed through the client's
         // redaction, signature lookups and checks included (ADR-039, D4).
-        let pulled = self.pull_with(&mut client, &reference, image.origin, decision, pins);
+        let pulled = self.pull_with(
+            &mut client,
+            &reference,
+            image.origin,
+            pinned,
+            decision,
+            pins,
+        );
         let (rootfs, config, documents) = pulled.map_err(|e| client.redact(e))?;
         Ok((rootfs, config, documents, exemption))
     }
 
-    /// The pull from the resolve on, over `client`.
+    /// The pull from the resolve on, over `client`. `pinned` tells an
+    /// agent's reference the operator pinned (ADR-072, D15).
     fn pull_with(
         &self,
         client: &mut Client<'_>,
         reference: &Reference,
         origin: ImageOrigin,
+        pinned: bool,
         decision: Decision<'_>,
         pins: &mut BTreeMap<Digest, LayerPin>,
     ) -> Result<(RootfsRef, ImageConfig, Vec<PathBuf>), PullError> {
@@ -685,16 +714,21 @@ impl OciImageStore {
         // by repository, so the one the reference names is fetched from
         // that repository on every agent pull, warm or cold. What it names
         // in turn (platform manifest, config) is bound by its digest and may
-        // come from the store.
+        // come from the store. A reference the operator pinned is the
+        // operator's statement that its repository holds its digest, the
+        // statement the operator's own reference is served warm on, so it
+        // is served as the operator's is (ADR-072, D15).
         let resolved = match origin {
-            ImageOrigin::Agent => client.resolve_with(
+            ImageOrigin::Agent if !pinned => client.resolve_with(
                 reference,
                 &mut FromRepository {
                     kept: Kept { store: self },
                     named: *reference.digest(),
                 },
             )?,
-            ImageOrigin::Operator => client.resolve_with(reference, &mut Kept { store: self })?,
+            ImageOrigin::Agent | ImageOrigin::Operator => {
+                client.resolve_with(reference, &mut Kept { store: self })?
+            }
         };
         // The signature check, under a `Required` rule only: after the
         // documents are resolved and before any layer is pinned or its blob

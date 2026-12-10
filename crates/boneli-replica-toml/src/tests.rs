@@ -1249,6 +1249,374 @@ fn single_case_report() {
     ));
 }
 
+// ------------------------------------------- Node's file failure (D15)
+
+/// The selected file of the Node shapes below.
+const PLANT_FILE: &str = "test/boneli-plant.test.js";
+/// The selected case of the Node shapes below.
+const UNHANDLED: &str = "boneli plant unhandled";
+
+/// One case of a report in Node 22's `junit` layout: `classname="test"`
+/// and no `file`, unless `file` is not empty.
+fn node_case(file: &str, name: &str, outcome: CaseOutcome) -> String {
+    let file = if file.is_empty() {
+        String::new()
+    } else {
+        format!(" file=\"{file}\"")
+    };
+    let body = match outcome {
+        CaseOutcome::Passed => "",
+        CaseOutcome::Failed => {
+            "<failure type=\"testCodeFailure\" message=\"test failed\">test failed</failure>"
+        }
+        CaseOutcome::Errored => "<error message=\"boom\">boom</error>",
+        CaseOutcome::Skipped => "<skipped type=\"skipped\" message=\"true\"/>",
+    };
+    format!("\t<testcase name=\"{name}\" time=\"0.1\" classname=\"test\"{file}>{body}</testcase>\n")
+}
+
+/// A Node 22 report of `cases`, each `(file, name, outcome)`.
+fn node_report(cases: &[(&str, &str, CaseOutcome)]) -> Vec<u8> {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>\n");
+    for (file, name, outcome) in cases {
+        out.push_str(&node_case(file, name, *outcome));
+    }
+    out.push_str("</testsuites>\n");
+    out.into_bytes()
+}
+
+/// `single` of `name` in `file` over a Node report of `cases`.
+fn node_single(
+    file: &str,
+    name: &str,
+    cases: &[(&str, &str, CaseOutcome)],
+    exit: i32,
+) -> Result<boneli_app::TestReport, ReplicaError> {
+    let tests = accepted(VALID).tests;
+    let file = RelativePath::parse(file).expect("valid");
+    single(
+        &tests,
+        &file,
+        name,
+        SuiteOutput {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(exit),
+            report: Some(node_report(cases)),
+            refusals: Refusals::none(),
+        },
+    )
+}
+
+/// The verdict is a report that is not green, every case kept.
+fn reported_not_green(got: &Result<boneli_app::TestReport, ReplicaError>, cases: usize) {
+    match got {
+        Ok(report) => {
+            assert!(!report.green, "{report:?}");
+            assert_eq!(report.runs[0].cases.len(), cases, "{report:?}");
+        }
+        Err(e) => panic!("expected a report that is not green, got {e:?}"),
+    }
+}
+
+fn is_selection(got: &Result<boneli_app::TestReport, ReplicaError>, why: &str) -> bool {
+    matches!(got, Err(ReplicaError::Selection { detail }) if detail.contains(why))
+}
+
+/// Node 22's report of an unhandled error of the selected file under its
+/// name filter (ADR-072, D15): the selected case passed and a failed case
+/// named after the file, both without a file, exit 1. A report that is not
+/// green, both cases kept; so with exit 0, an errored file case, two file
+/// cases, and every name form ADR-065 D1 reads as the file. A file case
+/// that passed beside the selection stays `Selection`.
+#[test]
+fn single_takes_the_failed_file_case() {
+    use CaseOutcome::{Errored, Failed, Passed};
+    let selected = ("", UNHANDLED, Passed);
+    let shape = [selected, ("", PLANT_FILE, Failed)];
+    let got = node_single(PLANT_FILE, UNHANDLED, &shape, 1);
+    reported_not_green(&got, 2);
+    let report = got.expect("reported");
+    assert_eq!(report.count(Passed), 1, "{report:?}");
+    assert_eq!(report.count(Failed), 1, "{report:?}");
+    assert_eq!(report.runs[0].cases[1].name, PLANT_FILE);
+    // Exit 0 keeps it not green: no failure anywhere is part of green.
+    reported_not_green(&node_single(PLANT_FILE, UNHANDLED, &shape, 0), 2);
+    reported_not_green(
+        &node_single(
+            PLANT_FILE,
+            UNHANDLED,
+            &[selected, ("", PLANT_FILE, Errored)],
+            1,
+        ),
+        2,
+    );
+    reported_not_green(
+        &node_single(
+            PLANT_FILE,
+            UNHANDLED,
+            &[
+                selected,
+                ("", PLANT_FILE, Failed),
+                ("", "/workspace/test/boneli-plant.test.js", Failed),
+            ],
+            1,
+        ),
+        3,
+    );
+    for name in ["../test/boneli-plant.test.js", "boneli-plant.test.js"] {
+        reported_not_green(
+            &node_single(PLANT_FILE, UNHANDLED, &[selected, ("", name, Failed)], 1),
+            2,
+        );
+    }
+    // A file case that did not fail is no failure of the file.
+    let got = node_single(
+        PLANT_FILE,
+        UNHANDLED,
+        &[selected, ("", PLANT_FILE, Passed)],
+        0,
+    );
+    assert!(is_selection(&got, "not skipped"), "{got:?}");
+}
+
+/// Names that only look like the file's are another case that ran:
+/// `Selection`, never admitted.
+#[test]
+fn single_file_case_look_alikes_are_selection() {
+    let selected = ("", UNHANDLED, CaseOutcome::Passed);
+    for name in [
+        "test/boneli-plant.te\u{455}t.js",
+        "test/boneli-plant.test.js ",
+        "test/boneli-\u{200B}plant.test.js",
+        "test/boneli-plant.test.js\u{a0}",
+        "",
+    ] {
+        let got = node_single(
+            PLANT_FILE,
+            UNHANDLED,
+            &[selected, ("", name, CaseOutcome::Failed)],
+            1,
+        );
+        assert!(is_selection(&got, "not skipped"), "{name:?}: {got:?}");
+    }
+}
+
+/// The file case alone, as a file that did not load leaves it, holds no
+/// case of the selection.
+#[test]
+fn single_file_case_alone_is_selection() {
+    for outcome in [CaseOutcome::Failed, CaseOutcome::Errored] {
+        let got = node_single(PLANT_FILE, UNHANDLED, &[("", PLANT_FILE, outcome)], 1);
+        assert!(is_selection(&got, "holds no case of it"), "{got:?}");
+    }
+}
+
+/// Another file's failure beside the selection is a case that ran outside
+/// it, by its name or by its file attribute.
+#[test]
+fn single_refuses_another_files_failure() {
+    let selected = ("", UNHANDLED, CaseOutcome::Passed);
+    for other in [
+        ("", "test/other.test.js", CaseOutcome::Failed),
+        (
+            "test/other.test.js",
+            "test/other.test.js",
+            CaseOutcome::Failed,
+        ),
+        ("test/other.test.js", PLANT_FILE, CaseOutcome::Failed),
+    ] {
+        let got = node_single(PLANT_FILE, UNHANDLED, &[selected, other], 1);
+        assert!(is_selection(&got, "not skipped"), "{other:?}: {got:?}");
+    }
+}
+
+/// Under a selected file with a glob character a case with no file may
+/// come from any file the runner matched (Node's rule, ADR-058 D6): the
+/// failed file case stays `Selection`, also beside a selected case that
+/// names its file.
+#[test]
+fn single_file_case_under_a_glob_name_is_selection() {
+    let glob = "test/[x].test.js";
+    for selected in [
+        ("", UNHANDLED, CaseOutcome::Passed),
+        (glob, UNHANDLED, CaseOutcome::Passed),
+    ] {
+        let got = node_single(
+            glob,
+            UNHANDLED,
+            &[selected, ("", glob, CaseOutcome::Failed)],
+            1,
+        );
+        assert!(is_selection(&got, "not skipped"), "{selected:?}: {got:?}");
+    }
+}
+
+/// A single command that ignores its name pattern runs the whole file:
+/// the pass case's single holds the fail, flaky and snapshot cases,
+/// failed, with or without a failed file case. `Selection`, so J5 is
+/// unsound.
+#[test]
+fn single_still_refuses_a_whole_file_run() {
+    use CaseOutcome::{Failed, Passed};
+    let whole = [
+        ("", "boneli plant pass", Passed),
+        ("", "boneli plant fail", Failed),
+        ("", "boneli plant flaky", Failed),
+        ("", "boneli plant snapshot", Failed),
+    ];
+    let mut with_file = whole.to_vec();
+    with_file.push(("", PLANT_FILE, Failed));
+    for cases in [whole.to_vec(), with_file] {
+        let got = node_single(PLANT_FILE, "boneli plant pass", &cases, 1);
+        assert!(is_selection(&got, "not skipped"), "{got:?}");
+    }
+}
+
+/// vitest's report of the same file: the case passed and nothing else,
+/// exit 1 (ADR-071 D3's probe). The exit and the report disagree:
+/// `NoReport`, which J5 already reads as surfaced.
+#[test]
+fn single_vitest_unhandled_is_no_report() {
+    let cases = [tc(
+        "src/boneli-plant.test.ts",
+        UNHANDLED,
+        CaseOutcome::Passed,
+    )];
+    let tests = accepted(VALID).tests;
+    let file = RelativePath::parse("src/boneli-plant.test.ts").expect("valid");
+    let got = single(
+        &tests,
+        &file,
+        UNHANDLED,
+        output("unit", ExitStatus::Code(1), Some(&cases)),
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "{got:?}"
+    );
+}
+
+/// `single` before ADR-072 D15, kept as the oracle of
+/// [`single_green_set_unchanged`]: every unselected case must be skipped.
+fn old_single(
+    file: &str,
+    name: &str,
+    cases: &[(&str, &str, CaseOutcome)],
+    exit: i32,
+) -> Result<boneli_app::TestReport, ReplicaError> {
+    use crate::template::escape_for_detail;
+    let tests = accepted(VALID).tests;
+    let status = ExitStatus::Code(exit);
+    let cases = crate::junit::read(&node_report(cases), tests.report_bytes).expect("parses");
+    let selection = |detail: String| Err(ReplicaError::Selection { detail });
+    if cases.is_empty() {
+        return selection(format!(
+            "the report of {:?} in {:?} holds no case",
+            escape_for_detail(name),
+            file
+        ));
+    }
+    let of_file = |c: &TestCase| {
+        if c.file.is_empty() {
+            !file.contains(crate::verdict::GLOB_CHARACTERS)
+        } else {
+            c.file == file
+        }
+    };
+    let selected = |c: &TestCase| of_file(c) && c.name == name;
+    if let Some(other) = cases
+        .iter()
+        .find(|c| !selected(c) && c.outcome != CaseOutcome::Skipped)
+    {
+        return selection(format!(
+            "the report holds the case {:?} in {:?}, which was not selected and not skipped",
+            escape_for_detail(&other.name),
+            escape_for_detail(&other.file)
+        ));
+    }
+    if !cases.iter().any(selected) {
+        return selection(format!(
+            "the report of {:?} in {:?} holds no case of it, only skipped ones",
+            escape_for_detail(name),
+            file
+        ));
+    }
+    let failure = |c: &TestCase| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored);
+    if status == ExitStatus::Code(tests.failure_exit) && !cases.iter().any(failure) {
+        return Err(ReplicaError::NoReport {
+            detail: format!(
+                "suite {:?} exited with the failure code {} but its report holds no failed or \
+                 errored case: the exit status and the report disagree",
+                "unit", tests.failure_exit
+            ),
+        });
+    }
+    let green = status == ExitStatus::Code(0)
+        && cases
+            .iter()
+            .filter(|c| selected(c))
+            .all(|c| c.outcome == CaseOutcome::Passed);
+    Ok(boneli_app::TestReport {
+        runs: vec![boneli_app::SuiteRun {
+            suite: String::from("unit"),
+            status,
+            cases,
+            refusals: Refusals::none(),
+        }],
+        green,
+    })
+}
+
+/// ADR-072 D15 changes no green verdict: over 4 selected outcomes × 9
+/// neighbours × 3 exits = 108 Node reports, green is the same as under
+/// the old rule in all of them; the result changes in exactly the 4 × 2 ×
+/// 3 = 24 whose neighbour is a failed or errored file case, each from
+/// `Selection` to a report that is not green, and the other 84 are
+/// identical.
+#[test]
+fn single_green_set_unchanged() {
+    use CaseOutcome::{Errored, Failed, Passed, Skipped};
+    let outcomes = [Passed, Failed, Errored, Skipped];
+    let neighbours: [Option<(&str, &str, CaseOutcome)>; 9] = [
+        None,
+        Some(("", "neighbour", Skipped)),
+        Some(("", "neighbour", Passed)),
+        Some(("", "neighbour", Failed)),
+        Some(("", PLANT_FILE, Passed)),
+        Some(("", PLANT_FILE, Failed)),
+        Some(("", PLANT_FILE, Errored)),
+        Some(("", PLANT_FILE, Skipped)),
+        Some(("test/other.test.js", "other", Failed)),
+    ];
+    let (mut rows, mut changed) = (0, 0);
+    for outcome in outcomes {
+        for neighbour in neighbours {
+            for exit in [0, 1, 2] {
+                rows += 1;
+                let mut cases = vec![("", UNHANDLED, outcome)];
+                cases.extend(neighbour);
+                let new = node_single(PLANT_FILE, UNHANDLED, &cases, exit);
+                let old = old_single(PLANT_FILE, UNHANDLED, &cases, exit);
+                let green = |r: &Result<boneli_app::TestReport, ReplicaError>| {
+                    r.as_ref().is_ok_and(|r| r.green)
+                };
+                assert_eq!(green(&new), green(&old), "{cases:?} exit {exit}");
+                let file_failure = neighbour.is_some_and(|(_, name, o)| {
+                    name == PLANT_FILE && matches!(o, Failed | Errored)
+                });
+                if file_failure {
+                    changed += 1;
+                    assert!(is_selection(&old, "not skipped"), "{cases:?}: {old:?}");
+                    reported_not_green(&new, cases.len());
+                } else {
+                    assert_eq!(new, old, "{cases:?} exit {exit}");
+                }
+            }
+        }
+    }
+    assert_eq!((rows, changed), (108, 24));
+}
+
 /// The fixture with another minimum of passing cases for its one suite.
 fn tests_with_min(min: u64) -> crate::config::Tests {
     accepted(&valid_with(

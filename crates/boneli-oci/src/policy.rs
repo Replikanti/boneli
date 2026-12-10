@@ -19,6 +19,13 @@
 //! exemption never lifts a `Required` rule, and `Off` rules do not apply
 //! to the agent at all: neither as an exemption nor by shadowing a
 //! `Required` rule that covers the repository.
+//!
+//! The operator's catalogue pairs can be pinned in the store
+//! ([`AgentPin`], [`SignaturePolicy::with_agent_pins`], ADR-072 D15): an
+//! agent's reference to exactly a pinned registry, repository and digest
+//! is served from the kept documents as the operator's own reference is,
+//! so its warm pull makes no request. A pin decides nothing:
+//! [`SignaturePolicy::decide`] does not read it.
 
 use std::sync::Arc;
 
@@ -26,7 +33,7 @@ use boneli_app::ImageOrigin;
 use boneli_sigstore::Trust;
 
 use crate::error::Error;
-use crate::reference::Repository;
+use crate::reference::{Digest, Repository};
 
 /// What a matching rule asks of an image.
 #[derive(Clone, Debug)]
@@ -127,6 +134,26 @@ impl AgentExemption {
     }
 }
 
+/// An image of the operator's catalogue (ADR-072, D2), pinned in the
+/// store (ADR-072, D15): the operator's statement that `repository` of
+/// `registry` holds `digest`. An agent's reference to exactly this triple
+/// is served from the kept documents, as the operator's own reference is
+/// (ADR-009, D8), so a warm pull of it makes no request; every other
+/// agent reference still fetches the document it names from its own
+/// repository (ADR-032, S6). A pin admits nothing: the reference still
+/// needs the `Required` rule or the exemption that [`SignaturePolicy::decide`]
+/// gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPin {
+    /// The registry's name, as [`Registry::name`](crate::Registry::name)
+    /// gives it (`docker.io`).
+    pub registry: String,
+    /// The repository, as written.
+    pub repository: String,
+    /// The digest, `sha256:` and 64 lowercase hex digits.
+    pub digest: String,
+}
+
 /// How a pull goes on under the policy (ADR-032).
 #[derive(Clone, Copy, Debug)]
 pub enum Decision<'p> {
@@ -168,12 +195,22 @@ fn rule_rank(scope: &RepoScope, repository: &Repository) -> Option<usize> {
     }
 }
 
-/// The rules, the default and the agent exemptions (module doc).
+/// A checked [`AgentPin`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pin {
+    registry: String,
+    repository: Repository,
+    digest: Digest,
+}
+
+/// The rules, the default, the agent exemptions and the agent pins
+/// (module doc).
 #[derive(Clone, Debug)]
 pub struct SignaturePolicy {
     default: Requirement,
     rules: Vec<PolicyRule>,
     exemptions: Vec<AgentExemption>,
+    pins: Vec<Pin>,
 }
 
 impl SignaturePolicy {
@@ -183,6 +220,7 @@ impl SignaturePolicy {
             default: Requirement::Off,
             rules: Vec::new(),
             exemptions: Vec::new(),
+            pins: Vec::new(),
         }
     }
 
@@ -217,6 +255,7 @@ impl SignaturePolicy {
             default,
             rules,
             exemptions: Vec::new(),
+            pins: Vec::new(),
         })
     }
 
@@ -251,12 +290,60 @@ impl SignaturePolicy {
         Ok(self)
     }
 
-    /// The registry names the rules and the agent exemptions use.
+    /// The same policy with these agent pins in place of any earlier ones
+    /// (ADR-072, D15). The repository is read by the repository grammar of
+    /// D9 and the digest as `sha256:` and 64 lowercase hex digits, as a
+    /// reference's are, and nothing is normalized: a pin of `node` is not
+    /// one of `library/node`. Refused (`Error::InvalidPolicy`): a
+    /// repository or digest that breaks them, a blank registry, and a
+    /// triple given twice. Whether each pin's registry is configured is
+    /// checked by `OciImageStore::open`. An empty list pins nothing.
+    pub fn with_agent_pins(mut self, pins: Vec<AgentPin>) -> Result<SignaturePolicy, Error> {
+        let mut checked: Vec<Pin> = Vec::with_capacity(pins.len());
+        for (i, pin) in pins.into_iter().enumerate() {
+            if pin.registry.trim().is_empty() {
+                return Err(Error::InvalidPolicy(format!(
+                    "agent pin {i} names no registry"
+                )));
+            }
+            let repository = Repository::parse(&pin.repository).map_err(|e| {
+                Error::InvalidPolicy(format!("the repository of agent pin {i}: {e}"))
+            })?;
+            let digest = Digest::parse(&pin.digest)
+                .map_err(|e| Error::InvalidPolicy(format!("the digest of agent pin {i}: {e}")))?;
+            let pin = Pin {
+                registry: pin.registry,
+                repository,
+                digest,
+            };
+            if checked.contains(&pin) {
+                return Err(Error::InvalidPolicy(format!(
+                    "agent pin {i} for {} repeats an earlier one",
+                    pin.registry
+                )));
+            }
+            checked.push(pin);
+        }
+        self.pins = checked;
+        Ok(self)
+    }
+
+    /// Whether the operator pinned exactly this registry, repository and
+    /// digest (ADR-072, D15).
+    pub(crate) fn pinned(&self, registry: &str, repository: &Repository, digest: &Digest) -> bool {
+        self.pins
+            .iter()
+            .any(|p| p.registry == registry && p.repository == *repository && p.digest == *digest)
+    }
+
+    /// The registry names the rules, the agent exemptions and the agent
+    /// pins use.
     pub(crate) fn registries(&self) -> impl Iterator<Item = &str> {
         self.rules
             .iter()
             .map(|r| r.registry.as_str())
             .chain(self.exemptions.iter().map(|e| e.registry.as_str()))
+            .chain(self.pins.iter().map(|p| p.registry.as_str()))
     }
 
     /// How a pull of `repository` of the registry named `registry` goes

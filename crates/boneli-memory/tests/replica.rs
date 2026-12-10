@@ -272,6 +272,21 @@ fn failing_script() -> ReplicaScript {
     s
 }
 
+/// The unit suite with a file whose one test passed and whose runner
+/// reported its own failure of the file, by name, as Node 22 reports an
+/// unhandled error of the file (ADR-072, D15).
+fn file_failure_script() -> ReplicaScript {
+    let mut s = script(3);
+    s.suites[0].status = ExitStatus::Code(1);
+    s.suites[0]
+        .cases
+        .push(case("src/u.test.ts", "rejects", CaseOutcome::Passed));
+    s.suites[0]
+        .cases
+        .push(case("src/u.test.ts", "src/u.test.ts", CaseOutcome::Failed));
+    s
+}
+
 /// The unit suite exiting with the failure code, every case as before:
 /// green but for the exit status.
 fn nonzero_script() -> ReplicaScript {
@@ -323,6 +338,7 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         ),
         (b"replica-failing".to_vec(), failing_script()),
         (b"replica-nonzero".to_vec(), nonzero_script()),
+        (b"replica-file-failure".to_vec(), file_failure_script()),
         (b"replica-artifact".to_vec(), artifact_script()),
         (b"replica-agent".to_vec(), agent_script(node(), false)),
         (
@@ -370,6 +386,11 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         skipped_single: Selection::Single {
             file: RelativePath::parse("src/t.timezone.test.ts").expect("a valid path"),
             name: String::from("dst"),
+        },
+        file_failure: config(b"replica-file-failure"),
+        file_failure_single: Selection::Single {
+            file: path("src/u.test.ts"),
+            name: String::from("rejects"),
         },
         min_passed: 3,
         max_live_copies: 2,

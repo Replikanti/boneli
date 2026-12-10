@@ -25,6 +25,11 @@
 //!   `--named-for=<f>` it writes only a passed case named `../<f>`, as Node
 //!   names the file from a subdirectory,
 //!   and for the file `--near-for=<f>` one passed case of `<f>x` more.
+//!   `--outcome=unhandled` writes the case passed and exits 1. With
+//!   `--node` it writes its reports in Node 22's layout (no file on any
+//!   case) and reports an unhandled error as Node does: a failed case
+//!   named after the file, whatever the name filter, beside the passed
+//!   one (ADR-072, D15).
 //! - `/fake/step`: exits with `--exit=<n>` and says so on stderr.
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
@@ -57,7 +62,7 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 
-use crate::junit::write_vitest_shape;
+use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
 use crate::template::{MATCH_ALL, name_from_pattern};
@@ -345,13 +350,18 @@ impl FakeSandbox {
     }
 
     /// The cases of a planted file's lines `pass <name>`, `fail <name>`
-    /// and `unhandled <name>` that `keep` takes, and the runner's exit
-    /// code: 1 when one failed or left an unhandled error, which passes
-    /// its case, else 0.
-    fn planted(file: &str, content: &[u8], keep: impl Fn(&str) -> bool) -> (Vec<TestCase>, i32) {
+    /// and `unhandled <name>` that `keep` takes, the runner's exit code: 1
+    /// when one failed or left an unhandled error, which passes its case,
+    /// else 0; and whether one left an unhandled error.
+    fn planted(
+        file: &str,
+        content: &[u8],
+        keep: impl Fn(&str) -> bool,
+    ) -> (Vec<TestCase>, i32, bool) {
         let text = String::from_utf8_lossy(content);
         let mut cases = Vec::new();
         let mut code = 0;
+        let mut unhandled = false;
         for line in text.lines() {
             let Some((kind, name)) = line.split_once(' ') else {
                 continue;
@@ -367,17 +377,26 @@ impl FakeSandbox {
                 }
                 "unhandled" => {
                     code = 1;
+                    unhandled = true;
                     CaseOutcome::Passed
                 }
                 _ => continue,
             };
             cases.push(case(file, name, outcome));
         }
-        (cases, code)
+        (cases, code, unhandled)
     }
 
     fn runner(pod: &mut FakePod, args: &[String]) -> ExecResult {
-        let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
+        let mut code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
+        let node = args.iter().any(|a| a == "--node");
+        let write = |cases: &[TestCase]| {
+            if node {
+                write_node_shape(cases)
+            } else {
+                write_vitest_shape(cases)
+            }
+        };
         let file = flag(args, "--file=").unwrap_or("a.test.js");
         let mut cases = Vec::new();
         if let Some(at) = args.iter().position(|a| a == "--single") {
@@ -386,15 +405,18 @@ impl FakeSandbox {
             };
             let planted = pod.files.get(&format!("/workspace/{test_file}")).cloned();
             if let Some(content) = planted {
-                let (planted, code) = if pattern == MATCH_ALL {
+                let (mut planted, code, unhandled) = if pattern == MATCH_ALL {
                     Self::planted(test_file, &content, |_| true)
                 } else {
                     let name = name_from_pattern(pattern).unwrap_or_default();
                     Self::planted(test_file, &content, |n| n == name)
                 };
+                if node && unhandled {
+                    planted.push(case(test_file, test_file, CaseOutcome::Failed));
+                }
                 if let Some(path) = flag(args, "--report=") {
-                    let report = write_vitest_shape(&planted).into_bytes();
-                    pod.files.insert(String::from(path), report);
+                    pod.files
+                        .insert(String::from(path), write(&planted).into_bytes());
                 }
                 return result(code, Vec::new(), "");
             }
@@ -435,6 +457,12 @@ impl FakeSandbox {
                 if name != "absent" {
                     cases.push(case(test_file, &name, outcome));
                 }
+                if flag(args, "--outcome=") == Some("unhandled") {
+                    code = 1;
+                    if node {
+                        cases.push(case(test_file, test_file, CaseOutcome::Failed));
+                    }
+                }
             }
         } else {
             for k in 0..number(args, "--pass=") {
@@ -448,7 +476,7 @@ impl FakeSandbox {
             }
         }
         if let Some(path) = flag(args, "--report=") {
-            let mut report = write_vitest_shape(&cases).into_bytes();
+            let mut report = write(&cases).into_bytes();
             let bytes = number(args, "--bytes=");
             if bytes > 0 {
                 // Pad with whitespace after the root, which the reader
