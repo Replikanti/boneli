@@ -110,7 +110,7 @@ environment = { PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "fake_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+max_live_copies = 3
 
 [[data.step]]
 container = "db"
@@ -188,7 +188,7 @@ fn green() -> ReplicaConfig {
 /// [`green`] with the unit suite excluding two files on amd64 and one on
 /// arm64, and the live copies that takes (#17, ADR-065 D7 and D8).
 fn excluding() -> ReplicaConfig {
-    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 4", 1);
+    let head = HEAD.replacen("max_live_copies = 3", "max_live_copies = 5", 1);
     operator(&format!(
         "{head}{}",
         green_suites().replacen(
@@ -207,7 +207,7 @@ fn excluding() -> ReplicaConfig {
 /// in the unit suite, the file each keeps out, and the live copies that
 /// takes (ADR-065, D7 and D8).
 fn per_arch_exclusions() -> ReplicaConfig {
-    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 3", 1);
+    let head = HEAD.replacen("max_live_copies = 3", "max_live_copies = 4", 1);
     operator(&format!(
         "{head}{}",
         green_suites().replacen(
@@ -534,7 +534,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         )),
         file_failure_single: single("u.test.js", "rejects"),
         min_passed: 3,
-        max_live_copies: 2,
+        max_live_copies: 3,
         workspace: workspace(),
         egress: Some(broker(EGRESS_BROKER)),
         broker: broker("gateway"),
@@ -881,14 +881,14 @@ fn data_is_built_then_sized() {
 /// is `Data` and no pod is left.
 #[test]
 fn sizing_applies_before_any_copy() {
-    // S = 7,532,403, W = 134,217,728, c = 2: need 149,282,534.
-    let need: u64 = 2 * 7_532_403 + 134_217_728;
+    // S = 7,532,403, W = 134,217,728, c = 3: need 156,814,937.
+    let need: u64 = 3 * 7_532_403 + 134_217_728;
     let rig = Rig::knobs(|k| k.stat = format!("{need} 1\n").into_bytes());
     rig.open(&green()).expect("exactly enough");
     let rig = Rig::knobs(|k| k.stat = format!("{} 1\n", need - 1).into_bytes());
     let got = rig.open(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("need 149282534")),
+        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("need 156814937")),
         "{got:?}"
     );
     assert!(rig.data().copies.is_empty());
@@ -1797,7 +1797,7 @@ fn sizing_measures_the_data_directory() {
     let got = rig.open(&green());
     assert!(
         matches!(&got, Err(ReplicaError::Data { detail })
-            if detail.contains("/dev/shm/pgdata") && detail.contains("need 149282534")),
+            if detail.contains("/dev/shm/pgdata") && detail.contains("need 156814937")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.live_pods(), 0);

@@ -98,6 +98,13 @@ name: oci-acceptance
 # the skia-canvas release asset outside the egress: one request to
 # github.com and one to release-assets.githubusercontent.com, about
 # 12.4 MB.
+# And of ADR-065 (#17): the gates end to end (`verifier::gates_end_to_end`)
+# on the fixture project with an excluded file, through the real git
+# adapter over a `file://` scratch repository: one more pull of node:22
+# and postgres:17 into a store of its own (index and manifest of each), 4
+# more Docker Hub requests, so at most 37 per architecture per run in
+# the main job, a fifth `npm ci` through registry.npmjs.org, and 26 Verify
+# pods of the fixture one after another.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
 # ADR-056) runs alone, in the job `at-size` of its own per architecture
 # beside `acceptance` (#271). ADR-056 D3 sets its `transfer_ms` of 360 s
@@ -116,9 +123,9 @@ name: oci-acceptance
 # passed only through the scaled repeat of #221. The main job loses about 2 minutes, and this job takes
 # about 4, so the run's wall time does not grow.
 # The job pulls postgres:17 into a store of its own (index and
-# manifest), 2 more Docker Hub requests, so at most 35 per architecture
+# manifest), 2 more Docker Hub requests, so at most 39 per architecture
 # per run in all.
-# Not a required check. `pull_request` runs it for six paths only. This
+# Not a required check. `pull_request` runs it for seven paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
 # before merge. And `crates/boneli-data-postgres/**` (ADR-048, D8): the
@@ -130,6 +137,8 @@ name: oci-acceptance
 # its pod tests run the adapter through the real sandbox and shim.
 # And for `crates/boneli-replica-toml/**` (ADR-058, D9): the pod adapter's
 # real pods run only here.
+# And for `crates/boneli-verifier-replica/**` (ADR-065): the gates run on
+# real pods only here; the crate's own tests use test doubles.
 # And for `crates/boneli-shim/**` (ADR-062): the `agent::` and `replica::`
 # pods run claude and the replica's commands under the shim, and a shim
 # that is not dumpable changes every such exec.
@@ -150,6 +159,7 @@ on:
       - crates/boneli-data-postgres/**
       - crates/boneli-agent-claude-code/**
       - crates/boneli-replica-toml/**
+      - crates/boneli-verifier-replica/**
       - crates/boneli-shim/**
       - crates/boneli-acceptance/**
 

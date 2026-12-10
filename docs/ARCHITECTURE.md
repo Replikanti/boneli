@@ -116,9 +116,9 @@ The line is a state machine. Every step is a job in a sandbox and every gate is 
 
 1. **Intake** from GitHub, GitLab, Jira or Sentry.
 2. **Triage.** When information is missing, the line posts a comment with questions instead of guessing.
-3. **Reproduction.** The agent writes a test. Gate: on the base SHA it runs and fails on an assertion, not on compilation.
-4. **Root cause analysis** as structured output, every citation as `path:line@sha` with the quoted text. Gate: every citation is verified against the base SHA; unverifiable ones are flagged.
-5. **Fix.** Gate in a clean sandbox: the reproduction test is green, previously green tests stay green, lint and typecheck per configuration, and the reproduction test is unchanged.
+3. **Reproduction.** The agent writes a test. Gate: on the base SHA it runs and fails on an assertion, not on compilation (ADR-065).
+4. **Root cause analysis** as structured output, every citation as `path:line@sha` with the quoted text. Gate: every citation is verified against the base SHA; unverifiable ones are flagged (ADR-065).
+5. **Fix.** Gate in a clean sandbox: the reproduction test is green, previously green tests stay green, lint and typecheck per configuration, and the reproduction test is unchanged (ADR-065).
 6. **Pull request** with the root cause, reproduction test, before and after results, cost and a link to the transcript. A human always merges.
 7. **Golden cases.** A human picks closed bugs as golden cases, and the line is regression-tested against them before every change of model, prompts or configuration. Review comments are only candidates; we do not generate rules from them automatically.
 
@@ -218,6 +218,7 @@ flowchart LR
         oci["boneli-oci"]
         data["boneli-data-postgres"]
         replica["boneli-replica-toml"]
+        verifier["boneli-verifier-replica"]
     end
     cli --> app
     webhooks --> app
@@ -231,6 +232,7 @@ flowchart LR
     oci --> app
     data --> app
     replica --> app
+    verifier --> app
 ```
 
 Arrows show the direction of dependencies between crates. The domain and the application know nothing about Linux, the network or formats. All of that lives in adapters, which tests replace with in-memory ones. The gateway, egress proxy and shim (`boneli-gw`, `boneli-egress`, `boneli-shim`) are separate processes behind the security boundary and talk to the runner over Unix sockets.
@@ -253,7 +255,7 @@ Arrows show the direction of dependencies between crates. The domain and the app
 | `EnvironmentAgent` | the job that proposes a replica configuration, or asks the operator a question, from the agent policy, the runners with plant templates and every earlier attempt's feedback; a port of its own beside `Agent` (ADR-072, D8); `boneli-agent-claude-code` (#14) | |
 | `Forge` | `boneli-forge-github` | GitLab |
 | `Git` | `boneli-git-cli` | native implementation |
-| `Verifier` | on `Sandbox` and `Git`, per-stack test classification (#17) | |
+| `Verifier` | `boneli-verifier-replica` on `Git` and `Replica`: one new test file run whole, citations against the base tree, the fix gate in three pods (base; base plus test, run twice; base plus fix, run twice), each excluded test file run on its own (ADR-065) | |
 | `EventStore`, `Evidence` | `boneli-store-fs`, append-only log and content-addressed storage (ADR-012) | Postgres in the control plane |
 | `BuildStore` | the append-only log of an environment build, replayed through the domain's `Build` (ADR-072, D8); `boneli-store-fs` (#14) | Postgres in the control plane |
 | `Egress` | one session of the egress proxy per prepare: the allowed hosts in, the broker out, and on close its log, the connections per allowed host and every refused host (ADR-072, D8); the adapter that starts `boneli-egress` belongs to the runner (#32) | |

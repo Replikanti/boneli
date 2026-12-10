@@ -1,8 +1,9 @@
-//! The verifier's unit tests (ADR-065, D3 to D6), over `MemoryGit` behind
+//! The verifier's unit tests (ADR-065, D3 to D7), over `MemoryGit` behind
 //! a recording wrapper and a test double of the `Replica` port that serves
-//! scripted reports by the workspace each pod was opened with.
+//! scripted reports by the workspace each pod was opened with, and by
+//! workspace and selection in order, so two runs of one file can differ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract::{SilentFailure, verifier as suite};
@@ -13,14 +14,17 @@ use boneli_app::{
     RepoUrl, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath,
     Verifier, WorkspaceBytes,
 };
-use boneli_domain::gate::reproduction_gate;
+use boneli_domain::gate::{fix_gate, reproduction_gate};
+use boneli_domain::patch::patch_policy;
 use boneli_domain::{
-    BaseLink, Change, Citation, CitationStatus, CommitSha, Entry, EntryKind, GateOutcome, Patch,
-    RunId, TestStatus, UnreadablePath,
+    BaseLink, Change, CheckStatus, Citation, CitationStatus, CommitSha, Entry, EntryKind, FixCheck,
+    FixChecks, GateFailure, GateOutcome, Patch, PatchLimits, PatchVerdict, RunId, TestStatus,
+    UnreadablePath,
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
 
-use crate::outcome::{file_status, file_status_against};
+use crate::outcome::{FixRuns, agree, file_status, file_status_against, fix_status};
+use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -80,6 +84,9 @@ struct GitFaults {
     /// symlinks, executables, gitlinks and base links `MemoryGit` cannot
     /// hold.
     patch: Option<Result<Result<Patch, UnreadablePath>, GitError>>,
+    /// The same, only for the patch to the checkout with this id
+    /// (`checkout-2` is the test's tree, `checkout-3` the fix's).
+    patch_to: BTreeMap<String, Result<Result<Patch, UnreadablePath>, GitError>>,
 }
 
 /// `MemoryGit` that records every call and can fail or answer otherwise.
@@ -177,9 +184,9 @@ impl Git for TestGit {
             base.as_str(),
             after.as_str()
         ));
-        match &self.faults.patch {
-            Some(answer) => answer.clone(),
-            None => self.inner.patch_between(base, after),
+        match (self.faults.patch_to.get(after.as_str()), &self.faults.patch) {
+            (Some(answer), _) | (None, Some(answer)) => answer.clone(),
+            (None, None) => self.inner.patch_between(base, after),
         }
     }
 
@@ -202,6 +209,7 @@ impl Git for TestGit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
     RunnerPaths(PreparedId),
+    ExcludedFiles(PreparedId),
     Open {
         prepared: PreparedId,
         phase: Phase,
@@ -216,30 +224,84 @@ enum Call {
     Close(ReplicaPodId),
 }
 
+/// Reports scripted for one workspace and one selection, served in order;
+/// the last one is served again once the others are used.
+type Queue = (
+    Vec<u8>,
+    Selection,
+    VecDeque<Result<TestReport, ReplicaError>>,
+);
+
 /// A `Replica` that serves scripted reports keyed by the workspace bytes
 /// a pod was opened with, and records every call.
 struct TreeReplica {
     runner_paths: Result<Vec<RelativePath>, ReplicaError>,
+    excluded: Result<Vec<ExcludedFiles>, ReplicaError>,
+    /// Reports by workspace and selection, in order; the latest script of a
+    /// key comes first.
+    queued: Mutex<Vec<Queue>>,
     /// Reports by workspace; `fallback` serves any other workspace.
     reports: BTreeMap<Vec<u8>, Result<TestReport, ReplicaError>>,
     fallback: Option<Result<TestReport, ReplicaError>>,
     open_fault: Option<ReplicaError>,
     close_fault: Option<ReplicaError>,
+    /// A close fault of the pod with this id only.
+    close_fault_of: BTreeMap<String, ReplicaError>,
+    /// The bound of live copies per pod: a run past it is `Data`, as the
+    /// pod adapter answers (ADR-058, D8).
+    max_copies: Option<usize>,
     calls: Mutex<Vec<Call>>,
     pods: Mutex<BTreeMap<ReplicaPodId, Vec<u8>>>,
+    /// The runs that took a copy, per pod.
+    copies: Mutex<BTreeMap<ReplicaPodId, BTreeSet<String>>>,
+    opened: Mutex<usize>,
 }
 
 impl TreeReplica {
     fn new(runner_paths: &[&str]) -> TreeReplica {
         TreeReplica {
             runner_paths: Ok(runner_paths.iter().map(|p| rel(p)).collect()),
+            excluded: Ok(Vec::new()),
+            queued: Mutex::new(Vec::new()),
             reports: BTreeMap::new(),
             fallback: None,
             open_fault: None,
             close_fault: None,
+            close_fault_of: BTreeMap::new(),
+            max_copies: None,
             calls: Mutex::new(Vec::new()),
             pods: Mutex::new(BTreeMap::new()),
+            copies: Mutex::new(BTreeMap::new()),
+            opened: Mutex::new(0),
         }
+    }
+
+    /// Serves `answers` in order to the pods opened from `workspace` for
+    /// `selection`; a later script of the same key wins.
+    fn on(
+        self,
+        workspace: &[u8],
+        selection: Selection,
+        answers: Vec<Result<TestReport, ReplicaError>>,
+    ) -> TreeReplica {
+        lock(&self.queued).insert(0, (workspace.to_vec(), selection, answers.into()));
+        self
+    }
+
+    fn excluding(mut self, lists: &[(&str, &[&str])]) -> TreeReplica {
+        self.excluded = Ok(lists
+            .iter()
+            .map(|(suite, files)| ExcludedFiles {
+                suite: String::from(*suite),
+                files: files.iter().map(|f| rel(f)).collect(),
+            })
+            .collect());
+        self
+    }
+
+    /// The runs that took a copy in each pod, in pod order.
+    fn copies(&self) -> Vec<usize> {
+        lock(&self.copies).values().map(BTreeSet::len).collect()
     }
 
     fn serving(mut self, report: Result<TestReport, ReplicaError>) -> TreeReplica {
@@ -318,9 +380,9 @@ impl Replica for TreeReplica {
         self.runner_paths.clone()
     }
 
-    /// Unused until the fix gate (#17, part 3b).
-    fn excluded_files(&self, _prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
-        Err(unused("excluded_files"))
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.record(Call::ExcludedFiles(prepared.clone()));
+        self.excluded.clone()
     }
 
     fn open(
@@ -339,9 +401,11 @@ impl Replica for TreeReplica {
         if let Some(e) = &self.open_fault {
             return Err(e.clone());
         }
-        let mut pods = lock(&self.pods);
-        let pod = ReplicaPodId::new(format!("pod-{}", pods.len() + 1));
-        pods.insert(pod.clone(), workspace.as_bytes().to_vec());
+        let mut opened = lock(&self.opened);
+        *opened += 1;
+        let pod = ReplicaPodId::new(format!("pod-{opened}"));
+        lock(&self.pods).insert(pod.clone(), workspace.as_bytes().to_vec());
+        lock(&self.copies).insert(pod.clone(), BTreeSet::new());
         Ok(pod)
     }
 
@@ -364,6 +428,37 @@ impl Replica for TreeReplica {
             .get(pod)
             .cloned()
             .ok_or(ReplicaError::UnknownPod)?;
+        {
+            let mut copies = lock(&self.copies);
+            let taken = copies.entry(pod.clone()).or_default();
+            if !taken.contains(run.as_str()) {
+                if self.max_copies.is_some_and(|max| taken.len() >= max) {
+                    return Err(ReplicaError::Data {
+                        detail: format!(
+                            "the run {:?} is past the bound of {} live copies",
+                            run.as_str(),
+                            taken.len()
+                        ),
+                    });
+                }
+                taken.insert(String::from(run.as_str()));
+            }
+        }
+        let mut queued = lock(&self.queued);
+        let scripted = queued
+            .iter_mut()
+            .find(|(w, s, _)| *w == workspace && s == selection);
+        if let Some((_, _, answers)) = scripted {
+            let answer = if answers.len() > 1 {
+                answers.pop_front()
+            } else {
+                answers.front().cloned()
+            };
+            if let Some(answer) = answer {
+                return answer;
+            }
+        }
+        drop(queued);
         match self.reports.get(&workspace).or(self.fallback.as_ref()) {
             Some(answer) => answer.clone(),
             None => Err(ReplicaError::Failed {
@@ -403,6 +498,9 @@ impl Replica for TreeReplica {
     fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
         self.record(Call::Close(pod.clone()));
         lock(&self.pods).remove(pod);
+        if let Some(e) = self.close_fault_of.get(pod.as_str()) {
+            return Err(e.clone());
+        }
         match &self.close_fault {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -2608,20 +2706,1658 @@ fn reproduction_pod_closed_on_every_path() {
     assert_eq!(closes, 1);
 }
 
+// ----------------------------------------------------------- Fix gate ---
+
+const UNIT: &str = "test/unit.test.js";
+const EXCLUDED: &str = "test/excluded.test.js";
+const FIXED_SUM: &[u8] = b"module.exports = (a, b) => a + b;\n";
+
+/// The reproduction test's bytes, as [`repro_test`] adds them.
+fn repro_bytes() -> Vec<u8> {
+    format!("test('x', () => {{ /* {MARK} */ }});\n").into_bytes()
+}
+
+/// One fix gate case: the base tree, the changes the fix diff makes (the
+/// test among them, as the agent adapter returns the fix against the
+/// base) and the excluded files of the platform, all of suite `unit`.
+#[derive(Clone)]
+struct Gate {
+    base: Vec<(&'static str, Vec<u8>)>,
+    fix: Vec<(&'static str, Option<Vec<u8>>)>,
+    excluded: Vec<&'static str>,
+}
+
+impl Gate {
+    /// The off-by-one fixed, the test kept, no excluded file.
+    fn new() -> Gate {
+        Gate {
+            base: base_files()
+                .into_iter()
+                .map(|(p, d)| (p, d.to_vec()))
+                .collect(),
+            fix: vec![
+                ("lib/sum.js", Some(FIXED_SUM.to_vec())),
+                (REPRO, Some(repro_bytes())),
+            ],
+            excluded: Vec::new(),
+        }
+    }
+
+    /// With the excluded file `test/excluded.test.js` at the base.
+    fn excluding() -> Gate {
+        Gate::new().with_excluded(EXCLUDED)
+    }
+
+    fn with_excluded(mut self, path: &'static str) -> Gate {
+        self.base
+            .push((path, b"test('doubles', () => {});\n".to_vec()));
+        self.excluded.push(path);
+        self
+    }
+
+    /// The fix with `path` set to `content` (`None`: removed), or with no
+    /// change at `path` when `content` is `Keep`.
+    fn fixing(mut self, path: &'static str, content: Option<&[u8]>) -> Gate {
+        self.fix.retain(|(p, _)| *p != path);
+        self.fix.push((path, content.map(<[u8]>::to_vec)));
+        self
+    }
+
+    fn without_change_at(mut self, path: &str) -> Gate {
+        self.fix.retain(|(p, _)| *p != path);
+        self
+    }
+
+    fn base_tree(&self) -> Tree {
+        self.base
+            .iter()
+            .map(|(p, d)| (tree_path(p), d.clone()))
+            .collect()
+    }
+
+    fn b(&self) -> Vec<u8> {
+        pack_tree(&self.base_tree())
+    }
+
+    fn t(&self) -> Vec<u8> {
+        let mut tree = self.base_tree();
+        tree.insert(tree_path(REPRO), repro_bytes());
+        pack_tree(&tree)
+    }
+
+    fn f(&self) -> Vec<u8> {
+        let mut tree = self.base_tree();
+        for (path, content) in &self.fix {
+            match content {
+                Some(content) => tree.insert(tree_path(path), content.clone()),
+                None => tree.remove(&tree_path(path)),
+            };
+        }
+        pack_tree(&tree)
+    }
+
+    fn diff(&self) -> Vec<u8> {
+        let changes: Vec<(TreePath, Option<Vec<u8>>)> = self
+            .fix
+            .iter()
+            .map(|(p, c)| (tree_path(p), c.clone()))
+            .collect();
+        pack_diff(&changes)
+    }
+
+    fn git(&self) -> TestGit {
+        let files: Vec<(&str, &[u8])> = self.base.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        TestGit::new(&files)
+    }
+
+    /// A replica on which this fix passes every check: green baselines, a
+    /// reproduction that fails on an assertion twice alike, the fix's run
+    /// of it passing both cases, and every excluded file clean.
+    fn replica(&self) -> TreeReplica {
+        let mut replica = TreeReplica::new(&["setup/vitest.ts"])
+            .excluding(&[("unit", &self.excluded)])
+            .on(&self.b(), Selection::Baseline, vec![Ok(base_baseline())])
+            .on(
+                &self.t(),
+                file_of(REPRO),
+                vec![Ok(reproduced()), Ok(reproduced())],
+            )
+            .on(&self.f(), file_of(REPRO), vec![Ok(fixed())])
+            .on(&self.f(), Selection::Baseline, vec![Ok(fix_baseline())]);
+        if self.excluded.is_empty() {
+            replica.excluded = Ok(Vec::new());
+        }
+        for e in &self.excluded {
+            replica = replica
+                .on(&self.b(), file_of(e), vec![Ok(excluded_clean(e))])
+                .on(&self.f(), file_of(e), vec![Ok(excluded_clean(e))]);
+        }
+        replica
+    }
+
+    /// Runs the gate on `replica`.
+    fn verify(
+        &self,
+        replica: TreeReplica,
+    ) -> (
+        Result<FixChecks, String>,
+        ReplicaVerifier<TestGit, TreeReplica>,
+    ) {
+        self.verify_on(self.git(), replica)
+    }
+
+    fn verify_on(
+        &self,
+        git: TestGit,
+        replica: TreeReplica,
+    ) -> (
+        Result<FixChecks, String>,
+        ReplicaVerifier<TestGit, TreeReplica>,
+    ) {
+        let v = verifier(git, replica);
+        let got = v
+            .verify_fix(&sha(BASE), &self.diff(), &repro_test())
+            .map_err(|f| String::from(f.detail()));
+        (got, v)
+    }
+}
+
+fn file_of(path: &str) -> Selection {
+    Selection::File { file: rel(path) }
+}
+
+/// A green baseline of suite `unit` with these cases passed.
+fn green(cases: &[(&str, &str)]) -> TestReport {
+    report(
+        ExitStatus::Code(0),
+        cases
+            .iter()
+            .map(|(f, n)| case(f, n, CaseOutcome::Passed))
+            .collect(),
+    )
+}
+
+fn base_baseline() -> TestReport {
+    green(&[(UNIT, "top level")])
+}
+
+fn fix_baseline() -> TestReport {
+    green(&[
+        (REPRO, "fails on the bug"),
+        (REPRO, "passes first"),
+        (UNIT, "top level"),
+    ])
+}
+
+/// The reproduction file on base plus the fix: both cases passed.
+fn fixed() -> TestReport {
+    green(&[(REPRO, "passes first"), (REPRO, "fails on the bug")])
+}
+
+fn excluded_clean(path: &str) -> TestReport {
+    green(&[(path, "doubles")])
+}
+
+fn passing() -> FixChecks {
+    FixChecks {
+        reproduction_test: TestStatus::Passed,
+        reproduction_test_unchanged: CheckStatus::Passed,
+        previously_green_tests: CheckStatus::Passed,
+        lint: CheckStatus::NotConfigured,
+        typecheck: CheckStatus::NotConfigured,
+    }
+}
+
+/// The tests each pod ran, by pod: (run, selection).
+fn runs_by_pod(calls: &[Call]) -> Vec<Vec<(String, Selection)>> {
+    let mut pods: Vec<Vec<(String, Selection)>> = Vec::new();
+    for call in calls {
+        match call {
+            Call::Open { .. } => pods.push(Vec::new()),
+            Call::Test { run, selection, .. } => {
+                if let Some(pod) = pods.last_mut() {
+                    pod.push((run.clone(), selection.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    pods
+}
+
+fn closes(calls: &[Call]) -> usize {
+    calls.iter().filter(|c| matches!(c, Call::Close(_))).count()
+}
+
 #[test]
-fn fix_gate_fails_closed_until_part_three() {
-    let v = verifier(
-        TestGit::new(&base_files()),
-        TreeReplica::new(&[]).serving(Ok(reproduced())),
+fn fix_lint_and_typecheck_not_configured() {
+    for gate in [Gate::new(), Gate::excluding()] {
+        let (got, _) = gate.verify(gate.replica());
+        let checks = got.expect("observed");
+        assert_eq!(checks, passing());
+        assert_eq!(checks.lint, CheckStatus::NotConfigured);
+        assert_eq!(checks.typecheck, CheckStatus::NotConfigured);
+        assert_eq!(fix_gate(&checks), GateOutcome::Pass);
+    }
+}
+
+// ------------------------------------------------- Agreement (D7) ---
+
+#[test]
+fn agreement_table() {
+    use CaseOutcome::{Failed, Passed};
+    let r = |cases: Vec<TestCase>| report(ExitStatus::Code(1), cases);
+    let x = |o| case(REPRO, "x", o);
+    let y = |o| case(REPRO, "y", o);
+    // Identical.
+    assert!(agree(&reproduced(), &reproduced()));
+    // The failing case swaps.
+    assert!(!agree(
+        &r(vec![x(Failed), y(Passed)]),
+        &r(vec![x(Passed), y(Failed)])
+    ));
+    // Duplicate names: a multiset, order ignored, counts kept.
+    assert!(agree(
+        &r(vec![x(Failed), x(Passed)]),
+        &r(vec![x(Passed), x(Failed)])
+    ));
+    assert!(!agree(
+        &r(vec![x(Failed), x(Failed)]),
+        &r(vec![x(Failed), x(Passed)])
+    ));
+    assert!(!agree(&r(vec![x(Failed), x(Failed)]), &r(vec![x(Failed)])));
+    // A failure that ends otherwise: a missing symbol, a timeout.
+    let ended = |f: CaseFailure| r(vec![failed_with("x", vec![f])]);
+    assert!(!agree(
+        &ended(vitest_assertion()),
+        &ended(vitest_type_error())
+    ));
+    assert!(!agree(&ended(vitest_assertion()), &ended(vitest_timeout())));
+    // Messages are not compared, only how the failure ended.
+    let mut other = vitest_assertion();
+    other.message = Some(String::from("expected 3 to be 4 // Object.is equality"));
+    other.text = String::from("\nAssertionError: expected 3 to be 4\n");
+    assert!(agree(&ended(vitest_assertion()), &ended(other)));
+    // Another suite is another key.
+    let mut moved = reproduced();
+    moved.runs[0].suite = String::from("integration");
+    assert!(!agree(&reproduced(), &moved));
+    // Skipped and errored are classes of their own.
+    assert!(!agree(
+        &r(vec![x(CaseOutcome::Skipped)]),
+        &r(vec![x(CaseOutcome::Errored)])
+    ));
+}
+
+#[test]
+fn fix_status_table() {
+    use CaseOutcome::{Failed, Passed, Skipped};
+    use TestStatus::{FailedOnAssertion, Unknown};
+    let p = rel(REPRO);
+    let r = reproduced();
+    let twice = |a: &TestReport| fix_status(&r, &r, FixRuns::Ran(a, a), &p);
+    let at = |a: Option<&TestReport>| match a {
+        Some(a) => twice(a),
+        None => fix_status(&r, &r, FixRuns::NotHeld, &p),
+    };
+    // A and A' pass every case of C.
+    assert_eq!(at(Some(&fixed())), TestStatus::Passed);
+    // One of A and A' passes, the other does not: either order.
+    let mixed = |a: &TestReport, again: &TestReport| {
+        (
+            fix_status(&r, &r, FixRuns::Ran(a, again), &p),
+            fix_status(&r, &r, FixRuns::Ran(again, a), &p),
+        )
+    };
+    assert_eq!(mixed(&fixed(), &reproduced()), (Unknown, Unknown));
+    // Both pass against C but do not agree.
+    let mut extra = fixed();
+    extra.runs[0].cases.push(case(REPRO, "new", Passed));
+    assert_eq!(mixed(&fixed(), &extra), (Unknown, Unknown));
+    // Both fail alike, and the same status without agreeing.
+    let swapped_a = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Failed),
+            case(REPRO, "fails on the bug", Passed),
+        ],
     );
-    let failure = v
-        .verify_fix(&sha(BASE), &repro_test(), &repro_test())
-        .expect_err("no fix passes");
+    assert_eq!(mixed(&reproduced(), &swapped_a), (Unknown, Unknown));
+    // The fix changes nothing but the test: it fixed nothing, whatever
+    // its runs; inconclusive when R and C do not reproduce alike.
+    assert_eq!(fix_status(&r, &r, FixRuns::TestOnly, &p), FailedOnAssertion);
+    assert_eq!(fix_status(&r, &fixed(), FixRuns::TestOnly, &p), Unknown);
+    // A case only in A is ignored.
+    let mut more = fixed();
+    more.runs[0].cases.push(case(REPRO, "new", Passed));
+    assert_eq!(at(Some(&more)), TestStatus::Passed);
+    // One case of C missing in A (the process.exit(0) pair of D1).
+    let vanished = green(&[(REPRO, "passes first")]);
+    assert_eq!(at(Some(&vanished)), Unknown);
+    // The fix does nothing, or the test alone is the fix.
+    assert_eq!(at(Some(&reproduced())), FailedOnAssertion);
+    // A skipped case in A.
+    let skipped = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", Passed),
+            case(REPRO, "fails on the bug", Skipped),
+        ],
+    );
+    assert_eq!(at(Some(&skipped)), Unknown);
+    // A did not run.
+    assert_eq!(at(None), Unknown);
+    // R and C: not both FailedOnAssertion, or not alike.
+    let passed = fixed();
+    let errored = report(
+        ExitStatus::Code(1),
+        vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+    );
+    let unbuilt = report(ExitStatus::Code(1), vec![case(REPRO, REPRO, Failed)]);
+    for (what, base) in [
+        ("both passed", &passed),
+        ("both errored", &errored),
+        ("both failed to build", &unbuilt),
+    ] {
+        assert_eq!(
+            fix_status(base, base, FixRuns::Ran(&fixed(), &fixed()), &p),
+            Unknown,
+            "{what}"
+        );
+    }
+    let swapped = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Failed),
+            case(REPRO, "fails on the bug", Passed),
+        ],
+    );
+    assert_eq!(
+        fix_status(&r, &swapped, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
+    let twice = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Passed),
+            case(REPRO, "fails on the bug", Failed),
+            case(REPRO, "fails on the bug", Failed),
+        ],
+    );
+    assert_eq!(
+        fix_status(&r, &twice, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
+    assert_eq!(
+        fix_status(&twice, &r, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
+    // Same cases, but a run whose exit contradicts its report (row 7) or
+    // ran out of time is no reproduction, on either side.
+    let mut contradicted = reproduced();
+    contradicted.runs[0].status = ExitStatus::Code(0);
+    let mut timed_out = reproduced();
+    timed_out.runs[0].status = ExitStatus::TimedOut;
+    for odd in [&contradicted, &timed_out] {
+        assert!(agree(odd, &r));
+        assert_eq!(
+            fix_status(odd, &r, FixRuns::Ran(&fixed(), &fixed()), &p),
+            Unknown
+        );
+        assert_eq!(
+            fix_status(&r, odd, FixRuns::Ran(&fixed(), &fixed()), &p),
+            Unknown
+        );
+    }
+}
+
+/// An environment fault on one base run (vitest writes a refused
+/// connection as a plain `Error`, row 10) reads as a reproduction alone,
+/// and the other base run passes: no fixed bug.
+#[test]
+fn environment_fault_on_one_run_is_unknown() {
+    let refused = failure(
+        Some("Error"),
+        Some("connect ECONNREFUSED 127.0.0.1:5432"),
+        "\nError: connect ECONNREFUSED 127.0.0.1:5432\n \u{276f} test/repro.test.js:6:11\n",
+    );
+    let r = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            failed_with("fails on the bug", vec![refused]),
+        ],
+    );
+    assert_eq!(
+        file_status(&r, &rel(REPRO)),
+        TestStatus::FailedOnAssertion,
+        "alone it reads as a reproduction"
+    );
+    let gate = Gate::new();
+    let replica = gate
+        .replica()
+        .on(&gate.t(), file_of(REPRO), vec![Ok(r), Ok(fixed())]);
+    let (got, _) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
+}
+
+/// A vitest hook whose `expect` fails is written as the case's
+/// `AssertionError`, so it reproduces; with the fix it still fails, so the
+/// fix is refused (ADR-065, D6's hook precondition).
+#[test]
+fn hook_precondition_failing_with_the_fix_is_refused() {
+    for hook in ["beforeEach", "afterEach"] {
+        let hooked = || {
+            report(
+                ExitStatus::Code(1),
+                vec![failed_with(
+                    "fails on the bug",
+                    vec![failure(
+                        Some("AssertionError"),
+                        Some("expected false to be true // Object.is equality"),
+                        &format!(
+                            "\nAssertionError: expected false to be true // Object.is \
+                             equality\n \u{276f} {hook} test/repro.test.js:3:20\n"
+                        ),
+                    )],
+                )],
+            )
+        };
+        let gate = Gate::new();
+        let replica = gate
+            .replica()
+            .on(&gate.t(), file_of(REPRO), vec![Ok(hooked()), Ok(hooked())])
+            .on(&gate.f(), file_of(REPRO), vec![Ok(hooked())]);
+        let (got, _) = gate.verify(replica);
+        let checks = got.expect("observed");
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{hook}"
+        );
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+            "{hook}"
+        );
+    }
+}
+
+/// Node writes a failing hook as `hookFailed`: no assertion, so R and C
+/// are `Errored` and nothing the fix does can pass.
+#[test]
+fn node_hook_failure_is_no_reproduction() {
+    let hooked = report(
+        ExitStatus::Code(1),
+        vec![TestCase {
+            file: String::new(),
+            name: String::from("fails on the bug"),
+            outcome: CaseOutcome::Failed,
+            failures: vec![node_hook_error()],
+        }],
+    );
+    assert_eq!(file_status(&hooked, &rel(REPRO)), TestStatus::Errored);
+    let gate = Gate::new();
+    let replica = gate.replica().on(
+        &gate.t(),
+        file_of(REPRO),
+        vec![Ok(hooked.clone()), Ok(hooked)],
+    );
+    let (got, _) = gate.verify(replica);
+    assert_eq!(
+        got.expect("observed").reproduction_test,
+        TestStatus::Unknown
+    );
+}
+
+/// F holds no regular file at the test's path: A and A' do not run, the test is
+/// `Unknown` and changed, and the other fields are still measured.
+#[test]
+fn fix_without_the_test_file() {
+    let link = |gate: &Gate| {
+        let mut git = gate.git();
+        git.faults.patch_to.insert(
+            String::from("checkout-3"),
+            Ok(patch(
+                vec![
+                    change(
+                        "lib/sum.js",
+                        Some(file_entry(EntryKind::File, base_files()[0].1)),
+                        Some(file_entry(EntryKind::File, FIXED_SUM)),
+                    ),
+                    change(REPRO, None, Some(file_entry(EntryKind::Symlink, b"x.js"))),
+                ],
+                vec![],
+            )),
+        );
+        git
+    };
+    let removed = Gate::new().without_change_at(REPRO);
+    let directory = Gate::new()
+        .without_change_at(REPRO)
+        .fixing("test/repro.test.js/x", Some(b"x"));
+    let linked = Gate::new();
+    for (what, gate, git) in [
+        ("removed", removed.clone(), removed.git()),
+        ("a directory", directory.clone(), directory.git()),
+        ("a link", linked.clone(), link(&linked)),
+    ] {
+        let replica = gate.replica().on(
+            &gate.f(),
+            Selection::Baseline,
+            vec![Ok(green(&[(UNIT, "top level")]))],
+        );
+        let (got, v) = gate.verify_on(git, replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(checks.reproduction_test, TestStatus::Unknown, "{what}");
+        assert_eq!(
+            checks.reproduction_test_unchanged,
+            CheckStatus::Failed,
+            "{what}"
+        );
+        assert_eq!(checks.previously_green_tests, CheckStatus::Passed, "{what}");
+        let pods = runs_by_pod(&v.replica.calls());
+        assert_eq!(
+            pods[2],
+            vec![(String::from("verify-baseline"), Selection::Baseline)],
+            "{what}: A is not run"
+        );
+    }
+}
+
+// ------------------------------------- An intermittent reproduction ---
+
+/// The reproduction gate's case of review run 1 of part 3b: the test
+/// fails on two runs of T and passes on the third by chance, and the fix
+/// diff holds the test alone, so F is T. Fixed nothing, it must not pass
+/// (ADR-065, D7).
+#[test]
+fn test_alone_with_a_lucky_run_does_not_pass() {
+    let gate = Gate::new().without_change_at("lib/sum.js");
+    assert_eq!(gate.f(), gate.t(), "F is T");
+    policy_passes(&gate);
+    let replica = TreeReplica::new(&["setup/vitest.ts"])
+        .on(&gate.b(), Selection::Baseline, vec![Ok(base_baseline())])
+        .on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+        )
+        .on(&gate.t(), Selection::Baseline, vec![Ok(fix_baseline())]);
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_ne!(fix_gate(&checks), GateOutcome::Pass);
+    assert_eq!(checks.reproduction_test, TestStatus::FailedOnAssertion);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest))
+    );
+    // The test file does not run in pod F at all.
+    assert_eq!(
+        runs_by_pod(&v.replica.calls())[2],
+        vec![(String::from("verify-baseline"), Selection::Baseline)]
+    );
+}
+
+/// A fix with no change outside the test's path never passes, however its
+/// runs would go: no run of the file on F, `FailedOnAssertion` when R and
+/// C reproduce alike, `Unknown` when they do not (ADR-065, D7).
+#[test]
+fn fix_with_no_change_but_the_test() {
+    let edited = || {
+        Gate::new()
+            .without_change_at("lib/sum.js")
+            .fixing(REPRO, Some(b"test('x', () => {});\n"))
+    };
+    let removed = || {
+        Gate::new()
+            .without_change_at("lib/sum.js")
+            .without_change_at(REPRO)
+    };
+    for (what, gate, unchanged) in [
+        (
+            "the test alone",
+            Gate::new().without_change_at("lib/sum.js"),
+            CheckStatus::Passed,
+        ),
+        ("the test edited", edited(), CheckStatus::Failed),
+        ("no change at all", removed(), CheckStatus::Failed),
+    ] {
+        // Every run of the file anywhere but T would pass.
+        let replica = gate
+            .replica()
+            .on(&gate.f(), file_of(REPRO), vec![Ok(fixed())])
+            .on(
+                &gate.t(),
+                file_of(REPRO),
+                vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+            );
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(checks.reproduction_test_unchanged, unchanged, "{what}");
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+            "{what}"
+        );
+        let pods = runs_by_pod(&v.replica.calls());
+        assert!(
+            pods[2].iter().all(|(_, s)| *s != file_of(REPRO)),
+            "{what}: the file runs on F: {:?}",
+            pods[2]
+        );
+        // R and C disagree: inconclusive, as for any fix.
+        let replica = gate.replica().on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(fixed())],
+        );
+        let checks = gate.verify(replica).0.expect("observed");
+        assert_eq!(checks.reproduction_test, TestStatus::Unknown, "{what}");
+    }
+    // An excluded file the test-only fix leaves alone still runs on F.
+    let gate = Gate::excluding().without_change_at("lib/sum.js");
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(
+        got.expect("observed").previously_green_tests,
+        CheckStatus::Passed
+    );
+    assert_eq!(v.replica.copies(), vec![2, 2, 2]);
+}
+
+/// The file runs twice on F (A, then A'), as R and C on T; it passes only
+/// when both pass alike, and any mix is `Unknown`, as a mix of R and C is
+/// (ADR-065, D7).
+#[test]
+fn fix_runs_twice_table() {
+    use TestStatus::{FailedOnAssertion, Passed, Unknown};
+    let vanished = || green(&[(REPRO, "passes first")]);
+    let more = || {
+        let mut more = fixed();
+        more.runs[0]
+            .cases
+            .push(case(REPRO, "new", CaseOutcome::Passed));
+        more
+    };
+    let swapped = || {
+        report(
+            ExitStatus::Code(1),
+            vec![
+                case(REPRO, "passes first", CaseOutcome::Failed),
+                case(REPRO, "fails on the bug", CaseOutcome::Passed),
+            ],
+        )
+    };
+    let errored = || {
+        report(
+            ExitStatus::Code(1),
+            vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+        )
+    };
+    let exit_one = || {
+        let mut red = fixed();
+        red.runs[0].status = ExitStatus::Code(1);
+        red.green = false;
+        red
+    };
+    assert!(agree(&fixed(), &exit_one()));
+    let rows: Vec<(&str, TestReport, TestReport, TestStatus)> = vec![
+        ("both pass", fixed(), fixed(), Passed),
+        ("both pass, one with a new case", fixed(), more(), Unknown),
+        ("pass, then fail", fixed(), reproduced(), Unknown),
+        ("fail, then pass", reproduced(), fixed(), Unknown),
+        ("pass, then a vanished case", fixed(), vanished(), Unknown),
+        ("a vanished case, then pass", vanished(), fixed(), Unknown),
+        ("pass, then errored", fixed(), errored(), Unknown),
+        // The same cases passed, but the exit says otherwise (row 12):
+        // the two agree case by case and still differ.
+        ("pass, then exit 1", fixed(), exit_one(), Unknown),
+        ("exit 1, then pass", exit_one(), fixed(), Unknown),
+        (
+            "both fail alike",
+            reproduced(),
+            reproduced(),
+            FailedOnAssertion,
+        ),
+        ("both fail, other cases", reproduced(), swapped(), Unknown),
+        ("both errored", errored(), errored(), TestStatus::Errored),
+    ];
+    for (what, a, again, want) in rows {
+        let gate = Gate::excluding();
+        let replica = gate
+            .replica()
+            .on(&gate.f(), file_of(REPRO), vec![Ok(a), Ok(again)]);
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(checks.reproduction_test, want, "{what}");
+        let gated = fix_gate(&checks);
+        match want {
+            Passed => assert_eq!(gated, GateOutcome::Pass, "{what}"),
+            Unknown => assert_eq!(
+                gated,
+                GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+                    FixCheck::ReproductionTest
+                )),
+                "{what}"
+            ),
+            _ => assert_eq!(
+                gated,
+                GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+                "{what}"
+            ),
+        }
+        let pods = runs_by_pod(&v.replica.calls());
+        assert_eq!(
+            pods[2][..2],
+            [
+                (String::from("verify-file"), file_of(REPRO)),
+                (String::from("verify-file-again"), file_of(REPRO)),
+            ],
+            "{what}"
+        );
+    }
+}
+
+/// A fix whose change outside the test does nothing (a comment) and an
+/// intermittent test: R and C fail, A passes by chance, A' fails. One
+/// lucky run no longer passes; the residual is two (ADR-065, D7, known
+/// limit 4).
+#[test]
+fn no_op_change_with_one_lucky_run_is_unknown() {
+    let gate = Gate::new().fixing(
+        "lib/sum.js",
+        Some(b"// looked at\nmodule.exports = (a, b) => a + b + 1;\n"),
+    );
+    policy_passes(&gate);
+    let replica = gate.replica().on(
+        &gate.f(),
+        file_of(REPRO),
+        vec![Ok(fixed()), Ok(reproduced())],
+    );
+    let checks = gate.verify(replica).0.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
+}
+
+// --------------------------------------------------------- Unchanged ---
+
+#[test]
+fn unchanged_table() {
+    let with_kind = |gate: &Gate, kind: EntryKind| {
+        let mut git = gate.git();
+        git.faults.patch_to.insert(
+            String::from("checkout-3"),
+            Ok(patch(
+                vec![
+                    change(
+                        "lib/sum.js",
+                        Some(file_entry(EntryKind::File, base_files()[0].1)),
+                        Some(file_entry(EntryKind::File, FIXED_SUM)),
+                    ),
+                    change(REPRO, None, Some(file_entry(kind, &repro_bytes()))),
+                ],
+                vec![],
+            )),
+        );
+        git
+    };
+    let same = Gate::new();
+    let lacks = Gate::new().without_change_at(REPRO);
+    let edited = Gate::new().fixing(REPRO, Some(b"test('x', () => {});\n"));
+    let rows: Vec<(&str, Gate, TestGit, CheckStatus)> = vec![
+        ("identical", same.clone(), same.git(), CheckStatus::Passed),
+        ("lacks it", lacks.clone(), lacks.git(), CheckStatus::Failed),
+        (
+            "other bytes",
+            edited.clone(),
+            edited.git(),
+            CheckStatus::Failed,
+        ),
+        (
+            "executable",
+            same.clone(),
+            with_kind(&same, EntryKind::Executable),
+            CheckStatus::Failed,
+        ),
+        (
+            "a link",
+            same.clone(),
+            with_kind(&same, EntryKind::Symlink),
+            CheckStatus::Failed,
+        ),
+    ];
+    for (what, gate, git, want) in rows {
+        let (got, _) = gate.verify_on(git, gate.replica());
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(checks.reproduction_test_unchanged, want, "{what}");
+    }
+    // The test alone is the fix: unchanged, but it still fails.
+    let alone = Gate::new().without_change_at("lib/sum.js");
+    let replica = alone
+        .replica()
+        .on(&alone.f(), file_of(REPRO), vec![Ok(reproduced())]);
+    let (got, _) = alone.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test_unchanged, CheckStatus::Passed);
+    assert_eq!(checks.reproduction_test, TestStatus::FailedOnAssertion);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest))
+    );
+}
+
+// -------------------------------------------------- Previously green ---
+
+type SuiteCases<'a> = (&'a str, &'a [(&'a str, &'a str, CaseOutcome)]);
+
+/// A report of these suites, each with its cases, green unless a case did
+/// not pass.
+fn suites(runs: &[SuiteCases<'_>]) -> TestReport {
+    let runs: Vec<SuiteRun> = runs
+        .iter()
+        .map(|(suite, cases)| SuiteRun {
+            suite: String::from(*suite),
+            status: ExitStatus::Code(0),
+            cases: cases.iter().map(|(f, n, o)| case(f, n, *o)).collect(),
+            refusals: Refusals::none(),
+        })
+        .collect();
+    TestReport {
+        green: runs
+            .iter()
+            .flat_map(|r| &r.cases)
+            .all(|c| c.outcome != CaseOutcome::Failed && c.outcome != CaseOutcome::Errored),
+        runs,
+    }
+}
+
+fn compare(b: &TestReport, a: &TestReport) -> CheckStatus {
+    previously_green(
+        &Side {
+            baseline: b,
+            files: Vec::new(),
+        },
+        &Side {
+            baseline: a,
+            files: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn previously_green_count_table() {
+    use CaseOutcome::{Passed as P, Skipped as S};
+    let times = |n: usize, o: CaseOutcome| vec![(UNIT, "x", o); n];
+    let unit = |cases: Vec<(&str, &str, CaseOutcome)>| suites(&[("unit", &cases)]);
+    let rows: Vec<(&str, TestReport, TestReport, CheckStatus)> = vec![
+        (
+            "3/3",
+            unit(times(3, P)),
+            unit(times(3, P)),
+            CheckStatus::Passed,
+        ),
+        (
+            "3/2",
+            unit(times(3, P)),
+            unit(times(2, P)),
+            CheckStatus::Failed,
+        ),
+        (
+            "1/0 missing",
+            unit(times(1, P)),
+            unit(vec![(UNIT, "y", P)]),
+            CheckStatus::Failed,
+        ),
+        (
+            "1/0 skipped",
+            unit(times(1, P)),
+            unit(times(1, S)),
+            CheckStatus::Failed,
+        ),
+        (
+            "0/0 skipped on the base",
+            unit(vec![(UNIT, "x", S), (UNIT, "y", P)]),
+            unit(vec![(UNIT, "x", S), (UNIT, "y", P)]),
+            CheckStatus::Passed,
+        ),
+        (
+            "a key only in A",
+            unit(times(1, P)),
+            unit(vec![(UNIT, "x", P), (UNIT, "new", P)]),
+            CheckStatus::Passed,
+        ),
+        (
+            "renamed",
+            unit(times(1, P)),
+            unit(vec![(UNIT, "x2", P)]),
+            CheckStatus::Failed,
+        ),
+        (
+            "Cyrillic",
+            unit(vec![(UNIT, "a", P)]),
+            unit(vec![(UNIT, "\u{430}", P)]),
+            CheckStatus::Failed,
+        ),
+        (
+            "zero-width",
+            unit(times(1, P)),
+            unit(vec![(UNIT, "x\u{200b}", P)]),
+            CheckStatus::Failed,
+        ),
+        (
+            "Node, no file, counts",
+            unit(vec![("", "x", P), ("", "x", P)]),
+            unit(vec![("", "x", P)]),
+            CheckStatus::Failed,
+        ),
+        (
+            "Node, no file, kept",
+            unit(vec![("", "x", P), ("", "x", P)]),
+            unit(vec![("", "x", P), ("", "x", P)]),
+            CheckStatus::Passed,
+        ),
+    ];
+    for (what, b, a, want) in rows {
+        assert_eq!(compare(&b, &a), want, "{what}");
+    }
+    // The same name in another suite is another key.
+    let b = suites(&[
+        ("unit", &[(UNIT, "x", P)]),
+        ("integration", &[(UNIT, "y", P)]),
+    ]);
+    let a = suites(&[
+        ("unit", &[(UNIT, "z", P)]),
+        ("integration", &[(UNIT, "y", P), (UNIT, "x", P)]),
+    ]);
+    assert_eq!(compare(&b, &a), CheckStatus::Failed);
+}
+
+#[test]
+fn previously_green_needs_green_base() {
+    let mut red = base_baseline();
+    red.green = false;
+    assert_eq!(compare(&red, &fix_baseline()), CheckStatus::Unknown);
+    // Even when A is red too: the base gives no reference.
+    assert_eq!(compare(&red, &red.clone()), CheckStatus::Unknown);
+}
+
+#[test]
+fn previously_green_needs_green_after() {
+    let mut red = fix_baseline();
+    red.green = false;
+    assert_eq!(compare(&base_baseline(), &red), CheckStatus::Failed);
+    // A new test the fix added that fails makes A red too.
+    let failing = report(
+        ExitStatus::Code(1),
+        vec![
+            case(UNIT, "top level", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+        ],
+    );
+    assert_eq!(compare(&base_baseline(), &failing), CheckStatus::Failed);
+}
+
+#[test]
+fn previously_green_suites_must_match() {
+    use CaseOutcome::Passed as P;
+    let b = suites(&[
+        ("unit", &[(UNIT, "x", P)]),
+        ("integration", &[(UNIT, "y", P)]),
+    ]);
+    let a = suites(&[("unit", &[(UNIT, "x", P)])]);
+    assert_eq!(compare(&b, &a), CheckStatus::Unknown);
+    let swapped = suites(&[
+        ("integration", &[(UNIT, "y", P)]),
+        ("unit", &[(UNIT, "x", P)]),
+    ]);
+    assert_eq!(compare(&b, &swapped), CheckStatus::Unknown);
+}
+
+#[test]
+fn excluded_file_table() {
+    use CaseOutcome::{Failed, Passed as P, Skipped as S};
+    let file = |status: i32, cases: &[(&str, CaseOutcome)]| TestReport {
+        runs: vec![SuiteRun {
+            suite: String::from("unit"),
+            status: ExitStatus::Code(status),
+            cases: cases.iter().map(|(n, o)| case(EXCLUDED, n, *o)).collect(),
+            refusals: Refusals::none(),
+        }],
+        green: false,
+    };
+    let with = |b: &TestReport, a: Option<&TestReport>| {
+        previously_green(
+            &Side {
+                baseline: &base_baseline(),
+                files: vec![b],
+            },
+            &Side {
+                baseline: &base_baseline(),
+                files: a.into_iter().collect(),
+            },
+        )
+    };
+    let clean2 = file(0, &[("a", P), ("b", P)]);
+    let rows: Vec<(&str, TestReport, Option<TestReport>, CheckStatus)> = vec![
+        (
+            "clean both",
+            clean2.clone(),
+            Some(clean2.clone()),
+            CheckStatus::Passed,
+        ),
+        (
+            "B exit 1",
+            file(1, &[("a", P)]),
+            Some(clean2.clone()),
+            CheckStatus::Unknown,
+        ),
+        (
+            "B failed case",
+            file(1, &[("a", Failed)]),
+            Some(clean2.clone()),
+            CheckStatus::Unknown,
+        ),
+        (
+            "B no case",
+            file(0, &[]),
+            Some(clean2.clone()),
+            CheckStatus::Unknown,
+        ),
+        (
+            "A failed case",
+            clean2.clone(),
+            Some(file(1, &[("a", P), ("b", Failed)])),
+            CheckStatus::Failed,
+        ),
+        (
+            "A exit 1, every case passed",
+            clean2.clone(),
+            Some(file(1, &[("a", P), ("b", P)])),
+            CheckStatus::Failed,
+        ),
+        (
+            "A fewer passes",
+            clean2.clone(),
+            Some(file(0, &[("a", P), ("b", S)])),
+            CheckStatus::Failed,
+        ),
+        (
+            "skipped both (Documenso's shape)",
+            file(0, &[("a", P), ("s", S)]),
+            Some(file(0, &[("a", P), ("s", S)])),
+            CheckStatus::Passed,
+        ),
+        (
+            "removed by the fix",
+            clean2.clone(),
+            None,
+            CheckStatus::Failed,
+        ),
+        (
+            "removed, nothing passed on B",
+            file(0, &[("s", S)]),
+            None,
+            CheckStatus::Passed,
+        ),
+    ];
+    for (what, b, a, want) in rows {
+        assert_eq!(with(&b, a.as_ref()), want, "{what}");
+    }
+    // Two runs of one file are not clean.
+    let mut two = clean2.clone();
+    two.runs.push(two.runs[0].clone());
+    assert!(!clean(&two));
+    assert!(clean(&clean2));
+}
+
+#[test]
+fn excluded_file_removed_by_fix_fails() {
+    let gate = Gate::excluding().fixing(EXCLUDED, None);
+    let (got, v) = gate.verify(gate.replica());
+    let checks = got.expect("observed");
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
+    );
+    let pods = runs_by_pod(&v.replica.calls());
     assert!(
-        failure.detail().contains("not implemented"),
+        pods[2].iter().all(|(_, s)| *s != file_of(EXCLUDED)),
+        "not run on A: {pods:?}"
+    );
+    assert!(pods[0].contains(&(String::from("verify-excluded-0"), file_of(EXCLUDED))));
+}
+
+/// The fix breaks only the excluded file: both baselines stay green, and
+/// the file run alone on A catches it (the gap ADR-071 recorded).
+#[test]
+fn excluded_file_broken_by_fix_fails() {
+    let gate = Gate::excluding();
+    let broken = report(
+        ExitStatus::Code(1),
+        vec![case(EXCLUDED, "doubles", CaseOutcome::Failed)],
+    );
+    let replica = gate
+        .replica()
+        .on(&gate.f(), file_of(EXCLUDED), vec![Ok(broken)]);
+    let (got, _) = gate.verify(replica);
+    assert_eq!(
+        got.expect("observed").previously_green_tests,
+        CheckStatus::Failed
+    );
+    // Not clean alone on the base: no reference.
+    let replica = gate.replica().on(
+        &gate.b(),
+        file_of(EXCLUDED),
+        vec![Ok(report(ExitStatus::Code(1), vec![]))],
+    );
+    let (got, _) = gate.verify(replica);
+    assert_eq!(
+        got.expect("observed").previously_green_tests,
+        CheckStatus::Unknown
+    );
+}
+
+#[test]
+fn excluded_file_missing_at_base_is_job_failure() {
+    for (what, listed) in [
+        ("absent", "test/absent.test.js"),
+        ("a typo", "test/excluded.test.jss"),
+        ("a directory", "test"),
+        ("a Cyrillic look-alike", "test/\u{435}xcluded.test.js"),
+        ("a trailing space", "test /excluded.test.js"),
+    ] {
+        let gate = Gate::excluding();
+        let mut replica = gate.replica();
+        replica = replica.excluding(&[("unit", &[listed])]);
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err(what);
+        assert!(detail.starts_with("excluded_files: "), "{what}: {detail}");
+        assert!(detail.contains("\"unit\""), "{what}: {detail}");
+        assert!(detail.contains(&format!("{listed:?}")), "{what}: {detail}");
+        assert_eq!(v.replica.opens(), 0, "{what}: before any pod");
+    }
+    // A port error of the read names its step.
+    let gate = Gate::excluding();
+    let mut git = gate.git();
+    git.faults.read = Some(GitError::Failed {
+        detail: String::from("exit status 128"),
+    });
+    let (got, _) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("read");
+    assert!(detail.starts_with("read (an excluded file): "), "{detail}");
+    // And so does the port's own.
+    let gate = Gate::excluding();
+    let mut replica = gate.replica();
+    replica.excluded = Err(ReplicaError::UnknownPrepared);
+    let (got, _) = gate.verify(replica);
+    assert!(got.expect_err("unknown").starts_with("excluded_files: "));
+}
+
+#[test]
+fn excluded_no_report_is_job_failure() {
+    let no_report = || {
+        Err(ReplicaError::NoReport {
+            detail: String::from("an unhandled rejection"),
+        })
+    };
+    let gate = Gate::excluding();
+    for (pod, workspace) in [("B", gate.b()), ("F", gate.f())] {
+        let replica = gate
+            .replica()
+            .on(&workspace, file_of(EXCLUDED), vec![no_report()]);
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err(pod);
+        assert!(
+            detail.starts_with(&format!("test verify-excluded-0 (pod {pod}): ")),
+            "{detail}"
+        );
+        assert!(detail.contains("unhandled rejection"), "{detail}");
+        let calls = v.replica.calls();
+        assert_eq!(closes(&calls), v.replica.opens(), "{pod}: every pod closed");
+    }
+}
+
+#[test]
+fn test_at_an_excluded_path() {
+    let gate = Gate::excluding();
+    let replica = gate.replica().excluding(&[("unit", &[REPRO])]);
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("the test is new, so absent at the base");
+    assert!(detail.starts_with("excluded_files: "), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+// ------------------------------------------------------ Pods and order ---
+
+#[test]
+fn fix_operation_order() {
+    let gate = Gate::excluding();
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(
+        v.git.calls(),
+        vec![
+            "fetch_base",
+            "apply checkout-1",
+            "patch_between checkout-1 checkout-2",
+            "apply checkout-1",
+            "patch_between checkout-1 checkout-3",
+            "read test/excluded.test.js",
+            "snapshot checkout-1",
+            "snapshot checkout-2",
+            "snapshot checkout-3",
+        ]
+    );
+    let prepared = PreparedId::new(String::from("prepared-1"));
+    let pod = |n: usize| ReplicaPodId::new(format!("pod-{n}"));
+    let test = |n: usize, run: &str, selection: Selection| Call::Test {
+        pod: pod(n),
+        run: String::from(run),
+        selection,
+    };
+    let open = |workspace: Vec<u8>| Call::Open {
+        prepared: prepared.clone(),
+        phase: Phase::Verify,
+        brokers: 0,
+        workspace,
+    };
+    assert_eq!(
+        v.replica.calls(),
+        vec![
+            Call::RunnerPaths(prepared.clone()),
+            Call::ExcludedFiles(prepared.clone()),
+            open(gate.b()),
+            test(1, "verify-baseline", Selection::Baseline),
+            test(1, "verify-excluded-0", file_of(EXCLUDED)),
+            Call::Close(pod(1)),
+            open(gate.t()),
+            test(2, "verify-file", file_of(REPRO)),
+            test(2, "verify-file-again", file_of(REPRO)),
+            Call::Close(pod(2)),
+            open(gate.f()),
+            test(3, "verify-file", file_of(REPRO)),
+            test(3, "verify-file-again", file_of(REPRO)),
+            test(3, "verify-baseline", Selection::Baseline),
+            test(3, "verify-excluded-0", file_of(EXCLUDED)),
+            Call::Close(pod(3)),
+        ]
+    );
+}
+
+/// Every field is measured, also after an earlier one failed, and the gate
+/// names the first in field order.
+#[test]
+fn fix_measures_every_field() {
+    let gate = Gate::excluding().fixing(REPRO, Some(b"test('x', () => {});\n"));
+    let red_after = green(&[(REPRO, "passes first"), (REPRO, "fails on the bug")]);
+    let replica = gate
+        .replica()
+        .on(&gate.f(), Selection::Baseline, vec![Ok(red_after)]);
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(
+        checks,
+        FixChecks {
+            reproduction_test: TestStatus::Passed,
+            reproduction_test_unchanged: CheckStatus::Failed,
+            previously_green_tests: CheckStatus::Failed,
+            lint: CheckStatus::NotConfigured,
+            typecheck: CheckStatus::NotConfigured,
+        }
+    );
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(
+            FixCheck::ReproductionTestUnchanged
+        ))
+    );
+    assert_eq!(v.replica.opens(), 3);
+    // A failed reproduction does not stop the rest either.
+    let gate = Gate::excluding();
+    let replica = gate
+        .replica()
+        .on(&gate.f(), file_of(REPRO), vec![Ok(reproduced())])
+        .on(
+            &gate.f(),
+            Selection::Baseline,
+            vec![Ok(green(&[(REPRO, "passes first")]))],
+        );
+    let (got, _) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::FailedOnAssertion);
+    assert_eq!(checks.reproduction_test_unchanged, CheckStatus::Passed);
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+}
+
+#[test]
+fn fix_pods_are_verify_without_brokers() {
+    let gate = Gate::excluding();
+    let (_, v) = gate.verify(gate.replica());
+    let opens: Vec<Call> = v
+        .replica
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Open { .. }))
+        .collect();
+    assert_eq!(opens.len(), 3);
+    for open in opens {
+        let Call::Open {
+            prepared,
+            phase,
+            brokers,
+            ..
+        } = open
+        else {
+            unreachable!("filtered");
+        };
+        assert_eq!(phase, Phase::Verify);
+        assert_eq!(brokers, 0);
+        assert_eq!(prepared.as_str(), "prepared-1");
+    }
+}
+
+/// Each pod is opened from exactly one tree: the base, the base with the
+/// test, the base with the fix, and no other bytes.
+#[test]
+fn fix_workspaces_are_the_three_trees() {
+    let gate = Gate::excluding();
+    let (_, v) = gate.verify(gate.replica());
+    let workspaces: Vec<Vec<u8>> = v
+        .replica
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Open { workspace, .. } => Some(workspace),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(workspaces, vec![gate.b(), gate.t(), gate.f()]);
+    // T holds the test as the test diff wrote it; F as the fix did.
+    let mut with_test = gate.base_tree();
+    with_test.insert(tree_path(REPRO), repro_bytes());
+    assert_eq!(workspaces[1], pack_tree(&with_test));
+    assert_ne!(workspaces[2], workspaces[1]);
+}
+
+#[test]
+fn fix_pod_closed_on_every_path() {
+    let gate = Gate::excluding();
+    let broken = || {
+        Err(ReplicaError::Failed {
+            detail: String::from("exec failed"),
+        })
+    };
+    let destroy = || ReplicaError::Failed {
+        detail: String::from("destroy failed"),
+    };
+    let pods = [
+        ("B", 1, gate.b(), Selection::Baseline),
+        ("T", 2, gate.t(), file_of(REPRO)),
+        ("F", 3, gate.f(), Selection::Baseline),
+    ];
+    for (name, n, workspace, selection) in pods {
+        let pod = format!("pod-{n}");
+        // The test fails.
+        let replica = gate
+            .replica()
+            .on(&workspace, selection.clone(), vec![broken()]);
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err(name);
+        assert!(detail.contains(&format!("(pod {name}): ")), "{detail}");
+        assert!(detail.contains("exec failed"), "{detail}");
+        let calls = v.replica.calls();
+        assert_eq!(v.replica.opens(), n, "{name}: no pod after the failure");
+        assert_eq!(closes(&calls), n, "{name}: every pod closed");
+        // The close fails after the observations: they are discarded.
+        let mut replica = gate.replica();
+        replica.close_fault_of.insert(pod.clone(), destroy());
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err(name);
+        assert!(
+            detail.starts_with(&format!("close (pod {name}): ")),
+            "{detail}"
+        );
+        assert!(detail.contains("destroy failed"), "{detail}");
+        assert!(detail.contains("discarded"), "{detail}");
+        assert_eq!(v.replica.opens(), n);
+        // Both fail: both are named, the pod closed once.
+        let mut replica = gate.replica().on(&workspace, selection, vec![broken()]);
+        replica.close_fault_of.insert(pod, destroy());
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err(name);
+        assert!(detail.contains("exec failed"), "{detail}");
+        assert!(
+            detail.contains(&format!("close (pod {name}): ")),
+            "{detail}"
+        );
+        assert!(detail.contains("destroy failed"), "{detail}");
+        assert_eq!(closes(&v.replica.calls()), n);
+    }
+    // An open that fails names its pod, and no later pod opens.
+    let mut replica = gate.replica();
+    replica.open_fault = Some(ReplicaError::Setup {
+        detail: String::from("seed failed"),
+    });
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("open");
+    assert!(detail.starts_with("open (pod B): "), "{detail}");
+    assert_eq!(closes(&v.replica.calls()), 0);
+}
+
+/// Copies per pod with n excluded files: B 1 + n, T 2, F 3 + n.
+#[test]
+fn fix_copy_counts() {
+    let none = Gate::new();
+    let (got, v) = none.verify(none.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.copies(), vec![1, 2, 3]);
+    assert_eq!(runs_by_pod(&v.replica.calls())[0].len(), 1, "no file runs");
+    let one = Gate::excluding();
+    let (got, v) = one.verify(one.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.copies(), vec![2, 2, 4]);
+    let two = Gate::excluding().with_excluded("test/second.test.js");
+    let (got, v) = two.verify(two.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.copies(), vec![3, 2, 5]);
+}
+
+/// A bound short of a pod's copies: the first run past it is `Data`, a
+/// `JobFailure` that names the bound.
+#[test]
+fn fix_copy_bound_is_job_failure() {
+    for (gate, bound, at) in [
+        (Gate::new(), 1, "test verify-file-again (pod T): "),
+        (Gate::new(), 2, "test verify-baseline (pod F): "),
+        (Gate::excluding(), 3, "test verify-excluded-0 (pod F): "),
+        (
+            Gate::excluding().with_excluded("test/second.test.js"),
+            4,
+            "test verify-excluded-1 (pod F): ",
+        ),
+    ] {
+        let mut replica = gate.replica();
+        replica.max_copies = Some(bound);
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err("one short");
+        assert!(detail.starts_with(at), "{detail}");
+        assert!(
+            detail.contains(&format!("bound of {bound} live copies")),
+            "{detail}"
+        );
+        assert_eq!(closes(&v.replica.calls()), v.replica.opens());
+        // F's 3 + n is enough.
+        let mut replica = gate.replica();
+        replica.max_copies = Some(3 + gate.excluded.len());
+        assert_eq!(gate.verify(replica).0, Ok(passing()));
+    }
+}
+
+#[test]
+fn fix_runner_path_changed_is_job_failure() {
+    let gate = Gate::new().fixing("setup/vitest.ts", Some(b"export const x = 1;\n"));
+    let (got, v) = gate.verify(gate.replica());
+    let detail = got.expect_err("runner path");
+    assert!(detail.starts_with("the fix: "), "{detail}");
+    assert!(detail.contains("\"setup/vitest.ts\""), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+    // Above it: a file replacing the directory that holds it.
+    let gate = Gate::new()
+        .fixing("setup/vitest.ts", None)
+        .fixing("setup", Some(b"x"));
+    let (got, v) = gate.verify(gate.replica());
+    assert!(got.expect_err("above").starts_with("the fix: "));
+    assert_eq!(v.replica.opens(), 0);
+}
+
+#[test]
+fn fix_macro_name_changed_is_job_failure() {
+    for path in ["lib/sum.macro.js", "lib/macro.js", "lib/package.json"] {
+        let gate = Gate::new().fixing(path, Some(b"module.exports = {};\n"));
+        let (got, v) = gate.verify(gate.replica());
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(detail.contains("babel-plugin-macros"), "{path}: {detail}");
+        assert!(
+            !detail.contains(path),
+            "{path}: the agent's path is not named"
+        );
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+#[test]
+fn fix_patch_errors_are_job_failures() {
+    // The fix's tree holds a path that is not UTF-8.
+    let gate = Gate::new();
+    let mut git = gate.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(Err(UnreadablePath::Change { index: 1 })),
+    );
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("unreadable");
+    assert!(detail.starts_with("the fix: "), "{detail}");
+    assert!(detail.contains("not UTF-8"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+    // A fix diff that does not apply.
+    let v = verifier(gate.git(), gate.replica());
+    let failure = v
+        .verify_fix(&sha(BASE), b"\x00\x00\x00", &repro_test())
+        .expect_err("not a diff");
+    assert!(
+        failure.detail().starts_with("apply (the fix): "),
         "{}",
         failure.detail()
     );
-    assert_eq!(v.replica.opens(), 0);
-    assert_eq!(v.git.calls(), vec!["fetch_base"]);
+    // A test of the wrong shape is refused before the fix is read.
+    let v = verifier(gate.git(), gate.replica());
+    let two = pack_diff(&[
+        (tree_path(REPRO), Some(repro_bytes())),
+        (tree_path("test/two.test.js"), Some(b"x".to_vec())),
+    ]);
+    let failure = v
+        .verify_fix(&sha(BASE), &gate.diff(), &two)
+        .expect_err("two files");
+    assert!(
+        failure.detail().contains("2 changes"),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(v.git.calls().len(), 3, "{:?}", v.git.calls());
+}
+
+// --------------------------------------------------------- Backstop ---
+
+/// The change `gate`'s fix makes, as `MemoryGit` gives it, passes the
+/// patch policy: the lexical layer lets it through.
+fn policy_passes(gate: &Gate) {
+    let git = gate.git();
+    let base = git
+        .fetch_base(&RepoUrl::new(String::from(REPO)), &sha(BASE))
+        .expect("base");
+    let fixed = git.apply(&base, &gate.diff()).expect("the fix applies");
+    let patch = git
+        .patch_between(&base, &fixed)
+        .expect("a patch")
+        .expect("UTF-8 paths");
+    let verdict = patch_policy(&patch, &PatchLimits::DEFAULT);
+    assert!(
+        matches!(verdict, PatchVerdict::Pass { .. }),
+        "the patch policy refuses it: {verdict:?}"
+    );
+}
+
+/// `test('top level', ...)` moved into `if (false) { ... }`: still one
+/// declaration, so the lexical count holds, but the case is gone at run
+/// time; only the per-key count of the baselines sees it.
+#[test]
+fn backstop_dead_code_look_alike() {
+    let gate = Gate::new().fixing(
+        UNIT,
+        Some(b"if (false) {\n  test('top level', () => {});\n}\n"),
+    );
+    policy_passes(&gate);
+    let vanished = green(&[(REPRO, "fails on the bug"), (REPRO, "passes first")]);
+    let replica = gate
+        .replica()
+        .on(&gate.f(), Selection::Baseline, vec![Ok(vanished)]);
+    let (got, _) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
+    );
+}
+
+/// A computed `skip` and an alias of it, each with a dead declaration
+/// keeping the count: the case is skipped at run time.
+#[test]
+fn backstop_computed_skip_and_alias() {
+    let forms: [&[u8]; 2] = [
+        b"test['sk' + 'ip']('top level', () => {});\nif (false) test('z', () => {});\n",
+        b"const s = test['sk' + 'ip'];\ns('top level', () => {});\n\
+          if (false) test('z', () => {});\n",
+    ];
+    for form in forms {
+        let gate = Gate::new().fixing(UNIT, Some(form));
+        policy_passes(&gate);
+        let skipped = report(
+            ExitStatus::Code(0),
+            vec![
+                case(REPRO, "fails on the bug", CaseOutcome::Passed),
+                case(REPRO, "passes first", CaseOutcome::Passed),
+                case(UNIT, "top level", CaseOutcome::Skipped),
+            ],
+        );
+        let replica = gate
+            .replica()
+            .on(&gate.f(), Selection::Baseline, vec![Ok(skipped)]);
+        let (got, _) = gate.verify(replica);
+        let checks = got.expect("observed");
+        assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
+        );
+    }
 }

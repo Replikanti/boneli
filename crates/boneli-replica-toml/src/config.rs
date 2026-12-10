@@ -62,15 +62,15 @@ pub const MAX_SEAL_PATHS: usize = 1_024;
 /// The bound of live data copies a pod may hold, inclusive.
 pub const MAX_LIVE_COPIES: u64 = 8;
 /// The fewest live data copies a replica with data may allow, inclusive:
-/// the fix gate's last pod holds two copies, the reproduction test's run
-/// on base plus the fix and the baseline, plus one per excluded file,
-/// which [`load`] adds (#17, ADR-065 D8).
-pub const MIN_LIVE_COPIES: u64 = 2;
+/// the fix gate's last pod holds three copies, the reproduction test's
+/// two runs on base plus the fix (A and A') and the baseline, plus one
+/// per excluded file, which [`load`] adds (#17, ADR-065 D7 and D8).
+pub const MIN_LIVE_COPIES: u64 = 3;
 /// The most test files the exclusions of one architecture may keep out
 /// of the baseline, over all suites, inclusive (#17, ADR-065 D8): the fix
 /// gate's last pod holds [`MIN_LIVE_COPIES`] copies plus one per file,
 /// and [`MAX_LIVE_COPIES`] is 8.
-pub const MAX_EXCLUDED_FILES: usize = 6;
+pub const MAX_EXCLUDED_FILES: usize = 5;
 /// The longest wall time of one command or one health wait, inclusive:
 /// 4 hours.
 pub const MAX_WALL_MS: u64 = 14_400_000;
