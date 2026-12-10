@@ -134,6 +134,13 @@ fn unavailable(detail: String) -> StoreError {
     StoreError::Unavailable { detail }
 }
 
+/// A header or event over the line's limits (ADR-012, D3): nothing was
+/// written and the store is sound, which `Unavailable` would deny
+/// (ADR-072, D10).
+fn unwritable(detail: String) -> StoreError {
+    StoreError::Unwritable { detail }
+}
+
 /// The log's name: the SHA-256 of the id's UTF-8 bytes, so every id maps
 /// to one fixed-length lowercase ASCII name (D2).
 fn log_name(id: &str) -> String {
@@ -241,7 +248,7 @@ pub(crate) fn create<K: Kind>(
         .unwrap_or_else(PoisonError::into_inner);
     let (path, label) = log_path::<K>(store, id);
     let mut line = K::header_line(id, start)
-        .map_err(|e| unavailable(format!("{label}: cannot write the header: {e}")))?;
+        .map_err(|e| unwritable(format!("{label}: cannot write the header: {e}")))?;
     line.push(b'\n');
     let dir = store.root.join(K::DIR);
     let temp = store.temp_path(&dir);
@@ -295,7 +302,7 @@ pub(crate) fn append<K: Kind>(
     // Encoded and checked before the file is touched, so an event over a
     // limit leaves it byte for byte, tail included.
     let mut line =
-        K::event_line(event).map_err(|e| unavailable(format!("{label}: cannot append: {e}")))?;
+        K::event_line(event).map_err(|e| unwritable(format!("{label}: cannot append: {e}")))?;
     line.push(b'\n');
     let io = |what: &str, e: io::Error| unavailable(format!("{label}: {what}: {e}"));
     if parsed.len > parsed.complete {

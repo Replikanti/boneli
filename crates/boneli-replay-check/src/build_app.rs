@@ -788,7 +788,8 @@ fn path(text: &str) -> RelativePath {
     RelativePath::parse(text).unwrap_or_else(|_| unreachable!())
 }
 
-fn tree() -> Tree {
+/// The commit's files: a manifest and one test file.
+pub fn tree() -> Tree {
     let mut tree = Tree::new();
     for (p, content) in [("package.json", "{}"), ("src/a.test.ts", "tests of a")] {
         tree.insert(TreePath::from(&path(p)), content.as_bytes().to_vec());

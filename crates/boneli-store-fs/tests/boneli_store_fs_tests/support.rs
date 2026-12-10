@@ -211,3 +211,12 @@ pub fn unavailable_detail<T: std::fmt::Debug>(result: Result<T, StoreError>) -> 
         other => panic!("expected Unavailable, got {other:?}"),
     }
 }
+
+/// The detail of a `StoreError::Unwritable`: an event over the log's
+/// limits (ADR-072, D10), which leaves the store sound.
+pub fn unwritable_detail<T: std::fmt::Debug>(result: Result<T, StoreError>) -> String {
+    match result {
+        Err(StoreError::Unwritable { detail }) => detail,
+        other => panic!("expected Unwritable, got {other:?}"),
+    }
+}

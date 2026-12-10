@@ -1146,6 +1146,7 @@ fn b_tried(exemptions: Vec<ExemptionRecord>, result: TrialResult) -> BuildEvent 
                 (String::from("registry.yarnpkg.com:443"), 0),
             ],
             refused: vec![String::from("github.com:443")],
+            refused_left_out: 0,
         }),
         result,
         usage: JOB,

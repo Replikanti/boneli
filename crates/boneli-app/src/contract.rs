@@ -7839,6 +7839,7 @@ pub mod build_store {
             log: reference(TEXTS[2])?,
             connections: vec![(text(0), u64::MAX), (text(5), 0)],
             refused: vec![text(4), all.clone()],
+            refused_left_out: u64::MAX,
         };
         let mut events = vec![
             BuildEvent::Requested {

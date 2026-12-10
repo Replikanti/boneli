@@ -185,13 +185,14 @@ fn egress_value(egress: Option<&EgressSummary>) -> Value {
     let Some(egress) = egress else {
         return Value::Null;
     };
-    let mut o = Object::with_capacity(3);
+    let mut o = Object::with_capacity(4);
     o.insert("log", egress.log.as_str());
     o.insert(
         "connections",
         counts_value(&egress.connections, "host", "connections"),
     );
     o.insert("refused", strings(&egress.refused));
+    o.insert("refused_left_out", egress.refused_left_out);
     Value::Object(o)
 }
 
@@ -432,11 +433,16 @@ fn egress(value: &Value) -> Decoded<Option<EgressSummary>> {
     if value.is_null() {
         return Ok(None);
     }
-    let o = object(value, "egress", &["log", "connections", "refused"])?;
+    let o = object(
+        value,
+        "egress",
+        &["log", "connections", "refused", "refused_left_out"],
+    )?;
     Ok(Some(EgressSummary {
         log: evidence_ref(o, "log")?,
         connections: array(o, "connections", host_count)?,
         refused: string_list(o, "refused")?,
+        refused_left_out: number(o, "refused_left_out")?,
     }))
 }
 
@@ -849,6 +855,7 @@ mod tests {
             log: reference("sha256:egress"),
             connections: counts.clone(),
             refused: t.clone(),
+            refused_left_out: u64::MAX,
         };
         let mut events = vec![
             BuildEvent::Requested {
@@ -920,6 +927,7 @@ mod tests {
                 log: reference("sha256:e2"),
                 connections: vec![],
                 refused: vec![],
+                refused_left_out: 0,
             }),
             result: TrialResult::Green { passed: vec![] },
             usage: zero,
@@ -1011,6 +1019,123 @@ mod tests {
     /// The on-disk format of version 1, pinned: a hand-written log of every
     /// event kind decodes to known events, and encoding them gives the
     /// bytes back exactly.
+    /// QA of #274: every leaf name of version 1, spelled out here and not
+    /// by the codec's own name functions, so a consistent swap of two
+    /// names (which a round trip cannot see) fails: each value is written
+    /// as these exact bytes and these bytes read as it.
+    #[test]
+    fn every_leaf_name_is_pinned() {
+        let steps = [
+            (TrialStep::Check, "Check"),
+            (TrialStep::Prepare, "Prepare"),
+            (TrialStep::Open, "Open"),
+            (TrialStep::Integrity, "Integrity"),
+            (TrialStep::Baseline, "Baseline"),
+            (TrialStep::Planted, "Planted"),
+        ];
+        let pods = [
+            (PlantPod::PassFail, "PassFail"),
+            (PlantPod::Unhandled, "Unhandled"),
+        ];
+        let cases = [
+            (PlantCase::Pass, "Pass"),
+            (PlantCase::Fail, "Fail"),
+            (PlantCase::Flaky, "Flaky"),
+            (PlantCase::Snapshot, "Snapshot"),
+            (PlantCase::Unhandled, "Unhandled"),
+        ];
+        let outcomes = [
+            (PlantedOutcome::Passed, "Passed"),
+            (PlantedOutcome::Failed, "Failed"),
+            (PlantedOutcome::Errored, "Errored"),
+            (PlantedOutcome::Skipped, "Skipped"),
+        ];
+        // Each table holds every variant, in declaration order.
+        assert_eq!(steps.map(|(v, _)| v).to_vec(), every_step());
+        assert_eq!(pods.map(|(v, _)| v).to_vec(), every_pod());
+        assert_eq!(cases.map(|(v, _)| v).to_vec(), every_case());
+        assert_eq!(outcomes.map(|(v, _)| v).to_vec(), every_outcome());
+        let usage = r#""usage":{"cost_micro_usd":0,"duration_ms":0}"#;
+        let pinned = |event: BuildEvent, line: String| {
+            assert_eq!(
+                String::from_utf8(event_line(&event).expect("fits")).expect("UTF-8"),
+                line
+            );
+            assert_eq!(read_event(line.as_bytes()).expect("reads"), event);
+        };
+        for (step, name) in steps {
+            pinned(
+                BuildEvent::TrialFinished {
+                    exemptions: vec![],
+                    egress: None,
+                    result: TrialResult::Refused {
+                        step,
+                        detail: String::from("d"),
+                    },
+                    usage: Usage::default(),
+                },
+                format!(
+                    r#"{{"event":"TrialFinished","exemptions":[],"egress":null,"result":{{"kind":"Refused","step":"{name}","detail":"d"}},{usage}}}"#
+                ),
+            );
+        }
+        let observed = |pod, selection, run| BuildEvent::PlantsFinished {
+            observations: vec![PlantObservation {
+                suite: String::from("s"),
+                pod,
+                selection,
+                run,
+            }],
+            usage: Usage::default(),
+        };
+        let line = |pod: &str, selection: &str, run: &str| {
+            format!(
+                r#"{{"event":"PlantsFinished","observations":[{{"suite":"s","pod":"{pod}","selection":{selection},"run":{run}}}],{usage}}}"#
+            )
+        };
+        let no_report = r#"{"kind":"NoReport"}"#;
+        for (pod, name) in pods {
+            pinned(
+                observed(pod, PlantSelection::Suite, PlantRun::NoReport),
+                line(name, r#"{"kind":"Suite"}"#, no_report),
+            );
+        }
+        for (case, name) in cases {
+            pinned(
+                observed(
+                    PlantPod::PassFail,
+                    PlantSelection::Single(case),
+                    PlantRun::NoReport,
+                ),
+                line(
+                    "PassFail",
+                    &format!(r#"{{"kind":"Single","case":"{name}"}}"#),
+                    no_report,
+                ),
+            );
+            for (outcome, said) in outcomes {
+                pinned(
+                    observed(
+                        PlantPod::PassFail,
+                        PlantSelection::File,
+                        PlantRun::Ran {
+                            green: false,
+                            suites: vec![String::from("s")],
+                            cases: vec![(case, outcome)],
+                        },
+                    ),
+                    line(
+                        "PassFail",
+                        r#"{"kind":"File"}"#,
+                        &format!(
+                            r#"{{"kind":"Ran","green":false,"suites":["s"],"cases":[{{"case":"{name}","outcome":"{said}"}}]}}"#
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+
     #[test]
     fn golden_build_log() {
         let golden = concat!(
@@ -1020,7 +1145,7 @@ mod tests {
             "\n",
             r#"{"event":"ProposalWritten","proposal":{"kind":"Config","config":"sha256:c1","suites":[{"suite":"unit","runner":"vitest"}]},"usage":{"cost_micro_usd":10,"duration_ms":20}}"#,
             "\n",
-            r#"{"event":"TrialFinished","exemptions":[{"container":"app","image":"library/node","digest":"sha256:d","registry":"docker.io","scope":"library/"}],"egress":{"log":"sha256:e","connections":[{"host":"registry.npmjs.org","connections":3}],"refused":["evil.example"]},"result":{"kind":"Refused","step":"Planted","detail":"the counted cases did not run once"},"usage":{"cost_micro_usd":0,"duration_ms":30}}"#,
+            r#"{"event":"TrialFinished","exemptions":[{"container":"app","image":"library/node","digest":"sha256:d","registry":"docker.io","scope":"library/"}],"egress":{"log":"sha256:e","connections":[{"host":"registry.npmjs.org","connections":3}],"refused":["evil.example"],"refused_left_out":2},"result":{"kind":"Refused","step":"Planted","detail":"the counted cases did not run once"},"usage":{"cost_micro_usd":0,"duration_ms":30}}"#,
             "\n",
             r#"{"event":"TrialFinished","exemptions":[],"egress":null,"result":{"kind":"Green","passed":[{"suite":"unit","passed":62}]},"usage":{"cost_micro_usd":0,"duration_ms":40}}"#,
             "\n",
@@ -1066,6 +1191,7 @@ mod tests {
                     log: reference("sha256:e"),
                     connections: vec![(String::from("registry.npmjs.org"), 3)],
                     refused: vec![String::from("evil.example")],
+                    refused_left_out: 2,
                 }),
                 result: TrialResult::Refused {
                     step: TrialStep::Planted,
@@ -1212,7 +1338,13 @@ mod tests {
                 r#"{{"event":"TrialFinished","exemptions":[],"egress":{{}},"result":{{"kind":"Green","passed":[]}},{u}}}"#
             ),
             format!(
-                r#"{{"event":"TrialFinished","exemptions":[],"egress":{{"log":"l","connections":[{{"host":"h"}}],"refused":[]}},"result":{{"kind":"Green","passed":[]}},{u}}}"#
+                r#"{{"event":"TrialFinished","exemptions":[],"egress":{{"log":"l","connections":[{{"host":"h"}}],"refused":[],"refused_left_out":0}},"result":{{"kind":"Green","passed":[]}},{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"TrialFinished","exemptions":[],"egress":{{"log":"l","connections":[],"refused":[]}},"result":{{"kind":"Green","passed":[]}},{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"TrialFinished","exemptions":[],"egress":{{"log":"l","connections":[],"refused":[],"refused_left_out":-1}},"result":{{"kind":"Green","passed":[]}},{u}}}"#
             ),
             format!(
                 r#"{{"event":"TrialFinished","exemptions":[{{"container":"c"}}],"egress":null,"result":{{"kind":"Green","passed":[]}},{u}}}"#
@@ -1355,9 +1487,9 @@ mod tests {
     /// The largest details the use case writes fit a line (ADR-072, D10):
     /// a `JobFailed` or a refused trial with a detail at `cap_detail`'s
     /// bound of every byte escaped to 6, and a `PlantsFinished` of 16
-    /// suites × 9 planted runs, each refused with 9,216 such bytes: 55,296
-    /// B of JSON, room for the pod adapter's output tail of 4,096 B
-    /// (`TAIL_BYTES`, at most 5 B per byte in JSON) and 34 KiB of text.
+    /// suites × 9 planted runs, each refused with a detail at
+    /// `MAX_PLANT_DETAIL_BYTES` (9 KiB) and a suite name at 63 bytes, all
+    /// escaped: 9 KiB is the largest whole KiB that fits, 10 KiB does not.
     #[test]
     fn capped_details_fit_a_line() {
         let cap = boneli_app::MAX_DETAIL_BYTES;
@@ -1382,24 +1514,27 @@ mod tests {
         })
         .expect("fits");
         assert_eq!(MAX_LINE_BYTES - refused.len(), 2_096_957);
-        let detail = "\u{1}".repeat(2 * 4_096 + 1_024);
-        let observations: Vec<PlantObservation> = (0..16 * PLANT_RUNS)
-            .map(|k| PlantObservation {
-                suite: format!("suite-{}", k / PLANT_RUNS),
-                pod: PlantPod::PassFail,
-                selection: PlantSelection::Single(PlantCase::Snapshot),
-                run: PlantRun::Refused {
-                    detail: detail.clone(),
-                },
+        let plants = |detail: usize| {
+            let observations: Vec<PlantObservation> = (0..boneli_app::MAX_BUILD_SUITES
+                * PLANT_RUNS)
+                .map(|_| PlantObservation {
+                    suite: "\u{1}".repeat(boneli_app::MAX_BUILD_NAME_BYTES),
+                    pod: PlantPod::PassFail,
+                    selection: PlantSelection::Single(PlantCase::Snapshot),
+                    run: PlantRun::Refused {
+                        detail: "\u{1}".repeat(detail),
+                    },
+                })
+                .collect();
+            event_line(&BuildEvent::PlantsFinished {
+                observations,
+                usage: max,
             })
-            .collect();
-        let plants = event_line(&BuildEvent::PlantsFinished {
-            observations,
-            usage: max,
-        })
-        .expect("fits");
-        assert_eq!(plants.len(), 7_980_372);
-        assert!(plants.len() < MAX_LINE_BYTES);
+        };
+        assert_eq!(boneli_app::MAX_PLANT_DETAIL_BYTES, 9 * 1_024);
+        let at = plants(boneli_app::MAX_PLANT_DETAIL_BYTES).expect("fits");
+        assert_eq!(at.len(), 8_033_742);
+        assert!(plants(10 * 1_024).is_err());
     }
 
     /// No error of the build codec carries content: a marker in a key, a

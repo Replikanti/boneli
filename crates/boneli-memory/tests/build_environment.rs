@@ -2490,3 +2490,614 @@ fn a_test_file_no_block_can_reach_fails_the_job() {
     assert!(detail.contains("src/a\\\\b.it.ts"), "{detail}");
     assert!(h.replica.opens().is_empty());
 }
+
+// ------------------------------------------- What a build log keeps (D10)
+
+/// The step that refused the only attempt, and what it said.
+fn step_refusal(report: &BuildReport) -> (TrialStep, String) {
+    assert_eq!(outcome(report), BuildOutcome::Exhausted { attempts: 1 });
+    match &report.build.feedback()[0].refusal {
+        AttemptRefusal::Step { step, detail } => (*step, detail.clone()),
+        other => panic!("not a step: {other:?}"),
+    }
+}
+
+/// The plans of the build's first proposal, as its log keeps them.
+fn logged_plans(h: &Harness, report: &BuildReport) -> Vec<SuitePlan> {
+    h.events(report)
+        .into_iter()
+        .find_map(|e| match e {
+            BuildEvent::ProposalWritten {
+                proposal: boneli_domain::Proposal::Config { suites, .. },
+                ..
+            } => Some(suites),
+            _ => None,
+        })
+        .expect("a proposal")
+}
+
+/// Review run 1 of #274, finding 1: a question of any length ends the
+/// build with its text cut to `MAX_DETAIL_BYTES`, never with a store error.
+#[test]
+fn a_long_question_is_cut() {
+    let long = "\u{1}".repeat(1_400_000);
+    let h = harness(Vec::new(), vec![question(&long)]);
+    let report = h.run(request(Source::Agent, 1));
+    let BuildOutcome::Question { text } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
+    assert!(text.len() <= boneli_app::MAX_DETAIL_BYTES, "{}", text.len());
+    assert!(text.ends_with(" [truncated, 1400000 bytes in all]"));
+}
+
+/// Review run 1 of #274, finding 1: more plans than a configuration has
+/// suites, or a name over the suite grammar's 63 bytes, refuse the
+/// attempt at `Check` before any prepare, and the log keeps 17 plans of
+/// cut names.
+#[test]
+fn plans_over_the_bounds_are_refused_at_check() {
+    let many: Vec<SuitePlan> = (0..21_843)
+        .map(|k| SuitePlan {
+            suite: format!("s{k}"),
+            runner: s(RUNNER),
+        })
+        .collect();
+    let long_suite = vec![SuitePlan {
+        suite: "\u{1}".repeat(1_400_000),
+        runner: s(RUNNER),
+    }];
+    let long_runner = vec![SuitePlan {
+        suite: s("unit"),
+        runner: "r".repeat(64),
+    }];
+    for (plans, says) in [
+        (many, "more than 16 plans"),
+        (long_suite, "over 63 bytes"),
+        (long_runner, "over 63 bytes"),
+    ] {
+        let h = harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", plans)],
+        );
+        let report = h.run(request(Source::Agent, 1));
+        let (step, detail) = step_refusal(&report);
+        assert_eq!(step, TrialStep::Check, "{detail}");
+        assert!(detail.contains(says), "{detail}");
+        assert_eq!(h.replica.pods_created(), 0, "nothing was prepared");
+        let logged = logged_plans(&h, &report);
+        assert!(logged.len() <= boneli_app::MAX_BUILD_SUITES + 1);
+        assert!(logged.iter().all(|p| {
+            p.suite.len() <= boneli_app::MAX_CUT_NAME_BYTES
+                && p.runner.len() <= boneli_app::MAX_CUT_NAME_BYTES
+        }));
+    }
+}
+
+/// A runner name over the suite grammar's 63 bytes is refused with the
+/// request, so a plan within the bound can always name it.
+#[test]
+fn runner_names_over_the_bound_are_refused() {
+    let h = harness(Vec::new(), Vec::new());
+    let mut r = request(Source::Agent, 1);
+    r.runners[0].name = "r".repeat(64);
+    let Err(BuildEnvironmentError::Request { detail }) = h.builder().run(r) else {
+        panic!("refused");
+    };
+    assert!(detail.contains("over 63 bytes"), "{detail}");
+    let mut r = request(Source::Agent, 1);
+    r.runners[0].name = "r".repeat(63);
+    let error = h.builder().run(r);
+    assert!(
+        !matches!(error, Err(BuildEnvironmentError::Request { .. })),
+        "{error:?}"
+    );
+}
+
+/// A `Replica` in front of the memory one that bloats what the plant
+/// pods give: their reports repeat a planted name and name a long extra
+/// suite, their runs fail with a long detail, or their close fails with
+/// one.
+struct Bloated<'a> {
+    inner: &'a MemoryReplica,
+    /// Copies of the pass case added to every plant report, `Skipped`.
+    repeats: usize,
+    /// A plant run fails with this detail.
+    fails: Option<String>,
+    /// The close of a plant pod fails, after it closed, with this detail.
+    close: Option<String>,
+    plant_pods: std::sync::Mutex<Vec<ReplicaPodId>>,
+    /// Exemptions the prepare reports besides the script's.
+    exemptions: Vec<PulledExemption>,
+}
+
+impl<'a> Bloated<'a> {
+    fn new(inner: &'a MemoryReplica) -> Bloated<'a> {
+        Bloated {
+            inner,
+            repeats: 0,
+            fails: None,
+            close: None,
+            plant_pods: std::sync::Mutex::new(Vec::new()),
+            exemptions: Vec::new(),
+        }
+    }
+}
+
+impl Replica for Bloated<'_> {
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.inner.check(config)
+    }
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.inner.egress(config)
+    }
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> PrepareReport {
+        let mut report = self.inner.prepare(config, workspace, egress);
+        report.exemptions.extend(self.exemptions.iter().cloned());
+        report
+    }
+    fn agent_policy(&self) -> AgentPolicy {
+        self.inner.agent_policy()
+    }
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.inner.runner_paths(prepared)
+    }
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.inner.excluded_files(prepared)
+    }
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        self.inner.open(prepared, phase, workspace, brokers)
+    }
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        self.inner.run_data(pod, run)
+    }
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        let planted = run.as_str().ends_with("-p1") || run.as_str().ends_with("-p2");
+        if !planted {
+            return self.inner.test(pod, run, selection);
+        }
+        self.plant_pods
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pod.clone());
+        if let Some(detail) = &self.fails {
+            return Err(ReplicaError::Failed {
+                detail: detail.clone(),
+            });
+        }
+        let mut report = self.inner.test(pod, run, selection)?;
+        if self.repeats > 0
+            && let Some(first) = report.runs.first().cloned()
+        {
+            for suite_run in &mut report.runs {
+                suite_run.cases.extend(std::iter::repeat_n(
+                    case("src/a.test.ts", "boneli plant pass", CaseOutcome::Skipped),
+                    self.repeats,
+                ));
+            }
+            let mut extra = first;
+            extra.suite = "x".repeat(100_000);
+            report.runs.push(extra);
+        }
+        Ok(report)
+    }
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.inner.suites(config)
+    }
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.inner.plant(pod, files)
+    }
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.export(pod)
+    }
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        self.inner.adopt(config, adoption)
+    }
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        self.inner.close(pod)?;
+        let planted = self
+            .plant_pods
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(pod);
+        match &self.close {
+            Some(detail) if planted => Err(ReplicaError::Failed {
+                detail: detail.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        self.inner.release(prepared)
+    }
+}
+
+/// One attempt of [`sound`] on `replica`, its report checked as
+/// [`Harness::run`] checks one.
+fn judged_on(h: &Harness, replica: &dyn Replica) -> BuildReport {
+    let report = h
+        .builder_on(replica)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    assert_eq!(h.replica.open_pods(), 0, "every pod closed");
+    assert_eq!(h.replica.prepared_layers(), 0, "every layer released");
+    let log = h.builds.load(report.build.id()).expect("a stored log");
+    let (replayed, _) = boneli_app::replay_build(report.build.id(), &log).expect("replays");
+    assert_eq!(replayed, report.build);
+    report
+}
+
+/// Every planted run of the build's plant step is within the bounds of
+/// D10.
+fn plant_runs_within_bounds(h: &Harness, report: &BuildReport) -> Vec<PlantRun> {
+    let runs: Vec<PlantRun> = observations(h, report).into_iter().map(|o| o.run).collect();
+    for run in &runs {
+        match run {
+            PlantRun::Ran { suites, cases, .. } => {
+                assert!(
+                    cases.len() <= boneli_app::MAX_PLANTED_PAIRS,
+                    "{}",
+                    cases.len()
+                );
+                assert!(suites.len() <= boneli_app::MAX_PLANT_SUITES, "{suites:?}");
+                assert!(
+                    suites
+                        .iter()
+                        .all(|n| n.len() <= boneli_app::MAX_CUT_NAME_BYTES)
+                );
+            }
+            PlantRun::Refused { detail } => {
+                assert!(
+                    detail.len() <= boneli_app::MAX_PLANT_DETAIL_BYTES,
+                    "{}",
+                    detail.len()
+                );
+            }
+            PlantRun::NoReport => {}
+        }
+    }
+    runs
+}
+
+/// Review run 1 of #274, finding 2: plant reports that repeat a planted
+/// name 152 times and name a 100,000-byte suite keep 6 pairs and 2 cut
+/// suite names per run, and the judge refuses them under J6 as it refuses
+/// the whole reports.
+#[test]
+fn planted_runs_are_cut_and_still_refused() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let mut bloated = Bloated::new(&h.replica);
+    bloated.repeats = 152;
+    let report = judged_on(&h, &bloated);
+    let (rule, _) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Routing);
+    let runs = plant_runs_within_bounds(&h, &report);
+    assert!(
+        runs.iter()
+            .any(|r| matches!(r, PlantRun::Ran { cases, .. } if cases.len() == 6))
+    );
+}
+
+/// Review run 1 of #274, finding 3: a plant run that fails with a 1 MiB
+/// detail, and a plant pod whose close fails with one, which voids every
+/// run of the pod, keep at most `MAX_PLANT_DETAIL_BYTES` per run.
+#[test]
+fn refused_plant_details_are_cut() {
+    for close in [false, true] {
+        let h = harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", unit_plan())],
+        );
+        let mut bloated = Bloated::new(&h.replica);
+        let long = "\u{1}".repeat(1_048_576);
+        if close {
+            bloated.close = Some(long);
+        } else {
+            bloated.fails = Some(long);
+        }
+        let report = judged_on(&h, &bloated);
+        assert!(matches!(outcome(&report), BuildOutcome::Exhausted { .. }));
+        let runs = plant_runs_within_bounds(&h, &report);
+        assert!(
+            runs.iter().any(|r| matches!(r, PlantRun::Refused { detail }
+                if detail.len() > 9_000 && detail.ends_with("bytes in all]"))),
+            "close: {close}"
+        );
+    }
+}
+
+/// Review run 1 of #274, finding 2: a prepare that met 100 refused hosts
+/// of 300 bytes keeps the first 64, each cut to `MAX_HOST_BYTES`, and
+/// counts the rest.
+#[test]
+fn refused_hosts_are_cut_and_counted() {
+    let mut script = sound();
+    script.egress = vec![s("registry.npmjs.org:443")];
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    h.egress = Box::new(ConnectingEgress {
+        inner: MemoryEgress::new(),
+        connect: (0..100)
+            .map(|k| format!("{}{k}.example:443", "h".repeat(300)))
+            .collect(),
+    });
+    let report = h.run(request(Source::Agent, 1));
+    let summary = h
+        .events(&report)
+        .into_iter()
+        .find_map(|e| match e {
+            BuildEvent::TrialFinished { egress, .. } => egress,
+            _ => None,
+        })
+        .expect("an egress summary");
+    assert_eq!(summary.refused.len(), boneli_app::MAX_REFUSED_HOSTS);
+    assert_eq!(summary.refused_left_out, 36);
+    assert!(
+        summary
+            .refused
+            .iter()
+            .all(|host| host.len() <= boneli_app::MAX_HOST_BYTES)
+    );
+}
+
+/// More hosts than the format's 32, or a host over `MAX_HOST_BYTES`,
+/// refuse the attempt at `Check` before a session opens.
+#[test]
+fn allowed_hosts_over_the_bounds_are_refused_at_check() {
+    let many: Vec<String> = (0..33).map(|k| format!("h{k}.example:443")).collect();
+    let long = vec![format!("{}.example:443", "h".repeat(260))];
+    for (egress, says) in [(many, "more than 32 hosts"), (long, "over 259 bytes")] {
+        // An operator's configuration: the agent policy's own list would
+        // refuse these hosts at `check` before the bound is reached.
+        let mut script = sound();
+        script.egress = egress;
+        let h = harness(vec![(b"hand".to_vec(), script)], Vec::new());
+        let operator = ReplicaConfig {
+            bytes: b"hand".to_vec(),
+            origin: ImageOrigin::Operator,
+        };
+        let report = h.run(request(Source::Operator(operator), 1));
+        let (step, detail) = step_refusal(&report);
+        assert_eq!(step, TrialStep::Check, "{detail}");
+        assert!(detail.contains(says), "{detail}");
+        assert_eq!(h.replica.pods_created(), 0, "nothing was prepared");
+    }
+}
+
+/// An `Egress` whose record lists a host the session did not allow.
+struct ExtraConnection(MemoryEgress);
+
+impl Egress for ExtraConnection {
+    fn open(&self, hosts: &[String]) -> Result<EgressSession, EgressError> {
+        self.0.open(hosts)
+    }
+    fn close(&self, session: &EgressSession) -> Result<EgressRecord, EgressError> {
+        let mut record = self.0.close(session)?;
+        record.connections.push((s("other.example:443"), 1));
+        Ok(record)
+    }
+}
+
+/// A record whose connections are not the session's hosts breaks the
+/// `Egress` contract and fails the job, so the log never holds more
+/// connections than hosts a configuration may allow.
+#[test]
+fn connections_must_be_the_sessions_hosts() {
+    let mut script = sound();
+    script.egress = vec![s("registry.npmjs.org:443")];
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    h.egress = Box::new(ExtraConnection(MemoryEgress::new()));
+    let report = h.run(request(Source::Agent, 1));
+    let BuildOutcome::Failed { detail, .. } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
+    assert!(
+        detail.contains("other.example:443") && detail.contains("the session did not allow"),
+        "{detail}"
+    );
+}
+
+/// More exempted pulls than the format's 8 containers, or a field over
+/// `MAX_EXEMPTION_FIELD_BYTES`, refuse the attempt at `Prepare`; the log
+/// keeps the first 8, cut.
+#[test]
+fn exemptions_over_the_bounds_are_refused_at_prepare() {
+    let exemption = |scope: String| PulledExemption {
+        container: ContainerName::parse("app").expect("a name"),
+        image: node().image,
+        digest: node().digest,
+        exemption: ImageExemption {
+            registry: s("docker.io"),
+            scope,
+        },
+    };
+    let many = vec![exemption(s("library/")); 9];
+    let long = vec![exemption("l".repeat(300))];
+    for (extra, says) in [(many, "9 exempted pulls"), (long, "over 259 bytes")] {
+        let h = harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", unit_plan())],
+        );
+        let mut bloated = Bloated::new(&h.replica);
+        bloated.exemptions = extra;
+        let report = judged_on(&h, &bloated);
+        let (step, detail) = step_refusal(&report);
+        assert_eq!(step, TrialStep::Prepare, "{detail}");
+        assert!(detail.contains(says), "{detail}");
+        let kept = h
+            .events(&report)
+            .into_iter()
+            .find_map(|e| match e {
+                BuildEvent::TrialFinished { exemptions, .. } => Some(exemptions),
+                _ => None,
+            })
+            .expect("a trial");
+        assert!(kept.len() <= boneli_app::MAX_EXEMPTIONS);
+        assert!(kept.iter().all(|e| {
+            [&e.container, &e.image, &e.digest, &e.registry, &e.scope]
+                .iter()
+                .all(|f| f.len() <= boneli_app::MAX_EXEMPTION_FIELD_BYTES)
+        }));
+    }
+}
+
+/// An `Evidence` that issues references of 2,000 bytes.
+struct LongRefs(MemoryEvidence);
+
+const LONG_REF: usize = 2_000;
+
+impl boneli_app::Evidence for LongRefs {
+    fn put(&self, content: &[u8]) -> Result<boneli_domain::EvidenceRef, boneli_app::EvidenceError> {
+        let inner = self.0.put(content)?;
+        let long = format!("{}{}", inner.as_str(), "x".repeat(LONG_REF));
+        Ok(boneli_domain::EvidenceRef::parse(&long).expect("not blank"))
+    }
+    fn get(
+        &self,
+        reference: &boneli_domain::EvidenceRef,
+    ) -> Result<Vec<u8>, boneli_app::EvidenceError> {
+        let text = reference.as_str();
+        let inner = &text[..text.len() - LONG_REF];
+        self.0
+            .get(&boneli_domain::EvidenceRef::parse(inner).expect("not blank"))
+    }
+}
+
+/// A reference over `MAX_EVIDENCE_REF_BYTES` fails the job that stored it,
+/// and the operator's configuration before the build begins.
+#[test]
+fn evidence_refs_over_the_bound_fail() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let evidence = LongRefs(MemoryEvidence::new());
+    let builder = |source| {
+        BuildEnvironment {
+            agent: &h.agent,
+            replica: &h.replica,
+            git: h.git.as_ref(),
+            egress: h.egress.as_ref(),
+            tally: &h.tally,
+            builds: &h.builds,
+            evidence: &evidence,
+            clock: &h.clock,
+            ids: &h.ids,
+        }
+        .run(request(source, 1))
+    };
+    let report = builder(Source::Agent).expect("a finished build");
+    let BuildOutcome::Failed { detail, .. } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
+    assert!(detail.contains("over the 1024"), "{detail}");
+    let operator = ReplicaConfig {
+        bytes: b"cfg".to_vec(),
+        origin: ImageOrigin::Operator,
+    };
+    let got = builder(Source::Operator(operator));
+    assert!(
+        matches!(&got, Err(BuildEnvironmentError::Evidence(e)) if e.to_string().contains("over the 1024")),
+        "{got:?}"
+    );
+}
+
+/// An operator's configuration whose baseline names 17 suites is refused
+/// at `Baseline`: a green run's passed counts keep at most 16.
+#[test]
+fn a_baseline_over_the_suite_bound_is_refused() {
+    let mut script = sound();
+    for k in 1..17 {
+        let mut more = unit_suite(vec![case(
+            &format!("src/s{k}.test.ts"),
+            "x",
+            CaseOutcome::Passed,
+        )]);
+        more.suite = format!("s{k}");
+        script.suites.push(more);
+        script.min_passed.push(1);
+        script.suffixes.push(vec![format!(".s{k}.ts")]);
+    }
+    let h = harness(vec![(b"hand".to_vec(), script)], Vec::new());
+    let operator = ReplicaConfig {
+        bytes: b"hand".to_vec(),
+        origin: ImageOrigin::Operator,
+    };
+    let report = h.run(request(Source::Operator(operator), 1));
+    let (step, detail) = step_refusal(&report);
+    assert_eq!(step, TrialStep::Baseline, "{detail}");
+    assert!(detail.contains("17 suites"), "{detail}");
+}
+
+/// A `BuildStore` that cannot hold a `TrialFinished` event.
+struct TrialUnwritable<'a>(&'a MemoryBuildStore);
+
+impl BuildStore for TrialUnwritable<'_> {
+    fn create(&self, id: &BuildId, start: &BuildStart) -> Result<(), StoreError> {
+        self.0.create(id, start)
+    }
+    fn append(&self, id: &BuildId, event: &BuildEvent) -> Result<(), StoreError> {
+        if matches!(event, BuildEvent::TrialFinished { .. }) {
+            return Err(StoreError::Unwritable {
+                detail: s("the line would be 9000000 bytes"),
+            });
+        }
+        self.0.append(id, event)
+    }
+    fn load(&self, id: &BuildId) -> Result<BuildLog, StoreError> {
+        self.0.load(id)
+    }
+}
+
+/// Review run 1 of #274, finding 4: an event the store cannot hold is its
+/// own error, naming the event, not a store failure.
+#[test]
+fn an_unwritable_event_is_its_own_error() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let builds = TrialUnwritable(&h.builds);
+    let got = h
+        .builder_full(&h.replica, &h.ids, &builds)
+        .run(request(Source::Agent, 1));
+    let Err(BuildEnvironmentError::Unwritable { event, detail }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(event, boneli_domain::BuildEventKind::TrialFinished);
+    assert!(detail.contains("9000000"), "{detail}");
+}

@@ -12,6 +12,7 @@ use boneli_store_fs::{FsStore, MAX_LINE_BYTES, MAX_VALUES};
 
 use crate::support::{
     Fresh, TempDir, append_raw, log_path, names_in, sha256_hex, start, unavailable_detail,
+    unwritable_detail,
 };
 
 /// Where ADR-072 D10 puts a build's log, derived here independently of the
@@ -348,7 +349,7 @@ fn build_value_limit_boundary() {
     BuildStore::append(&fresh, &build, &fits).expect("exactly the limit fits");
     let before = std::fs::read(&path).expect("read");
     let over = repeated_cases(4, 21_839);
-    let refused = unavailable_detail(BuildStore::append(&fresh, &build, &over));
+    let refused = unwritable_detail(BuildStore::append(&fresh, &build, &over));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(
@@ -419,4 +420,163 @@ fn builds_dir_rules() {
         other => panic!("a symlinked builds/ gave {other:?}"),
     }
     assert!(names_in(&elsewhere).is_empty());
+}
+
+/// A text of `n` bytes that JSON escapes to `6 * n`.
+fn escaped(n: usize) -> String {
+    "\u{1}".repeat(n)
+}
+
+/// An evidence reference at `MAX_EVIDENCE_REF_BYTES`, escaped all through
+/// but its first byte, which keeps it from being blank.
+fn longest_ref() -> boneli_domain::EvidenceRef {
+    let text = format!("a{}", escaped(boneli_app::MAX_EVIDENCE_REF_BYTES - 1));
+    boneli_domain::EvidenceRef::parse(&text).expect("not blank")
+}
+
+fn most_usage() -> Usage {
+    Usage {
+        cost_micro_usd: u64::MAX,
+        duration_ms: u64::MAX,
+    }
+}
+
+/// Review run 1 of #274, finding 2: the largest event of each kind that
+/// the builder's bounds allow (ADR-072, D10), every list at its bound,
+/// every text at its bound and every byte escaped to 6, is appended and
+/// read back. A list or a text the builder leaves unbounded has no bound
+/// to put here; one whose bound grows past the log's limits fails here,
+/// not in a build.
+#[test]
+fn largest_bounded_events_fit() {
+    use boneli_app::{
+        MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_DETAIL_BYTES,
+        MAX_EGRESS_HOSTS, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
+        MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_REFUSED_HOSTS,
+    };
+    use boneli_domain::build_judge::PLANT_RUNS;
+    use boneli_domain::{
+        BuildSource, CommitSha, EgressSummary, ExemptionRecord, Proposal, SuitePlan, TrialResult,
+        TrialStep,
+    };
+    let refused = |detail: usize| TrialResult::Refused {
+        step: TrialStep::Planted,
+        detail: escaped(detail),
+    };
+    let field = || escaped(MAX_EXEMPTION_FIELD_BYTES);
+    let exemptions = vec![
+        ExemptionRecord {
+            container: field(),
+            image: field(),
+            digest: field(),
+            registry: field(),
+            scope: field(),
+        };
+        MAX_EXEMPTIONS
+    ];
+    let egress = EgressSummary {
+        log: longest_ref(),
+        connections: vec![(escaped(MAX_HOST_BYTES), u64::MAX); MAX_EGRESS_HOSTS],
+        refused: vec![escaped(MAX_HOST_BYTES); MAX_REFUSED_HOSTS],
+        refused_left_out: u64::MAX,
+    };
+    let observations = |run: PlantRun| {
+        vec![
+            PlantObservation {
+                suite: escaped(MAX_BUILD_NAME_BYTES),
+                pod: PlantPod::Unhandled,
+                selection: PlantSelection::Single(PlantCase::Snapshot),
+                run,
+            };
+            MAX_BUILD_SUITES * PLANT_RUNS
+        ]
+    };
+    let events = vec![
+        BuildEvent::Requested {
+            commit: CommitSha::parse(&"f".repeat(64)).expect("a sha"),
+            source: BuildSource::Operator {
+                config: longest_ref(),
+            },
+        },
+        BuildEvent::ProposalWritten {
+            proposal: Proposal::Config {
+                config: longest_ref(),
+                suites: vec![
+                    SuitePlan {
+                        suite: escaped(MAX_CUT_NAME_BYTES),
+                        runner: escaped(MAX_CUT_NAME_BYTES),
+                    };
+                    MAX_BUILD_SUITES + 1
+                ],
+            },
+            usage: most_usage(),
+        },
+        BuildEvent::ProposalWritten {
+            proposal: Proposal::Question {
+                text: escaped(MAX_DETAIL_BYTES),
+            },
+            usage: most_usage(),
+        },
+        BuildEvent::TrialFinished {
+            exemptions: exemptions.clone(),
+            egress: Some(egress.clone()),
+            result: refused(MAX_DETAIL_BYTES),
+            usage: most_usage(),
+        },
+        BuildEvent::TrialFinished {
+            exemptions,
+            egress: Some(egress),
+            result: TrialResult::Green {
+                passed: vec![(escaped(MAX_BUILD_NAME_BYTES), u64::MAX); MAX_BUILD_SUITES],
+            },
+            usage: most_usage(),
+        },
+        BuildEvent::ConfirmationFinished {
+            run: u32::MAX,
+            result: refused(MAX_DETAIL_BYTES),
+            usage: most_usage(),
+        },
+        BuildEvent::PlantsFinished {
+            observations: observations(PlantRun::Refused {
+                detail: escaped(MAX_PLANT_DETAIL_BYTES),
+            }),
+            usage: most_usage(),
+        },
+        BuildEvent::PlantsFinished {
+            observations: observations(PlantRun::Ran {
+                green: false,
+                suites: vec![escaped(MAX_CUT_NAME_BYTES); MAX_PLANT_SUITES],
+                cases: vec![(PlantCase::Unhandled, PlantedOutcome::Skipped); MAX_PLANTED_PAIRS],
+            }),
+            usage: most_usage(),
+        },
+        BuildEvent::Adopted {
+            config: longest_ref(),
+            usage: most_usage(),
+        },
+        BuildEvent::JobFailed {
+            detail: escaped(MAX_DETAIL_BYTES),
+            usage: most_usage(),
+        },
+    ];
+    let kinds: std::collections::BTreeSet<_> = events.iter().map(BuildEvent::kind).collect();
+    assert_eq!(
+        kinds.len(),
+        boneli_domain::BuildEventKind::ALL.len(),
+        "every kind"
+    );
+    let (fresh, build, path) = one_build("largest");
+    for event in &events {
+        BuildStore::append(&fresh, &build, event).expect("within the log's limits");
+    }
+    let longest = std::fs::read(&path)
+        .expect("read")
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    eprintln!("the longest bounded event's line: {longest} bytes of {MAX_LINE_BYTES}");
+    let mut all = vec![job_failed(1)];
+    all.extend(events);
+    assert_eq!(BuildStore::load(&fresh, &build), Ok(log_of(all)));
 }

@@ -2219,13 +2219,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   next `append`, everything else that does not decode failing closed.
   The header is `boneli-build-log` version 1 with the build's limits,
   so a run log never reads as a build's; every `BuildEvent` and every
-  value of its payload has an encoding, pinned by a golden log. The
-  run log's limits hold (8 MiB, depth 6, 65,536 values), derived in D10
-  for the build's events; an event over them is `Unavailable` and ends
-  the build with a store error. `open` creates and sweeps `builds/`. A
-  run and a build with one id keep two logs. The `BuildStore` contract
-  round trip now carries `TrialStep::Planted`, and
-  `boneli-replay-check` replays the build corpus's logs from disk.
+  value of its payload has an encoding, pinned by a golden log and an
+  exact table of every leaf name. The run log's limits hold (8 MiB,
+  depth 6, 65,536 values), and `BuildEnvironment` keeps every event
+  within them (`boneli_app::build_bounds`, derived in D10): a question
+  is cut to 1 MiB; more than 16 plans, a plan, suite or runner name over
+  63 bytes, more than 32 egress hosts or one over 259 bytes refuse the
+  attempt at `Check`, more than 8 exempted pulls or a field over 259
+  bytes at `Prepare`, a green run of more than 16 suites at `Baseline`;
+  the egress summary keeps the first 64 refused hosts and counts the
+  rest (`EgressSummary::refused_left_out`, also in the agent's
+  feedback), an egress record whose connections are not the session's
+  hosts fails the job, as does an evidence reference over 1 KiB; a
+  planted run keeps 6 pairs, 2 suite names and 9 KiB of detail, which
+  leaves the judge's verdict as it was. An event that still does not fit
+  is the new `StoreError::Unwritable` (the run log's too) and ends the
+  build with `BuildEnvironmentError::Unwritable`, not a store failure;
+  a store test appends the largest event of every kind the bounds allow.
+  `open` creates and sweeps `builds/`. A run and a build with one id
+  keep two logs. The `BuildStore` contract round trip now carries
+  `TrialStep::Planted`, and `boneli-replay-check` replays the build
+  corpus's logs from disk.
 
 ### Changed
 

@@ -30,6 +30,7 @@
 extern crate alloc;
 
 pub mod agent;
+pub mod build_bounds;
 pub mod build_environment;
 pub mod build_store;
 pub mod clock;
@@ -56,6 +57,11 @@ pub use agent::{
     Agent, FixRequest, PreviousTriage, ReproductionRequest, RootCauseReport, RootCauseRequest,
     TriageReport, TriageRequest, Written,
 };
+pub use build_bounds::{
+    MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_EGRESS_HOSTS,
+    MAX_EVIDENCE_REF_BYTES, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
+    MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_REFUSED_HOSTS,
+};
 pub use build_environment::{
     BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants, Source,
 };
@@ -77,7 +83,7 @@ pub use forge::{Attached, Forge, ForgeRef, PullRequest};
 pub use git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, TreeFiles};
 pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
-pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
+pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail, cap_text};
 pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{

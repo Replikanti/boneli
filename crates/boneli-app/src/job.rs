@@ -33,21 +33,29 @@ pub const NO_OUTPUT_NO_STATUS: &str = "the job failed with no error output and n
 /// fail its append and go unrecorded.
 pub const MAX_DETAIL_BYTES: usize = 1_048_576;
 
-/// `detail` cut to at most [`MAX_DETAIL_BYTES`]: a longer one keeps its
-/// longest prefix that ends on a UTF-8 character boundary and fits with a
-/// marker that gives the original length,
-/// ` [truncated, <n> bytes in all]`. A detail within the cap is returned
-/// as it is. The marker is not blank, so a cut detail never is either.
+/// `detail` cut to at most [`MAX_DETAIL_BYTES`], as [`cap_text`] cuts
+/// it.
 pub fn cap_detail(detail: String) -> String {
-    if detail.len() <= MAX_DETAIL_BYTES {
-        return detail;
+    cap_text(detail, MAX_DETAIL_BYTES)
+}
+
+/// `text` cut to at most `max` bytes: a longer one keeps its longest
+/// prefix that ends on a UTF-8 character boundary and fits with a marker
+/// that gives the original length, ` [truncated, <n> bytes in all]`. A
+/// text within `max` is returned as it is. The marker is not blank, so a
+/// cut text never is either. The marker itself is at most 43 bytes (20
+/// digits); `max` must leave room for it, which every bound of the crate
+/// (at least 259 bytes) does.
+pub fn cap_text(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
     }
-    let marker = format!(" [truncated, {} bytes in all]", detail.len());
-    let mut keep = MAX_DETAIL_BYTES.saturating_sub(marker.len());
-    while !detail.is_char_boundary(keep) {
+    let marker = format!(" [truncated, {} bytes in all]", text.len());
+    let mut keep = max.saturating_sub(marker.len());
+    while !text.is_char_boundary(keep) {
         keep -= 1;
     }
-    let mut capped = detail;
+    let mut capped = text;
     capped.truncate(keep);
     capped.push_str(&marker);
     capped
