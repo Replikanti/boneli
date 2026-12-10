@@ -36,11 +36,11 @@
    "title": "Customer standards: Standards port, checkable gate and cited review",
    "epic": null,
    "order": 32,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-10T22:34:23+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "pr-review",
-   "owner": "6a72f972",
+   "state": "done",
+   "owner": null,
    "pr": 277,
    "note": "PR #277 open",
-   "updated_at": "2026-12-10T17:43:11+00:00",
+   "updated_at": "2026-12-10T22:34:20+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -164,10 +164,10 @@
     "debugger"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2625,7 +2625,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T00:54:58+00:00",
+   "updated_at": "2026-12-10T22:34:23+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2738,7 +2738,7 @@
    "title": "Cal.diy baseline: handleMarkNoShow flake on x86_64",
    "epic": null,
    "order": 107,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2747,7 +2747,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-08T16:06:47+00:00",
+   "updated_at": "2026-12-10T22:34:23+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2861,7 +2861,7 @@
    "title": "Reproduction gate: tell a product crash from a symbol the fix adds",
    "epic": null,
    "order": 112,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2870,7 +2870,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-09T12:28:14+00:00",
+   "updated_at": "2026-12-10T22:34:23+00:00",
    "priority": "P?",
    "size": "?",
    "deps": [
@@ -2909,7 +2909,7 @@
    "title": "Fix gate: repeated runs against causes shared by a pod and intermittent regressions",
    "epic": null,
    "order": 114,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2918,7 +2918,7 @@
    "parked": null,
    "pr": null,
    "note": "released",
-   "updated_at": "2026-12-10T22:21:22+00:00",
+   "updated_at": "2026-12-10T22:34:23+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2932,54 +2932,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T11:46:27+00:00",
-   "issue": 14,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "dcfe580b",
-   "note": null
-  },
-  {
-   "at": "2026-12-09T12:18:01+00:00",
-   "issue": 232,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #265 open"
-  },
-  {
-   "at": "2026-12-09T12:28:14+00:00",
-   "issue": 266,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-09T12:28:14+00:00",
-   "issue": 266,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-09T13:44:46+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "dcfe580b",
-   "note": "PRs 1-2/7 merged (#263, #264); PR 3 in progress"
-  },
-  {
-   "at": "2026-12-09T14:32:28+00:00",
-   "issue": 232,
-   "from": "pr-review",
-   "to": "done",
-   "by": "01df9cee",
-   "note": null
-  },
   {
    "at": "2026-12-09T14:46:16+00:00",
    "issue": 14,
@@ -3331,6 +3283,54 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:20+00:00",
+   "issue": 17,
+   "from": "pr-review",
+   "to": "done",
+   "by": "6a72f972",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:23+00:00",
+   "issue": 21,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:23+00:00",
+   "issue": 233,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:23+00:00",
+   "issue": 248,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:23+00:00",
+   "issue": 266,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T22:34:23+00:00",
+   "issue": 279,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3338,7 +3338,6 @@
   14,
   15,
   16,
-  17,
   20,
   21,
   23,
@@ -3356,7 +3355,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:21:22+00:00",
+ "updated_at": "2026-12-10T22:34:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
