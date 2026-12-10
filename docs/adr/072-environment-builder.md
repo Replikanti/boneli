@@ -1,6 +1,6 @@
 # ADR-072: The environment builder: replica configurations an agent writes
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-09
 
 #14. For a repository the operator has not configured, an agent proposes a
@@ -1891,8 +1891,8 @@ file, 902 for Cal.diy). The cases themselves add about 0.9 s per test
 file to its first execution (measured above), so a suite of n files on
 w workers takes about 0.9 · n / w s more: about 100 s per run for
 Cal.diy's 451 files on its 4 workers. These are derived from the
-measurements named, not measured on the replicas; part 9's live run
-measures them on the fixture (D14).
+measurements named, not measured on the replicas; on the fixture
+part 9's live run measured 1.1 s more per run for its 2 files (D14).
 
 ### D14. The live acceptance (part 9)
 
@@ -1999,24 +1999,37 @@ first rows, Cal.diy and Documenso, which run vitest; until then they
 rest on vitest's documented behaviour, refused and never green when
 they misreport.
 
-**Measured** (the dev host, Linux 7.3, x86_64; one run):
+**Measured**: one run of `env_builder::fixture` on one host (the dev
+host, Linux 7.3, x86_64), pin 2.1.332, model `sonnet`, playbook v0
+(`sha256-ce71093c1b0870d5`, the operator's private playbook), after
+part 8. The whole test took 134.06 s, of which 49.6 s were setup (the
+`node:22` pull and the binary layer). One run proves the chain on the
+fixture, not a rate: how often the agent reaches `Ready` on real
+repositories is #15's to measure, whose first rows are Cal.diy and
+Documenso by the agent.
 
 | What | Value |
 |------|-------|
-| Agent build outcome, attempts | TBD-live |
-| Agent build cost, duration | TBD-live |
-| Each environment job: turns, charge | TBD-live |
-| Refused attempts by step or rule | TBD-live |
-| Operator build outcome, wall time | TBD-live |
-| Judge cost of the adopted attempt (2 confirmations + plant pods) | TBD-live |
-| Pods opened per phase | TBD-live |
-| Export sizes and time | TBD-live |
-| Counted cases' cost per test file (D13's 0.9 s estimate) | TBD-live |
-| Per-suite pass counts, adopted minimums vs the hand minimums (5) | TBD-live |
-| Files with a passed case, hand vs agent check run | TBD-live |
-| Registry connections per build (D15: 0 after each image's first pull) | TBD-live |
-| API connections, refused hosts | TBD-live |
-| Build logs' size | TBD-live |
+| Agent build outcome, attempts | `Ready` on attempt 1 of 16, origin `Agent`, J1 to J7 holding |
+| Agent build cost, duration | 83,814 µUSD (0.26 % of the 32 USD budget); 31,369 ms by the build's clock, 31.4 s wall |
+| Each environment job: turns, charge | one job: 5 turns, 83,814 µUSD charged (cost known), 15.9 s, exit 0, 0 permission denials, 2 refused calls recorded by the sandbox |
+| Refused attempts by step or rule | none |
+| Operator build outcome, wall time | `Ready` on its one attempt, 38.6 s wall (prepare with `npm ci` 32.6 s) |
+| Judge cost of the adopted attempt (2 confirmations + plant pods) | 11.4 s: confirmations 6.2 s, plant pods P1 and P2 5.2 s (9 observations) |
+| Pods opened per phase | agent build 6 (1 prepare, 4 `Agent`: the trial, two confirmations, P1; 1 `Verify`: P2); operator build 4 (1 prepare, 3 `Verify`) |
+| Export sizes and time | agent build 9 exports, 7,201 to 15,470 bytes, 112,162 in all, 6 ms; operator build 6 of 5,601 bytes, 4 ms |
+| Counted cases' cost per test file (D13's 0.9 s estimate) | baseline 1,377 ms per counted run (3 runs, both test files with their blocks) against 271 ms per plain run of the operator build: 1.1 s more per run for 2 files run in parallel, against D13's 0.9 · n / w = 0.9 s for n = 2 on w ≥ 2 workers |
+| Per-suite pass counts, adopted minimums vs the hand minimums (5) | the agent named its one suite `unit`; lowest and highest passed 5 and 5, so the lowest sum 5 meets the hand minimums' 5; the adopted minimum is max(1, floor(99 × 5 / 100)) = 4 (D6, derived, not printed) |
+| Files with a passed case, hand vs agent check run | both green with `test/db.test.js` 2 and `test/unit.test.js` 3 passed, each file run alone |
+| Registry connections per build (D15: 0 after each image's first pull) | operator build 34, the cold first pull of `postgres:17` (18 to `registry-1.docker.io`, 15 to its download host, 1 to `auth.docker.io`); agent build 0 |
+| API connections, refused hosts | 3 connections to `api.anthropic.com:443`, 0 refused |
+| Build logs' size | 4,608 bytes for both builds |
+
+Against "Accept when" every criterion holds: the agent build is `Ready`
+within 16 attempts, both test files with a passed case under the hand
+configuration have one under the agent's, and the lowest sum is 5 ≥ 5.
+The adopted configuration is 2,631 bytes in canonical form against the
+hand file's 3,402.
 
 ### D15. The file's own failure in a single test, and the catalogue pinned in the store (part 8)
 

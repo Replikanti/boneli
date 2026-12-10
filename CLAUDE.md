@@ -689,7 +689,8 @@ configuration (`Operator`), once without it, where `ClaudeCodeBuilder`
 proposes on the real API (`Agent`); then one baseline of each `Ready`
 configuration in a `Verify` pod for the per-file check. Budget: model
 `sonnet`, `--max-turns 40`, 2 USD and 30 min per job, 16 attempts, at
-most 32 USD per run. It is `#[ignore = "network: ..."]`, in no workflow,
+most 32 USD per run; the one measured run (ADR-072 D14, x86_64 dev host,
+playbook v0) was `Ready` on attempt 1 for 83,814 µUSD in 134 s. It is `#[ignore = "network: ..."]`, in no workflow,
 never in CI, and runs by hand on a prepared host as the host tests above.
 It fails, naming every missing one, when a variable of the Claude Code
 live test or `BONELI_LIVE_ENV_PLAYBOOK_DIR` is unset. The token comes

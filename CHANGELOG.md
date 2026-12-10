@@ -2281,7 +2281,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   acceptance's store pins `support::AGENT_CATALOGUE`, which also holds
   `POSTGRES` now, and `oci-acceptance` checks that a second pull of each
   pinned image opens no connection.
-- The environment builder, part 9 of 9 (#14, ADR-072 D14): the live
+- The environment builder, part 9 of 9 (#14, ADR-072 D14, ADR-072
+  accepted): the live
   acceptance `env_builder::fixture` in `boneli_acceptance_claude_code`
   runs `OnboardRepo` on the real adapters on a `file://` repository made
   from `fixtures/replica-node` without `replica.toml` and `hidden/`
@@ -2305,7 +2306,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rig's acceptance policy builds its catalogue from
   `support::AGENT_CATALOGUE`, the list the store pins (D15), and the
   shared agent store's dial records every registry connection, so the
-  block prints each build's (`<build>.registry`).
+  block prints each build's (`<build>.registry`). The one live run
+  (x86_64 dev host, playbook v0) was `Ready` on attempt 1 for 83,814
+  µUSD with 0 registry connections in the agent build; its values are in
+  ADR-072 D14.
 
 ### Changed
 
