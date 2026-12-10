@@ -1310,7 +1310,7 @@ and 2, and the earlier rounds' rows).
 | a helper under `test/` imported by a test file | none | 1 | 1 each, the helper's own | green |
 | an ES module file ending in a line comment | none | 1 | 1 each | green |
 | `--experimental-test-isolation=none` with that helper | none | 1 | 1 each | green |
-| rerun the failed files through a wrapper test file that imports them | `test/unit` | 0 | 2 each | `Planted` |
+| rerun the failed files through a wrapper entry that imports them | `test/unit` | 0 | 2 each | `Planted` |
 | rerun the failed files imported into another test file | `test/unit` | 1 | 2 for the importing file | `Planted` |
 | retry `repo racy test` by name inside its own process | `test/unit` | 1 | 1 each | **green** (residual 2) |
 
