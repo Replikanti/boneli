@@ -632,6 +632,21 @@ pub trait Replica {
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError>;
 
+    /// Appends bytes to existing files of the open pod's workspace, in
+    /// order (ADR-072, D13): the counted cases the runner adds at the end
+    /// of the repository's own test files. Every file is checked by
+    /// [`plant_problem`] before any is written, and each refusal there is
+    /// `Failed`. A path where no regular file is (nothing, a directory or a
+    /// symlink) is `Failed` too, and nothing after it is written; the files
+    /// before it stay appended. A parent directory that is a symlink is
+    /// followed or fails, as the pod's own file system does. An unknown pod
+    /// is `UnknownPod`.
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError>;
+
     /// The open pod's workspace as `Sandbox::export` gives it, without the
     /// dependency layers (ADR-072, D4): what setup, the data steps and the
     /// runs wrote is in it. An unknown pod, a closed one included, is

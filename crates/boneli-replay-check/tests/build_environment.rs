@@ -99,6 +99,7 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         BuildCall::Test,
         BuildCall::Suites,
         BuildCall::Plant,
+        BuildCall::AppendTo,
         BuildCall::Export,
         BuildCall::Adopt,
         BuildCall::Close,

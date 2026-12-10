@@ -80,6 +80,8 @@ pub enum BuildCall {
     Suites,
     /// `Replica::plant`.
     Plant,
+    /// `Replica::append`.
+    AppendTo,
     /// `Replica::export`.
     Export,
     /// `Replica::adopt`.
@@ -248,6 +250,7 @@ impl BuildCall {
             | BuildCall::Test
             | BuildCall::Suites
             | BuildCall::Plant
+            | BuildCall::AppendTo
             | BuildCall::Export
             | BuildCall::Adopt
             | BuildCall::Sandbox
@@ -510,6 +513,13 @@ impl Replica for Recording<'_, MemoryReplica> {
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
         self.replica(BuildCall::Plant, || self.inner.plant(pod, files))
+    }
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.replica(BuildCall::AppendTo, || self.inner.append(pod, files))
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.replica(BuildCall::Export, || self.inner.export(pod))
@@ -789,8 +799,14 @@ pub fn memory_runner() -> RunnerPlants {
             "pass boneli plant pass\nfail boneli plant fail\nflaky boneli plant flaky\n\
              snapshot boneli plant snapshot\n",
         ),
-        counted: String::from("pass boneli plant pass\nflaky boneli plant flaky\n"),
+        counted: String::from(
+            "pass boneli plant pass\nerror boneli plant flaky\n\
+             assertion boneli plant flaky assertion\nuncaught boneli plant flaky uncaught\n\
+             timeout boneli plant flaky timeout\n\
+             slow boneli plant flaky slow\n",
+        ),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
+        tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
     }
 }
 
@@ -870,6 +886,7 @@ pub fn sound() -> ReplicaScript {
         single_pipeline: None,
         racy: None,
         uncovered: Vec::new(),
+        command_suffixes: Vec::new(),
     }
 }
 

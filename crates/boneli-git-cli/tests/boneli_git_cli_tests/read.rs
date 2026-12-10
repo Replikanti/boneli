@@ -45,6 +45,41 @@ fn read_entries() {
     }
 }
 
+/// `files` (ADR-072, D13) lists the regular and executable files only, in
+/// byte order: a symlink (also one named like a test file, or pointing at
+/// one) and a gitlink are no test file to append to, and a directory is
+/// listed through its files (QA of #273, M18).
+#[test]
+fn files_lists_regular_files_only() {
+    let tmp = TempDir::new("files");
+    let source = Source::new(&tmp, "src", false);
+    source.write("a.test.js", b"test", false);
+    source.write("run.test.sh", b"#!/bin/sh\n", true);
+    source.write("dir/inner.test.js", b"inner", false);
+    source.link("link.test.js", "a.test.js");
+    source.link("dir-link", "dir");
+    source.gitlink("mod.test.js", "1234567890123456789012345678901234567890");
+    source.gitlink("sub/mod", "1234567890123456789012345678901234567890");
+    let base = source.commit("base");
+    for (entry, mode) in [("link.test.js", "120000"), ("mod.test.js", "160000")] {
+        let listed = crate::support::fgit(&source.dir, &["ls-tree", "HEAD", entry]);
+        assert!(listed.starts_with(mode), "{listed}");
+    }
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let files: Vec<String> = git
+        .files(&c)
+        .expect("files")
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    assert_eq!(files, ["a.test.js", "dir/inner.test.js", "run.test.sh"]);
+    assert_eq!(
+        git.files(&CheckoutId::new("checkout-999".to_owned())),
+        Err(GitError::UnknownCheckout)
+    );
+}
+
 #[test]
 fn unknown_checkout() {
     let tmp = TempDir::new("unknown");

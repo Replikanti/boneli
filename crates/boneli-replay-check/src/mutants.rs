@@ -3955,6 +3955,8 @@ enum ReplicaBug {
     PlantIgnored,
     /// A refused `plant` reports success.
     PlantRefusalSwallowed,
+    /// `append` writes nothing and succeeds.
+    AppendIgnored,
     /// `export` of a closed pod is an empty workspace.
     ExportAfterClose,
     /// `adopt` keeps the input's minimums (ADR-072, D5).
@@ -4281,6 +4283,17 @@ impl Replica for ReplicaMutant {
         }
     }
 
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        match self.bug {
+            ReplicaBug::AppendIgnored => Ok(()),
+            _ => self.inner.append(pod, files),
+        }
+    }
+
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         match (self.bug, self.inner.export(pod)) {
             (ReplicaBug::ExportAfterClose, Err(ReplicaError::UnknownPod)) => Ok(Vec::new()),
@@ -4462,6 +4475,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         single_pipeline: None,
         racy: None,
         uncovered: Vec::new(),
+        command_suffixes: Vec::new(),
     }
 }
 
@@ -4792,6 +4806,10 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         planted_failure: (
             path("src/boneli-plant.test.ts"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
+        ),
+        appended_pass: (
+            String::from("boneli appended"),
+            b"pass boneli appended\n".to_vec(),
         ),
     }
 }
@@ -5339,6 +5357,7 @@ pub fn mutants() -> Vec<Mutant> {
             "plant-refuses-existing-path",
             ReplicaBug::PlantRefusalSwallowed,
         ),
+        replica("append-extends-the-file", ReplicaBug::AppendIgnored),
         replica("closed-pod-export-is-unknown", ReplicaBug::ExportAfterClose),
         replica("adopt-sets-minimums", ReplicaBug::AdoptKeepsMinimums),
         replica("adopt-keeps-the-rest", ReplicaBug::AdoptAsOperator),

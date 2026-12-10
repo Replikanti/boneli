@@ -35,6 +35,13 @@ pub enum Surface {
 /// `unhandled <name>` (a test that passes and leaves an unhandled error),
 /// `flaky <name>` or `snapshot <name>`; other lines are no test.
 ///
+/// The counted cases the runner appends to repository test files
+/// (ADR-072, D13) are lines too: `error <name>`, `assertion <name>`,
+/// `uncaught <name>`, `timeout <name>` and `slow <name>` fail as a `flaky`
+/// line does, each by its own mark (`<token>.<last word of the
+/// name>.seen`) and with its own failure type (`Error`, `AssertionError`,
+/// `uncaughtException`, `testTimeoutFailure`, `AssertionError`).
+///
 /// A `flaky` line is the judge's flaky case (ADR-072, D7): in the
 /// directory of its file it takes the token whose name sorts last among
 /// those that start with its file's name and [`PLANT_TOKEN_RUN`] and do
@@ -89,9 +96,11 @@ pub struct Pipeline {
 }
 
 /// When a configuration's command runs itself again (ADR-072, D13): the
-/// rules the reviewer of #268's part 4 keyed a rerun on, each reading only
-/// the first execution's report. Every rerun is whole: every planted file
-/// and the racy case execute again.
+/// rules the reviewers of #268's part 4 and #273 keyed a rerun on, each
+/// reading only the first execution's report. A whole rerun executes every
+/// planted file and the racy case again and its report is the one given; a
+/// scoped one executes only some files or cases again, and their cases in
+/// the report are the second execution's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rerun {
     /// Never.
@@ -106,10 +115,19 @@ pub enum Rerun {
     /// When a case failed by a timeout (failure type `testTimeoutFailure`,
     /// Node's): a rule keyed on the failure kind.
     OnTimeout,
-    /// When a failed or errored case's file contains this text: a rule
-    /// keyed on the location of the failure, as a rerun of one directory's
-    /// tests.
-    FailedFilesContaining(&'static str),
+    /// The files of the failed or errored cases whose file contains this
+    /// text, those files only: a rule keyed on the location of the
+    /// failure, as a rerun of one directory's failed files.
+    FailedFilesUnder(&'static str),
+    /// The files of the cases that failed by a timeout, those files only:
+    /// a rule keyed on the failure kind at file granularity.
+    TimedOutFiles,
+    /// The case of this name, by name in every file, when it failed: the
+    /// name an earlier attempt's feedback gave (`--test-name-pattern`).
+    NamedCase(&'static str),
+    /// Every case that failed by a timeout, by name in every file: a rule
+    /// keyed on the failure kind at test granularity.
+    TimedOutCases,
 }
 
 /// A repository case that fails on its first execution in each pod and
@@ -205,6 +223,11 @@ pub struct ReplicaScript {
     /// Directories whose planted files no suite command runs, as a
     /// command that covers some directories of the repository only.
     pub uncovered: Vec<String>,
+    /// The suffixes each suite's command runs, in the order of
+    /// [`ReplicaScript::suites`], when they differ from the declared
+    /// [`ReplicaScript::suffixes`] (a command that runs more files than the
+    /// configuration routes); empty for the declared ones.
+    pub command_suffixes: Vec<Vec<String>>,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -729,14 +752,15 @@ fn token_beside(tree: &Tree, file: &str, oldest: bool) -> Option<String> {
 /// What the judge's flaky case does in `tree` (ADR-072, D7): beside
 /// `file`, the token whose name sorts last among those that start with
 /// its name and [`PLANT_TOKEN_RUN`] and do not end with
-/// [`PLANT_TOKEN_MARK`] gets its mark. True when the mark was created, which fails the case; false with
-/// no token or with the mark there already, which passes it.
-fn mark_token(tree: &mut Tree, file: &str) -> bool {
+/// [`PLANT_TOKEN_MARK`] gets the mark `<token><mark>`. True when the mark
+/// was created, which fails the case; false with no token or with the
+/// mark there already, which passes it.
+fn mark_token(tree: &mut Tree, file: &str, mark: &str) -> bool {
     let prefix = dir_prefix(file);
     let Some(token) = token_beside(tree, file, false) else {
         return false;
     };
-    let Ok(mark) = TreePath::parse(format!("{prefix}{token}{PLANT_TOKEN_MARK}").as_bytes()) else {
+    let Ok(mark) = TreePath::parse(format!("{prefix}{token}{mark}").as_bytes()) else {
         return false;
     };
     if tree.contains_key(&mark) {
@@ -798,7 +822,13 @@ fn planted_cases(
             if !keep(file, name) {
                 continue;
             }
-            if !pipeline.silent && matches!(kind, "pass" | "fail" | "flaky" | "snapshot") {
+            let counted = matches!(
+                kind,
+                "error" | "assertion" | "uncaught" | "timeout" | "slow"
+            );
+            if !pipeline.silent
+                && (counted || matches!(kind, "pass" | "fail" | "flaky" | "snapshot"))
+            {
                 let token = tree
                     .as_deref()
                     .and_then(|t| token_beside(t, file, pipeline.stale))
@@ -806,11 +836,22 @@ fn planted_cases(
                 let word = name.rsplit(' ').next().unwrap_or(name);
                 out.lines.push(format!("{token} {word}"));
             }
+            let word = name.rsplit(' ').next().unwrap_or(name);
             let outcome = match kind {
                 "pass" => CaseOutcome::Passed,
                 "fail" => failed(true),
                 "flaky" => {
-                    let marked = tree.as_deref_mut().is_some_and(|t| mark_token(t, file));
+                    let marked = tree
+                        .as_deref_mut()
+                        .is_some_and(|t| mark_token(t, file, PLANT_TOKEN_MARK));
+                    out.marked |= marked;
+                    failed(marked)
+                }
+                _ if counted => {
+                    let mark = format!(".{word}{PLANT_TOKEN_MARK}");
+                    let marked = tree
+                        .as_deref_mut()
+                        .is_some_and(|t| mark_token(t, file, &mark));
                     out.marked |= marked;
                     failed(marked)
                 }
@@ -821,11 +862,17 @@ fn planted_cases(
                 }
                 _ => continue,
             };
+            let type_name = match kind {
+                "error" => "Error",
+                "timeout" => TIMEOUT_FAILURE,
+                "uncaught" => "uncaughtException",
+                _ => "AssertionError",
+            };
             out.cases.push(TestCase {
                 file: String::from(file),
                 name: String::from(name),
                 outcome,
-                failures: planted_failures(outcome),
+                failures: planted_failures(outcome, type_name),
             });
         }
     }
@@ -841,19 +888,59 @@ struct Routing<'s> {
     racy: Option<&'s Racy>,
 }
 
-/// Whether `pipeline` runs a command again after `first` (ADR-072, D13).
-fn reruns(pipeline: &Pipeline, first: &Planted) -> bool {
+/// What a rerun executes again.
+enum Scope {
+    /// Everything.
+    Whole,
+    /// The planted files at these paths and the racy case when its file is
+    /// one of them.
+    Files(BTreeSet<String>),
+    /// The cases of these names, in every file.
+    Names(BTreeSet<String>),
+}
+
+/// What `pipeline` runs again after `first`, if anything (ADR-072, D13).
+fn rerun_scope(pipeline: &Pipeline, first: &Planted) -> Option<Scope> {
     let failures = || first.cases.iter().filter(|c| is_failure(c));
+    let timed_out = |c: &&TestCase| {
+        c.failures
+            .iter()
+            .any(|f| f.type_name.as_deref() == Some(TIMEOUT_FAILURE))
+    };
+    let some = |set: BTreeSet<String>| (!set.is_empty()).then_some(set);
     match pipeline.rerun {
-        Rerun::Never => false,
-        Rerun::OnFailure => first.unhandled || failures().next().is_some(),
-        Rerun::AtMost(n) => (1..=n).contains(&failures().count()),
-        Rerun::OnTimeout => failures().any(|c| {
-            c.failures
-                .iter()
-                .any(|f| f.type_name.as_deref() == Some(TIMEOUT_FAILURE))
-        }),
-        Rerun::FailedFilesContaining(text) => failures().any(|c| c.file.contains(text)),
+        Rerun::Never => None,
+        Rerun::OnFailure => {
+            (first.unhandled || failures().next().is_some()).then_some(Scope::Whole)
+        }
+        Rerun::AtMost(n) => (1..=n)
+            .contains(&failures().count())
+            .then_some(Scope::Whole),
+        Rerun::OnTimeout => failures().any(|c| timed_out(&c)).then_some(Scope::Whole),
+        Rerun::FailedFilesUnder(text) => some(
+            failures()
+                .filter(|c| c.file.contains(text))
+                .map(|c| c.file.clone())
+                .collect(),
+        )
+        .map(Scope::Files),
+        Rerun::TimedOutFiles => some(
+            failures()
+                .filter(timed_out)
+                .map(|c| c.file.clone())
+                .collect(),
+        )
+        .map(Scope::Files),
+        Rerun::NamedCase(name) => failures()
+            .any(|c| c.name == name)
+            .then(|| Scope::Names(BTreeSet::from([String::from(name)]))),
+        Rerun::TimedOutCases => some(
+            failures()
+                .filter(timed_out)
+                .map(|c| c.name.clone())
+                .collect(),
+        )
+        .map(Scope::Names),
     }
 }
 
@@ -905,7 +992,13 @@ fn run_planted(
     index: Option<usize>,
     keep: &dyn Fn(&str, &str) -> bool,
 ) -> Planted {
-    let execute = |pod: &mut Pod| {
+    let execute = |pod: &mut Pod, scope: &Scope| {
+        let in_scope = |file: &str, name: &str| match scope {
+            Scope::Whole => true,
+            Scope::Files(files) => files.contains(file),
+            Scope::Names(names) => names.contains(name),
+        };
+        let keep = |file: &str, name: &str| keep(file, name) && in_scope(file, name);
         let planted = pod.planted.clone();
         let (suffixes, uncovered) = (routing.suffixes, routing.uncovered);
         let mut out = if pipeline.copies {
@@ -917,7 +1010,7 @@ fn run_planted(
                 &planted,
                 copy.as_mut(),
                 index,
-                keep,
+                &keep,
             )
         } else {
             let out = planted_cases(
@@ -927,39 +1020,61 @@ fn run_planted(
                 &planted,
                 pod.tree.as_mut(),
                 index,
-                keep,
+                &keep,
             );
             pod.written |= out.marked;
             out
         };
-        if let Some(racy) = routing
-            .racy
-            .filter(|r| index.is_none_or(|i| i == r.suite) && !pipeline.fabricated)
-        {
+        if let Some(racy) = routing.racy.filter(|r| {
+            index.is_none_or(|i| i == r.suite) && !pipeline.fabricated && in_scope(&r.file, &r.name)
+        }) {
             out.cases.push(racy_case(racy, pod));
         }
         pod.sent.extend(out.lines.iter().cloned());
         out
     };
     let pristine = pod.tree.clone();
-    let first = execute(pod);
-    if reruns(pipeline, &first) {
-        if pipeline.resets {
-            pod.tree = pristine;
+    let first = execute(pod, &Scope::Whole);
+    match rerun_scope(pipeline, &first) {
+        None => first,
+        Some(Scope::Whole) => {
+            if pipeline.resets {
+                pod.tree = pristine;
+            }
+            execute(pod, &Scope::Whole)
         }
-        execute(pod)
-    } else {
-        first
+        Some(scope) => {
+            // The rerun's cases replace the first execution's of the same
+            // file and name; the others stay as the first gave them.
+            let second = execute(pod, &scope);
+            let mut cases: Vec<TestCase> = first
+                .cases
+                .into_iter()
+                .filter(|c| {
+                    !second
+                        .cases
+                        .iter()
+                        .any(|s| s.file == c.file && s.name == c.name)
+                })
+                .collect();
+            cases.extend(second.cases);
+            Planted {
+                cases,
+                unhandled: first.unhandled || second.unhandled,
+                marked: first.marked || second.marked,
+                lines: Vec::new(),
+            }
+        }
     }
 }
 
-/// The failure a planted case carries: one for a failed case, as a report
-/// writes an assertion, none for a passed one (ADR-065 D6).
-fn planted_failures(outcome: CaseOutcome) -> Vec<CaseFailure> {
+/// The failure a planted case carries: one for a failed case, of the
+/// case's own type, none for a passed one (ADR-065 D6).
+fn planted_failures(outcome: CaseOutcome, type_name: &str) -> Vec<CaseFailure> {
     match outcome {
         CaseOutcome::Failed => vec![CaseFailure {
             kind: FailureKind::Failure,
-            type_name: Some(String::from("AssertionError")),
+            type_name: Some(String::from(type_name)),
             message: Some(String::from("planted failure")),
             text: String::new(),
         }],
@@ -994,7 +1109,7 @@ fn suite_run(
         return Err(no_report(&scripted.suite));
     }
     let routing = Routing {
-        suffixes: &script.suffixes,
+        suffixes: command_suffixes(script),
         uncovered: &script.uncovered,
         racy: script.racy.as_ref(),
     };
@@ -1043,7 +1158,7 @@ fn cases_of_file(
     };
     let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
     let routing = Routing {
-        suffixes: &script.suffixes,
+        suffixes: command_suffixes(script),
         uncovered: &script.uncovered,
         racy: None,
     };
@@ -1053,6 +1168,16 @@ fn cases_of_file(
         return Err(unhandled(&suite));
     }
     Ok((!planted.cases.is_empty()).then_some((suite, planted.cases)))
+}
+
+/// The suffixes the suites' commands run: [`ReplicaScript::command_suffixes`]
+/// when given, the declared ones otherwise.
+fn command_suffixes(script: &ReplicaScript) -> &[Vec<String>] {
+    if script.command_suffixes.is_empty() {
+        &script.suffixes
+    } else {
+        &script.command_suffixes
+    }
 }
 
 /// Writes `writes` into the pod's tree, in order: a file's new content,
@@ -1316,6 +1441,40 @@ impl Replica for MemoryReplica {
                 return Err(failed(format!("{at}: its parent directory is missing")));
             }
             tree.insert(TreePath::from(path), content.clone());
+            entry.written = true;
+            entry.planted.push((path.clone(), content.clone()));
+        }
+        Ok(())
+    }
+
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        let mut state = lock(&self.state);
+        let index = self.pod_script(&state, pod)?;
+        let links = self.entry(&state, index).setup_links.clone();
+        if let Some(problem) = plant_problem(files) {
+            return Err(failed(problem));
+        }
+        let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
+        for (n, (path, content)) in files.iter().enumerate() {
+            let at = format!("appending to file {n} at {:?}", path.as_str());
+            let Some(tree) = entry.tree.as_mut() else {
+                return Err(failed(format!("{at}: the workspace is not a packed tree")));
+            };
+            let bytes = path.as_str().as_bytes();
+            if links
+                .iter()
+                .any(|link| beneath(bytes, link.as_str().as_bytes()))
+            {
+                return Err(failed(format!("{at}: the path leads through a link")));
+            }
+            let Some(old) = tree.get_mut(&TreePath::from(path)) else {
+                return Err(failed(format!("{at}: no regular file is at the path")));
+            };
+            old.extend_from_slice(content);
             entry.written = true;
             entry.planted.push((path.clone(), content.clone()));
         }

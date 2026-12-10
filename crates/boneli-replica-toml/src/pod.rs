@@ -40,6 +40,10 @@
 //!   `C` and the path as `$1`: a private temporary file linked to the
 //!   path, so any entry already there fails the exec, and the files after
 //!   a failure are not written (ADR-072, D4).
+//! - **append** adds to each file with one exec in the first container,
+//!   [`APPEND_SCRIPT`] the same way: a path that is not a regular file
+//!   (nothing, a directory, a symlink) fails the exec, and the files after
+//!   a failure are not written (ADR-072, D13).
 //! - **export** is the sandbox's export of the pod's workspace, without
 //!   the dependency layers; **suites** and **adopt** load the
 //!   configuration under the adapter's rules, and adopt renders it in
@@ -162,6 +166,19 @@ printf %s \"$C\" > \"$t\" || exit 1; \
 /bin/ln -- \"$t\" \"$1\" || exit 1; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
 echo \"$0: $1 is not the planted file\" >&2; exit 1";
+
+/// The shell script that appends the content of the variable
+/// [`PLANT_VARIABLE`] to the regular file at `$1` (ADR-072, D13). A path
+/// that is no regular file, or a symlink, fails it before anything is
+/// written. A symlink put at the path after the check is followed; the
+/// builder's read-back of the workspace refuses the run then, since the
+/// path no longer holds the file it appended to.
+pub const APPEND_SCRIPT: &str = "if [ ! -f \"$1\" ] || [ -L \"$1\" ]; then \
+echo \"$0: no regular file at $1\" >&2; exit 1; fi; \
+printf %s \"$C\" >> \"$1\"";
+
+/// The name an appending shell runs under (`$0`).
+pub const APPEND_NAME: &str = "boneli-append";
 
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";
@@ -1552,6 +1569,30 @@ where
         pod: &Pod<D>,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
+        self.write_in(pod, files, "planting file", PLANT_SCRIPT, PLANT_NAME)
+    }
+
+    /// Appends to each file with [`APPEND_SCRIPT`] in the first container,
+    /// in order, after [`plant_problem`] passed every one; the first write
+    /// that fails ends it (ADR-072, D13).
+    fn append_in(
+        &self,
+        pod: &Pod<D>,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.write_in(pod, files, "appending to file", APPEND_SCRIPT, APPEND_NAME)
+    }
+
+    /// One exec of `script` per file under `/bin/sh`, the content in
+    /// [`PLANT_VARIABLE`], the path as `$1`.
+    fn write_in(
+        &self,
+        pod: &Pod<D>,
+        files: &[(RelativePath, Vec<u8>)],
+        what: &str,
+        script: &str,
+        name: &str,
+    ) -> Result<(), ReplicaError> {
         if let Some(problem) = plant_problem(files) {
             return Err(failed(problem));
         }
@@ -1561,16 +1602,13 @@ where
             output_bytes: SMALL_OUTPUT_BYTES,
         };
         for (n, (path, content)) in files.iter().enumerate() {
-            let at = format!(
-                "planting file {n} at {:?}",
-                escape_for_detail(path.as_str())
-            );
+            let at = format!("{what} {n} at {:?}", escape_for_detail(path.as_str()));
             let content = String::from_utf8(content.clone())
                 .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
             let args = vec![
                 String::from("-c"),
-                String::from(PLANT_SCRIPT),
-                String::from(PLANT_NAME),
+                String::from(script),
+                String::from(name),
                 format!("{WORKSPACE_PREFIX}{}", path.as_str()),
             ];
             let environment = vec![(String::from(PLANT_VARIABLE), content)];
@@ -1824,6 +1862,16 @@ where
         // One command at a time per pod, as for `test`.
         let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
         self.plant_in(&pod, files)
+    }
+
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        let pod = self.pod(pod)?;
+        let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.append_in(&pod, files)
     }
 
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {

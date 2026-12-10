@@ -67,8 +67,9 @@ pub use debug_ticket::{
 };
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
-    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, NODE_TEST, PLANT_TEMPLATES,
-    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport, VITEST, plant_token,
+    COUNTED_CASES, EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, NODE_TEST,
+    PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport, VITEST,
+    counted_mark, counted_word, plant_token, test_name_matches,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};

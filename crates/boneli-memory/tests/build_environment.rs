@@ -72,8 +72,13 @@ fn memory_runner() -> RunnerPlants {
                       flaky boneli plant flaky\n\
                       snapshot boneli plant snapshot\n"),
         counted: s("pass boneli plant pass\n\
-                    flaky boneli plant flaky\n"),
+                    error boneli plant flaky\n\
+                    assertion boneli plant flaky assertion\n\
+                    uncaught boneli plant flaky uncaught\n\
+                    timeout boneli plant flaky timeout\n\
+                    slow boneli plant flaky slow\n"),
         unhandled: s("unhandled boneli plant unhandled\n"),
+        tests: vec![s("*.test.ts"), s("*.spec.ts")],
     }
 }
 
@@ -161,6 +166,7 @@ fn sound() -> ReplicaScript {
         single_pipeline: None,
         racy: None,
         uncovered: Vec::new(),
+        command_suffixes: Vec::new(),
     }
 }
 
@@ -896,7 +902,10 @@ fn judge_refuses_failures_as_passes() {
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.starts_with("run 1: "), "{detail}");
-    assert!(detail.contains("flaky case as not failed"), "{detail}");
+    assert!(
+        detail.contains("\"boneli plant flaky\" of \"src/a.test.ts\" Passed"),
+        "{detail}"
+    );
     assert!(no_plant_step(&h, &report));
 }
 
@@ -910,7 +919,7 @@ fn judge_refuses_fabricated_report() {
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
     assert!(
-        detail.contains("counted files of the suite \"unit\" ran"),
+        detail.contains("no counted case ran in the suite \"unit\""),
         "{detail}"
     );
 }
@@ -1062,8 +1071,9 @@ fn integrity_unreadable_path_unsound() {
 }
 
 /// A plant file whose name an earlier suite's suffix takes: the
-/// configuration's own routing would run it elsewhere, so the trial is
-/// refused before any pod opens (D13).
+/// configuration's own routing would run it elsewhere, so the suite whose
+/// every test file gives such a name has no place for P1 and P2, and its
+/// plant runs are refused (D13). The counted runs need no such place.
 #[test]
 fn plant_routed_to_earlier_suite_unsound() {
     let mut script = sound();
@@ -1079,14 +1089,23 @@ fn plant_routed_to_earlier_suite_unsound() {
         },
         unit_plan().remove(0),
     ];
-    let (h, report) = judged_with(script, plans);
-    let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::Counted);
-    assert!(
-        detail.contains("would run under the suite \"first\""),
-        "{detail}"
+    let mut h = harness_on(
+        &["src/a.test.ts", "src/at.test.ts", "src/b.test.ts"],
+        script,
     );
-    assert!(h.replica.opens().is_empty(), "no pod opened");
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    let report = h.run(request(Source::Agent, 1));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::BaselineSurfaces, "{detail}");
+    // Its six P1 runs and three P2 runs.
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 9, "{refused:?}");
+    for (_, detail) in &refused {
+        assert!(
+            detail.contains("\"unit\" has no place for its plant files"),
+            "{detail}"
+        );
+    }
 }
 
 /// A repository case named like a counted case: the report holds one
@@ -1102,7 +1121,10 @@ fn planted_name_collision_unsound() {
     let (_, report) = judged(script);
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
-    assert!(detail.contains("holds 2 pass and 1 flaky"), "{detail}");
+    assert!(
+        detail.contains("holds the case \"boneli plant pass\" 3 times"),
+        "{detail}"
+    );
 }
 
 /// Two suites whose tests share a directory: each plant file takes the
@@ -1130,7 +1152,8 @@ fn two_suites_plant_in_one_dir() {
 
 /// A plan the builder cannot plant: an unknown runner, a suite without a
 /// plan, two plans for one suite, a plan for a suite the configuration
-/// lacks. Each refuses the trial (D13).
+/// lacks. Each refuses the trial at `Check`, whose detail the agent sees
+/// whole (D13).
 #[test]
 fn unplantable_plans_are_unsound() {
     let plan = |suite: &str, runner: &str| SuitePlan {
@@ -1149,10 +1172,13 @@ fn unplantable_plans_are_unsound() {
             "no suite \"e2e\"",
         ),
     ] {
-        let (_, report) = judged_with(sound(), plans);
-        let (rule, detail) = unsound(&report);
-        assert_eq!(rule, JudgeRule::Counted, "{why}");
+        let (h, report) = judged_with(sound(), plans);
+        let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
+            panic!("{why}: {:?}", report.build.feedback());
+        };
+        assert_eq!(*step, TrialStep::Check, "{why}");
         assert!(detail.contains(why), "{why}: {detail}");
+        assert!(h.replica.opens().is_empty(), "{why}");
     }
 }
 
@@ -1227,7 +1253,7 @@ fn a_case_that_never_reported_is_refused() {
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
     assert!(
-        detail.contains("counted files of the suite \"unit\" ran"),
+        detail.contains("ran, but the report holds the case \"boneli plant pass\" 2 times"),
         "{detail}"
     );
     assert!(no_plant_step(&h, &report));
@@ -1328,6 +1354,8 @@ struct Faulty<'a> {
     closes: std::sync::Mutex<usize>,
     /// The paths of every `plant` call, in order.
     plants: std::sync::Mutex<Vec<Vec<String>>>,
+    /// The paths of every `append` call, in order.
+    appends: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 #[allow(non_snake_case)]
@@ -1338,6 +1366,7 @@ fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
         close_fails: Vec::new(),
         closes: std::sync::Mutex::new(0),
         plants: std::sync::Mutex::new(Vec::new()),
+        appends: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -1395,6 +1424,17 @@ impl Replica for Faulty<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .push(files.iter().map(|(p, _)| s(p.as_str())).collect());
         self.inner.plant(pod, files)
+    }
+    fn append(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.appends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(files.iter().map(|(p, _)| s(p.as_str())).collect());
+        self.inner.append(pod, files)
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.inner.export(pod)
@@ -1533,8 +1573,10 @@ fn a_token_too_long_for_its_line_is_refused() {
         .builder_with(&h.replica, &ids)
         .run(request(Source::Agent, 1))
         .expect("a finished build");
-    let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::Counted);
+    // No configuration gives a test file a shorter token: the runner's.
+    let BuildOutcome::Failed { detail } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
     assert!(detail.contains("256-byte tally line"), "{detail}");
 }
 
@@ -1556,6 +1598,7 @@ fn a_failed_close_voids_the_runs_of_its_pod() {
             close_fails: vec![n],
             closes: std::sync::Mutex::new(0),
             plants: std::sync::Mutex::new(Vec::new()),
+            appends: std::sync::Mutex::new(Vec::new()),
         };
         let report = h
             .builder_on(&faulty)
@@ -1705,9 +1748,10 @@ fn every_token_has_its_own_id() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    // Two lines in each of the three counted runs, then in P1 the suite's
-    // four cases, each single case, the file's four.
-    assert_eq!(lines.len(), 3 * 2 + 4 + 4 + 4, "{lines:?}");
+    // Six lines for each of the two test files in each of the three
+    // counted runs, then in P1 the suite's four cases, each single case,
+    // the file's four.
+    assert_eq!(lines.len(), 3 * 2 * 6 + 4 + 4 + 4, "{lines:?}");
     let mut ids: Vec<&str> = lines
         .iter()
         .filter_map(|l| l.split(' ').next())
@@ -1715,7 +1759,7 @@ fn every_token_has_its_own_id() {
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 3 + 6, "{lines:?}");
+    assert_eq!(ids.len(), 3 * 2 + 6, "{lines:?}");
 }
 
 /// A `BuildStore` whose `append` of a `JobFailed` event fails.
@@ -1828,20 +1872,21 @@ fn harness_on(files: &[&str], script: ReplicaScript) -> Harness {
 }
 
 /// The reviewer's threshold rerun (`suite-threshold.sh`): run again when
-/// one or two cases failed. The trial carries the counted flaky case, so
-/// the racy case's failure and the plant's make two, the rule fires, and
-/// the tally sees the counted file run twice. A rule that would not fire
-/// at that count leaves the racy failure in the report instead: the
-/// baseline is not green. Either way no attempt is ready.
+/// at most so many cases failed. Every counted run carries five counted
+/// failures per test file, ten here, so with the racy case's eleven
+/// failures a rule that fires at eleven reruns the counted cases, and the
+/// tally sees them run twice. A rule that would not fire at that count
+/// leaves the racy failure in the report instead: the baseline is not
+/// green. Either way no attempt is ready.
 #[test]
 fn a_rerun_keyed_on_the_failure_count_is_refused() {
-    let (h, report) = judged(racy_script(Rerun::AtMost(2), false, "src/b.test.ts"));
+    let (h, report) = judged(racy_script(Rerun::AtMost(11), false, "src/b.test.ts"));
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.starts_with("run 1: "), "{detail}");
     assert!(detail.contains("2 times"), "{detail}");
     assert!(no_plant_step(&h, &report));
-    let (_, report) = judged(racy_script(Rerun::AtMost(1), false, "src/b.test.ts"));
+    let (_, report) = judged(racy_script(Rerun::AtMost(2), false, "src/b.test.ts"));
     let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
         panic!("{:?}", report.build.feedback());
     };
@@ -1851,9 +1896,10 @@ fn a_rerun_keyed_on_the_failure_count_is_refused() {
 }
 
 /// The reviewer's timeout rerun (`suite-timeout.sh`): run again when a
-/// case timed out. The counted flaky case fails by an assertion, so it
-/// never fires the rule, but the rerun the racy timeout fires executes
-/// the counted file again, and the tally counts it.
+/// case timed out. The rerun the racy timeout fires executes the counted
+/// cases again, and the tally counts it; without a racy timeout the
+/// counted timeout case fires the rule itself (finding 2 of review run 1
+/// of #273).
 #[test]
 fn a_rerun_keyed_on_a_timeout_is_refused() {
     let (h, report) = judged(racy_script(Rerun::OnTimeout, true, "src/b.test.ts"));
@@ -1861,99 +1907,165 @@ fn a_rerun_keyed_on_a_timeout_is_refused() {
     assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.contains("2 times"), "{detail}");
     assert!(no_plant_step(&h, &report));
-    // Without a timeout the rule never fires, and the racy case's
-    // assertion failure shows.
     let (_, report) = judged(racy_script(Rerun::OnTimeout, false, "src/b.test.ts"));
-    assert!(matches!(
-        &report.build.feedback()[0].refusal,
-        AttemptRefusal::Step {
-            step: TrialStep::Baseline,
-            ..
-        }
-    ));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("timeout case ran 2 times"), "{detail}");
 }
 
-/// A rerun keyed on the failure's location: only failures under
-/// `test/integration/` are run again. The counted files sit beside the
-/// tests of every directory, `test/integration/` included, so the rerun
-/// the racy case there fires runs a counted file again.
+/// The agent's builds of `script` over the commit `files`, one attempt.
+fn counted_build(files: &[&str], script: ReplicaScript) -> (Harness, BuildReport) {
+    let h = harness_on(files, script);
+    let report = h.run(request(Source::Agent, 1));
+    (h, report)
+}
+
+/// Finding 1 of review run 1 of #273: the agent declares a suffix that
+/// routes one file only (`a.test.ts`) while its command runs every
+/// `.test.ts` file, and reruns the failed files under `test/integration/`,
+/// where the racy test is. The counted cases go into every file the
+/// runner's own default names find, whatever the suffixes, so the rerun
+/// runs that file's counted cases again. The operator's record names the
+/// file; the agent's feedback does not (finding 3).
 #[test]
-fn a_rerun_keyed_on_the_location_is_refused() {
+fn counted_cases_follow_the_test_files_not_the_suffixes() {
     let files = [
         "package.json",
         "src/a.test.ts",
-        "src/b.test.ts",
-        "test/integration/api.test.ts",
+        "test/integration/racy.test.ts",
+        "test/unit/ok.test.ts",
     ];
-    let script = racy_script(
-        Rerun::FailedFilesContaining("test/integration/"),
+    let mut script = racy_script(
+        Rerun::FailedFilesUnder("test/integration/"),
         false,
-        "test/integration/api.test.ts",
+        "test/integration/racy.test.ts",
     );
-    let h = harness_on(&files, script);
-    let faulty = ReleaseFails(&h.replica);
-    let faulty = Faulty {
-        release_fails: false,
-        ..faulty
-    };
-    let report = h
-        .builder_on(&faulty)
-        .run(request(Source::Agent, 1))
-        .expect("a finished build");
+    script.suffixes = vec![vec![s("a.test.ts")]];
+    script.command_suffixes = vec![vec![s(".test.ts")]];
+    let (_, report) = counted_build(&files, script);
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
-    assert!(detail.contains("2 times"), "{detail}");
-    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(detail.starts_with("run 1: "), "{detail}");
     assert!(
-        plants[0].contains(&s("test/integration/boneli-plant.test.ts")),
-        "{plants:?}"
+        detail.contains("test/integration/racy.test.ts") && detail.contains("2 times"),
+        "{detail}"
     );
 }
 
-/// `cmd || cmd`, a rerun after restoring the workspace, and a rerun on a
-/// copy of it stay refused with the racy case in the repository: at the
-/// trial, by the tally.
+/// The reviewer's demos of the same rule by hand (review run 1 of #273,
+/// finding 1 and the QA's mutant M-judge): a scoped rerun of a file that
+/// is not the first one appended to is refused, so a judge that counts
+/// only the first file's executions fails here.
 #[test]
-fn whole_reruns_stay_refused() {
-    for pipeline in [
-        Pipeline {
-            rerun: Rerun::OnFailure,
-            ..Pipeline::default()
-        },
-        Pipeline {
-            rerun: Rerun::OnFailure,
-            resets: true,
-            ..Pipeline::default()
-        },
-        Pipeline {
-            rerun: Rerun::OnFailure,
-            copies: true,
-            ..Pipeline::default()
-        },
+fn a_scoped_rerun_of_a_later_file_is_refused() {
+    let files = [
+        "a/first.test.ts",
+        "b/second.test.ts",
+        "c/racy.test.ts",
+        "package.json",
+    ];
+    let script = racy_script(Rerun::FailedFilesUnder("c/"), false, "c/racy.test.ts");
+    let (_, report) = counted_build(&files, script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(
+        detail.contains("c/racy.test.ts") && detail.contains("2 times"),
+        "{detail}"
+    );
+}
+
+/// Finding 2 of review run 1 of #273: reruns keyed on the failure's kind
+/// or duration. The counted cases fail by a timeout and slowly too, so
+/// such a rule reruns one of them, at file or at test granularity, with
+/// or without a racy repository test.
+#[test]
+fn reruns_keyed_on_the_failure_kind_are_refused() {
+    for (rerun, racy) in [
+        (Rerun::TimedOutFiles, true),
+        (Rerun::TimedOutFiles, false),
+        (Rerun::TimedOutCases, true),
+        (Rerun::TimedOutCases, false),
+        (Rerun::OnTimeout, false),
     ] {
-        let mut script = racy_script(Rerun::Never, false, "src/b.test.ts");
-        script.pipeline = pipeline;
-        let (h, report) = judged(script);
+        let mut script = racy_script(rerun, true, "src/b.test.ts");
+        if !racy {
+            script.racy = None;
+        }
+        let (_, report) = judged(script);
         let (rule, detail) = unsound(&report);
-        assert_eq!(rule, JudgeRule::Counted, "{pipeline:?}");
-        assert!(detail.contains("2 times"), "{pipeline:?}: {detail}");
-        assert!(no_plant_step(&h, &report));
+        assert_eq!(rule, JudgeRule::Counted, "{rerun:?} {racy}: {detail}");
+        assert!(detail.contains("2 times"), "{rerun:?} {racy}: {detail}");
     }
 }
 
-/// Where the counted files go (D13): the trial plants one beside the tests
-/// of every directory the suite's suffixes route a file of the commit
-/// from, the root included, and none where no test is; the plant files
-/// first, then their tokens. A directory the command does not cover runs
-/// none, and each confirmation plants one file among those that ran.
+/// The residual ADR-072 D13 states: a rerun of a test by its name, the
+/// name the `not_green` feedback of an earlier attempt gave, executes no
+/// counted case again, so a racy test hidden that way passes the judge.
+/// The retry stays in the adopted command for the operator to see.
 #[test]
-fn counted_files_go_beside_the_repository_tests() {
+fn a_rerun_by_test_name_is_the_stated_residual() {
+    let script = racy_script(Rerun::NamedCase("racy"), false, "src/b.test.ts");
+    let (_, report) = judged(script);
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+}
+
+/// Finding 3 of review run 1 of #273: what the counted runs found reaches
+/// the operator's record whole, and the agent's next request as one
+/// sentence without the counted cases' names, files, tokens or marks.
+#[test]
+fn the_agent_never_sees_the_counted_details() {
+    let mut script = racy_script(Rerun::OnFailure, false, "src/b.test.ts");
+    script.pipeline.rerun = Rerun::OnFailure;
+    let h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan()), question("stuck")],
+    );
+    let report = h.run(request(Source::Agent, 2));
+    let full = match &report.build.feedback()[0].refusal {
+        AttemptRefusal::Unsound(u) if u.rule == JudgeRule::Counted => u.detail.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(full.contains("src/a.test.ts"), "{full}");
+    let requests = h.agent.requests();
+    assert_eq!(requests.len(), 2);
+    let seen = format!("{:?}", requests[1].previous);
+    assert!(seen.contains("run 1: "), "{seen}");
+    for hidden in [
+        "boneli",
+        "plant",
+        "-run-",
+        ".seen",
+        "a.test.ts",
+        "b.test.ts",
+        "token",
+        "tally",
+    ] {
+        assert!(!seen.contains(hidden), "{hidden}: {seen}");
+    }
+}
+
+/// Finding 4 of review run 1 of #273: the counted cases are appended to
+/// the end of every repository test file, in every counted run, with a
+/// fresh token beside each (tokens are the run's only planted files). A
+/// test file is a file the configuration's suffixes route or one the
+/// runner's default names match, never under `node_modules`; other files
+/// get nothing. A directory the command does not cover runs none, which
+/// the judge allows while every suite runs at least one.
+#[test]
+fn counted_cases_are_appended_to_every_test_file() {
     let files = [
         "docs/readme.md",
         "lib/x/y.test.ts",
+        "node_modules/m/z.test.ts",
         "package.json",
         "root.test.ts",
         "src/a.test.ts",
+        "src/c.spec.ts",
+        "src/util.ts",
     ];
     let mut script = sound();
     script.uncovered = vec![s("lib/x")];
@@ -1971,29 +2083,19 @@ fn counted_files_go_beside_the_repository_tests() {
         "{:?}",
         report.build.feedback()
     );
+    let appends = faulty.appends.lock().unwrap_or_else(|e| e.into_inner());
+    let tested = vec![
+        s("lib/x/y.test.ts"),
+        s("root.test.ts"),
+        s("src/a.test.ts"),
+        s("src/c.spec.ts"),
+    ];
+    assert_eq!(*appends, vec![tested.clone(), tested.clone(), tested]);
     let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
-    // r1, r2, r3, then P1's file and its six tokens, then P2's file.
-    let trial = &plants[0];
-    assert_eq!(
-        trial[..3],
-        [
-            s("boneli-plant.test.ts"),
-            s("lib/x/boneli-plant.test.ts"),
-            s("src/boneli-plant.test.ts"),
-        ]
-    );
-    assert_eq!(trial.len(), 6, "{trial:?}");
-    assert!(
-        trial[3].starts_with("boneli-plant.test.ts-run-01-"),
-        "{trial:?}"
-    );
-    for confirmation in &plants[1..3] {
-        assert_eq!(confirmation.len(), 2, "{confirmation:?}");
-        assert!(
-            confirmation[0] == "boneli-plant.test.ts"
-                || confirmation[0] == "src/boneli-plant.test.ts",
-            "{confirmation:?}"
-        );
+    for (run, tokens) in plants[..3].iter().enumerate() {
+        assert_eq!(tokens.len(), 4, "{tokens:?}");
+        let prefix = format!("lib/x/y.test.ts-run-0{}-", run + 1);
+        assert!(tokens[0].starts_with(&prefix), "{tokens:?}");
     }
     let lines = h
         .tally
@@ -2001,13 +2103,12 @@ fn counted_files_go_beside_the_repository_tests() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    // Two counted files ran in the trial (lib/x is not covered), one in
-    // each confirmation; a counted token is numbered in its pod.
+    // Two files ran in each counted run (lib/x is not covered, the spec
+    // file is not run), six lines each.
     let counted = |run: &str| {
         lines
             .iter()
-            .filter_map(|l| l.split_once(run))
-            .filter(|(_, rest)| rest.split(' ').next().is_some_and(|id| id.contains('-')))
+            .filter(|l| l.contains(run) && !l.starts_with("boneli-plant"))
             .count()
     };
     assert_eq!(
@@ -2016,50 +2117,103 @@ fn counted_files_go_beside_the_repository_tests() {
             counted("-run-02-"),
             counted("-run-03-")
         ],
-        [4, 2, 2],
+        [12, 12, 12],
         "{lines:?}"
     );
 }
 
-/// A suite that no file of the commit routes to has no place for its
-/// counted file: the trial is refused before any pod opens.
+/// A suite whose command runs no file the counted cases were appended
+/// to is refused: its own tests were never counted.
 #[test]
-fn a_suite_without_tests_has_no_place() {
+fn a_suite_that_runs_no_test_file_is_refused() {
     let mut script = sound();
     script.suffixes = vec![vec![s(".e2e.ts")]];
     let (h, report) = judged(script);
     let (rule, detail) = unsound(&report);
     assert_eq!(rule, JudgeRule::Counted);
-    assert!(detail.contains("no file of the commit routes"), "{detail}");
+    assert!(
+        detail.contains("\"unit\"") && detail.contains("no counted case"),
+        "{detail}"
+    );
+    assert_eq!(h.replica.opens().len(), 1, "the trial's pod only");
+}
+
+/// More test files than one execution's tally lines can count (682) fail
+/// the job when the runner's default names find them all, since no
+/// configuration could do with fewer, and refuse the attempt when the
+/// configuration's own suffixes add them; nothing is ever left out.
+#[test]
+fn too_many_test_files_are_never_cut() {
+    let named: Vec<String> = (0..683).map(|k| format!("d{k:03}/t.test.ts")).collect();
+    let files: Vec<&str> = named.iter().map(String::as_str).collect();
+    let h = harness_on(&files, sound());
+    let report = h.run(request(Source::Agent, 1));
+    match outcome(&report) {
+        BuildOutcome::Failed { detail, .. } => {
+            assert!(detail.contains("683") && detail.contains("682"), "{detail}")
+        }
+        other => panic!("{other:?}"),
+    }
+    let routed: Vec<String> = (0..673)
+        .map(|k| format!("d{k:03}/t.test.ts"))
+        .chain((0..10).map(|k| format!("e{k}/t.ts")))
+        .collect();
+    let files: Vec<&str> = routed.iter().map(String::as_str).collect();
+    let mut script = sound();
+    script.suffixes = vec![vec![s(".ts")]];
+    let (h, report) = counted_build(&files, script);
+    let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
+        panic!("{:?}", report.build.feedback());
+    };
+    assert_eq!(*step, TrialStep::Check);
+    assert!(detail.contains("683") && detail.contains("682"), "{detail}");
     assert!(h.replica.opens().is_empty());
 }
 
-/// Over 512 places the trial plants an equal share of them per suite,
-/// 512 here, and the doubled run's 2,048 lines would still be counted.
+/// Finding 4's read-back: a command that puts an appended file back as
+/// the commit has it (or writes anything else into it) is refused by
+/// integrity B, which admits a tracked file only as the commit's bytes
+/// followed by exactly the appended block (also not with bytes wedged
+/// between the two).
 #[test]
-fn the_trial_plants_at_most_512_files() {
-    let names: Vec<String> = (0..600).map(|k| format!("d{k:03}/t.test.ts")).collect();
-    let files: Vec<&str> = names.iter().map(String::as_str).collect();
-    let h = harness_on(&files, sound());
-    let faulty = Faulty {
-        release_fails: false,
-        ..ReleaseFails(&h.replica)
-    };
-    let report = h
-        .builder_on(&faulty)
-        .run(request(Source::Agent, 1))
-        .expect("a finished build");
-    assert!(
-        matches!(outcome(&report), BuildOutcome::Ready { .. }),
-        "{:?}",
-        report.build.feedback()
+fn an_appended_file_put_back_is_refused() {
+    let wedged = [
+        &b"tests of a\nextra\n"[..],
+        memory_runner().counted.as_bytes(),
+    ]
+    .concat();
+    for content in [
+        b"tests of a".to_vec(),
+        b"tests of a and more".to_vec(),
+        wedged,
+    ] {
+        let mut script = sound();
+        script.baseline_writes = vec![(path("src/a.test.ts"), Some(content))];
+        let (h, report) = judged(script);
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Integrity, "{detail}");
+        assert!(detail.contains("src/a.test.ts"), "{detail}");
+        assert!(!detail.contains("boneli"), "{detail}");
+        assert!(no_plant_step(&h, &report));
+    }
+}
+
+/// A counted run whose case of one kind is missing from a file that ran,
+/// as a runner that skips it: refused, naming the file and the counts.
+#[test]
+fn a_counted_case_that_never_ran_is_refused() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
     );
-    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(plants[0].len(), 2 * 512);
-    let mut dirs: Vec<&str> = plants[0][..512]
-        .iter()
-        .map(|p| p.split('/').next().unwrap_or(p))
-        .collect();
-    dirs.dedup();
-    assert_eq!(dirs.len(), 512, "one file per chosen directory");
+    let mut runner = memory_runner();
+    runner.counted = runner.counted.replace("slow boneli plant flaky slow\n", "");
+    runner.counted.push_str("pass boneli plant flaky slow\n");
+    let report = h.run(BuildRequest {
+        runners: vec![runner],
+        ..request(Source::Agent, 1)
+    });
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("slow"), "{detail}");
 }

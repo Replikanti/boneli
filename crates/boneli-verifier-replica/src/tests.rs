@@ -370,6 +370,14 @@ impl Replica for TreeReplica {
         Err(unused("plant"))
     }
 
+    fn append(
+        &self,
+        _pod: &ReplicaPodId,
+        _files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        Err(unused("append"))
+    }
+
     fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         Err(unused("export"))
     }

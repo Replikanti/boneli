@@ -513,6 +513,10 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             path("boneli-plant.test.js"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
         ),
+        appended_pass: (
+            String::from("boneli appended"),
+            b"pass boneli appended\n".to_vec(),
+        ),
     }
 }
 
@@ -2939,6 +2943,143 @@ fn plant_writes_through_one_shell_exec() {
             ("boneli plant fail", CaseOutcome::Failed),
         ]
     );
+}
+
+/// `append` (ADR-072, D13): one exec of [`crate::pod::APPEND_SCRIPT`] per
+/// file in the first container, content in `C`, the path as `$1`; the
+/// appended case joins the file's own, and a path where no file is fails
+/// with nothing run after it.
+#[test]
+fn append_writes_through_one_shell_exec() {
+    let rig = Rig::knobs(|k| k.workspace_files = vec![String::from("/workspace/t/a.test.js")]);
+    let pod = rig.open(&green()).expect("open");
+    rig.pods
+        .plant(&pod, &[(path("t/a.test.js"), b"fail own\n".to_vec())])
+        .expect_err("the file is there");
+    let block = b"\npass boneli appended\n".to_vec();
+    rig.pods
+        .append(&pod, &[(path("t/a.test.js"), block.clone())])
+        .expect("appended");
+    let execs: Vec<boneli_app::Command> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::APPEND_SCRIPT))
+        .collect();
+    assert_eq!(execs.len(), 1);
+    let exec = &execs[0];
+    assert_eq!(exec.program, SHELL);
+    assert_eq!(exec.container.as_str(), "app");
+    assert_eq!(
+        exec.args,
+        [
+            "-c",
+            crate::pod::APPEND_SCRIPT,
+            crate::pod::APPEND_NAME,
+            "/workspace/t/a.test.js",
+        ]
+    );
+    assert_eq!(
+        exec.environment,
+        [(String::from("C"), String::from_utf8(block).expect("UTF-8"))]
+    );
+    let got = rig.pods.append(
+        &pod,
+        &[
+            (path("t/none.test.js"), b"pass x\n".to_vec()),
+            (path("t/a.test.js"), b"pass y\n".to_vec()),
+        ],
+    );
+    match got {
+        Err(ReplicaError::Failed { detail }) => {
+            assert!(detail.contains("appending to file 0"), "{detail}");
+            assert!(detail.contains("no regular file"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let after: usize = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::APPEND_SCRIPT))
+        .count();
+    assert_eq!(after, 2, "nothing after the failed one");
+}
+
+/// The append script on the host's own shell (ADR-072, D13): a regular
+/// file gets the bytes at its end, its own bytes and mode kept; nothing,
+/// a directory, a FIFO, a link to a file and a dangling link at the path
+/// each fail the exec and leave the path as it was.
+#[test]
+fn append_script_on_a_real_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("boneli-replica-append-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let append = |path: &std::path::Path, content: &str| {
+        std::process::Command::new("/usr/bin/timeout")
+            .args([
+                "10",
+                crate::placement::SHELL,
+                "-c",
+                crate::pod::APPEND_SCRIPT,
+            ])
+            .arg(crate::pod::APPEND_NAME)
+            .arg(path)
+            .env_clear()
+            .env(crate::pod::PLANT_VARIABLE, content)
+            .output()
+            .expect("timeout and sh run")
+    };
+    let file = at("own $(true).test.js");
+    std::fs::write(&file, b"test(\"own\") // no newline").expect("own");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    let content = "\n;// a $HOME `x` \"q\" 'q' ;\n\n";
+    let out = append(&file, content);
+    assert!(out.status.success(), "{out:?}");
+    let mut want = b"test(\"own\") // no newline".to_vec();
+    want.extend_from_slice(content.as_bytes());
+    assert_eq!(std::fs::read(&file).expect("appended"), want);
+    let meta = std::fs::symlink_metadata(&file).expect("there");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+
+    std::fs::write(at("target.test.js"), b"pass target\n").expect("target");
+    std::fs::create_dir(at("directory.test.js")).expect("directory");
+    let fifo = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at("fifo.test.js"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(fifo.success());
+    symlink(at("target.test.js"), at("link.test.js")).expect("link to a file");
+    symlink(at("nowhere"), at("dangling.test.js")).expect("dangling link");
+    for name in [
+        "none.test.js",
+        "directory.test.js",
+        "fifo.test.js",
+        "link.test.js",
+        "dangling.test.js",
+    ] {
+        let path = at(name);
+        let before = entry_at(&path);
+        let started = std::time::Instant::now();
+        let out = append(&path, "pass planted\n");
+        assert!(started.elapsed().as_secs() < 5, "{name}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert_eq!(entry_at(&path), before, "{name}: the path changed");
+    }
+    assert_eq!(
+        std::fs::read(at("target.test.js")).expect("target"),
+        b"pass target\n"
+    );
+    assert!(std::fs::symlink_metadata(at("nowhere")).is_err());
 }
 
 /// An existing path, a missing parent, repository metadata, content of
