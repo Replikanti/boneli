@@ -607,11 +607,12 @@ of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
-then the reproduction gate, three citations and the fix gate on seven
+then the reproduction gate, three citations and the fix gate on eight
 fixes (it passes; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
-case exits the process; a test that fails only on its first run in a
-pod), 23 `Verify` pods in all, each checked to be `Verify`, without a
+case exits the process after a timer, and after a microtask, which fails
+the job; a test that fails only on its first run in a pod), 26 `Verify`
+pods in all, each checked to be `Verify`, without a
 broker and from the base, the base with the test or the base with the
 fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
 every open, run and close with its time and report, each gate's total

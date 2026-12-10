@@ -103,7 +103,7 @@ name: oci-acceptance
 # adapter over a `file://` scratch repository: one more pull of node:22
 # and postgres:17 into a store of its own (index and manifest of each), 4
 # more Docker Hub requests, so at most 37 per architecture per run in
-# the main job, a fifth `npm ci` through registry.npmjs.org, and 23 Verify
+# the main job, a fifth `npm ci` through registry.npmjs.org, and 26 Verify
 # pods of the fixture one after another.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
 # ADR-056) runs alone, in the job `at-size` of its own per architecture

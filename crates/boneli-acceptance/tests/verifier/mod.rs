@@ -24,8 +24,11 @@
 //!    passed it;
 //! 6. a fix that breaks only `double` fails on `PreviouslyGreenTests`
 //!    through the excluded file alone (the gap ADR-071 recorded);
-//! 7. a fix whose code calls `process.exit(0)` after an `await` in the
-//!    test's second case gives `FixCheckInconclusive(ReproductionTest)`;
+//! 7. a fix whose code calls `process.exit(0)` after the timer the test's
+//!    second case awaits gives `FixCheckInconclusive(ReproductionTest)`;
+//!    the same exit after a microtask (`await Promise.resolve()`) makes
+//!    Node write the passed case named after the file, which the port
+//!    refuses as `Selection`: the gate fails the job, in pod F;
 //! 8. a test that fails on an assertion only on its first run in a pod (a
 //!    marker file under `/tmp`) passes the reproduction gate, and its fix
 //!    gives `FixCheckInconclusive(ReproductionTest)`: R and C disagree;
@@ -101,9 +104,25 @@ test('doubles two', () => {\n  assert.strictEqual(double(2), 4);\n});\n\
 \n\
 test('doubles zero', () => {\n  assert.strictEqual(double(0), 0);\n});\n";
 
-/// The reproduction: a passing case, then an awaiting one that fails on
-/// the off-by-one.
+/// The reproduction: a passing case, then one that waits for a timer, as
+/// code that touches a database waits for I/O, and fails on the
+/// off-by-one.
 const REPRODUCTION: &str = "const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+const { sum } = require('../lib/sum');\n\
+\n\
+test('sum is a function', () => {\n  assert.strictEqual(typeof sum, 'function');\n});\n\
+\n\
+test('adds small numbers', async () => {\n  \
+await new Promise((resolve) => setTimeout(resolve, 10));\n  \
+assert.strictEqual(sum(1, 2), 3);\n});\n";
+
+/// The same reproduction with a microtask in place of the timer. A
+/// `process.exit(0)` after it ends the file before Node's reporter wrote
+/// the first case, so Node writes the passed case named after the file
+/// (Node 22.22.2, 40 of 40 runs, against the timer's first case alone in
+/// 40 of 40), which the port refuses as `Selection` (ADR-065, D1).
+const REPRODUCTION_MICROTASK: &str = "const test = require('node:test');\n\
 const assert = require('node:assert');\n\
 const { sum } = require('../lib/sum');\n\
 \n\
@@ -536,6 +555,28 @@ impl Gates<'_> {
         self.expected.extend(trees);
     }
 
+    /// The fix gate on `diff` and `test`, which must fail the job with a
+    /// detail that holds `want`.
+    fn fix_fails_job(&mut self, what: &str, diff: &[u8], test: &[u8], want: &str) {
+        let base = self.base.clone();
+        self.call(what, |v| {
+            let failure = v
+                .verify_fix(&base, diff, test)
+                .map(|checks| panic!("{what}: {checks:?}"))
+                .unwrap_err();
+            let detail = failure.detail().to_owned();
+            assert!(detail.contains(want), "{what}: {detail}");
+            ((), format!("JobFailure: {detail}"))
+        });
+        let trees = snapshots(
+            self.git,
+            self.repo,
+            self.base,
+            &[None, Some(test), Some(diff)],
+        );
+        self.expected.extend(trees);
+    }
+
     /// The fix gate on `diff` and `test`, which must end as `want`.
     fn fix(&mut self, what: &str, diff: &[u8], test: &[u8], want: GateOutcome) -> FixChecks {
         let base = self.base.clone();
@@ -779,6 +820,24 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckInconclusive(
             FixCheck::ReproductionTest,
         )),
+    );
+
+    // 7b. The same exit after a microtask: the run on the fix is refused
+    // as `Selection`, so the gate fails the job, in pod F.
+    let micro = diff_of(&git, &checkout, &[(SUM_TEST, Some(REPRODUCTION_MICROTASK))]);
+    let micro_exits = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_EXITS)),
+            (SUM_TEST, Some(REPRODUCTION_MICROTASK)),
+        ],
+    );
+    gates.fix_fails_job(
+        "a fix that exits in the second case after a microtask",
+        &micro_exits,
+        &micro,
+        "test verify-file (pod F): the test selection is refused",
     );
 
     // 8. A reproduction that fails on its first run in a pod only.

@@ -918,8 +918,14 @@ reports the first failure.
   (`hook_precondition_failing_with_the_fix_is_refused`,
   `node_hook_failure_is_no_reproduction`).
 - **A vanished case**: a fix whose code ends the process after an
-  `await` leaves a report of the first case alone, which maps to
-  `Passed` on its own and to `Unknown` against C (D1).
+  `await` of a timer or of I/O leaves a report of the first case alone,
+  which maps to `Passed` on its own and to `Unknown` against C (D1).
+  After an `await` of a microtask alone (`await Promise.resolve()`) the
+  file ends before Node's reporter wrote the first case, and Node 22.22.2
+  writes the passed case named after the file instead (40 of 40 runs
+  outside a pod, against 40 of 40 first-case-alone runs with a 10 ms
+  timer; the same in the pods of the acceptance), which D1 refuses as
+  `Selection`: the gate fails the job, naming pod F. Both fail closed.
 - **`reproduction_test_unchanged`** is `Passed` when F's patch has a
   change at `p` equal to T's change, kind and bytes, else `Failed`.
 - **`previously_green_tests`** compares passed cases per (suite, file,
@@ -956,8 +962,9 @@ reports the first failure.
   citations, a fix that passes, one that edits the test, the two
   backstop forms after the patch policy passed them, one that breaks
   only the excluded file (the gap ADR-071 recorded), one whose second
-  case ends the process, and a test that fails on its first run in a
-  pod only, whose fix is `Unknown`. A recording `Sandbox` checks that
+  case ends the process after a timer (`Unknown`) and after a microtask
+  (a `JobFailure`), and a test that fails on its first run in a pod
+  only, whose fix is `Unknown`. A recording `Sandbox` checks that
   every pod the verifier caused is `Verify`, has no broker and was
   created from exactly the snapshot of B, T or F (#49's requirement).
 
