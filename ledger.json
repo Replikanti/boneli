@@ -2885,16 +2885,16 @@
    "title": "oci-acceptance: at-size transport headroom against transfer_ms and the witness's CI cost",
    "epic": null,
    "order": 113,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3f4d1b20",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-10T01:31:11+00:00",
+   "note": "",
+   "updated_at": "2026-12-10T01:31:19+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2906,14 +2906,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T23:49:48+00:00",
-   "issue": 243,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #258 open"
-  },
   {
    "at": "2026-12-08T23:50:08+00:00",
    "issue": 196,
@@ -3305,6 +3297,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-10T01:31:19+00:00",
+   "issue": 271,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3f4d1b20",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3330,7 +3330,7 @@
   271
  ],
  "xopen": [],
- "updated_at": "2026-12-10T01:31:11+00:00",
+ "updated_at": "2026-12-10T01:31:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
