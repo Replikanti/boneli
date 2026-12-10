@@ -2885,16 +2885,16 @@
    "title": "oci-acceptance: at-size transport headroom against transfer_ms and the witness's CI cost",
    "epic": null,
    "order": 113,
-   "state": "pr-review",
-   "owner": "3f4d1b20",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 272,
    "note": "PR #272 open",
-   "updated_at": "2026-12-10T02:52:54+00:00",
+   "updated_at": "2026-12-10T03:26:55+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2906,14 +2906,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T00:10:20+00:00",
-   "issue": 259,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-09T00:10:20+00:00",
    "issue": 259,
@@ -3305,6 +3297,14 @@
    "to": "pr-review",
    "by": "dcfe580b",
    "note": "PRs 1-4/8 merged (#263, #264, #267, #268); PR 5 #273 in review"
+  },
+  {
+   "at": "2026-12-10T03:26:55+00:00",
+   "issue": 271,
+   "from": "pr-review",
+   "to": "done",
+   "by": "3f4d1b20",
+   "note": null
   }
  ],
  "open": [
@@ -3326,11 +3326,10 @@
   233,
   248,
   251,
-  266,
-  271
+  266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T03:08:38+00:00",
+ "updated_at": "2026-12-10T03:26:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
