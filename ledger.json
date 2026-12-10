@@ -2738,16 +2738,16 @@
    "title": "Cal.diy baseline: handleMarkNoShow flake on x86_64",
    "epic": null,
    "order": 107,
-   "state": "pr-review",
-   "owner": "1a8fea98",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 280,
    "note": "",
-   "updated_at": "2026-12-10T22:48:27+00:00",
+   "updated_at": "2026-12-10T23:05:17+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2932,14 +2932,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T21:42:41+00:00",
-   "issue": 221,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "ce449bf7",
-   "note": "STOP 2: 3 QA warnings for the operator"
-  },
   {
    "at": "2026-12-10T01:28:16+00:00",
    "issue": 14,
@@ -3331,6 +3323,14 @@
    "to": "plan-review",
    "by": "da66793e",
    "note": null
+  },
+  {
+   "at": "2026-12-10T23:05:17+00:00",
+   "issue": 248,
+   "from": "pr-review",
+   "to": "done",
+   "by": "1a8fea98",
+   "note": null
   }
  ],
  "open": [
@@ -3349,13 +3349,12 @@
   69,
   205,
   233,
-  248,
   251,
   266,
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:55:44+00:00",
+ "updated_at": "2026-12-10T23:05:21+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3365,7 +3364,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796922201,
+  "at": 1796943921,
   "private": false
  },
  "schema": 2,
