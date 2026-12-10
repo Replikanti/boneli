@@ -521,6 +521,24 @@ ADR-052), and a registered dump of 1 GiB carried from the runner's disk
 into a pod (`postgres_data_registered_dump_at_size`, ADR-056), which
 prints the transport, restore and copy times and takes about 4.5 minutes
 on the dev host; the contract and forms tests load registered dumps too.
+On a starved host it judges an expiry of `transfer_ms`, `wall_ms` or the
+statement timeout by its normalized time, the wall time over the
+slowdown W of a witness (#221): a thread that encodes one chunk of the
+load and runs the product's append script with it in a second, small pod,
+busy a fifth of the time, against its 10 s calibration before the load
+pod starts. At most 3/4 of the value the attempt is inconclusive, printed
+and repeated with the bounds scaled by W (at most 5x, at most 3 attempts,
+then it fails with `no verdict`); above, it fails and names the bound. A
+completed attempt must keep the transport, the restore and the copy under
+the values in normalized time and the transport and the restore above a
+quarter of their fastest measured run, the restore must run under the
+configured `wall_ms`, and a tight arm (`transfer_ms` 10 s, about 15 s
+more) must expire inside the append loop with every append under it. The
+witness measures the host, not the path: on a starved host a wait in the
+code is divided by W too, so only an unloaded run (W about 1, as on CI)
+judges waits by the wall time; a calibration on an already busy host
+reads W low and fails the run, never passes it. The loaded run by hand
+is in the test's doc comment.
 Its `agent::` tests run `boneli-agent-claude-code` in
 `node:22` pods on the static shim, with a stub egress broker and a fake
 `claude` sealed through `prepare_binary` (ADR-053): no model and no

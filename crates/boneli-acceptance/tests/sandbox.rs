@@ -39,6 +39,7 @@
 
 mod agent;
 mod replica;
+mod starvation;
 mod support;
 
 use std::fs;
@@ -66,6 +67,8 @@ use boneli_sandbox_linux::{
 };
 use boneli_sys::Parent;
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, Workspace};
+use starvation::witness::{Reader, Witness};
+use starvation::{Expiry, Factor, Judgement, Outcome, Scale, Verdict};
 use support::{
     NODE, OciRootfs, Scratch, TreeRule, dial, environment, name, parent, platform, print_refusals,
 };
@@ -499,10 +502,24 @@ impl DbPod {
         limits: PodLimits,
         workspace: WorkspaceBytes,
     ) -> DbPod {
+        DbPod::start_in(parent(), image, tag, containers, limits, workspace, READY)
+    }
+
+    /// [`Self::start_with`] under this cgroup parent, with this bound on
+    /// PostgreSQL's start.
+    fn start_in(
+        parent: Parent,
+        image: &DataImage,
+        tag: &str,
+        containers: &[&str],
+        limits: PodLimits,
+        workspace: WorkspaceBytes,
+        ready_within: Duration,
+    ) -> DbPod {
         let scratch = Scratch::new(tag);
         let sandbox = Arc::new(
             LinuxSandbox::new(LinuxSandboxConfig {
-                parent: parent(),
+                parent,
                 root: scratch.path("sandbox"),
                 rootfs: Box::new(OciRootfs(Arc::clone(&image.store))),
                 host: HostOverrides {
@@ -551,10 +568,10 @@ impl DbPod {
             if out.status == ExitStatus::Code(0) {
                 break;
             }
-            if ready.elapsed() > READY {
+            if ready.elapsed() > ready_within {
                 let logs = pod.sh("cat /tmp/initdb.log /tmp/postgres.log", &[]);
                 panic!(
-                    "PostgreSQL did not accept connections within {READY:?}:\n{}\n{}",
+                    "PostgreSQL did not accept connections within {ready_within:?}:\n{}\n{}",
                     shown(&out),
                     shown(&logs)
                 );
@@ -679,6 +696,18 @@ impl DbPod {
         .to_owned()
     }
 
+    /// Drops `database`, a template or not, with its sessions.
+    fn drop_database(&self, database: &str) {
+        self.query(
+            "postgres",
+            &format!("ALTER DATABASE {database} IS_TEMPLATE false"),
+        );
+        self.query(
+            "postgres",
+            &format!("DROP DATABASE {database} WITH (FORCE)"),
+        );
+    }
+
     /// What the adapter's seed directory holds in `db`.
     fn seed_files(&self) -> String {
         let out = self.sh("ls -A /tmp/boneli-data 2>/dev/null; true", &[]);
@@ -688,13 +717,15 @@ impl DbPod {
     /// Copies the file `inside` of `db` to `host` in slices of 64 MiB
     /// through exec stdout, so the runner holds one slice at a time, and
     /// registers it: its size and the SHA-256 computed here, which must
-    /// equal the pod's `sha256sum`.
+    /// equal the pod's `sha256sum`. Each slice and the digest run under
+    /// `wall_ms`.
     fn take_out(
         &self,
         inside: &str,
         host: &Path,
         format: DumpFormat,
         transfer_ms: u64,
+        wall_ms: u64,
     ) -> RegisteredDump {
         const SLICE_MIB: u64 = 64;
         let size: u64 = self
@@ -711,7 +742,7 @@ impl DbPod {
                 "exec dd if=\"$1\" bs=1048576 skip=\"$2\" count=64 status=none",
                 &[inside, &skip],
                 Limits {
-                    wall_ms: WALL_MS,
+                    wall_ms,
                     output_bytes: SLICE_MIB << 20,
                 },
             );
@@ -728,7 +759,16 @@ impl DbPod {
         file.sync_all().expect("sync");
         assert_eq!(written, size, "{inside}");
         let sha256 = hex(&hash.finish());
-        let in_pod = self.query_sh("sha256sum < \"$1\"", &[inside]);
+        let in_pod = self.sh_limited(
+            "sha256sum < \"$1\"",
+            &[inside],
+            Limits {
+                wall_ms,
+                output_bytes: 1 << 20,
+            },
+        );
+        assert_eq!(in_pod.status, ExitStatus::Code(0), "{}", shown(&in_pod));
+        let in_pod = String::from_utf8_lossy(&in_pod.stdout);
         assert_eq!(in_pod.split(' ').next(), Some(sha256.as_str()), "{inside}");
         RegisteredDump {
             name: host
@@ -763,6 +803,131 @@ impl DbPod {
     }
 }
 
+/// The witness's pod of the at-size test (#221): one container `w` from
+/// `postgres:17` with no service, next to the load pod under the run's
+/// parent. Its `cpu_millis` is the load pod's, so the witness's pod side
+/// has the load's quota; its storage of 96 MiB fits its memory.
+struct WitnessPod {
+    sandbox: Arc<LinuxSandbox>,
+    id: SandboxId,
+    env: Vec<(String, String)>,
+    _scratch: Scratch,
+}
+
+impl WitnessPod {
+    fn start(parent: Parent, image: &DataImage) -> WitnessPod {
+        let scratch = Scratch::new("witness");
+        let sandbox = Arc::new(
+            LinuxSandbox::new(LinuxSandboxConfig {
+                parent,
+                root: scratch.path("sandbox"),
+                rootfs: Box::new(OciRootfs(Arc::clone(&image.store))),
+                host: HostOverrides {
+                    allow_runner_swap: false,
+                    allow_module_autoload: true,
+                    allow_supplementary_groups: true,
+                    allow_binfmt_interpreters: true,
+                    allow_ext4_fast_commit: false,
+                    allow_yama_ptrace_scope: true,
+                },
+                shim: None,
+                layer_disk_budget: DEFAULT_LAYER_DISK_BUDGET,
+                total_layer_disk_budget: DEFAULT_TOTAL_LAYER_DISK_BUDGET,
+            })
+            .unwrap_or_else(|e| panic!("new: {e}")),
+        );
+        let id = sandbox
+            .create(&SandboxSpec {
+                phase: Phase::Agent,
+                containers: vec![ContainerSpec {
+                    name: name("w"),
+                    rootfs: image.rootfs.clone(),
+                }],
+                workspace: workspace_with("README", b"the witness of the at-size run\n".to_vec()),
+                dependencies: vec![],
+                brokers: vec![],
+                limits: PodLimits {
+                    memory_bytes: 256 << 20,
+                    processes: 64,
+                    cpu_millis: 2_000,
+                    workspace_bytes: 64 << 20,
+                    workspace_inodes: 10_000,
+                    tmp_bytes: 16 << 20,
+                    shm_bytes: 16 << 20,
+                },
+                user: USER,
+            })
+            .unwrap_or_else(|e| panic!("create the witness pod: {e}"));
+        WitnessPod {
+            sandbox,
+            id,
+            env: image.env.clone(),
+            _scratch: scratch,
+        }
+    }
+
+    /// One unit of the load's work: encode a fixed chunk of
+    /// [`starvation::WITNESS_CHUNK`] bytes and run the product's append
+    /// script with it in `w`, writing with `>` so `/tmp` holds one chunk.
+    /// `Err` on a sandbox error or a non-zero exit.
+    fn unit(&self) -> impl FnMut() -> Result<(), String> + Send + 'static {
+        let sandbox = Arc::clone(&self.sandbox);
+        let id = self.id.clone();
+        let env = self.env.clone();
+        // A fixed seed (xorshift64), so every run encodes the same bytes.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let chunk: Vec<u8> = (0..starvation::WITNESS_CHUNK)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        move || {
+            let payload = starvation::encode(&chunk);
+            let command = Command {
+                container: name("w"),
+                program: String::from("/bin/sh"),
+                args: vec![
+                    String::from("-c"),
+                    String::from("printf '%s' \"$1\" | base64 -d > /tmp/w"),
+                    String::from("sh"),
+                    payload,
+                ],
+                environment: env.clone(),
+            };
+            let out = sandbox
+                .exec(
+                    &id,
+                    &command,
+                    &Limits {
+                        wall_ms: MAKE_WALL_MS,
+                        output_bytes: 1 << 20,
+                    },
+                )
+                .map_err(|e| format!("exec: {e}"))?;
+            if out.status == ExitStatus::Code(0) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{:?}; stderr: {}",
+                    out.status,
+                    shortened(&String::from_utf8_lossy(&out.stderr))
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for WitnessPod {
+    fn drop(&mut self) {
+        if let Err(e) = self.sandbox.destroy(&self.id) {
+            println!("data acceptance: at size: destroy the witness pod: {e}");
+        }
+    }
+}
+
 /// The lower-case hex of a digest, as `sha256sum` prints it.
 fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -785,6 +950,19 @@ fn register(path: &Path, bytes: &[u8], format: DumpFormat) -> RegisteredDump {
     }
 }
 
+/// One exec of the adapter, as [`Timed`] saw it.
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    kind: &'static str,
+    /// How long it took.
+    micros: u64,
+    /// The `wall_ms` the adapter handed the sandbox for it.
+    wall_ms: u64,
+    /// When it started and returned, for the witness's factor of its
+    /// span (#221).
+    at: (Instant, Instant),
+}
+
 /// The adapter's sandbox, counting and timing its execs; the appends are
 /// the execs whose script decodes base64.
 struct Timed {
@@ -794,8 +972,8 @@ struct Timed {
     append_micros: AtomicU64,
     /// The slowest exec so far.
     slowest_micros: AtomicU64,
-    /// Every exec: what it was and how long it took, in microseconds.
-    log: Mutex<Vec<(&'static str, u64)>>,
+    /// Every exec: what it was, how long it took and under which limits.
+    log: Mutex<Vec<Record>>,
 }
 
 impl Timed {
@@ -808,6 +986,12 @@ impl Timed {
             slowest_micros: AtomicU64::new(0),
             log: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The records since entry `from` of the log.
+    fn records(&self, from: usize) -> Vec<Record> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log[from..].to_vec()
     }
 
     /// What an exec of the adapter is, by its script and its statements.
@@ -838,8 +1022,8 @@ impl Timed {
         let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         log[from..]
             .iter()
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, t)| *t)
+            .filter(|r| r.kind == kind)
+            .map(|r| r.micros)
             .collect()
     }
 
@@ -864,7 +1048,8 @@ impl Sandbox for Timed {
     ) -> Result<ExecResult, SandboxError> {
         let started = Instant::now();
         let result = self.pod.exec(id, command, limits);
-        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let ended = Instant::now();
+        let micros = u64::try_from((ended - started).as_micros()).unwrap_or(u64::MAX);
         self.execs.fetch_add(1, Ordering::SeqCst);
         self.slowest_micros.fetch_max(micros, Ordering::SeqCst);
         let kind = Timed::kind(command);
@@ -875,7 +1060,12 @@ impl Sandbox for Timed {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((kind, micros));
+            .push(Record {
+                kind,
+                micros,
+                wall_ms: limits.wall_ms,
+                at: (started, ended),
+            });
         result
     }
 
@@ -1814,6 +2004,59 @@ fn spread(mut micros: Vec<u64>) -> String {
 /// and holds none of the dump; the restored rows and their checksum equal
 /// the source's; the database container has loopback only and no route.
 /// Prints what ADR-056's measurement table records.
+///
+/// `transfer_ms` and `wall_ms` are product limits on the adapter's real
+/// clock, so a host that starves the CPU expires them while the code is
+/// fine (#221). An expiry is judged by the normalized time of the span the
+/// limit covers (`starvation`): the whole load call for `transfer_ms`, the
+/// slowest exec of the failing call for `wall_ms` and the statement
+/// timeout. The normalized time is the wall time over max(W, 1), where W
+/// is how much slower a witness ran over the span than in its 10 s
+/// calibration before the load pod starts: a thread that encodes one
+/// chunk of the load and runs the product's append script with it in a
+/// second, small pod, busy a fifth of the time. At most 3/4 of the
+/// acceptance's value (270 s, 45 s, 22.5 s) the attempt is inconclusive:
+/// printed, cleaned up, and repeated in the same pod with both values
+/// scaled by W (at most [`starvation::CAP`]x, rounded up to the second;
+/// the cap when the witness has no factor for the span), at most
+/// [`starvation::ATTEMPTS`] attempts, after which the test fails with `no
+/// verdict`. Above 3/4 it fails and names the bound: each value is 2x the
+/// slowest measured run, so there the code ran at least 1.54x slower than
+/// the slowest unloaded transport once the load is divided out. A
+/// completed attempt keeps the transport, the restore and the copy's
+/// `CREATE` under the acceptance's values in normalized time too (J2), so
+/// wider bounds pass no code that is slow once W is divided out; it keeps
+/// the transport and the restore above a quarter of their fastest measured
+/// run (J3), so a witness that overstated the slowdown cannot empty J2;
+/// and the restore must run under the configured `wall_ms`. The tight arm
+/// then loads the same file under `transfer_ms` 10 s, which must expire
+/// inside the append loop with every append cut to what is left of it.
+/// The witness measures the host, not this path: a wait in the code that
+/// does not slow down with the host is divided by W too, so a run on a
+/// starved host can pass a wait regression that an unloaded run (W about
+/// 1, as on CI) fails.
+///
+/// The run under load, by hand: 24 busy loops and the test in one scope at
+/// 300 % (build first with `--no-run`, and start it only when `heavy.slice`
+/// holds no other scope and nothing else will start before the witness's
+/// reference line: a calibration on a busy host fails the run). The loops
+/// start when the load pod is ready, so the pull and the making of the
+/// dump, whose bounds are hang bounds of the test's own, run unloaded; the
+/// last line is the scope's CPU use over the loaded part.
+///
+/// ```sh
+/// systemd-run --user --scope -q --slice=heavy.slice -p CPUQuota=300% -p MemoryMax=8G -p Delegate=yes \
+///   sh -c 'n=24; scope=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); log=$(mktemp)
+///     env BONELI_SYS_TEST_CGROUP=self cargo test -p boneli-acceptance --test boneli_acceptance_sandbox \
+///       -- --ignored --nocapture postgres_data_registered_dump_at_size >"$log" 2>&1 & test=$!
+///     until grep -q "big-load: PostgreSQL ready" "$log" || ! kill -0 "$test" 2>/dev/null; do sleep 1; done
+///     u0=$(sed -n "s/^usage_usec //p" "$scope/cpu.stat"); t0=$(date +%s); pids=; i=0
+///     while [ "$i" -lt "$n" ]; do timeout 7200 sh -c "while :; do :; done" & pids="$pids $!"; i=$((i + 1)); done
+///     wait "$test"; rc=$?; kill $pids
+///     u1=$(sed -n "s/^usage_usec //p" "$scope/cpu.stat"); t1=$(date +%s)
+///     cat "$log"; rm -f "$log"
+///     echo "scope cpu $(( (u1 - u0) / ((t1 - t0) * 10000) )) % over $((t1 - t0)) s with $n loops"; exit "$rc"'
+/// ```
 #[test]
 #[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
 fn postgres_data_registered_dump_at_size() {
@@ -1932,34 +2175,116 @@ fn postgres_data_registered_dump_at_size() {
         &host.path("big"),
         DumpFormat::DirectoryTar,
         BIG_TRANSFER_MS,
+        MAKE_WALL_MS,
     );
     assert_eq!(big.bytes, AT_SIZE);
     make.sandbox.destroy(&make.id).expect("destroy");
 
+    // The witness of the starvation judgement (#221), calibrated before
+    // the load pod starts. Declared after its pod, so it is dropped first.
+    let witness_pod = WitnessPod::start(parent(), &image);
+    let witness = Witness::start(witness_pod.unit());
+    witness.calibrate();
+
     // The load, into a fresh pod of two containers.
-    let pod = DbPod::start_with(
+    let pod = DbPod::start_in(
+        parent(),
         &image,
         "big-load",
         &["app", "db"],
         big_limits(),
         workspace(),
+        Duration::from_millis(MAKE_WALL_MS),
     );
     let before = pod.sandbox.export(&pod.id).expect("export");
     let timed_pod = Timed::new(&pod.sandbox);
-    let mut config = pod.registered("b", vec![big.clone()]);
-    config.limits = Limits {
-        wall_ms: BIG_WALL_MS,
-        output_bytes: 1 << 20,
+    let judged = Judged {
+        pod: &pod,
+        timed: &timed_pod,
+        witness: &witness,
+        export: &before,
     };
-    let data = PostgresData::new(Arc::clone(&timed_pod), config).expect("config");
-    let from = timed_pod.logged();
-    let (snapshot, load) = timed(|| {
-        data.load(
-            &pod.id,
-            &SnapshotSource::new(String::from("registered:big")),
-        )
-        .unwrap_or_else(|e| panic!("load registered:big: {e}"))
-    });
+    let mut outcomes = Vec::new();
+    let mut notes = Vec::new();
+    let mut bounds = (BIG_TRANSFER_MS, BIG_WALL_MS);
+    let (data, snapshot, copy, load, copied, from, copy_from, load_at) = loop {
+        let i = outcomes.len() + 1;
+        let prefix = format!("b{i}");
+        let (transfer_ms, wall_ms) = bounds;
+        let attempt = judged.load(
+            &prefix,
+            RegisteredDump {
+                transfer_ms,
+                ..big.clone()
+            },
+            wall_ms,
+        );
+        let (call, detail, call_from, call_at, call_took) = match attempt.result {
+            Ok(snapshot) => {
+                let copy_from = timed_pod.logged();
+                let started = Instant::now();
+                let (copied, took) = timed(|| {
+                    attempt
+                        .data
+                        .copy(&snapshot, &RunId::new(String::from("bug-1")))
+                });
+                let at = (started, Instant::now());
+                match copied {
+                    Ok(copy) => {
+                        outcomes.push(Outcome::Complete);
+                        assert_eq!(starvation::verdict(&outcomes), Verdict::Pass);
+                        break (
+                            attempt.data,
+                            snapshot,
+                            copy,
+                            attempt.took,
+                            took,
+                            attempt.from,
+                            copy_from,
+                            attempt.at,
+                        );
+                    }
+                    Err(DataError::Failed { detail }) => {
+                        // The load's snapshot stays; dropped here, so the
+                        // next attempt starts from an empty server.
+                        pod.drop_database(snapshot.as_str());
+                        ("copy", detail, copy_from, at, took)
+                    }
+                    Err(other) => panic!("copy: {other}"),
+                }
+            }
+            Err(detail) => (
+                "load registered:big",
+                detail,
+                attempt.from,
+                attempt.at,
+                attempt.took,
+            ),
+        };
+        let scale = judged.judge(
+            &mut outcomes,
+            call,
+            &detail,
+            (transfer_ms, wall_ms),
+            BIG_TRANSFER_MS,
+            call_from,
+            (call_at, call_took),
+        );
+        bounds = (
+            starvation::next_bound(BIG_TRANSFER_MS, scale, starvation::ROUND_MS),
+            starvation::next_bound(BIG_WALL_MS, scale, starvation::ROUND_MS),
+        );
+        println!(
+            "data acceptance: at size: attempt {i} inconclusive, {}; next transfer_ms {}, wall_ms \
+             {}",
+            scale.describe(),
+            bounds.0,
+            bounds.1
+        );
+        notes.push(format!("attempt {i} starved ({})", scale.describe()));
+        judged.clean(&prefix, &attempt.reader);
+    };
+    let (transfer_ms, wall_ms) = bounds;
     // What the override let through on this host, as the operator's log
     // shows it (ADR-056, D8): nothing where /proc hides processes.
     for overridden in data.overridden() {
@@ -1977,6 +2302,62 @@ fn postgres_data_registered_dump_at_size() {
         "the dump's table name is in the export"
     );
     assert!(pod.seed_files().is_empty(), "{}", pod.seed_files());
+
+    // The restore ran under the configured wall time: the `Limits` handed
+    // to the port are the adapter's only control of it, and the sandbox
+    // kills at them (the contract's `wall-limit`; #221).
+    let records = timed_pod.records(from);
+    let restores: Vec<&Record> = records.iter().filter(|r| r.kind == "restore").collect();
+    assert_eq!(restores.len(), 1, "one restore");
+    for r in &restores {
+        assert!(
+            r.wall_ms == wall_ms,
+            "restore ran under wall_ms {}, not the configured {wall_ms}",
+            r.wall_ms
+        );
+    }
+    // A completed attempt keeps its normalized times under the
+    // acceptance's values (J2), so a repeat with wider bounds passes no
+    // code that is slow once the witness's factor is divided out (#221).
+    let prepare_at = records
+        .iter()
+        .position(|r| r.kind == "prepare")
+        .expect("a prepare");
+    let next_at = records[prepare_at..]
+        .iter()
+        .position(|r| r.kind != "prepare" && r.kind != "append")
+        .map(|k| k + prepare_at)
+        .expect("an exec after the transport");
+    let transport = judged.span(records[prepare_at].at.0, records[next_at].at.0);
+    let restore_span = judged.span(restores[0].at.0, restores[0].at.1);
+    let create = timed_pod
+        .records(copy_from)
+        .into_iter()
+        .find(|r| r.kind == "create")
+        .expect("the copy's create");
+    let create_span = judged.span(create.at.0, create.at.1);
+    for (what, span, acceptance) in [
+        ("transport", &transport, BIG_TRANSFER_MS),
+        ("restore", &restore_span, BIG_WALL_MS),
+        ("copy's create", &create_span, BIG_WALL_MS / 2),
+    ] {
+        assert!(
+            span.n < Duration::from_millis(acceptance),
+            "the {what} took {} in normalized time {}, not under the acceptance's {acceptance} ms",
+            secs(span.n),
+            starvation::witnessed(span.wall, span.factor)
+        );
+    }
+    // J3: the witness did not overstate the path's slowdown so much that
+    // the check above was empty (#221).
+    for (what, span, floor) in [
+        ("transport", &transport, starvation::TRANSPORT_FLOOR_MS),
+        ("restore", &restore_span, starvation::RESTORE_FLOOR_MS),
+    ] {
+        if let Err(e) = starvation::floor(what, span.n, span.factor, floor) {
+            panic!("{e} {}", starvation::witnessed(span.wall, span.factor));
+        }
+    }
 
     let appends = timed_pod.times(from, "append");
     let prepare = timed_pod.times(from, "prepare");
@@ -2019,11 +2400,11 @@ fn postgres_data_registered_dump_at_size() {
         secs(digest),
         secs(extract)
     );
-    let (copy, copied) = timed(|| {
-        data.copy(&snapshot, &RunId::new(String::from("bug-1")))
-            .unwrap_or_else(|e| panic!("copy: {e}"))
-    });
-    let restored = pod.query(copy.as_str(), &sum);
+    let (restored, _) = ok(
+        &pod,
+        psql,
+        &[&format!("--dbname={}", copy.as_str()), "-c", &sum],
+    );
     assert_eq!(restored, source_sum, "rows or checksum differ");
     let size = pod.query(
         "postgres",
@@ -2061,10 +2442,295 @@ fn postgres_data_registered_dump_at_size() {
     );
     let slowest = timed_pod.slowest_micros.load(Ordering::SeqCst);
     println!(
-        "data acceptance: at size: slowest exec {:.3} s; transfer_ms {BIG_TRANSFER_MS}, wall_ms \
-         {BIG_WALL_MS}",
+        "data acceptance: at size: slowest exec {:.3} s; transfer_ms {transfer_ms}, wall_ms \
+         {wall_ms}",
         slowest as f64 / 1e6
     );
+    notes.push(format!("attempt {} ran through", notes.len() + 1));
+    let load_span = judged.span(load_at.0, load_at.1);
+    println!(
+        "data acceptance: at size: {}; witness reference {}, {} units; normalized times: load \
+         call {} {}, transport {} {}, restore {} {}, copy's create {} {}",
+        notes.join(", "),
+        witness.reference().map_or_else(
+            || String::from("none"),
+            |w0| format!("{:.3} ms", w0.as_secs_f64() * 1e3)
+        ),
+        witness.units(),
+        secs(load_span.n),
+        starvation::witnessed(load_span.wall, load_span.factor),
+        secs(transport.n),
+        starvation::witnessed(transport.wall, transport.factor),
+        secs(restore_span.n),
+        starvation::witnessed(restore_span.wall, restore_span.factor),
+        secs(create_span.n),
+        starvation::witnessed(create_span.wall, create_span.factor)
+    );
     data.remove_copy(&copy).expect("remove_copy");
+    pod.drop_database(snapshot.as_str());
+
+    // The tight arm (#221): the same dump under a transfer_ms the append
+    // loop cannot meet, so the loop must enforce it, and each append must
+    // run under what is left of it.
+    let mut outcomes = Vec::new();
+    let mut bounds = (TIGHT_TRANSFER_MS, BIG_WALL_MS);
+    loop {
+        let i = outcomes.len() + 1;
+        let prefix = format!("t{i}");
+        let (transfer_ms, wall_ms) = bounds;
+        let attempt = judged.load(
+            &prefix,
+            RegisteredDump {
+                name: String::from("tight"),
+                transfer_ms,
+                ..big.clone()
+            },
+            wall_ms,
+        );
+        let detail = match attempt.result {
+            Ok(_) => panic!(
+                "a load under transfer_ms {transfer_ms} returned a snapshot: the append loop does \
+                 not enforce transfer_ms"
+            ),
+            Err(detail) => detail,
+        };
+        for (j, r) in timed_pod
+            .records(attempt.from)
+            .iter()
+            .filter(|r| r.kind == "append")
+            .enumerate()
+        {
+            assert!(
+                r.wall_ms <= transfer_ms,
+                "append chunk {} of {} ran under wall_ms {}, above transfer_ms {transfer_ms}",
+                j + 1,
+                AT_SIZE.div_ceil(98_301),
+                r.wall_ms
+            );
+        }
+        let expiry = Expiry::classify(&detail, transfer_ms, wall_ms);
+        if expiry.is_some_and(|e| e.in_append_loop()) {
+            judged.clean(&prefix, &attempt.reader);
+            println!(
+                "data acceptance: at size: tight arm, attempt {i}: transfer_ms {transfer_ms} \
+                 expired inside the append loop after {}: {}",
+                secs(attempt.took),
+                shortened(&detail)
+            );
+            break;
+        }
+        let scale = judged.judge(
+            &mut outcomes,
+            "load registered:tight",
+            &detail,
+            (transfer_ms, wall_ms),
+            TIGHT_TRANSFER_MS,
+            attempt.from,
+            (attempt.at, attempt.took),
+        );
+        bounds = (
+            starvation::next_bound(TIGHT_TRANSFER_MS, scale, starvation::ROUND_MS),
+            starvation::next_bound(BIG_WALL_MS, scale, starvation::ROUND_MS),
+        );
+        println!(
+            "data acceptance: at size: tight arm, attempt {i} inconclusive, {}; next transfer_ms \
+             {}, wall_ms {}",
+            scale.describe(),
+            bounds.0,
+            bounds.1
+        );
+        judged.clean(&prefix, &attempt.reader);
+    }
+    // The witness stops before its pod goes.
+    drop(witness);
+    drop(witness_pod);
     pod.sandbox.destroy(&pod.id).expect("destroy");
+}
+
+/// `transfer_ms` of the tight arm (#221): it must expire inside the append
+/// loop. At the fastest append measured (3.0 ms) the 10,924 appends alone
+/// take 32.8 s, 3.3x the bound; the slowest prepare measured (31.4 ms) is
+/// 318x below it, 19.6x at the worst step factor measured under load
+/// (16.3x).
+const TIGHT_TRANSFER_MS: u64 = 10_000;
+
+/// At most the first 4 KiB of a detail, for a line that is printed.
+fn shortened(detail: &str) -> &str {
+    let mut end = detail.len().min(4096);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
+}
+
+/// One load of an attempt.
+struct Attempt {
+    data: PostgresData<Timed>,
+    /// The log entry where its execs start.
+    from: usize,
+    /// The snapshot, or the detail of `DataError::Failed`.
+    result: Result<SnapshotId, String>,
+    took: Duration,
+    /// When the call started and returned.
+    at: (Instant, Instant),
+    /// The threads before the call, so its reader is the new one.
+    reader: Reader,
+}
+
+/// A span as the witness judges it (#221).
+struct Span {
+    wall: Duration,
+    factor: Option<Factor>,
+    /// The normalized time, wall / max(W, 1).
+    n: Duration,
+}
+
+/// The at-size load pod and the witness of the starvation judgement
+/// (#221).
+struct Judged<'a> {
+    pod: &'a DbPod,
+    timed: &'a Arc<Timed>,
+    witness: &'a Witness,
+    /// The pod's export before the first load.
+    export: &'a [u8],
+}
+
+impl Judged<'_> {
+    /// A new adapter with `prefix` and `wall_ms`, and a load of `dump`.
+    fn load(&self, prefix: &str, dump: RegisteredDump, wall_ms: u64) -> Attempt {
+        let source = SnapshotSource::new(format!("registered:{}", dump.name));
+        let mut config = self.pod.registered(prefix, vec![dump]);
+        config.limits = Limits {
+            wall_ms,
+            output_bytes: 1 << 20,
+        };
+        let data = PostgresData::new(Arc::clone(self.timed), config).expect("config");
+        let reader = Reader::arm();
+        let from = self.timed.logged();
+        let started = Instant::now();
+        let result = data.load(&self.pod.id, &source);
+        let ended = Instant::now();
+        let result = result.map_err(|e| match e {
+            DataError::Failed { detail } => detail,
+            other => panic!("load {}: {other}", source.as_str()),
+        });
+        Attempt {
+            data,
+            from,
+            result,
+            took: ended - started,
+            at: (started, ended),
+            reader,
+        }
+    }
+
+    /// The witness's factor of `[a, b]`; a witness whose unit failed
+    /// fails the test, never inconclusive.
+    fn factor(&self, a: Instant, b: Instant) -> Option<Factor> {
+        self.witness
+            .factor(a, b)
+            .unwrap_or_else(|failed| panic!("{failed}"))
+    }
+
+    /// The span `[a, b]`, its factor and its normalized time.
+    fn span(&self, a: Instant, b: Instant) -> Span {
+        let wall = b.saturating_duration_since(a);
+        let factor = self.factor(a, b);
+        Span {
+            wall,
+            factor,
+            n: starvation::normalized(wall, factor),
+        }
+    }
+
+    /// Judges the failure `detail` of `call` under `(transfer_ms, wall_ms)`
+    /// whose execs start at entry `from`: a failure that is no expiry of
+    /// a product limit, a cleanup that failed, or an expiry whose
+    /// normalized time is above 3/4 of the acceptance's value fails the
+    /// test, and so does the last starved attempt. Otherwise the attempt
+    /// is starved: printed, and its scale returned. The span is the whole
+    /// call (`call`: when it ran, how long) for `transfer_ms`, the slowest
+    /// exec of the call for the others.
+    #[allow(clippy::too_many_arguments)]
+    fn judge(
+        &self,
+        outcomes: &mut Vec<Outcome>,
+        call: &str,
+        detail: &str,
+        (transfer_ms, wall_ms): (u64, u64),
+        transfer_acceptance: u64,
+        from: usize,
+        (at, took): ((Instant, Instant), Duration),
+    ) -> Scale {
+        let i = outcomes.len() + 1;
+        let Some(expiry) = Expiry::classify(detail, transfer_ms, wall_ms) else {
+            panic!("{call}: {detail}");
+        };
+        assert!(
+            !detail.contains("may remain"),
+            "{call}: its cleanup failed: {detail}"
+        );
+        let (acceptance, bound) = match expiry {
+            Expiry::Transfer { .. } => (transfer_acceptance, transfer_ms),
+            Expiry::Wall => (BIG_WALL_MS, wall_ms),
+            Expiry::Statement => (BIG_WALL_MS / 2, wall_ms / 2),
+        };
+        let (wall, (a, b)) = match expiry {
+            Expiry::Transfer { .. } => (took, at),
+            Expiry::Wall | Expiry::Statement => self
+                .timed
+                .records(from)
+                .iter()
+                .max_by_key(|r| r.micros)
+                .map_or((took, at), |r| (Duration::from_micros(r.micros), r.at)),
+        };
+        let factor = self.factor(a, b);
+        let figures = format!(
+            "{} {bound} expired in normalized time {} {}",
+            expiry.name(),
+            secs(starvation::normalized(wall, factor)),
+            starvation::witnessed(wall, factor)
+        );
+        let judgement = starvation::judge(acceptance, wall, factor);
+        outcomes.push(match judgement {
+            Judgement::Starved(_) => Outcome::Starved,
+            Judgement::Slow => Outcome::Slow,
+        });
+        match (starvation::verdict(outcomes), judgement) {
+            (Verdict::Fail(_), _) => panic!(
+                "{call}, attempt {i}: {figures}, above 3/4 of {acceptance} ms: not starvation; \
+                 {detail}"
+            ),
+            (Verdict::Undecided, _) => panic!(
+                "no verdict: {call}: {} attempts expired a limit while starved, the last: \
+                 {figures}, at most 3/4 of {acceptance} ms; {detail}",
+                starvation::ATTEMPTS
+            ),
+            (Verdict::Repeat, Judgement::Starved(scale)) => {
+                println!(
+                    "data acceptance: at size: {call}, attempt {i} inconclusive: {figures}, at \
+                     most 3/4 of {acceptance} ms; {}",
+                    shortened(detail)
+                );
+                scale
+            }
+            (verdict, judgement) => unreachable!("{verdict:?} after {judgement:?}"),
+        }
+    }
+
+    /// After a starved attempt: the failure cleaned up after itself, and
+    /// the load's reader has ended, so the next load of the same file is
+    /// not refused (ADR-059, D2).
+    fn clean(&self, prefix: &str, reader: &Reader) {
+        let seed = self.pod.seed_files();
+        assert!(seed.is_empty(), "seed files left: {seed}");
+        let left = self.pod.databases(prefix);
+        assert!(left.is_empty(), "databases left: {left}");
+        let export = self.pod.sandbox.export(&self.pod.id).expect("export");
+        assert!(export == self.export, "the export changed");
+        assert!(
+            reader.wait_gone(Duration::from_millis(MAKE_WALL_MS)),
+            "the reader of the load did not end within {MAKE_WALL_MS} ms"
+        );
+    }
 }
