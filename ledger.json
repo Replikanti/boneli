@@ -146,10 +146,10 @@
    "epic": 25,
    "order": 24,
    "state": "implementing",
-   "owner": "826ce4c2",
+   "owner": "7e61838b",
    "pr": 261,
-   "note": "PR 1 #239 + PR 2 #261 merged; PR 3 plan approved (3a port+format, 3b gate); implementing 3a",
-   "updated_at": "2026-12-09T20:31:13+00:00",
+   "note": "taken over from 826ce4c2",
+   "updated_at": "2026-12-10T05:04:57+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T00:10:20+00:00",
-   "issue": 259,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e3846740",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-09T00:11:49+00:00",
    "issue": 259,
    "from": "claimed",
@@ -3305,6 +3297,14 @@
    "to": "done",
    "by": "3f4d1b20",
    "note": null
+  },
+  {
+   "at": "2026-12-10T05:04:57+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "7e61838b",
+   "note": "taken over from 826ce4c2"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T03:26:58+00:00",
+ "updated_at": "2026-12-10T05:04:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
