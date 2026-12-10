@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use boneli_app::{BuildEnvironmentError, replay_build};
+use boneli_app::{BuildEnvironmentError, StoreError, replay_build};
 use boneli_domain::{BuildOutcome, BuildStage};
 use boneli_replay_check::build_app::{
     BuildAppScenario, BuildCall, BuildFaultKind, BuildPlayed, fault_scenarios, hand_written, play,
@@ -217,6 +217,10 @@ fn every_fault_fails_closed() {
                     matches!(
                         (error, kind),
                         (BuildEnvironmentError::Store(_), BuildFaultKind::Store(_))
+                            | (
+                                BuildEnvironmentError::Unwritable { .. },
+                                BuildFaultKind::Store(StoreError::Unwritable { .. })
+                            )
                             | (
                                 BuildEnvironmentError::Evidence(_),
                                 BuildFaultKind::Evidence(_)

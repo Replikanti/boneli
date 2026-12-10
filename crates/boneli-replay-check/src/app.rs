@@ -239,7 +239,10 @@ pub fn every_store_error() -> Vec<StoreError> {
             StoreError::InvalidRunId => Some(StoreError::Unavailable {
                 detail: String::from(FAULT),
             }),
-            StoreError::Unavailable { .. } => None,
+            StoreError::Unavailable { .. } => Some(StoreError::Unwritable {
+                detail: String::from(FAULT),
+            }),
+            StoreError::Unwritable { .. } => None,
         };
         all.push(error);
     }
@@ -307,6 +310,7 @@ impl FaultKind {
             FaultKind::Store(StoreError::InvalidRunId) => "invalid-run-id",
             FaultKind::Store(StoreError::Unavailable { .. })
             | FaultKind::Evidence(EvidenceError::Unavailable { .. }) => "unavailable",
+            FaultKind::Store(StoreError::Unwritable { .. }) => "unwritable",
             FaultKind::Evidence(EvidenceError::NotFound) => "not-found",
             FaultKind::Evidence(EvidenceError::InvalidReference) => "invalid-reference",
             FaultKind::Evidence(EvidenceError::Corrupted) => "corrupted",
@@ -738,6 +742,9 @@ pub fn render_app_errors() -> String {
         StoreError::Unavailable {
             detail: unavailable(),
         },
+        StoreError::Unwritable {
+            detail: unavailable(),
+        },
     ];
     let evidence = [
         EvidenceError::NotFound,
@@ -833,6 +840,10 @@ pub fn render_app_errors() -> String {
         BuildEnvironmentError::Evidence(EvidenceError::Corrupted),
         BuildEnvironmentError::Domain(DomainError::InvalidCommitSha),
         BuildEnvironmentError::Store(StoreError::AlreadyExists),
+        BuildEnvironmentError::Unwritable {
+            event: BuildEventKind::TrialFinished,
+            detail: String::from("the line would be 8400114 bytes"),
+        },
         BuildEnvironmentError::Stalled(BuildEventKind::PlantsFinished),
         BuildEnvironmentError::Leaked {
             error: Box::new(BuildEnvironmentError::Store(StoreError::AlreadyExists)),

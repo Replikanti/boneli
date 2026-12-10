@@ -13,7 +13,7 @@ use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
 
 use crate::support::{
     Fresh, TempDir, append_raw, id, log_path, marker, names_in, sha256_hex, start,
-    unavailable_detail,
+    unavailable_detail, unwritable_detail,
 };
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -335,7 +335,7 @@ fn line_limit_boundary() {
         Ok(log_of(vec![marker(1), at_limit.clone()]))
     );
     let over = detail(MAX_LINE_BYTES - empty.len() + 1);
-    let refused = unavailable_detail(fresh.append(&run, &over));
+    let refused = unwritable_detail(fresh.append(&run, &over));
     assert!(refused.contains(&MAX_LINE_BYTES.to_string()), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), bytes);
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), at_limit])));
@@ -365,7 +365,7 @@ fn value_limit_boundary() {
         .append(&run, &triage(MAX_VALUES - 11))
         .expect("exactly the value limit");
     let before = std::fs::read(&path).expect("read");
-    let refused = unavailable_detail(fresh.append(&run, &triage(MAX_VALUES - 10)));
+    let refused = unwritable_detail(fresh.append(&run, &triage(MAX_VALUES - 10)));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(
@@ -400,7 +400,7 @@ fn citation_value_limit_with_transcript() {
         .append(&run, &proposed(13_105))
         .expect("13,105 citations fit");
     let before = std::fs::read(&path).expect("read");
-    let refused = unavailable_detail(fresh.append(&run, &proposed(13_106)));
+    let refused = unwritable_detail(fresh.append(&run, &proposed(13_106)));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(
@@ -479,7 +479,9 @@ fn error_details_never_echo_content() {
         },
         base: CommitSha::parse(SHA).expect("sha"),
     };
-    let mut errors = vec![fresh.append(&run, &ticket).expect_err("over the limit")];
+    let over = fresh.append(&run, &ticket).expect_err("over the limit");
+    assert!(matches!(over, StoreError::Unwritable { .. }), "{over:?}");
+    let mut errors = Vec::new();
     let lines = [
         format!("{{\"event\":\"QuestionsPosted\",\"{SECRET}\":\"x\"}}"),
         format!("{{\"event\":\"{SECRET}\"}}"),
@@ -500,6 +502,8 @@ fn error_details_never_echo_content() {
         assert!(!shown.contains(SECRET), "{shown}");
         assert!(matches!(error, StoreError::Unavailable { .. }), "{shown}");
     }
+    let shown = format!("{over} {over:?}");
+    assert!(!shown.contains(SECRET), "{shown}");
 }
 
 /// The events of a short run, each kind that carries a transcript once.
@@ -662,7 +666,7 @@ fn patch_verdict_line_bound() {
     let fits = worst_case_check(488);
     fresh.append(&run, &fits).expect("488 changes fit");
     let before = std::fs::read(&path).expect("read");
-    let refused = unavailable_detail(fresh.append(&run, &worst_case_check(489)));
+    let refused = unwritable_detail(fresh.append(&run, &worst_case_check(489)));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), fits])));

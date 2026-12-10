@@ -398,3 +398,135 @@ fn oversized_git_error_is_recorded() {
         "the fix is never verified"
     );
 }
+
+/// The build logs of the build corpus (ADR-072, D10): every log a scenario
+/// of the hand-written set and the fault matrix left in the memory store
+/// is written to a file store of its own, the store is dropped and
+/// reopened, and each log loads as it was written; the log of every build
+/// the use case returned replays from disk (`replay_build`) to that build.
+/// Every event kind is stored at least once.
+#[test]
+fn build_logs_replay_from_disk() {
+    use boneli_app::{BuildStore, replay_build};
+    use boneli_domain::BuildEventKind;
+    use boneli_replay_check::build_app;
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new("build-corpus");
+    let mut kinds = BTreeSet::new();
+    let mut builds = 0;
+    for scenario in build_app::scenarios() {
+        let played = build_app::play(&scenario);
+        let root = tmp.0.join(&scenario.name);
+        {
+            let store = FsStore::open(&root).expect("open");
+            for (id, log) in &played.logs {
+                BuildStore::create(&store, id, &log.start).expect("create");
+                for event in &log.events {
+                    BuildStore::append(&store, id, event).expect("append");
+                }
+            }
+        }
+        let store = FsStore::open(&root).expect("reopen");
+        for (id, log) in &played.logs {
+            let loaded = BuildStore::load(&store, id).expect("load");
+            assert_eq!(&loaded, log, "{}: {id:?}", scenario.name);
+            kinds.extend(loaded.events.iter().map(|e| e.kind()));
+        }
+        for report in played.results.iter().flatten() {
+            let id = report.build.id();
+            let loaded = BuildStore::load(&store, id).expect("the build was logged");
+            let (replayed, _) = replay_build(id, &loaded).expect("replays from disk");
+            assert_eq!(replayed, report.build, "{}", scenario.name);
+            builds += 1;
+        }
+    }
+    assert!(builds > 4, "{builds}");
+    let all: BTreeSet<BuildEventKind> = BuildEventKind::ALL.into_iter().collect();
+    assert_eq!(kinds, all);
+}
+
+/// Review run 1 of #274, finding 1, end to end on the file store: the
+/// agent's answers that ended the build with a store error before the
+/// bounds of ADR-072 D10 (a question of 1,400,000 escaped bytes, 21,843
+/// plans) now end it as a question and as a refused attempt, and the log
+/// on disk replays to the build.
+#[test]
+fn oversized_answers_end_builds_on_disk() {
+    use boneli_app::{
+        BuildEnvironment, BuildStore, EnvironmentProposal, ProposalReport, Source, replay_build,
+    };
+    use boneli_domain::{AttemptRefusal, BuildOutcome, BuildStage, SuitePlan, TrialStep};
+    use boneli_memory::{
+        GitCommit, MemoryEgress, MemoryEnvironmentAgent, MemoryReplica, MemoryTally, Response,
+    };
+    use boneli_replay_check::build_app;
+
+    let question = EnvironmentProposal::Question {
+        text: "\u{1}".repeat(1_400_000),
+    };
+    let plans = EnvironmentProposal::Config {
+        bytes: b"cfg".to_vec(),
+        suites: (0..21_843)
+            .map(|k| SuitePlan {
+                suite: format!("s{k}"),
+                runner: String::from("memory"),
+            })
+            .collect(),
+    };
+    for (tag, proposal) in [("question", question), ("plans", plans)] {
+        let tmp = TempDir::new(tag);
+        let root = tmp.0.join("store");
+        let store = FsStore::open(&root).expect("open");
+        let agent = MemoryEnvironmentAgent::new(vec![Response::Answer(ProposalReport {
+            proposal,
+            cost_micro_usd: 1,
+        })]);
+        let tally = std::sync::Arc::new(MemoryTally::new());
+        let replica = MemoryReplica::new(vec![(b"cfg".to_vec(), build_app::sound())])
+            .with_policy(build_app::policy())
+            .with_tally(std::sync::Arc::clone(&tally));
+        let git = MemoryGit::new(vec![GitCommit {
+            repo: RepoUrl::new(String::from(build_app::REPO)),
+            sha: build_app::commit(),
+            files: build_app::tree(),
+        }]);
+        let egress = MemoryEgress::new();
+        let evidence = MemoryEvidence::new();
+        let clock = StepClock::new(1_000, 10);
+        let ids = SequentialIds::new();
+        let report = BuildEnvironment {
+            agent: &agent,
+            replica: &replica,
+            git: &git,
+            egress: &egress,
+            tally: &*tally,
+            builds: &store,
+            evidence: &evidence,
+            clock: &clock,
+            ids: &ids,
+        }
+        .run(build_app::request(Source::Agent, 1))
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+        match (tag, report.build.stage()) {
+            ("question", BuildStage::Done(BuildOutcome::Question { text })) => {
+                assert!(text.len() <= MAX_DETAIL_BYTES);
+            }
+            ("plans", BuildStage::Done(BuildOutcome::Exhausted { attempts: 1 })) => {
+                assert!(matches!(
+                    report.build.feedback()[0].refusal,
+                    AttemptRefusal::Step {
+                        step: TrialStep::Check,
+                        ..
+                    }
+                ));
+            }
+            (_, stage) => panic!("{tag}: {stage:?}"),
+        }
+        drop(store);
+        let log = BuildStore::load(&FsStore::open(&root).expect("reopen"), report.build.id())
+            .expect("load");
+        let (replayed, _) = replay_build(report.build.id(), &log).expect("replays");
+        assert_eq!(replayed, report.build, "{tag}");
+    }
+}

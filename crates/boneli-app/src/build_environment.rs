@@ -22,6 +22,11 @@ use boneli_domain::{
     Usage,
 };
 
+use crate::build_bounds::{
+    MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_EGRESS_HOSTS, MAX_EVIDENCE_REF_BYTES,
+    MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES, cut_name, logged_plans,
+    logged_plant_run, logged_refused, plan_is_over, plant_detail, voided_detail,
+};
 use crate::build_store::{BuildStart, BuildStore};
 use crate::clock::Clock;
 use crate::egress::{Egress, EgressSession};
@@ -34,7 +39,7 @@ use crate::evidence::{Evidence, EvidenceError};
 use crate::git::{CheckoutId, Git, RepoUrl};
 use crate::ids::Ids;
 use crate::image::ImageOrigin;
-use crate::job::cap_detail;
+use crate::job::{cap_detail, cap_text};
 use crate::path::{RelativePath, TreePath};
 use crate::replica::{
     Adoption, CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
@@ -147,6 +152,17 @@ pub enum BuildEnvironmentError {
     Domain(DomainError),
     /// The build store failed.
     Store(StoreError),
+    /// The build store cannot hold an event within its limits
+    /// (`StoreError::Unwritable`): an event over the bounds of ADR-072
+    /// D10, which every event the builder makes is within, so only a
+    /// bound missed in the builder or a store with smaller limits reaches
+    /// it. Nothing of the event was written.
+    Unwritable {
+        /// The event's kind; `Requested` for the log's header.
+        event: BuildEventKind,
+        /// Which limit, as the store reports it.
+        detail: String,
+    },
     /// No command is left, but the build waits for this event kind.
     Stalled(BuildEventKind),
     /// The build ended in `error` and left layers it could not release,
@@ -173,6 +189,10 @@ impl fmt::Display for BuildEnvironmentError {
                 write!(f, "the build rejected the input: {error}")
             }
             BuildEnvironmentError::Store(error) => write!(f, "the build store failed: {error}"),
+            BuildEnvironmentError::Unwritable { event, detail } => write!(
+                f,
+                "the build store cannot hold the {event:?} event within its limits: {detail}"
+            ),
             BuildEnvironmentError::Stalled(kind) => {
                 write!(
                     f,
@@ -686,7 +706,7 @@ fn plant_run(result: Result<TestReport, ReplicaError>) -> PlantRun {
         Err(ReplicaError::NoReport { .. }) => return PlantRun::NoReport,
         Err(error) => {
             return PlantRun::Refused {
-                detail: cap_detail(error.to_string()),
+                detail: plant_detail(error.to_string()),
             };
         }
     };
@@ -813,6 +833,12 @@ fn request_problem(request: &BuildRequest) -> Option<String> {
         if is_blank(&runner.name) {
             return Some(format!("runner {k} has a blank name"));
         }
+        if runner.name.len() > MAX_BUILD_NAME_BYTES {
+            return Some(format!(
+                "runner {k} has a name over {MAX_BUILD_NAME_BYTES} bytes, which no plan can \
+                 name within a suite name's bound (ADR-072, D10)"
+            ));
+        }
         if request.runners[..k].iter().any(|r| r.name == runner.name) {
             return Some(format!("the runner {:?} is named twice", runner.name));
         }
@@ -905,7 +931,6 @@ impl BuildEnvironment<'_> {
             Source::Agent => (ImageOrigin::Agent, None, BuildSource::Agent),
             Source::Operator(config) => {
                 let stored = self
-                    .evidence
                     .put(&config.bytes)
                     .map_err(BuildEnvironmentError::Evidence)?;
                 (
@@ -927,10 +952,10 @@ impl BuildEnvironment<'_> {
             .map_err(BuildEnvironmentError::Domain)?;
         self.builds
             .create(&id, &BuildStart { limits: budget })
-            .map_err(BuildEnvironmentError::Store)?;
+            .map_err(store_error(BuildEventKind::Requested))?;
         self.builds
             .append(&id, &requested)
-            .map_err(BuildEnvironmentError::Store)?;
+            .map_err(store_error(BuildEventKind::Requested))?;
         let mut session = Session {
             repo,
             commit,
@@ -998,7 +1023,7 @@ impl BuildEnvironment<'_> {
                 .map_err(BuildEnvironmentError::Domain)?;
             self.builds
                 .append(id, &event)
-                .map_err(BuildEnvironmentError::Store)?;
+                .map_err(store_error(event.kind()))?;
             build = next;
             commands.extend(more.iter().cloned());
             queue.extend(more);
@@ -1052,7 +1077,8 @@ impl BuildEnvironment<'_> {
     /// (ADR-004, D5): its cost and the difference of the readings are its
     /// usage. A first reading below the build's previous one ends the
     /// build as `JobFailed` before the step runs; a second one below the
-    /// first ends it with duration 0 and the step's cost.
+    /// first ends it with duration 0 and the step's cost, its detail
+    /// keeping a trial's exempted pulls or the step's own failure first.
     fn measured(
         &self,
         session: &mut Session,
@@ -1069,8 +1095,21 @@ impl BuildEnvironment<'_> {
         let after = self.clock.now_ms();
         session.last = Some(after);
         let Some(duration_ms) = after.checked_sub(before) else {
+            let clock = format!("the clock went backwards: {before} ms, then {after} ms");
+            // The step's result is dropped, but not what a prepare ran
+            // under an exemption (ADR-032 S5, D1): a trial's pulls lead
+            // the detail, and a failed step's detail, which leads with
+            // them already, comes first.
+            let detail = match &result {
+                Ok(Produced::Trial { exemptions, .. }) => match exempted_pulls(exemptions) {
+                    Some(pulls) => format!("{pulls}; {clock}"),
+                    None => clock,
+                },
+                Ok(_) => clock,
+                Err(failed) => format!("{failed}; then {clock}"),
+            };
             return BuildEvent::JobFailed {
-                detail: format!("the clock went backwards: {before} ms, then {after} ms"),
+                detail: cap_detail(detail),
                 usage: Usage {
                     cost_micro_usd,
                     duration_ms: 0,
@@ -1127,16 +1166,22 @@ impl BuildEnvironment<'_> {
         let cost = report.cost_micro_usd;
         let produced = match report.proposal {
             EnvironmentProposal::Config { bytes, suites } => self
-                .evidence
                 .put(&bytes)
                 .map_err(|e| format!("storing the proposal failed: {e}"))
-                .map(|config| Produced::Proposal(Proposal::Config { config, suites })),
+                .map(|config| {
+                    // Over-long plans stay over their bounds as logged,
+                    // and `counted_plan` refuses them at `Check` (D10).
+                    Produced::Proposal(Proposal::Config {
+                        config,
+                        suites: logged_plans(suites),
+                    })
+                }),
             EnvironmentProposal::Question { text } if is_blank(&text) => {
                 Err(String::from("the agent asked a blank question"))
             }
-            EnvironmentProposal::Question { text } => {
-                Ok(Produced::Proposal(Proposal::Question { text }))
-            }
+            EnvironmentProposal::Question { text } => Ok(Produced::Proposal(Proposal::Question {
+                text: cap_detail(text),
+            })),
         };
         (cost, produced)
     }
@@ -1189,6 +1234,9 @@ impl BuildEnvironment<'_> {
             Ok(hosts) => hosts,
             Err(error) => return Ok(early(refused(TrialStep::Check, error.to_string()))),
         };
+        if let Some(detail) = hosts_problem(&hosts) {
+            return Ok(early(refused(TrialStep::Check, detail)));
+        }
         // An agent's prepare sees the commit with the counted cases at the
         // end of every test file and no token (D13): a copy it keeps for
         // a later step sends lines of no token of the run.
@@ -1216,7 +1264,7 @@ impl BuildEnvironment<'_> {
             &WorkspaceBytes::new(workspace),
             opened.as_ref().map(|s| s.broker.clone()),
         );
-        let exemptions = report
+        let exemptions: Vec<ExemptionRecord> = report
             .exemptions
             .iter()
             .map(|e| ExemptionRecord {
@@ -1227,7 +1275,16 @@ impl BuildEnvironment<'_> {
                 scope: e.exemption.scope.clone(),
             })
             .collect();
-        let egress = match opened.map(|s| self.close_egress(&s)).transpose() {
+        let (exemptions, over) = logged_exemptions(exemptions);
+        // An exempted pull ran in the Prepare pod however the trial ends
+        // (ADR-032 S5, D1): a job that fails from here on logs it first in
+        // its detail, ahead of anything `cap_detail` could cut.
+        let pulls = exempted_pulls(&exemptions);
+        let failed = |detail: String| match &pulls {
+            Some(pulls) => format!("{pulls}; {detail}"),
+            None => detail,
+        };
+        let egress = match opened.map(|s| self.close_egress(&s, &hosts)).transpose() {
             Ok(egress) => egress,
             Err(detail) => {
                 // The layer the prepare made has no later step to release
@@ -1241,24 +1298,36 @@ impl BuildEnvironment<'_> {
                         prepared.as_str()
                     );
                     session.cleanup.push(note.clone());
-                    return Err(format!("{detail}; {note}"));
+                    return Err(failed(format!("{detail}; {note}")));
                 }
-                return Err(detail);
+                return Err(failed(detail));
             }
         };
         let prepared = match report.result {
             Ok(prepared) => prepared,
             Err(error) => {
+                let detail = match over {
+                    Some(over) => format!("{error}; {over}"),
+                    None => error.to_string(),
+                };
                 return Ok(Produced::Trial {
                     exemptions,
                     egress,
-                    result: refused(TrialStep::Prepare, error.to_string()),
+                    result: refused(TrialStep::Prepare, detail),
                 });
             }
         };
         session.layer = Some((attempt, prepared));
+        if let Some(over) = over {
+            let result = self.release_after(session, refused(TrialStep::Prepare, over));
+            return Ok(Produced::Trial {
+                exemptions,
+                egress,
+                result,
+            });
+        }
         let counted = (session.origin == ImageOrigin::Agent).then_some((&config, plans));
-        let mut result = self.pod_run(session, attempt, 1, counted)?;
+        let mut result = self.pod_run(session, attempt, 1, counted).map_err(failed)?;
         if matches!(result, TrialResult::Refused { .. }) {
             result = self.release_after(session, result);
         }
@@ -1270,19 +1339,41 @@ impl BuildEnvironment<'_> {
     }
 
     /// Closes the prepare's egress session and stores its log.
-    fn close_egress(&self, session: &EgressSession) -> Result<EgressSummary, String> {
+    ///
+    /// The record's connections name each host once, and only hosts the
+    /// session allowed (the `Egress` contract), so they are as many as
+    /// `hosts` at most; one that does not breaks the contract and fails
+    /// the job. The refused hosts are kept as [`logged_refused`] keeps
+    /// them (D10).
+    fn close_egress(
+        &self,
+        session: &EgressSession,
+        hosts: &[String],
+    ) -> Result<EgressSummary, String> {
         let record = self
             .egress
             .close(session)
             .map_err(|e| format!("closing the egress session failed: {e}"))?;
+        for (k, (host, _)) in record.connections.iter().enumerate() {
+            let shown = cap_text(host.clone(), MAX_HOST_BYTES);
+            if !hosts.contains(host) {
+                return Err(format!(
+                    "the egress record names {shown:?}, which the session did not allow"
+                ));
+            }
+            if record.connections[..k].iter().any(|(h, _)| h == host) {
+                return Err(format!("the egress record names {shown:?} twice"));
+            }
+        }
         let log = self
-            .evidence
             .put(&record.log)
             .map_err(|e| format!("storing the egress log failed: {e}"))?;
+        let (refused, refused_left_out) = logged_refused(record.refused);
         Ok(EgressSummary {
             log,
             connections: record.connections,
-            refused: record.refused,
+            refused,
+            refused_left_out,
         })
     }
 
@@ -1459,10 +1550,36 @@ impl BuildEnvironment<'_> {
         base: &CheckoutId,
     ) -> Result<Result<Planned, (TrialStep, String)>, String> {
         let check = |detail: String| Ok(Err((TrialStep::Check, detail)));
+        if plans.len() > MAX_BUILD_SUITES {
+            return check(format!(
+                "the proposal has more than {MAX_BUILD_SUITES} plans: a configuration has at \
+                 most {MAX_BUILD_SUITES} suites, one plan each"
+            ));
+        }
+        if let Some(plan) = plans.iter().find(|p| plan_is_over(p)) {
+            return check(format!(
+                "the plan for the suite {:?} with the runner {:?} names a suite or a runner \
+                 over {MAX_BUILD_NAME_BYTES} bytes",
+                plan.suite, plan.runner
+            ));
+        }
         let suites = match self.replica.suites(config) {
             Ok(suites) => suites,
             Err(error) => return check(format!("the configuration's suites: {error}")),
         };
+        if suites.len() > MAX_BUILD_SUITES {
+            return check(format!(
+                "the configuration has {} suites, more than the {MAX_BUILD_SUITES} a build \
+                 logs",
+                suites.len()
+            ));
+        }
+        if let Some(info) = suites.iter().find(|s| s.name.len() > MAX_BUILD_NAME_BYTES) {
+            return check(format!(
+                "the configuration has the suite {:?}, a name over {MAX_BUILD_NAME_BYTES} bytes",
+                cut_name(info.name.clone())
+            ));
+        }
         let runner_of = |plan: &SuitePlan| {
             session
                 .runners
@@ -1692,7 +1809,10 @@ impl BuildEnvironment<'_> {
                     .count();
                 (r.suite.clone(), u64::try_from(n).unwrap_or(u64::MAX))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if let Some(detail) = passed_problem(&passed) {
+            return refused(TrialStep::Baseline, detail);
+        }
         match self.changes(pod, base) {
             Ok(changes) => {
                 let touched: Vec<&str> = changes
@@ -1771,7 +1891,7 @@ impl BuildEnvironment<'_> {
                     pod,
                     selection: *selection,
                     run: PlantRun::Refused {
-                        detail: cap_detail(String::from(detail)),
+                        detail: plant_detail(String::from(detail)),
                     },
                 });
             }
@@ -1916,7 +2036,7 @@ impl BuildEnvironment<'_> {
                         {
                             observed = self.marked(&pod, &base, mark).map_or_else(
                                 |detail| PlantRun::Refused {
-                                    detail: cap_detail(detail),
+                                    detail: plant_detail(detail),
                                 },
                                 |()| observed,
                             );
@@ -1964,6 +2084,10 @@ impl BuildEnvironment<'_> {
                 &mut observations,
                 &format!("releasing the prepared layer failed: {error}"),
             );
+        }
+        // After `tallied` and `void`, which read the whole runs (D10).
+        for o in &mut observations {
+            o.run = logged_plant_run(core::mem::replace(&mut o.run, PlantRun::NoReport));
         }
         Ok(Produced::Plants(observations))
     }
@@ -2091,11 +2215,26 @@ impl BuildEnvironment<'_> {
             .adopt(&config, &Adoption { minimums, egress })
             .map_err(|e| format!("adopting the configuration failed: {e}"))?;
         let stored = self
-            .evidence
             .put(&adopted.bytes)
             .map_err(|e| format!("storing the adopted configuration failed: {e}"))?;
         session.adopted = Some(adopted);
         Ok(Produced::Adopted(stored))
+    }
+
+    /// `Evidence::put`, refusing a reference over
+    /// [`MAX_EVIDENCE_REF_BYTES`], which a build log does not keep (D10).
+    fn put(&self, bytes: &[u8]) -> Result<EvidenceRef, EvidenceError> {
+        let reference = self.evidence.put(bytes)?;
+        let n = reference.as_str().len();
+        if n > MAX_EVIDENCE_REF_BYTES {
+            return Err(EvidenceError::Unavailable {
+                detail: format!(
+                    "the evidence store issued a reference of {n} bytes, over the \
+                     {MAX_EVIDENCE_REF_BYTES} a build log keeps (ADR-072, D10)"
+                ),
+            });
+        }
+        Ok(reference)
     }
 
     fn load(&self, what: &str, reference: &EvidenceRef) -> Result<Vec<u8>, String> {
@@ -2122,7 +2261,7 @@ fn tallied(run: PlantRun, token: &str, record: &TallyRecord) -> PlantRun {
         return run;
     };
     let refused = |detail: String| PlantRun::Refused {
-        detail: cap_detail(detail),
+        detail: plant_detail(detail),
     };
     if !record.complete {
         return refused(format!(
@@ -2373,6 +2512,9 @@ fn judge_counted(
         }
         passed.push((suite_run.suite.clone(), n));
     }
+    if let Some(detail) = passed_problem(&passed) {
+        return baseline(detail);
+    }
     (TrialResult::Green { passed }, ran)
 }
 
@@ -2427,6 +2569,123 @@ fn reports_flaky_failed(run: &PlantRun) -> bool {
     }
 }
 
+/// The store's error for an event of `kind`: one the store cannot hold
+/// within its limits is [`BuildEnvironmentError::Unwritable`] (D10).
+fn store_error(kind: BuildEventKind) -> impl Fn(StoreError) -> BuildEnvironmentError {
+    move |error| match error {
+        StoreError::Unwritable { detail } => BuildEnvironmentError::Unwritable {
+            event: kind,
+            detail,
+        },
+        error => BuildEnvironmentError::Store(error),
+    }
+}
+
+/// Why a session cannot allow `hosts` as a build logs them: more than
+/// [`MAX_EGRESS_HOSTS`], or one over [`MAX_HOST_BYTES`] (D10).
+fn hosts_problem(hosts: &[String]) -> Option<String> {
+    if hosts.len() > MAX_EGRESS_HOSTS {
+        return Some(format!(
+            "the configuration's egress names {} hosts, more than {MAX_EGRESS_HOSTS} hosts, \
+             which a build logs at most (ADR-072, D10)",
+            hosts.len()
+        ));
+    }
+    hosts.iter().find(|h| h.len() > MAX_HOST_BYTES).map(|host| {
+        format!(
+            "the egress host {:?} is over {MAX_HOST_BYTES} bytes",
+            cap_text(host.clone(), MAX_HOST_BYTES)
+        )
+    })
+}
+
+/// The exempted pulls of a prepare as a failed job's detail logs them,
+/// each as `<container> <image>@<digest> under <registry> <scope>`; `None`
+/// when there were none. At most 19,323 bytes, which `cap_detail` (1 MiB)
+/// never reaches at the head of a detail: the 45-byte lead, then
+/// [`MAX_EXEMPTIONS`] (8) pulls of at most 2,408 bytes and 7 separators of
+/// 2. A pull is a container name of at most 63 bytes in quotes (65, its
+/// grammar needs no escape), the image, digest and registry of at most
+/// [`MAX_EXEMPTION_FIELD_BYTES`] (259) each, the scope's `{:?}` (its 259
+/// bytes at most 6 each when every one is a control character, `\u{1}`,
+/// and 2 quotes: 1,556) and 10 bytes of words between them.
+fn exempted_pulls(records: &[ExemptionRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut out = String::from("the prepare ran exempted pulls (ADR-032 S5): ");
+    for (k, r) in records.iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{:?} {}@{} under {} {:?}",
+            r.container, r.image, r.digest, r.registry, r.scope
+        );
+    }
+    Some(out)
+}
+
+/// The exemptions as a build logs them: the first [`MAX_EXEMPTIONS`],
+/// each field cut to [`MAX_EXEMPTION_FIELD_BYTES`], and why the prepare
+/// is refused when anything was over (D10).
+fn logged_exemptions(records: Vec<ExemptionRecord>) -> (Vec<ExemptionRecord>, Option<String>) {
+    let n = records.len();
+    let long = records.iter().any(|r| {
+        [&r.container, &r.image, &r.digest, &r.registry, &r.scope]
+            .iter()
+            .any(|f| f.len() > MAX_EXEMPTION_FIELD_BYTES)
+    });
+    let cut = |f: String| cap_text(f, MAX_EXEMPTION_FIELD_BYTES);
+    let kept = records
+        .into_iter()
+        .take(MAX_EXEMPTIONS)
+        .map(|r| ExemptionRecord {
+            container: cut(r.container),
+            image: cut(r.image),
+            digest: cut(r.digest),
+            registry: cut(r.registry),
+            scope: cut(r.scope),
+        })
+        .collect();
+    let over = if n > MAX_EXEMPTIONS {
+        Some(format!(
+            "the prepare reported {n} exempted pulls, more than one per container \
+             ({MAX_EXEMPTIONS}); the log keeps the first {MAX_EXEMPTIONS} (ADR-072, D10)"
+        ))
+    } else if long {
+        Some(format!(
+            "the prepare reported an exempted pull with a field over \
+             {MAX_EXEMPTION_FIELD_BYTES} bytes, which the log keeps cut (ADR-072, D10)"
+        ))
+    } else {
+        None
+    };
+    (kept, over)
+}
+
+/// Why a green run's passed counts are over what a build logs: more than
+/// [`MAX_BUILD_SUITES`] suites, or a name over [`MAX_BUILD_NAME_BYTES`]
+/// (D10).
+fn passed_problem(passed: &[(String, u64)]) -> Option<String> {
+    if passed.len() > MAX_BUILD_SUITES {
+        return Some(format!(
+            "the baseline reported {} suites, more than the {MAX_BUILD_SUITES} a build logs",
+            passed.len()
+        ));
+    }
+    passed
+        .iter()
+        .find(|(name, _)| name.len() > MAX_BUILD_NAME_BYTES)
+        .map(|(name, _)| {
+            format!(
+                "the baseline reported the suite {:?}, a name over {MAX_BUILD_NAME_BYTES} bytes",
+                cut_name(name.clone())
+            )
+        })
+}
+
 /// Turns every run of `observations` into one that satisfies no rule: a
 /// close or release that failed after them leaves them unproven.
 fn void(observations: &mut [PlantObservation], detail: &str) {
@@ -2437,7 +2696,7 @@ fn void(observations: &mut [PlantObservation], detail: &str) {
             PlantRun::Ran { green, .. } => format!("a report, green {green}"),
         };
         o.run = PlantRun::Refused {
-            detail: cap_detail(format!("{detail}; the run, which gave {was}, is discarded")),
+            detail: voided_detail(detail, &was),
         };
     }
 }
@@ -3073,6 +3332,7 @@ mod tests {
             refusal,
             passed: Vec::new(),
             refused_hosts: Vec::new(),
+            refused_hosts_left_out: 0,
         };
         let unsound = |rule, detail: &str| {
             AttemptRefusal::Unsound(boneli_domain::build_judge::Unsound {

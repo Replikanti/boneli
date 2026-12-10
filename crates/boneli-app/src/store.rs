@@ -45,6 +45,13 @@ pub enum StoreError {
         /// What went wrong, as the store reports it.
         detail: String,
     },
+    /// The store cannot hold this header or event within its own limits
+    /// (a line too long, too many values); nothing was written, and the
+    /// store itself is sound (ADR-072, D10).
+    Unwritable {
+        /// Which limit, as the store reports it.
+        detail: String,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -55,6 +62,9 @@ impl fmt::Display for StoreError {
             StoreError::InvalidRunId => f.write_str("the store cannot hold a run under this id"),
             StoreError::Unavailable { detail } => {
                 write!(f, "the event store is unavailable: {detail}")
+            }
+            StoreError::Unwritable { detail } => {
+                write!(f, "the event is over the store's limits: {detail}")
             }
         }
     }

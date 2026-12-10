@@ -1,5 +1,8 @@
 //! The run logs (ADR-012, D2, D4 and D5): `runs/<hex>.log`, named by the
-//! SHA-256 of the run id, with the id in the header.
+//! SHA-256 of the run id, with the id in the header; and the build logs
+//! (ADR-072, D10): `builds/<hex>.log` under the same rules, named by the
+//! SHA-256 of the build id. A [`Kind`] says which: its directory, its
+//! header and its events; everything below is one code path for both.
 //!
 //! Every operation holds the store's log mutex, so within the one process
 //! that holds the root's lock (D1) a log has one writer at a time.
@@ -18,10 +21,11 @@
 //! that does not decode; nothing then modifies the file. Error details
 //! name the file and the line, never content (ADR-008, D9).
 //!
-//! Versions (ADR-069, D5): `create` writes version 3, the one version
-//! `load` and `append` read. A log of version 1 or 2 (ADR-012, ADR-023
-//! D7), whose events name no transcript, fails both as `Unavailable`, file
-//! unchanged.
+//! Versions (ADR-069, D5): `create` writes version 3 of the run log, the
+//! one version `load` and `append` read. A log of version 1 or 2 (ADR-012,
+//! ADR-023 D7), whose events name no transcript, fails both as
+//! `Unavailable`, file unchanged. The build log has its own format name
+//! and version 1 (ADR-072, D10), so neither kind reads the other's file.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,29 +33,125 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
-use boneli_app::{RunLog, RunStart, StoreError};
-use boneli_domain::{RunEvent, RunId};
+use boneli_app::{BuildLog, BuildStart, RunLog, RunStart, StoreError};
+use boneli_domain::{BuildEvent, BuildId, RunEvent, RunId};
 use boneli_https::Sha256;
 
-use crate::codec::{self, MAX_LINE_BYTES};
-use crate::root::{RUNS, sync_dir};
+use crate::codec::{self, Decoded, MAX_LINE_BYTES, Unwritable};
+use crate::root::{BUILDS, RUNS, sync_dir};
 use crate::{FsStore, Regular, hex, open_regular};
+
+/// One kind of log the store keeps: where its files are, and how its
+/// header and its events are written and read.
+pub(crate) trait Kind {
+    /// The id the log is named by.
+    type Id: PartialEq;
+    /// How the logged thing started: the header's content.
+    type Start;
+    /// One line after the header.
+    type Event;
+    /// The log as `load` returns it.
+    type Log;
+    /// The directory under the root.
+    const DIR: &'static str;
+    /// The error detail of a header that names another id.
+    const MISMATCH: &'static str;
+    /// The id's text, whose SHA-256 names the file.
+    fn id_text(id: &Self::Id) -> &str;
+    /// The header line of a new log, without its `\n`.
+    fn header_line(id: &Self::Id, start: &Self::Start) -> Result<Vec<u8>, Unwritable>;
+    /// The line of an event, without its `\n`.
+    fn event_line(event: &Self::Event) -> Result<Vec<u8>, Unwritable>;
+    /// A stored header line.
+    fn read_header(line: &[u8]) -> Decoded<(Self::Id, Self::Start)>;
+    /// A stored event line.
+    fn read_event(line: &[u8]) -> Decoded<Self::Event>;
+    /// The log of `start` and `events`.
+    fn log(start: Self::Start, events: Vec<Self::Event>) -> Self::Log;
+}
+
+/// The run logs (ADR-012).
+pub(crate) struct Runs;
+
+impl Kind for Runs {
+    type Id = RunId;
+    type Start = RunStart;
+    type Event = RunEvent;
+    type Log = RunLog;
+    const DIR: &'static str = RUNS;
+    const MISMATCH: &'static str = "the header names another run";
+    fn id_text(id: &RunId) -> &str {
+        id.as_str()
+    }
+    fn header_line(id: &RunId, start: &RunStart) -> Result<Vec<u8>, Unwritable> {
+        codec::header_line(id, start)
+    }
+    fn event_line(event: &RunEvent) -> Result<Vec<u8>, Unwritable> {
+        codec::event_line(event)
+    }
+    fn read_header(line: &[u8]) -> Decoded<(RunId, RunStart)> {
+        codec::read_header(line)
+    }
+    fn read_event(line: &[u8]) -> Decoded<RunEvent> {
+        codec::read_event(line)
+    }
+    fn log(start: RunStart, events: Vec<RunEvent>) -> RunLog {
+        RunLog { start, events }
+    }
+}
+
+/// The build logs (ADR-072, D10).
+pub(crate) struct Builds;
+
+impl Kind for Builds {
+    type Id = BuildId;
+    type Start = BuildStart;
+    type Event = BuildEvent;
+    type Log = BuildLog;
+    const DIR: &'static str = BUILDS;
+    const MISMATCH: &'static str = "the header names another build";
+    fn id_text(id: &BuildId) -> &str {
+        id.as_str()
+    }
+    fn header_line(id: &BuildId, start: &BuildStart) -> Result<Vec<u8>, Unwritable> {
+        codec::build::header_line(id, start)
+    }
+    fn event_line(event: &BuildEvent) -> Result<Vec<u8>, Unwritable> {
+        codec::build::event_line(event)
+    }
+    fn read_header(line: &[u8]) -> Decoded<(BuildId, BuildStart)> {
+        codec::build::read_header(line)
+    }
+    fn read_event(line: &[u8]) -> Decoded<BuildEvent> {
+        codec::build::read_event(line)
+    }
+    fn log(start: BuildStart, events: Vec<BuildEvent>) -> BuildLog {
+        BuildLog { start, events }
+    }
+}
 
 fn unavailable(detail: String) -> StoreError {
     StoreError::Unavailable { detail }
 }
 
+/// A header or event over the line's limits (ADR-012, D3): nothing was
+/// written and the store is sound, which `Unavailable` would deny
+/// (ADR-072, D10).
+fn unwritable(detail: String) -> StoreError {
+    StoreError::Unwritable { detail }
+}
+
 /// The log's name: the SHA-256 of the id's UTF-8 bytes, so every id maps
 /// to one fixed-length lowercase ASCII name (D2).
-fn log_name(id: &RunId) -> String {
-    format!("{}.log", hex(&Sha256::digest(id.as_str().as_bytes())))
+fn log_name(id: &str) -> String {
+    format!("{}.log", hex(&Sha256::digest(id.as_bytes())))
 }
 
 /// The log's path and its label for error details, relative to the root.
-fn log_path(store: &FsStore, id: &RunId) -> (PathBuf, String) {
-    let name = log_name(id);
-    let label = format!("{RUNS}/{name}");
-    (store.root.join(RUNS).join(name), label)
+fn log_path<K: Kind>(store: &FsStore, id: &K::Id) -> (PathBuf, String) {
+    let name = log_name(K::id_text(id));
+    let label = format!("{}/{name}", K::DIR);
+    (store.root.join(K::DIR).join(name), label)
 }
 
 /// Opens the log at `path`: `UnknownRun` when there is none.
@@ -65,8 +165,8 @@ fn open_log(path: &Path, label: &str, options: &OpenOptions) -> Result<File, Sto
 }
 
 /// A log as read: what it holds, and where its acknowledged lines end.
-struct Parsed {
-    log: RunLog,
+struct Parsed<L> {
+    log: L,
     /// The length of the header and every complete line.
     complete: u64,
     /// The length of the file, the unacknowledged tail included.
@@ -74,13 +174,13 @@ struct Parsed {
 }
 
 /// Reads and checks a whole log (D5). The header must name `id`.
-fn read_log(file: &File, label: &str, id: &RunId) -> Result<Parsed, StoreError> {
+fn read_log<K: Kind>(file: &File, label: &str, id: &K::Id) -> Result<Parsed<K::Log>, StoreError> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut complete: u64 = 0;
     let mut tail: u64 = 0;
     let mut number: u64 = 0;
-    let mut start: Option<RunStart> = None;
+    let mut start: Option<K::Start> = None;
     let mut events = Vec::new();
     // A line is read up to MAX_LINE_BYTES + 1 bytes: content and `\n` at
     // the limit, or proof that the line or tail is over it.
@@ -111,14 +211,14 @@ fn read_log(file: &File, label: &str, id: &RunId) -> Result<Parsed, StoreError> 
         };
         match start {
             None => {
-                let (owner, logged) = codec::read_header(content).map_err(|m| at(&m))?;
+                let (owner, logged) = K::read_header(content).map_err(|m| at(&m))?;
                 if owner != *id {
-                    return Err(at(&"the header names another run"));
+                    return Err(at(&K::MISMATCH));
                 }
                 start = Some(logged);
             }
             Some(_) => {
-                events.push(codec::read_event(content).map_err(|m| at(&m))?);
+                events.push(K::read_event(content).map_err(|m| at(&m))?);
             }
         }
         complete += len_u64(line.len());
@@ -127,7 +227,7 @@ fn read_log(file: &File, label: &str, id: &RunId) -> Result<Parsed, StoreError> 
         return Err(unavailable(format!("{label}: no complete header line")));
     };
     Ok(Parsed {
-        log: RunLog { start, events },
+        log: K::log(start, events),
         complete,
         len: complete + tail,
     })
@@ -137,18 +237,22 @@ fn len_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn create(store: &FsStore, id: &RunId, start: &RunStart) -> Result<(), StoreError> {
+pub(crate) fn create<K: Kind>(
+    store: &FsStore,
+    id: &K::Id,
+    start: &K::Start,
+) -> Result<(), StoreError> {
     let _held = store
         .log_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let (path, label) = log_path(store, id);
-    let mut line = codec::header_line(id, start)
-        .map_err(|e| unavailable(format!("{label}: cannot write the header: {e}")))?;
+    let (path, label) = log_path::<K>(store, id);
+    let mut line = K::header_line(id, start)
+        .map_err(|e| unwritable(format!("{label}: cannot write the header: {e}")))?;
     line.push(b'\n');
-    let runs = store.root.join(RUNS);
-    let temp = store.temp_path(&runs);
-    let result = publish(&temp, &path, &runs, &label, &line);
+    let dir = store.root.join(K::DIR);
+    let temp = store.temp_path(&dir);
+    let result = publish(&temp, &path, &dir, &label, &line);
     // After the link the temporary name is a second name of the log;
     // after a failure it is a partial file. Either way it goes; a removal
     // that fails leaves a `.tmp-` name for the next `open` to sweep.
@@ -160,7 +264,7 @@ pub(crate) fn create(store: &FsStore, id: &RunId, start: &RunStart) -> Result<()
 fn publish(
     temp: &Path,
     path: &Path,
-    runs: &Path,
+    dir: &Path,
     label: &str,
     bytes: &[u8],
 ) -> Result<(), StoreError> {
@@ -180,21 +284,25 @@ fn publish(
         }
         Err(e) => return Err(io("link", e)),
     }
-    sync_dir(runs).map_err(|e| io("sync the directory", e))
+    sync_dir(dir).map_err(|e| io("sync the directory", e))
 }
 
-pub(crate) fn append(store: &FsStore, id: &RunId, event: &RunEvent) -> Result<(), StoreError> {
+pub(crate) fn append<K: Kind>(
+    store: &FsStore,
+    id: &K::Id,
+    event: &K::Event,
+) -> Result<(), StoreError> {
     let _held = store
         .log_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let (path, label) = log_path(store, id);
+    let (path, label) = log_path::<K>(store, id);
     let mut file = open_log(&path, &label, OpenOptions::new().read(true).append(true))?;
-    let parsed = read_log(&file, &label, id)?;
+    let parsed = read_log::<K>(&file, &label, id)?;
     // Encoded and checked before the file is touched, so an event over a
     // limit leaves it byte for byte, tail included.
-    let mut line = codec::event_line(event)
-        .map_err(|e| unavailable(format!("{label}: cannot append: {e}")))?;
+    let mut line =
+        K::event_line(event).map_err(|e| unwritable(format!("{label}: cannot append: {e}")))?;
     line.push(b'\n');
     let io = |what: &str, e: io::Error| unavailable(format!("{label}: {what}: {e}"));
     if parsed.len > parsed.complete {
@@ -214,12 +322,12 @@ pub(crate) fn append(store: &FsStore, id: &RunId, event: &RunEvent) -> Result<()
     written
 }
 
-pub(crate) fn load(store: &FsStore, id: &RunId) -> Result<RunLog, StoreError> {
+pub(crate) fn load<K: Kind>(store: &FsStore, id: &K::Id) -> Result<K::Log, StoreError> {
     let _held = store
         .log_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let (path, label) = log_path(store, id);
+    let (path, label) = log_path::<K>(store, id);
     let file = open_log(&path, &label, OpenOptions::new().read(true))?;
-    read_log(&file, &label, id).map(|parsed| parsed.log)
+    read_log::<K>(&file, &label, id).map(|parsed| parsed.log)
 }

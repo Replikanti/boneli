@@ -118,8 +118,13 @@ pub struct EgressSummary {
     /// Each allowed host and the connections made to it, in the session's
     /// order.
     pub connections: Vec<(String, u64)>,
-    /// Each host the proxy refused, in the session's order.
+    /// Each host the proxy refused, in the session's order: the first
+    /// ones only when the session refused more than a build log keeps
+    /// (ADR-072, D10).
     pub refused: Vec<String>,
+    /// How many refused hosts are left out of `refused`; the session's log
+    /// holds them all.
+    pub refused_left_out: u64,
 }
 
 /// The step of a trial or a confirmation that refused a configuration.
@@ -185,8 +190,10 @@ pub struct AttemptFeedback {
     /// The trial's passed cases per suite when its baseline was green;
     /// empty otherwise.
     pub passed: Vec<(String, u64)>,
-    /// The hosts the prepare's egress refused.
+    /// The hosts the prepare's egress refused, as its summary keeps them.
     pub refused_hosts: Vec<String>,
+    /// How many refused hosts the summary left out of `refused_hosts`.
+    pub refused_hosts_left_out: u64,
 }
 
 /// How a build ended.
@@ -252,6 +259,8 @@ struct Attempt {
     used_hosts: Vec<String>,
     /// The hosts the trial's egress refused.
     refused_hosts: Vec<String>,
+    /// How many refused hosts the egress summary left out.
+    refused_hosts_left_out: u64,
     /// The passed counts of each green run, in run order.
     runs: Vec<Vec<(String, u64)>>,
 }
@@ -532,6 +541,7 @@ impl Build {
                         .map(|(host, _)| host.clone())
                         .collect();
                     a.refused_hosts = egress.refused;
+                    a.refused_hosts_left_out = egress.refused_left_out;
                 }
                 match result {
                     TrialResult::Refused {
@@ -708,6 +718,7 @@ impl Build {
             refusal,
             passed: a.runs.into_iter().next().unwrap_or_default(),
             refused_hosts: a.refused_hosts,
+            refused_hosts_left_out: a.refused_hosts_left_out,
         });
         let last = if self.is_operator() {
             1
@@ -733,6 +744,7 @@ impl Attempt {
             plans,
             used_hosts: Vec::new(),
             refused_hosts: Vec::new(),
+            refused_hosts_left_out: 0,
             runs: Vec::new(),
         }
     }
@@ -896,6 +908,7 @@ mod tests {
                 (s("registry.yarnpkg.com:443"), 1),
             ],
             refused: vec![s("github.com:443")],
+            refused_left_out: 3,
         }
     }
 
@@ -1171,6 +1184,7 @@ mod tests {
             }
         );
         assert_eq!(b.feedback()[0].refused_hosts, vec![s("github.com:443")]);
+        assert_eq!(b.feedback()[0].refused_hosts_left_out, 3);
         assert!(b.feedback()[0].passed.is_empty());
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "boneli-store-fs"
-description = "Boneli adapter: the run event log and the content-addressed evidence store on the filesystem (ADR-012)."
+description = "Boneli adapter: the run and build event logs and the content-addressed evidence store on the filesystem (ADR-012, ADR-072)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
