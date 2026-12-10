@@ -2031,6 +2031,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reports and a file run serves. The replica acceptance checks the port's
   list against the files the baseline must not report and runs each
   listed file alone, printing its time and report.
+- The fix gate (part 3b of #17, ADR-065 D7 and D8, accepted):
+  `boneli-verifier-replica`'s `verify_fix` measures every field of
+  `FixChecks` in three `Verify` pods with no broker, opened one after
+  another from the base (the baseline, then each excluded file alone),
+  from the base with the test (the test file twice, R and C) and from the
+  base with the fix (the test file, the baseline, then each excluded file
+  the fix keeps). Before any pod: the test's shape, the fix's patch (a
+  path that is not UTF-8 fails the job), `reproduction_test_unchanged`
+  (the fix's change at the test's path equals the test's change, kind
+  and bytes), the runner-path and babel-plugin-macros rules on both
+  patches, and one read per excluded file at the base (no regular file
+  there fails the job, naming the suite and the file). The reproduction
+  test passes only when R and C both map to `FailedOnAssertion`, agree
+  case by case (`outcome::agree`: equal multisets of suite, file, name
+  and how each case ended, messages not compared) and the run on the fix
+  passes every case of C as often (`outcome::fix_status`); a vanished
+  case, a fault on one base run and a hook precondition that still fails
+  with the fix never pass. "Previously green" compares passed cases per
+  (suite, file, name) over each side's baseline and excluded-file runs:
+  `Unknown` when the base baseline is not green, the suites differ or an
+  excluded file is not clean alone on the base; `Failed` when the fix's
+  baseline is not green, an excluded file is not clean with the fix or a
+  case is passed fewer times (a file the fix removes counts as none).
+  Lint and typecheck are `NotConfigured` (#233). No field short-circuits
+  another; each pod is closed on every path and a failed close discards
+  its observations. The `backstop_*` tests show the patch policy passing
+  a dead-code look-alike, a computed `skip` and its alias that the
+  comparison then fails. `verifier::gates_end_to_end` in
+  `boneli_acceptance_sandbox` runs the gates on the real git adapter, the
+  pod adapter and the real sandbox over the fixture project with an
+  excluded file; `oci-acceptance` also runs on pull requests that touch
+  `crates/boneli-verifier-replica/**`.
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`

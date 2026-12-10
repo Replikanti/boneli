@@ -39,8 +39,16 @@
 //! case the base run of the same file reported, as many times
 //! (`TestReport::not_passed_from`). One report cannot show a test that
 //! never reported (a `process.exit(0)` after an `await` leaves Node's
-//! report green), so the fix gate (part 3 of #17) judges the run on base
-//! plus the fix with it, never alone.
+//! report green), so the fix gate judges the run on base plus the fix with
+//! it, never alone.
+//!
+//! [`fix_status`] is the fix gate's `reproduction_test` (ADR-065, D7): the
+//! file runs twice on base plus the test (R, then C) and once on base plus
+//! the fix (A). Only when R and C both map to `FailedOnAssertion` and
+//! [`agree`] case by case is A judged, against C; otherwise it is
+//! `Unknown`, so an environment fault on one base run (a refused
+//! connection that reads as a plain `Error`) is never read as a fixed
+//! bug.
 
 use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
@@ -109,7 +117,7 @@ pub const MISSING_SYMBOL: [&str; 6] = [
 ];
 
 /// How the runner says a failure inside a case ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
     /// A failed assertion.
     Assertion,
@@ -291,5 +299,75 @@ pub fn file_status_against(
     match file_status(after, file) {
         TestStatus::Passed if !after.not_passed_from(base).is_empty() => TestStatus::Unknown,
         status => status,
+    }
+}
+
+/// How one case ended, for [`agree`]: its outcome, and for a failed case
+/// how its failures ended ([`case_ended`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Passed,
+    Skipped,
+    Errored,
+    Failed(Ended),
+}
+
+fn class(case: &TestCase) -> Class {
+    match case.outcome {
+        CaseOutcome::Passed => Class::Passed,
+        CaseOutcome::Skipped => Class::Skipped,
+        CaseOutcome::Errored => Class::Errored,
+        CaseOutcome::Failed => Class::Failed(case_ended(case)),
+    }
+}
+
+/// The cases of a report as a sorted multiset of (suite, file, name,
+/// class).
+fn classified(report: &TestReport) -> Vec<(&str, &str, &str, Class)> {
+    let mut cases: Vec<(&str, &str, &str, Class)> = report
+        .runs
+        .iter()
+        .flat_map(|run| {
+            run.cases.iter().map(move |c| {
+                (
+                    run.suite.as_str(),
+                    c.file.as_str(),
+                    c.name.as_str(),
+                    class(c),
+                )
+            })
+        })
+        .collect();
+    cases.sort_unstable();
+    cases
+}
+
+/// Whether two runs of the same file agree case by case (ADR-065, D7):
+/// equal multisets of (suite, file, name, class), where the class is
+/// `Passed`, `Skipped`, `Errored`, or `Failed` with how it ended. Counts
+/// are kept and order is ignored; messages are not compared, because they
+/// carry times and addresses.
+pub fn agree(r: &TestReport, c: &TestReport) -> bool {
+    classified(r) == classified(c)
+}
+
+/// The fix gate's `reproduction_test` (ADR-065, D7) from three runs of the
+/// reproduction file `file`: `r` and `c` on base plus the test, one after
+/// the other in one pod, and `a` on base plus the fix, `None` when the fix
+/// holds no regular file at `file` and it did not run. `Unknown` unless
+/// both base runs map to `FailedOnAssertion` and [`agree`]; then `a`
+/// against `c` by [`file_status_against`], so a case that vanishes with
+/// the fix is never a pass, and neither is a fault that showed on one base
+/// run only.
+pub fn fix_status(
+    r: &TestReport,
+    c: &TestReport,
+    a: Option<&TestReport>,
+    file: &RelativePath,
+) -> TestStatus {
+    let reproduced = |report| file_status(report, file) == TestStatus::FailedOnAssertion;
+    match a {
+        Some(a) if reproduced(r) && reproduced(c) && agree(r, c) => file_status_against(a, c, file),
+        _ => TestStatus::Unknown,
     }
 }

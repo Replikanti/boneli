@@ -15,8 +15,18 @@
 //!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
 //!   `Git::snapshot` of the base with the test applied and nothing else;
 //!   and its report maps to a `TestStatus` (D6, [`outcome`]).
-//! - **The fix gate** comes with part 3 of #17; until then `verify_fix`
-//!   fails closed.
+//! - **The fix gate** (D7, [`fix`]): the patches, the unchanged test and
+//!   the runner-path rule on both the test and the fix before any pod;
+//!   then three `Verify` pods with no broker, one after another, opened
+//!   from the base (the baseline and each excluded file alone), from the
+//!   base with the test (the test file twice, R and C) and from the base
+//!   with the fix (the test file, the baseline and each excluded file the
+//!   fix keeps). The reproduction test passes only when R and C both fail
+//!   on an assertion, agree case by case, and the run on the fix passes
+//!   every case of C ([`outcome::fix_status`]); previously green tests
+//!   stay green when every case B passed is passed as often with the fix,
+//!   over the baseline and the excluded files alike
+//!   ([`previously_green`]). Lint and typecheck are `NotConfigured`.
 //!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
@@ -24,7 +34,9 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod citations;
+mod fix;
 pub mod outcome;
+mod previously_green;
 mod reproduction;
 mod runner_paths;
 mod shape;
@@ -122,16 +134,17 @@ impl<G: Git + ?Sized, R: Replica + ?Sized> Verifier for ReplicaVerifier<G, R> {
     fn verify_fix(
         &self,
         base: &CommitSha,
-        _diff: &[u8],
-        _test: &[u8],
+        diff: &[u8],
+        test: &[u8],
     ) -> Result<FixChecks, JobFailure> {
-        // The base is fetched first, so a base that cannot be had fails
-        // with its own cause; the gate itself is part 3 of #17 and fails
-        // closed until then. Nothing wires this crate before #32.
-        self.fetch(base)?;
-        Err(failure(
-            "verify_fix",
-            "the fix gate is not implemented yet, so no fix passes it",
-        ))
+        let checkout = self.fetch(base)?;
+        fix::verify(
+            &*self.git,
+            &*self.replica,
+            &self.config.prepared,
+            &checkout,
+            diff,
+            test,
+        )
     }
 }

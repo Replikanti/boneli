@@ -31,11 +31,15 @@
 //! `boneli-replica-toml` on the fixture project `fixtures/replica-node`,
 //! with the real egress proxy named by `BONELI_EGRESS_BINARY`.
 //!
+//! The gate test (`verifier::gates_end_to_end`, #17, ADR-065) runs
+//! `boneli-verifier-replica` on the real `boneli-git-cli` over a `file://`
+//! scratch repository and that pod adapter, with the same two binaries.
+//!
 //! CI runs the target in the `oci-acceptance` workflow on x86_64 and
 //! arm64, weekly and on every pull request that touches the workflow,
 //! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
-//! `crates/boneli-replica-toml/**`, `crates/boneli-shim/**` or
-//! `crates/boneli-acceptance/**`; `postgres_data_registered_dump_at_size`
+//! `crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
+//! `crates/boneli-shim/**` or `crates/boneli-acceptance/**`; `postgres_data_registered_dump_at_size`
 //! runs alone there, in a job of its own (#271). `replica::cal_diy` runs
 //! only in the `replica-acceptance` workflow, weekly and on every pull
 //! request that touches that workflow, `replicas/**`,
@@ -46,6 +50,7 @@ mod agent;
 mod replica;
 mod starvation;
 mod support;
+mod verifier;
 
 use std::fs;
 use std::io::Write as _;

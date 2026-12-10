@@ -1,6 +1,6 @@
 # ADR-065: Gates on the replica: one test file run whole, and the runner's paths
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 Part 1 of #17 (the gates). The reproduction, citation and fix gates of
@@ -16,8 +16,9 @@ rule, the reproduction test's shape, the runner-path rule on a diff
 mapping, with D1's comparison against the base run. Part 3a adds what
 the fix gate needs from the port and the format: D7's excluded files and
 D8's bound of live copies, which amends ADR-058 D8. Part 3b adds the fix
-gate itself to D7 ("previously green") and D8's measured numbers, and
-accepts this ADR.
+gate itself to D7 (three pods, the agreement of two base runs, "previously
+green" over the baseline and each excluded file) and D8's measured
+numbers, and accepts this ADR.
 
 ## Context
 
@@ -359,9 +360,8 @@ whose detail is `<step>: <the port's error>` (`fetch_base`, `read`,
 `apply`, `patch_between`, `runner_paths`, `snapshot`, `open`, `test`,
 `close`), at 0 µUSD. No external crate and no support crate: the
 domain and the application only, with `boneli-memory` as a
-dev-dependency. Until part 3, `verify_fix` fetches the base and then
-fails closed ("the fix gate is not implemented yet"); nothing wires the
-crate before #32. The crate is on the always-review list (#17 STOP 1,
+dev-dependency. `verify_fix` is the fix gate of D7 (part 3b); nothing
+wires the crate before #32. The crate is on the always-review list (#17 STOP 1,
 decision 5).
 
 ### D3. Citations
@@ -784,7 +784,7 @@ case there leaves a report that maps to `Passed`, which fails the gate;
 the fix gate (part 3) judges its run of the file on base plus the fix
 against a run of the same file on base plus the test, never alone.
 
-### D7. Excluded files (part 3a)
+### D7. Excluded files (part 3a) and the fix gate (part 3b)
 
 The fix gate (part 3b) compares the baseline on the base with the
 baseline on base plus the fix, case by case. A suite's exclusion
@@ -872,7 +872,96 @@ is `Failed`). For that it must know the files.
   own. These lines give D8 the measured time of one excluded file run as
   the gate runs it.
 
-### D8. The bound of live copies (part 3a)
+**The fix gate** (part 3b, `fix::verify`) measures every field of
+`FixChecks` in three `Verify` pods with no broker, opened one after
+another, each from exactly one tree: B, the base; T, the base with the
+test; F, the base with the diff (the agent adapter returns the fix diff
+against the base, so F holds the test).
+
+| Pod | Runs, in order | Copies |
+|---|---|---|
+| B | `Baseline` (`verify-baseline`), then `File(e)` for each excluded file `e` (`verify-excluded-<i>`) | 1 + n |
+| T | `File(p)` twice: R (`verify-file`), then C (`verify-file-again`) | 2 |
+| F | `File(p)` (A, `verify-file`) when F holds a regular file at `p`, then `Baseline`, then `File(e)` for each excluded file F still holds | 2 + n |
+
+Before any pod, in this order: the test applied and its shape (D4)
+giving its path `p`; the fix applied and its patch (a path that is not
+UTF-8 is a `JobFailure` naming the rule); `reproduction_test_unchanged`;
+the runner-path and babel-plugin-macros rules (D5) on the test's and the
+fix's patch; `excluded_files` and one `Git::read` of each listed file at
+the base (no regular file there is a `JobFailure` naming the suite and
+the file). Each pod is closed on every path once it is open, and a
+failed `close` discards its observations and becomes one `JobFailure`
+naming both errors (part 2). Every other port error is a `JobFailure`
+naming its step and pod, a `NoReport` included. No field short-circuits
+another, so `FixChecks` stays truthful in field order and `fix_gate`
+reports the first failure.
+
+- **`reproduction_test`** (`outcome::fix_status`) is `Unknown` unless R
+  and C both map to `FailedOnAssertion` and agree, and A ran; then it is
+  D1's comparison `file_status_against(A, C, p)`. Two reports agree
+  (`outcome::agree`) when they hold equal multisets of (suite, file,
+  name, class), the class being passed, skipped, errored, or failed with
+  how it ended (`failure_ended`); counts are kept, order is ignored and
+  messages are not compared, because they carry times and addresses.
+  This is D6's requirement on part 3: a fault of the environment that
+  shows on one base run only is `Unknown`, and the fix does not pass. R
+  and C share pod T, so a file or `/tmp` change by R reaches C; such a
+  disagreement is `Unknown` too, an over-refusal that fails closed. C
+  is not the reproduction gate's run: the verifier keeps no state
+  between calls (the adapter), and the domain records only that gate's
+  status.
+- **The hook precondition** (D6's other requirement): a hook whose
+  failure reads as an assertion still fails on base plus the fix, so A
+  is not `Passed` and the gate refuses it; under Node such a hook is
+  `hookFailed`, row 9, and no reproduction at all
+  (`hook_precondition_failing_with_the_fix_is_refused`,
+  `node_hook_failure_is_no_reproduction`).
+- **A vanished case**: a fix whose code ends the process after an
+  `await` leaves a report of the first case alone, which maps to
+  `Passed` on its own and to `Unknown` against C (D1).
+- **`reproduction_test_unchanged`** is `Passed` when F's patch has a
+  change at `p` equal to T's change, kind and bytes, else `Failed`.
+- **`previously_green_tests`** compares passed cases per (suite, file,
+  name), counted, over each side's baseline plus its excluded-file runs.
+  An excluded-file run is clean when it is one run with exit `Code(0)`,
+  at least one case and no failed or errored case (skipped cases pass,
+  as in a baseline: Documenso's whole-file run of
+  `insert-page-overlay.test.ts` reports 7 passed and 4 skipped). It is
+  `Unknown` when B's baseline is not green, the two baselines' suite
+  lists differ, or an excluded file is not clean alone on the base (#17
+  STOP 1 of part 3, decision 3); `Failed` when A's baseline is not
+  green, an excluded file is not clean with the fix, or some key is
+  passed fewer times on A's side; `Passed` otherwise. A file the fix
+  removes counts as no case on A's side. The backstop for ADR-013's
+  lexical layer is this comparison: a dead-code look-alike
+  (`if (false) { test(...) }`) and a computed skip
+  (`test['sk' + 'ip']`, and an alias of it) keep the declaration counts
+  the patch policy reads, so it passes them, and the run then lacks the
+  case (`backstop_*` tests and the acceptance).
+- **Lint and typecheck** are `NotConfigured` (#233).
+- **Known limits.** (1) A test body replaced under the same name passes
+  both layers: whether the new body asserts less is a semantic
+  question, and a human merges. (2) Code under test can detect the test
+  environment or rewrite its report while it runs: the runner and the
+  tested code share a uid and a process tree (ADR-007 D1). (3) Runner
+  paths and excluded files are as complete as the configuration; at a
+  later base a glob can keep out a file the list does not name, and the
+  replica acceptance checks the list at the pinned commit only. Test
+  files that no baseline reaches and no exclusion names (outside a
+  suite's glob) were never previously green and are not compared.
+- **The acceptance** (`verifier::gates_end_to_end`) runs both gates on
+  the real git adapter over a `file://` repository and the pod adapter
+  over the fixture project with one excluded file: a reproduction, three
+  citations, a fix that passes, one that edits the test, the two
+  backstop forms after the patch policy passed them, one that breaks
+  only the excluded file (the gap ADR-071 recorded), one whose second
+  case ends the process, and a test that fails on its first run in a
+  pod only, whose fix is `Unknown`. A recording `Sandbox` checks that
+  every pod the verifier caused is `Verify`, has no broker and was
+  created from exactly the snapshot of B, T or F (#49's requirement).
+
+### D8. The bound of live copies (part 3a) and the gate's time (part 3b)
 
 A data copy lives until its pod closes (ADR-058, ADR-048 D5). The fix
 gate (part 3b) opens three `Verify` pods one after another, and the last
