@@ -2061,8 +2061,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   comparison then fails. `verifier::gates_end_to_end` in
   `boneli_acceptance_sandbox` runs the gates on the real git adapter, the
   pod adapter and the real sandbox over the fixture project with an
-  excluded file; `oci-acceptance` also runs on pull requests that touch
-  `crates/boneli-verifier-replica/**`.
+  excluded file (26 pods, green on both legs), including a fix that
+  ends the process after a microtask, which Node reports as the file's
+  own passed case and the gate fails as a job; `oci-acceptance` also
+  runs on pull requests that touch `crates/boneli-verifier-replica/**`.
+  ADR-065 D8 records the times: on the fixture a fix gate took 5.1-6.7 s
+  and an `open` 1.1-1.7 s; on Cal.diy a fix gate is estimated at
+  6.3-13.0 minutes from measured step times.
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`

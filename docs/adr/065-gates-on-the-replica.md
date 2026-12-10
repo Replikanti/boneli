@@ -1001,8 +1001,59 @@ The loader refuses it instead:
   run up to the bound to get its copy and the next one to get `Data`.
   Documenso and the fixture keep 2.
 
+**The gate's time** (part 3b). Pods and copies per call: citations
+none; the reproduction gate 1 pod, 1 copy; the fix gate 3 pods opened
+one at a time, with 1 + n, 2 and 2 + n copies, so 5 + 2n in all. One
+run pod is live at a time, so memory is one pod's limit (Cal.diy 8 GiB,
+its unit pod peaked at 2.15-2.41 GB, ADR-058 D10).
+
+Measured on the fixture by `verifier::gates_end_to_end` in
+`oci-acceptance` run 48610017329, x86_64 / arm64; each time is the port
+call, its copy included:
+
+| Step | x86_64 | arm64 |
+|---|---|---|
+| `open` (26 per leg) | 1.08-1.68 s | 1.06-1.22 s |
+| `Baseline` (15) | 0.23-0.34 s | 0.22-0.32 s |
+| `File(p)`, R and A (18) | 0.22-0.38 s | 0.19-0.26 s |
+| `File(p)`, C (8) | 0.21-0.31 s | 0.20-0.24 s |
+| `File(e)`, the excluded file (15) | 0.22-0.34 s | 0.21-0.29 s |
+| `close` (26) | 0.09-0.26 s | 0.07-0.27 s |
+| the reproduction gate (2) | 1.82-1.89 s | 1.50-1.55 s |
+| the fix gate (8, n = 1) | 5.97-6.74 s | 5.12-6.04 s |
+| the whole test, prepare and pulls included | 99.2 s | 123.0 s |
+
+The plan's estimate for the fixture's fix gate with one excluded file
+was 4.4-11.0 s, from the step times of the replica acceptance; the
+`open` is two thirds of it.
+
+Cal.diy is estimated, not measured as a gate: `open` 39.2-60.8 s,
+`Baseline` 122.1-286.4 s, a `File` run 0.7-1.5 s, a copy 0.05-0.15 s and
+`close` 0.1-0.3 s (10 legs of replica-acceptance runs 48331731025,
+48314939191, 48293797616, 48319127278 and 48306634890), and the
+excluded `reschedule.test.ts` as a `File` run 6.4-8.8 s (7 legs of
+replica-acceptance runs 48403765957, 48481004285, 48509477225 and
+48606052291, the port call with its copy). The fix gate with n = 1 is
+then 3 opens + 2 baselines + 3 `File(p)` + 2 `File(e)` + 5 copies more
++ 3 closes = 117.6-182.4 + 244.2-572.8 + 2.1-4.5 + 12.8-17.6 +
+0.25-0.75 + 0.3-0.9 = 377.3-779.0 s, 6.3-13.0 minutes. Of that, pod T
+(its open, two runs, two copies and its close: the price of the third
+run) is 40.8-64.4 s and the excluded file 12.8-17.6 s. On a host like the dev host's 3-CPU pod,
+where the unit suite took 573-655 s (ADR-058 D10), the two baselines
+alone take 19.1-21.8 minutes. The budget of a run that fits three pods
+and two baselines is #32's.
+
 ## Consequences
 
+- Part 3b: a fix gate takes three pods and two baselines, and a
+  reproduction gate one pod (D8); on Cal.diy that is an estimated 6.3 to
+  13.0 minutes per fix gate on the hosted runners. Any single fault on
+  one base run, a vanished case and an excluded file that is not clean
+  alone on the base make the fix `Unknown`, and an excluded file not
+  clean with the fix, a `NoReport` or a refused selection on any run
+  fail it or the job (D7): the gate refuses more than it must rather
+  than pass a fix it cannot show. #32 wires the verifier and sets the
+  budget.
 - Part 3a: the `Replica` port gains `excluded_files`, and the format
   two optional keys that are required next to `exclude_*` (D7). A
   configuration with `[data]` and `max_live_copies = 1` is refused at
@@ -1097,3 +1148,8 @@ The loader refuses it instead:
 Part 3 of #17 runs the gates end to end on the fixture in real pods
 (`verifier::gates_end_to_end`), with D3 to D8 written and D8's numbers
 measured.
+
+Met in part 3b: `verifier::gates_end_to_end` passed on both legs of
+`oci-acceptance` run 48610017329 (x86_64 and arm64), 26 pods each, every
+one `Verify`, without a broker and from its tree; D8's numbers are from
+that run.
