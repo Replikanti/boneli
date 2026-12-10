@@ -2010,6 +2010,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `outcome::file_status_against` applies ADR-065 D1's comparison with
   the base run of the same file for the fix gate. `verify_fix` fails
   closed until part 3. Nothing wires the crate yet (#32).
+- Excluded files on the `Replica` port (part 3a of #17, ADR-065 D7 and
+  D8, still proposed): `Replica::excluded_files` gives, per suite and in
+  the configuration's order, the test files that suite's exclusion keeps
+  out of the baseline on the layer's platform, so the fix gate (part 3b)
+  can run each of them alone. The format gains the suite keys
+  `excluded_files_amd64` and `excluded_files_arm64`, required exactly
+  where the same architecture's `exclude_*` is set, never empty, each
+  entry a canonical relative path not starting with `-`, listed once,
+  routed to the suite that lists it, at most 6 per architecture over all
+  suites; with `[data]`, `max_live_copies` must be at least 2 plus that
+  count, so its lower bound moves from 1 to 2 (amends ADR-058 D8). An
+  agent's configuration carries neither key. `render` keeps both keys.
+  `replicas/cal-diy.toml` lists `reschedule.test.ts` on both legs and
+  raises `max_live_copies` from 2 to 3. New contract clause
+  `excluded-files-are-declared`, failed by a mutant that drops the last
+  file and by a regression mutant that answers from the last `prepare`
+  instead of the handle: 147 clauses and 190 mutant cases over all ports.
+  `MemoryReplica`'s scripts gain `excluded`, cases the baseline never
+  reports and a file run serves. The replica acceptance checks the port's
+  list against the files the baseline must not report and runs each
+  listed file alone, printing its time and report.
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`

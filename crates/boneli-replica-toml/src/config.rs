@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use boneli_app::{
-    CatalogueImage, ContainerName, ImageOrigin, Limits, PodLimits, RelativePath, ReplicaConfig,
-    ReplicaError, overlapping_paths,
+    CatalogueImage, ContainerName, ExcludedFiles, ImageOrigin, Limits, PodLimits, RelativePath,
+    ReplicaConfig, ReplicaError, overlapping_paths,
 };
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
@@ -61,6 +61,16 @@ pub const MAX_VARIABLE_BYTES: usize = 255;
 pub const MAX_SEAL_PATHS: usize = 1_024;
 /// The bound of live data copies a pod may hold, inclusive.
 pub const MAX_LIVE_COPIES: u64 = 8;
+/// The fewest live data copies a replica with data may allow, inclusive:
+/// the fix gate's last pod holds two copies, the reproduction test's run
+/// on base plus the fix and the baseline, plus one per excluded file,
+/// which [`load`] adds (#17, ADR-065 D8).
+pub const MIN_LIVE_COPIES: u64 = 2;
+/// The most test files the exclusions of one architecture may keep out
+/// of the baseline, over all suites, inclusive (#17, ADR-065 D8): the fix
+/// gate's last pod holds [`MIN_LIVE_COPIES`] copies plus one per file,
+/// and [`MAX_LIVE_COPIES`] is 8.
+pub const MAX_EXCLUDED_FILES: usize = 6;
 /// The longest wall time of one command or one health wait, inclusive:
 /// 4 hours.
 pub const MAX_WALL_MS: u64 = 14_400_000;
@@ -140,6 +150,15 @@ impl Arch {
         match self {
             Arch::Amd64 => "exclude_amd64",
             Arch::Arm64 => "exclude_arm64",
+        }
+    }
+
+    /// The suite key of the test files this architecture's exclusion
+    /// keeps out of the baseline (#17, ADR-065 D7).
+    pub fn excluded_files_key(self) -> &'static str {
+        match self {
+            Arch::Amd64 => "excluded_files_amd64",
+            Arch::Arm64 => "excluded_files_arm64",
         }
     }
 
@@ -418,6 +437,15 @@ pub struct Suite {
     /// tell (ADR-058, D5), and Node ignores `--test-skip-pattern` after a
     /// test file.
     pub exclude: [Vec<Template>; 2],
+    /// The test files [`Suite::exclude`] keeps out of the baseline on
+    /// amd64 and on arm64, in [`Arch::ALL`] order (#17, ADR-065 D7): set
+    /// exactly where that architecture's exclusion is, never empty there,
+    /// and each routed to this suite by its suffixes. The operator keeps
+    /// them in step with the arguments, which the loader cannot read
+    /// (vitest's glob, Node's name pattern). The fix gate runs each file
+    /// alone, so a file the baseline leaves out is never taken as covered
+    /// by it.
+    pub excluded_files: [Vec<RelativePath>; 2],
     /// The command of one test, with `{test_file}` and
     /// `{test_name_pattern}` as whole arguments, each once; it or the
     /// suite's environment carries `{junit}`.
@@ -491,6 +519,22 @@ impl Tests {
             }
         }
         out
+    }
+}
+
+impl Tests {
+    /// The test files the exclusions keep out of the baseline on `arch`
+    /// (#17, ADR-065 D7): for each suite that lists any there, in file
+    /// order, its [`Suite::excluded_files`] of that architecture.
+    pub fn excluded_files(&self, arch: Arch) -> Vec<ExcludedFiles> {
+        self.suites
+            .iter()
+            .filter(|s| !s.excluded_files[arch.index()].is_empty())
+            .map(|s| ExcludedFiles {
+                suite: s.name.clone(),
+                files: s.excluded_files[arch.index()].clone(),
+            })
+            .collect()
     }
 }
 
@@ -1392,7 +1436,7 @@ fn data(value: &Value, containers: &[Container]) -> Res<Data> {
         maintenance_database: maintenance,
         seed_database: seed,
         url,
-        max_live_copies: k.integer("max_live_copies", 1, MAX_LIVE_COPIES)?,
+        max_live_copies: k.integer("max_live_copies", MIN_LIVE_COPIES, MAX_LIVE_COPIES)?,
         steps: steps(
             &k.path("step"),
             k.required("step")?,
@@ -1418,6 +1462,8 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
             "min_passed",
             "exclude_amd64",
             "exclude_arm64",
+            "excluded_files_amd64",
+            "excluded_files_arm64",
         ],
     )?;
     let name = plain_name(&k.path("name"), k.string("name")?)?;
@@ -1473,6 +1519,7 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
             slot.push(template(&at, as_string(&at, item)?, Place::None)?);
         }
     }
+    let excluded_files = excluded_files(&k, &exclude)?;
     for slot in [Placeholder::TestFile, Placeholder::TestNamePattern] {
         let n = single
             .args
@@ -1517,11 +1564,182 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
         suffixes,
         baseline,
         exclude,
+        excluded_files,
         single,
         environment,
         limits: limits(&k)?,
         min_passed: k.integer("min_passed", 1, MAX_MIN_PASSED)?,
     })
+}
+
+/// `excluded_files_amd64` and `excluded_files_arm64` of one suite (#17,
+/// ADR-065 D7): each required exactly where the same architecture's
+/// `exclude_*` is set, then 1 to [`MAX_EXCLUDED_FILES`] entries, each a
+/// canonical relative path by the `RelativePath` rule that does not start
+/// with `-` and is listed once. That a file routes to this suite, is not
+/// listed by another suite and keeps the architecture within
+/// [`MAX_EXCLUDED_FILES`] is checked in [`tests`], once every suite is
+/// read.
+fn excluded_files(k: &Keys<'_>, exclude: &[Vec<Template>; 2]) -> Res<[Vec<RelativePath>; 2]> {
+    let mut out: [Vec<RelativePath>; 2] = [Vec::new(), Vec::new()];
+    for (slot, arch) in out.iter_mut().zip(Arch::ALL) {
+        let key = arch.excluded_files_key();
+        let at = k.path(key);
+        let excludes = !exclude[arch.index()].is_empty();
+        let Some(value) = k.optional(key) else {
+            if excludes {
+                return Err(refuse(
+                    &at,
+                    format!(
+                        "missing: {} is set, so the test files it keeps out of the baseline \
+                         must be listed",
+                        arch.exclude_key()
+                    ),
+                ));
+            }
+            continue;
+        };
+        if !excludes {
+            return Err(refuse(
+                &at,
+                format!(
+                    "set while {} is not: only files an exclusion keeps out are listed",
+                    arch.exclude_key()
+                ),
+            ));
+        }
+        let items = as_array(&at, value)?;
+        count(&at, items.len(), 1, MAX_EXCLUDED_FILES)?;
+        for (n, item) in items.iter().enumerate() {
+            let at = format!("{at}[{n}]");
+            let text = as_string(&at, item)?;
+            let path = RelativePath::parse(text).map_err(|why| {
+                refuse(
+                    &at,
+                    format!(
+                        "{:?} is not a canonical relative path ({why:?}): no leading /, no \
+                         empty, . or .. component, no backslash, NUL or blank path",
+                        escape_for_detail(text)
+                    ),
+                )
+            })?;
+            // The file is a whole argument of the suite's single command;
+            // one that starts with `-` would be read as an option.
+            if text.starts_with('-') {
+                return Err(refuse(
+                    &at,
+                    format!(
+                        "{:?} starts with -, which a test runner reads as an option",
+                        escape_for_detail(text)
+                    ),
+                ));
+            }
+            if slot.iter().any(|p| p.as_str() == text) {
+                return Err(refuse(
+                    &at,
+                    format!("{:?} is listed twice", escape_for_detail(text)),
+                ));
+            }
+            slot.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The rules on excluded files that span suites (#17, ADR-065 D7): on
+/// each architecture, every file routes to the suite that lists it (the
+/// first suite in file order with a suffix the file ends with), no file
+/// is listed by two suites, and all suites together list at most
+/// [`MAX_EXCLUDED_FILES`].
+fn excluded_files_across(suites: &[Suite]) -> Res<()> {
+    for arch in Arch::ALL {
+        let key = arch.excluded_files_key();
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        for (j, suite) in suites.iter().enumerate() {
+            let files = &suite.excluded_files[arch.index()];
+            for (n, file) in files.iter().enumerate() {
+                let at = format!("tests.suite[{j}].{key}[{n}]");
+                let shown = escape_for_detail(file.as_str());
+                // Before the route: a file routes to one suite only, so of
+                // two suites that list it one fails the route anyway, and
+                // this names both.
+                if let Some((_, other)) = seen.iter().find(|(f, _)| *f == file.as_str()) {
+                    return Err(refuse(
+                        &at,
+                        format!("{shown:?} is listed by the suite {other:?} too"),
+                    ));
+                }
+                let route = suites.iter().find(|s| {
+                    s.suffixes
+                        .iter()
+                        .any(|x| file.as_str().ends_with(x.as_str()))
+                });
+                match route {
+                    Some(s) if s.name == suite.name => {}
+                    Some(s) => {
+                        return Err(refuse(
+                            &at,
+                            format!(
+                                "{shown:?} routes to the suite {:?}, not to {:?}: a file run \
+                                 alone goes to the first suite with a suffix it ends with",
+                                s.name, suite.name
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(refuse(
+                            &at,
+                            format!(
+                                "{shown:?} routes to no suite: no suite has a suffix it ends with"
+                            ),
+                        ));
+                    }
+                }
+                seen.push((file.as_str(), suite.name.as_str()));
+            }
+            if seen.len() > MAX_EXCLUDED_FILES {
+                return Err(refuse(
+                    &format!("tests.suite[{j}].{key}"),
+                    format!(
+                        "the suites list {} files for {} up to here, at most \
+                         {MAX_EXCLUDED_FILES} over all suites",
+                        seen.len(),
+                        arch.key()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// With `[data]`, `max_live_copies` covers the fix gate's last pod on
+/// every architecture: [`MIN_LIVE_COPIES`] plus one per excluded file
+/// (#17, ADR-065 D8).
+fn live_copies_cover_excluded_files(data: Option<&Data>, tests: &Tests) -> Res<()> {
+    let Some(data) = data else {
+        return Ok(());
+    };
+    for arch in Arch::ALL {
+        let files: usize = tests
+            .suites
+            .iter()
+            .map(|s| s.excluded_files[arch.index()].len())
+            .sum();
+        let needed = u64::try_from(files).map_or(u64::MAX, |n| n.saturating_add(MIN_LIVE_COPIES));
+        if data.max_live_copies < needed {
+            return Err(refuse(
+                "data.max_live_copies",
+                format!(
+                    "{} is below {needed}: the fix gate's last pod holds {MIN_LIVE_COPIES} \
+                     copies plus one per excluded file, and {} excludes {files}",
+                    data.max_live_copies,
+                    arch.key()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn tests(value: &Value) -> Res<Tests> {
@@ -1591,6 +1809,7 @@ fn tests(value: &Value) -> Res<Tests> {
             }
         }
     }
+    excluded_files_across(&suites)?;
     Ok(Tests {
         junit: String::from(junit),
         report_bytes,
@@ -1794,6 +2013,9 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
     if loaded.origin == ImageOrigin::Agent {
         agent_rules(&loaded, policy)?;
     }
+    // After the agent's rules, so an agent's configuration that excludes
+    // is refused at its exclusion first.
+    live_copies_cover_excluded_files(loaded.data.as_ref(), &loaded.tests)?;
     Ok(loaded)
 }
 

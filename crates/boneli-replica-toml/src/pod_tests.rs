@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExitStatus, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExcludedFiles, ExitStatus,
+    ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -183,6 +183,40 @@ fn with_suites(suites: &str) -> ReplicaConfig {
 
 fn green() -> ReplicaConfig {
     with_suites(&green_suites())
+}
+
+/// [`green`] with the unit suite excluding two files on amd64 and one on
+/// arm64, and the live copies that takes (#17, ADR-065 D7 and D8).
+fn excluding() -> ReplicaConfig {
+    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 4", 1);
+    operator(&format!(
+        "{head}{}",
+        green_suites().replacen(
+            "min_passed = 2\n",
+            "min_passed = 2\n\
+             exclude_amd64 = [\"--exclude\", \"x.test.js\", \"--exclude\", \"y.test.js\"]\n\
+             excluded_files_amd64 = [\"x.test.js\", \"y.test.js\"]\n\
+             exclude_arm64 = [\"--exclude\", \"z.test.js\"]\n\
+             excluded_files_arm64 = [\"z.test.js\"]\n",
+            1,
+        )
+    ))
+}
+
+/// [`green`] with an exclusion argument of its own on each architecture
+/// in the unit suite, the file each keeps out, and the live copies that
+/// takes (ADR-065, D7 and D8).
+fn per_arch_exclusions() -> ReplicaConfig {
+    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 3", 1);
+    operator(&format!(
+        "{head}{}",
+        green_suites().replacen(
+            "min_passed = 2\n",
+            "min_passed = 2\nexclude_amd64 = [\"--x86-only\"]\nexclude_arm64 = [\"--arm-only\"]\n\
+             excluded_files_amd64 = [\"x86.test.js\"]\nexcluded_files_arm64 = [\"arm.test.js\"]\n",
+            1,
+        )
+    ))
 }
 
 /// [`green`] with `from` replaced once.
@@ -462,11 +496,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         ),
         over_pod: edited("processes = 64", "processes = 65"),
         over_command: edited("wall_ms = 60000", "wall_ms = 60001"),
-        with_exclusion: with_suites(&green_suites().replacen(
-            "min_passed = 2\n",
-            "min_passed = 2\nexclude_arm64 = [\"--exclude\", \"a.test.js\"]\n",
-            1,
-        )),
+        with_exclusion: excluding(),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
@@ -509,6 +539,10 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         foreign_file: file("c.test.js"),
         file_named: file("n.test.js"),
         runner_paths: vec![path("setup/fake.js"), path("fake.config.js")],
+        excluded_files: vec![ExcludedFiles {
+            suite: String::from("unit"),
+            files: vec![path("x.test.js"), path("y.test.js")],
+        }],
         planted_failure: (
             path("boneli-plant.test.js"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
@@ -1207,10 +1241,7 @@ fn report_at_output_limit() {
 /// and the other architecture's never; a single test gets none.
 #[test]
 fn baseline_takes_this_architectures_exclusions() {
-    let config = edited(
-        "min_passed = 2\n",
-        "min_passed = 2\nexclude_amd64 = [\"--x86-only\"]\nexclude_arm64 = [\"--arm-only\"]\n",
-    );
+    let config = per_arch_exclusions();
     for (platform, mine, other) in [
         ("linux/amd64", "--x86-only", "--arm-only"),
         ("linux/arm64", "--arm-only", "--x86-only"),
@@ -2232,6 +2263,51 @@ fn runner_paths_of_a_prepared_layer() {
     );
 }
 
+/// `excluded_files` of a prepared layer: the lists of the platform the
+/// adapter prepared it for, by suite; none for a configuration that
+/// excludes nothing; unknown for a handle never issued and once released
+/// (#17, ADR-065 D7). Both are prepared before either is asked.
+#[test]
+fn excluded_files_of_this_platform() {
+    let unit = |files: &[&str]| {
+        vec![ExcludedFiles {
+            suite: String::from("unit"),
+            files: files.iter().map(|f| path(f)).collect(),
+        }]
+    };
+    for (platform, expected) in [
+        ("linux/amd64", unit(&["x.test.js", "y.test.js"])),
+        ("linux/arm64", unit(&["z.test.js"])),
+    ] {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        // Both layers before either is asked: an answer from the last
+        // prepare instead of the handle fails one of them (review run 1
+        // of #270).
+        let prepared = rig.prepare(&excluding()).expect("prepare");
+        let plain = rig.prepare(&green()).expect("prepare");
+        assert_eq!(
+            rig.pods.excluded_files(&prepared),
+            Ok(expected),
+            "{platform}"
+        );
+        assert_eq!(
+            rig.pods.excluded_files(&plain),
+            Ok(Vec::new()),
+            "{platform}"
+        );
+        rig.pods.release(&prepared).expect("release");
+        assert_eq!(
+            rig.pods.excluded_files(&prepared),
+            Err(ReplicaError::UnknownPrepared)
+        );
+        assert_eq!(
+            rig.pods
+                .excluded_files(&boneli_app::PreparedId::new(String::from("never-issued"))),
+            Err(ReplicaError::UnknownPrepared)
+        );
+    }
+}
+
 // ------------------------------------------------ artifacts (ADR-070, D4)
 
 /// The host the fake origin serves artifacts on.
@@ -2857,10 +2933,7 @@ fn suite_selection_of_a_silent_suite_is_no_report() {
 /// the baseline's: this platform's exclusion arguments appended.
 #[test]
 fn suite_selection_appends_exclusions() {
-    let config = edited(
-        "min_passed = 2\n",
-        "min_passed = 2\nexclude_amd64 = [\"--x86-only\"]\nexclude_arm64 = [\"--arm-only\"]\n",
-    );
+    let config = per_arch_exclusions();
     for (platform, mine, other) in [
         ("linux/amd64", "--x86-only", "--arm-only"),
         ("linux/arm64", "--arm-only", "--x86-only"),

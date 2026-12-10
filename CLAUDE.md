@@ -586,8 +586,9 @@ pod (ADR-070, D4); it prints the time of every placement exec. Its
 the baseline, four single tests and the data copies, and prints every
 command's time and output size, the egress records, the sealed nodes and
 bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
-unit baseline on both legs and a planted probe file that checks an
-unhandled rejection under the unit suite's exclusions is still
+unit baseline on both legs, listed by `excluded_files` and run alone
+as the fix gate runs it (ADR-065 D7), and a planted probe file that
+checks an unhandled rejection under the unit suite's exclusions is still
 `NoReport` (ADR-071); it needs about 14 GB of memory (13.4-13.6 GB
 measured on the hosted runners) and 10 GB of disk and takes about 10
 minutes there, so `oci-acceptance` skips it. Its

@@ -27,7 +27,7 @@ use boneli_app::{
     StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase,
     TestReport, TreePath, WorkspaceBytes,
 };
-use boneli_app::{Broker, CaseOutcome};
+use boneli_app::{Broker, CaseOutcome, ExcludedFiles};
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CommitSha, EvidenceRef, Patch, RunId, SuitePlan,
     UnreadablePath,
@@ -476,6 +476,9 @@ impl Replica for Recording<'_, MemoryReplica> {
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
         self.replica(BuildCall::RunnerPaths, || self.inner.runner_paths(prepared))
     }
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.inner.excluded_files(prepared)
+    }
     fn open(
         &self,
         prepared: &PreparedId,
@@ -837,6 +840,7 @@ pub fn sound() -> ReplicaScript {
         suffixes: vec![vec![String::from(".test.ts")]],
         no_report: Vec::new(),
         runner_paths: Vec::new(),
+        excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
         images: vec![node()],

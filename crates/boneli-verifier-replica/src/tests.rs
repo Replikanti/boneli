@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo,
-    ExitStatus, FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
-    SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier,
-    WorkspaceBytes,
+    ExcludedFiles, ExitStatus, FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport,
+    PreparedId, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    RepoUrl, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath,
+    Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::reproduction_gate;
 use boneli_domain::{
@@ -302,6 +302,11 @@ impl Replica for TreeReplica {
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
         self.record(Call::RunnerPaths(prepared.clone()));
         self.runner_paths.clone()
+    }
+
+    /// Unused until the fix gate (#17, part 3b).
+    fn excluded_files(&self, _prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        Err(unused("excluded_files"))
     }
 
     fn open(
