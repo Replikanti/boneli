@@ -2638,6 +2638,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Command::output`. The report line prints the wall time, own time and
   both run delays. Test-only: the supervisor and the probe are
   unchanged.
+- `boneli-acceptance` pod test `postgres_data_registered_dump_at_size`
+  (#221) no longer fails on a host that starves its CPU while the code
+  is fine. Its `transfer_ms` (360 s) and `wall_ms` (60 s) are product
+  limits on the adapter's real clock, and a loaded dev host expired
+  both. An expiry of `transfer_ms`, `wall_ms` or the statement timeout
+  is now judged by the normalized time of the span the limit covers,
+  its wall time over the slowdown W of a witness: a thread of the test
+  that encodes one chunk of the load and runs the product's append
+  script with it in a second pod, resting four units after each, against
+  its mean over a 10 s calibration before the load pod starts. Run-delay
+  counters were measured first and missed about two thirds of a starved
+  run's slowdown (a lower core clock and waits on other threads); the
+  witness, made of the load's own work, read the slowdown of the path
+  within 1.07x at 24 busy loops. At most 3/4 of the value, the attempt
+  is inconclusive: printed, checked for a clean failure, and repeated in
+  the same pod with both values scaled by W (at least 1, at most 5x,
+  rounded up to the second; the cap when the witness has fewer than 10
+  units in the span), at most 3 attempts, then the test fails with `no
+  verdict`. Above 3/4 it fails and names the bound. A completed attempt
+  also keeps the transport, the restore and the copy's `CREATE` under
+  the values in normalized time, keeps the transport and the restore
+  above a quarter of their fastest measured run (23.75 s and 2.325 s),
+  so an overstated W cannot empty that check, and its restore must run
+  under the configured `wall_ms`; a tight arm loads the same file under
+  `transfer_ms` 10 s, which must expire inside the append loop with
+  every append cut to what is left of it. A witness unit that fails
+  fails the test. The witness measures the host, not the path, so on a
+  starved host a wait in the code is divided by W too; unloaded, as on
+  CI, W is about 1 and the judgement is the wall time. `take_out`, the
+  start of the load pod and the checksum query on the copy get the make
+  phase's 1,800 s hang bound. Test-only: the adapter and its limits are
+  unchanged.
 - `boneli-sys` host tests (#234): a probe that neither writes nor exits
   now fails its test by assertion instead of holding it until the CI
   job's timeout. `support::run_in` read the probe's stdout to its end
