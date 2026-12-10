@@ -58,7 +58,7 @@ fn root_mode_rules() {
         .mode()
         & 0o7777;
     assert_eq!(mode, 0o700);
-    for sub in ["runs", "evidence", "evidence/sha256"] {
+    for sub in ["runs", "builds", "evidence", "evidence/sha256"] {
         let mode = std::fs::metadata(fresh.join(sub))
             .expect("stat")
             .permissions()
@@ -247,7 +247,7 @@ fn second_open_is_refused_while_held() {
     FsStore::open(&root).expect("reopen after the drop");
 }
 
-/// `open` removes every `.tmp-*` file in `runs/` and `evidence/sha256/`,
+/// `open` removes every `.tmp-*` file in `runs/`, `builds/` and `evidence/sha256/`,
 /// keeps every other name, and a `.tmp-` entry it cannot remove (here a
 /// directory) does not fail it.
 #[test]
@@ -256,8 +256,9 @@ fn temp_leftovers_swept_on_open() {
     let root = tmp.path().join("store");
     drop(FsStore::open(&root).expect("open"));
     let runs = root.join("runs");
+    let builds = root.join("builds");
     let blobs = root.join("evidence").join("sha256");
-    for dir in [&runs, &blobs] {
+    for dir in [&runs, &builds, &blobs] {
         for name in [".tmp-0", ".tmp-17", ".tmp-x"] {
             std::fs::write(dir.join(name), b"partial").expect("plant");
         }
@@ -267,7 +268,7 @@ fn temp_leftovers_swept_on_open() {
         }
     }
     let store = FsStore::open(&root).expect("reopen with leftovers");
-    for dir in [&runs, &blobs] {
+    for dir in [&runs, &builds, &blobs] {
         assert_eq!(
             names_in(dir),
             vec![".keep", ".tmp-dir", ".tmpx", "keep", "tmp-0"],

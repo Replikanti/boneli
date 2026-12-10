@@ -31,6 +31,8 @@
 //! else does. Errors are [`Malformed`]: static text and static key names,
 //! never content from the line (ADR-008, D9).
 
+pub(crate) mod build;
+
 use std::fmt;
 
 use boneli_app::RunStart;
@@ -96,7 +98,7 @@ impl fmt::Display for Malformed {
     }
 }
 
-type Decoded<T> = Result<T, Malformed>;
+pub(crate) type Decoded<T> = Result<T, Malformed>;
 
 /// The limits every line is parsed with. `None` cannot happen (the
 /// constants are non-zero and `MAX_DEPTH` is far below boneli-json's

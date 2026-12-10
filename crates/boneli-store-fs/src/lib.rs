@@ -1,13 +1,16 @@
 //! Boneli adapter: the run event log and the evidence store on the
 //! filesystem (#4, ADR-012).
 //!
-//! [`FsStore`] implements the `EventStore` and `Evidence` ports
-//! (ADR-004, D1) over one private root:
+//! [`FsStore`] implements the `EventStore`, `BuildStore` and `Evidence`
+//! ports (ADR-004, D1; ADR-072, D8) over one private root:
 //!
 //! - `runs/<hex>.log`: one append-only log per run, named by the SHA-256 of
 //!   the run id, as newline-delimited JSON: a versioned header with the id,
 //!   then one line per accepted event, each synced before `append` returns
 //!   (ADR-012, D2 to D5).
+//! - `builds/<hex>.log`: one log per environment build, named by the
+//!   SHA-256 of the build id, under the run logs' rules with a header of
+//!   its own (ADR-072, D10).
 //! - `evidence/sha256/<hex>`: blobs addressed by their SHA-256; the
 //!   reference is `sha256:<hex>`, and `get` hashes the bytes it returns, so
 //!   content changed on disk is `Corrupted`, never handed out (ADR-004, D9;
@@ -31,8 +34,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use boneli_app::{EventStore, Evidence, EvidenceError, RunLog, RunStart, StoreError};
-use boneli_domain::{EvidenceRef, RunEvent, RunId};
+use boneli_app::{
+    BuildLog, BuildStart, BuildStore, EventStore, Evidence, EvidenceError, RunLog, RunStart,
+    StoreError,
+};
+use boneli_domain::{BuildEvent, BuildId, EvidenceRef, RunEvent, RunId};
 
 pub use codec::{MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
 
@@ -133,15 +139,32 @@ impl FsStore {
 
 impl EventStore for FsStore {
     fn create(&self, id: &RunId, start: &RunStart) -> Result<(), StoreError> {
-        log::create(self, id, start)
+        log::create::<log::Runs>(self, id, start)
     }
 
     fn append(&self, id: &RunId, event: &RunEvent) -> Result<(), StoreError> {
-        log::append(self, id, event)
+        log::append::<log::Runs>(self, id, event)
     }
 
     fn load(&self, id: &RunId) -> Result<RunLog, StoreError> {
-        log::load(self, id)
+        log::load::<log::Runs>(self, id)
+    }
+}
+
+/// Build logs under the run logs' rules (ADR-072, D10): the same mutex,
+/// publish, append, sync and tail code, in `builds/`. A build id is never
+/// blank, so every id names a log; none is `InvalidRunId`.
+impl BuildStore for FsStore {
+    fn create(&self, id: &BuildId, start: &BuildStart) -> Result<(), StoreError> {
+        log::create::<log::Builds>(self, id, start)
+    }
+
+    fn append(&self, id: &BuildId, event: &BuildEvent) -> Result<(), StoreError> {
+        log::append::<log::Builds>(self, id, event)
+    }
+
+    fn load(&self, id: &BuildId) -> Result<BuildLog, StoreError> {
+        log::load::<log::Builds>(self, id)
     }
 }
 
@@ -270,7 +293,7 @@ mod tests {
             },
             previous: None,
         };
-        store.create(&run, &start).expect("create");
+        EventStore::create(store, &run, &start).expect("create");
         std::thread::scope(|scope| {
             let poisoner = scope.spawn(|| {
                 let _held = store.log_lock.lock();
@@ -282,9 +305,9 @@ mod tests {
         let event = RunEvent::QuestionsPosted {
             reference: String::from("comment/1"),
         };
-        store.append(&run, &event).expect("append after the poison");
+        EventStore::append(store, &run, &event).expect("append after the poison");
         assert_eq!(
-            store.load(&run),
+            EventStore::load(store, &run),
             Ok(RunLog {
                 start,
                 events: vec![event],

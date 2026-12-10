@@ -15,6 +15,16 @@ fn event_store_passes_contract() {
     );
 }
 
+/// The `BuildStore` suite (ADR-072, D8) on the file store: build logs under
+/// the run log's rules (D10).
+#[test]
+fn build_store_passes_contract() {
+    assert_eq!(
+        contract::build_store::run(|| Fresh::new("contract-builds")),
+        Ok(())
+    );
+}
+
 /// Overwrites the stored blob, and nothing else, behind the store's back
 /// with bytes of the same length, the way another process with the
 /// runner's uid could (ADR-004, D9).

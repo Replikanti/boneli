@@ -398,3 +398,50 @@ fn oversized_git_error_is_recorded() {
         "the fix is never verified"
     );
 }
+
+/// The build logs of the build corpus (ADR-072, D10): every log a scenario
+/// of the hand-written set and the fault matrix left in the memory store
+/// is written to a file store of its own, the store is dropped and
+/// reopened, and each log loads as it was written; the log of every build
+/// the use case returned replays from disk (`replay_build`) to that build.
+/// Every event kind is stored at least once.
+#[test]
+fn build_logs_replay_from_disk() {
+    use boneli_app::{BuildStore, replay_build};
+    use boneli_domain::BuildEventKind;
+    use boneli_replay_check::build_app;
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new("build-corpus");
+    let mut kinds = BTreeSet::new();
+    let mut builds = 0;
+    for scenario in build_app::scenarios() {
+        let played = build_app::play(&scenario);
+        let root = tmp.0.join(&scenario.name);
+        {
+            let store = FsStore::open(&root).expect("open");
+            for (id, log) in &played.logs {
+                BuildStore::create(&store, id, &log.start).expect("create");
+                for event in &log.events {
+                    BuildStore::append(&store, id, event).expect("append");
+                }
+            }
+        }
+        let store = FsStore::open(&root).expect("reopen");
+        for (id, log) in &played.logs {
+            let loaded = BuildStore::load(&store, id).expect("load");
+            assert_eq!(&loaded, log, "{}: {id:?}", scenario.name);
+            kinds.extend(loaded.events.iter().map(|e| e.kind()));
+        }
+        for report in played.results.iter().flatten() {
+            let id = report.build.id();
+            let loaded = BuildStore::load(&store, id).expect("the build was logged");
+            let (replayed, _) = replay_build(id, &loaded).expect("replays from disk");
+            assert_eq!(replayed, report.build, "{}", scenario.name);
+            builds += 1;
+        }
+    }
+    assert!(builds > 4, "{builds}");
+    let all: BTreeSet<BuildEventKind> = BuildEventKind::ALL.into_iter().collect();
+    assert_eq!(kinds, all);
+}

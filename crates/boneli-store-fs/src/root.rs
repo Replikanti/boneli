@@ -12,11 +12,16 @@ use boneli_private_dir::lock::{FileLock, Kind, TakeError};
 use crate::OpenError;
 
 /// The prefix of every temporary name the store makes. `open` removes
-/// every file in `runs/` and `evidence/sha256/` that starts with it.
+/// every file in `runs/`, `builds/` and `evidence/sha256/` that starts
+/// with it.
 pub(crate) const TEMP_PREFIX: &str = ".tmp-";
 
 /// The run logs, under the root.
 pub(crate) const RUNS: &str = "runs";
+
+/// The build logs, under the root (ADR-072, D10). `open` creates it in a
+/// root made before it existed, as it creates every store directory.
+pub(crate) const BUILDS: &str = "builds";
 
 /// The blobs, under the root.
 pub(crate) const EVIDENCE: &str = "evidence";
@@ -151,16 +156,19 @@ fn open_with(
     after_lock(lock.0.file());
 
     let runs = resolved.join(RUNS);
+    let builds = resolved.join(BUILDS);
     let evidence = resolved.join(EVIDENCE);
     let blobs = evidence.join(SHA256);
     boneli_private_dir::create(&runs).map_err(root_err)?;
+    boneli_private_dir::create(&builds).map_err(root_err)?;
     boneli_private_dir::create(&blobs).map_err(root_err)?;
-    for dir in [&runs, &evidence, &blobs] {
+    for dir in [&runs, &builds, &evidence, &blobs] {
         check_store_dir(dir)?;
     }
     sweep(&runs)?;
+    sweep(&builds)?;
     sweep(&blobs)?;
-    for dir in [&resolved, &runs, &evidence, &blobs] {
+    for dir in [&resolved, &runs, &builds, &evidence, &blobs] {
         sync_dir(dir).map_err(|e| io_err(dir, e))?;
     }
     Ok((resolved, lock))

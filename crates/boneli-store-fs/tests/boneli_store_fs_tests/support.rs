@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use boneli_app::{EventStore, Evidence, EvidenceError, RunLog, RunStart, StoreError};
-use boneli_domain::{Budget, EvidenceRef, RunEvent, RunId};
+use boneli_app::{
+    BuildLog, BuildStart, BuildStore, EventStore, Evidence, EvidenceError, RunLog, RunStart,
+    StoreError,
+};
+use boneli_domain::{Budget, BuildEvent, BuildId, EvidenceRef, RunEvent, RunId};
 use boneli_https::Sha256;
 use boneli_store_fs::FsStore;
 
@@ -80,13 +83,25 @@ impl Fresh {
 
 impl EventStore for Fresh {
     fn create(&self, id: &RunId, start: &RunStart) -> Result<(), StoreError> {
-        self.store.create(id, start)
+        EventStore::create(&self.store, id, start)
     }
     fn append(&self, id: &RunId, event: &RunEvent) -> Result<(), StoreError> {
-        self.store.append(id, event)
+        EventStore::append(&self.store, id, event)
     }
     fn load(&self, id: &RunId) -> Result<RunLog, StoreError> {
-        self.store.load(id)
+        EventStore::load(&self.store, id)
+    }
+}
+
+impl BuildStore for Fresh {
+    fn create(&self, id: &BuildId, start: &BuildStart) -> Result<(), StoreError> {
+        BuildStore::create(&self.store, id, start)
+    }
+    fn append(&self, id: &BuildId, event: &BuildEvent) -> Result<(), StoreError> {
+        BuildStore::append(&self.store, id, event)
+    }
+    fn load(&self, id: &BuildId) -> Result<BuildLog, StoreError> {
+        BuildStore::load(&self.store, id)
     }
 }
 

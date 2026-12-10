@@ -2210,6 +2210,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ones, the counted case kinds with load lines, a report edit that
   clears nested failures, and a record of every workspace it was
   given.
+- The environment builder, part 6 of 8 (#14, ADR-072 D10): build logs in
+  `boneli-store-fs`. `FsStore` implements `BuildStore` in
+  `builds/<SHA-256 of the build id>.log`, under the run logs' rules
+  (ADR-012 D2 to D5) on one code path generic over the kind: published
+  through a synced temporary file and `hard_link`, one synced write per
+  append, the unacknowledged tail ignored by `load` and truncated by the
+  next `append`, everything else that does not decode failing closed.
+  The header is `boneli-build-log` version 1 with the build's limits,
+  so a run log never reads as a build's; every `BuildEvent` and every
+  value of its payload has an encoding, pinned by a golden log. The
+  run log's limits hold (8 MiB, depth 6, 65,536 values), derived in D10
+  for the build's events; an event over them is `Unavailable` and ends
+  the build with a store error. `open` creates and sweeps `builds/`. A
+  run and a build with one id keep two logs. The `BuildStore` contract
+  round trip now carries `TrialStep::Planted`, and
+  `boneli-replay-check` replays the build corpus's logs from disk.
 
 ### Changed
 

@@ -7876,6 +7876,7 @@ pub mod build_store {
             TrialStep::Open,
             TrialStep::Integrity,
             TrialStep::Baseline,
+            TrialStep::Planted,
         ]
         .into_iter()
         .enumerate()
@@ -8127,6 +8128,46 @@ mod tests {
         let kinds: BTreeSet<BuildEventKind> = events.iter().map(|e| e.kind()).collect();
         let all: BTreeSet<BuildEventKind> = BuildEventKind::ALL.into_iter().collect();
         assert_eq!(kinds, all);
+    }
+
+    /// The build round trip carries every trial step as a refusal: `next` matches every
+    /// variant, so a new step does not compile until it is listed, and the
+    /// fixture must then carry it (part 5 added `Planted`, which the fixture
+    /// missed until part 6).
+    #[test]
+    fn round_trip_covers_every_trial_step() {
+        use boneli_domain::{BuildEvent, TrialResult, TrialStep};
+        let next = |step: TrialStep| match step {
+            TrialStep::Check => Some(TrialStep::Prepare),
+            TrialStep::Prepare => Some(TrialStep::Open),
+            TrialStep::Open => Some(TrialStep::Integrity),
+            TrialStep::Integrity => Some(TrialStep::Baseline),
+            TrialStep::Baseline => Some(TrialStep::Planted),
+            TrialStep::Planted => None,
+        };
+        let mut all = BTreeSet::new();
+        let mut at = Some(TrialStep::Check);
+        while let Some(step) = at {
+            all.insert(step);
+            at = next(step);
+        }
+        let base = CommitSha::parse(BASE).expect("the suite's base is valid");
+        let events = build_store::every_build_event(&base).expect("the fixtures are valid");
+        let seen: BTreeSet<TrialStep> = events
+            .iter()
+            .filter_map(|e| match e {
+                BuildEvent::TrialFinished {
+                    result: TrialResult::Refused { step, .. },
+                    ..
+                }
+                | BuildEvent::ConfirmationFinished {
+                    result: TrialResult::Refused { step, .. },
+                    ..
+                } => Some(*step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, all);
     }
 
     #[test]

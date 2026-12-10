@@ -801,6 +801,107 @@ them in six runs of a release build on the dev host. No
 fault ends a build `Ready` but a `NoReport` on a P2 run, which gives
 none anyway, and every layer a faulted build leaves is in its `cleanup`.
 
+### D10. Build logs in `boneli-store-fs` (part 6)
+
+`FsStore` implements `BuildStore` beside `EventStore`, in the same root
+and under the same rules: a build's log is `builds/<hex>.log`, `<hex>`
+the SHA-256 of the build id's UTF-8 bytes (ADR-012, D2), newline-delimited
+JSON written by `create` through a synced temporary file and `hard_link`,
+one `write_all` and `fdatasync` per `append`, under the store's one log
+mutex and the root's lock (D1, D4), and the unacknowledged tail of
+ADR-012 D5: bytes after the last `\n` are ignored by `load` and truncated
+by the next `append`, a tail over the line limit and every complete line
+that does not decode fail closed with the file unchanged. One code path
+does both kinds: the log module is generic over the kind (its directory,
+header and event codec), so a fix to one is a fix to both. `open`
+creates `builds/` (`0o700`, a symlink refused, `.tmp-` names swept) in
+a root made before it existed.
+
+**Why a directory of its own.** `BuildEnvironment` takes its build id
+from `Ids::run_id` (D9), the sequence runs take theirs from, so one text
+can name a run and a build. Under one directory both would hash to one
+file name and the second `create` would be `AlreadyExists`. In two they
+have the same file name in different directories and never meet
+(`runs_and_builds_with_one_id_do_not_collide`).
+
+**The format, version 1.** The header is
+`{"format":"boneli-build-log","version":1,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`,
+then one line per accepted event, `{"event":"<BuildEvent variant>", ...}`,
+with the run log's conventions (ADR-012 D3, ADR-023 D7): fields in
+declaration order and named as in `boneli_domain`, enums without data as
+their variant names, enums with data as `{"kind":..., ...}`, a payload
+enum without data named for its type (`{"kind":"Single","case":"Flaky"}`),
+`null` for an absent egress summary. A pair of a name and a number is an
+object with both named: `{"suite","runner"}` (a suite plan),
+`{"suite","passed"}`, `{"host","connections"}` and, for a planted case as
+the report gave it, `{"case","outcome"}`. The format name differs from
+the run log's, so a run log moved into `builds/` (or the other way round)
+fails closed on its first line, and the one event name both kinds share,
+`JobFailed`, differs by the run's transcript. Decoding is the run log's:
+strict, exhaustive over `BuildEventKind`, with tables for the leaf enums
+that a test compares with chains matching every variant, byte for byte
+canonical, errors without content, and a self-check before every write.
+Like the run log it checks only what a value's constructor checks
+(`CommitSha`, `EvidenceRef`, a blank `BuildId`); the machine's rules are
+`replay_build`'s, which runs `Build::handle` over what was loaded. Its
+own version starts at 1 because nothing has written a build log before;
+`golden_build_log` pins it.
+
+**The limits are the run log's** (ADR-012 D3, ADR-069 D5): 8 MiB per
+line, depth 6, 65,536 values. Each was checked against the build's
+events rather than assumed:
+
+- **Depth 6.** The deepest line is a planted case inside `PlantsFinished`:
+  event → `observations` → observation → `run` → `cases` → case. The
+  header is 3 deep. `build_schema_depth_is_the_run_logs` parses every
+  shape at each depth and finds 6, the run log's own.
+- **8 MiB.** The texts no format bounds are the details, each cut to
+  `MAX_DETAIL_BYTES` (1 MiB) by `cap_detail`. A `JobFailed` or a refused
+  trial whose detail is 1 MiB of bytes escaped to 6 each is 6,291,572 B,
+  and the refused trial leaves 2,096,957 B for its exemptions (at most 8,
+  one per container) and its egress summary (at most 32 allowed hosts,
+  plus the refused ones). The longest regular event is `PlantsFinished`:
+  16 suites (the format's bound) × 9 planted runs (`PLANT_RUNS`) = 144
+  observations. A refused planted run carries the port's error, and an
+  error of the pod adapter carries one output tail of at most 4,096 B
+  (`TAIL_BYTES`) with every byte that is not printable ASCII written as
+  `\xNN`, which JSON writes in at most 5 B per byte (20,480 B), next to
+  its own text and at most 16 refused-call entries. 144 details of
+  9,216 B with every byte escaped to 6 B (55,296 B each, room for that
+  tail and 34 KiB of text) make a line of 7,980,372 B, under the limit
+  (`capped_details_fit_a_line`).
+- **65,536 values.** A `PlantsFinished` with one `Ran` observation costs
+  16 values around it, 1 per suite and 3 per planted case
+  (`build_value_limit_boundary` pins 3 suites and 21,839 cases at exactly
+  65,536). An honest report names each planted case once per run, so a
+  run holds at most 5, at most 27 values with its selection and one
+  suite, and the 144 runs at most 3,894 with the event's own 6.
+
+What does not fit is not written: the append is `Unavailable` naming the
+limit, the file keeps every event before it, and the use case ends with
+`BuildEnvironmentError::Store` (D9), never `Ready`. Two inputs can get
+there, both only from a configuration that misbehaves: a report that
+repeats planted names thousands of times (J6 refuses a planted name
+reported twice anyway, D7), and a prepare whose refused hosts fill what
+the rest of its event leaves (the refused list of `EgressRecord` has no
+bound of its own): about 8,190 names of 253 B next to a detail at its
+bound, about 32,000 next to a short one, and never more than about
+65,500 of any length, one value each. Either ends the whole build rather than the
+attempt, so the agent gets no feedback for it; it is a build failure the
+operator sees, never a false pass. A build log holds at most 162 events
+(the request, 5 per attempt over 32 attempts, the adoption, D6), and
+`append` re-reads the log before it writes (ADR-012, D5), so the re-read
+is bounded by the events of one build.
+
+`boneli-replay-check`'s `build_logs_replay_from_disk` writes every log of
+the build corpus (the hand-written scenarios and the fault matrix, every
+event kind) to a file store, reopens it, and requires each log to load as
+written and each returned build to be what `replay_build` makes of its
+log from disk. The `BuildStore` contract round trip now carries every
+trial step as a refusal: `Planted` (D13) was missing from it, and
+`round_trip_covers_every_trial_step` keeps the next one from being
+missed.
+
 ### D12. The tally: executions counted outside the pod (part 4)
 
 **The port.** `Tally::open() -> Result<TallySession, TallyError>` and
@@ -1547,6 +1648,13 @@ measures them.
 - **Negative:** the adopted configuration is in canonical form and keeps
   no comment of the agent's text; the build log keeps the agent's
   proposal as it was written (D10).
+- Build logs survive the runner: `FsStore` keeps them under the run
+  logs' rules, so a build is replayable after a restart as a run is
+  (D10).
+- **Negative:** a build event over the log's limits (a report that
+  repeats planted names thousands of times, a prepare refused thousands
+  of hosts) cannot be logged, and the build ends with a store error
+  rather than a refused attempt with feedback (D10).
 - The build is replayable from its log like a run, and every refusal goes
   back to the agent with the rule or step, the suite and the refused
   hosts.
