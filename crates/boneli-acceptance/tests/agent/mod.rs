@@ -551,7 +551,11 @@ fn request_file_round_trips_in_the_pod() {
     assert_eq!(
         field(&files[0], "system"),
         hex(&sha256(
-            rig.playbooks.get(JobKind::Triage).system.as_bytes()
+            rig.playbooks
+                .get(JobKind::Triage)
+                .expect("playbook")
+                .system
+                .as_bytes()
         ))
     );
 }

@@ -1056,8 +1056,12 @@ mod tests {
         triage.task = "Placeholder system. Append the line.".to_owned();
         let set = crate::invocation::Playbooks::new(
             triage,
-            set.get(crate::invocation::JobKind::Reproduction).clone(),
-            set.get(crate::invocation::JobKind::RootCause).clone(),
+            set.get(crate::invocation::JobKind::Reproduction)
+                .expect("playbook")
+                .clone(),
+            set.get(crate::invocation::JobKind::RootCause)
+                .expect("playbook")
+                .clone(),
             set.fix().clone(),
         )
         .expect("playbooks");

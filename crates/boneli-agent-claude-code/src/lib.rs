@@ -1,6 +1,6 @@
-//! Boneli adapter: the `Agent` port on Claude Code (ADR-053,
-//! `docs/adr/053-claude-code-as-the-agent-adapter.md`;
-//! `docs/ARCHITECTURE.md`, "LLM access and egress").
+//! Boneli adapter: the `Agent` and `EnvironmentAgent` ports on Claude
+//! Code (ADR-053, `docs/adr/053-claude-code-as-the-agent-adapter.md`;
+//! ADR-072, D11; `docs/ARCHITECTURE.md`, "LLM access and egress").
 //!
 //! Each job gets one fresh pod of the `Sandbox` port and runs one
 //! `claude -p --output-format stream-json` process in it, started by the
@@ -9,7 +9,9 @@
 //! leaves nothing for the next.
 //!
 //! [`ClaudeCodeAgent`] runs the jobs through the `Git`, `Sandbox` and
-//! `Evidence` ports, built from a [`ClaudeCodeConfig`]; [`prepare_binary`]
+//! `Evidence` ports, built from a [`ClaudeCodeConfig`];
+//! [`ClaudeCodeBuilder`] runs the environment job the same way, built from
+//! a [`BuilderConfig`] with a playbook of its own; [`prepare_binary`]
 //! checks the Claude Code binary against its [`Pin`] and seals it as the
 //! layer every agent pod mounts. Under them: the credential and the
 //! redaction rule ([`Access`], [`OauthToken`]), the commands a job runs
@@ -25,6 +27,7 @@
 //! | `write_reproduction` | base | `Bash,Read,Edit,Write` | `Git::diff(base, export)` |
 //! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
+//! | `propose_environment` | the request's commit | `Bash,Read` | `structured_output` per [`ENVIRONMENT_SCHEMA`]: a configuration with its suite plans, or a question |
 //!
 //! A code-writing job whose export equals its starting tree fails, and so
 //! does a fix that changes any path of the reproduction test.
@@ -98,12 +101,14 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
+mod builder;
 mod cost;
 mod credential;
 mod invocation;
 mod layer;
 mod output;
 mod pin;
+mod pod_job;
 mod request;
 mod stream;
 
@@ -111,6 +116,7 @@ pub use agent::{
     ClaudeCodeAgent, ClaudeCodeConfig, ConfigProblem, Environment, JobLimits, JobRecord,
 };
 
+pub use builder::{BuilderConfig, ClaudeCodeBuilder};
 pub use cost::{CostProblem, EXPONENT_CLAMP, MAX_COST_LEXEME_BYTES, micro_usd};
 pub use credential::{
     Access, CREDENTIAL_MARKER, MAX_TOKEN_BYTES, MIN_TOKEN_BYTES, OauthToken, PlaybookHoldsToken,
@@ -129,10 +135,16 @@ pub use layer::{
     ENV_INDIRECTION_FILE, HOME_ANCHOR_PATH, PrepareError, SETTINGS_PATH, binary_tree,
     prepare_binary, prepare_limits,
 };
-pub use output::{OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, root_cause, triage_verdict};
+pub use output::{
+    ENVIRONMENT_SCHEMA, MAX_PROPOSAL_CONFIG_BYTES, MAX_QUESTION_BYTES, OutputProblem,
+    ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, environment_proposal, root_cause, triage_verdict,
+};
 pub use pin::{
     DOWNLOAD_BASE, LINUX_ARM64, LINUX_ARM64_MUSL, LINUX_X64, LINUX_X64_MUSL, MANIFEST_SHA256, PINS,
     Pin, PinProblem, VERSION,
 };
-pub use request::{JobRequest, REQUEST_FORMAT, RequestProblem, request_json};
+pub use request::{
+    ENVIRONMENT_REQUEST_FORMAT, JobRequest, MAX_FEEDBACK_DETAIL_BYTES, REQUEST_FORMAT,
+    RequestProblem, environment_request_json, request_json,
+};
 pub use stream::ModelUsage;

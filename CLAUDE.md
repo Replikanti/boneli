@@ -565,7 +565,9 @@ service planted and directory names a service or a command chose reach
 no request outside a tool result, and a session the fake drives to the
 context window ends without compaction, so no file is re-read outside a
 tool result; T7, T8 and T9 also run on a strict arm of the fake that
-refuses `system`-role messages);
+refuses `system`-role messages), and T13 runs the environment job of
+`ClaudeCodeBuilder` (ADR-072 D11): a proposal, a question and two
+answers the adapter refuses;
 `--skip real_claude` leaves them out of a run without the binary. Its
 `replica::node_fixture_end_to_end`
 runs the pod adapter of `boneli-replica-toml` on the fixture project

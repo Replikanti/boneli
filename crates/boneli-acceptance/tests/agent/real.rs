@@ -1,11 +1,12 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
-//! T5 to T10), and what a command claude runs can reach of claude's
-//! descriptors (ADR-062, T12 and its measurement M4).
+//! T5 to T10), what a command claude runs can reach of claude's
+//! descriptors (ADR-062, T12 and its measurement M4), and the environment
+//! job of the builder (ADR-072 D11, T13).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T12 are checks of one test,
+//! binary layer once: T1, T2 and T5 to T13 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around
@@ -37,12 +38,18 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::{
-    Access, CONFIG_DIR, ClaudeCodeAgent, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
-    HOME_DIR, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree,
+    Access, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeBuilder, DEFAULT_PROXY_PORT,
+    ENV_INDIRECTION, ENV_INDIRECTION_PATH, HOME_DIR, JobKind, JobRecord, Playbook, Playbooks,
+    TOKEN_VARIABLE, VERSION, binary_tree, environment_request_json,
 };
 use boneli_app::{
-    Agent, Command, ExecResult, ExitStatus, FixRequest, LayerRef, Limits, RelativePath, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, Written,
+    Agent, AgentPolicy, CatalogueImage, Command, EnvironmentAgent, EnvironmentProposal,
+    EnvironmentRequest, ExecResult, ExitStatus, FixRequest, JobFailure, LayerRef, Limits,
+    PodLimits, ProposalReport, RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec,
+    ServiceRefusals, Written,
+};
+use boneli_domain::{
+    AttemptFeedback, AttemptRefusal, EvidenceRef, JudgeRule, SuitePlan, Transcript, Unsound,
 };
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 
@@ -2611,6 +2618,271 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
     assert_eq!(main, 1 + OVERLOADED_RETRIES, "T11: {statuses:?}");
 }
 
+/// One environment job (ADR-072, D11) on the fake answering `script`:
+/// the builder over the rig's repository, its playbook a placeholder
+/// whose system text carries the fake's marker, the claude exec observed
+/// as T11's. Returns the port's answer, the fake, the playbook and the
+/// builder's record.
+fn env_session(
+    rig: &Rig,
+    tag: &str,
+    script: Vec<Turn>,
+    request: &EnvironmentRequest,
+) -> (
+    Result<ProposalReport, JobFailure>,
+    FakeApi,
+    Playbook,
+    Option<JobRecord>,
+) {
+    let marker = random_marker();
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let fake = FakeApi::new(
+        base.join(format!("bacc-env-{tag}-{}-{}", std::process::id(), next())),
+        marker.clone(),
+        script,
+        false,
+    );
+    let playbook = Playbook {
+        id: "env".to_owned(),
+        version: "1".to_owned(),
+        system: format!(
+            "Placeholder system text for a no-model test, marker {marker}. Answer with the \
+             structured output."
+        ),
+        task: "Placeholder task for a no-model test (env): follow the scripted turns.".to_owned(),
+    };
+    let debug = rig.config_on(&fake.path, &[]);
+    let config = BuilderConfig {
+        repo: debug.repo,
+        access: debug.access,
+        playbook: playbook.clone(),
+        environment: debug.environment,
+        binary: debug.binary,
+        egress_socket: debug.egress_socket,
+        proxy_port: debug.proxy_port,
+        shim_path: debug.shim_path,
+        model: debug.model,
+        max_turns: 40,
+        limits: Limits {
+            wall_ms: 120_000,
+            output_bytes: 1 << 20,
+        },
+        max_job_cost_micro_usd: debug.max_job_cost_micro_usd,
+    };
+    let observed = Observed::new(&rig.sandbox, live::base_url_env());
+    let builder = ClaudeCodeBuilder::new(config, &rig.git, &observed, &rig.evidence)
+        .unwrap_or_else(|e| panic!("builder: {e}"));
+    let answer = builder.propose_environment(request);
+    let record = builder.records().last().cloned();
+    (answer, fake, playbook, record)
+}
+
+/// The environment request of T13: attempt 2, after a counted refusal as
+/// the build hands it over (one sentence, ADR-072 D13), with the last
+/// configuration.
+fn env_request(rig: &Rig) -> EnvironmentRequest {
+    EnvironmentRequest {
+        commit: rig.git.base.clone(),
+        attempt: 2,
+        policy: AgentPolicy {
+            platform: "linux/amd64".to_owned(),
+            egress: vec!["registry.npmjs.org:443".to_owned()],
+            images: vec![CatalogueImage {
+                image: "library/node".to_owned(),
+                digest: format!("sha256:{}", "e1".repeat(32)),
+            }],
+            max_pod: PodLimits {
+                memory_bytes: 1 << 30,
+                processes: 256,
+                cpu_millis: 2_000,
+                workspace_bytes: 64 << 20,
+                workspace_inodes: 10_000,
+                tmp_bytes: 256 << 20,
+                shm_bytes: 64 << 20,
+            },
+            max_command: Limits {
+                wall_ms: 600_000,
+                output_bytes: 1 << 20,
+            },
+        },
+        runners: vec!["node:test".to_owned(), "vitest".to_owned()],
+        previous: vec![AttemptFeedback {
+            attempt: 1,
+            config: EvidenceRef::parse(&format!("sha256:{}", "ab".repeat(32))).expect("ref"),
+            refusal: AttemptRefusal::Unsound(Unsound {
+                rule: JudgeRule::Counted,
+                suite: None,
+                detail: "run 1: the runner's own checks found that the suite commands do not \
+                         run every repository test exactly once"
+                    .to_owned(),
+            }),
+            passed: Vec::new(),
+            refused_hosts: vec!["github.com:443".to_owned()],
+            refused_hosts_left_out: 0,
+        }],
+        last_config: Some(b"name = \"app\"\n".to_vec()),
+    }
+}
+
+/// A `StructuredOutput` turn of the environment schema's four members.
+fn env_output(kind: &str, config: &str, suites: Vec<(&str, &str)>, question: &str) -> Turn {
+    let mut object = boneli_json::Object::new();
+    object.insert("kind", kind);
+    object.insert("config", config);
+    object.insert(
+        "suites",
+        boneli_json::Value::Array(
+            suites
+                .into_iter()
+                .map(|(name, runner)| {
+                    let mut plan = boneli_json::Object::new();
+                    plan.insert("name", name);
+                    plan.insert("runner", runner);
+                    boneli_json::Value::Object(plan)
+                })
+                .collect(),
+        ),
+    );
+    object.insert("question", question);
+    Turn::Tool("StructuredOutput", boneli_json::Value::Object(object))
+}
+
+/// What every environment session must show: one request per scripted
+/// turn and nothing else, no connection the fake could not read, no
+/// `CONNECT`, and no request body that holds the token (it travels in
+/// the `authorization` header only, ADR-053 D3).
+fn check_env_session(what: &str, rig: &Rig, fake: &FakeApi, turns: usize) {
+    let (main, side, statuses) = fake_counts(fake);
+    println!(
+        "real claude: T13 {what}: {main} main-loop requests, {side} others, statuses \
+         {statuses:?}"
+    );
+    assert!(fake.broken().is_empty(), "T13 {what}: {:?}", fake.broken());
+    assert!(
+        fake.connects().is_empty(),
+        "T13 {what}: {:?}",
+        fake.connects()
+    );
+    assert_eq!((main, side), (turns, 0), "T13 {what}: {statuses:?}");
+    for exchange in fake.exchanges() {
+        assert!(
+            !String::from_utf8_lossy(&exchange.body).contains(rig.token()),
+            "T13 {what}: a request body holds the token"
+        );
+    }
+}
+
+/// T13 (ADR-072, D11): the environment job of `ClaudeCodeBuilder` on the
+/// pinned binary, on the fake: a proposal (after a turn that reads the
+/// request file, which must be the request `environment_request_json`
+/// gives, with neither the token nor a playbook text in it), a question,
+/// and two outputs the schema admits and the adapter refuses (a runner
+/// the request does not offer, a question that carries a
+/// configuration), which fail the job after claude ran with the
+/// transcript named and the cost charged.
+fn real_claude_runs_the_environment_job(rig: &Rig) {
+    let request = env_request(rig);
+    let (answer, fake, playbook, record) = env_session(
+        rig,
+        "proposal",
+        vec![
+            bash("cat /tmp/boneli/request.json"),
+            env_output(
+                "proposal",
+                "name = \"app\"\n",
+                vec![("unit", "node:test")],
+                "",
+            ),
+        ],
+        &request,
+    );
+    check_env_session("proposal", rig, &fake, 2);
+    let record = record.expect("a record");
+    println!(
+        "real claude: T13 proposal: outcome {:?}, status {}, num_turns {:?}",
+        answer.as_ref().map(|r| &r.proposal),
+        record.status,
+        record.num_turns
+    );
+    let report = answer.unwrap_or_else(|f| panic!("T13 proposal: {f:?}"));
+    assert_eq!(
+        report.proposal,
+        EnvironmentProposal::Config {
+            bytes: b"name = \"app\"\n".to_vec(),
+            suites: vec![SuitePlan {
+                suite: "unit".to_owned(),
+                runner: "node:test".to_owned(),
+            }],
+        },
+        "T13"
+    );
+    assert_eq!(record.job, JobKind::Environment, "T13");
+    let results = fake.tool_results();
+    assert_eq!(results.len(), 1, "T13: {results:?}");
+    let expected = environment_request_json(&rig.repo, &request).expect("request");
+    assert_eq!(results[0].2.trim_end(), expected, "T13: the request file");
+    for text in [rig.token(), &playbook.system, &playbook.task] {
+        assert!(
+            !results[0].2.contains(text),
+            "T13: the request file holds the token or a playbook text"
+        );
+    }
+    drop(fake);
+
+    let (answer, fake, _, _) = env_session(
+        rig,
+        "question",
+        vec![env_output(
+            "question",
+            "",
+            Vec::new(),
+            "The tests need Node 18, which the catalogue lacks. May I use it?",
+        )],
+        &request,
+    );
+    check_env_session("question", rig, &fake, 1);
+    assert_eq!(
+        answer
+            .map(|r| r.proposal)
+            .map_err(|f| f.detail().to_owned()),
+        Ok(EnvironmentProposal::Question {
+            text: "The tests need Node 18, which the catalogue lacks. May I use it?".to_owned()
+        }),
+        "T13"
+    );
+    drop(fake);
+
+    for (tag, output, named) in [
+        (
+            "runner",
+            env_output("proposal", "x = 1\n", vec![("unit", "jest")], ""),
+            "suites[0].runner",
+        ),
+        (
+            "exclusive",
+            env_output("question", "x = 1\n", Vec::new(), "Why?"),
+            "config is not empty",
+        ),
+    ] {
+        let (answer, fake, _, record) = env_session(rig, tag, vec![output], &request);
+        check_env_session(tag, rig, &fake, 1);
+        let failure = answer.expect_err("T13: refused");
+        println!("real claude: T13 {tag}: {}", failure.detail());
+        assert!(failure.detail().contains(named), "T13 {tag}: {failure:?}");
+        assert!(
+            matches!(failure.transcript(), Transcript::Stored(_)),
+            "T13 {tag}"
+        );
+        assert_eq!(
+            Some(failure.cost_micro_usd()),
+            record.map(|r| r.charged_micro_usd),
+            "T13 {tag}"
+        );
+    }
+}
+
 /// How often the pinned build retries a request the API answers `529`:
 /// its default `maxRetries` (10, read in the binary; the adapter sets no
 /// `CLAUDE_CODE_MAX_RETRIES`), measured by T11.
@@ -2625,7 +2897,7 @@ const OVERLOADED_RETRIES: usize = 10;
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 10] = [
+    let checks: [(&str, Check); 11] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -2665,6 +2937,10 @@ fn real_claude_in_the_pod() {
         (
             "T12 real_claude_descendants_cannot_reach_its_output",
             real_claude_descendants_cannot_reach_its_output,
+        ),
+        (
+            "T13 real_claude_runs_the_environment_job",
+            real_claude_runs_the_environment_job,
         ),
     ];
     let mut failed = Vec::new();

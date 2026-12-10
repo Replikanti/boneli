@@ -16,7 +16,7 @@ use std::fmt;
 use boneli_app::cap_detail;
 use boneli_json::{Object, Value};
 
-use crate::invocation::{Playbooks, playbook_marker};
+use crate::invocation::{Playbook, playbook_marker};
 
 /// The variable Claude Code reads a `claude setup-token` token from.
 pub const TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -193,18 +193,19 @@ pub(crate) struct Redactions {
 }
 
 impl Redactor {
-    /// The rule for `access` and `playbooks`. A playbook text that holds
-    /// the token is refused: it would carry the token into the pod's files,
-    /// and its own marker would hide it in the transcript.
-    pub(crate) fn new(
+    /// The rule for `access` and `playbooks`: the debugging agent's four
+    /// or the builder's one. A playbook text that holds the token is
+    /// refused: it would carry the token into the pod's files, and its own
+    /// marker would hide it in the transcript.
+    pub(crate) fn new<'p>(
         access: &Access,
-        playbooks: &Playbooks,
+        playbooks: impl IntoIterator<Item = &'p Playbook>,
     ) -> Result<Redactor, PlaybookHoldsToken> {
         let token = match access {
             Access::Subscription(token) => token.expose().to_owned(),
         };
         let mut texts = Vec::new();
-        for playbook in playbooks.iter() {
+        for playbook in playbooks {
             for text in [&playbook.system, &playbook.task] {
                 if text.contains(&token) {
                     return Err(PlaybookHoldsToken {

@@ -2,7 +2,9 @@
 
 `boneli-agent-claude-code` runs the four agent jobs of the debugging line
 (triage, the reproduction test, the root cause, the fix) on Claude Code,
-one fresh pod and one `claude -p` process per job (ADR-053). This guide
+one fresh pod and one `claude -p` process per job (ADR-053), and the
+environment builder's job the same way (`ClaudeCodeBuilder`, ADR-072
+D11; below). This guide
 covers what the adapter needs, the pinned binary, what a job can and
 cannot write, the environment the adapter owns and what playbooks can
 rely on, the token, and the live test. The design and the reasons for
@@ -136,6 +138,36 @@ tools. The constant settings refuse messages from other sessions.
   In the live run `haiku` read "`probe.sh first`, then `cd src`, then
   `probe.sh second`" written as prose as ordinals and ran the script
   without its argument (ADR-053, "The live run").
+
+## The environment job
+
+`ClaudeCodeBuilder` implements the `EnvironmentAgent` port: one job per
+attempt of a build (ADR-072). It takes the same parts as the debugging
+agent (sandbox host, image, shim, egress, pinned binary, token) and one
+playbook of its own, with its own model, turn bound, budget and limits
+(`BuilderConfig`). The pod's workspace is the request's commit; the
+tools are `Bash,Read`, and nothing the job writes leaves the pod.
+
+`/tmp/boneli/request.json` (format `boneli-environment-request 1`)
+holds `job` (`propose_environment`), `repository`, `commit`, `attempt`,
+`policy` (`platform`, `egress`, `images` with their digests, `max_pod`,
+`max_command`), `runners`, `previous` and `last_config` (the previous
+proposal's text, `null` on the first attempt). Each `previous` entry has
+`attempt`, `step` or `rule` and `suite`, `detail` (at most 8,192 bytes),
+`passed` per suite, `refused_hosts` and `refused_hosts_left_out`: only
+what the build hands over, never the counted cases' names or files.
+The largest request the build's bounds allow is 6,406,782 bytes, so the
+environment's `tmp_bytes` must hold that besides claude's own files.
+
+The answer is the structured output of `ENVIRONMENT_SCHEMA`: `kind`
+(`proposal` or `question`), `config`, `suites` (`name`, `runner`) and
+`question`, every member present. A proposal: a configuration of at most
+262,144 bytes, 1 to 16 plans, each naming a suite (`[a-z0-9-]`, 1 to 63
+bytes) once and one of the request's runners, and an empty question. A
+question: at most 4,096 bytes, an empty configuration and no plans. An
+answer outside these rules, or one that holds the token or a playbook
+text, fails the job, which ends the build. The job's transcript is in
+`ClaudeCodeBuilder::records()`.
 
 ## The token
 
