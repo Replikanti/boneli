@@ -146,10 +146,10 @@
    "epic": 25,
    "order": 24,
    "state": "implementing",
-   "owner": "7e61838b",
+   "owner": "6a72f972",
    "pr": 270,
-   "note": "PR 1 #239 + PR 2 #261 + PR 3a #270 merged; next: 3b (the fix gate, closes #17; ADR-065 accepted then)",
-   "updated_at": "2026-12-10T05:59:07+00:00",
+   "note": "taken over from 7e61838b",
+   "updated_at": "2026-12-10T17:03:20+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T00:44:20+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "6aa4b29a",
-   "note": "PR 1 merged (#239); PR 2 #261 in QA + review"
-  },
-  {
    "at": "2026-12-09T01:28:29+00:00",
    "issue": 221,
    "from": "implementing",
@@ -3305,6 +3297,14 @@
    "to": "implementing",
    "by": "dcfe580b",
    "note": "PRs 1-7/8 merged (#263, #264, #267, #268, #273, #274, #275); PR 8 (acceptance) in progress"
+  },
+  {
+   "at": "2026-12-10T17:03:20+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "6a72f972",
+   "note": "taken over from 7e61838b"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T13:39:16+00:00",
+ "updated_at": "2026-12-10T17:03:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3339,7 +3339,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796893986,
+  "at": 1796922201,
   "private": false
  },
  "schema": 2,
