@@ -558,6 +558,14 @@ impl Git for Recording<'_, MemoryGit> {
         // `DebugTicket` never lists a tree, so there is no call to record.
         self.inner.files(checkout)
     }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        // `DebugTicket` never extends a tree, so there is no call to record.
+        self.inner.with_files(checkout, files)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.git(Call::Snapshot, || self.inner.snapshot(checkout))
     }

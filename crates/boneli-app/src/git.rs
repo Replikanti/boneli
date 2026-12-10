@@ -208,9 +208,24 @@ pub trait Git {
     /// for (a regular or an executable file) and whose path is a
     /// [`RelativePath`], in strictly ascending byte order of the paths.
     /// Symlinks, gitlinks and paths the citation rule refuses are left
-    /// out. The environment builder places its planted files beside the
-    /// repository's tests by this list (ADR-072, D13).
+    /// out. The environment builder finds the repository's test files by
+    /// this list (ADR-072, D13).
     fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError>;
+
+    /// A new checkout whose tree is `checkout`'s with each of `files`
+    /// holding the given bytes, in order (ADR-072, D13): a regular or
+    /// executable file at the path keeps its mode, and an absent path
+    /// becomes a regular file, with the directories it needs. The checkout
+    /// it was made from does not change. A path where a symlink, a gitlink
+    /// or a directory is, one beneath a file or a symlink, and repository
+    /// metadata are an error, and no checkout is created. The environment
+    /// builder puts its counted cases and their tokens into the workspace
+    /// this way, so they are there before any step of a pod runs.
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError>;
 
     /// The checkout as a workspace for the sandbox, without remotes, hooks
     /// or credentials. It carries every path of the tree that is a

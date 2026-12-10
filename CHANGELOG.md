@@ -2137,36 +2137,48 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rendered by the two-process replay.
 - The environment builder, part 5 of 8 (#14, ADR-072 D13): an `Agent`
   build's trial and both confirmations are counted runs. Each runs in an
-  `Agent` pod with a tally and appends a per-runner block of six
-  known-answer cases (`COUNTED_CASES`: one passes, five fail on their
-  first execution in the run, by an `Error`, an assertion, an uncaught
-  `TypeError`, their own 400 ms timeout and an assertion after 400 ms,
-  each by its own mark) to the end of every repository test file: every
-  file the configuration's suffixes route and every file a plan's runner
-  finds by its default test names (`PlantTemplates::tests`; Node's and
-  vitest's), never under `node_modules`, at most 682 (more refuse the
-  attempt, or fail the job when the default names alone find them), with
-  a fresh token beside each. A counted run is judged by J7
-  (`JudgeRule::Counted`, `TrialStep::Planted`): one tally line per case
-  per file that ran, each case once in the report per such file, the
-  pass case passed and the others failed with their marks, a counted
-  case in every suite, no exit 0, then every repository case passed;
-  integrity B admits an appended file only as the commit's bytes and the
-  block. The agent's next request carries a J7 refusal as its run and
-  one sentence, without file names, tokens or marks; the build record
-  keeps the detail. Plans that do not resolve refuse at `Check`. A rerun
-  of files (by directory, name, failure kind or duration), of the whole
-  command, or of tests by failure kind or duration is refused, measured
-  on Node 22; a rerun of a test by its name stays a stated residual.
-  `SuitePlan` loses `plant_dir`; the domain's `Try` and `Confirm`
-  commands carry the suite plans. New `Git::files` (every regular and
-  executable citable file of a checkout, contract clause
-  `files-list-the-tree`) and `Replica::append` (contract clause
-  `append-extends-the-file`; the pod adapter appends with one `/bin/sh`
-  exec per file): 148 clauses and 191 mutant cases. `MemoryReplica`
-  gains a racy case, whole and scoped reruns (failed files under a path,
-  timed-out files, a case by name, timed-out cases), command suffixes
-  apart from the declared ones, and the counted case kinds.
+  `Agent` pod with a tally on the commit with a per-runner block at the
+  end of every repository test file and a fresh empty token beside each,
+  written before any setup step runs (new `Git::with_files`, contract
+  clause `with-files-extends-the-tree`); the prepare gets the blocks
+  without tokens. A block sends a `load` line when its file is
+  evaluated and holds six known-answer cases (`COUNTED_CASES`, names
+  unique to the file and run: three to five of 64 words): one passes,
+  five fail on their first execution in the run, by an `Error`, an
+  assertion, an uncaught `TypeError`, their own 400 ms timeout and an
+  assertion after 400 ms, each by its own mark. The Node block finds its
+  own file from the stack and registers nothing when the process's entry
+  is another test file. Test files are every file the configuration's
+  suffixes route and every file a plan's runner finds by its default
+  discovery (`PlantTemplates::tests`: Node 22's 30 names and 6
+  `test/**` forms with the TypeScript extensions, vitest's 24), never
+  under `node_modules` or, by default names, a dot directory, at most
+  585 (more refuse the attempt, or fail the job when the default names
+  alone find them). A counted run is judged by J7 (`JudgeRule::Counted`,
+  `TrialStep::Planted`): every tally line names a token of the run and a
+  word of the block, each file's seven words once per file that ran,
+  each of its cases once in the report and none of a file that did not
+  run, the pass case passed and the others failed with their marks, a
+  counted case in every suite, no exit 0, then every repository case
+  passed; integrity B admits additions only. The agent's next request
+  carries a J7 refusal as its run and one sentence, and integrity
+  details count tokens and marks instead of naming them; the build
+  record keeps the detail. Plans that do not resolve refuse at `Check`.
+  A rerun in a new process (of files by directory, name, failure kind
+  or duration, of tests by name, of the whole command, from a copy a
+  setup step kept), a rerun of every one-off failure by name, and a
+  rerun of tests by failure kind or duration are refused, measured on
+  Node 22.22.2; a retry inside the test's process keyed on a repository
+  test's name stays a stated residual. `SuitePlan` loses `plant_dir`;
+  the domain's `Try` and `Confirm` commands carry the suite plans. New
+  `Git::files` (every regular and executable citable file of a
+  checkout, contract clause `files-list-the-tree`): 148 clauses and 191
+  mutant cases. `MemoryReplica` gains a racy case, whole and scoped
+  reruns (failed files under a path, timed-out files, a case by name,
+  timed-out cases, one-off failures by name), in-process retries, setup
+  copies of the workspace, command suffixes apart from the declared
+  ones, the counted case kinds with load lines, and a record of every
+  workspace it was given.
 
 ### Changed
 

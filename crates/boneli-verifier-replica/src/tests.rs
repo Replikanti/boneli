@@ -137,6 +137,15 @@ impl Git for TestGit {
         self.inner.files(checkout)
     }
 
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.record(String::from("with_files"));
+        self.inner.with_files(checkout, files)
+    }
+
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.record(format!("snapshot {}", checkout.as_str()));
         match &self.faults.snapshot {
@@ -368,14 +377,6 @@ impl Replica for TreeReplica {
         _files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
         Err(unused("plant"))
-    }
-
-    fn append(
-        &self,
-        _pod: &ReplicaPodId,
-        _files: &[(RelativePath, Vec<u8>)],
-    ) -> Result<(), ReplicaError> {
-        Err(unused("append"))
     }
 
     fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {

@@ -413,6 +413,13 @@ impl Git for FixtureGit {
     fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
         self.inner.files(checkout)
     }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.inner.with_files(checkout, files)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.inner.snapshot(checkout)
     }

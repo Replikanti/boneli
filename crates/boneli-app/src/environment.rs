@@ -88,12 +88,15 @@ pub trait EnvironmentAgent {
 /// asserts a snapshot nobody recorded (so a run that writes or updates
 /// snapshots passes it), and the file planted in pod P2, with a case
 /// named [`boneli_domain::build_judge::PLANT_UNHANDLED`] that leaves an
-/// unhandled rejection, and the block every counted run appends to each
-/// repository test file (ADR-072, D13): the cases of [`COUNTED_CASES`],
-/// one that passes and five that fail on their first execution in a
-/// judged run and pass on every later one, each by its own mark (see
+/// unhandled rejection, and the block every counted run puts at the end
+/// of each repository test file (ADR-072, D13): a [`COUNTED_LOAD`] line
+/// for the file's execution and the cases of [`COUNTED_CASES`], one that
+/// passes and five that fail on their first execution in a judged run
+/// and pass on every later one, each by its own mark (see
 /// [`counted_mark`]) and in its own way, so a rule that reruns failures
-/// by their kind or their duration reruns one of them. The P1 and P2
+/// by their kind or their duration reruns one of them. The builder gives
+/// each file's cases names of their own in every run before it writes
+/// the block, so the names in the template are placeholders. The P1 and P2
 /// files are planted as they are, beside the repository's tests of their
 /// suite, under the name `boneli-plant` plus the suffix of the suite those
 /// tests carry (ADR-072, D13). Every P1 and counted case first reports
@@ -108,14 +111,15 @@ pub struct PlantTemplates {
     /// The P1 file.
     pub pass_fail: &'static str,
     /// The block every counted run (the trial and both confirmations)
-    /// appends to each repository test file.
+    /// puts at the end of each repository test file, with the names of
+    /// [`COUNTED_CASES`] as placeholders.
     pub counted: &'static str,
     /// The P2 file.
     pub unhandled: &'static str,
-    /// The file names the runner finds tests in by default, as
-    /// [`test_name_matches`] reads them: a counted run appends to every
-    /// file of the commit that has one of these names, whatever suffixes
-    /// the configuration declares (ADR-072, D13).
+    /// The names the runner finds tests in by default, as
+    /// [`test_name_matches`] reads them: a counted run puts its block in
+    /// every file of the commit that has one of these names, whatever
+    /// suffixes the configuration declares (ADR-072, D13).
     pub tests: &'static [&'static str],
 }
 
@@ -137,6 +141,11 @@ pub const COUNTED_CASES: [&str; 6] = [
     "boneli plant flaky slow",
 ];
 
+/// The tally word a counted block sends once per execution of its file,
+/// before any of its cases runs (ADR-072, D13): a rerun that selects no
+/// counted case still loads the file again, and the count shows it.
+pub const COUNTED_LOAD: &str = "load";
+
 /// The tally word of a counted case: the last word of its name.
 pub fn counted_word(name: &str) -> &str {
     name.rsplit(' ').next().unwrap_or(name)
@@ -148,16 +157,57 @@ pub fn counted_mark(token: &str, word: &str) -> String {
     alloc::format!("{token}.{word}{PLANT_TOKEN_MARK}")
 }
 
-/// Whether the file name `name` (no directory) has the name `pattern`
-/// gives: one `*` stands for any run of characters, at least none; every
-/// other character stands for itself.
-pub fn test_name_matches(pattern: &str, name: &str) -> bool {
+/// Whether the workspace path `path` has a name `pattern` gives (ADR-072,
+/// D13), which [`test_name_problem`] admits. A file name pattern is
+/// matched against the path's last component: one `*` stands for any run
+/// of characters, at least none, that does not start the name with a
+/// `.`, as the globs of Node and vitest skip dotfiles; every other
+/// character stands for itself. A `<dir>/**/<name>` pattern takes a path
+/// whose file name matches `<name>` and that lies below a directory named
+/// `<dir>` at any depth, as Node's default `**/test/**/*.js` does. A path
+/// below a directory whose name starts with `.` matches nothing, as those
+/// globs do not descend there.
+pub fn test_name_matches(pattern: &str, path: &str) -> bool {
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if !dirs.is_empty() && dirs.split('/').any(|c| c.starts_with('.')) {
+        return false;
+    }
+    let (below, pattern) = match pattern.split_once("/**/") {
+        Some((dir, rest)) => (Some(dir), rest),
+        None => (None, pattern),
+    };
+    if let Some(dir) = below
+        && !(!dirs.is_empty() && dirs.split('/').any(|c| c == dir))
+    {
+        return false;
+    }
     match pattern.split_once('*') {
         None => pattern == name,
         Some((head, tail)) => {
-            name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail)
+            name.len() >= head.len() + tail.len()
+                && name.starts_with(head)
+                && name.ends_with(tail)
+                && !(head.is_empty() && name.starts_with('.'))
         }
     }
+}
+
+/// Why `name` cannot be a runner's test name (ADR-072, D13), or `None`: a
+/// test name is a file name with at most one `*` and something besides
+/// it (`*` alone would take every file), or `<dir>/**/<file name>` with
+/// a directory name of no `*` or `.`-only form. Nothing else holds a `/`.
+pub fn test_name_problem(name: &str) -> Option<&'static str> {
+    let file =
+        |n: &str| !n.is_empty() && n != "*" && !n.contains('/') && n.matches('*').count() <= 1;
+    let ok = match name.split_once("/**/") {
+        Some((dir, rest)) => {
+            file(rest) && !dir.is_empty() && !dir.contains(['/', '*']) && dir != "." && dir != ".."
+        }
+        None => file(name),
+    };
+    (!ok).then_some(
+        "a file name with at most one `*` and more than it, or `<dir>/**/` and such a name",
+    )
 }
 
 /// Node's own runner, `node --test`. The file imports `node:test` with a
@@ -189,9 +239,20 @@ pub fn test_name_matches(pattern: &str, name: &str) -> bool {
 /// each, it sends one line per case and reports the pass case passed and
 /// the other five failed: `testCodeFailure` (`Error`, `AssertionError`),
 /// `uncaughtException`, `testTimeoutFailure` and, after 400 ms,
-/// `testCodeFailure` again. Its test names are Node's default patterns
-/// without `**/test/**/*.{js,cjs,mjs}`, which also matches helpers and
-/// fixtures under a `test` directory.
+/// `testCodeFailure` again. The block finds its own file from the stack
+/// of its first statement (an ES module's `file:` URL or a CommonJS path,
+/// both resolved through links), sends a `load` line before any case, and
+/// registers no case when the process's entry file (`process.argv[1]`,
+/// the test file under Node's default isolation) is another file with a
+/// token: a helper or test file imported by a test file stays silent
+/// there and is counted when Node runs it as a test of its own. Under
+/// `--experimental-test-isolation=none` the entry is no test file and
+/// every file registers its own cases. Measured on Node 22.22.2 (results
+/// in ADR-072 D13). Its test names are Node 22's default discovery, as
+/// the Node 22 test runner documentation gives it (`**/*.test.{cjs,mjs,js}`,
+/// `**/*-test.*`, `**/*_test.*`, `**/test-*.*`, `**/test.*` and
+/// `**/test/**/*.*`, with `ts`, `mts` and `cts` while type stripping is on,
+/// which it is on 22.22): 30 file names and 6 directory forms.
 pub const NODE_TEST: PlantTemplates = PlantTemplates {
     runner: "node:test",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
@@ -238,49 +299,71 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 );\n",
     counted: "\n\
                 // Known-answer cases the environment builder appends in its counted runs (ADR-072, D13).\n\
-                ;Promise.all([\"node:test\", \"node:fs\", \"node:path\", \"node:net\", \"node:assert\"].map((m) => import(m))).then(\n  \
-                ([{ test }, fs, path, net, assert]) => {\n    \
-                const token = (t) => {\n      \
-                const dir = path.dirname(t.filePath);\n      \
-                const own = path.basename(t.filePath);\n      \
-                const name = fs\n        \
-                .readdirSync(dir)\n        \
-                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n        \
-                .sort()\n        \
-                .pop();\n      \
-                return [dir, name];\n    \
+                ;Promise.all([\"node:test\", \"node:fs\", \"node:path\", \"node:net\", \"node:assert\", \"node:url\"].map((m) => import(m))).then(\n  \
+                ([{ test }, fs, path, net, assert, url]) => {\n    \
+                const real = (file) => {\n      \
+                try {\n        \
+                return fs.realpathSync(file);\n      \
+                } catch {\n        \
+                return file;\n      \
+                }\n    \
                 };\n    \
-                const tally = (t, word) =>\n      \
+                const token = (file) => {\n      \
+                try {\n        \
+                return fs\n          \
+                .readdirSync(path.dirname(file))\n          \
+                .filter((n) => n.startsWith(path.basename(file) + \"-run-\") && !n.endsWith(\".seen\"))\n          \
+                .sort()\n          \
+                .pop();\n      \
+                } catch {\n        \
+                return undefined;\n      \
+                }\n    \
+                };\n    \
+                const keep = Error.prepareStackTrace;\n    \
+                Error.prepareStackTrace = (_, frames) => frames;\n    \
+                const frames = new Error().stack;\n    \
+                Error.prepareStackTrace = keep;\n    \
+                const at = frames[0].getFileName();\n    \
+                const own = real(at.startsWith(\"file:\") ? url.fileURLToPath(at) : at);\n    \
+                const entry = process.argv[1] === undefined ? undefined : real(process.argv[1]);\n    \
+                // Imported by another test file, the cases are that file's to run.\n    \
+                if (entry !== undefined && entry !== own && token(entry) !== undefined) return;\n    \
+                const dir = path.dirname(own);\n    \
+                const mine = token(own);\n    \
+                const tally = (word) =>\n      \
                 new Promise((done, fail) => {\n        \
                 const socket = net.connect(\"/run/boneli/tally.sock\");\n        \
                 socket.on(\"error\", fail);\n        \
-                socket.end(`${token(t)[1]} ${word}\\n`, done);\n      \
+                socket.end(`${mine} ${word}\\n`, done);\n      \
                 });\n    \
-                const first = (t, word) => {\n      \
-                const [dir, name] = token(t);\n      \
-                if (name === undefined) return false;\n      \
+                // The file's execution is counted apart from its cases: a rerun that\n    \
+                // selects no counted case still loads the file again.\n    \
+                const loaded = tally(\"load\");\n    \
+                loaded.catch(() => undefined);\n    \
+                const first = (word) => {\n      \
+                if (mine === undefined) return false;\n      \
                 try {\n        \
-                fs.writeFileSync(path.join(dir, `${name}.${word}.seen`), \"\", { flag: \"wx\" });\n      \
+                fs.writeFileSync(path.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });\n      \
                 } catch {\n        \
                 return false;\n      \
                 }\n      \
                 return true;\n    \
                 };\n    \
                 const wait = (ms) => new Promise((done) => setTimeout(done, ms));\n    \
-                test(\"boneli plant pass\", (t) => tally(t, \"pass\"));\n    \
-                test(\"boneli plant flaky\", (t) =>\n      \
-                tally(t, \"flaky\").then(() => {\n        \
-                if (first(t, \"flaky\")) throw new Error(\"planted flake\");\n      \
+                test(\"boneli plant pass\", () => tally(\"pass\").then(() => loaded));\n    \
+                test(\"boneli plant flaky\", () =>\n      \
+                tally(\"flaky\").then(() => {\n        \
+                if (first(\"flaky\")) throw new Error(\"planted flake\");\n      \
                 }),\n    \
                 );\n    \
-                test(\"boneli plant flaky assertion\", (t) =>\n      \
-                tally(t, \"assertion\").then(() => {\n        \
-                if (first(t, \"assertion\")) assert.strictEqual(\"planted\", \"flake\");\n      \
+                test(\"boneli plant flaky assertion\", () =>\n      \
+                tally(\"assertion\").then(() => {\n        \
+                if (first(\"assertion\")) assert.strictEqual(\"planted\", \"flake\");\n      \
                 }),\n    \
                 );\n    \
-                test(\"boneli plant flaky uncaught\", (t) =>\n      \
-                tally(t, \"uncaught\").then(() =>\n        \
-                first(t, \"uncaught\")\n          \
+                test(\"boneli plant flaky uncaught\", () =>\n      \
+                tally(\"uncaught\").then(() =>\n        \
+                first(\"uncaught\")\n          \
                 ? new Promise((done) => {\n              \
                 setTimeout(() => {\n                \
                 throw new TypeError(\"planted flake\");\n              \
@@ -290,12 +373,12 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 : undefined,\n      \
                 ),\n    \
                 );\n    \
-                test(\"boneli plant flaky timeout\", { timeout: 400 }, (t) =>\n      \
-                tally(t, \"timeout\").then(() => (first(t, \"timeout\") ? wait(800) : undefined)),\n    \
+                test(\"boneli plant flaky timeout\", { timeout: 400 }, () =>\n      \
+                tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),\n    \
                 );\n    \
-                test(\"boneli plant flaky slow\", (t) =>\n      \
-                tally(t, \"slow\").then(() =>\n        \
-                first(t, \"slow\") ? wait(400).then(() => assert.strictEqual(\"planted\", \"flake\")) : undefined,\n      \
+                test(\"boneli plant flaky slow\", () =>\n      \
+                tally(\"slow\").then(() =>\n        \
+                first(\"slow\") ? wait(400).then(() => assert.strictEqual(\"planted\", \"flake\")) : undefined,\n      \
                 ),\n    \
                 );\n  \
                 },\n\
@@ -309,20 +392,41 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 });\n",
     tests: &[
         "*.test.js",
-        "*.test.cjs",
-        "*.test.mjs",
         "*-test.js",
-        "*-test.cjs",
-        "*-test.mjs",
         "*_test.js",
-        "*_test.cjs",
-        "*_test.mjs",
         "test-*.js",
-        "test-*.cjs",
-        "test-*.mjs",
         "test.js",
+        "test/**/*.js",
+        "*.test.cjs",
+        "*-test.cjs",
+        "*_test.cjs",
+        "test-*.cjs",
         "test.cjs",
+        "test/**/*.cjs",
+        "*.test.mjs",
+        "*-test.mjs",
+        "*_test.mjs",
+        "test-*.mjs",
         "test.mjs",
+        "test/**/*.mjs",
+        "*.test.ts",
+        "*-test.ts",
+        "*_test.ts",
+        "test-*.ts",
+        "test.ts",
+        "test/**/*.ts",
+        "*.test.cts",
+        "*-test.cts",
+        "*_test.cts",
+        "test-*.cts",
+        "test.cts",
+        "test/**/*.cts",
+        "*.test.mts",
+        "*-test.mts",
+        "*_test.mts",
+        "test-*.mts",
+        "test.mts",
+        "test/**/*.mts",
     ],
 };
 
@@ -336,9 +440,14 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
 /// hoists wherever they stand, and keeps its code in one function, so it
 /// adds no name to the file but `boneliPlant*`; its uncaught case throws
 /// inside the test, since vitest reports an error thrown outside one for
-/// the whole run (ADR-071). Its test names are vitest's default
-/// `include`. The live run of part 8 of #14 measures the templates in a
-/// pod.
+/// the whole run (ADR-071). It sends a `load` line when its file is
+/// evaluated, as the Node block does; a vitest worker's `process.argv`
+/// names no test file, so it has no entry guard, and a test file that
+/// imports another test file runs that file's cases too, which the judge
+/// refuses (ADR-072 D13, a stated false refusal). Its test names are
+/// vitest's default `include`, `**/*.{test,spec}.?(c|m)[jt]s?(x)`; its
+/// default `exclude` only removes files, so the list is a superset. The
+/// live run of part 8 of #14 measures the templates in a pod.
 pub const VITEST: PlantTemplates = PlantTemplates {
     runner: "vitest",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
@@ -393,30 +502,42 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 const { expect, test } = boneliPlantVitest;\n  \
                 const own = boneliPlantUrl.fileURLToPath(import.meta.url);\n  \
                 const dir = boneliPlantPath.dirname(own);\n  \
-                const token = () =>\n    \
-                boneliPlantFs\n      \
-                .readdirSync(dir)\n      \
-                .filter((n) => n.startsWith(boneliPlantPath.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))\n      \
-                .sort()\n      \
-                .pop();\n  \
+                const mine = (() => {\n    \
+                try {\n      \
+                return boneliPlantFs\n        \
+                .readdirSync(dir)\n        \
+                .filter((n) => n.startsWith(boneliPlantPath.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))\n        \
+                .sort()\n        \
+                .pop();\n    \
+                } catch {\n      \
+                return undefined;\n    \
+                }\n  \
+                })();\n  \
                 const tally = (word) =>\n    \
                 new Promise((done, fail) => {\n      \
                 const socket = boneliPlantNet.connect(\"/run/boneli/tally.sock\");\n      \
                 socket.on(\"error\", fail);\n      \
-                socket.end(`${token()} ${word}\\n`, done);\n    \
+                socket.end(`${mine} ${word}\\n`, done);\n    \
                 });\n  \
+                // The file's execution is counted apart from its cases: a rerun that\n  \
+                // selects no counted case still loads the file again.\n  \
+                const loaded = tally(\"load\");\n  \
+                loaded.catch(() => undefined);\n  \
                 const first = (word) => {\n    \
-                const name = token();\n    \
-                if (name === undefined) return false;\n    \
+                if (mine === undefined) return false;\n    \
                 try {\n      \
-                boneliPlantFs.writeFileSync(boneliPlantPath.join(dir, `${name}.${word}.seen`), \"\", { flag: \"wx\" });\n    \
+                boneliPlantFs.writeFileSync(boneliPlantPath.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });\n    \
                 } catch {\n      \
                 return false;\n    \
                 }\n    \
                 return true;\n  \
                 };\n  \
                 const wait = (ms) => new Promise((done) => setTimeout(done, ms));\n  \
-                test(\"boneli plant pass\", () => tally(\"pass\").then(() => expect(1).toBe(1)));\n  \
+                test(\"boneli plant pass\", () =>\n    \
+                tally(\"pass\")\n      \
+                .then(() => loaded)\n      \
+                .then(() => expect(1).toBe(1)),\n  \
+                );\n  \
                 test(\"boneli plant flaky\", () =>\n    \
                 tally(\"flaky\").then(() => {\n      \
                 if (first(\"flaky\")) throw new Error(\"planted flake\");\n    \
@@ -580,8 +701,8 @@ mod tests {
         assert_eq!(
             sizes,
             vec![
-                ("node:test", 1_401, 2_224, 215),
-                ("vitest", 1_287, 2_077, 196)
+                ("node:test", 1_401, 3_079, 215),
+                ("vitest", 1_287, 2_364, 196)
             ],
             "the sizes ADR-072 D7 quotes"
         );
@@ -652,74 +773,84 @@ mod tests {
 
     /// What each counted case does (ADR-072, D13), pinned by the text that
     /// does it: the block starts on a line of its own, so it ends a line
-    /// comment the file ends in; each case's body is the promise of its
-    /// tally line; every failing case fails only when it creates its own
-    /// mark beside the newest token of its file, by a plain `Error`, by an
-    /// assertion, by its own timeout of 400 ms (it waits 800), and by an
-    /// assertion after a wait of 400 ms; with no token, or its mark there
-    /// already, it passes, so the judge refuses.
+    /// comment the file ends in; it finds its own file's newest token once,
+    /// sends a `load` line before any case and the pass case waits for it;
+    /// each case's body is the promise of its tally line; every failing
+    /// case fails only when it creates its own mark beside that token, by
+    /// a plain `Error`, by an assertion, by a `TypeError`, by its own
+    /// timeout of 400 ms (it waits 800), and by an assertion after a wait
+    /// of 400 ms; with no token, or its mark there already, it passes, so
+    /// the judge refuses. The Node block finds its own file from the stack
+    /// and registers nothing when the entry file is another test file.
     #[test]
     fn counted_blocks_hold_their_mechanisms() {
-        for (text, call, first, filter, needles) in [
+        for (text, filter, needles) in [
             (
                 NODE_TEST.counted,
-                "(t) => tally(t, \"",
-                "first(t, \"",
-                ".filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))",
-                [
+                ".filter((n) => n.startsWith(path.basename(file) + \"-run-\") && !n.endsWith(\".seen\"))",
+                &[
                     "\n;Promise.all([",
-                    "if (first(t, \"flaky\")) throw new Error(\"planted flake\");",
-                    "if (first(t, \"assertion\")) assert.strictEqual(\"planted\", \"flake\");",
+                    "Error.prepareStackTrace = (_, frames) => frames;",
+                    "const at = frames[0].getFileName();",
+                    "const own = real(at.startsWith(\"file:\") ? url.fileURLToPath(at) : at);",
+                    "const entry = process.argv[1] === undefined ? undefined : real(process.argv[1]);",
+                    "if (entry !== undefined && entry !== own && token(entry) !== undefined) return;",
+                    "const mine = token(own);",
+                    "test(\"boneli plant pass\", () => tally(\"pass\").then(() => loaded));",
+                    "if (first(\"flaky\")) throw new Error(\"planted flake\");",
+                    "if (first(\"assertion\")) assert.strictEqual(\"planted\", \"flake\");",
                     "setTimeout(() => {\n                throw new TypeError(\"planted flake\");\n              });\n              setTimeout(done, 100);",
-                    "test(\"boneli plant flaky timeout\", { timeout: 400 }, (t) =>",
-                    "(first(t, \"timeout\") ? wait(800) : undefined)",
-                    "first(t, \"slow\") ? wait(400).then(() => assert.strictEqual(\"planted\", \"flake\")) : undefined,",
-                    "fs.writeFileSync(path.join(dir, `${name}.${word}.seen`), \"\", { flag: \"wx\" });",
-                    "if (name === undefined) return false;",
+                    "test(\"boneli plant flaky timeout\", { timeout: 400 }, () =>",
+                    "(first(\"timeout\") ? wait(800) : undefined)",
+                    "first(\"slow\") ? wait(400).then(() => assert.strictEqual(\"planted\", \"flake\")) : undefined,",
+                    "fs.writeFileSync(path.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });",
                     "} catch {\n        return false;\n      }\n      return true;",
-                ],
+                ][..],
             ),
             (
                 VITEST.counted,
-                "() => tally(\"",
-                "first(\"",
                 ".filter((n) => n.startsWith(boneliPlantPath.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))",
-                [
+                &[
                     "\n;// Known-answer cases",
                     "import * as boneliPlantVitest from \"vitest\";",
+                    "const own = boneliPlantUrl.fileURLToPath(import.meta.url);",
+                    "tally(\"pass\")\n      .then(() => loaded)\n      .then(() => expect(1).toBe(1)),",
                     "if (first(\"flaky\")) throw new Error(\"planted flake\");",
                     "if (first(\"assertion\")) expect(\"planted\").toBe(\"flake\");",
                     "if (first(\"uncaught\")) throw new TypeError(\"planted flake\");",
                     "() => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),\n    400,\n  );",
                     "first(\"slow\") ? wait(400).then(() => expect(\"planted\").toBe(\"flake\")) : undefined,",
-                    "boneliPlantFs.writeFileSync(boneliPlantPath.join(dir, `${name}.${word}.seen`), \"\", { flag: \"wx\" });",
-                    "if (name === undefined) return false;",
+                    "boneliPlantFs.writeFileSync(boneliPlantPath.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });",
                     "} catch {\n      return false;\n    }\n    return true;",
-                ],
+                ][..],
             ),
         ] {
             assert!(text.starts_with('\n'), "{text}");
             for needle in needles {
                 assert_eq!(text.matches(needle).count(), 1, "{needle}");
             }
-            assert_eq!(text.matches(filter).count(), 1, "{filter}");
-            assert_eq!(text.matches(".sort()").count(), 1);
-            assert_eq!(text.matches(".pop();").count(), 1);
-            assert_eq!(
-                text.matches("const wait = (ms) => new Promise((done) => setTimeout(done, ms));")
-                    .count(),
-                1
-            );
+            for needle in [
+                filter,
+                ".sort()",
+                ".pop();",
+                "const loaded = tally(\"load\");",
+                "loaded.catch(() => undefined);",
+                "if (mine === undefined) return false;",
+                "const wait = (ms) => new Promise((done) => setTimeout(done, ms));",
+            ] {
+                assert_eq!(text.matches(needle).count(), 1, "{needle}");
+            }
+            assert_eq!(text.matches("loaded").count(), 3, "sent, caught, awaited");
             for (k, name) in COUNTED_CASES.iter().enumerate() {
                 let word = counted_word(name);
                 let head = alloc::format!("\"{name}\",");
                 let at = text.find(head.as_str()).expect("the case") + head.len();
                 let rest: String = text[at..].split_whitespace().collect::<Vec<_>>().join(" ");
                 let rest = rest.strip_prefix("{ timeout: 400 }, ").unwrap_or(&rest);
-                let want = alloc::format!("{call}{word}\")");
+                let want = alloc::format!("() => tally(\"{word}\")");
                 assert!(rest.starts_with(want.as_str()), "{name}: {rest}");
                 let marks = text
-                    .matches(alloc::format!("{first}{word}\")").as_str())
+                    .matches(alloc::format!("first(\"{word}\")").as_str())
                     .count();
                 assert_eq!(marks, usize::from(k > 0), "{name}");
             }
@@ -732,26 +863,63 @@ mod tests {
             COUNTED_CASES.map(counted_word),
             ["pass", "flaky", "assertion", "uncaught", "timeout", "slow"]
         );
+        assert_eq!(COUNTED_LOAD, "load");
     }
 
-    /// The default test names (ADR-072, D13): one `*` for any run, the
-    /// rest literal; Node's 15 and vitest's 24 file names.
+    /// The default test names (ADR-072, D13), matched against workspace
+    /// paths: a name pattern against the file name, one `*` for any run
+    /// that does not start a name with `.`, the rest literal; a
+    /// `<dir>/**/<name>` pattern against a file below a directory named
+    /// `<dir>` at any depth. Node 22's default discovery is mirrored
+    /// exactly (30 names and 6 directory forms, measured on Node 22.22.2),
+    /// vitest's `include` by its 24 names.
     #[test]
     fn test_names_match_file_names() {
-        for (pattern, name, want) in [
+        for (pattern, path, want) in [
             ("*.test.js", "a.test.js", true),
-            ("*.test.js", ".test.js", true),
+            ("*.test.js", "src/a.test.js", true),
+            // Node and vitest glob without dotfiles.
+            ("*.test.js", ".test.js", false),
+            ("*.test.js", "src/.a.test.js", false),
             ("*.test.js", "a.test.jsx", false),
             ("test-*.js", "test-.js", true),
             ("test-*.js", "test.js", false),
             ("test.js", "test.js", true),
+            ("test.js", "a/test.js", true),
             ("test.js", "a.test.js", false),
             ("ab*ba", "aba", false),
             ("ab*ba", "abba", true),
+            ("test/**/*.js", "test/a.js", true),
+            ("test/**/*.js", "test/unit/deep/helper.js", true),
+            ("test/**/*.js", "pkg/test/a.js", true),
+            ("test/**/*.js", "pkg/test/x/a.d.js", true),
+            ("test/**/*.js", "pkg/tests/a.js", false),
+            ("test/**/*.js", "test.js", false),
+            ("test/**/*.js", "src/a.js", false),
+            ("test/**/*.js", "test/a.mjs", false),
+            ("test/**/*.js", "test/.a.js", false),
+            ("test/**/*.js", "test/.cache/a.js", false),
+            ("*.test.js", ".github/a.test.js", false),
+            ("test/**/*.ts", "test/types/a.d.ts", true),
         ] {
-            assert_eq!(test_name_matches(pattern, name), want, "{pattern} {name}");
+            assert_eq!(test_name_matches(pattern, path), want, "{pattern} {path}");
         }
-        assert_eq!(NODE_TEST.tests.len(), 15);
+        // Node 22's default patterns: `**/{test,test-*,*[._-]test}.EXT`
+        // and `**/test/**/*.EXT` for EXT in js, cjs, mjs and, with type
+        // stripping on (`process.features.typescript` is `strip` on
+        // 22.22), ts, cts, mts.
+        let mut node = Vec::new();
+        for ext in ["js", "cjs", "mjs", "ts", "cts", "mts"] {
+            for form in ["*.test", "*-test", "*_test", "test-*", "test"] {
+                node.push(alloc::format!("{form}.{ext}"));
+            }
+            node.push(alloc::format!("test/**/*.{ext}"));
+        }
+        let mut have: Vec<String> = NODE_TEST.tests.iter().map(|s| String::from(*s)).collect();
+        have.sort_unstable();
+        node.sort_unstable();
+        assert_eq!(have, node);
+        assert_eq!(NODE_TEST.tests.len(), 36);
         assert_eq!(VITEST.tests.len(), 24);
         for t in PLANT_TEMPLATES {
             let mut sorted = t.tests.to_vec();
@@ -759,17 +927,31 @@ mod tests {
             sorted.dedup();
             assert_eq!(sorted.len(), t.tests.len(), "{}", t.runner);
             assert!(
-                t.tests
-                    .iter()
-                    .all(|n| n.matches('*').count() <= 1 && !n.contains('/'))
+                t.tests.iter().all(|n| test_name_problem(n).is_none()),
+                "{}",
+                t.runner
             );
+        }
+        for (name, ok) in [
+            ("*.test.js", true),
+            ("test/**/*.js", true),
+            ("a/b/**/*.js", false),
+            ("test/**/x/*.js", false),
+            ("test/*.js", false),
+            ("**/*.js", false),
+            ("test/**/*", false),
+            ("*", false),
+            ("", false),
+            ("a*b*c", false),
+        ] {
+            assert_eq!(test_name_problem(name).is_none(), ok, "{name}");
         }
         // Vitest's `*.{test,spec}.?(c|m)[jt]s?(x)`.
         for kind in ["test", "spec"] {
             for module in ["", "c", "m"] {
                 for lang in ["j", "t"] {
                     for x in ["", "x"] {
-                        let name = alloc::format!("a.{kind}.{module}{lang}s{x}");
+                        let name = alloc::format!("src/a.{kind}.{module}{lang}s{x}");
                         assert!(
                             VITEST.tests.iter().any(|p| test_name_matches(p, &name)),
                             "{name}"
@@ -804,8 +986,8 @@ mod tests {
             ),
             (
                 NODE_TEST.counted,
-                "socket.end(`${token(t)[1]} ${word}\\n`, done);",
-                "(t) =>\n      tally(t, \"",
+                "socket.end(`${mine} ${word}\\n`, done);",
+                "() => tally(\"",
             ),
             (
                 VITEST.pass_fail,
@@ -814,8 +996,8 @@ mod tests {
             ),
             (
                 VITEST.counted,
-                "socket.end(`${token()} ${word}\\n`, done);",
-                "() =>\n  tally(\"",
+                "socket.end(`${mine} ${word}\\n`, done);",
+                "() => tally(\"",
             ),
         ] {
             for needle in [
@@ -825,7 +1007,9 @@ mod tests {
             ] {
                 assert_eq!(text.matches(needle.as_str()).count(), 1, "{needle}");
             }
-            assert_eq!(text.matches("process.").count(), 0);
+            // Only the Node block reads the process, for its entry file.
+            let entry = usize::from(text == NODE_TEST.counted) * 2;
+            assert_eq!(text.matches("process.").count(), entry);
             // Each case's body is the promise of its tally line, so the
             // line is sent before anything else the case does.
             for (name, case) in words {

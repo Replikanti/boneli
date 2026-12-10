@@ -951,6 +951,40 @@ impl GitCli {
     }
 }
 
+impl GitCli {
+    /// Every path of `tree`, gitlinks included, gets the checks `snapshot`
+    /// makes, so no checkout holds a path that `snapshot` or `diff` would
+    /// refuse: git refuses its own look-alikes only, and accepts paths a
+    /// workspace cannot carry (a NUL-free tree path always parses, so that
+    /// check is defense in depth). `what` names the tree's source.
+    fn carried(&self, store: &Path, tree: &str, what: &str) -> Result<(), GitError> {
+        let out = self.git(
+            Call::on(store),
+            &[
+                os("ls-tree"),
+                os("-r"),
+                os("-z"),
+                os("--full-tree"),
+                os(tree),
+            ],
+        )?;
+        for (n, entry) in ls_tree(&out)?.into_iter().enumerate() {
+            let shown = shown(&entry.path);
+            let path = tree_path(&entry.path).map_err(|_| {
+                failed(format!(
+                    "{what} leaves a path a workspace cannot carry: entry {n}, {shown}"
+                ))
+            })?;
+            if lookalike(&path) {
+                return Err(failed(format!(
+                    "{what} leaves a path that is .git on another file system: entry {n}, {shown}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Git for GitCli {
     fn fetch_base(&self, repo: &RepoUrl, base: &CommitSha) -> Result<CheckoutId, GitError> {
         let url = repo.as_str();
@@ -1036,6 +1070,136 @@ impl Git for GitCli {
             files.push(path);
         }
         Ok(files)
+    }
+
+    fn with_files(
+        &self,
+        id: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        let c = self.checkout(id)?;
+        if files.is_empty() {
+            return self.issue(c);
+        }
+        // The paths first: nothing runs for one no checkout may hold.
+        for (n, (path, _)) in files.iter().enumerate() {
+            let at = TreePath::from(path);
+            if at.is_repository_metadata() || lookalike(&at) {
+                return Err(failed(format!(
+                    "file {n} is repository metadata or .git on another file system: {}",
+                    shown(at.as_bytes())
+                )));
+            }
+        }
+        let store = &c.store.dir;
+        // Every entry of the tree by path, directories (`040000`) included.
+        let out = self.git(
+            Call::on(store),
+            &[
+                os("ls-tree"),
+                os("-r"),
+                os("-t"),
+                os("-z"),
+                os("--full-tree"),
+                os(&c.tree),
+            ],
+        )?;
+        let mut modes: BTreeMap<Vec<u8>, String> = ls_tree(&out)?
+            .into_iter()
+            .map(|e| (e.path, e.mode))
+            .collect();
+        const DIRECTORY: &str = "040000";
+        let mut wanted = Vec::with_capacity(files.len());
+        for (n, (path, _)) in files.iter().enumerate() {
+            let raw = path.as_str().as_bytes();
+            // `update-index --index-info` would replace a file by a
+            // directory, or a directory by a file, without a word: each
+            // conflict is refused here, the files given before included.
+            for (at, _) in raw.iter().enumerate().filter(|(_, b)| **b == b'/') {
+                match modes.get(&raw[..at]) {
+                    Some(mode) if mode != DIRECTORY => {
+                        return Err(failed(format!(
+                            "file {n} lies beneath a file or a symlink: {}",
+                            shown(raw)
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        modes.insert(raw[..at].to_vec(), String::from(DIRECTORY));
+                    }
+                }
+            }
+            let mode = match modes.get(raw).map(String::as_str) {
+                Some(mode @ ("100644" | "100755")) => mode.to_owned(),
+                Some(other) => {
+                    return Err(failed(format!(
+                        "file {n} is an entry of mode {other:?}, not a regular file: {}",
+                        shown(raw)
+                    )));
+                }
+                None => String::from("100644"),
+            };
+            modes.insert(raw.to_vec(), mode.clone());
+            wanted.push(mode);
+        }
+        // The blobs, by one `hash-object` over files of a fresh directory.
+        let tmp = self.fresh("tmp")?;
+        let mut listed = Vec::new();
+        for (n, (_, bytes)) in files.iter().enumerate() {
+            let blob = tmp.path.join(format!("blob-{n}"));
+            fs::write(&blob, bytes)
+                .map_err(|e| failed(format!("cannot write the content of file {n}: {e}")))?;
+            listed.extend_from_slice(blob.as_os_str().as_encoded_bytes());
+            listed.push(b'\n');
+        }
+        let oids = self.git(
+            Call {
+                stdin: Some(&listed),
+                ..Call::on(store)
+            },
+            &[
+                os("hash-object"),
+                os("-w"),
+                os("--no-filters"),
+                os("--stdin-paths"),
+            ],
+        )?;
+        let oids: Vec<&str> = std::str::from_utf8(&oids)
+            .map_err(|_| failed("git hash-object printed non-UTF-8"))?
+            .lines()
+            .collect();
+        if oids.len() != files.len() {
+            return Err(failed(format!(
+                "git hash-object printed {} object ids for {} files",
+                oids.len(),
+                files.len()
+            )));
+        }
+        let mut info = Vec::new();
+        for (((path, _), mode), oid) in files.iter().zip(&wanted).zip(&oids) {
+            info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            info.extend_from_slice(path.as_str().as_bytes());
+            info.push(0);
+        }
+        let index = tmp.path.join("index");
+        let indexed = || Call {
+            index: Some(&index),
+            ..Call::on(store)
+        };
+        self.git(indexed(), &[os("read-tree"), os(&c.tree)])?;
+        self.git(
+            Call {
+                stdin: Some(&info),
+                ..indexed()
+            },
+            &[os("update-index"), os("-z"), os("--index-info")],
+        )?;
+        let tree = self.line(indexed(), &[os("write-tree")])?;
+        self.carried(store, &tree, "the files")?;
+        self.issue(Checkout {
+            store: Arc::clone(&c.store),
+            tree,
+        })
     }
 
     fn snapshot(&self, id: &CheckoutId) -> Result<Vec<u8>, GitError> {
@@ -1205,35 +1369,7 @@ impl Git for GitCli {
             &[os("apply"), os("--cached"), os("--whitespace=nowarn")],
         )?;
         let tree = self.line(indexed(), &[os("write-tree")])?;
-        // git refuses its own look-alikes only, and accepts paths a
-        // workspace cannot carry (a NUL-free tree path always parses, so
-        // that check is defense in depth). Every path of the applied tree,
-        // gitlinks included, gets the checks `snapshot` makes, so no
-        // checkout holds a path that `snapshot` or `diff` would refuse.
-        let out = self.git(
-            Call::on(store),
-            &[
-                os("ls-tree"),
-                os("-r"),
-                os("-z"),
-                os("--full-tree"),
-                os(&tree),
-            ],
-        )?;
-        for (n, entry) in ls_tree(&out)?.into_iter().enumerate() {
-            let shown = shown(&entry.path);
-            let path = tree_path(&entry.path).map_err(|_| {
-                failed(format!(
-                    "the diff leaves a path a workspace cannot carry: entry {n}, {shown}"
-                ))
-            })?;
-            if lookalike(&path) {
-                return Err(failed(format!(
-                    "the diff leaves a path that is .git on another file system: entry {n}, \
-                     {shown}"
-                )));
-            }
-        }
+        self.carried(store, &tree, "the diff")?;
         self.issue(Checkout {
             store: Arc::clone(&c.store),
             tree,

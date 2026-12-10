@@ -373,10 +373,6 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         },
         runner_paths: runner_paths(),
         planted_failure: (path("src/boneli-plant.test.ts"), planted_failure()),
-        appended_pass: (
-            String::from("boneli appended"),
-            b"pass boneli appended\n".to_vec(),
-        ),
     }
 }
 

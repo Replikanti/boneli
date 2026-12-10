@@ -875,6 +875,13 @@ mod tests {
         fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
             self.0.files(checkout)
         }
+        fn with_files(
+            &self,
+            checkout: &CheckoutId,
+            files: &[(RelativePath, Vec<u8>)],
+        ) -> Result<CheckoutId, GitError> {
+            self.0.with_files(checkout, files)
+        }
         fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
             self.0.snapshot(checkout)
         }
@@ -2480,6 +2487,13 @@ mod tests {
         }
         fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
             self.inner.files(checkout)
+        }
+        fn with_files(
+            &self,
+            checkout: &CheckoutId,
+            files: &[(RelativePath, Vec<u8>)],
+        ) -> Result<CheckoutId, GitError> {
+            self.inner.with_files(checkout, files)
         }
         fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
             self.inner.snapshot(checkout)

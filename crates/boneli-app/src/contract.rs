@@ -3337,6 +3337,7 @@ pub mod git {
         "patch-added-removed",
         "patch-unknown-checkout",
         "patch-uncitable-paths",
+        "with-files-extends-the-tree",
     ];
 
     /// The sub-checks of `workspace-metadata-inert`, each with its own
@@ -3468,7 +3469,9 @@ pub mod git {
         patch_full_sides(&make(), &edit)?;
         patch_added_removed(&make(), &edit)?;
         patch_unknown_checkout(&make())?;
-        patch_uncitable_paths(&make(), &edit)
+        patch_uncitable_paths(&make(), &edit)?;
+        // Last: it reads its result through `patch_between`.
+        with_files_extends_the_tree(&make())
     }
 
     /// A content path as the `edit` hook takes it.
@@ -3670,6 +3673,72 @@ pub mod git {
                 r.missing
             )
         })
+    }
+
+    /// `with_files` makes a new checkout with the files written (ADR-072,
+    /// D13): the base's file holds the new bytes in its own kind, a path
+    /// that had nothing becomes a file with the directories it needs, the
+    /// base reads as before, and `patch_between` gives exactly those two
+    /// changes. A path beneath a file and repository metadata are errors.
+    fn with_files_extends_the_tree<G: Git>(r: &Repository<G>) -> Result<(), Violation> {
+        let clause = "with-files-extends-the-tree";
+        let base = checkout(r, clause)?;
+        let mut grown = r.content.clone();
+        grown.extend_from_slice(b"\nwith files\n");
+        let deep = RelativePath::parse(&format!("{}-dir/deeper/new", r.missing.as_str()))
+            .map_err(|e| violation(PORT, clause, format!("the fixture's missing path: {e:?}")))?;
+        let files = [
+            (r.path.clone(), grown.clone()),
+            (deep.clone(), b"new file\n".to_vec()),
+        ];
+        let made = call(clause, "with_files", r.adapter.with_files(&base, &files))?;
+        expect_read(r, clause, &made, &r.path, Some(&grown))?;
+        expect_read(r, clause, &made, &deep, Some(b"new file\n"))?;
+        expect_read(r, clause, &base, &r.path, Some(&r.content))?;
+        expect_read(r, clause, &base, &deep, None)?;
+        let patch = call(
+            clause,
+            "patch_between",
+            r.adapter.patch_between(&base, &made),
+        )?
+        .map_err(|e| violation(PORT, clause, format!("patch_between refused: {e:?}")))?;
+        let mut want = vec![r.path.as_str(), deep.as_str()];
+        want.sort_unstable();
+        let got: Vec<&str> = patch.changes.iter().map(|c| c.path.as_str()).collect();
+        ensure(got == want, PORT, clause, || {
+            format!("with_files changed {got:?}, expected {want:?}")
+        })?;
+        let kept = patch
+            .changes
+            .iter()
+            .find(|c| c.path == r.path.as_str())
+            .is_some_and(
+                |c| matches!((&c.before, &c.after), (Some(b), Some(a)) if a.kind == b.kind),
+            );
+        ensure(kept, PORT, clause, || {
+            format!("with_files changed the kind of {:?}: {patch:?}", r.path)
+        })?;
+        let beneath = RelativePath::parse(&format!("{}/beneath", r.path.as_str()))
+            .map_err(|e| violation(PORT, clause, format!("a path beneath the file: {e:?}")))?;
+        let refused = r
+            .adapter
+            .with_files(&base, &[(beneath.clone(), b"x".to_vec())]);
+        ensure(refused.is_err(), PORT, clause, || {
+            format!(
+                "with_files of {beneath:?}, beneath a file, gave {refused:?}, expected an error"
+            )
+        })?;
+        if let Some((metadata, bytes)) = r.metadata.first() {
+            let refused = r
+                .adapter
+                .with_files(&base, &[(metadata.clone(), bytes.clone())]);
+            ensure(refused.is_err(), PORT, clause, || {
+                format!(
+                    "with_files of the metadata {metadata:?} gave {refused:?}, expected an error"
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken
@@ -5332,7 +5401,6 @@ pub mod replica {
         "unknown-suite-is-selection",
         "planted-failure-is-reported",
         "plant-refuses-existing-path",
-        "append-extends-the-file",
         "closed-pod-export-is-unknown",
         "adopt-sets-minimums",
         "adopt-keeps-the-rest",
@@ -5488,10 +5556,6 @@ pub mod replica {
         /// failed or errored case of it: a planted known failure (ADR-072,
         /// D4).
         pub planted_failure: (RelativePath, Vec<u8>),
-        /// Bytes that, appended to the file of
-        /// [`Replicas::planted_failure`], add one case that passes, and
-        /// that case's name (ADR-072, D13).
-        pub appended_pass: (String, Vec<u8>),
     }
 
     /// What only the adapter's own test can see.
@@ -5538,7 +5602,6 @@ pub mod replica {
         unknown_suite_is_selection(&make())?;
         planted_failure_is_reported(&make())?;
         plant_refuses_existing_path(&make())?;
-        append_extends_the_file(&make())?;
         closed_pod_export_is_unknown(&make())?;
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
@@ -6863,83 +6926,6 @@ pub mod replica {
                 format!(
                     "after a refused second plant the file {:?} gave {report:?}, expected its first \
                  content's failure",
-                    file.as_str()
-                )
-            },
-        )
-    }
-
-    /// `append` adds bytes to the end of an existing file and writes
-    /// nowhere else (ADR-072, D13): after [`Replicas::planted_failure`] is
-    /// planted, appending [`Replicas::appended_pass`] to it gives that file
-    /// both its failing case and the appended passing one; appending to a
-    /// path where nothing is (which a later `plant` then finds free), to a
-    /// directory and to a repository metadata path is `Failed`.
-    fn append_extends_the_file<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
-        let clause = "append-extends-the-file";
-        let (_, pod) = opened(r, clause, &r.config)?;
-        let (file, content) = &r.planted_failure;
-        let (name, bytes) = &r.appended_pass;
-        call(
-            clause,
-            "plant",
-            r.adapter
-                .plant(&pod, core::slice::from_ref(&r.planted_failure)),
-        )?;
-        call(
-            clause,
-            "append",
-            r.adapter.append(&pod, &[(file.clone(), bytes.clone())]),
-        )?;
-        let path = |p: &str| {
-            RelativePath::parse(p).map_err(|problem| {
-                violation(PORT, clause, format!("suite fixture rejected: {problem:?}"))
-            })
-        };
-        let refused = |what: &str, at: &RelativePath| -> Result<(), Violation> {
-            let got = r.adapter.append(&pod, &[(at.clone(), bytes.clone())]);
-            ensure(
-                matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
-                PORT,
-                clause,
-                || format!("append to {what} gave {got:?}, expected Failed"),
-            )
-        };
-        let missing = path(&format!("{}.missing", file.as_str()))?;
-        refused("a path where nothing is", &missing)?;
-        if let Some((dir, _)) = file.as_str().rsplit_once('/') {
-            refused("a directory", &path(dir)?)?;
-        }
-        refused("a repository metadata path", &path(".git/config")?)?;
-        let free = r.adapter.plant(&pod, &[(missing.clone(), content.clone())]);
-        ensure(free.is_ok(), PORT, clause, || {
-            format!(
-                "a refused append left something at {:?}: planting there gave {free:?}",
-                missing.as_str()
-            )
-        })?;
-        let report = call(
-            clause,
-            "the appended file",
-            r.adapter.test(
-                &pod,
-                &run_id("append"),
-                &Selection::File { file: file.clone() },
-            ),
-        )?;
-        let appended = report.runs.iter().any(|run| {
-            run.cases
-                .iter()
-                .any(|c| c.name == *name && c.outcome == CaseOutcome::Passed)
-        });
-        ensure(
-            !report.green && fails_in(&report, file) && appended,
-            PORT,
-            clause,
-            || {
-                format!(
-                    "after the append the file {:?} gave {report:?}, expected its planted failure \
-                     and the appended case {name:?} passed",
                     file.as_str()
                 )
             },

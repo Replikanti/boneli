@@ -59,9 +59,7 @@ use boneli_domain::RunId;
 
 use crate::junit::write_vitest_shape;
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
-use crate::pod::{
-    APPEND_SCRIPT, CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer,
-};
+use crate::pod::{CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
@@ -346,34 +344,6 @@ impl FakeSandbox {
         result(0, Vec::new(), "")
     }
 
-    /// [`APPEND_SCRIPT`]'s rule: `$1` must name a file of the pod (the fake
-    /// has no links; a link is pinned on a real shell,
-    /// `append_script_on_a_real_shell`), whose content then grows by the
-    /// variable's.
-    fn append(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
-        let Some(path) = args.get(3) else {
-            return result(2, Vec::new(), "sh: no path");
-        };
-        let Some(content) = environment
-            .iter()
-            .find(|(k, _)| k == PLANT_VARIABLE)
-            .map(|(_, v)| v.clone().into_bytes())
-        else {
-            return result(2, Vec::new(), "sh: C: parameter not set");
-        };
-        match pod.files.get_mut(path) {
-            Some(file) => {
-                file.extend_from_slice(&content);
-                result(0, Vec::new(), "")
-            }
-            None => result(
-                1,
-                Vec::new(),
-                &format!("boneli-append: no regular file at {path}"),
-            ),
-        }
-    }
-
     /// The cases of a planted file's lines `pass <name>`, `fail <name>`
     /// and `unhandled <name>` that `keep` takes, and the runner's exit
     /// code: 1 when one failed or left an unhandled error, which passes
@@ -598,8 +568,6 @@ impl FakeSandbox {
                     result(0, Vec::new(), "")
                 } else if script == PLANT_SCRIPT {
                     Self::plant(pod, args, environment)
-                } else if script == APPEND_SCRIPT {
-                    Self::append(pod, args, environment)
                 } else if script == STAT_SCRIPT {
                     let at = args.get(3).map(String::as_str);
                     let stat = knobs

@@ -99,7 +99,6 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         BuildCall::Test,
         BuildCall::Suites,
         BuildCall::Plant,
-        BuildCall::AppendTo,
         BuildCall::Export,
         BuildCall::Adopt,
         BuildCall::Close,
@@ -109,7 +108,9 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         BuildCall::TallyOpen,
         BuildCall::TallyClose,
         BuildCall::FetchBase,
+        BuildCall::Read,
         BuildCall::Files,
+        BuildCall::WithFiles,
         BuildCall::Snapshot,
         BuildCall::Diff,
         BuildCall::Apply,
@@ -132,7 +133,6 @@ fn the_matrix_covers_every_call_the_builder_makes() {
                     BuildCall::RunnerPaths
                         | BuildCall::RunData
                         | BuildCall::Sandbox
-                        | BuildCall::Read
                         | BuildCall::Push
                         | BuildCall::Load
                 ),

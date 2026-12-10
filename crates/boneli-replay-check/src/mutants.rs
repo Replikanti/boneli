@@ -2952,6 +2952,10 @@ enum GitBug {
     /// `files` lists the base's tree for every checkout, so a file an
     /// applied diff added is never planted beside (ADR-072, D13).
     FilesOfBase,
+    /// `with_files` writes nothing and gives a checkout of the base's
+    /// tree, so a counted run's workspace holds no counted case (ADR-072,
+    /// D13).
+    WithFilesIgnored,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3162,6 +3166,18 @@ impl Git for GitMutant {
             _ => self.resolve(checkout),
         };
         self.inner.files(&listed)
+    }
+
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        let files = match self.bug {
+            GitBug::WithFilesIgnored => &[],
+            _ => files,
+        };
+        self.inner.with_files(&self.resolve(checkout), files)
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
@@ -3955,8 +3971,6 @@ enum ReplicaBug {
     PlantIgnored,
     /// A refused `plant` reports success.
     PlantRefusalSwallowed,
-    /// `append` writes nothing and succeeds.
-    AppendIgnored,
     /// `export` of a closed pod is an empty workspace.
     ExportAfterClose,
     /// `adopt` keeps the input's minimums (ADR-072, D5).
@@ -4280,17 +4294,6 @@ impl Replica for ReplicaMutant {
                 got => got,
             },
             _ => self.inner.plant(pod, files),
-        }
-    }
-
-    fn append(
-        &self,
-        pod: &ReplicaPodId,
-        files: &[(RelativePath, Vec<u8>)],
-    ) -> Result<(), ReplicaError> {
-        match self.bug {
-            ReplicaBug::AppendIgnored => Ok(()),
-            _ => self.inner.append(pod, files),
         }
     }
 
@@ -4807,10 +4810,6 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             path("src/boneli-plant.test.ts"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
         ),
-        appended_pass: (
-            String::from("boneli appended"),
-            b"pass boneli appended\n".to_vec(),
-        ),
     }
 }
 
@@ -5261,6 +5260,7 @@ pub fn mutants() -> Vec<Mutant> {
         git("patch-unknown-checkout", GitBug::PatchUnknownEmpty),
         git_patch_uncitable("uncitable-carried", GitBug::PatchDropsUncitable),
         git_patch_uncitable("unreadable-refused", GitBug::PatchLossyPaths),
+        git("with-files-extends-the-tree", GitBug::WithFilesIgnored),
         image("pull-idempotent", ImageBug::NewRootfsPerPull),
         image("missing-image", ImageBug::MissingIsEmpty),
         image("digest-pinned", ImageBug::ByName),
@@ -5357,7 +5357,6 @@ pub fn mutants() -> Vec<Mutant> {
             "plant-refuses-existing-path",
             ReplicaBug::PlantRefusalSwallowed,
         ),
-        replica("append-extends-the-file", ReplicaBug::AppendIgnored),
         replica("closed-pod-export-is-unknown", ReplicaBug::ExportAfterClose),
         replica("adopt-sets-minimums", ReplicaBug::AdoptKeepsMinimums),
         replica("adopt-keeps-the-rest", ReplicaBug::AdoptAsOperator),

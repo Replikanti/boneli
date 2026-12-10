@@ -80,8 +80,6 @@ pub enum BuildCall {
     Suites,
     /// `Replica::plant`.
     Plant,
-    /// `Replica::append`.
-    AppendTo,
     /// `Replica::export`.
     Export,
     /// `Replica::adopt`.
@@ -106,6 +104,8 @@ pub enum BuildCall {
     Read,
     /// `Git::files`.
     Files,
+    /// `Git::with_files`.
+    WithFiles,
     /// `Git::snapshot`.
     Snapshot,
     /// `Git::diff`.
@@ -250,7 +250,6 @@ impl BuildCall {
             | BuildCall::Test
             | BuildCall::Suites
             | BuildCall::Plant
-            | BuildCall::AppendTo
             | BuildCall::Export
             | BuildCall::Adopt
             | BuildCall::Sandbox
@@ -270,6 +269,7 @@ impl BuildCall {
             BuildCall::FetchBase
             | BuildCall::Read
             | BuildCall::Files
+            | BuildCall::WithFiles
             | BuildCall::Snapshot
             | BuildCall::Diff
             | BuildCall::Apply
@@ -514,13 +514,6 @@ impl Replica for Recording<'_, MemoryReplica> {
     ) -> Result<(), ReplicaError> {
         self.replica(BuildCall::Plant, || self.inner.plant(pod, files))
     }
-    fn append(
-        &self,
-        pod: &ReplicaPodId,
-        files: &[(RelativePath, Vec<u8>)],
-    ) -> Result<(), ReplicaError> {
-        self.replica(BuildCall::AppendTo, || self.inner.append(pod, files))
-    }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.replica(BuildCall::Export, || self.inner.export(pod))
     }
@@ -586,6 +579,15 @@ impl Git for Recording<'_, MemoryGit> {
 
     fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
         self.git(BuildCall::Files, || self.inner.files(checkout))
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.git(BuildCall::WithFiles, || {
+            self.inner.with_files(checkout, files)
+        })
     }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.git(BuildCall::Snapshot, || self.inner.snapshot(checkout))
@@ -800,7 +802,7 @@ pub fn memory_runner() -> RunnerPlants {
              snapshot boneli plant snapshot\n",
         ),
         counted: String::from(
-            "pass boneli plant pass\nerror boneli plant flaky\n\
+            "\ncpass boneli plant pass\nerror boneli plant flaky\n\
              assertion boneli plant flaky assertion\nuncaught boneli plant flaky uncaught\n\
              timeout boneli plant flaky timeout\n\
              slow boneli plant flaky slow\n",

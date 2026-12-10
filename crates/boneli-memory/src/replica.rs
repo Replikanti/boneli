@@ -35,12 +35,21 @@ pub enum Surface {
 /// `unhandled <name>` (a test that passes and leaves an unhandled error),
 /// `flaky <name>` or `snapshot <name>`; other lines are no test.
 ///
-/// The counted cases the runner appends to repository test files
-/// (ADR-072, D13) are lines too: `error <name>`, `assertion <name>`,
-/// `uncaught <name>`, `timeout <name>` and `slow <name>` fail as a `flaky`
-/// line does, each by its own mark (`<token>.<last word of the
-/// name>.seen`) and with its own failure type (`Error`, `AssertionError`,
-/// `uncaughtException`, `testTimeoutFailure`, `AssertionError`).
+/// The counted cases the runner puts at the end of repository test files
+/// (ADR-072, D13) are lines too, whatever their names: `cpass <name>`
+/// passes, and `error <name>`, `assertion <name>`, `uncaught <name>`,
+/// `timeout <name>` and `slow <name>` fail as a `flaky` line does, each by
+/// its own mark (`<token>.<word>.seen`, the word `flaky` for `error` and
+/// the kind for the others) and with its own failure type (`Error`,
+/// `AssertionError`, `uncaughtException`, `testTimeoutFailure`,
+/// `AssertionError`). Their tally lines carry the word, and every
+/// execution of a file that holds one sends `<token> load` first, as the
+/// block does when its file loads; a rerun inside the same execution
+/// ([`Pipeline::in_process`]) sends none.
+///
+/// The runner executes every file of the workspace it runs on that holds
+/// such a line, in path order: the planted files and the repository test
+/// files the counted cases were put into, as they are in that workspace.
 ///
 /// A `flaky` line is the judge's flaky case (ADR-072, D7): in the
 /// directory of its file it takes the token whose name sorts last among
@@ -93,6 +102,23 @@ pub struct Pipeline {
     /// A failing planted case is reported errored, not failed, as a runner
     /// that tells a thrown error from a failed assertion reports it.
     pub errors: bool,
+    /// A rerun runs inside the first execution's process: it executes the
+    /// cases in its scope again and loads no file again, as a preload that
+    /// retries tests does (review run 2 of #273).
+    pub in_process: bool,
+    /// A setup step keeps a copy of the workspace as the pod opened it,
+    /// and a rerun runs the files there (review run 2 of #273, finding 1).
+    pub setup_copy: Option<SetupCopy>,
+}
+
+/// The copy of the workspace a setup step keeps for a later rerun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupCopy {
+    /// Every file.
+    Whole,
+    /// Every file but the runner's tokens: a name with
+    /// [`PLANT_TOKEN_RUN`] in it.
+    WithoutTokens,
 }
 
 /// When a configuration's command runs itself again (ADR-072, D13): the
@@ -128,6 +154,10 @@ pub enum Rerun {
     /// Every case that failed by a timeout, by name in every file: a rule
     /// keyed on the failure kind at test granularity.
     TimedOutCases,
+    /// When at least this many cases failed, every name that failed
+    /// exactly once, by name in every file: a rule keyed on the
+    /// multiplicity of a name (review run 2 of #273, finding 3).
+    FailedOnceByName(usize),
 }
 
 /// A repository case that fails on its first execution in each pod and
@@ -257,6 +287,8 @@ struct Pod {
     sent: Vec<String>,
     /// Whether the racy case executed in this pod.
     racy_ran: bool,
+    /// The copy of the workspace a setup step kept ([`Pipeline::setup_copy`]).
+    setup_copy: Option<Tree>,
 }
 
 #[derive(Debug, Default)]
@@ -316,6 +348,9 @@ pub struct MemoryReplica {
     tally: Option<Arc<MemoryTally>>,
     /// Every pod `open` made: its phase and its brokers' names.
     opens: Mutex<Vec<(Phase, Vec<String>)>>,
+    /// Every workspace `prepare` (`None`) and `open` (the pod's phase)
+    /// got, in order.
+    workspaces: Mutex<Vec<(Option<Phase>, Vec<u8>)>>,
 }
 
 impl Default for MemoryReplica {
@@ -368,6 +403,7 @@ impl MemoryReplica {
             received: Mutex::new(Vec::new()),
             tally: None,
             opens: Mutex::new(Vec::new()),
+            workspaces: Mutex::new(Vec::new()),
         }
     }
 
@@ -493,6 +529,12 @@ impl MemoryReplica {
                 Ok(selected(suite, cases))
             }
         }
+    }
+
+    /// Every workspace `prepare` (`None`) and `open` (the pod's phase)
+    /// got, in order.
+    pub fn workspaces(&self) -> Vec<(Option<Phase>, Vec<u8>)> {
+        lock(&self.workspaces).clone()
     }
 
     /// The pods open now.
@@ -770,18 +812,64 @@ fn mark_token(tree: &mut Tree, file: &str, mark: &str) -> bool {
     true
 }
 
-/// One execution of the runner over the planted files' cases that `keep`
-/// takes, of the files routed to the suite at `index` (every suite when
-/// `None`). A `flaky` line marks its token in `tree`, the workspace the
-/// execution runs on, when there is one.
+/// The kinds of the counted cases' lines (ADR-072, D13).
+const COUNTED_KINDS: [&str; 6] = ["cpass", "error", "assertion", "uncaught", "timeout", "slow"];
+
+/// The kinds of every case line a file can hold.
+const CASE_KINDS: [&str; 11] = [
+    "pass",
+    "fail",
+    "flaky",
+    "snapshot",
+    "unhandled",
+    "cpass",
+    "error",
+    "assertion",
+    "uncaught",
+    "timeout",
+    "slow",
+];
+
+/// Whether `content` holds a case line of one of `kinds`.
+fn holds(content: &[u8], kinds: &[&str]) -> bool {
+    String::from_utf8_lossy(content).lines().any(|line| {
+        line.split_once(' ')
+            .is_some_and(|(kind, _)| kinds.contains(&kind))
+    })
+}
+
+/// The files of `tree` an execution runs: every one that holds a case
+/// line, in path order.
+fn runnable(tree: &Tree) -> Vec<(String, Vec<u8>)> {
+    tree.iter()
+        .filter(|(_, content)| holds(content, &CASE_KINDS))
+        .map(|(path, content)| {
+            (
+                String::from_utf8_lossy(path.as_bytes()).into_owned(),
+                content.clone(),
+            )
+        })
+        .collect()
+}
+
+/// One execution of the runner over `files`, those that `keep_file`
+/// takes and are routed to the suite at `index` (every suite when
+/// `None`), and of their cases that `keep_case` takes. A `flaky` line and
+/// a failing counted line mark their token in `tree`, the workspace the
+/// execution runs on, when there is one. With `loads`, every file that
+/// holds a counted line sends `<token> load` first, as the counted block
+/// does when its file loads.
+#[allow(clippy::too_many_arguments)]
 fn planted_cases(
     pipeline: &Pipeline,
     suffixes: &[Vec<String>],
     uncovered: &[String],
-    planted: &[(RelativePath, Vec<u8>)],
+    files: &[(String, Vec<u8>)],
     mut tree: Option<&mut Tree>,
     index: Option<usize>,
-    keep: &dyn Fn(&str, &str) -> bool,
+    keep_file: &dyn Fn(&str) -> bool,
+    keep_case: &dyn Fn(&str, &str) -> bool,
+    loads: bool,
 ) -> Planted {
     let mut out = Planted {
         cases: Vec::new(),
@@ -803,42 +891,47 @@ fn planted_cases(
             CaseOutcome::Passed
         }
     };
-    for (path, content) in planted {
-        let file = path.as_str();
+    for (file, content) in files {
+        let file = file.as_str();
         let routed = suffixes
             .iter()
             .position(|suffixes| suffixes.iter().any(|x| file.ends_with(x.as_str())));
         if routed.is_none()
             || (index.is_some() && routed != index)
             || uncovered.iter().any(|dir| dir == parent_of(file))
+            || !keep_file(file)
         {
             continue;
+        }
+        let token = |tree: Option<&Tree>| {
+            tree.and_then(|t| token_beside(t, file, pipeline.stale))
+                .unwrap_or_else(|| String::from("undefined"))
+        };
+        if loads && !pipeline.silent && holds(content, &COUNTED_KINDS) {
+            out.lines.push(format!("{} load", token(tree.as_deref())));
         }
         let text = String::from_utf8_lossy(content);
         for line in text.lines() {
             let Some((kind, name)) = line.split_once(' ') else {
                 continue;
             };
-            if !keep(file, name) {
+            if !keep_case(file, name) {
                 continue;
             }
-            let counted = matches!(
-                kind,
-                "error" | "assertion" | "uncaught" | "timeout" | "slow"
-            );
+            let counted = COUNTED_KINDS.contains(&kind);
+            let word = match kind {
+                "cpass" => "pass",
+                "error" => "flaky",
+                _ if counted => kind,
+                _ => name.rsplit(' ').next().unwrap_or(name),
+            };
             if !pipeline.silent
                 && (counted || matches!(kind, "pass" | "fail" | "flaky" | "snapshot"))
             {
-                let token = tree
-                    .as_deref()
-                    .and_then(|t| token_beside(t, file, pipeline.stale))
-                    .unwrap_or_else(|| String::from("undefined"));
-                let word = name.rsplit(' ').next().unwrap_or(name);
-                out.lines.push(format!("{token} {word}"));
+                out.lines.push(format!("{} {word}", token(tree.as_deref())));
             }
-            let word = name.rsplit(' ').next().unwrap_or(name);
             let outcome = match kind {
-                "pass" => CaseOutcome::Passed,
+                "pass" | "cpass" => CaseOutcome::Passed,
                 "fail" => failed(true),
                 "flaky" => {
                     let marked = tree
@@ -941,6 +1034,19 @@ fn rerun_scope(pipeline: &Pipeline, first: &Planted) -> Option<Scope> {
                 .collect(),
         )
         .map(Scope::Names),
+        Rerun::FailedOnceByName(at_least) => {
+            let names: Vec<&String> = failures().map(|c| &c.name).collect();
+            (names.len() >= at_least)
+                .then(|| {
+                    names
+                        .iter()
+                        .filter(|n| names.iter().filter(|m| m == n).count() == 1)
+                        .map(|n| (*n).clone())
+                        .collect()
+                })
+                .and_then(some)
+                .map(Scope::Names)
+        }
     }
 }
 
@@ -981,52 +1087,61 @@ fn racy_case(racy: &Racy, pod: &mut Pod) -> TestCase {
 /// execution, on the pod's workspace or on a copy of it that is dropped
 /// after (`copies`), and a second one in the same way when the first
 /// meets the pipeline's [`Rerun`] rule; the last execution is the one
-/// reported. An execution of the suite of the routing's racy case runs it
-/// too, after the planted files. Every execution's tally lines go to the
-/// pod's `sent`; with `resets` the pod's workspace is put back before the
-/// rerun.
+/// reported. The rerun runs on the copy a setup step kept when the
+/// pipeline has one, and inside the first execution's process, loading
+/// no file again, with `in_process`. An execution of the suite of the
+/// routing's racy case runs it too, after the planted files. Every
+/// execution's tally lines go to the pod's `sent`; with `resets` the
+/// pod's workspace is put back before the rerun.
 fn run_planted(
     pipeline: &Pipeline,
     routing: &Routing<'_>,
     pod: &mut Pod,
     index: Option<usize>,
-    keep: &dyn Fn(&str, &str) -> bool,
+    keep_file: &dyn Fn(&str) -> bool,
+    keep_case: &dyn Fn(&str, &str) -> bool,
 ) -> Planted {
-    let execute = |pod: &mut Pod, scope: &Scope| {
-        let in_scope = |file: &str, name: &str| match scope {
+    let execute = |pod: &mut Pod, scope: &Scope, first: bool| {
+        let file_in_scope = |file: &str| match scope {
+            Scope::Files(files) => files.contains(file),
+            Scope::Whole | Scope::Names(_) => true,
+        };
+        let case_in_scope = |file: &str, name: &str| match scope {
             Scope::Whole => true,
             Scope::Files(files) => files.contains(file),
             Scope::Names(names) => names.contains(name),
         };
-        let keep = |file: &str, name: &str| keep(file, name) && in_scope(file, name);
-        let planted = pod.planted.clone();
+        let keep_file = |file: &str| keep_file(file) && file_in_scope(file);
+        let keep_case = |file: &str, name: &str| keep_case(file, name) && case_in_scope(file, name);
+        let loads = first || !pipeline.in_process;
         let (suffixes, uncovered) = (routing.suffixes, routing.uncovered);
-        let mut out = if pipeline.copies {
-            let mut copy = pod.tree.clone();
+        let run_on = |tree: Option<&mut Tree>, planted: &[(RelativePath, Vec<u8>)]| {
+            let files = match tree.as_deref() {
+                Some(tree) => runnable(tree),
+                None => planted
+                    .iter()
+                    .map(|(p, c)| (String::from(p.as_str()), c.clone()))
+                    .collect(),
+            };
             planted_cases(
-                pipeline,
-                suffixes,
-                uncovered,
-                &planted,
-                copy.as_mut(),
-                index,
-                &keep,
+                pipeline, suffixes, uncovered, &files, tree, index, &keep_file, &keep_case, loads,
             )
+        };
+        let planted = pod.planted.clone();
+        let mut out = if !first && pod.setup_copy.is_some() {
+            run_on(pod.setup_copy.as_mut(), &planted)
+        } else if pipeline.copies {
+            let mut copy = pod.tree.clone();
+            run_on(copy.as_mut(), &planted)
         } else {
-            let out = planted_cases(
-                pipeline,
-                suffixes,
-                uncovered,
-                &planted,
-                pod.tree.as_mut(),
-                index,
-                &keep,
-            );
+            let out = run_on(pod.tree.as_mut(), &planted);
             pod.written |= out.marked;
             out
         };
         if let Some(racy) = routing.racy.filter(|r| {
-            index.is_none_or(|i| i == r.suite) && !pipeline.fabricated && in_scope(&r.file, &r.name)
+            index.is_none_or(|i| i == r.suite)
+                && !pipeline.fabricated
+                && keep_case(&r.file, &r.name)
         }) {
             out.cases.push(racy_case(racy, pod));
         }
@@ -1034,19 +1149,19 @@ fn run_planted(
         out
     };
     let pristine = pod.tree.clone();
-    let first = execute(pod, &Scope::Whole);
+    let first = execute(pod, &Scope::Whole, true);
     match rerun_scope(pipeline, &first) {
         None => first,
         Some(Scope::Whole) => {
             if pipeline.resets {
                 pod.tree = pristine;
             }
-            execute(pod, &Scope::Whole)
+            execute(pod, &Scope::Whole, false)
         }
         Some(scope) => {
             // The rerun's cases replace the first execution's of the same
             // file and name; the others stay as the first gave them.
-            let second = execute(pod, &scope);
+            let second = execute(pod, &scope, false);
             let mut cases: Vec<TestCase> = first
                 .cases
                 .into_iter()
@@ -1113,7 +1228,14 @@ fn suite_run(
         uncovered: &script.uncovered,
         racy: script.racy.as_ref(),
     };
-    let planted = run_planted(&script.pipeline, &routing, pod, Some(index), &|_, _| true);
+    let planted = run_planted(
+        &script.pipeline,
+        &routing,
+        pod,
+        Some(index),
+        &|_| true,
+        &|_, _| true,
+    );
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -1162,7 +1284,14 @@ fn cases_of_file(
         uncovered: &script.uncovered,
         racy: None,
     };
-    let planted = run_planted(&pipeline, &routing, pod, Some(index), &wanted);
+    let planted = run_planted(
+        &pipeline,
+        &routing,
+        pod,
+        Some(index),
+        &|f| f == file.as_str(),
+        &wanted,
+    );
     let suite = script.suites[index].suite.clone();
     if planted.unhandled {
         return Err(unhandled(&suite));
@@ -1229,9 +1358,10 @@ impl Replica for MemoryReplica {
     fn prepare(
         &self,
         config: &ReplicaConfig,
-        _workspace: &WorkspaceBytes,
+        workspace: &WorkspaceBytes,
         egress: Option<Broker>,
     ) -> PrepareReport {
+        lock(&self.workspaces).push((None, workspace.as_bytes().to_vec()));
         let refused = |error| PrepareReport {
             exemptions: Vec::new(),
             result: Err(error),
@@ -1293,6 +1423,7 @@ impl Replica for MemoryReplica {
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
+        lock(&self.workspaces).push((Some(phase), workspace.as_bytes().to_vec()));
         let mut state = lock(&self.state);
         let Some(index) = state.prepared.get(prepared).copied() else {
             return Err(ReplicaError::UnknownPrepared);
@@ -1330,6 +1461,14 @@ impl Replica for MemoryReplica {
             }
         }
         let written = !writes.is_empty();
+        let setup_copy = match self.entry(&state, index).pipeline.setup_copy {
+            None => None,
+            Some(SetupCopy::Whole) => tree.clone(),
+            Some(SetupCopy::WithoutTokens) => tree.clone().map(|mut copy| {
+                copy.retain(|path, _| !path.as_bytes().windows(5).any(|w| w == b"-run-"));
+                copy
+            }),
+        };
         state.pods_created = state.pods_created.saturating_add(1);
         let n = state.issue();
         let id = ReplicaPodId::new(format!("pod-{n}"));
@@ -1348,6 +1487,7 @@ impl Replica for MemoryReplica {
                 .map(|b| b.socket.clone()),
             sent: Vec::new(),
             racy_ran: false,
+            setup_copy,
         };
         lock(&self.opens).push((
             phase,
@@ -1441,40 +1581,6 @@ impl Replica for MemoryReplica {
                 return Err(failed(format!("{at}: its parent directory is missing")));
             }
             tree.insert(TreePath::from(path), content.clone());
-            entry.written = true;
-            entry.planted.push((path.clone(), content.clone()));
-        }
-        Ok(())
-    }
-
-    fn append(
-        &self,
-        pod: &ReplicaPodId,
-        files: &[(RelativePath, Vec<u8>)],
-    ) -> Result<(), ReplicaError> {
-        let mut state = lock(&self.state);
-        let index = self.pod_script(&state, pod)?;
-        let links = self.entry(&state, index).setup_links.clone();
-        if let Some(problem) = plant_problem(files) {
-            return Err(failed(problem));
-        }
-        let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
-        for (n, (path, content)) in files.iter().enumerate() {
-            let at = format!("appending to file {n} at {:?}", path.as_str());
-            let Some(tree) = entry.tree.as_mut() else {
-                return Err(failed(format!("{at}: the workspace is not a packed tree")));
-            };
-            let bytes = path.as_str().as_bytes();
-            if links
-                .iter()
-                .any(|link| beneath(bytes, link.as_str().as_bytes()))
-            {
-                return Err(failed(format!("{at}: the path leads through a link")));
-            }
-            let Some(old) = tree.get_mut(&TreePath::from(path)) else {
-                return Err(failed(format!("{at}: no regular file is at the path")));
-            };
-            old.extend_from_slice(content);
             entry.written = true;
             entry.planted.push((path.clone(), content.clone()));
         }

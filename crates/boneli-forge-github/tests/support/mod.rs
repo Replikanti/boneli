@@ -433,6 +433,14 @@ impl Git for FakeGit {
         Ok(Vec::new())
     }
 
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        _: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        Ok(checkout.clone())
+    }
+
     fn snapshot(&self, _: &CheckoutId) -> Result<Vec<u8>, GitError> {
         Ok(Vec::new())
     }

@@ -362,6 +362,45 @@ impl Git for MemoryGit {
             .collect())
     }
 
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        let from = self.get(checkout)?;
+        let mut tree = from.tree.clone();
+        for (n, (path, bytes)) in files.iter().enumerate() {
+            let at = TreePath::from(path);
+            let raw = at.as_bytes();
+            if at.is_repository_metadata() {
+                return Err(failed(format!(
+                    "file {n}: {:?} is repository metadata",
+                    path.as_str()
+                )));
+            }
+            // Every entry of a memory tree is a file: one at a proper
+            // ancestor makes the path lie beneath a file, one beneath the
+            // path makes it a directory.
+            let beneath_file = raw
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'/')
+                .any(|(i, _)| TreePath::parse(&raw[..i]).is_ok_and(|p| tree.contains_key(&p)));
+            let directory = tree.keys().any(|k| {
+                let k = k.as_bytes();
+                k.len() > raw.len() && k.starts_with(raw) && k[raw.len()] == b'/'
+            });
+            if beneath_file || directory {
+                return Err(failed(format!(
+                    "file {n}: {:?} lies beneath a file or is a directory",
+                    path.as_str()
+                )));
+            }
+            tree.insert(at, bytes.clone());
+        }
+        Ok(self.checkout(Checkout { tree, ..from }))
+    }
+
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         Ok(pack_tree(&self.tree(checkout)?))
     }
