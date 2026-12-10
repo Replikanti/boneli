@@ -2929,41 +2929,62 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 282,
+   "title": "Patch policy: refuse suppression directives a fix adds (@ts-ignore, @ts-expect-error, eslint-disable, biome-ignore)",
+   "epic": null,
+   "order": 115,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-10T23:56:31+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    233
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 281,
+   "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
+   "epic": null,
+   "order": 116,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-10T23:56:31+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    14,
+    233
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T01:31:04+00:00",
-   "issue": 221,
-   "from": "pr-review",
-   "to": "done",
-   "by": "ce449bf7",
-   "note": null
-  },
-  {
-   "at": "2026-12-10T01:31:11+00:00",
-   "issue": 271,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-10T01:31:19+00:00",
-   "issue": 271,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3f4d1b20",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-10T01:51:28+00:00",
-   "issue": 271,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "3f4d1b20",
-   "note": null
-  },
   {
    "at": "2026-12-10T02:09:37+00:00",
    "issue": 14,
@@ -3331,6 +3352,38 @@
    "to": "implementing",
    "by": "da66793e",
    "note": null
+  },
+  {
+   "at": "2026-12-10T23:56:31+00:00",
+   "issue": 282,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-10T23:56:31+00:00",
+   "issue": 281,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-10T23:56:31+00:00",
+   "issue": 282,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T23:56:31+00:00",
+   "issue": 281,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3351,10 +3404,12 @@
   233,
   251,
   266,
-  279
+  279,
+  281,
+  282
  ],
  "xopen": [],
- "updated_at": "2026-12-10T23:48:26+00:00",
+ "updated_at": "2026-12-10T23:56:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
