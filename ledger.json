@@ -2909,16 +2909,16 @@
    "title": "Fix gate: repeated runs against causes shared by a pod and intermittent regressions",
    "epic": null,
    "order": 114,
-   "state": "claimed",
-   "owner": "caacaf2e",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-10T22:19:54+00:00",
+   "note": "released",
+   "updated_at": "2026-12-10T22:21:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -2930,14 +2930,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T11:04:11+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "dcfe580b",
-   "note": "PR 1/7 merged (#263); PR 2 in progress"
-  },
   {
    "at": "2026-12-09T11:22:45+00:00",
    "issue": 232,
@@ -3329,6 +3321,14 @@
    "to": "claimed",
    "by": "caacaf2e",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-10T22:21:14+00:00",
+   "issue": 279,
+   "from": "claimed",
+   "to": "ready",
+   "by": "caacaf2e",
+   "note": "released"
   }
  ],
  "open": [
@@ -3354,7 +3354,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:20:22+00:00",
+ "updated_at": "2026-12-10T22:21:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
