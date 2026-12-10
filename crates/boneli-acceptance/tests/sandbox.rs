@@ -31,10 +31,13 @@
 //! `boneli-replica-toml` on the fixture project `fixtures/replica-node`,
 //! with the real egress proxy named by `BONELI_EGRESS_BINARY`.
 //!
-//! CI runs the whole target in the `oci-acceptance` workflow on x86_64 and
-//! arm64: weekly, and on every pull request that touches
-//! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**` or
-//! `crates/boneli-replica-toml/**`.
+//! CI runs the target in the `oci-acceptance` workflow on x86_64 and
+//! arm64, `postgres_data_registered_dump_at_size` alone in a job of its own
+//! (#271) and `replica::cal_diy` only in `replica-acceptance`: weekly, and
+//! on every pull request that touches the workflow,
+//! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
+//! `crates/boneli-replica-toml/**`, `crates/boneli-shim/**` or
+//! `crates/boneli-acceptance/**`.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
@@ -1946,7 +1949,12 @@ const SAMPLE_ROWS: u64 = 20_000;
 
 /// `transfer_ms` of the 1 GiB registration (ADR-056, D3): 2 x the slowest
 /// transport measured, the dev host's 162.2 s, rounded up to a whole
-/// minute (CI: 74.3 s on x86_64, 127.9 s on arm64).
+/// minute. On CI the test runs alone, in a job of its own per architecture
+/// (#271): there its transport took 58.8-90.4 s on x86_64 and 74.9-135.2 s
+/// on arm64, at most 37.6 % of this value (12 runs per leg, run
+/// 48454700095). Beside the rest of the target it took up to 353.8 s on
+/// arm64 (98.3 %), and 2 of 24 such runs there expired it, so 2 x the
+/// slowest run no longer fitted this value.
 const BIG_TRANSFER_MS: u64 = 360_000;
 
 /// `limits.wall_ms` of the 1 GiB load (ADR-056, D3): 2 x its slowest
@@ -2003,7 +2011,9 @@ fn spread(mut micros: Vec<u64>) -> String {
 /// two-container pod. The workspace's export is the same before and after
 /// and holds none of the dump; the restored rows and their checksum equal
 /// the source's; the database container has loopback only and no route.
-/// Prints what ADR-056's measurement table records.
+/// Prints what ADR-056's measurement table records. CI runs it alone, in
+/// the `at-size` job of `oci-acceptance`, so no other test of the target
+/// runs beside its transport (#271).
 ///
 /// `transfer_ms` and `wall_ms` are product limits on the adapter's real
 /// clock, so a host that starves the CPU expires them while the code is

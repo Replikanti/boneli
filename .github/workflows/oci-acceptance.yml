@@ -98,6 +98,25 @@ name: oci-acceptance
 # the skia-canvas release asset outside the egress: one request to
 # github.com and one to release-assets.githubusercontent.com, about
 # 12.4 MB.
+# The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
+# ADR-056) runs alone, in the job `at-size` of its own per architecture
+# beside `acceptance` (#271). ADR-056 D3 sets its `transfer_ms` of 360 s
+# at 2 x the slowest transport measured, so the value holds only while
+# the slowest transport stays at most 180 s. Beside the rest of the
+# target, once the Documenso replica had joined it, the transport took
+# 144.5-332.3 s on x86_64 and 142.9-348.6 s on arm64 (41 runs per leg,
+# up to 96.8 % of the bound, none with the witness of #221), and the test
+# finished last in the step in all 82 of those jobs. Measured on one
+# commit with 12 runs per leg (run 48454700095): alone, the transport
+# took 58.8-90.4 s on x86_64 and 74.9-135.2 s on arm64, at most 37.6 % of
+# the bound, so 2 x the slowest stays under it; beside the target on the
+# same runners it took 171.6-319.6 s and 185.7-353.8 s, and 2 of 24 such
+# runs on arm64 expired the 360 s and passed only through the scaled
+# repeat of #221. The main job loses about 2 minutes, and this job takes
+# about 4, so the run's wall time does not grow.
+# The job pulls postgres:17 into a store of its own (index and
+# manifest), 2 more Docker Hub requests, so at most 35 per architecture
+# per run in all.
 # Not a required check. `pull_request` runs it for six paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
@@ -244,7 +263,9 @@ jobs:
       # to 5 minutes with its artifact fetch and seed, and a 4 GB prepare
       # pod. Cal.diy (`replica::cal_diy`, #13
       # part 4) is skipped: it needs about 14 GB and 10 minutes, which
-      # replica-acceptance.yml has.
+      # replica-acceptance.yml has. The 1 GiB at-size test
+      # (`postgres_data_registered_dump_at_size`) is skipped too: it runs
+      # alone in the job `at-size` below (#271).
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
@@ -254,7 +275,7 @@ jobs:
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            --skip replica::cal_diy
+            --skip replica::cal_diy --skip postgres_data_registered_dump_at_size
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
@@ -323,3 +344,74 @@ jobs:
           echo "squid log lines of the pull: $(wc -l < "$RUNNER_TEMP/pull.log")"
           grep -c ' CONNECT registry-1.docker.io:443 ' "$RUNNER_TEMP/pull.log"
           grep ' GET http://' "$RUNNER_TEMP/pull.log"
+
+  # The 1 GiB at-size test of ADR-056 (#182, #221) alone, so no other
+  # test of the target runs beside its transport (#271; the header above
+  # has the numbers). It runs no shim, no Claude Code and no egress: its
+  # pods run without a shim (`DbPod::start_in`, `WitnessPod::start`).
+  at-size:
+    name: acceptance at size (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # A cold dependency build (this job's cache key starts empty) plus
+    # attempt 1 at the acceptance's values (the make phase about 1.5 min,
+    # `transfer_ms` 6 min, the restore 1 min, the tight arm about 0.3 min:
+    # about 9 min) and one repeat scaled to the 5x cap (30 + 5 min): about
+    # 44 min, which leaves 16 min for the build. A third attempt is cut by
+    # the timeout and the job fails, as `no verdict` would.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      # As in ci.yml: the installed toolchain outranks any toolchain file
+      # in the checkout (ADR-001).
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      # The same host preparation as the job above.
+      - name: Prepare the runner host
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$RUNNER_TEMP/host-setup.sh"
+          if [ ! -s "$RUNNER_TEMP/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
+      # The runner's CPU model: the largest source of spread between runs
+      # (#271).
+      - name: The runner
+        run: |
+          lscpu | sed -n 's/^Model name: *//p'
+          nproc
+          free -b
+      # It fails closed: libtest exits 0 when the filter matches no test
+      # (a rename, which the step above then runs), and a later test whose
+      # name contains this one's would be skipped above and run here, so
+      # the step is green only when exactly one test ran and passed.
+      # `pipefail`, because the default shell of a step has none and `tee`
+      # exits 0.
+      - name: The 1 GiB at-size test alone
+        run: |
+          set -o pipefail
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
+            postgres_data_registered_dump_at_size 2>&1 | tee "$RUNNER_TEMP/at-size.log"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/at-size.log"; then
+            echo "postgres_data_registered_dump_at_size: not exactly one test ran and passed"
+            exit 1
+          fi

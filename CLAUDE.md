@@ -521,6 +521,10 @@ ADR-052), and a registered dump of 1 GiB carried from the runner's disk
 into a pod (`postgres_data_registered_dump_at_size`, ADR-056), which
 prints the transport, restore and copy times and takes about 4.5 minutes
 on the dev host; the contract and forms tests load registered dumps too.
+CI runs the at-size test alone, in a job of its own per architecture of
+`oci-acceptance` (#271): its transport took 58.8-90.4 s on x86_64 and
+74.9-135.2 s on arm64 there, against up to 319.6 s and 353.8 s beside the
+rest of the target, where 2 of 24 arm64 runs expired `transfer_ms`.
 On a starved host it judges an expiry of `transfer_ms`, `wall_ms` or the
 statement timeout by its normalized time, the wall time over the
 slowdown W of a witness (#221): a thread that encodes one chunk of the
