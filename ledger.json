@@ -2885,7 +2885,7 @@
    "title": "oci-acceptance: at-size transport headroom against transfer_ms and the witness's CI cost",
    "epic": null,
    "order": 113,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "3f4d1b20",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2894,7 +2894,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-10T01:31:19+00:00",
+   "updated_at": "2026-12-10T01:51:28+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2906,14 +2906,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T23:50:08+00:00",
-   "issue": 196,
-   "from": "pr-review",
-   "to": "done",
-   "by": "edd48312",
-   "note": null
-  },
   {
    "at": "2026-12-09T00:02:27+00:00",
    "issue": 257,
@@ -3305,6 +3297,14 @@
    "to": "claimed",
    "by": "3f4d1b20",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-10T01:51:28+00:00",
+   "issue": 271,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "3f4d1b20",
+   "note": null
   }
  ],
  "open": [
@@ -3330,7 +3330,7 @@
   271
  ],
  "xopen": [],
- "updated_at": "2026-12-10T01:31:46+00:00",
+ "updated_at": "2026-12-10T01:51:28+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
