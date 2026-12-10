@@ -285,6 +285,28 @@ min_passed = 4086
 # exits 1, from such an error: the driver prints the error's block, and
 # if it names the same file again, that file is excluded with evidence.
 #
+# Not excluded (#248): the case `handleMarkNoShow > Core Functionality >
+# should mark multiple attendees as no-show` in
+# `packages/features/handleMarkNoShow.test.ts` failed once in a baseline
+# (replica-acceptance run 48034189153, attempt 1, x86_64: 4,145 passed,
+# 1 failed, `expected false to be true` at test line 408, the second
+# attendee, after lines 406 and 407 passed); attempt 2 and the arm64 leg
+# were green. The cause is derived from the pinned source, not
+# reproduced: `createMockAttendee` sets `id: Date.now() + Math.random()`,
+# which at about 1.8e12 has only 4,097 distinct values per millisecond,
+# and the mocked `updateNoShow` matches the first attendee with that id,
+# so two attendees made in the same millisecond with equal ids make both
+# updates hit the first one. That is at most 1 full unit run in 4,097 on
+# either architecture (no fake timers in the file), not an effect of the
+# runner; the x86_64 leg was chance. The one failure among about 200 to
+# 300 full unit runs (2026-12-04 to 2026-12-10) is unlikely under that
+# rate (5 to 7 %) but not contradictory. Excluding the file would take 15
+# cases out of every baseline for an event of that size, and the failed
+# case is named in the driver's output. Re-open #248 at a second baseline
+# that fails this case: 2 in about 300 runs is far outside 1 in 4,097, so
+# a second cause would be at work, and the file is then excluded on both
+# legs with that evidence.
+#
 # `CI` as Cal.diy's own CI has it (GitHub Actions sets it, on the same
 # 4-CPU ubuntu-latest runner): `googlecalendar/.../CalendarService.test.ts`
 # asserts a wall-clock ratio (native `Date` more than 5 times as fast as
