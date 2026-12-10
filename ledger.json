@@ -232,8 +232,8 @@
    "state": "pr-review",
    "owner": "dcfe580b",
    "pr": 268,
-   "note": "PRs 1-3/7 merged (#263, #264, #267); PR 4 #268 in review",
-   "updated_at": "2026-12-09T19:16:54+00:00",
+   "note": "PRs 1-3/8 merged (#263, #264, #267); PR 4 #268 fix round 2; part 5 inserted (plan change on #14)",
+   "updated_at": "2026-12-10T01:28:16+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2883,14 +2883,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-08T23:28:44+00:00",
-   "issue": 249,
-   "from": "pr-review",
-   "to": "done",
-   "by": "317e893e",
-   "note": null
-  },
-  {
    "at": "2026-12-08T23:28:50+00:00",
    "issue": 257,
    "from": null,
@@ -3281,6 +3273,14 @@
    "to": "pr-review",
    "by": "ce449bf7",
    "note": "STOP 2: 3 QA warnings for the operator"
+  },
+  {
+   "at": "2026-12-10T01:28:16+00:00",
+   "issue": 14,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "dcfe580b",
+   "note": "PRs 1-3/8 merged (#263, #264, #267); PR 4 #268 fix round 2; part 5 inserted (plan change on #14)"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-09T21:42:41+00:00",
+ "updated_at": "2026-12-10T01:28:16+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
