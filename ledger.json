@@ -2764,16 +2764,16 @@
    "title": "boneli-data-postgres: restores_keep_their_output_small lost the last error in the kill case under load",
    "epic": null,
    "order": 108,
-   "state": "stopped",
-   "owner": "5f020ad5",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "NO-GO: issue waits for a recurrence (full output + host load); no change until then",
-   "updated_at": "2026-12-08T16:15:38+00:00",
+   "note": "waits for a recurrence (full output + host load); labelled manual",
+   "updated_at": "2026-12-10T01:28:23+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -2882,14 +2882,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T23:28:50+00:00",
-   "issue": 257,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-08T23:28:58+00:00",
    "issue": 257,
@@ -3281,6 +3273,14 @@
    "to": "pr-review",
    "by": "dcfe580b",
    "note": "PRs 1-3/8 merged (#263, #264, #267); PR 4 #268 fix round 2; part 5 inserted (plan change on #14)"
+  },
+  {
+   "at": "2026-12-10T01:28:23+00:00",
+   "issue": 251,
+   "from": "stopped",
+   "to": "ready",
+   "by": "7e61838b",
+   "note": "waits for a recurrence (full output + host load); labelled manual"
   }
  ],
  "open": [
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T01:28:16+00:00",
+ "updated_at": "2026-12-10T01:28:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
