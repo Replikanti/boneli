@@ -2514,16 +2514,16 @@
    "title": "boneli-acceptance: postgres_data_registered_dump_at_size fails under CPU starvation at its transfer_ms and restore wall_ms bounds",
    "epic": null,
    "order": 98,
-   "state": "pr-review",
-   "owner": "ce449bf7",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 269,
    "note": "STOP 2: 3 QA warnings for the operator",
-   "updated_at": "2026-12-09T21:42:41+00:00",
+   "updated_at": "2026-12-10T01:31:04+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2879,25 +2879,33 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 271,
+   "title": "oci-acceptance: at-size transport headroom against transfer_ms and the witness's CI cost",
+   "epic": null,
+   "order": 113,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-10T01:31:11+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "ci"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-08T23:28:58+00:00",
-   "issue": 257,
-   "from": "ready",
-   "to": "claimed",
-   "by": "27123cff",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-08T23:33:43+00:00",
-   "issue": 257,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "27123cff",
-   "note": null
-  },
   {
    "at": "2026-12-08T23:49:48+00:00",
    "issue": 243,
@@ -3281,6 +3289,22 @@
    "to": "ready",
    "by": "7e61838b",
    "note": "waits for a recurrence (full output + host load); labelled manual"
+  },
+  {
+   "at": "2026-12-10T01:31:04+00:00",
+   "issue": 221,
+   "from": "pr-review",
+   "to": "done",
+   "by": "ce449bf7",
+   "note": null
+  },
+  {
+   "at": "2026-12-10T01:31:11+00:00",
+   "issue": 271,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -3299,14 +3323,14 @@
   33,
   69,
   205,
-  221,
   233,
   248,
   251,
-  266
+  266,
+  271
  ],
  "xopen": [],
- "updated_at": "2026-12-10T01:28:31+00:00",
+ "updated_at": "2026-12-10T01:31:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
