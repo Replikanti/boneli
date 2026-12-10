@@ -1,15 +1,17 @@
-//! The structured output of the jobs that answer with one: triage and root
-//! cause (ADR-053, D1).
+//! The structured output of the jobs that answer with one: triage, root
+//! cause (ADR-053, D1) and the environment job (ADR-072, D11).
 //!
 //! Claude Code validates `structured_output` against the schema passed
 //! with `--json-schema`, but that check runs in the pod, so it is not
-//! trusted: [`triage_verdict`] and [`root_cause`] check every rule again,
-//! and the domain's blank rule on top.
+//! trusted: [`triage_verdict`], [`root_cause`] and
+//! [`environment_proposal`] check every rule again, and the domain's blank
+//! rule on top.
 
 use std::fmt;
 
+use boneli_app::EnvironmentProposal;
 use boneli_domain::values::is_blank;
-use boneli_domain::{Citation, CommitSha, TriageVerdict};
+use boneli_domain::{Citation, CommitSha, SuitePlan, TriageVerdict};
 use boneli_json::{Object, Value};
 
 /// The schema of the triage job's `structured_output`: a verdict, and the
@@ -21,6 +23,51 @@ pub const TRIAGE_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"ty
 /// 1-based line and the quoted text. The commit is the request's base and
 /// is set by the adapter, not by the model.
 pub const ROOT_CAUSE_SCHEMA: &str = r#"{"type":"object","properties":{"analysis":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":4294967295},"quote":{"type":"string","minLength":1}},"required":["path","line","quote"],"additionalProperties":false}}},"required":["analysis","citations"],"additionalProperties":false}"#;
+
+/// The schema of the environment job's `structured_output` (ADR-072,
+/// D11): a proposal, a configuration with one plan per suite, or a
+/// question for the operator. Every member is required, and each kind is
+/// a closed variant through `if`/`then`/`else` on `kind`, not `oneOf`:
+/// the schema becomes the input schema of claude's `StructuredOutput`
+/// tool, and a combinator at its root is a form the Messages API has
+/// refused in tool schemas, which would fail every job (D11). A proposal
+/// has a configuration that is not
+/// blank, at least one plan and an empty question; a question has an
+/// empty configuration, no plans and a text that is not blank. A plan
+/// names a suite of the configuration and one of the runners the request
+/// offers; where the planted files go is the runner's choice (ADR-072,
+/// D13). The bounds are the adapter's, in characters where the schema
+/// counts characters (the question's chosen so that it implies the byte
+/// bound); claude checks an output against the schema in the pod and
+/// hands a mismatch back to the model, and [`environment_proposal`]
+/// checks every rule again, in bytes.
+pub const ENVIRONMENT_SCHEMA: &str = r#"{"type":"object","properties":{"kind":{"type":"string","enum":["proposal","question"]},"config":{"type":"string","maxLength":262144},"suites":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z0-9-]{1,63}$"},"runner":{"type":"string","minLength":1,"maxLength":63}},"required":["name","runner"],"additionalProperties":false}},"question":{"type":"string","maxLength":1024}},"required":["kind","config","suites","question"],"additionalProperties":false,"if":{"properties":{"kind":{"const":"proposal"}}},"then":{"properties":{"config":{"minLength":1,"pattern":"[^\\p{White_Space}\\p{Default_Ignorable_Code_Point}]"},"suites":{"minItems":1},"question":{"maxLength":0}}},"else":{"properties":{"config":{"maxLength":0},"suites":{"maxItems":0},"question":{"minLength":1,"pattern":"[^\\p{White_Space}\\p{Default_Ignorable_Code_Point}]"}}}}"#;
+
+/// The pattern [`ENVIRONMENT_SCHEMA`] gives a text that must not be blank:
+/// one character that is neither `White_Space` nor a
+/// `Default_Ignorable_Code_Point`, the domain's `is_blank` in a regular
+/// expression with the `u` flag, as Ajv 8 in the pinned claude compiles a
+/// `pattern` (review run 2 of PR #275; ADR-072, D11).
+pub const NOT_BLANK_PATTERN: &str = r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]";
+
+/// The longest configuration a proposal may carry, in bytes: the replica
+/// format's whole file (ADR-058, D8), which is also the most `adopt`
+/// writes (`boneli_app::MAX_ADOPTED_CONFIG_BYTES`), so a longer one could
+/// never load.
+pub const MAX_PROPOSAL_CONFIG_BYTES: usize = 262_144;
+
+/// The longest question, in bytes (ADR-072, D11): the cut ADR-058 D9 gives
+/// a command's output in a detail, one screen for the operator who answers
+/// it. The build keeps up to `boneli_app::MAX_DETAIL_BYTES` (1 MiB) of a
+/// question; the adapter is stricter, so a question is read whole, never
+/// cut.
+pub const MAX_QUESTION_BYTES: usize = 4_096;
+
+/// The longest question [`ENVIRONMENT_SCHEMA`] admits, in characters: a
+/// character is at most 4 bytes in UTF-8, so a question within it is
+/// always within [`MAX_QUESTION_BYTES`], and claude's own check in the pod
+/// makes the model shorten a longer one before the job ends (D11).
+pub const MAX_QUESTION_CHARS: usize = MAX_QUESTION_BYTES / 4;
 
 /// Why a structured output was refused. Names the member, never its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +94,23 @@ pub enum OutputProblem {
         /// The member path.
         at: String,
     },
+    /// A `kind` other than `proposal` and `question`.
+    Kind,
+    /// A member the `kind` leaves empty is not: a proposal's question, a
+    /// question's configuration or plans.
+    NotEmpty {
+        /// The member path.
+        at: String,
+    },
+    /// A text over its bound, in bytes.
+    TooLong {
+        /// The member path.
+        at: String,
+        /// Its length in bytes.
+        length: usize,
+        /// The bound.
+        max: usize,
+    },
 }
 
 impl fmt::Display for OutputProblem {
@@ -63,6 +127,17 @@ impl fmt::Display for OutputProblem {
             OutputProblem::Line { at } => {
                 write!(f, "structured_output's {at} is not a line number of 1 to 4294967295")
             }
+            OutputProblem::Kind => {
+                f.write_str("structured_output's kind is neither proposal nor question")
+            }
+            OutputProblem::NotEmpty { at } => write!(
+                f,
+                "structured_output's {at} is not empty, which its kind requires"
+            ),
+            OutputProblem::TooLong { at, length, max } => write!(
+                f,
+                "structured_output's {at} is {length} bytes, over {max}"
+            ),
         }
     }
 }
@@ -150,6 +225,80 @@ pub fn root_cause(
     Ok((analysis.as_bytes().to_vec(), citations))
 }
 
+/// The environment job's proposal in `output` (ADR-072, D11): exactly the
+/// four members; `kind` `proposal` or `question`; a proposal's
+/// configuration not blank and at most [`MAX_PROPOSAL_CONFIG_BYTES`], its
+/// plans each an object of exactly `name` and `runner`, and its question
+/// empty; a question not blank and at most [`MAX_QUESTION_BYTES`], with an
+/// empty configuration and no plans. The plans' count, names and runners
+/// are the build's to judge: its `Check` refuses a plan it cannot plant
+/// and the agent gets another attempt, where a refusal here would end the
+/// build (D9). [`ENVIRONMENT_SCHEMA`] asks for them all the same, so
+/// claude's own check corrects the model first.
+pub fn environment_proposal(output: Option<&Value>) -> Result<EnvironmentProposal, OutputProblem> {
+    let object = exact_object(
+        output.ok_or(OutputProblem::Missing)?,
+        "structured_output",
+        &["kind", "config", "suites", "question"],
+    )?;
+    let kind = string(object, "kind", "kind")?;
+    let config = string(object, "config", "config")?;
+    let items = array(object, "suites", "suites")?;
+    let question = string(object, "question", "question")?;
+    let bounded = |at: &str, text: &str, max: usize| {
+        if text.len() > max {
+            return Err(OutputProblem::TooLong {
+                at: at.to_owned(),
+                length: text.len(),
+                max,
+            });
+        }
+        if is_blank(text) {
+            return Err(OutputProblem::Blank { at: at.to_owned() });
+        }
+        Ok(())
+    };
+    let not_empty = |at: &str| OutputProblem::NotEmpty { at: at.to_owned() };
+    match kind {
+        "proposal" => {
+            if !question.is_empty() {
+                return Err(not_empty("question"));
+            }
+            bounded("config", config, MAX_PROPOSAL_CONFIG_BYTES)?;
+            // The plans as written: the build's `Check` refuses one it
+            // cannot plant with feedback for another attempt (D11).
+            let mut suites = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let at = format!("suites[{i}]");
+                let plan = exact_object(item, &at, &["name", "runner"])?;
+                let name = string(plan, "name", &format!("{at}.name"))?;
+                let runner = string(plan, "runner", &format!("{at}.runner"))?;
+                suites.push(SuitePlan {
+                    suite: name.to_owned(),
+                    runner: runner.to_owned(),
+                });
+            }
+            Ok(EnvironmentProposal::Config {
+                bytes: config.as_bytes().to_vec(),
+                suites,
+            })
+        }
+        "question" => {
+            if !config.is_empty() {
+                return Err(not_empty("config"));
+            }
+            if !items.is_empty() {
+                return Err(not_empty("suites"));
+            }
+            bounded("question", question, MAX_QUESTION_BYTES)?;
+            Ok(EnvironmentProposal::Question {
+                text: question.to_owned(),
+            })
+        }
+        _ => Err(OutputProblem::Kind),
+    }
+}
+
 fn shape(at: &str) -> OutputProblem {
     OutputProblem::Shape { at: at.to_owned() }
 }
@@ -191,6 +340,7 @@ fn array<'v>(object: &'v Object, key: &str, at: &str) -> Result<&'v [Value], Out
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boneli_app::{MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES};
 
     fn json(text: &str) -> Value {
         boneli_json::parse(
@@ -350,5 +500,431 @@ mod tests {
         let (_, none) = root_cause(Some(&json(r#"{"analysis":"a","citations":[]}"#)), &base())
             .expect("no citations");
         assert!(none.is_empty());
+    }
+
+    /// The structured output of `kind` with the members given as JSON.
+    fn env(kind: &str, config: &str, suites: &str, question: &str) -> Value {
+        let mut object = Object::new();
+        object.insert("kind", kind);
+        object.insert("config", config);
+        object.insert("suites", json(suites));
+        object.insert("question", question);
+        Value::Object(object)
+    }
+
+    fn plans(n: usize) -> String {
+        let items: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"name":"s{i}","runner":"vitest"}}"#))
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn proposal(config: &str, suites: &str) -> Result<EnvironmentProposal, OutputProblem> {
+        environment_proposal(Some(&env("proposal", config, suites, "")))
+    }
+
+    fn question(text: &str) -> Result<EnvironmentProposal, OutputProblem> {
+        environment_proposal(Some(&env("question", "", "[]", text)))
+    }
+
+    const UNIT: &str = r#"[{"name":"unit","runner":"node:test"}]"#;
+
+    /// One plan as JSON text, whatever its strings hold.
+    fn one_plan(name: &str, runner: &str) -> String {
+        let mut plan = Object::new();
+        plan.insert("name", name);
+        plan.insert("runner", runner);
+        boneli_json::to_string(&Value::Array(vec![Value::Object(plan)])).expect("serialize")
+    }
+
+    #[test]
+    fn environment_schema_is_json_with_the_adapter_bounds() {
+        let value = json(ENVIRONMENT_SCHEMA);
+        assert_eq!(
+            boneli_json::to_string(&value).expect("serialize"),
+            ENVIRONMENT_SCHEMA
+        );
+        let properties = value.get("properties").expect("properties");
+        let number = |v: Option<&Value>| {
+            v.and_then(Value::as_number)
+                .and_then(boneli_json::Number::as_u64)
+                .expect("a bound")
+        };
+        let config = properties.get("config");
+        assert_eq!(
+            number(config.and_then(|c| c.get("maxLength"))),
+            MAX_PROPOSAL_CONFIG_BYTES as u64
+        );
+        // The question's bound in characters, 4 bytes each at most in
+        // UTF-8: the schema never admits a question over the byte bound.
+        let question = properties.get("question");
+        assert_eq!(
+            number(question.and_then(|q| q.get("maxLength"))),
+            MAX_QUESTION_CHARS as u64
+        );
+        const { assert!(MAX_QUESTION_CHARS * 4 == MAX_QUESTION_BYTES) };
+        // One closed variant per kind, with no combinator at the root
+        // (D11): `if` the kind is `proposal`, `then` a configuration that
+        // is not blank, 1 or more plans and an empty question, `else` an
+        // empty configuration, no plans and a question that is not blank.
+        let kind = value
+            .get("if")
+            .and_then(|i| i.get("properties"))
+            .and_then(|p| p.get("kind"))
+            .and_then(|k| k.get("const"))
+            .and_then(Value::as_str);
+        assert_eq!(kind, Some("proposal"));
+        let branch = |name: &str, member: &str, keyword: &str| {
+            value
+                .get(name)
+                .and_then(|b| b.get("properties"))
+                .and_then(|p| p.get(member))
+                .and_then(|m| m.get(keyword))
+                .cloned()
+        };
+        let one = Some(Value::from(1u64));
+        let zero = Some(Value::from(0u64));
+        let not_blank = Some(Value::from(NOT_BLANK_PATTERN));
+        assert_eq!(branch("then", "config", "minLength"), one);
+        assert_eq!(branch("then", "config", "pattern"), not_blank);
+        assert_eq!(branch("then", "suites", "minItems"), one);
+        assert_eq!(branch("then", "question", "maxLength"), zero);
+        assert_eq!(branch("else", "config", "maxLength"), zero);
+        assert_eq!(branch("else", "suites", "maxItems"), zero);
+        assert_eq!(branch("else", "question", "minLength"), one);
+        assert_eq!(branch("else", "question", "pattern"), not_blank);
+        for combinator in ["oneOf", "anyOf", "allOf"] {
+            assert!(value.get(combinator).is_none(), "{combinator}");
+        }
+        let suites = properties.get("suites").expect("suites");
+        assert_eq!(number(suites.get("maxItems")), MAX_BUILD_SUITES as u64);
+        let item = suites.get("items").expect("items");
+        assert_eq!(
+            item.get("additionalProperties").and_then(Value::as_bool),
+            Some(false)
+        );
+        let item_props = item.get("properties").expect("item properties");
+        assert_eq!(
+            item_props
+                .get("name")
+                .and_then(|n| n.get("pattern"))
+                .and_then(Value::as_str),
+            Some("^[a-z0-9-]{1,63}$")
+        );
+        assert_eq!(
+            number(item_props.get("runner").and_then(|r| r.get("maxLength"))),
+            MAX_BUILD_NAME_BYTES as u64
+        );
+        assert_eq!(
+            value.get("additionalProperties").and_then(Value::as_bool),
+            Some(false)
+        );
+        // The schema's own name for the plan member, never `plant_dir`:
+        // the runner places the planted files (ADR-072, D13).
+        assert!(!ENVIRONMENT_SCHEMA.contains("plant_dir"));
+    }
+
+    /// The code points JavaScript's `\p{White_Space}` and
+    /// `\p{Default_Ignorable_Code_Point}` hold, as ranges, measured with
+    /// Node 22.22.2 (Unicode 17.0) for review run 2 of PR #275: every code
+    /// point outside the surrogates tested against
+    /// [`NOT_BLANK_PATTERN`] compiled with the `u` flag, as Ajv 8 compiles
+    /// a `pattern`. T13 checks the pinned claude's engine on the cases of
+    /// the review.
+    const JS_BLANK: [(u32, u32); 23] = [
+        (0x9, 0xD),
+        (0x20, 0x20),
+        (0x85, 0x85),
+        (0xA0, 0xA0),
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x61C, 0x61C),
+        (0x115F, 0x1160),
+        (0x1680, 0x1680),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x2000, 0x200F),
+        (0x2028, 0x202F),
+        (0x205F, 0x206F),
+        (0x3000, 0x3000),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    ];
+
+    /// What [`NOT_BLANK_PATTERN`] says of `text` in JavaScript: it matches
+    /// when one character is outside both properties.
+    fn js_not_blank(text: &str) -> bool {
+        text.chars().any(|c| {
+            let code = u32::from(c);
+            !JS_BLANK.iter().any(|&(a, b)| a <= code && code <= b)
+        })
+    }
+
+    /// Review run 2 of PR #275: the schema's rule for a text that is not
+    /// blank is the domain's `is_blank`, for every code point and on a
+    /// table of strings, so claude's own check refuses every text the
+    /// adapter would.
+    #[test]
+    fn environment_schema_blank_rule_is_is_blank() {
+        assert_eq!(
+            NOT_BLANK_PATTERN,
+            r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]"
+        );
+        // The code points the two tell apart: none.
+        let disagreeing: Vec<u32> = (0..=0x10_FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                let text = c.to_string();
+                js_not_blank(&text) != !is_blank(&text)
+            })
+            .map(u32::from)
+            .collect();
+        assert_eq!(disagreeing, Vec::<u32>::new());
+        for (text, blank) in [
+            ("", true),
+            (" \t\n", true),
+            ("\u{85}", true),
+            ("\u{200B}", true),
+            ("\u{AD}", true),
+            ("\u{3164}", true),
+            ("\u{E0041}", true),
+            ("\u{FEFF}\u{2060}\u{180E}", true),
+            ("a", false),
+            ("é", false),
+            ("\u{200B}x", false),
+            (" ?", false),
+            ("\u{1}", false),
+        ] {
+            assert_eq!(is_blank(text), blank, "{text:?}");
+            assert_eq!(js_not_blank(text), !blank, "{text:?}");
+        }
+    }
+
+    /// The adapter's bounds are the build's, or stricter where the build
+    /// keeps more than the adapter reads (the question).
+    #[test]
+    fn environment_bounds_match_the_build() {
+        assert_eq!(
+            MAX_PROPOSAL_CONFIG_BYTES,
+            boneli_app::MAX_ADOPTED_CONFIG_BYTES
+        );
+        assert_eq!(MAX_BUILD_SUITES, 16);
+        assert_eq!(MAX_BUILD_NAME_BYTES, 63);
+        const { assert!(MAX_QUESTION_BYTES < boneli_app::MAX_DETAIL_BYTES) };
+    }
+
+    #[test]
+    fn environment_output_reads_a_proposal_and_a_question() {
+        assert_eq!(
+            proposal("name = \"app\"\n", UNIT),
+            Ok(EnvironmentProposal::Config {
+                bytes: b"name = \"app\"\n".to_vec(),
+                suites: vec![SuitePlan {
+                    suite: "unit".to_owned(),
+                    runner: "node:test".to_owned(),
+                }],
+            })
+        );
+        assert_eq!(
+            question("Which image runs Node 20?"),
+            Ok(EnvironmentProposal::Question {
+                text: "Which image runs Node 20?".to_owned()
+            })
+        );
+        assert_eq!(environment_proposal(None), Err(OutputProblem::Missing));
+        assert!(environment_proposal(Some(&json("[]"))).is_err());
+    }
+
+    /// Edge case: `config` of 262,144 bytes accepted, 262,145 refused;
+    /// `question` of 4,096 bytes accepted, 4,097 refused. Bytes, not
+    /// characters: a configuration of two-byte characters is held to the
+    /// same byte count.
+    #[test]
+    fn environment_output_bounds() {
+        let at = "a".repeat(MAX_PROPOSAL_CONFIG_BYTES);
+        assert!(proposal(&at, UNIT).is_ok());
+        assert_eq!(
+            proposal(&format!("{at}a"), UNIT),
+            Err(OutputProblem::TooLong {
+                at: "config".to_owned(),
+                length: MAX_PROPOSAL_CONFIG_BYTES + 1,
+                max: MAX_PROPOSAL_CONFIG_BYTES,
+            })
+        );
+        let wide = "é".repeat(MAX_PROPOSAL_CONFIG_BYTES / 2);
+        assert!(proposal(&wide, UNIT).is_ok());
+        assert!(proposal(&format!("{wide}a"), UNIT).is_err());
+        let q = "q".repeat(MAX_QUESTION_BYTES);
+        assert!(question(&q).is_ok());
+        assert_eq!(
+            question(&format!("{q}?")),
+            Err(OutputProblem::TooLong {
+                at: "question".to_owned(),
+                length: MAX_QUESTION_BYTES + 1,
+                max: MAX_QUESTION_BYTES,
+            })
+        );
+        let wide = "€".repeat(MAX_QUESTION_BYTES / 3);
+        assert!(question(&format!("{wide}a")).is_ok());
+        assert!(question(&format!("{wide}ab")).is_err());
+    }
+
+    /// Edge case: a proposal with a question, a question with a
+    /// configuration or plans, and an unknown kind are refused.
+    #[test]
+    fn environment_output_exclusive() {
+        assert_eq!(
+            environment_proposal(Some(&env("proposal", "x = 1\n", UNIT, "Why?"))),
+            Err(OutputProblem::NotEmpty {
+                at: "question".to_owned()
+            })
+        );
+        assert_eq!(
+            environment_proposal(Some(&env("question", "x = 1\n", "[]", "Why?"))),
+            Err(OutputProblem::NotEmpty {
+                at: "config".to_owned()
+            })
+        );
+        assert_eq!(
+            environment_proposal(Some(&env("question", "", UNIT, "Why?"))),
+            Err(OutputProblem::NotEmpty {
+                at: "suites".to_owned()
+            })
+        );
+        for kind in ["Proposal", "both", ""] {
+            assert_eq!(
+                environment_proposal(Some(&env(kind, "", "[]", "Why?"))),
+                Err(OutputProblem::Kind),
+                "{kind:?}"
+            );
+        }
+        let mut extra = env("question", "", "[]", "Why?");
+        if let Value::Object(o) = &mut extra {
+            o.insert("egress", "registry.npmjs.org:443");
+        }
+        assert_eq!(
+            environment_proposal(Some(&extra)),
+            Err(OutputProblem::Shape {
+                at: "structured_output.egress".to_owned()
+            })
+        );
+    }
+
+    /// Review run 1 of PR #275, finding 2: the plans go to the build as
+    /// the model wrote them, whatever their count, names and runners. The
+    /// build's `Check` refuses a plan it cannot plant (more than 16, a
+    /// name over 63 bytes, a suite without a plan or with two, a suite the
+    /// configuration lacks, a runner it has no templates for) and hands
+    /// the refusal back to the agent for another attempt (ADR-072, D9 and
+    /// D13); refusing it here would end the build. Each plan must still be
+    /// an object of exactly `name` and `runner`, both strings.
+    #[test]
+    fn environment_output_suites() {
+        let given = |suites: &str| -> Vec<(String, String)> {
+            match proposal("x = 1\n", suites) {
+                Ok(EnvironmentProposal::Config { suites, .. }) => {
+                    suites.into_iter().map(|p| (p.suite, p.runner)).collect()
+                }
+                other => panic!("{suites}: {other:?}"),
+            }
+        };
+        assert_eq!(given("[]"), Vec::new());
+        assert_eq!(given(&plans(MAX_BUILD_SUITES + 1)).len(), 17);
+        assert_eq!(given(&plans(MAX_BUILD_SUITES)).len(), 16);
+        assert_eq!(
+            given(r#"[{"name":"unit","runner":"vitest"},{"name":"unit","runner":"node:test"}]"#),
+            vec![
+                ("unit".to_owned(), "vitest".to_owned()),
+                ("unit".to_owned(), "node:test".to_owned())
+            ]
+        );
+        let long = "a".repeat(MAX_BUILD_NAME_BYTES);
+        for (name, runner) in [
+            ("unit".to_owned(), "jest".to_owned()),
+            ("unit".to_owned(), "vitest\u{200B}".to_owned()),
+            ("unit".to_owned(), String::new()),
+            ("my-suite".to_owned(), "vitest".to_owned()),
+            (long.clone(), "vitest".to_owned()),
+            (format!("{long}a"), "vitest".to_owned()),
+            (String::new(), "vitest".to_owned()),
+            ("Unit".to_owned(), "vitest".to_owned()),
+            ("unité".to_owned(), "x".repeat(64)),
+        ] {
+            assert_eq!(
+                given(&one_plan(&name, &runner)),
+                vec![(name.clone(), runner.clone())],
+                "{name:?} {runner:?}"
+            );
+        }
+        assert_eq!(
+            proposal(
+                "x = 1\n",
+                r#"[{"name":"unit","runner":"vitest","weight":1}]"#
+            ),
+            Err(OutputProblem::Shape {
+                at: "suites[0].weight".to_owned()
+            })
+        );
+        assert_eq!(
+            proposal("x = 1\n", r#"[{"name":"unit"}]"#),
+            Err(OutputProblem::Shape {
+                at: "suites[0].runner".to_owned()
+            })
+        );
+        assert_eq!(
+            proposal("x = 1\n", r#"[{"name":7,"runner":"vitest"}]"#),
+            Err(OutputProblem::Shape {
+                at: "suites[0].name".to_owned()
+            })
+        );
+        assert_eq!(
+            proposal("x = 1\n", r#"["unit"]"#),
+            Err(OutputProblem::Shape {
+                at: "suites[0]".to_owned()
+            })
+        );
+    }
+
+    /// Part 5 removed `plant_dir` (ADR-072, D13): a plan that still names
+    /// one is a member the schema lacks.
+    #[test]
+    fn environment_output_has_no_plant_dir() {
+        assert_eq!(
+            proposal(
+                "x = 1\n",
+                r#"[{"name":"unit","runner":"vitest","plant_dir":"src"}]"#
+            ),
+            Err(OutputProblem::Shape {
+                at: "suites[0].plant_dir".to_owned()
+            })
+        );
+    }
+
+    /// Edge case: a blank or zero-width-only configuration or question is
+    /// refused.
+    #[test]
+    fn environment_output_blank() {
+        for blank in ["", " \n", "\u{200B}", "\u{3164}"] {
+            assert_eq!(
+                proposal(blank, UNIT),
+                Err(OutputProblem::Blank {
+                    at: "config".to_owned()
+                }),
+                "{blank:?}"
+            );
+            assert_eq!(
+                question(blank),
+                Err(OutputProblem::Blank {
+                    at: "question".to_owned()
+                }),
+                "{blank:?}"
+            );
+        }
     }
 }

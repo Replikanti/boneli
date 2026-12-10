@@ -281,6 +281,7 @@ impl BuildStore for BuildStoreMutant {
             StoreBug::StripsNul => match event {
                 BuildEvent::ProposalWritten {
                     proposal: Proposal::Question { text },
+                    transcript,
                     usage,
                 } => self.inner.append(
                     &key,
@@ -288,6 +289,7 @@ impl BuildStore for BuildStoreMutant {
                         proposal: Proposal::Question {
                             text: text.replace('\0', ""),
                         },
+                        transcript: transcript.clone(),
                         usage: *usage,
                     },
                 ),

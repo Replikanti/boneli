@@ -14,7 +14,7 @@ use crate::build::{
     AttemptFeedback, BuildSource, EgressSummary, ExemptionRecord, SuitePlan, TrialResult,
 };
 use crate::build_judge::PlantObservation;
-use crate::values::{CommitSha, EvidenceRef};
+use crate::values::{CommitSha, EvidenceRef, Transcript};
 
 /// What the environment agent answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +51,9 @@ pub enum BuildEvent {
     ProposalWritten {
         /// Its answer.
         proposal: Proposal,
+        /// The job's transcript in `Evidence`, or why there is none
+        /// (ADR-069; ADR-072, D11).
+        transcript: Transcript,
         /// What the job consumed.
         usage: Usage,
     },

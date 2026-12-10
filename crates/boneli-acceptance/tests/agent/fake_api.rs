@@ -49,6 +49,12 @@ pub enum Turn {
     /// reaches it (no assistant turn follows, so a retry reaches it
     /// again): what claude's own retries add to a job's requests (T11).
     Overloaded,
+    /// The API's refusal of a request it cannot take: `400`
+    /// `invalid_request_error` naming the tool's input schema, at every
+    /// main-loop request that reaches it. The message is a placeholder of
+    /// the form, not one the API was seen to send; the live test's report
+    /// must name such a refusal (`environment.api_refused_schema`).
+    Invalid,
 }
 
 /// A request the fake answered.
@@ -496,6 +502,16 @@ fn answer(
                     false,
                 );
             }
+            Turn::Invalid => {
+                return (
+                    400,
+                    "application/json",
+                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.custom.input_schema: placeholder refusal of a test"}}"#
+                        .to_vec(),
+                    Some(assistants),
+                    false,
+                );
+            }
             Turn::Overloaded => {
                 return (
                     529,
@@ -557,7 +573,7 @@ fn usage(output: u64) -> Value {
 fn stop_reason(turn: &Turn) -> &'static str {
     match turn {
         Turn::Tool(..) => "tool_use",
-        Turn::Text(_) | Turn::TooLong | Turn::Overloaded => "end_turn",
+        Turn::Text(_) | Turn::TooLong | Turn::Overloaded | Turn::Invalid => "end_turn",
     }
 }
 
@@ -574,7 +590,7 @@ fn block(id: &str, turn: &Turn) -> Value {
             ("type", "text".into()),
             ("text", text.as_str().into()),
         ]),
-        Turn::TooLong | Turn::Overloaded => unreachable!("a refusal has no block"),
+        Turn::TooLong | Turn::Overloaded | Turn::Invalid => unreachable!("a refusal has no block"),
     }
 }
 
@@ -639,7 +655,7 @@ fn events(id: &str, model: &str, turn: &Turn) -> Vec<u8> {
                 ("text", text.as_str().into()),
             ]),
         ),
-        Turn::TooLong | Turn::Overloaded => unreachable!("a refusal has no events"),
+        Turn::TooLong | Turn::Overloaded | Turn::Invalid => unreachable!("a refusal has no events"),
     };
     event(
         "content_block_start",

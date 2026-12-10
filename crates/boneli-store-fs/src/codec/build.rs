@@ -34,7 +34,7 @@ use boneli_json::{Object, Value};
 use super::{
     Decoded, Malformed, UNKNOWN_KIND, Unwritable, checked_line, commit_sha, evidence_ref, kind_of,
     member, named, named_value, number, number_u32, object, read_line, string, string_list,
-    strings, usage, usage_value,
+    strings, transcript, transcript_value, usage, usage_value,
 };
 
 /// The `format` of the header: not the run log's, so a run log never
@@ -301,8 +301,13 @@ pub(crate) fn encode_event(event: &BuildEvent) -> Value {
             o.insert("commit", commit.as_str());
             o.insert("source", source_value(source));
         }
-        BuildEvent::ProposalWritten { proposal, usage } => {
+        BuildEvent::ProposalWritten {
+            proposal,
+            transcript,
+            usage,
+        } => {
             o.insert("proposal", proposal_value(proposal));
+            o.insert("transcript", transcript_value(transcript));
             o.insert("usage", usage_value(usage));
         }
         BuildEvent::TrialFinished {
@@ -581,9 +586,14 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<BuildEvent> {
             }
         }
         BuildEventKind::ProposalWritten => {
-            let o = object(value, "event", &["event", "proposal", "usage"])?;
+            let o = object(
+                value,
+                "event",
+                &["event", "proposal", "transcript", "usage"],
+            )?;
             BuildEvent::ProposalWritten {
                 proposal: proposal(member(o, "proposal")?)?,
+                transcript: transcript(o)?,
                 usage: usage(o)?,
             }
         }
@@ -661,7 +671,7 @@ mod tests {
     use super::*;
     use crate::codec::{MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
     use boneli_domain::build_judge::PLANT_RUNS;
-    use boneli_domain::{CommitSha, EvidenceRef, Usage};
+    use boneli_domain::{CommitSha, EvidenceRef, Transcript, Usage};
     use boneli_json::Limits;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -873,6 +883,7 @@ mod tests {
                     config: reference("sha256:cfg"),
                     suites: plans(0),
                 },
+                transcript: Transcript::NotProduced,
                 usage: zero,
             },
             BuildEvent::ProposalWritten {
@@ -880,12 +891,14 @@ mod tests {
                     config: reference("sha256:cfg"),
                     suites: plans(t.len()),
                 },
+                transcript: Transcript::Stored(reference("sha256:t\u{0}\"")),
                 usage: max,
             },
         ];
         for text in &t {
             events.push(BuildEvent::ProposalWritten {
                 proposal: Proposal::Question { text: text.clone() },
+                transcript: Transcript::NotStored,
                 usage: small,
             });
             events.push(BuildEvent::JobFailed {
@@ -1079,6 +1092,30 @@ mod tests {
                 ),
             );
         }
+        // The transcript's kinds (ADR-069's names, ADR-072 D11).
+        let transcripts = [
+            (
+                Transcript::Stored(EvidenceRef::parse("sha256:t").expect("ref")),
+                r#"{"kind":"Stored","reference":"sha256:t"}"#,
+            ),
+            (Transcript::NotProduced, r#"{"kind":"NotProduced"}"#),
+            (Transcript::NotRun, r#"{"kind":"NotRun"}"#),
+            (Transcript::NotStored, r#"{"kind":"NotStored"}"#),
+        ];
+        for (transcript, said) in transcripts {
+            pinned(
+                BuildEvent::ProposalWritten {
+                    proposal: Proposal::Question {
+                        text: String::from("q"),
+                    },
+                    transcript,
+                    usage: Usage::default(),
+                },
+                format!(
+                    r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question","text":"q"}},"transcript":{said},{usage}}}"#
+                ),
+            );
+        }
         let observed = |pod, selection, run| BuildEvent::PlantsFinished {
             observations: vec![PlantObservation {
                 suite: String::from("s"),
@@ -1143,7 +1180,7 @@ mod tests {
             "\n",
             r#"{"event":"Requested","commit":"0123456789abcdef0123456789abcdef01234567","source":{"kind":"Agent"}}"#,
             "\n",
-            r#"{"event":"ProposalWritten","proposal":{"kind":"Config","config":"sha256:c1","suites":[{"suite":"unit","runner":"vitest"}]},"usage":{"cost_micro_usd":10,"duration_ms":20}}"#,
+            r#"{"event":"ProposalWritten","proposal":{"kind":"Config","config":"sha256:c1","suites":[{"suite":"unit","runner":"vitest"}]},"transcript":{"kind":"Stored","reference":"sha256:t1"},"usage":{"cost_micro_usd":10,"duration_ms":20}}"#,
             "\n",
             r#"{"event":"TrialFinished","exemptions":[{"container":"app","image":"library/node","digest":"sha256:d","registry":"docker.io","scope":"library/"}],"egress":{"log":"sha256:e","connections":[{"host":"registry.npmjs.org","connections":3}],"refused":["evil.example"],"refused_left_out":2},"result":{"kind":"Refused","step":"Planted","detail":"the counted cases did not run once"},"usage":{"cost_micro_usd":0,"duration_ms":30}}"#,
             "\n",
@@ -1155,7 +1192,7 @@ mod tests {
             "\n",
             r#"{"event":"Adopted","config":"sha256:a1","usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
             "\n",
-            r#"{"event":"ProposalWritten","proposal":{"kind":"Question","text":"which image?"},"usage":{"cost_micro_usd":1,"duration_ms":2}}"#,
+            r#"{"event":"ProposalWritten","proposal":{"kind":"Question","text":"which image?"},"transcript":{"kind":"NotStored"},"usage":{"cost_micro_usd":1,"duration_ms":2}}"#,
             "\n",
             r#"{"event":"JobFailed","detail":"the agent's job failed","usage":{"cost_micro_usd":18446744073709551615,"duration_ms":0}}"#,
             "\n",
@@ -1177,6 +1214,7 @@ mod tests {
                         runner: String::from("vitest"),
                     }],
                 },
+                transcript: Transcript::Stored(reference("sha256:t1")),
                 usage: usage(10, 20),
             },
             BuildEvent::TrialFinished {
@@ -1251,6 +1289,7 @@ mod tests {
                 proposal: Proposal::Question {
                     text: String::from("which image?"),
                 },
+                transcript: Transcript::NotStored,
                 usage: usage(1, 2),
             },
             BuildEvent::JobFailed {
@@ -1323,6 +1362,18 @@ mod tests {
             ),
             format!(r#"{{"event":"Requested","commit":"{SHA}","source":{{"kind":"Operator"}}}}"#),
             format!(r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question"}},{u}}}"#),
+            format!(
+                r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question","text":"q"}},{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question","text":"q"}},"transcript":{{"kind":"Lost"}},{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question","text":"q"}},"transcript":{{"kind":"Stored","reference":""}},{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"ProposalWritten","proposal":{{"kind":"Question","text":"q"}},"transcript":{{"kind":"NotRun","reference":"sha256:t"}},{u}}}"#
+            ),
             format!(
                 r#"{{"event":"ProposalWritten","proposal":{{"kind":"Config","config":"c","suites":[{{"suite":"s"}}]}},{u}}}"#
             ),

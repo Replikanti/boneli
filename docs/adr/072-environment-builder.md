@@ -599,7 +599,7 @@ file is pinned by the same four tests.
   the attempt, the `AgentPolicy` (D3), the runners the runner holds
   templates for, every earlier attempt's feedback and the last
   configuration's bytes; the report a configuration with its suite plans
-  or a question, and the job's cost. A port of its own rather than a
+  or a question, the job's cost and its transcript (added in D11). A port of its own rather than a
   fifth `Agent` method, so the debugging agent's port and ADR-053 D1 stay
   as they are, and a root can give the builder another model or budget.
   Its suite has one clause, `silent-failure-detail`, as every job port's
@@ -956,6 +956,214 @@ log from disk. The `BuildStore` contract round trip now carries every
 trial step as a refusal: `Planted` (D13) was missing from it, and
 `round_trip_covers_every_trial_step` keeps the next one from being
 missed.
+
+### D11. `EnvironmentAgent` on Claude Code (part 7)
+
+**The adapter.** `boneli_agent_claude_code::ClaudeCodeBuilder`
+implements `EnvironmentAgent` from a `BuilderConfig`: the fields of
+`ClaudeCodeConfig` with one playbook (checked by `check_playbook`) and one
+set of `Limits` instead of the debugging agent's four. The job is
+`JobKind::Environment` (`propose_environment` in the request, tools
+`Bash,Read`, `--json-schema` the environment schema below). It runs as
+ADR-053's jobs do, through one private module both adapters share
+(`pod_job`): the commit's tree from the `Git` port as the workspace of a
+fresh `Agent` pod, the writers of `request.json` and `workload.env`
+before any service, the claude exec under the shim with
+`--relay-output`, `destroy` always, the token and playbook-text scans,
+the transcript into `Evidence`, and the charge. ADR-053 D2 to D5, D9 and
+D10 apply unchanged: the credential only in the claude exec's
+environment and redacted from everything it returns, egress through the
+proxy to `api.anthropic.com:443` only, every instruction source off, the
+stream-json reader under its bound, and a playbook text in what the job
+returns fails it. The job reads and answers; nothing it writes in the
+pod is exported. `Playbooks::get` and `JobLimits::get` now return
+`None` for `Environment`, and the redaction rule takes any list of
+playbooks, so the debugging agent's port, its four playbooks and its
+tests stay as they were.
+
+`EnvironmentAgent`'s report carries the proposal, the cost and the
+job's `Transcript` (review run 1 of PR #275), as `Agent`'s reports do
+(ADR-069): `BuildEnvironment` logs it in `ProposalWritten`, so every
+attempt's proposal names the model session that wrote it in the build
+log, which survives the runner; before, only the in-memory `records()`
+held it. A stored reference over `MAX_EVIDENCE_REF_BYTES` fails the job
+(D10), as every other reference does. The build log keeps version 1:
+no release has written one (the event gains a member, and the golden
+log, the table of leaf names, the round trip of the `BuildStore`
+contract and `largest_bounded_events_fit` carry it; the longest event
+stays 8,033,886 bytes). A failed job's transcript stays in its detail's
+text, as before.
+
+**The request** (`environment_request_json`, format
+`boneli-environment-request 1`, at `/tmp/boneli/request.json`): `job`,
+`repository`, `commit`, `attempt`, `policy` (the `AgentPolicy` of D3:
+platform, egress entries, catalogue images, `max_pod`, `max_command`),
+`runners`, `previous` and `last_config` (the previous proposal's text,
+`null` on attempt 1; a configuration that is not UTF-8 fails the job
+before the pod). Each `previous` entry is `attempt`, `step` or `rule`
+(the trial step that refused it, or the judge's rule J1 to J7 with
+`suite`), `detail` cut in the middle to 8,192 bytes, `passed` per suite,
+`refused_hosts` and `refused_hosts_left_out` (D10). The entries carry
+only what `BuildEnvironment` hands over: J7's details are already one
+sentence without the counted cases' files, names, tokens, marks or the
+tally socket (D13, pinned by `the_agent_never_sees_the_counted_details`),
+and the adapter adds nothing to them; the attempt's evidence reference
+is left out, since `last_config` carries the text the agent needs.
+`environment_request_carries_the_handed_feedback_only` pins the exact
+member list of the request and of every entry.
+
+- **8,192 bytes per detail, cut in the middle.** A step's detail holds
+  the last 4,096 bytes of a command's output (ADR-058 D9) through
+  `escape_ascii`, so up to 4 × 4,096 bytes plus the step's words and the
+  refused calls: a failing prepare whose output is a progress bar of `█`
+  and then the error is 13,065 bytes. What the agent needs is at both
+  ends, the step and how it ended at the head, the error line and the
+  refused calls at the end, so a longer detail is cut by
+  `build_bounds::cap_middle`, the build's own cut for planted runs, which
+  keeps about 4 KiB of each (review run 1 of PR #275 found the head-only
+  cut dropping both; `environment_request_keeps_both_ends_of_a_step_detail`
+  pins that detail). Keeping every detail whole would take 16,512 bytes
+  and about double the largest request below. 32 attempts at most (D6)
+  keep the details of one request at 31 × 8,192 = 253,952 bytes, under
+  one configuration's 262,144.
+- **The largest request is 6,405,387 bytes**
+  (`environment_request_at_the_bounds`): 31 entries at every bound of
+  D10 (16 suites, 64 refused hosts of 259 bytes, the cut detail) and a
+  configuration of 262,144 bytes, every text a control character that
+  JSON writes as 6 bytes. It is written in chunks of 131,069 bytes, 49
+  writer execs, so an environment pod's `/tmp` needs room for it besides
+  claude's own files; the test pins the number, so a bound that grows
+  changes it there first.
+
+**The output.** `ENVIRONMENT_SCHEMA` is `{"kind": "proposal" |
+"question", "config", "suites": [{"name", "runner"}], "question"}`, every
+member required, no other member at either level, and one closed
+variant per kind through `if`/`then`/`else` on `kind`: a proposal has a
+configuration that is not blank, 1 to 16 plans and an empty question; a
+question has an empty configuration, no plans and a text that is not
+blank, of at most 1,024 characters. The question's bound is in
+characters, 4 bytes each at most, so the schema never admits a question
+over the adapter's 4,096 bytes. Not blank is the domain's `is_blank`
+(whitespace and `Default_Ignorable_Code_Point` only): `minLength` 1 and
+the `pattern` `[^\p{White_Space}\p{Default_Ignorable_Code_Point}]`, one
+character outside both properties, which Ajv 8 compiles with the `u`
+flag as the pinned build does. `\S`, the first version's pattern,
+matched 4,174 code points `is_blank` calls blank (measured with Node)
+(U+0085 and U+3164 among them, which are not zero-width), so such a
+text passed claude's check and failed the job in the adapter.
+`environment_schema_blank_rule_is_is_blank` holds the two equal for
+every code point, against the properties as Node 22.22.2 (Unicode 17.0)
+reads them; the pinned build's engine is checked by T13 on five of them.
+
+claude checks every `StructuredOutput` call against the schema in the
+pod: the pinned build compiles it with Ajv (draft-07, every error),
+answers a mismatch with the tool error `Output does not match required
+schema: ...` and lets the model call again, and sends the schema
+unchanged as the tool's input schema (its strict form, which allows no
+`pattern` or bounds, falls back to this one). T13 shows it on the fake
+API: a proposal that also asks, a proposal without plans and a question
+of 1,025 characters each get that error, and the next, valid output
+ends the job. `if`/`then`/`else` rather than `oneOf`: the schema is the
+root of a tool's input schema, and a `oneOf`, `anyOf` or `allOf` at the
+root is a form the Messages API has refused in tool schemas, which
+would fail every job; the live API has not been run with this schema
+before review run 2, so the live test `boneli_acceptance_claude_code`
+runs one environment job too: its request is the first with this schema
+on the real Messages API, and a refusal fails the test as `the API
+refused ENVIRONMENT_SCHEMA`. What the schema cannot say: the request's
+runners (argv holds only constant schemas, ADR-053 D2), one plan per
+suite, and a configuration's bytes (its bound is 262,144 characters).
+
+The adapter's `environment_proposal` then checks the shape (exactly the
+four members, each plan exactly `name` and `runner`, all strings), the
+kind's empty members, and the texts in bytes. The plans themselves go
+to the build as written: its `Check` refuses more than 16, a name over
+63 bytes, a suite with no plan or two, a plan for a suite the
+configuration lacks and a runner without templates
+(`unplantable_plans_are_unsound`), and hands the refusal back to the
+agent for another attempt, where a refusal in the adapter would end the
+build (D9). Each bound against what the build keeps
+(`boneli_app::build_bounds`, D10):
+
+| Member | Adapter | Build | Why |
+|---|---|---|---|
+| plans | passed on (schema: 1 to 16) | 16 (`MAX_BUILD_SUITES`), more refused at `Check` with feedback | the build's: a configuration has 1 to 16 suites, one plan each |
+| suite name | passed on (schema: `^[a-z0-9-]{1,63}$`, the loader's grammar, ADR-058) | over 63 bytes refused at `Check`; a name the configuration lacks too | the build's, with feedback |
+| duplicate suite | passed on | "two plans" at `Check` | the build's, with feedback |
+| runner | passed on (schema: 1 to 63 characters) | no templates: refused at `Check`; over 63 bytes too | the build's, with feedback |
+| configuration | not blank, at most 262,144 bytes | `MAX_ADOPTED_CONFIG_BYTES`, the loader's `MAX_CONFIG_BYTES` | equal: a longer one can never load, and the next request's `last_config` keeps its bound |
+| question | not blank, at most 4,096 bytes (schema: 1,024 characters) | cut to 1 MiB (`MAX_DETAIL_BYTES`) | stricter: ADR-058 D9's tail size, one screen for the operator, and the build then keeps the question whole instead of cutting it |
+| egress hosts | not read | 32 hosts of at most 259 bytes, refused at `Check` | the hosts are in the configuration's text, which the adapter does not parse: an adapter cannot depend on `boneli-replica-toml` (invariant 1), and the loader and `BuildEnvironment` refuse them with feedback |
+
+An output the adapter refuses fails the job after claude ran, with the
+cost charged and the transcript named; the detail names the member,
+never its text. Under D9 a failed job ends the build `Failed`, not with
+feedback for another attempt. With the schema's variants and claude's
+check, what still reaches that is narrow: a configuration within
+262,144 characters but over 262,144 bytes, an output whose kind
+contradicts its members or a blank text when
+claude's check did not run, and the token or a playbook text (ADR-053
+D3, D10), which must end the job. Turning those into feedback too needs
+a port answer the build can refuse at a step (an output it cannot read
+as a proposal); `EnvironmentProposal` has none, and changing the port
+and D9 is not part 7's. A plan that still names `plant_dir` is a member
+the schema lacks (part 5 removed it: the runner places the planted
+files, D13).
+
+**Tests.** `output.rs`: the bounds at and one past each limit
+(`environment_output_bounds`, in bytes with two- and three-byte
+characters), the exclusive members, plans passed on as written whatever
+their count, names and runners but refused when not an object of the two
+strings, blank texts, `plant_dir`, the schema's numbers and variants
+against the adapter's and the build's constants, and its not-blank
+pattern against `is_blank` on every code point.
+`request.rs`: the exact request, the names of every step and rule, the
+detail cut in the middle at 8,192 and 8,193 bytes, the 13,065-byte
+prepare detail whose ends survive, escaping, a configuration that is not
+UTF-8, and the largest request. `builder.rs`, on the in-memory ports:
+the contract clause `silent-failure-detail`, a proposal and a question
+with the stored transcript named in the report, the exec's arguments and
+the request file the writers wrote, unplantable plans passed on, refused
+outputs, a playbook text and the token in the output, a request that
+cannot be written, and the playbook rules. `boneli-memory`'s build
+tests: the proposal event names the transcript, and a reference over
+1 KiB fails the job. On the pinned binary in `node:22` pods, on the
+fake Messages API (T13 of `agent::real::real_claude_in_the_pod`): a
+proposal after a turn that reads the request file back, which must be
+the request byte for byte and hold neither the token nor a playbook
+text, with the schema sent unchanged as the tool's input schema and the
+report naming the stored transcript; a question; eight outputs the
+schema refuses (from review run 2, a question of U+0085, U+200B or
+U+E0041 and a configuration of U+00AD or U+3164), each answered by
+claude's tool error and followed by a valid one; a plan with an
+unoffered runner, passed on; and a configuration the schema admits and
+the adapter refuses, failing after claude ran with its transcript
+stored. No request body holds the token. The live test
+`boneli_acceptance_claude_code` runs before this part merges, since it
+touches the crate: triage, the fix and one environment job on the
+fixture repository (read the request, then a fixed placeholder
+proposal), whose check is that the API takes the schema and the adapter
+the output; T11 runs the same three jobs on the fake first, and an
+environment job the fake answers with `400` `invalid_request_error`,
+which the report must name as the API's refusal of the schema. The live
+run of a real build is part 8's (`env_builder::fixture`).
+
+**Changes against the plan.** The plan's output schema had a
+`plant_dir` per suite and the edge case `environment_output_plant_dir`;
+part 5 moved the planted files' places to the runner, so neither exists.
+The plan cut the question at 4,096 bytes in the adapter; the build has
+cut it at 1 MiB since part 6, and the adapter keeps 4,096 as the
+stricter bound above. The plan's feedback members were `step`, `detail`,
+passes and refused hosts; the request also carries the judge's `rule`
+and `suite` and the count of refused hosts left out, which the build
+hands over since parts 4 and 6. Review run 1 of PR #275 changed three
+things: the detail cut keeps both ends, the schema closes each kind's
+variant and bounds the question in characters, and the plans go to the
+build's `Check` instead of failing the job in the adapter, which the
+first version of this section had accepted as the price of a slip; the
+transcript reference joined the port's report and the build log. Review
+run 2 made the schema's not-blank rule the domain's and added the
+environment job to the live test.
 
 ### D12. The tally: executions counted outside the pod (part 4)
 

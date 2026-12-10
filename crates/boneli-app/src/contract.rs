@@ -7638,7 +7638,7 @@ pub mod build_store {
     use boneli_domain::{
         BuildBudget, BuildEvent, BuildId, BuildSource, EgressSummary, ExemptionRecord, PlantCase,
         PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, Proposal, SuitePlan,
-        TrialResult, TrialStep, Usage,
+        Transcript, TrialResult, TrialStep, Usage,
     };
 
     const PORT: &str = "BuildStore";
@@ -7857,6 +7857,7 @@ pub mod build_store {
                     config: reference(TEXTS[3])?,
                     suites: vec![plan.clone(), plan],
                 },
+                transcript: Transcript::Stored(reference(TEXTS[5])?),
                 usage: max,
             },
             BuildEvent::ProposalWritten {
@@ -7864,10 +7865,17 @@ pub mod build_store {
                     config: reference(TEXTS[4])?,
                     suites: vec![],
                 },
+                transcript: Transcript::NotProduced,
                 usage: zero,
             },
             BuildEvent::ProposalWritten {
                 proposal: Proposal::Question { text: all.clone() },
+                transcript: Transcript::NotStored,
+                usage: zero,
+            },
+            BuildEvent::ProposalWritten {
+                proposal: Proposal::Question { text: text(2) },
+                transcript: Transcript::NotRun,
                 usage: zero,
             },
         ];

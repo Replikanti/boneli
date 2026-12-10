@@ -1092,12 +1092,18 @@ fn b_plans() -> Vec<SuitePlan> {
     }]
 }
 
+/// The environment job's transcript in the build corpus (ADR-072, D11).
+fn proposal_transcript() -> Transcript {
+    Transcript::Stored(EvidenceRef::from_corpus("evidence/transcript-proposal"))
+}
+
 fn b_proposed(n: u32) -> BuildEvent {
     BuildEvent::ProposalWritten {
         proposal: Proposal::Config {
             config: build_config(n),
             suites: b_plans(),
         },
+        transcript: proposal_transcript(),
         usage: JOB,
     }
 }
@@ -1107,6 +1113,7 @@ fn b_asked(text: &str) -> BuildEvent {
         proposal: Proposal::Question {
             text: String::from(text),
         },
+        transcript: proposal_transcript(),
         usage: JOB,
     }
 }

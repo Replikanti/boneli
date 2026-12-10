@@ -818,6 +818,7 @@ mod tests {
     use crate::build_judge::{
         JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
     };
+    use crate::values::Transcript;
     use alloc::format;
     use alloc::vec;
 
@@ -884,6 +885,7 @@ mod tests {
                 config: config(n),
                 suites: plans(),
             },
+            transcript: Transcript::NotRun,
             usage: JOB,
         }
     }
@@ -891,6 +893,7 @@ mod tests {
     fn asked(text: &str) -> BuildEvent {
         BuildEvent::ProposalWritten {
             proposal: Proposal::Question { text: s(text) },
+            transcript: Transcript::NotRun,
             usage: JOB,
         }
     }
@@ -1798,6 +1801,7 @@ mod tests {
                         config: config(1),
                         suites: plans().into_iter().take(1).collect(),
                     },
+                    transcript: Transcript::NotRun,
                     usage: JOB,
                 },
                 tried(green(10, 5)),

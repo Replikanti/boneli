@@ -2,7 +2,9 @@
 
 `boneli-agent-claude-code` runs the four agent jobs of the debugging line
 (triage, the reproduction test, the root cause, the fix) on Claude Code,
-one fresh pod and one `claude -p` process per job (ADR-053). This guide
+one fresh pod and one `claude -p` process per job (ADR-053), and the
+environment builder's job the same way (`ClaudeCodeBuilder`, ADR-072
+D11; below). This guide
 covers what the adapter needs, the pinned binary, what a job can and
 cannot write, the environment the adapter owns and what playbooks can
 rely on, the token, and the live test. The design and the reasons for
@@ -137,6 +139,42 @@ tools. The constant settings refuse messages from other sessions.
   `probe.sh second`" written as prose as ordinals and ran the script
   without its argument (ADR-053, "The live run").
 
+## The environment job
+
+`ClaudeCodeBuilder` implements the `EnvironmentAgent` port: one job per
+attempt of a build (ADR-072). It takes the same parts as the debugging
+agent (sandbox host, image, shim, egress, pinned binary, token) and one
+playbook of its own, with its own model, turn bound, budget and limits
+(`BuilderConfig`). The pod's workspace is the request's commit; the
+tools are `Bash,Read`, and nothing the job writes leaves the pod.
+
+`/tmp/boneli/request.json` (format `boneli-environment-request 1`)
+holds `job` (`propose_environment`), `repository`, `commit`, `attempt`,
+`policy` (`platform`, `egress`, `images` with their digests, `max_pod`,
+`max_command`), `runners`, `previous` and `last_config` (the previous
+proposal's text, `null` on the first attempt). Each `previous` entry has
+`attempt`, `step` or `rule` and `suite`, `detail` (at most 8,192 bytes,
+cut in the middle so both ends stay),
+`passed` per suite, `refused_hosts` and `refused_hosts_left_out`: only
+what the build hands over, never the counted cases' names or files.
+The largest request the build's bounds allow is 6,405,387 bytes, so the
+environment's `tmp_bytes` must hold that besides claude's own files.
+
+The answer is the structured output of `ENVIRONMENT_SCHEMA`: `kind`
+(`proposal` or `question`), `config`, `suites` (`name`, `runner`) and
+`question`, every member present, one closed variant per kind. A
+proposal: a configuration of at most 262,144 bytes that is not blank, its
+plans, and an empty question. A question: at most 1,024 characters (and
+4,096 bytes), not blank, with an empty configuration and no plans.
+claude checks each answer against the schema in the pod and lets the
+model correct one that does not match. The plans go to the build as
+written; the build refuses one it cannot plant (more than 16, a suite
+with no plan or two, a suite the configuration lacks, a runner it has no
+templates for) and gives the agent another attempt. An answer the
+adapter refuses, or one that holds the token or a playbook text, fails
+the job, which ends the build. The report names the job's transcript,
+and the build log keeps that reference with the proposal.
+
 ## The token
 
 The MVP signs claude in with a subscription token from `claude
@@ -161,15 +199,26 @@ secrets" (`docs/ARCHITECTURE.md`, "Isolation"):
 
 `crates/boneli-acceptance/tests/claude_code.rs` (target
 `boneli_acceptance_claude_code`, test
-`live_jobs_edit_and_store_transcripts`) runs two jobs, triage and then
-the fix, of the real adapter on the pinned binary in `node:22` pods,
+`live_jobs_edit_and_store_transcripts`) runs three jobs, triage, the fix
+and then the environment job (ADR-072, D11), of the real adapter on the
+pinned binary in `node:22` pods,
 through the static shim and the real `boneli-egress` with
 `api.anthropic.com:443` as its only allowed host, against the real API
 with the operator's token. It is `#[ignore = "network: ..."]`, runs in
 no workflow, and runs by hand: it calls the model and costs money. The
 jobs ask for mechanical steps on a small `file://` repository (probe
-scripts, a `cd`, one line appended to a file); their texts are
-placeholders, not playbooks.
+scripts, a `cd`, one line appended to a file; for the environment job,
+reading the request file and answering with a fixed placeholder
+proposal); their texts are placeholders, not playbooks. The environment
+job is the first request with `ENVIRONMENT_SCHEMA` on the real Messages
+API: if the API refuses it, `environment.api_refused_schema` is `true`,
+`environment.api_refusal` holds the text around claude's `API Error: 400
+...` or `invalid_request_error`, from the job's detail, the transcript or,
+prefixed `debug log: `, claude's debug log, whichever shows it first,
+and the test fails with `environment: the API refused
+ENVIRONMENT_SCHEMA` and the same text. An excerpt that holds the token
+is never printed: the line then reads `withheld: the excerpt from <its
+source> holds the token`.
 
 **Variables.** A missing one fails the test, naming every one missing;
 the test never skips.
@@ -215,12 +264,15 @@ systemd-run --user --scope -q -p Delegate=yes \
 
 **What bounds it.** Each job runs with the model `haiku`,
 `--max-turns 10`, a cost cap of 1 USD (`--max-budget-usd 1`), a wall
-limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is two
-jobs, so it costs at most 2 USD and its jobs take at most 20 minutes,
-besides pulling `node:22` and sealing the binary.
+limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is three
+jobs, so it costs at most 3 USD and its jobs take at most 30 minutes,
+besides pulling `node:22` and sealing the binary. The environment job
+added the third USD and the third 10 minutes; it takes 3 turns like the
+triage job (670 to 1,149 µUSD measured, ADR-053), so about 1,000 µUSD is
+expected, an estimate until it runs.
 
 **Requests.** Counted two ways. *Answered:* at most 10 main-loop
-requests per job, one per turn, so 20 per pass: at `--max-turns 10` a
+requests per job, one per turn, so 30 per pass: at `--max-turns 10` a
 session that never ends makes 10 and ends with the result
 `error_max_turns`, and claude makes no side request (T5 and T11, on the
 fake). *Sent:* claude re-sends a request the API answers `529`
@@ -228,7 +280,7 @@ fake). *Sent:* claude re-sends a request the API answers `529`
 adapter sets no `CLAUDE_CODE_MAX_RETRIES` (T11: about 3 minutes of
 backoff on the fake), and a refused `system`-role message adds one
 request to a conversation (ADR-053 D5, "The fake and the role"); so at
-most 10 × 11 + 1 = 111 requests per job and 222 per pass. Three hard
+most 10 × 11 + 1 = 111 requests per job and 333 per pass. Three hard
 stops end a job before either bound when they come first: the turn
 limit, the cost cap (claude stops once its reported cost passes
 `--max-budget-usd 1`) and the 600 s wall limit (the pod is killed).

@@ -448,7 +448,7 @@ fn patch_check_value(check: &PatchCheck) -> Value {
     Value::Object(o)
 }
 
-fn transcript_value(transcript: &Transcript) -> Value {
+pub(super) fn transcript_value(transcript: &Transcript) -> Value {
     let mut o = Object::with_capacity(2);
     match transcript {
         Transcript::Stored(reference) => {
@@ -665,7 +665,7 @@ fn evidence_ref(o: &Object, key: &'static str) -> Decoded<EvidenceRef> {
 
 /// The transcript at `"transcript"` (ADR-069, D5): exactly the keys of its
 /// kind, and a reference the domain accepts.
-fn transcript(o: &Object) -> Decoded<Transcript> {
+pub(super) fn transcript(o: &Object) -> Decoded<Transcript> {
     let value = member(o, "transcript")?;
     let unit = |transcript| object(value, "transcript", &["kind"]).map(|_| transcript);
     match kind_of(value, "transcript")? {

@@ -900,6 +900,13 @@ pub fn sound() -> ReplicaScript {
     }
 }
 
+/// The transcript every scripted environment job names (ADR-072, D11).
+fn job_transcript() -> boneli_domain::Transcript {
+    boneli_domain::Transcript::Stored(
+        boneli_domain::EvidenceRef::parse("sha256:environment-transcript").expect("a reference"),
+    )
+}
+
 fn proposal(bytes: &[u8]) -> Response<ProposalReport> {
     Response::Answer(ProposalReport {
         proposal: EnvironmentProposal::Config {
@@ -909,6 +916,7 @@ fn proposal(bytes: &[u8]) -> Response<ProposalReport> {
                 runner: String::from("memory"),
             }],
         },
+        transcript: job_transcript(),
         cost_micro_usd: AGENT_COST,
     })
 }
@@ -962,6 +970,7 @@ pub fn hand_written() -> Vec<BuildAppScenario> {
         proposal: EnvironmentProposal::Question {
             text: String::from("which image has node 22?"),
         },
+        transcript: job_transcript(),
         cost_micro_usd: AGENT_COST,
     });
     vec![

@@ -18,8 +18,8 @@ use boneli_domain::{
     AttemptFeedback, AttemptRefusal, Build, BuildBudget, BuildCommand, BuildEvent, BuildEventKind,
     BuildId, BuildOutcome, BuildSource, BuildStage, Change, CommitSha, DomainError, EgressSummary,
     EvidenceRef, ExemptionRecord, GREEN_RUNS, JudgeRule, PlantCase, PlantObservation, PlantPod,
-    PlantRun, PlantSelection, PlantedOutcome, Proposal, RunId, SuitePlan, TrialResult, TrialStep,
-    Usage,
+    PlantRun, PlantSelection, PlantedOutcome, Proposal, RunId, SuitePlan, Transcript, TrialResult,
+    TrialStep, Usage,
 };
 
 use crate::build_bounds::{
@@ -593,7 +593,7 @@ fn test_files<'r>(
 
 /// What a measured step produced, before its usage is known.
 enum Produced {
-    Proposal(Proposal),
+    Proposal(Proposal, Transcript),
     Trial {
         exemptions: Vec<ExemptionRecord>,
         egress: Option<EgressSummary>,
@@ -610,7 +610,11 @@ enum Produced {
 impl Produced {
     fn into_event(self, usage: Usage) -> BuildEvent {
         match self {
-            Produced::Proposal(proposal) => BuildEvent::ProposalWritten { proposal, usage },
+            Produced::Proposal(proposal, transcript) => BuildEvent::ProposalWritten {
+                proposal,
+                transcript,
+                usage,
+            },
             Produced::Trial {
                 exemptions,
                 egress,
@@ -1164,6 +1168,19 @@ impl BuildEnvironment<'_> {
             }
         };
         let cost = report.cost_micro_usd;
+        let transcript = report.transcript;
+        if let Transcript::Stored(reference) = &transcript {
+            let n = reference.as_str().len();
+            if n > MAX_EVIDENCE_REF_BYTES {
+                return (
+                    cost,
+                    Err(format!(
+                        "the agent's transcript reference is {n} bytes, over the \
+                         {MAX_EVIDENCE_REF_BYTES} a build log keeps (ADR-072, D10)"
+                    )),
+                );
+            }
+        }
         let produced = match report.proposal {
             EnvironmentProposal::Config { bytes, suites } => self
                 .put(&bytes)
@@ -1171,17 +1188,23 @@ impl BuildEnvironment<'_> {
                 .map(|config| {
                     // Over-long plans stay over their bounds as logged,
                     // and `counted_plan` refuses them at `Check` (D10).
-                    Produced::Proposal(Proposal::Config {
-                        config,
-                        suites: logged_plans(suites),
-                    })
+                    Produced::Proposal(
+                        Proposal::Config {
+                            config,
+                            suites: logged_plans(suites),
+                        },
+                        transcript,
+                    )
                 }),
             EnvironmentProposal::Question { text } if is_blank(&text) => {
                 Err(String::from("the agent asked a blank question"))
             }
-            EnvironmentProposal::Question { text } => Ok(Produced::Proposal(Proposal::Question {
-                text: cap_detail(text),
-            })),
+            EnvironmentProposal::Question { text } => Ok(Produced::Proposal(
+                Proposal::Question {
+                    text: cap_detail(text),
+                },
+                transcript,
+            )),
         };
         (cost, produced)
     }

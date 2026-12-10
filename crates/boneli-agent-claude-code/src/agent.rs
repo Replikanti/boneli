@@ -18,25 +18,21 @@
 //! before the claude exec.
 
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
-    Agent, Broker, BrokerName, CheckoutId, Command, ContainerSpec, Evidence, ExecResult,
-    ExitStatus, FixRequest, Git, JobFailure, LayerRef, Limits, Phase, PodLimits, Refusals, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, TriageReport, TriageRequest, WorkspaceBytes, Written,
+    Agent, Command, ContainerSpec, Evidence, FixRequest, Git, JobFailure, LayerRef, Limits,
+    PodLimits, Refusals, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest, Sandbox,
+    TriageReport, TriageRequest, Written,
 };
 use boneli_domain::{CommitSha, EvidenceRef, Ticket, Transcript};
-use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
-use crate::credential::{Access, PlaybookHoldsToken, Redactor};
-use crate::invocation::{
-    EGRESS_BROKER, Invocation, InvocationConfig, InvocationProblem, JobKind, Playbooks,
-};
-use crate::layer::{BinaryLayer, TreeRule};
+use crate::credential::{Access, PlaybookHoldsToken};
+use crate::invocation::{InvocationProblem, JobKind, Playbook, PlaybookProblem, Playbooks};
+use crate::layer::BinaryLayer;
 use crate::output::{root_cause, triage_verdict};
+use crate::pod_job::{Common, Done, JobSpec, PodJobs};
 use crate::request::{JobRequest, request_json};
-use crate::stream::{ModelUsage, ResultMessage, judge, line_limits, read_transcript};
+use crate::stream::ModelUsage;
 
 /// The pod a job runs in, besides the workspace, the binary layer and the
 /// egress broker, which the adapter adds. #13 chooses the limits, #32
@@ -77,13 +73,15 @@ pub struct JobLimits {
 }
 
 impl JobLimits {
-    /// The limits of `job`.
-    pub fn get(&self, job: JobKind) -> Limits {
+    /// The limits of `job`; `None` for [`JobKind::Environment`], whose
+    /// limits are the builder's (`BuilderConfig::limits`).
+    pub fn get(&self, job: JobKind) -> Option<Limits> {
         match job {
-            JobKind::Triage => self.triage,
-            JobKind::Reproduction => self.reproduction,
-            JobKind::RootCause => self.root_cause,
-            JobKind::Fix => self.fix,
+            JobKind::Triage => Some(self.triage),
+            JobKind::Reproduction => Some(self.reproduction),
+            JobKind::RootCause => Some(self.root_cause),
+            JobKind::Fix => Some(self.fix),
+            JobKind::Environment => None,
         }
     }
 }
@@ -128,6 +126,8 @@ pub struct ClaudeCodeConfig {
 pub enum ConfigProblem {
     /// A playbook text holds the token.
     Playbook(PlaybookHoldsToken),
+    /// The builder's playbook breaks a rule of `check_playbook`.
+    PlaybookRules(PlaybookProblem),
     /// The invocation's rules, the environment's included.
     Invocation(InvocationProblem),
     /// The environment has no container.
@@ -144,6 +144,7 @@ impl fmt::Display for ConfigProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigProblem::Playbook(problem) => problem.fmt(f),
+            ConfigProblem::PlaybookRules(problem) => problem.fmt(f),
             ConfigProblem::Invocation(problem) => problem.fmt(f),
             ConfigProblem::NoContainers => f.write_str("the environment has no container"),
             ConfigProblem::ServiceHoldsToken { index } => {
@@ -196,12 +197,7 @@ pub struct JobRecord {
 /// `Evidence` ports.
 pub struct ClaudeCodeAgent<'a> {
     config: ClaudeCodeConfig,
-    invocation: Invocation,
-    redactor: Redactor,
-    git: &'a dyn Git,
-    sandbox: &'a dyn Sandbox,
-    evidence: &'a dyn Evidence,
-    records: Mutex<Vec<JobRecord>>,
+    pub(crate) jobs: PodJobs<'a>,
 }
 
 impl fmt::Debug for ClaudeCodeAgent<'_> {
@@ -212,13 +208,7 @@ impl fmt::Debug for ClaudeCodeAgent<'_> {
     }
 }
 
-/// Locks a mutex, recovering a poisoned one: a record list is never left
-/// half-written.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// One job's inputs.
+/// One debugging job's inputs.
 struct Job<'r> {
     kind: JobKind,
     ticket: &'r Ticket,
@@ -226,51 +216,6 @@ struct Job<'r> {
     previous_questions: &'r [String],
     test: Option<&'r [u8]>,
     analysis: Option<&'r [u8]>,
-}
-
-/// What a job that ran cleanly hands to its method.
-struct Done {
-    result: ResultMessage,
-    /// The checkouts: the base, and where the job started.
-    base: CheckoutId,
-    start: CheckoutId,
-    /// The exported workspace of a code-writing job.
-    export: Option<Vec<u8>>,
-    /// The paths the reproduction test changes, which a fix must leave as
-    /// they are.
-    test_paths: Vec<String>,
-    charged: u64,
-    /// The status text with the transcript's reference.
-    status: String,
-    /// The stored transcript: a job that ran cleanly always has one.
-    transcript: EvidenceRef,
-}
-
-/// What happened in the pod.
-enum InPod {
-    /// The writers or the services failed; claude did not run.
-    Setup(String),
-    /// The claude exec, and the export of a code-writing job.
-    Ran {
-        exec: Result<ExecResult, SandboxError>,
-        export: Option<Result<Vec<u8>, SandboxError>>,
-    },
-}
-
-/// How an exec ended, as the detail says it (ADR-053, D8; the shim's own
-/// codes, ADR-050, D7).
-fn status_text(status: ExitStatus, wall_ms: u64) -> String {
-    match status {
-        ExitStatus::Code(125) => "exit status 125 (the shim's own failure)".to_owned(),
-        ExitStatus::Code(126) => "exit status 126 (the shim could not execute claude)".to_owned(),
-        ExitStatus::Code(127) => "exit status 127 (the shim found no claude)".to_owned(),
-        ExitStatus::Code(code @ 129..=192) => {
-            format!("exit status {code} (claude ended by signal {})", code - 128)
-        }
-        ExitStatus::Code(code) => format!("exit status {code}"),
-        ExitStatus::Signal(signal) => format!("killed by signal {signal}"),
-        ExitStatus::TimedOut => format!("timed out after {wall_ms} ms"),
-    }
 }
 
 impl<'a> ClaudeCodeAgent<'a> {
@@ -282,443 +227,75 @@ impl<'a> ClaudeCodeAgent<'a> {
         sandbox: &'a dyn Sandbox,
         evidence: &'a dyn Evidence,
     ) -> Result<ClaudeCodeAgent<'a>, ConfigProblem> {
-        let redactor =
-            Redactor::new(&config.access, &config.playbooks).map_err(ConfigProblem::Playbook)?;
-        let container = config
-            .environment
-            .containers
-            .first()
-            .ok_or(ConfigProblem::NoContainers)?
-            .name
-            .clone();
-        let invocation = Invocation::new(InvocationConfig {
-            container,
-            shim_path: &config.shim_path,
-            claude_path: &config.binary.program,
-            proxy_port: config.proxy_port,
-            model: &config.model,
-            max_turns: config.max_turns,
-            budget_micro_usd: config.max_job_cost_micro_usd,
-            access: &config.access,
-            playbooks: &config.playbooks,
-            base_environment: &config.environment.base_environment,
-            redactor: &redactor,
-        })
-        .map_err(ConfigProblem::Invocation)?;
-        for (index, service) in config.environment.services.iter().enumerate() {
-            let held = redactor.contains_token(service.program.as_bytes())
-                || service
-                    .args
-                    .iter()
-                    .any(|a| redactor.contains_token(a.as_bytes()))
-                || service.environment.iter().any(|(n, v)| {
-                    redactor.contains_token(n.as_bytes()) || redactor.contains_token(v.as_bytes())
-                });
-            if held {
-                return Err(ConfigProblem::ServiceHoldsToken { index });
-            }
-        }
-        Ok(ClaudeCodeAgent {
-            config,
-            invocation,
-            redactor,
+        let jobs = PodJobs::new(
+            Common {
+                repo: &config.repo,
+                access: &config.access,
+                environment: &config.environment,
+                binary: &config.binary,
+                egress_socket: &config.egress_socket,
+                proxy_port: config.proxy_port,
+                shim_path: &config.shim_path,
+                model: &config.model,
+                max_turns: config.max_turns,
+                max_job_cost_micro_usd: config.max_job_cost_micro_usd,
+            },
+            &config.playbooks,
             git,
             sandbox,
             evidence,
-            records: Mutex::new(Vec::new()),
-        })
+        )?;
+        Ok(ClaudeCodeAgent { config, jobs })
     }
 
     /// Every job that reached the claude exec, in order.
     pub fn records(&self) -> Vec<JobRecord> {
-        lock(&self.records).clone()
+        self.jobs.records()
     }
 
-    /// A failure detail as it may leave the adapter: the token and the
-    /// playbook texts replaced, cut to the detail cap after that.
-    fn clean(&self, detail: &str) -> String {
-        self.redactor.stderr_detail(detail.as_bytes())
-    }
-
-    /// A failure before claude ran: nothing was spent, and no transcript
-    /// exists (`NotRun`, the default of `JobFailure::new`).
-    fn before(&self, detail: &str) -> JobFailure {
-        JobFailure::new(&self.clean(detail), "", 0)
-    }
-
-    /// The pod of a job: the environment's containers and limits, the
-    /// workspace, the environment's layers plus the binary's, the egress
-    /// broker.
-    fn spec(&self, workspace: Vec<u8>) -> Result<SandboxSpec, JobFailure> {
-        let environment = &self.config.environment;
-        let name = BrokerName::parse(EGRESS_BROKER)
-            .map_err(|e| self.before(&format!("the egress broker's name: {e}")))?;
-        let mut dependencies = environment.dependencies.clone();
-        dependencies.push(self.config.binary.layer.clone());
-        Ok(SandboxSpec {
-            phase: Phase::Agent,
-            containers: environment.containers.clone(),
-            workspace: WorkspaceBytes::new(workspace),
-            dependencies,
-            brokers: vec![Broker {
-                name,
-                socket: self.config.egress_socket.clone(),
-            }],
-            limits: environment.limits,
-            user: environment.user,
-        })
-    }
-
-    /// The writers, the services, the claude exec and the export, in the
-    /// pod `id`. The writers run first, so no process of the pod's uid
-    /// runs while they create the job's files: the order, not the writers'
-    /// own checks, keeps a planted path out (ADR-053, D2).
-    fn in_pod(&self, id: &SandboxId, kind: JobKind, request: &str) -> InPod {
-        let limits = self.config.job_limits.get(kind);
-        for writer in self.invocation.setup_commands(request) {
-            let file = writer.args.last().cloned().unwrap_or_default();
-            match self.sandbox.exec(id, &writer, &limits) {
-                Ok(out) if out.status == ExitStatus::Code(0) => {}
-                Ok(out) => {
-                    return InPod::Setup(format!(
-                        "writing {file} failed: {}: {}",
-                        status_text(out.status, limits.wall_ms),
-                        self.redactor.stderr_detail(&out.stderr)
-                    ));
-                }
-                Err(e) => return InPod::Setup(format!("writing {file} failed: {e}")),
-            }
-        }
-        for (index, service) in self.config.environment.services.iter().enumerate() {
-            if let Err(e) = self.sandbox.start(id, service) {
-                return InPod::Setup(format!("starting service {index} failed: {e}"));
-            }
-        }
-        let exec = self
-            .sandbox
-            .exec(id, &self.invocation.claude_command(kind), &limits);
-        let export = (exec.is_ok() && kind.tools() == crate::invocation::Tools::Write)
-            .then(|| self.sandbox.export(id));
-        InPod::Ran { exec, export }
-    }
-
-    /// Runs one job to the point where its method reads the result.
+    /// Runs one debugging job to the point where its method reads the
+    /// result: its playbook and limits from the configuration, its request
+    /// file from the ticket and the paths the test touches.
     fn run(&self, job: &Job<'_>) -> Result<Done, JobFailure> {
-        let kind = job.kind;
-        let base = self
-            .git
-            .fetch_base(&self.config.repo, job.base)
-            .map_err(|e| self.before(&format!("fetching the base commit failed: {e}")))?;
-        let (start, test_paths) = match job.test {
-            None => (base.clone(), Vec::new()),
-            Some(test) => {
-                let start = self.git.apply(&base, test).map_err(|e| {
-                    self.before(&format!(
-                        "the reproduction test does not apply to the base commit: {e}"
-                    ))
-                })?;
-                let paths = match self.git.patch_between(&base, &start) {
-                    Ok(Ok(patch)) => patch.changes.into_iter().map(|c| c.path).collect(),
-                    Ok(Err(unreadable)) => {
-                        return Err(self.before(&format!(
-                            "the reproduction test touches a path that is not UTF-8 ({unreadable:?})"
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(
-                            self.before(&format!("reading the reproduction test failed: {e}"))
-                        );
-                    }
-                };
-                (start, paths)
+        let (playbook, limits): (&Playbook, Limits) = match (
+            self.config.playbooks.get(job.kind),
+            self.config.job_limits.get(job.kind),
+        ) {
+            (Some(playbook), Some(limits)) => (playbook, limits),
+            _ => {
+                return Err(self.jobs.before(&format!(
+                    "{} is not a job of the Agent port",
+                    job.kind.as_str()
+                )));
             }
         };
-        let request = request_json(&JobRequest {
-            job: kind,
-            ticket: job.ticket,
+        let request = |test_paths: &[String]| {
+            request_json(&JobRequest {
+                job: job.kind,
+                ticket: job.ticket,
+                base: job.base,
+                previous_questions: job.previous_questions,
+                test_paths,
+                analysis: job.analysis,
+            })
+            .map_err(|e| e.to_string())
+        };
+        self.jobs.run(&JobSpec {
+            kind: job.kind,
+            playbook,
+            limits,
             base: job.base,
-            previous_questions: job.previous_questions,
-            test_paths: &test_paths,
-            analysis: job.analysis,
+            test: job.test,
+            request: &request,
         })
-        .map_err(|e| self.before(&e.to_string()))?;
-        let snapshot = self
-            .git
-            .snapshot(&start)
-            .map_err(|e| self.before(&format!("the workspace snapshot failed: {e}")))?;
-        let spec = self.spec(snapshot)?;
-        let id = self
-            .sandbox
-            .create(&spec)
-            .map_err(|e| self.before(&format!("creating the pod failed: {e}")))?;
-        drop(spec);
-        let in_pod = self.in_pod(&id, kind, &request);
-        let destroyed = self.sandbox.destroy(&id);
-        let destroy_problem = destroyed
-            .err()
-            .map(|e| format!("destroying the pod failed: {e}"));
-        match in_pod {
-            InPod::Setup(detail) => {
-                let mut detail = detail;
-                if let Some(problem) = destroy_problem {
-                    detail = format!("{detail}; {problem}");
-                }
-                Err(self.before(&detail))
-            }
-            InPod::Ran { exec, export } => self
-                .judged(kind, base, start, exec, export, destroy_problem)
-                .map(|done| Done { test_paths, ..done }),
-        }
     }
 
-    /// Reads, scans and stores what the claude exec left, and decides
-    /// whether the job failed and what it is charged.
-    fn judged(
-        &self,
-        kind: JobKind,
-        base: CheckoutId,
-        start: CheckoutId,
-        exec: Result<ExecResult, SandboxError>,
-        export: Option<Result<Vec<u8>, SandboxError>>,
-        destroy_problem: Option<String>,
-    ) -> Result<Done, JobFailure> {
-        let cap = self.config.max_job_cost_micro_usd;
-        let limits = self.config.job_limits.get(kind);
-        let playbook = self.config.playbooks.get(kind);
-        let out = match exec {
-            Ok(out) => out,
-            Err(e) => {
-                // No output to read: the cost is unknown.
-                let status = "the claude exec failed; no transcript".to_owned();
-                self.record(JobRecord {
-                    job: kind,
-                    playbook_id: playbook.id.clone(),
-                    playbook_version: playbook.version.clone(),
-                    transcript: None,
-                    status: status.clone(),
-                    charged_micro_usd: cap,
-                    cost_known: false,
-                    subtype: None,
-                    num_turns: None,
-                    model_usage: Vec::new(),
-                    permission_denials: 0,
-                    refusals: Refusals::none(),
-                    max_line_values: 0,
-                    playbook_lines_withheld: 0,
-                });
-                let mut detail = e.to_string();
-                if let Some(problem) = destroy_problem {
-                    detail = format!("{detail}; {problem}");
-                }
-                return Err(JobFailure::new(&self.clean(&detail), &status, cap)
-                    .with_transcript(Transcript::NotStored));
-            }
-        };
-        let transcript = read_transcript(
-            &out.stdout,
-            &line_limits(limits.output_bytes),
-            &self.redactor,
-        );
-        let judgement = judge(&transcript, cap);
-        let exited = matches!(out.status, ExitStatus::Code(_));
-        let charged = if exited {
-            judgement.charged_micro_usd
-        } else {
-            cap
-        };
-        let mut problems: Vec<String> = Vec::new();
-        if let Some(problem) = &judgement.problem {
-            problems.push(problem.to_string());
-        }
-        if self.redactor.contains_token(&out.stderr) {
-            problems.push("the credential appeared in the error output".to_owned());
-        }
-        let export = match export {
-            None => None,
-            Some(Err(e)) => {
-                problems.push(format!("exporting the workspace failed: {e}"));
-                None
-            }
-            Some(Ok(bytes)) => {
-                if self.redactor.contains_token(&bytes) {
-                    problems.push(format!(
-                        "the exported workspace holds the credential{}",
-                        self.token_path(&bytes)
-                    ));
-                }
-                if self.redactor.contains_playbook_bytes(&bytes) {
-                    problems.push("the exported workspace holds a playbook text".to_owned());
-                }
-                Some(bytes)
-            }
-        };
-        if let Some(problem) = destroy_problem {
-            problems.push(problem);
-        }
-        let reference = match self.evidence.put(&transcript.lines) {
-            Ok(reference) => Some(reference),
-            Err(e) => {
-                problems.push(format!("storing the transcript failed: {e}"));
-                None
-            }
-        };
-        let status = format!(
-            "{}; transcript {}",
-            status_text(out.status, limits.wall_ms),
-            reference.as_ref().map_or("not stored", EvidenceRef::as_str)
-        );
-        let result = transcript.result.as_ref();
-        self.record(JobRecord {
-            job: kind,
-            playbook_id: playbook.id.clone(),
-            playbook_version: playbook.version.clone(),
-            transcript: reference.clone(),
-            status: status.clone(),
-            charged_micro_usd: charged,
-            cost_known: exited && judgement.cost_known,
-            subtype: result.map(|r| r.subtype.clone()),
-            num_turns: result.and_then(|r| r.num_turns),
-            model_usage: result.map(|r| r.model_usage.clone()).unwrap_or_default(),
-            permission_denials: result.map_or(0, |r| r.permission_denials),
-            refusals: out.refusals.clone(),
-            max_line_values: transcript.max_line_values,
-            playbook_lines_withheld: transcript.playbook_lines_withheld,
-        });
-        let failed = out.status != ExitStatus::Code(0) || !problems.is_empty();
-        match (transcript.result, reference) {
-            (Some(result), Some(reference)) if !failed => Ok(Done {
-                result,
-                base,
-                start,
-                export,
-                test_paths: Vec::new(),
-                charged,
-                status,
-                transcript: reference,
-            }),
-            (_, reference) => {
-                if !out.stderr.iter().all(u8::is_ascii_whitespace) {
-                    problems.push(format!(
-                        "error output: {}",
-                        self.redactor.stderr_detail(&out.stderr)
-                    ));
-                }
-                let named = reference.map_or(Transcript::NotStored, Transcript::Stored);
-                Err(
-                    JobFailure::new(&self.clean(&problems.join("; ")), &status, charged)
-                        .with_transcript(named),
-                )
-            }
-        }
-    }
-
-    /// ` at <path>` for the first entry of an exported workspace whose path
-    /// or content holds the token, the path redacted; empty when the
-    /// export is not in the workspace format.
-    fn token_path(&self, export: &[u8]) -> String {
-        let Ok(workspace) = Workspace::<TreeRule>::decode(export, DEFAULT_MAX_NODES) else {
-            return String::new();
-        };
-        workspace
-            .iter()
-            .find(|(path, _, data)| {
-                self.redactor.contains_token(path.as_bytes()) || self.redactor.contains_token(data)
-            })
-            .map(|(path, _, _)| {
-                format!(
-                    " at {}",
-                    self.redactor.redact_bytes(path.as_bytes()).escape_ascii()
-                )
-            })
-            .unwrap_or_default()
-    }
-
-    fn record(&self, record: JobRecord) {
-        lock(&self.records).push(record);
-    }
-
-    /// A failure after claude ran, charged what the job cost and naming
-    /// its stored transcript.
     fn after(&self, done: &Done, detail: &str) -> JobFailure {
-        JobFailure::new(&self.clean(detail), &done.status, done.charged)
-            .with_transcript(Transcript::Stored(done.transcript.clone()))
+        self.jobs.after(done, detail)
     }
 
-    /// The diff of a code-writing job: against its start, which must not
-    /// be empty and must leave every path of the reproduction test as it
-    /// was, and against the base, which is returned.
     fn written(&self, done: &Done) -> Result<Written, JobFailure> {
-        let Some(export) = &done.export else {
-            return Err(self.after(done, "the job exported no workspace"));
-        };
-        let from_start = self
-            .git
-            .diff(&done.start, export)
-            .map_err(|e| self.after(done, &format!("the diff failed: {e}")))?;
-        if from_start.is_empty() {
-            return Err(self.after(done, "the job changed nothing"));
-        }
-        if !done.test_paths.is_empty() {
-            self.test_unchanged(done, &from_start)?;
-        }
-        let content = if done.start == done.base {
-            from_start
-        } else {
-            self.git
-                .diff(&done.base, export)
-                .map_err(|e| self.after(done, &format!("the diff failed: {e}")))?
-        };
-        if self.redactor.contains_token(&content) {
-            return Err(self.after(done, "the diff holds the credential"));
-        }
-        if self.redactor.contains_playbook_bytes(&content) {
-            return Err(self.after(done, "the diff holds a playbook text"));
-        }
-        Ok(Written {
-            content,
-            cost_micro_usd: done.charged,
-            transcript: Transcript::Stored(done.transcript.clone()),
-        })
-    }
-}
-
-impl ClaudeCodeAgent<'_> {
-    /// Fails the job when `from_start`, the diff from the job's start,
-    /// changes a path of the reproduction test: its content, its mode or
-    /// its kind, or removes it (ADR-053, D1). The detail names the path,
-    /// never content.
-    fn test_unchanged(&self, done: &Done, from_start: &[u8]) -> Result<(), JobFailure> {
-        let after = self.git.apply(&done.start, from_start).map_err(|e| {
-            self.after(done, &format!("checking the reproduction test failed: {e}"))
-        })?;
-        let patch = match self.git.patch_between(&done.start, &after) {
-            Ok(Ok(patch)) => patch,
-            Ok(Err(unreadable)) => {
-                return Err(self.after(
-                    done,
-                    &format!(
-                        "the job changed a path that is not UTF-8 ({unreadable:?}), so the \
-                         reproduction test cannot be checked"
-                    ),
-                ));
-            }
-            Err(e) => {
-                return Err(
-                    self.after(done, &format!("checking the reproduction test failed: {e}"))
-                );
-            }
-        };
-        match patch
-            .changes
-            .iter()
-            .find(|c| done.test_paths.contains(&c.path))
-        {
-            Some(change) => Err(self.after(
-                done,
-                &format!("the job changed the reproduction test at {}", change.path),
-            )),
-            None => Ok(()),
-        }
+        self.jobs.written(done)
     }
 }
 
@@ -741,14 +318,14 @@ impl Agent for ClaudeCodeAgent<'_> {
         if let boneli_domain::TriageVerdict::NeedsInformation { questions } = &verdict
             && questions
                 .iter()
-                .any(|q| self.redactor.contains_token(q.as_bytes()))
+                .any(|q| self.jobs.redactor.contains_token(q.as_bytes()))
         {
             return Err(self.after(&done, "a question holds the credential"));
         }
         if let boneli_domain::TriageVerdict::NeedsInformation { questions } = &verdict
             && questions
                 .iter()
-                .any(|q| self.redactor.contains_playbook_bytes(q.as_bytes()))
+                .any(|q| self.jobs.redactor.contains_playbook_bytes(q.as_bytes()))
         {
             return Err(self.after(&done, "a question holds a playbook text"));
         }
@@ -786,20 +363,25 @@ impl Agent for ClaudeCodeAgent<'_> {
         let (analysis, citations) =
             root_cause(done.result.structured_output.as_ref(), &request.base)
                 .map_err(|e| self.after(&done, &e.to_string()))?;
-        let leaked = self.redactor.contains_token(&analysis)
+        let leaked = self.jobs.redactor.contains_token(&analysis)
             || citations.iter().any(|c| {
-                self.redactor.contains_token(c.path.as_bytes())
-                    || self.redactor.contains_token(c.quote.as_bytes())
+                self.jobs.redactor.contains_token(c.path.as_bytes())
+                    || self.jobs.redactor.contains_token(c.quote.as_bytes())
             });
         if leaked {
             return Err(self.after(&done, "the analysis or a citation holds the credential"));
         }
-        if self.redactor.contains_playbook_bytes(&analysis) {
+        if self.jobs.redactor.contains_playbook_bytes(&analysis) {
             return Err(self.after(&done, "the analysis holds a playbook text"));
         }
         if citations.iter().any(|c| {
-            self.redactor.contains_playbook_bytes(c.path.as_bytes())
-                || self.redactor.contains_playbook_bytes(c.quote.as_bytes())
+            self.jobs
+                .redactor
+                .contains_playbook_bytes(c.path.as_bytes())
+                || self
+                    .jobs
+                    .redactor
+                    .contains_playbook_bytes(c.quote.as_bytes())
         }) {
             return Err(self.after(&done, "a citation holds a playbook text"));
         }
@@ -825,14 +407,19 @@ impl Agent for ClaudeCodeAgent<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::credential::tests::{holds_part_of, random_token};
     use crate::invocation::tests::{base, playbooks};
     use crate::layer::{BINARY_DIR, BINARY_PATH, BINARY_PROGRAM};
+    use crate::pod_job::{lock, status_text};
     use boneli_app::{
         BranchName, CommitInfo, ContainerName, GitError, RelativePath, RootfsRef, ServiceRefusals,
         TreePath, contract,
+    };
+    use boneli_app::{
+        CheckoutId, ExecResult, ExitStatus, Phase, SandboxError, SandboxId, SandboxSpec,
+        WorkspaceBytes,
     };
     use boneli_domain::{Patch, TicketSource, TriageVerdict, UnreadablePath};
     use boneli_memory::{
@@ -840,20 +427,21 @@ mod tests {
         pack_tree,
     };
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
-    const CAP: u64 = 1_000_000;
-    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-    const WALL_MS: u64 = 60_000;
+    pub(crate) const CAP: u64 = 1_000_000;
+    pub(crate) const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    pub(crate) const WALL_MS: u64 = 60_000;
     const OUTPUT_BYTES: u64 = 1 << 20;
     /// The reproduction test the `test` sample of the contract suite
     /// stands for: `MemoryGit` applies only its own diff format.
     const TEST_PATH: &str = "tests/repro.test";
 
-    fn tree_path(path: &str) -> TreePath {
+    pub(crate) fn tree_path(path: &str) -> TreePath {
         TreePath::parse(path.as_bytes()).expect("path")
     }
 
-    fn relative(path: &str) -> RelativePath {
+    pub(crate) fn relative(path: &str) -> RelativePath {
         RelativePath::parse(path).expect("path")
     }
 
@@ -916,16 +504,16 @@ mod tests {
     /// failing `destroy` (after the pod is gone) when told to, and leaving
     /// the paths of `drop_on_export` out of an export, as a deletion in the
     /// pod would (`MemorySandbox` scripts no deletion).
-    struct Pods {
-        inner: MemorySandbox,
-        fail_destroy: bool,
+    pub(crate) struct Pods {
+        pub(crate) inner: MemorySandbox,
+        pub(crate) fail_destroy: bool,
         /// The claude exec fails with a sandbox error that echoes its
         /// argv, as an error naming the command would.
-        echo_argv: bool,
-        drop_on_export: Vec<TreePath>,
-        specs: Mutex<Vec<SandboxSpec>>,
-        created: Mutex<Vec<SandboxId>>,
-        destroyed: Mutex<Vec<SandboxId>>,
+        pub(crate) echo_argv: bool,
+        pub(crate) drop_on_export: Vec<TreePath>,
+        pub(crate) specs: Mutex<Vec<SandboxSpec>>,
+        pub(crate) created: Mutex<Vec<SandboxId>>,
+        pub(crate) destroyed: Mutex<Vec<SandboxId>>,
     }
 
     impl Sandbox for Pods {
@@ -987,9 +575,9 @@ mod tests {
     }
 
     /// `MemoryEvidence` whose `put` fails when told to.
-    struct Store {
-        inner: MemoryEvidence,
-        fail: bool,
+    pub(crate) struct Store {
+        pub(crate) inner: MemoryEvidence,
+        pub(crate) fail: bool,
     }
 
     impl Evidence for Store {
@@ -1011,15 +599,15 @@ mod tests {
 
     /// What the fake claude does in one job.
     #[derive(Clone)]
-    struct Claude {
-        status: ExitStatus,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-        runs_ms: u64,
-        writes: Vec<(RelativePath, Write)>,
+    pub(crate) struct Claude {
+        pub(crate) status: ExitStatus,
+        pub(crate) stdout: Vec<u8>,
+        pub(crate) stderr: Vec<u8>,
+        pub(crate) runs_ms: u64,
+        pub(crate) writes: Vec<(RelativePath, Write)>,
     }
 
-    fn line(text: &str) -> Vec<u8> {
+    pub(crate) fn line(text: &str) -> Vec<u8> {
         let mut out = text.as_bytes().to_vec();
         out.push(b'\n');
         out
@@ -1027,7 +615,7 @@ mod tests {
 
     /// A transcript of an init line and a `success` result costing 0.01
     /// USD, with `structured` as its output when given.
-    fn transcript(structured: Option<&str>) -> Vec<u8> {
+    pub(crate) fn transcript(structured: Option<&str>) -> Vec<u8> {
         let output = structured.map_or(String::new(), |s| format!(",\"structured_output\":{s}"));
         let mut out = line(r#"{"type":"system","subtype":"init","tools":["Bash","Read"]}"#);
         out.extend(line(&format!(
@@ -1036,20 +624,22 @@ mod tests {
         out
     }
 
-    const COST: u64 = 10_000;
+    pub(crate) const COST: u64 = 10_000;
     const READY: &str = r#"{"verdict":"ready","questions":[]}"#;
     const CAUSE: &str = r#"{"analysis":"x is one","citations":[{"path":"src/a.rs","line":1,"quote":"let x = 1;"}]}"#;
+    pub(crate) const PROPOSAL: &str = r#"{"kind":"proposal","config":"name = \"app\"\n","suites":[{"name":"unit","runner":"node:test"}],"question":""}"#;
 
     fn notes(content: &[u8]) -> Vec<(RelativePath, Write)> {
         vec![(relative("notes.txt"), Write::File(content.to_vec()))]
     }
 
     /// The fake claude of a job that succeeds.
-    fn succeeding(kind: JobKind) -> Claude {
+    pub(crate) fn succeeding(kind: JobKind) -> Claude {
         let (structured, writes) = match kind {
             JobKind::Triage => (Some(READY), Vec::new()),
             JobKind::RootCause => (Some(CAUSE), Vec::new()),
             JobKind::Reproduction | JobKind::Fix => (None, notes(b"one\nchecked\n")),
+            JobKind::Environment => (Some(PROPOSAL), Vec::new()),
         };
         Claude {
             status: ExitStatus::Code(0),
@@ -1060,7 +650,7 @@ mod tests {
         }
     }
 
-    fn exiting(code: i32) -> Claude {
+    pub(crate) fn exiting(code: i32) -> Claude {
         Claude {
             status: ExitStatus::Code(code),
             stdout: Vec::new(),
@@ -1070,18 +660,18 @@ mod tests {
         }
     }
 
-    fn limits() -> Limits {
+    pub(crate) fn limits() -> Limits {
         Limits {
             wall_ms: WALL_MS,
             output_bytes: OUTPUT_BYTES,
         }
     }
 
-    fn container() -> ContainerName {
+    pub(crate) fn container() -> ContainerName {
         ContainerName::parse("app").expect("name")
     }
 
-    fn pod_limits() -> PodLimits {
+    pub(crate) fn pod_limits() -> PodLimits {
         PodLimits {
             memory_bytes: 1 << 30,
             processes: 64,
@@ -1180,7 +770,7 @@ mod tests {
     }
 
     /// The base commit's files.
-    fn files() -> Tree {
+    pub(crate) fn files() -> Tree {
         [
             ("notes.txt", b"one\n".to_vec()),
             ("src/a.rs", b"let x = 1;\n".to_vec()),
@@ -1223,7 +813,7 @@ mod tests {
             ends: Vec::new(),
         };
         for kind in JobKind::ALL {
-            for command in probe.invocation.setup_commands("{}") {
+            for command in probe.jobs.invocation.setup_commands("{}") {
                 let result = ExecResult {
                     status: writer,
                     stdout: Vec::new(),
@@ -1234,7 +824,10 @@ mod tests {
                 programs.insert((p.name.clone(), p.args.clone()), p);
             }
             let fake = claude(kind);
-            let command = probe.invocation.claude_command(kind);
+            let command = probe
+                .jobs
+                .invocation
+                .claude_command(kind, config.playbooks.get(kind).expect("playbook"));
             let result = ExecResult {
                 status: fake.status,
                 stdout: fake.stdout,
@@ -1304,7 +897,7 @@ mod tests {
         world_with(claude, |_| {}, ExitStatus::Code(0), files())
     }
 
-    fn sha() -> CommitSha {
+    pub(crate) fn sha() -> CommitSha {
         CommitSha::parse(SHA).expect("sha")
     }
 
@@ -1356,6 +949,7 @@ mod tests {
             JobKind::Reproduction => reproduction(agent).map(|_| ()),
             JobKind::RootCause => cause(agent).map(|_| ()),
             JobKind::Fix => fix(agent).map(|_| ()),
+            JobKind::Environment => panic!("not a job of the Agent port"),
         }
         .expect_err("the job fails")
     }
@@ -1447,6 +1041,7 @@ mod tests {
                 JobKind::Triage => Some(READY),
                 JobKind::RootCause => Some(CAUSE),
                 JobKind::Reproduction | JobKind::Fix => None,
+                JobKind::Environment => Some(PROPOSAL),
             };
             assert_eq!(stored(&world, record, answer), transcript(structured));
         }
@@ -1877,6 +1472,7 @@ mod tests {
                     JobKind::Reproduction => reproduction(&agent).map(|_| ()),
                     JobKind::RootCause => cause(&agent).map(|_| ()),
                     JobKind::Fix => fix(&agent).map(|_| ()),
+                    JobKind::Environment => Ok(()),
                 };
             }
             assert_eq!(lock(&world.sandbox.created).len(), 4, "{name}");
@@ -2447,7 +2043,7 @@ mod tests {
     /// The fix playbook's system text: written by a command in the pod,
     /// it is raw in the export.
     fn fix_system() -> String {
-        playbooks().get(JobKind::Fix).system.clone()
+        playbooks().fix().system.clone()
     }
 
     #[test]
@@ -2526,7 +2122,11 @@ mod tests {
     #[test]
     fn playbook_text_in_the_diff_fails_the_job() {
         let world = scripted(succeeding);
-        let system = playbooks().get(JobKind::Reproduction).system.clone();
+        let system = playbooks()
+            .get(JobKind::Reproduction)
+            .expect("playbook")
+            .system
+            .clone();
         let git = JoiningGit {
             inner: &world.git,
             extra: system.clone().into_bytes(),

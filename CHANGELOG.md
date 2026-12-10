@@ -2210,6 +2210,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ones, the counted case kinds with load lines, a report edit that
   clears nested failures, and a record of every workspace it was
   given.
+- The environment builder, part 7 of 8 (#14, ADR-072 D11):
+  `ClaudeCodeBuilder` in `boneli-agent-claude-code` implements
+  `EnvironmentAgent` from a `BuilderConfig` with one playbook. The job
+  `propose_environment` runs as the debugging jobs do (ADR-053 D2 to D5,
+  D9, D10), through a pod-job module both adapters now share: tools
+  `Bash,Read`, nothing exported, the request `boneli-environment-request
+  1` with the policy, the runners, the handed-over feedback (each detail
+  cut to 8,192 bytes, no evidence reference) and the last configuration,
+  and the answer per `ENVIRONMENT_SCHEMA`: a configuration of at most
+  262,144 bytes with its suite plans,
+  or a question of at most 4,096 bytes (1,024 characters in the schema,
+  whose `if`/`then`/`else` closes each kind's variant, so claude's own
+  check makes the model correct a mismatch; its not-blank pattern is
+  the domain's `is_blank`, `NOT_BLANK_PATTERN`). Plans go to the build as
+  written, whose `Check` refuses one it cannot plant with feedback; any
+  other answer outside the rules, or one holding the token or a playbook
+  text, fails the job after claude ran. Feedback details are cut in the
+  middle (`build_bounds::cap_middle`). `ProposalReport` and the build
+  log's `ProposalWritten` carry the job's `Transcript` (ADR-069); a
+  reference over 1 KiB fails the job. `Playbooks::get` and
+  `JobLimits::get` return an `Option`. The sandbox target's
+  `agent::real` check T13 runs the job on the pinned binary against the
+  fake Messages API. The live test `boneli_acceptance_claude_code` runs
+  an environment job after triage and the fix (3 USD per pass at most).
 - The environment builder, part 6 of 8 (#14, ADR-072 D10): build logs in
   `boneli-store-fs`. `FsStore` implements `BuildStore` in
   `builds/<SHA-256 of the build id>.log`, under the run logs' rules
