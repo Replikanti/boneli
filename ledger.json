@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "dcfe580b",
    "pr": 276,
-   "note": "PR #276 open",
-   "updated_at": "2026-12-10T17:33:05+00:00",
+   "note": "PRs 1-7/9 merged (#263-#275); new part 8 (J5 node:test + image reuse) planning; part 9 acceptance draft #276",
+   "updated_at": "2026-12-10T18:03:50+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T07:47:15+00:00",
-   "issue": 259,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "f73e548a",
-   "note": null
-  },
-  {
    "at": "2026-12-09T08:01:41+00:00",
    "issue": 259,
    "from": "implementing",
@@ -3305,6 +3297,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #277 open"
+  },
+  {
+   "at": "2026-12-10T18:03:50+00:00",
+   "issue": 14,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "dcfe580b",
+   "note": "PRs 1-7/9 merged (#263-#275); new part 8 (J5 node:test + image reuse) planning; part 9 acceptance draft #276"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T17:43:11+00:00",
+ "updated_at": "2026-12-10T18:03:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
