@@ -2178,7 +2178,8 @@ mod tests {
                 },
             ))
         };
-        let seen: Vec<(&str, &str, Option<(usize, Place)>)> = got
+        type Seen<'a> = (&'a str, &'a str, Option<(usize, Place)>);
+        let seen: Vec<Seen<'_>> = got
             .iter()
             .map(|f| (f.file.as_str(), f.runner.name.as_str(), f.place.clone()))
             .collect();
