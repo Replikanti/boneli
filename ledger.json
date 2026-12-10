@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "dcfe580b",
-   "pr": 268,
-   "note": "PRs 1-4/8 merged (#263, #264, #267, #268); PR 5 in progress",
-   "updated_at": "2026-12-10T02:09:37+00:00",
+   "pr": 273,
+   "note": "PRs 1-4/8 merged (#263, #264, #267, #268); PR 5 #273 in review",
+   "updated_at": "2026-12-10T03:08:38+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T00:03:55+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "6aa4b29a",
-   "note": "PR 1 merged (#239); PR 2 (boneli-verifier-replica, citations + reproduction gate) implementing"
-  },
-  {
    "at": "2026-12-09T00:10:20+00:00",
    "issue": 259,
    "from": null,
@@ -3305,6 +3297,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #272 open"
+  },
+  {
+   "at": "2026-12-10T03:08:38+00:00",
+   "issue": 14,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "dcfe580b",
+   "note": "PRs 1-4/8 merged (#263, #264, #267, #268); PR 5 #273 in review"
   }
  ],
  "open": [
@@ -3330,7 +3330,7 @@
   271
  ],
  "xopen": [],
- "updated_at": "2026-12-10T03:02:55+00:00",
+ "updated_at": "2026-12-10T03:08:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
