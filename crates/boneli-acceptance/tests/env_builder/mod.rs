@@ -486,8 +486,18 @@ pub const FRAGMENT_BYTES: usize = 32;
 /// alone could never match).
 pub struct Fragments {
     token: String,
-    windows: std::collections::HashSet<Vec<u8>>,
+    /// The hash of every window of every form: a collision only
+    /// withholds a line that holds no fragment.
+    windows: std::collections::HashSet<u64>,
     texts: Vec<String>,
+}
+
+/// A window's hash for [`Fragments`].
+fn window_hash(window: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    window.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Fragments {
@@ -497,18 +507,32 @@ impl Fragments {
             // Each text as a printed line may hold it: raw, as `shown`
             // escapes a detail (`char::escape_debug`: `'`, `"`, `\` and
             // line breaks), and as `{:?}` escapes a string in a list or
-            // the failure list (review run 2 of #276, finding 1).
-            let debug = format!("{text:?}");
-            let forms = [
-                text.clone(),
-                text.chars()
-                    .flat_map(char::escape_debug)
-                    .collect::<String>(),
-                debug[1..debug.len() - 1].to_owned(),
-            ];
+            // the failure list (review run 2 of #276, finding 1); each of
+            // these in two bases, the text itself and its `escape_ascii`
+            // form, the form a pod step's detail gives a command's output
+            // (`readback::tail`; review run 3, finding 1); and each escape
+            // applied twice, since the failure list prints a `shown`
+            // detail with `{:?}`.
+            let escapes = |form: &str| {
+                let debug = format!("{form:?}");
+                [
+                    form.chars()
+                        .flat_map(char::escape_debug)
+                        .collect::<String>(),
+                    debug[1..debug.len() - 1].to_owned(),
+                ]
+            };
+            let mut forms = Vec::new();
+            for base in [text.clone(), text.as_bytes().escape_ascii().to_string()] {
+                for once in escapes(&base) {
+                    forms.extend(escapes(&once));
+                    forms.push(once);
+                }
+                forms.push(base);
+            }
             for form in &forms {
                 for window in form.as_bytes().windows(FRAGMENT_BYTES) {
-                    windows.insert(window.to_vec());
+                    windows.insert(window_hash(window));
                 }
             }
         }
@@ -529,7 +553,7 @@ impl Fragments {
             || line
                 .as_bytes()
                 .windows(FRAGMENT_BYTES)
-                .any(|w| self.windows.contains(w))
+                .any(|w| self.windows.contains(&window_hash(w)))
     }
 }
 
@@ -880,6 +904,35 @@ mod fragments {
         assert!(
             secrets.held(&format!("{:#?}", vec![detail])),
             "pretty debug"
+        );
+        // Review run 3 of #276, finding 1: a pod step's detail carries a
+        // command's output as `readback::tail` gives it, `escape_ascii`,
+        // so a quote with a non-ASCII character (a typographic apostrophe,
+        // an em dash) at most every 31 bytes is caught in that form, as
+        // `shown` prints it, and in a failure printed with `{:?}`.
+        let curly = "Never rerun a repository\u{2019}s failing test \u{2014} don\u{2019}t add a retry to a suite\u{2019}s command \u{2014} keep it.".to_owned();
+        let secrets = Fragments::new("", std::slice::from_ref(&curly));
+        let quote = &curly[..80];
+        let gaps: Vec<usize> = quote
+            .match_indices(|c: char| !c.is_ascii())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            gaps.windows(2).all(|w| w[1] - w[0] < FRAGMENT_BYTES),
+            "{gaps:?}"
+        );
+        assert!(gaps[0] < FRAGMENT_BYTES && quote.len() - gaps[gaps.len() - 1] < FRAGMENT_BYTES);
+        let detail = boneli_replica_toml::readback::tail(
+            format!("sh: 1: {quote}: not found").as_bytes(),
+            4096,
+        );
+        assert!(detail.contains("\\xe2\\x80\\x99"), "{detail}");
+        assert!(secrets.held(&detail), "escape_ascii");
+        let printed = crate::support::env_builder::shown(&detail);
+        assert!(secrets.held(&printed), "shown of escape_ascii");
+        assert!(
+            secrets.held(&format!("{:?}", vec![printed])),
+            "debug of shown"
         );
         // An empty text or token holds nothing.
         let none = Fragments::new("", &[String::new()]);

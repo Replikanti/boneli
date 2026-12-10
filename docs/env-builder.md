@@ -180,13 +180,14 @@ runs in P1, one baseline and one single run in P2, and two file runs.
 The live acceptance's budget: model `sonnet`, `--max-turns 40`, 2 USD and
 30 min per job, 16 attempts, 32 USD and 30,000,000 ms per build (16 × (30
 min + 1 min of pods) + 3 min of first pulls, rounded up). Measured on the
-fixture (two runs on an x86_64 dev host, playbook v0, ADR-072 D14): the
-agent build was `Ready` on its first attempt both times, for 83,814 and
-36,360 µUSD (one job of 5 turns, 15.9 and 21.1 s), 31.4 and 44.0 s in
-all, of which the judge took 11.4 and 18.6 s; the operator build took
-38.6 and 44.2 s, most of it `npm ci`; the whole test took 134 and 175 s
-with the image pull. The counted cases added 1.0 s to a baseline of the
-fixture's 2 test files against a plain run of the same configuration. Real repositories cost more: #15 measures
+fixture (three runs on an x86_64 dev host, playbook v0, ADR-072 D14):
+the agent build was `Ready` on its first attempt every time, for 83,814,
+36,360 and 35,320 µUSD (one job of 5 turns, 15.9 to 21.1 s), 31.4 to
+44.0 s in all, of which the judge took 11.4 to 18.6 s; the operator
+build took 38.6 to 44.2 s, most of it `npm ci`; the whole test took 134
+to 175 s with the image pull. The counted cases added 1.0 and 1.1 s to a
+baseline of the fixture's 2 test files against a plain run of the same
+configuration. Real repositories cost more: #15 measures
 Cal.diy and Documenso by the agent first.
 
 ## The live acceptance
@@ -239,7 +240,10 @@ begin ====` and its `end` line, then fails naming every criterion that
 did not hold. It never prints a proposal, a question, a transcript, the
 token or a playbook text: a line or failure that holds the token or any
 32 bytes of a playbook text suppresses the block (or is withheld from
-the failure list) and fails the run (ADR-072 D14). The playbook is named
+the failure list) and fails the run (ADR-072 D14). It looks for each
+text as printed lines can carry it: raw, in the `escape_ascii` form of
+a pod step's output, and as `shown` and `{:?}` escape either, once or
+twice; the raw details behind the escaped ones are checked too. The playbook is named
 by the first 64 bits of the SHA-256 of its two texts
 (`playbook.version`). The build logs, with the agent's proposals, and
 the egress logs lie in a private directory outside the target directory
@@ -266,8 +270,11 @@ ends or panics; a killed run's is removed by the next run. The lines:
 - `agent.counted_cost`: the counted runs' mean baseline against the
   plain baseline of the same configuration, what the counted cases add.
 - `agent.attempt.<n>` of the adopted attempt: what the build's events
-  show of the judge (the trial and confirmations green, the plant
-  observations, the tally sessions); without them the run fails.
+  show of the judge: the trial and both confirmations green, the domain
+  judge (`build_judge::judge`) rerun on the logged plant observations
+  for the trial's suites and sound, and at least 4 tally sessions closed
+  in that attempt (counted per attempt, not per build); without them
+  the run fails.
 - `agent.job.<n>`: each environment job's status, turns, charge,
   permission denials and refused calls.
 - `agent.api_egress`: the API connections of every job.
