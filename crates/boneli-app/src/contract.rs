@@ -3324,6 +3324,7 @@ pub mod git {
         "unchanged-snapshot-empty-diff",
         "added-file",
         "removed-file",
+        "files-list-the-tree",
         "apply-mismatch-fails",
         "workspace-metadata-inert",
         "push-reads-back",
@@ -3336,6 +3337,7 @@ pub mod git {
         "patch-added-removed",
         "patch-unknown-checkout",
         "patch-uncitable-paths",
+        "with-files-extends-the-tree",
     ];
 
     /// The sub-checks of `workspace-metadata-inert`, each with its own
@@ -3455,6 +3457,7 @@ pub mod git {
         unchanged_snapshot_empty_diff(&make())?;
         added_file(&make(), &edit)?;
         removed_file(&make(), &edit)?;
+        files_list_the_tree(&make(), &edit)?;
         apply_mismatch_fails(&make(), &edit)?;
         workspace_metadata_inert(&make(), &edit, &retarget, tripwire)?;
         push_reads_back(&make(), &edit, remote)?;
@@ -3466,7 +3469,9 @@ pub mod git {
         patch_full_sides(&make(), &edit)?;
         patch_added_removed(&make(), &edit)?;
         patch_unknown_checkout(&make())?;
-        patch_uncitable_paths(&make(), &edit)
+        patch_uncitable_paths(&make(), &edit)?;
+        // Last: it reads its result through `patch_between`.
+        with_files_extends_the_tree(&make())
     }
 
     /// A content path as the `edit` hook takes it.
@@ -3622,6 +3627,151 @@ pub mod git {
         let clause = "removed-file";
         let (_, after) = changed(r, clause, |snapshot| edit(snapshot, &tree(&r.path), None))?;
         expect_read(r, clause, &after, &r.path, None)
+    }
+
+    /// `files` lists a checkout's tree: the fixture's file is in the
+    /// base's list and its missing path is not, a file an applied diff
+    /// adds is in the new checkout's list and nothing else changed, the
+    /// other entries are the same in both and name no listed file, and
+    /// each list is in strictly ascending byte order (ADR-072, D13: the
+    /// builder puts its blocks into the files of this list and refuses a
+    /// test name among the other entries).
+    fn files_list_the_tree<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
+        let clause = "files-list-the-tree";
+        let (base, after) = changed(r, clause, |snapshot| {
+            edit(snapshot, &tree(&r.missing), Some(&r.edited))
+        })?;
+        let listed_before = call(clause, "files", r.adapter.files(&base))?;
+        let listed_now = call(clause, "files", r.adapter.files(&after))?;
+        for (which, listed) in [
+            ("the base's", &listed_before),
+            ("the applied checkout's", &listed_now),
+        ] {
+            let list = &listed.files;
+            ensure(
+                list.windows(2)
+                    .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes()),
+                PORT,
+                clause,
+                || format!("{which} files are not in strictly ascending order: {list:?}"),
+            )?;
+            let others = &listed.others;
+            ensure(
+                others.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes())
+                    && !others
+                        .iter()
+                        .any(|o| list.iter().any(|f| f.as_str().as_bytes() == o.as_bytes())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{which} other entries are not strictly ascending or name a listed file: \
+                         {others:?}"
+                    )
+                },
+            )?;
+        }
+        ensure(
+            listed_before.others == listed_now.others,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "a diff that adds a file changed the other entries from {:?} to {:?}",
+                    listed_before.others, listed_now.others
+                )
+            },
+        )?;
+        let (before, now) = (listed_before.files, listed_now.files);
+        ensure(
+            before.contains(&r.path) && !before.contains(&r.missing),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the base's files {before:?} must hold {:?} and not {:?}",
+                    r.path, r.missing
+                )
+            },
+        )?;
+        let mut want = before.clone();
+        want.push(r.missing.clone());
+        want.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+        ensure(now == want, PORT, clause, || {
+            format!(
+                "after a diff that adds {:?} the files are {now:?}, expected {want:?}",
+                r.missing
+            )
+        })
+    }
+
+    /// `with_files` makes a new checkout with the files written (ADR-072,
+    /// D13): the base's file holds the new bytes in its own kind, a path
+    /// that had nothing becomes a file with the directories it needs, the
+    /// base reads as before, and `patch_between` gives exactly those two
+    /// changes. A path beneath a file and repository metadata are errors.
+    fn with_files_extends_the_tree<G: Git>(r: &Repository<G>) -> Result<(), Violation> {
+        let clause = "with-files-extends-the-tree";
+        let base = checkout(r, clause)?;
+        let mut grown = r.content.clone();
+        grown.extend_from_slice(b"\nwith files\n");
+        let deep = RelativePath::parse(&format!("{}-dir/deeper/new", r.missing.as_str()))
+            .map_err(|e| violation(PORT, clause, format!("the fixture's missing path: {e:?}")))?;
+        let files = [
+            (r.path.clone(), grown.clone()),
+            (deep.clone(), b"new file\n".to_vec()),
+        ];
+        let made = call(clause, "with_files", r.adapter.with_files(&base, &files))?;
+        expect_read(r, clause, &made, &r.path, Some(&grown))?;
+        expect_read(r, clause, &made, &deep, Some(b"new file\n"))?;
+        expect_read(r, clause, &base, &r.path, Some(&r.content))?;
+        expect_read(r, clause, &base, &deep, None)?;
+        let patch = call(
+            clause,
+            "patch_between",
+            r.adapter.patch_between(&base, &made),
+        )?
+        .map_err(|e| violation(PORT, clause, format!("patch_between refused: {e:?}")))?;
+        let mut want = vec![r.path.as_str(), deep.as_str()];
+        want.sort_unstable();
+        let got: Vec<&str> = patch.changes.iter().map(|c| c.path.as_str()).collect();
+        ensure(got == want, PORT, clause, || {
+            format!("with_files changed {got:?}, expected {want:?}")
+        })?;
+        let kept = patch
+            .changes
+            .iter()
+            .find(|c| c.path == r.path.as_str())
+            .is_some_and(
+                |c| matches!((&c.before, &c.after), (Some(b), Some(a)) if a.kind == b.kind),
+            );
+        ensure(kept, PORT, clause, || {
+            format!("with_files changed the kind of {:?}: {patch:?}", r.path)
+        })?;
+        let beneath = RelativePath::parse(&format!("{}/beneath", r.path.as_str()))
+            .map_err(|e| violation(PORT, clause, format!("a path beneath the file: {e:?}")))?;
+        let refused = r
+            .adapter
+            .with_files(&base, &[(beneath.clone(), b"x".to_vec())]);
+        ensure(refused.is_err(), PORT, clause, || {
+            format!(
+                "with_files of {beneath:?}, beneath a file, gave {refused:?}, expected an error"
+            )
+        })?;
+        if let Some((metadata, bytes)) = r.metadata.first() {
+            let refused = r
+                .adapter
+                .with_files(&base, &[(metadata.clone(), bytes.clone())]);
+            ensure(refused.is_err(), PORT, clause, || {
+                format!(
+                    "with_files of the metadata {metadata:?} gave {refused:?}, expected an error"
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken
@@ -7677,7 +7827,6 @@ pub mod build_store {
         let plan = SuitePlan {
             suite: text(0),
             runner: text(1),
-            plant_dir: text(2),
         };
         let exemption = ExemptionRecord {
             container: text(3),

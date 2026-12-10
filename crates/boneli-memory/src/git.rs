@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
-    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreePath,
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
 };
 use boneli_domain::{Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -350,6 +350,59 @@ impl Git for MemoryGit {
         path: &RelativePath,
     ) -> Result<Option<Vec<u8>>, GitError> {
         Ok(self.tree(checkout)?.get(&TreePath::from(path)).cloned())
+    }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<TreeFiles, GitError> {
+        // Every entry of a memory tree is a file; the tree's order is the
+        // paths' byte order. A path the citation rule refuses is an other
+        // entry.
+        let mut listed = TreeFiles::default();
+        for path in self.tree(checkout)?.keys() {
+            match path.citable() {
+                Ok(file) => listed.files.push(file),
+                Err(_) => listed.others.push(path.clone()),
+            }
+        }
+        Ok(listed)
+    }
+
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        let from = self.get(checkout)?;
+        let mut tree = from.tree.clone();
+        for (n, (path, bytes)) in files.iter().enumerate() {
+            let at = TreePath::from(path);
+            let raw = at.as_bytes();
+            if at.is_repository_metadata() {
+                return Err(failed(format!(
+                    "file {n}: {:?} is repository metadata",
+                    path.as_str()
+                )));
+            }
+            // Every entry of a memory tree is a file: one at a proper
+            // ancestor makes the path lie beneath a file, one beneath the
+            // path makes it a directory.
+            let beneath_file = raw
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'/')
+                .any(|(i, _)| TreePath::parse(&raw[..i]).is_ok_and(|p| tree.contains_key(&p)));
+            let directory = tree.keys().any(|k| {
+                let k = k.as_bytes();
+                k.len() > raw.len() && k.starts_with(raw) && k[raw.len()] == b'/'
+            });
+            if beneath_file || directory {
+                return Err(failed(format!(
+                    "file {n}: {:?} lies beneath a file or is a directory",
+                    path.as_str()
+                )));
+            }
+            tree.insert(at, bytes.clone());
+        }
+        Ok(self.checkout(Checkout { tree, ..from }))
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {

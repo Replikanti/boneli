@@ -410,6 +410,16 @@ impl Git for FixtureGit {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.inner.read(checkout, path)
     }
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.inner.files(checkout)
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.inner.with_files(checkout, files)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.inner.snapshot(checkout)
     }

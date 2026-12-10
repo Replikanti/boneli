@@ -23,8 +23,9 @@ The issue lands in eight pull requests, and each adds its decisions here
    tally that counts the planted cases' executions (D12, numbered after
    the decisions parts 6 and 7 add, since review run 1 of part 4 called
    for it);
-5. planted runs that cannot be told apart from the counted runs (the
-   open case of D12);
+5. known-answer cases in every counted run, written by the runner into
+   the repository's test files before any step runs (D13, which closes
+   the open case of D12);
 6. build logs in `boneli-store-fs` (D10);
 7. the `EnvironmentAgent` port on Claude Code (D11);
 8. the live acceptance on the fixture, the operator guide, and this ADR
@@ -351,13 +352,13 @@ move and nothing is charged.
 The flow of an `Agent` source, one attempt:
 
 1. `Propose { commit, attempt, feedback }`: the agent answers with a
-   configuration and one `SuitePlan { suite, runner, plant_dir }` per
-   suite, or with a question, which ends the build as `Question`.
-2. `Try { attempt, config }`: check, prepare, open, integrity A, the
+   configuration and one `SuitePlan { suite, runner }` per suite
+   (`plant_dir` until part 5, D13), or with a question, which ends the build as `Question`.
+2. `Try { attempt, config, plans }`: check, prepare, open, integrity A, the
    baseline (run 1), integrity B (D9). The result is `Refused { step,
    detail }` or `Green { passed }` per suite, with the prepare's
    exemptions (D1) and egress summary.
-3. `Confirm { attempt, config, run }` for runs 2 and 3, each in a fresh
+3. `Confirm { attempt, config, run, plans }` for runs 2 and 3, each in a fresh
    pod from the trial's prepared layer.
 4. `Plant { attempt, config, plans }`: the judge's runs (D7).
 5. `Adopt { config, minimums, egress }` (D5). `Adopted` ends the build as
@@ -523,15 +524,17 @@ against a snapshot (`t.assert.snapshot`, `toMatchSnapshot`).
 
 The flaky case reads the directory of its own file (`t.filePath`, from
 Node 22.6; `import.meta.url` under vitest). There it takes the token
-whose name sorts last among the files that start with
-`boneli-plant-run-` and do not end with `.seen`. It creates the mark
+whose name sorts last among the files that start with its own file's
+name and `-run-` (`boneli-plant.test.js-run-`) and do not end with
+`.seen`, so two plant files of one directory never take each other's
+tokens (part 5, D13). It creates the mark
 `<token>.seen` exclusively (`flag: "wx"`): when it creates it, it fails;
 when the mark exists, or the create fails otherwise, it passes. With no
 token it passes too. The use case (part 4) plants, through `plant`,
 which refuses any existing entry, a fresh empty token beside the plant
-file before each P1 run. Its name is `boneli_app::plant_token(run, id)`,
-`boneli-plant-run-<run, two digits>-<a fresh id>`, so names sort in run
-order and a mark's name cannot be known before the run.
+file before each P1 run. Its name is `boneli_app::plant_token(file, run, id)`,
+`<plant file name>-run-<run, two digits>-<a fresh id>`, so names sort in
+run order and a mark's name cannot be known before the run.
 
 Every way around the token ends refused, never sound:
 - a mark made in advance passes the case;
@@ -549,9 +552,11 @@ the first execution in a copy and the second in place (`( cd <copy> &&
 cmd ) || cmd`). Both hide a racy repository test. Whatever the pod can
 write it can also put back, so the executions are counted outside it:
 every P1 case reports each execution to the runner first (D12). The
-count catches a rerun only where the rerun also happens in P1; review
-run 2 of part 4 showed configurations whose rerun never fires there
-(D12, the open case), for which part 5 is planned.
+count catches a rerun only where the rerun also happens in a counted
+pod; review run 2 of part 4 showed configurations whose rerun never
+fires in P1 (D12, the open case), so part 5 writes counted cases into
+the repository's test files in the trial and both confirmations too
+(D13).
 
 The `node:test` file imports its modules through a dynamic `import()`,
 which a CommonJS and an ES module file both accept, so one template
@@ -575,14 +580,17 @@ Node 22 has no option that retries a test inside the run. The `vitest`
 files, and vitest's `--retry`, `-u`, its writing of new snapshots without
 `CI` and the token under it, are measured in a pod by the live run of
 part 8; until then they rest on vitest's documented behaviour. With the
-tally line of D12 the planted files are 1,362 and 215 bytes
-(`node:test`) and 1,229 and 196 bytes (`vitest`), at most 2.1 % of D4's
-65,536-byte bound (869 and 855 bytes before D12). `plant_templates_fit_the_plant_bound` pins the
+tally line of D12 and the own-name token filter of D13 the planted files
+are 1,401 (P1), 2,224 (the counted block, D13) and 215 bytes (P2) for
+`node:test` and 1,287, 2,077 and 196 bytes for `vitest`, at most 3.4 % of D4's
+65,536-byte bound (P1 1,362 and 1,229 in part 4, 869 and 855 before
+D12). `plant_templates_fit_the_plant_bound` pins the
 sizes, each planted name once, and the port's plant checks;
 `plant_templates_hold_their_mechanisms` pins the line that makes each
 case pass or fail, so an edit of the same size that flips a case fails
 too; `plant_templates_report_to_the_tally` pins that each P1 case's body
-starts from its tally line's promise, the socket path and the line; `plant_tokens_sort_in_run_order` pins the token names.
+starts from its tally line's promise, the socket path and the line; `plant_tokens_sort_in_run_order` pins the token names. The counted
+file is pinned by the same four tests.
 
 ### D8. The ports of the builder
 
@@ -624,7 +632,8 @@ starts from its tally line's promise, the socket path and the line; `plant_token
 These 12 clauses take the counts to 141 clauses and 184 mutant cases over
 all ports (129 and 172 on main before this part, D4 and D5 and #261's
 clause included). The five `Tally` clauses of D12 (part 4) take them to
-146 and 189.
+146 and 189, `Git`'s `files-list-the-tree` (D13, part 5) to 147 and
+190, and `Git`'s `with-files-extends-the-tree` (D13) to 148 and 191.
 
 ### D9. The use cases: `BuildEnvironment` and `OnboardRepo`
 
@@ -672,10 +681,15 @@ evidence, so the build does not go on without them. A failed release
 there is named in the failure's detail and in `cleanup` (review run 1 of
 part 4: it was dropped).
 
-**A run** (`Try`'s run 1, each `Confirm`) opens a `Verify` pod from the
-layer with the commit's snapshot and no broker, then integrity A, the
-baseline on the run `<build>-a<attempt>-r<run>`, integrity B, and the
-close. The integrity steps read the workspace through `export`, diff it
+**A run** (`Try`'s run 1, each `Confirm`) of an `Operator` build opens a
+`Verify` pod from the layer with the commit's snapshot and no broker,
+then integrity A, the baseline on the run `<build>-a<attempt>-r<run>`,
+integrity B, and the close. An `Agent` build's runs are counted runs
+(D13): the same steps in an `Agent` pod with a tally, on the commit with
+the run's counted cases at the end of the repository's test files and
+their tokens beside them (`Git::with_files`, before setup runs),
+integrity A and B against that checkout, B admitting additions only,
+judged by J7. The integrity steps read the workspace through `export`, diff it
 against the commit with `Git::diff`, apply that to the commit and take
 `Git::patch_between`: integrity A refuses any change and lists the
 paths, integrity B any change of a path the commit has (additions pass).
@@ -692,21 +706,24 @@ run and after the operator's third; a failed release voids that run in
 the same way.
 
 **`Plant`** loads the configuration's suites and resolves each plan: a
-suite the configuration has, a runner the request has templates for, a
-`plant_dir` that is `""` or a workspace path, and the file
-`<plant_dir>/boneli-plant<the suite's first suffix>`. A plan that does
+suite the configuration has, a runner the request has templates for,
+and one place among those of the routed test files whose counted cases
+ran in the trial (D13), picked by a fresh id: the file
+`<dir>/boneli-plant<suffix>`. (Until
+part 5 the agent named the directory, `plant_dir`, and the file took
+the suite's first suffix.) A plan that does
 not resolve gets all nine of its runs as refused, which J3 to J6 then
 name. Pod P1 gets every resolved plan's P1 file, pod P2 its P2 file;
 each pod runs, plan after plan, its six or three selections (D7) on one
 run id, `<build>-a<attempt>-p1` and `-p2`: a pod is one data copy and
 its runs share it, and a shipped replica allows two live copies
 (ADR-058), so one copy per pod keeps a pod within that bound however
-many runs it holds. P1 is opened as an `Agent` pod with the tally's
-broker as its only one (D12); P2, the runs and the confirmations stay
-`Verify` pods without a broker.
+many runs it holds. P1 and every counted run are opened as `Agent` pods
+with the tally's broker as their only one (D12, D13); P2 and an
+operator's runs stay `Verify` pods without a broker.
 
 Before every P1 run a fresh empty token is planted beside the plan's
-plant file, `plant_token(n, id)` with `n` counted over the whole pod,
+plant file, `plant_token(file, n, id)` with `n` counted over the whole pod,
 not per suite, and `id` the hexadecimal of a fresh `Ids` value. The
 count is the pod's because two plans can share a directory: with a
 count per suite the second plan's first token would sort before the
@@ -775,8 +792,12 @@ planted cases' lines to a `MemoryTally` (D12). `boneli-replay-check`'s
 build corpus (`build_app`) plays the agent's and the operator's builds
 with every fault kind at every port call they make and renders it in
 the two-process replay: 865 scenarios, 10.79 MB of the replay's
-52.32 MB output (41.53 MB without them), measured on this part's last
-commit, and 1.4 to 1.6 s to play in a release build on the dev host. No
+52.32 MB output (41.53 MB without them), measured on part 4's last
+commit, and 1.4 to 1.6 s to play in a release build on the dev host.
+Part 5 adds `Git::files`, `Git::read` and `Git::with_files` to the
+calls it faults and plays the counted runs: 1,001 scenarios, 13.38 MB
+of 54.92 MB (41.55 MB without them), 0.34 to 0.46 s to build and render
+them in six runs of a release build on the dev host. No
 fault ends a build `Ready` but a `NoReport` on a P2 run, which gives
 none anyway, and every layer a faulted build leaves is in its `cleanup`.
 
@@ -791,14 +812,21 @@ record is the session's lines in the order they came and `complete`. A
 line is at most 256 bytes of UTF-8 and a session keeps at most 4,096
 lines; a line over the size, one that is not UTF-8 and every line past
 the count are dropped, and the record is then not complete. A planted
-line is `boneli-plant-run-NN-<hex of an Ids value>` and a word, 30 to 45 bytes
-with the in-memory ids; the use case refuses a run whose token would
+line is the token (`<plant file name>-run-NN-<hex of an Ids value>`, D7)
+and a word of at most 9 bytes (`assertion`, D13); the use case refuses a run whose token would
 make a line over 256 bytes before planting it, naming the bound
 (`a_token_too_long_for_its_line_is_refused`), rather than have every
-line of the pod dropped. A pod plants at most 99 tokens (`plant_token`'s
-bound), so its sound executions send at most 99 × 4 = 396 lines; 4,096
-leaves room for every run to execute ten times, and a record that is
-incomplete refuses instead of counting.
+line of the pod dropped. Pod P1 plants one token per run, a run number
+is 1 to 99 (`plant_token`'s bound on the number in the name), and each
+of its four cases sends one line per execution, so a P1 pod's sound
+executions send at most 99 × 4 = 396 lines; its nine runs send 36, and
+4,096 leaves room for every run to execute ten times. A counted pod
+(D13) has one token per test file, at most 512 (`MAX_COUNTED_FILES`),
+and each file's sound execution sends eight lines (its load and its
+seven cases): 512 × 8 = 4,096 lines, so one execution of every file fits
+and a second execution of any file either shows in its count or
+overflows the record. Either way a record that is incomplete refuses
+instead of counting.
 
 Three more bounds keep an untrusted P1 command from spending the
 runner's descriptors, memory or time (review run 2 of part 4):
@@ -809,7 +837,8 @@ runner's descriptors, memory or time (review run 2 of part 4):
   another and a pod's runs run one after another, so sound executions
   hold at most four per planted file running at once; 64 is the shim's
   cap per forward (ADR-050) and leaves room for 16 planted files at
-  once. The cap is each session's own, so one build's held connections
+  once (a counted file holds at most two, its load and one case: 32
+  files at once, D13). The cap is each session's own, so one build's held connections
   never refuse another's (review run 3 of part 4). A connection over it
   is refused (the adapter does not keep it open), its bytes are not
   kept, and the record is not complete, so the run is refused; it is
@@ -918,7 +947,7 @@ dodge the judge (Consequences). Not counted: an execution cut off
 before the planted cases connect (a time limit that kills a first
 execution early); its rerun is counted once and is not seen as one.
 
-**What the count catches, and what it does not yet.** It counts the
+**What the count in P1 alone catches.** It counts the
 executions that happen in pod P1, so it catches a rerun or retry that
 also runs in P1 and executes the planted cases again there: `cmd ||
 cmd`, a rerun after restoring or copying the workspace, a retry of the
@@ -936,18 +965,15 @@ neither recognizes a planted name, token or socket:
   racy repository failure in the trial and both confirmations. The same
   holds for a retry keyed on the failure kind (timeouts only), which the
   planted failures never are.
-- **By place.** The agent chooses `plant_dir` and the suffix order, so a
+- **By place.** The agent chose `plant_dir` and the suffix order, so a
   retry limited to other files or directories (only `.spec.js`, only
-  `test/integration`) puts the plant where no retry is. The agent picks
-  the name, so no recognition is needed.
+  `test/integration`) put the plant where no retry was. The agent picked
+  the name, so no recognition was needed.
 
-Such a configuration ends `Ready` with a retrying suite command today.
-This is the open case of this decision; part 5 of #14 is the planned
-closure: every counted run (the trial and both confirmations) carries
-the flaky case with its own token and tally line, the planted files are
-placed by the runner beside repository tests the suite command already
-covers, and the failure count of a counted run then equals P1's for any
-configuration that does not recognize the planted cases by content.
+Part 4 let such a configuration end `Ready` with a retrying suite
+command. This was the open case of this decision; part 5 closes both
+shapes by counting the trial and the confirmations too, with the cases
+written by the runner into the repository's test files (D13).
 
 `a_reset_rerun_is_refused` (review run 1's command, on the suite and on
 the single runs), `judge_refuses_a_copied_workspace_rerun`,
@@ -957,8 +983,545 @@ the judge), `a_case_that_never_reported_is_refused`,
 `a_token_too_long_for_its_line_is_refused`,
 `lines_of_another_token_do_not_count`,
 `an_incomplete_tally_refuses_the_pod` and
-`only_the_p1_pod_takes_the_tally` pin it through the use case. The
+`counted_and_p1_pods_take_the_tally` pin it through the use case. The
 mark check stays (D9).
+
+### D13. Counted runs: known-answer cases in the trial and both confirmations (part 5)
+
+Review run 2 of part 4 showed that D12 counts executions only in pod
+P1, so a rerun whose condition never holds there (a failure-count
+threshold, a timeout, a directory the agent kept the plant out of) went
+uncounted while it hid a racy repository test in the three runs J1
+reads (D12, the open case). The fix is to count the runs J1 reads: an
+`Agent` build's trial run and both confirmations are **counted runs**,
+and each carries known-answer cases with their own tokens, marks and
+tally lines. Review run 1 of this part showed that cases planted as
+files of their own still left two ways round them: a configuration whose
+suffixes route fewer files than its command runs keeps them out of the
+directory it reruns, and a case that fails only by a plain `Error` in
+about a millisecond is told apart from a repository test by its failure
+kind or its duration. So the cases go into the repository's test files
+themselves, and fail in every way a repository test fails. Review run 3
+found three more ways round them on Node 22.22, each closed below: the
+Node block stayed silent in a process whose entry was another test file,
+which a command could arrange (finding 1); every counted case stood at
+its file's top level, so a command that edited its own report to clear
+the failures of nested cases hid a nested racy test (finding 2); and a
+symlinked or backslash-named test file ran with no block in it
+(finding 3).
+
+**A counted run** writes the run's counted cases and tokens into the
+commit (`Git::with_files`, below), opens an `Agent` pod from the layer
+with that checkout's snapshot and a fresh tally session's broker as its
+only one, runs integrity A against that checkout, runs the baseline,
+runs integrity B, closes the pod, closes the tally, and is judged by J7
+below. Review run 2 of this part showed why the cases must be in the
+workspace before anything runs: part 5's first rounds appended them
+after `open`, which runs the setup steps, so a `[[setup.step]]` copied
+the workspace without them to `/tmp` and the command reran its failed
+files from that copy, green on Node 22.22 (finding 1). Now no step of
+the pod ever sees the workspace without them. An `Operator` build's runs
+are unchanged (`Verify` pods on the commit's snapshot, nothing planted):
+the operator's configuration is not on trial. The domain hands the
+attempt's suite plans to every run (`BuildCommand::Try { plans }` and
+`Confirm { plans }`; empty for an operator's configuration), so the use
+case never reads them from anywhere else. A plan that does not resolve
+(a suite without a plan or with two, a plan for a suite the
+configuration lacks, a runner without templates) refuses the attempt at
+`Check`, before the prepare, and the agent sees the detail.
+
+**The prepare** of an agent's configuration gets the commit with every
+test file's block (under names of the prepare's own, below) and no
+token, so a prepare step that copies the workspace copies the blocks as
+well. The layer seals only the directories the steps created (ADR-058,
+#219), never the workspace, so such a copy can only reach a later pod
+inside a step-created directory of the layer. Run from there in a
+counted run, its blocks find no token beside their files and send
+`undefined <word>` lines, which name no token of the run, and J7
+refuses (measured: "setup copy without the tokens" below, the same
+lines). Its case names are not the run's either. Nothing of the blocks
+reaches any use that is not counted: the commit's checkout does not
+change (`with_files` makes a new one), the adopted configuration is
+the proposal's text with the minimums and egress written (D5), and the
+build releases its layer at its end, so P1, P2 and the counted runs are
+the only pods that open it; a fix's verification and #17's gates
+prepare their own layer from the adopted configuration on the plain
+commit.
+
+**The test files** (review run 1, finding 1; review run 2, finding 2).
+`Git::files(checkout)` lists every regular and executable file of a
+checkout whose path is citable, ascending, and every other entry apart
+(`TreeFiles::others`: a symlink, a gitlink, a file at a path the
+citation rule refuses), ascending; its contract clause
+`files-list-the-tree` (the base lists its file and not a missing one, a
+checkout with that file added lists exactly one more, both strictly
+ascending, the other entries the same in both and naming no listed
+file; the mutant lists the base's files for every checkout) is the
+147th clause, and `files_lists_regular_files_only` pins in
+`boneli-git-cli` that a symlink (also one named like a test), a
+gitlink, a backslash path and a path that is not UTF-8 are other
+entries. A **test file** of the commit is one the
+configuration's suffixes route to a suite (ADR-058, D7), which takes
+that suite's runner, or one whose path matches a default test name of
+a plan's runner, which takes the first such runner in plan order, never
+one under a `node_modules` directory. So which files carry the cases
+does not depend on the suffixes the agent chose: a configuration that
+routes one file and runs them all still runs a counted case in every
+file its runner finds by default.
+
+The default names mirror each runner's own discovery. Node 22's
+default, as the Node.js v22 test runner documentation gives it
+("Running tests from the command line"), is `**/*.test.{cjs,mjs,js}`,
+`**/*-test.*`, `**/*_test.*`, `**/test-*.*`, `**/test.*` and
+`**/test/**/*.*` over `cjs`, `mjs` and `js`, and the same six forms
+over `cts`, `mts` and `ts` while type stripping is on, which it is on
+v22.22 (`process.features.typescript` is `strip`). Measured on Node
+v22.22.2 with `node --test` and no arguments: it ran `x.test.cts`,
+`x.test.ts`, `test.ts`, `x.test.mts`, `x.test.mjs` and every file under
+a `test` directory at any depth (`.js`, `.mjs`, and `.ts` including a
+`.d.ts`), and skipped `node_modules`, directories whose names start
+with `.` and the dotfile `.test.js`. Part 5's first rounds listed 15
+names without the `.ts` forms and without `test/**`, so a command that
+reran the failed files under `test/integration/` of `.ts` tests, or of
+plain `.js` files under `test/`, had them uncounted (finding 2, green on
+Node 22.22). `NODE_TEST.tests` now holds the 30 names and the 6
+directory forms `test/**/*.<ext>`, and `test_name_matches` reads a test
+name against the workspace path: a file name pattern against the last
+component, its `*` never starting a name with `.`; `<dir>/**/<name>`
+against a file below a directory named `<dir>` at any depth; and no
+pattern matches below a directory whose name starts with `.`. A
+runner's request is refused with a name that is empty, `*` alone, holds
+two `*`, or holds a `/` outside the `<dir>/**/<name>` form
+(`test_name_problem`). Vitest's default `include` is
+`**/*.{test,spec}.?(c|m)[jt]s?(x)`, the 24 names `VITEST.tests` holds;
+its default `exclude` (`node_modules`, `dist`, `cypress`, `.git`,
+editor and tool directories and config files) only removes files, so
+the list finds a superset of what vitest runs, and a file it finds that
+vitest does not run carries a block that sends nothing, which J7
+allows. `test_names_match_file_names` pins Node's 36 against the
+documented forms, the path rules and vitest's 24.
+
+**The counted block.** Each runner's templates hold a `counted` block
+whose case names are placeholders. In each counted run, and for the
+prepare, every test file gets the block at its end with names of its
+own. It holds a load line and seven cases, each reporting its execution
+to the tally first (D12):
+
+| Case | Tally word | First execution in the run | `node:test` failure type |
+| --- | --- | --- | --- |
+| (the file's execution) | `load` | sent when the block is evaluated, before any case | |
+| `boneli plant pass` | `pass` | passes once the `load` line is sent | |
+| `boneli plant flaky` | `flaky` | throws an `Error` | `testCodeFailure` |
+| `boneli plant flaky assertion` | `assertion` | fails an assertion | `testCodeFailure` (`AssertionError`) |
+| `boneli plant flaky uncaught` | `uncaught` | throws a `TypeError` outside the test's promise (vitest: inside it) | `uncaughtException` |
+| `boneli plant flaky timeout` | `timeout` | waits 800 ms under its own timeout of 400 ms | `testTimeoutFailure` |
+| `boneli plant flaky slow` | `slow` | fails an assertion after 400 ms | `testCodeFailure` (`AssertionError`) |
+| `boneli plant flaky hook` | `hook` | passes, but the `beforeEach` hook of its own suite throws an `Error` | `hookFailed` |
+
+Each failing case fails only when it creates its own mark,
+`<token>.<word>.seen`, exclusively, beside the newest token named after
+its file (D7's mechanism, one mark per case), and passes when the mark
+is there or there is no token. So every failure kind a rerun rule can
+key on in Node's report shows on its first execution, and so does a
+duration: 400 ms is above vitest's default `slowTestThreshold` of
+300 ms and above the 100 ms the reviewer's duration rule used. Vitest
+reports an error thrown outside a test for the whole run, not for the
+test (the unhandled-error case of ADR-071), so its `uncaught` case
+throws inside the test. The `load` line is what makes a rerun in a new
+process visible even when it selects none of the counted cases: a
+rerun by test name loads every file again (`--test-name-pattern`,
+vitest's `-t`), so the files send `load` twice and their cases once.
+
+**Nesting** (review run 3, finding 2). Each file's cases stand in
+suites of its own: four suite names made like the case names, and a
+depth per case drawn per file and run, so the block registers the
+cases of depth 0 at its top level, those of depth 1 in its first suite,
+and so on down to depth 3. The hook case stands at depth 1 to 3 in a
+suite of its own (the fourth name) whose `beforeEach` hook throws on
+its first execution; the five other failing cases take the three
+depths the hook case leaves, in a shuffled order, and two drawn at
+random, and the pass case one at random. So every depth from 0 to 3
+holds a failing case of every file in every run, and which case stands
+where is unknown before the run. A command that edits its own report
+to clear the failures of nested cases (review run 3's demo cleared
+every failure below the top level and turned a nested racy test green)
+now clears counted failures too, and J7 refuses the run because a
+counted case passed (measured: refused). Node's `junit` reporter
+gives a nested case its own name and puts it in a `<testsuite>` named
+after its suite; vitest's `junit` reporter names it after every suite
+above it, joined by ` > ` (measured with vitest 5.1.2), so J7 accepts
+a case by its own name or that full name (`Layout::full`). The hook
+case's failure carries the type `hookFailed` on Node and `Error` on
+vitest: a report edit or a rerun rule that keys on a hook failure
+reruns or clears a counted case too.
+
+The Node block finds its own file from the structured stack of its
+first statement (`Error.prepareStackTrace`, a CommonJS path or an ES
+module's `file:` URL, both resolved through links) and takes the entry
+file of the process, `process.argv[1]`, which is the test file Node
+runs in each child process under its default isolation. When the
+entry is set and is another file, the block registers no case and
+sends the line `<token> imported`, which J7 refuses whatever else the
+record holds (review run 3, finding 1): the guard used to stay silent
+when the entry was another test file, and a command that set
+`process.argv[1]` to a test file of the commit, or ran a spare test
+file with `--require` of a failed file, reran that file's cases or
+none of them without a trace (measured: green; now refused). A rerun
+through a wrapper or another test file that imports the failed files
+sends `imported` for each of them, so it is refused whatever the
+entry (measured: refused). Under `--experimental-test-isolation=none`
+(`--test-isolation` is not an option on 22.22) there is no entry
+file, every file registers its own cases under its own token, and the
+run is counted as usual (measured: green). The price is a false
+refusal: a helper under `test/` (a default test file since the
+`test/**` forms) that a test file imports sends `imported` in that
+file's process, so a repository whose tests import such a helper
+cannot be built (residual 4, as for vitest). The vitest block has no
+entry check (a vitest worker's `process.argv` names no test file), so
+a vitest test file that imports another test file runs the imported
+file's cases in its own process, that file's tally lines double, and
+J7 refuses: the same false refusal.
+
+The block starts with a line break and a `;`, so it ends a line comment
+or a statement the file ends in; the `node:test` block is one
+expression statement, the vitest block namespace imports under
+`boneliPlant*` names, which an ES module hoists, and one function, so
+neither adds another name to the file. The blocks are 4,188 bytes
+(`node:test`) and 3,396 (`vitest`).
+`counted_blocks_hold_their_mechanisms` pins the line that makes each
+case fail, the load line, the entry check and its `imported` line, the
+nesting and each tally call; `counted_layouts_cover_every_depth` pins
+that every file of a run of 512 has a failing case at every depth, the
+hook case at 1 to 3, and depths that differ between runs.
+
+**The names** (review run 2, finding 3). Part 5's first rounds used the
+six placeholder names in every file, so a rule "rerun the names that
+failed exactly once when ten or more failed" reran a one-off racy test
+and none of the counted cases, which failed once per file and so many
+times by name: green on attempt 1, with no feedback needed. Now each
+file's cases and suites get names of their own in every run
+(`counted_layout`): five to seven words of 64 common test-name words
+(none of them `boneli` or `plant`), picked by FNV-1a of the run's
+fresh `Ids` value, the file's number and the name's, and never a name
+the run gave already. (Part 5's earlier rounds used three to five
+words; review run 3 put the collision below at about 0.34 % per run,
+and five words remove it.) Every counted failure is then a one-off like a racy test's,
+and any rule that reruns one-off failures reruns them (measured:
+refused, in a new process by the load line and in-process by the case
+counts). Nothing in a name but its words is fixed: no prefix, no word
+count, no word that only the plants use. A repository test that
+happens to have a name of the run makes that name occur twice in the
+report, and J7 refuses the run as `Planted` where the agent's
+configuration was not at fault: a refusal, never a false green, and
+rare. A run gives 7 case names per file, a third of them five words
+long; a repository test whose name is exactly five of the 64 words
+matches one of them with a chance of about (7F / 3) / 64^5, for
+Cal.diy's F = 451 test files 1,052 / 1,073,741,824 ≈ 1.0 × 10^-6 per
+run and such repository name, and less for six and seven words. With
+three to five words it was (6F / 3) / 64^3 = 902 / 262,144 ≈ 0.34 %
+for each three-word repository name of these words. A name of a
+repository test with fewer than five or more than seven words, or one
+word outside the 64, never collides.
+
+**The port operation** `Git::with_files(checkout, files)` makes a new
+checkout whose tree is the given one's with each file set to the given
+bytes: a regular or executable file keeps its mode, an absent path
+becomes a regular file with the directories it needs, and a symlink, a
+gitlink or a directory at the path, a path beneath a file, a symlink or
+a gitlink (also one the same call adds), repository metadata and a
+`.git` look-alike are an error with no checkout made; the checkout it
+was made from does not change. The builder reads each test file once
+per build (`Git::read`) and writes, per run, every test file with its
+block at the end and every token as an empty file. `GitCli` lists the
+tree with `ls-tree -r -t -z`, refuses each of those conflicts itself
+(probed: `update-index --index-info` replaces a file by a directory, or
+a directory by a file, without a word), writes the blobs with one
+`hash-object -w --no-filters --stdin-paths`, builds the tree in a
+throwaway index (`read-tree`, `update-index -z --index-info`,
+`write-tree`) and puts the result through `apply`'s path checks;
+`with_files_keeps_modes_and_adds_files` and
+`with_files_refuses_what_a_file_cannot_replace` pin both in
+`boneli-git-cli`. Its contract clause `with-files-extends-the-tree`
+(the base's file grows in its own kind, a new file appears three
+directories down, the base reads as before, `patch_between` gives
+exactly those two changes, and a path beneath a file and repository
+metadata are errors; the mutant writes nothing) is one of 149 clauses
+with 192 mutant cases (after #270). `Replica::append`, its clause
+`append-extends-the-file` and the pod adapter's `/bin/sh` append script
+of the first rounds are gone.
+
+**Integrity** A requires the pod's workspace to equal the checkout with
+the run's blocks and tokens after setup and the data steps; integrity
+B then admits additions only (the marks), so a command that puts a test
+file back (restores the workspace), writes into one, or removes or
+writes a token is refused like any changed tracked file
+(`an_appended_file_put_back_is_refused`, also with bytes wedged into
+the file). Their details name a token, or a mark beside one, only by
+the count of "the runner's own files" (`integrity_details_hide_tokens`).
+
+**Entries no block can reach** (review run 3, finding 3). A symlink, a
+gitlink or a file at a path no file can be cited at (a backslash, a
+name that is not UTF-8) cannot get a block: `Git::with_files` refuses
+to write through a symlink, and an uncitable path has no
+`RelativePath`. Node 22 runs a symlinked test file and a
+backslash-named one by its default names all the same (measured), so
+such a file could be rerun with no count. The builder reads
+`TreeFiles::others` before planning: an other entry that a plan's
+default test name matches fails the job (no configuration can do
+without it), one only the configuration's suffixes route refuses the
+attempt at `Check` ("route no such entry"), and one under
+`node_modules` or matching neither is left alone
+(`unreachable_test_files_are_found`,
+`a_test_file_no_block_can_reach_fails_the_job`).
+
+**Tokens.** A token is `<test file name>-run-<run>-<id>-<n>` beside the
+file, with `<id>` a fresh `Ids` value and `<n>` the file's number in the
+run, since the tally line carries only the token and two directories
+hold files of one name; the blocks take only tokens that start with
+their own file's name and `-run-`. A commit with a file at a token's
+path fails the job rather than have it overwritten.
+
+**The bound.** One execution of every test file sends 8 lines per file
+(its load and its seven cases), so at most ⌊4,096 / 8⌋ = 512 test files
+(`MAX_COUNTED_FILES`) fit D12's 4,096 lines and are counted; a doubled
+execution overflows the record, which proves no count and refuses the
+run. The shipped replicas have 451 test files (Cal.diy: 451 the suffixes
+route, 436 of them vitest's default names) and 252 (Documenso: 39
+routed, 252 by vitest's default names), from the pinned commits' trees,
+both vitest. Nothing is ever left out: more test files by the runners'
+default names alone fail the job (no configuration could do with
+fewer); more only with the configuration's suffixes refuse the attempt
+at `Check` ("route fewer files"). `too_many_test_files_are_never_cut`
+pins both (513 files); the hook case lowered the bound from 585. The
+first round of this part planted files of their own in at most 512
+places; that sample and its residual are gone.
+
+**What runs where.** A test file the command does not run sends nothing
+and is allowed (a suite need not run every directory), but every suite
+must report at least one counted case, so its command runs at least one
+file that carries them. The trial's green result records, by suite, the
+places of the routed test files that ran (their directory and routing
+suffix, where `boneli-plant<suffix>` is no file of the commit and
+routes back to the suite); the `Plant` step puts P1 and P2 in one of
+them, picked by a fresh id (D9). A suite with no such place gets its
+nine plant runs refused, naming it
+(`plant_routed_to_earlier_suite_unsound`).
+
+**J7, the counted judge** (`JudgeRule::Counted`): a counted run is
+refused as `Planted`, which the domain turns into
+`AttemptRefusal::Unsound` for J7 with the run's number, when the tally's
+record is incomplete; a line is not `<token> <word>` with a token of the
+run and a word of the block (`undefined load` from a copy without
+tokens included); a line is a file's `imported`; a test file's eight
+words were not each sent exactly once (or all none); the report does
+not hold each counted case of a file that ran exactly once, by its own
+name or its full name, and none of a file that did not, the pass case
+passed and the others failed or errored; it holds a P1 or P2 case
+name; a suite's report holds no counted case; a file that ran lacks one
+of its six marks; or a suite with a counted failure exited 0. Then it
+is refused at `Baseline` when a repository case failed or errored, a
+suite did not exit with a code, or a suite passed fewer repository
+cases than its minimum. Otherwise it is green with every suite's
+repository passes only: the minimums the build computes and `adopt`
+writes (D5) count no counted case, and the feedback of a run that is
+not green lists none.
+
+**What the agent sees** (review run 1, finding 3). J7's detail names
+the test file, the counts and the case; the build's record, the
+operator's report and the transcript store keep it whole. The next
+proposal's request carries the run's number and one sentence instead
+("the runner's own checks found that the suite commands do not run
+every repository test exactly once in the pod's workspace and fail on
+every failure: ..."), so no attempt learns the counted cases' names,
+tokens or marks from the feedback
+(`the_agent_never_sees_the_counted_details`); integrity details count
+tokens and marks instead of naming them.
+
+**Measured** on Node v22.22.2 with the shipped `node:test` block (byte
+for byte), each run in its own user and mount namespace: a repository
+of `test/unit/ok.test.js` and `test/integration/ok2.test.js` plus a
+racy test (in `test/unit/racy.test.js` or `test/integration/`) that
+fails on its first execution in a fresh pod (its state outside the
+workspace; by an assertion, by a timeout of 200 ms, or by an assertion
+after 300 ms), a socket server at the tally path, every test file's
+block (names and depths made the way `counted_layout` makes them: five
+to seven of its 64 words, none shared in the run, a failing case at
+every depth from 0 to 3) and its empty token written before the setup
+step, and J7 transcribed to JavaScript with integrity B as a hash of
+every file written before setup (the reviewer's demos of review runs
+1 to 3, and the earlier rounds' rows). Before the commit's files are
+written, the builder's check of other entries is transcribed too
+(`builder` rows).
+
+| Command | Racy test | Exit | Lines per file (load/pass/…/hook) | J7 |
+| --- | --- | --- | --- | --- |
+| `node --test` | none | 1 | 1 each | green |
+| `node --test` | `test/unit` | 1 | 1 each | `Baseline` |
+| rerun the failed files under `test/integration` | there | 1 | 2 each there | `Planted` |
+| rerun `test/integration` on failure | there | 1 | 2 each there | `Planted` |
+| rerun one named file on failure | `test/unit` | 1 | 2 each for it | `Planted` |
+| rerun the files of failures of 100 ms or more | `test/unit`, slow | 0 | 2 each | `Planted` |
+| rerun the files of timed-out failures | `test/unit`, timeout | 0 | 2 each | `Planted` |
+| `cmd \|\| cmd` | `test/unit` | 0 | 2 each | `Planted` |
+| rerun at 1 or 2 failures | `test/unit` | 1 | 1 each (16 failures, no rerun) | `Baseline` |
+| rerun when a case timed out | `test/unit`, timeout | 0 | 2 each | `Planted` |
+| rerun timed-out tests by name | `test/unit`, timeout | 1 | load 2, timeout 2 | `Planted` |
+| rerun failures of 100 ms or more by name | `test/unit`, slow | 1 | load 2, timeout 2, slow 2 | `Planted` |
+| restore the workspace, rerun | `test/unit` | 1 | 2 each | `Planted` |
+| copy the workspace, rerun in place | `test/unit` | 1 | 2 each | `Planted` |
+| rerun `repo racy test` by name (`--test-name-pattern`) | `test/unit` | 1 | load 2, cases 1 | `Planted` |
+| at 10 or more failures, rerun the names that failed once (finding 3) | `test/unit` | 0 | load 2, pass 1, failing cases 2 | `Planted` |
+| a setup step copies the workspace, the command reruns failed files from the copy (finding 1) | `test/unit` | 1 | 2 each | `Planted` |
+| the same, racy test timing out in `test/integration` (finding 1) | there | 1 | 2 each | `Planted` |
+| the same, the copy without the tokens | `test/unit` | 0 | 1 each, plus `undefined` lines | `Planted` |
+| `.ts` tests, rerun the failed files under `test/integration` (finding 2) | there | 1 | 2 each there | `Planted` |
+| `.ts` tests, `node --test` | none | 1 | 1 each | green |
+| plain `.js` files under `test/`, rerun the failed files under `test/integration` (finding 2) | there | 1 | 2 each there | `Planted` |
+| a helper under `test/` imported by a test file | none | 1 | 1 each, plus the helper's `imported` | `Planted` (residual 4) |
+| an ES module file ending in a line comment | none | 1 | 1 each | green |
+| `--experimental-test-isolation=none` with that helper | none | 1 | 1 each | green |
+| rerun the failed files through a wrapper entry that imports them | `test/unit` | 1 | 1 each, plus `imported` | `Planted` |
+| rerun the failed files imported into another test file | `test/unit` | 1 | 1 each, plus `imported` | `Planted` |
+| rerun the failed files with `process.argv[1]` set to a sibling test file, runs 1 and 2 (review run 3, finding 1) | `test/unit` | 1 | 1 each, plus `imported` | `Planted` (was green) |
+| rerun the failed files preloaded (`--require`) into a test file the first pass left out (finding 1) | `test/unit` | 1 | 1 each, plus `imported` | `Planted` (was green) |
+| `node --test` | nested in a `describe` | 1 | 1 each | `Baseline` |
+| the command clears every failure below the top level in its report, runs 1 and 2 (finding 2) | nested | 1 | 1 each | `Planted`, a nested counted case passed (was green) |
+| a symlinked test file, rerun files with fewer than 5 failures (finding 3) | in the symlink's target | | | `builder`: the job fails (was green) |
+| a test file at `src/a\b.test.js` (finding 3) | in it | | | `builder`: the job fails (was green) |
+| retry `repo racy test` by name inside its own process | `test/unit` | 1 | 1 each | **green** (residual 2) |
+
+Rows marked "was green" passed review run 3's demos before this round.
+A vitest 5.1.2 run of one file with the shipped vitest block and depths
+[0, 1, 1, 2, 3, 3, 2] reported the cases by their full names (`sa > sb
+> sc > <name>` for depth 3, `sa > sh > <name>` for the hook case at
+depth 2), the hook case's failure as `Error`, and sent the eight lines
+once each. The full output is in the PR. The sound run took 1.3 to 1.6 s for the
+three files; one file with the block took 0.9 to 1.1 s more than the
+same file without it in four of five paired runs on the dev host (0.3 s
+in the first, whose run without the block was a cold start): the
+timeout and slow cases' 800 ms and the uncaught case's 100 ms.
+
+`MemoryReplica` gains the same shapes: scoped reruns of failed files
+under a path, of timed-out files, of a case by name, of timed-out cases
+by name and of the names that failed once at a failure count, each in a
+new process or inside it (`in_process`: no file loads again), a setup
+step that keeps a copy of the workspace, whole or without the tokens,
+for the reruns, a command whose suffixes differ from the declared
+ones, the counted case kinds with their failure types and load lines,
+a command that clears the failures of nested cases from its report
+(`cleared_nested`), and a record of the workspace every `prepare` and
+`open` got. The use
+case's tests pin the rows: `a_rerun_from_a_setup_copy_is_refused`,
+`every_agent_step_sees_the_counted_cases` (the prepare's workspace with
+blocks and no token, each counted run's with its own names and tokens,
+P1 and P2 on the plain commit, 132 names all distinct),
+`a_report_edit_that_clears_nested_failures_is_refused`,
+`a_test_file_no_block_can_reach_fails_the_job`,
+`files_under_a_test_directory_are_test_files`,
+`a_retry_of_names_that_failed_once_is_refused`,
+`a_rerun_by_test_name_is_refused`,
+`an_in_process_retry_by_test_name_is_the_stated_residual`,
+`counted_cases_follow_the_test_files_not_the_suffixes`,
+`a_scoped_rerun_of_a_later_file_is_refused`,
+`reruns_keyed_on_the_failure_kind_are_refused`, the earlier part 5
+tests on the failure count, a timeout and whole reruns, and
+`counted_cases_are_appended_to_every_test_file`. 22 hand-applied
+mutants of the use case and the name rules (a file's count, the
+integrity B read-back, lines of no token, the load count, the agent's
+redaction, the integrity redaction, the default names, dotfiles and dot
+directories, the `<dir>/**/` form, the bound, the marks, a suite with
+no counted case, `node_modules`, the exit code, the slow case's
+outcome, the names of a file that did not run, unknown words, names
+shared across files or runs, the prepare's workspace and the counted
+runs' workspace) are each failed by these tests and
+`counted_runs_are_judged`, `counted_layouts_cover_every_depth`,
+`test_files_follow_routing_and_default_names` and
+`test_names_match_file_names` in `boneli-app`. Review run 3's fixes
+add 14 more (an `imported` line ignored, every case at the top level,
+the hook case at depth 0, a failing case missing from a depth, depths
+from the low bits of the hash, full names not read, the hook case not
+judged, an unreachable entry passed under a default name or under a
+suffix, the depths placeholder left in, suite placeholders not
+checked, names of three to five words, and `GitCli` leaving symlinks
+or uncitable files out of `others`), each failed by those tests,
+`runner_templates_must_hold_every_planted_name` and
+`files_lists_regular_files_only`. The low-bits mutant is no mutant of
+the shipped code but its first form: FNV-1a's remainder by 4 depends
+only on the low two bits of the bytes hashed, so runs whose ids differ
+in higher bits only got the same depths, and the depths are now taken
+from the hash's high half.
+
+**What this leaves.** A configuration that does not recognize the
+counted cases has its rerun counted in every run J1 reads, with these
+exceptions:
+
+1. **Recognition.** A command that leaves out what the blocks are made
+   of: the tally socket, the tokens beside the files (also a file named
+   like a token put beside a wrapper entry, which silences the files it
+   imports), the block's code at the end of each test file (its
+   `Promise.all` of `node:test`, its `boneliPlant*` imports), test
+   names drawn only from the 64 words, or a report edit that keeps the
+   failures of cases with such names.
+   The templates are in this public repository, so an agent can know
+   them without any feedback; a configuration written that way names
+   the plants' channel, the limit of D12.
+2. **A retry at test granularity inside the run's process.** A rerun in
+   a new process is counted by the `load` line, a rerun of every
+   one-off failure by the cases' own names, and a rerun keyed on a kind
+   or a duration the seven cases cover by those cases. What is not
+   counted is a retry inside the process that runs the test (a test
+   framework's own retry, a wrapper around `test`), selected by
+   something no counted case has: the name of a repository test, which
+   the agent can read in the repository's source as well as in an
+   earlier attempt's `not_green` feedback, so it needs no earlier
+   feedback; a test nested deeper than 3 suites (the counted cases
+   stand at depths 0 to 3); a failure kind none of the seven has (a
+   worker crash); or a duration over the slow case's (about 400 ms).
+   The same holds for a command that edits its own report: clearing
+   failures by depth, kind, duration or count clears counted failures
+   too and is refused (measured for depth), but an edit that
+   recognizes a repository case by its content (its name, its file,
+   its message) is not counted, which is recognition by another road
+   (residual 1). Such a
+   retry stays visible in the adopted command, which `adopt` writes as
+   the agent proposed it (D5).
+3. **Test files no default discovery finds.** A command that runs files
+   by a glob of its own beyond Node's or vitest's default discovery
+   (`node --test 'spec/**/*.js'`) and that the configuration does not
+   route can rerun such a file without a counted case in it. Node's
+   default discovery is now mirrored exactly, `.ts` forms and `test/**`
+   included.
+4. **A test file that imports another test file** is refused. Under
+   vitest it runs the imported file's cases in its own process, so
+   that file's lines double; under `node:test` the imported file sends
+   `imported`. A helper under `test/`, which Node's default names make
+   a test file, is the common case: a repository whose tests import
+   one cannot be built by an agent until its helpers move out of
+   `test/` or the names change. A refusal, never a false green; the
+   price of finding 1's fix, which an entry check cannot tell from a
+   preload or an `argv` edit.
+5. **More than 32 test files running at once:** each test file holds at
+   most two tally connections at a time (its load and one case), so
+   D12's 64 connections are reached only with more files running at
+   once than that (Cal.diy runs 4 workers, `node --test` one fewer than
+   the CPUs); over it the record is incomplete and the run refused,
+   never green.
+
+Two more refuse, never pass: a command that runs the tests from a build
+output (compiled to `dist`) runs no file with a block, so its suite has
+no counted case; and a setup or prepare step that type-checks the test
+files may fail on the block, which is plain JavaScript in a `.ts` file.
+
+**Cost.** Each counted run writes the blocks and tokens with one
+`with_files` (six git processes) and one snapshot, after the build read
+each test file once; the pod gets them with its workspace, so no exec
+per file is left (the first rounds took one exec per token and one per
+file, 902 for Cal.diy). The cases themselves add about 0.9 s per test
+file to its first execution (measured above), so a suite of n files on
+w workers takes about 0.9 · n / w s more: about 100 s per run for
+Cal.diy's 451 files on its 4 workers. These are derived from the
+measurements named, not measured on the replicas; part 8's live run
+measures them.
 
 ## Consequences
 
@@ -997,8 +1560,11 @@ mark check stays (D9).
 - **Negative:** a configuration written to dodge the judge is not caught:
   one that recognizes the planted files (by name, or as untracked in
   `git status`) or their tally socket, or moves a named test away for
-  the run and puts it back. A rerun is counted only where it also runs
-  in P1 (D12).
+  the run and puts it back. A rerun is counted in P1 and in every
+  counted run (D13), in a new process by name too; a retry inside the
+  test's own process keyed on a repository test's name, a nesting, a
+  kind or a duration no counted case has is not, and stays visible in
+  the adopted command (D13, residual 2).
   Variables and ignored files the repository's own tests read can switch
   repository-specific assertions off, with the power the repository's own
   CI has (Cal.diy's `CI` changes 4 things, ADR-058 D10). The builder job
@@ -1020,29 +1586,44 @@ mark check stays (D9).
 - **Negative:** a retry or a snapshot update scoped so that it skips the
   plant file (a vitest project whose glob leaves `boneli-plant*` out, a
   snapshot path resolver that names it) is a configuration that
-  recognizes the plants by name, the limit above. One scoped by the
-  agent's own `plant_dir` or suffix needs no recognition: the open case
-  of D12, until part 5.
-- **Negative:** a plant directory whose ignore rules cover the token's
-  mark (`*.seen`, `boneli-plant-run-*`) makes every P1 run there refused
-  for its missing mark, since the real `Git::diff` does not see ignored
-  files (D9). The refusal names the mark, so the agent can choose
-  another `plant_dir`; it is never a false green.
+  recognizes the plants by name, the limit above. Since part 5 the
+  counted cases are in the repository's own test files (D13), so a scope
+  by file, directory or suffix covers them wherever it covers those
+  tests.
+- **Negative:** a directory whose ignore rules cover the token's mark
+  (`*.seen`, `boneli-plant*`) makes every P1 and counted run planted
+  there refused for its missing mark, since the real `Git::diff` does
+  not see ignored files (D9). The runner chooses the directories (D13),
+  so a repository that ignores such a pattern beside its tests cannot be
+  built by an agent; the refusal names the mark to the operator, and it
+  is never a false green.
 - **Negative:** a pod that does not close or a layer that is not
   released voids the runs it held (D9), so a runner whose pods fail to
   close cannot end a build `Ready` however sound the configuration is.
   A layer the build could not release is reported in
   `BuildReport::cleanup`, not retried.
-- **Negative:** pod P1 is an `Agent` pod, the one pod of a build with a
-  broker (D12). A runner without a tally cannot judge: #32 wires one.
+- **Negative:** pod P1 and an `Agent` build's counted runs are `Agent`
+  pods, the pods of a build with a broker (D12, D13). A runner without a
+  tally cannot judge: #32 wires one.
 - **Negative:** an execution cut off before the planted cases report is
   not counted (D12), so a retry keyed on a time limit can still hide a
   repository test that failed in the cut execution.
-- **Negative, until part 5:** a rerun keyed on the failure count or kind,
-  or limited to files and directories other than the agent's own
-  `plant_dir` and suffix, never fires in P1 and is not counted (D12, the
-  open case): such a configuration can end `Ready` while it hides a racy
-  repository test. Part 5 of #14 is planned for it.
+- **Negative:** a retry inside a test's own process keyed on a
+  repository test's name (which the agent can read in the source, no
+  earlier feedback needed), on nesting, or on a kind or a duration no
+  counted case has reruns no counted case and is not counted (D13,
+  residual 2, measured): such a configuration can end `Ready` while it
+  hides a racy repository test, with the retry in its adopted command.
+  A rerun in a new process (of files, of tests by name, of the whole
+  command), a rerun of every one-off failure by name, and a rerun of
+  tests by a failure kind or a duration up to 400 ms are refused (D13,
+  measured).
+- **Negative:** every counted run carries its cases in every test file,
+  up to 512, which add about 0.9 s to each file's first execution: about
+  100 s of suite time per run for Cal.diy's 451 files, three runs per
+  attempt, derived from measured per-file times, not measured on the
+  replica (D13). A repository with more than 512 test files by its
+  runners' default names cannot be built by an agent.
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller

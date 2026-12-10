@@ -310,6 +310,16 @@ impl Git for OversizedApply {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.0.read(checkout, path)
     }
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.0.files(checkout)
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.0.with_files(checkout, files)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.0.snapshot(checkout)
     }

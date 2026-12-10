@@ -16,7 +16,7 @@ use core::fmt;
 use boneli_domain::values::is_blank;
 use boneli_domain::{CommitSha, Patch, UnreadablePath};
 
-use crate::path::RelativePath;
+use crate::path::{RelativePath, TreePath};
 
 /// Where the repository is fetched from. Opaque here; the adapter (#30)
 /// decides which forms it accepts.
@@ -192,6 +192,17 @@ impl fmt::Display for GitError {
 
 impl core::error::Error for GitError {}
 
+/// A checkout's tree as [`Git::files`] lists it (ADR-072, D13).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeFiles {
+    /// Every regular or executable file at a citable path, ascending.
+    pub files: Vec<RelativePath>,
+    /// Every other entry, ascending: a symlink, a gitlink, or a file at a
+    /// path the citation rule refuses (ADR-018, D5). No block can be put
+    /// into such an entry.
+    pub others: Vec<TreePath>,
+}
+
 /// The repository, rebuilt from the base commit only.
 pub trait Git {
     /// Fetches the base commit and nothing else, and checks it out.
@@ -203,6 +214,30 @@ pub trait Git {
     /// cannot be cited (ADR-018, D5).
     fn read(&self, checkout: &CheckoutId, path: &RelativePath)
     -> Result<Option<Vec<u8>>, GitError>;
+
+    /// The checkout's tree as two lists, each in strictly ascending byte
+    /// order of the paths: every file that [`Git::read`] gives content for
+    /// (a regular or an executable file) and whose path is a
+    /// [`RelativePath`], and every other entry (a symlink, a gitlink, a
+    /// file at a path the citation rule refuses). The environment builder
+    /// finds the repository's test files by the first and refuses a test
+    /// name among the second (ADR-072, D13).
+    fn files(&self, checkout: &CheckoutId) -> Result<TreeFiles, GitError>;
+
+    /// A new checkout whose tree is `checkout`'s with each of `files`
+    /// holding the given bytes, in order (ADR-072, D13): a regular or
+    /// executable file at the path keeps its mode, and an absent path
+    /// becomes a regular file, with the directories it needs. The checkout
+    /// it was made from does not change. A path where a symlink, a gitlink
+    /// or a directory is, one beneath a file or a symlink, and repository
+    /// metadata are an error, and no checkout is created. The environment
+    /// builder puts its counted cases and their tokens into the workspace
+    /// this way, so they are there before any step of a pod runs.
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError>;
 
     /// The checkout as a workspace for the sandbox, without remotes, hooks
     /// or credentials. It carries every path of the tree that is a

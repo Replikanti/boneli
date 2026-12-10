@@ -2949,6 +2949,13 @@ enum GitBug {
     /// `patch_between` renders paths through U+FFFD, so a path that is not
     /// UTF-8 reaches the policy as one it accepts.
     PatchLossyPaths,
+    /// `files` lists the base's tree for every checkout, so a file an
+    /// applied diff added is never planted beside (ADR-072, D13).
+    FilesOfBase,
+    /// `with_files` writes nothing and gives a checkout of the base's
+    /// tree, so a counted run's workspace holds no counted case (ADR-072,
+    /// D13).
+    WithFilesIgnored,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3146,6 +3153,31 @@ impl Git for GitMutant {
             (GitBug::MissingIsEmpty, None) => Some(Vec::new()),
             (_, got) => got,
         })
+    }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        let listed = match self.bug {
+            GitBug::FilesOfBase => {
+                let origins = Mutex::lock(&self.origins).expect("not poisoned");
+                origins
+                    .first()
+                    .map_or_else(|| checkout.clone(), |(base, _, _)| base.clone())
+            }
+            _ => self.resolve(checkout),
+        };
+        self.inner.files(&listed)
+    }
+
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        let files = match self.bug {
+            GitBug::WithFilesIgnored => &[],
+            _ => files,
+        };
+        self.inner.with_files(&self.resolve(checkout), files)
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
@@ -4482,6 +4514,9 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
+        command_suffixes: Vec::new(),
     }
 }
 
@@ -5270,6 +5305,7 @@ pub fn mutants() -> Vec<Mutant> {
         git("unchanged-snapshot-empty-diff", GitBug::Header),
         git("added-file", GitBug::DropsNewFiles),
         git("removed-file", GitBug::DropsRemovals),
+        git("files-list-the-tree", GitBug::FilesOfBase),
         git("apply-mismatch-fails", GitBug::ToleratesMismatch),
         git_metadata("nothing-ran", GitBug::RunsMetadata),
         git_metadata("same-diff", GitBug::MetadataIsContent),
@@ -5291,6 +5327,7 @@ pub fn mutants() -> Vec<Mutant> {
         git("patch-unknown-checkout", GitBug::PatchUnknownEmpty),
         git_patch_uncitable("uncitable-carried", GitBug::PatchDropsUncitable),
         git_patch_uncitable("unreadable-refused", GitBug::PatchLossyPaths),
+        git("with-files-extends-the-tree", GitBug::WithFilesIgnored),
         image("pull-idempotent", ImageBug::NewRootfsPerPull),
         image("missing-image", ImageBug::MissingIsEmpty),
         image("digest-pinned", ImageBug::ByName),

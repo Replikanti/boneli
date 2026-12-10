@@ -26,8 +26,8 @@ use crate::sandbox::Broker;
 pub const MAX_TALLY_LINES: usize = 4_096;
 
 /// The longest line a session keeps, without its `\n`: a token of
-/// [`crate::environment::plant_token`] (`boneli-plant-run-NN-` and an id) and a case
-/// word, with room for an id of 200 bytes. An adapter keeps at most one
+/// [`crate::environment::plant_token`] (the plant file's name, `-run-NN-`
+/// and an id) and a case word, with room for a long id and suffix. An adapter keeps at most one
 /// byte more of a line it has not seen the end of, enough to tell a line
 /// at the bound from one over it, and discards the rest up to the next
 /// `\n`, so a connection that never ends its line costs it 257 bytes

@@ -44,6 +44,16 @@ impl Git for Discovering {
     fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
         self.inner.read(c, p)
     }
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.inner.files(checkout)
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.inner.with_files(checkout, files)
+    }
     fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.inner.snapshot(c)
     }
@@ -133,6 +143,16 @@ fn nested_metadata_is_dropped() {
         }
         fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
             self.0.read(c, p)
+        }
+        fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+            self.0.files(checkout)
+        }
+        fn with_files(
+            &self,
+            checkout: &CheckoutId,
+            files: &[(RelativePath, Vec<u8>)],
+        ) -> Result<CheckoutId, GitError> {
+            self.0.with_files(checkout, files)
         }
         fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
             self.0.snapshot(c)

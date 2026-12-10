@@ -1552,6 +1552,19 @@ where
         pod: &Pod<D>,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
+        self.write_in(pod, files, "planting file", PLANT_SCRIPT, PLANT_NAME)
+    }
+
+    /// One exec of `script` per file under `/bin/sh`, the content in
+    /// [`PLANT_VARIABLE`], the path as `$1`.
+    fn write_in(
+        &self,
+        pod: &Pod<D>,
+        files: &[(RelativePath, Vec<u8>)],
+        what: &str,
+        script: &str,
+        name: &str,
+    ) -> Result<(), ReplicaError> {
         if let Some(problem) = plant_problem(files) {
             return Err(failed(problem));
         }
@@ -1561,16 +1574,13 @@ where
             output_bytes: SMALL_OUTPUT_BYTES,
         };
         for (n, (path, content)) in files.iter().enumerate() {
-            let at = format!(
-                "planting file {n} at {:?}",
-                escape_for_detail(path.as_str())
-            );
+            let at = format!("{what} {n} at {:?}", escape_for_detail(path.as_str()));
             let content = String::from_utf8(content.clone())
                 .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
             let args = vec![
                 String::from("-c"),
-                String::from(PLANT_SCRIPT),
-                String::from(PLANT_NAME),
+                String::from(script),
+                String::from(name),
                 format!("{WORKSPACE_PREFIX}{}", path.as_str()),
             ];
             let environment = vec![(String::from(PLANT_VARIABLE), content)];

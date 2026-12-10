@@ -429,6 +429,17 @@ impl Git for FakeGit {
     fn read(&self, _: &CheckoutId, _: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
         Ok(None)
     }
+    fn files(&self, _: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        Ok(boneli_app::TreeFiles::default())
+    }
+
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        _: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        Ok(checkout.clone())
+    }
 
     fn snapshot(&self, _: &CheckoutId) -> Result<Vec<u8>, GitError> {
         Ok(Vec::new())

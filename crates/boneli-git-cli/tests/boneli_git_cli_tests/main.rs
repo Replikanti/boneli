@@ -26,3 +26,4 @@ mod patch;
 mod push;
 mod read;
 mod snapshot;
+mod with_files;

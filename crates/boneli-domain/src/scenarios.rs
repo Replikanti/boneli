@@ -1089,7 +1089,6 @@ fn b_plans() -> Vec<SuitePlan> {
     vec![SuitePlan {
         suite: String::from("unit"),
         runner: String::from("vitest"),
-        plant_dir: String::from("src"),
     }]
 }
 
@@ -1381,6 +1380,19 @@ pub fn builds() -> Vec<BuildScenario> {
         b_scenario("build-unsound-plants", unsound_plants),
         b_scenario("build-retried-plants", retried),
         b_scenario("build-wrong-run", wrong_run),
+        // J7 (ADR-072, D13): the trial's planted cases, then a
+        // confirmation's, refused.
+        b_scenario(
+            "build-counted-unsound",
+            vec![
+                b_requested(BuildSource::Agent),
+                b_proposed(1),
+                b_tried(vec![], b_refused(TrialStep::Planted)),
+                b_proposed(2),
+                b_tried(vec![], b_green(62)),
+                b_confirmed(2, b_refused(TrialStep::Planted)),
+            ],
+        ),
         b_scenario(
             "build-blank-fields",
             vec![
@@ -2917,6 +2929,7 @@ mod tests {
             ("build-unsound-plants", "propose"),
             ("build-retried-plants", "propose"),
             ("build-wrong-run", "propose"),
+            ("build-counted-unsound", "propose"),
             ("build-blank-fields", "failed"),
             ("build-over-budget", "over-budget"),
             ("build-rejects-when-done", "ready"),

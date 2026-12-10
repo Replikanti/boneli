@@ -84,16 +84,14 @@ pub enum BuildSource {
 }
 
 /// How one suite of a proposal is judged: the runner its plant templates
-/// are for, and the directory, relative to the workspace, the plant file
-/// goes in (`""` is the workspace itself).
+/// are for. Where the planted files go is the runner's choice, not the
+/// agent's: beside the repository's own tests of the suite (ADR-072, D13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuitePlan {
     /// The suite's name in the configuration.
     pub suite: String,
     /// The runner, one of those the request offered.
     pub runner: String,
-    /// The plant file's directory.
-    pub plant_dir: String,
 }
 
 /// One pull an operator exemption let in (ADR-032 S5, ADR-072 D1), as the
@@ -137,6 +135,10 @@ pub enum TrialStep {
     Integrity,
     /// The baseline was not green.
     Baseline,
+    /// The baseline of an agent's configuration did not show its planted
+    /// cases as a run that executes each test once shows them (ADR-072,
+    /// D13, J7).
+    Planted,
 }
 
 /// How a trial or a confirmation run ended.
@@ -483,6 +485,7 @@ impl Build {
                         let command = BuildCommand::Try {
                             attempt: 1,
                             config: config.clone(),
+                            plans: Vec::new(),
                         };
                         self.state =
                             State::Waiting(Waiting::Trial(Attempt::new(1, config, Vec::new())));
@@ -512,6 +515,7 @@ impl Build {
                         let command = BuildCommand::Try {
                             attempt,
                             config: config.clone(),
+                            plans: suites.clone(),
                         };
                         self.state =
                             State::Waiting(Waiting::Trial(Attempt::new(attempt, config, suites)));
@@ -534,6 +538,10 @@ impl Build {
                         step: TrialStep::Integrity,
                         detail,
                     } => self.refuse(a, AttemptRefusal::Unsound(integrity(1, detail))),
+                    TrialResult::Refused {
+                        step: TrialStep::Planted,
+                        detail,
+                    } => self.refuse(a, AttemptRefusal::Unsound(counted(1, detail))),
                     TrialResult::Refused { step, detail } => {
                         self.refuse(a, AttemptRefusal::Step { step, detail })
                     }
@@ -557,6 +565,10 @@ impl Build {
                     let unsound = integrity(run, detail);
                     self.refuse(a, AttemptRefusal::Unsound(unsound))
                 }
+                TrialResult::Refused {
+                    step: TrialStep::Planted,
+                    detail,
+                } => self.refuse(a, AttemptRefusal::Unsound(counted(run, detail))),
                 TrialResult::Refused { step, detail } => {
                     let unsound = Unsound {
                         rule: JudgeRule::Repeat,
@@ -654,6 +666,7 @@ impl Build {
                 attempt: a.attempt,
                 config: a.config.clone(),
                 run,
+                plans: a.plans.clone(),
             };
             self.state = State::Waiting(Waiting::Confirmation(a));
             return vec![command];
@@ -758,6 +771,16 @@ fn integrity(run: u32, detail: String) -> Unsound {
     }
 }
 
+/// J7 on run `run`: its planted cases did not show one execution each
+/// (ADR-072, D13).
+fn counted(run: u32, detail: String) -> Unsound {
+    Unsound {
+        rule: JudgeRule::Counted,
+        suite: None,
+        detail: format!("run {run}: {detail}"),
+    }
+}
+
 /// J1 on the trial: its baseline ran at least one suite, each once.
 fn suite_list(passed: &[(String, u64)]) -> Result<(), Unsound> {
     let repeat = |detail: String| Unsound {
@@ -835,12 +858,10 @@ mod tests {
             SuitePlan {
                 suite: s("unit"),
                 runner: s("vitest"),
-                plant_dir: s("src"),
             },
             SuitePlan {
                 suite: s("api"),
                 runner: s("vitest"),
-                plant_dir: s(""),
             },
         ]
     }
@@ -1044,7 +1065,8 @@ mod tests {
             commands,
             vec![BuildCommand::Try {
                 attempt: 1,
-                config: config(1)
+                config: config(1),
+                plans: plans()
             }]
         );
         let (b, commands) = feed(b, vec![tried(green(10, 5))]);
@@ -1054,7 +1076,8 @@ mod tests {
             vec![BuildCommand::Confirm {
                 attempt: 1,
                 config: config(1),
-                run: 2
+                run: 2,
+                plans: plans()
             }]
         );
         let (b, commands) = feed(b, vec![confirmed(2, green(12, 5))]);
@@ -1063,7 +1086,8 @@ mod tests {
             vec![BuildCommand::Confirm {
                 attempt: 1,
                 config: config(1),
-                run: 3
+                run: 3,
+                plans: plans()
             }]
         );
         let (b, commands) = feed(b, vec![confirmed(3, green(11, 6))]);
@@ -1307,6 +1331,32 @@ mod tests {
         }
     }
 
+    /// A counted run whose planted cases did not show one execution each:
+    /// J7, in the trial and in each confirmation, naming the run
+    /// (ADR-072, D13).
+    #[test]
+    fn planted_refusal_is_j7() {
+        for run in 1..=3u32 {
+            let mut events = confirmed_path();
+            let at = usize::try_from(run).expect("small") + 1;
+            events[at] = if run == 1 {
+                tried(refused(TrialStep::Planted))
+            } else {
+                confirmed(run, refused(TrialStep::Planted))
+            };
+            events.truncate(at + 1);
+            let (b, _) = feed(build(1), events);
+            assert_eq!(done(&b), BuildOutcome::Exhausted { attempts: 1 });
+            match &b.feedback()[0].refusal {
+                AttemptRefusal::Unsound(u) => {
+                    assert_eq!(u.rule, JudgeRule::Counted, "run {run}");
+                    assert!(u.detail.starts_with(&format!("run {run}: ")), "{u:?}");
+                }
+                other => panic!("run {run}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn suite_list_changes_unsound() {
         for other in [
@@ -1388,7 +1438,8 @@ mod tests {
             commands,
             vec![BuildCommand::Try {
                 attempt: 1,
-                config: reference("evidence/operator")
+                config: reference("evidence/operator"),
+                plans: vec![]
             }]
         );
         // No proposal is awaited.
@@ -1652,7 +1703,8 @@ mod tests {
             vec![BuildCommand::Confirm {
                 attempt: 2,
                 config: config(2),
-                run: 2
+                run: 2,
+                plans: plans()
             }]
         );
         let (b, commands) = feed(b, vec![confirmed(2, green(10, 5))]);
@@ -1661,7 +1713,8 @@ mod tests {
             vec![BuildCommand::Confirm {
                 attempt: 2,
                 config: config(2),
-                run: 3
+                run: 3,
+                plans: plans()
             }]
         );
         let (_, commands) = feed(b, vec![confirmed(3, green(10, 5))]);

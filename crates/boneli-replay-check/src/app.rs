@@ -553,6 +553,19 @@ impl Git for Recording<'_, MemoryGit> {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.git(Call::Read, || self.inner.read(checkout, path))
     }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        // `DebugTicket` never lists a tree, so there is no call to record.
+        self.inner.files(checkout)
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        // `DebugTicket` never extends a tree, so there is no call to record.
+        self.inner.with_files(checkout, files)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.git(Call::Snapshot, || self.inner.snapshot(checkout))
     }

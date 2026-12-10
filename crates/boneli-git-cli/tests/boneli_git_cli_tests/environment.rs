@@ -74,7 +74,7 @@ const IDENTITY: &[&str] = &[
 ];
 
 /// The subcommands that work on a throwaway index.
-const INDEXED: &[&str] = &["read-tree", "add", "write-tree", "apply"];
+const INDEXED: &[&str] = &["read-tree", "add", "write-tree", "apply", "update-index"];
 
 /// The subcommands of `diff`, which write to a throwaway object directory.
 const THROWAWAY_OBJECTS: &[&str] = &["read-tree", "add", "write-tree", "diff-tree"];

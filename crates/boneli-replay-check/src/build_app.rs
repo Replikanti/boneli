@@ -102,6 +102,10 @@ pub enum BuildCall {
     FetchBase,
     /// `Git::read`.
     Read,
+    /// `Git::files`.
+    Files,
+    /// `Git::with_files`.
+    WithFiles,
     /// `Git::snapshot`.
     Snapshot,
     /// `Git::diff`.
@@ -264,6 +268,8 @@ impl BuildCall {
                 .collect(),
             BuildCall::FetchBase
             | BuildCall::Read
+            | BuildCall::Files
+            | BuildCall::WithFiles
             | BuildCall::Snapshot
             | BuildCall::Diff
             | BuildCall::Apply
@@ -573,6 +579,19 @@ impl Git for Recording<'_, MemoryGit> {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.git(BuildCall::Read, || self.inner.read(checkout, path))
     }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.git(BuildCall::Files, || self.inner.files(checkout))
+    }
+    fn with_files(
+        &self,
+        checkout: &CheckoutId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.git(BuildCall::WithFiles, || {
+            self.inner.with_files(checkout, files)
+        })
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.git(BuildCall::Snapshot, || self.inner.snapshot(checkout))
     }
@@ -785,7 +804,17 @@ pub fn memory_runner() -> RunnerPlants {
             "pass boneli plant pass\nfail boneli plant fail\nflaky boneli plant flaky\n\
              snapshot boneli plant snapshot\n",
         ),
+        counted: String::from(
+            "\ncpass boneli plant pass\nerror boneli plant flaky\n\
+             assertion boneli plant flaky assertion\nuncaught boneli plant flaky uncaught\n\
+             timeout boneli plant flaky timeout\n\
+             slow boneli plant flaky slow\nhook boneli plant flaky hook\n\
+             suite boneli plant suite one\nsuite boneli plant suite two\n\
+             suite boneli plant suite three\nsuite boneli plant suite hook\n\
+             depths \"boneli plant depths\"\n",
+        ),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
+        tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
     }
 }
 
@@ -864,6 +893,9 @@ pub fn sound() -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
+        command_suffixes: Vec::new(),
     }
 }
 
@@ -874,7 +906,6 @@ fn proposal(bytes: &[u8]) -> Response<ProposalReport> {
             suites: vec![SuitePlan {
                 suite: String::from("unit"),
                 runner: String::from("memory"),
-                plant_dir: String::from("src"),
             }],
         },
         cost_micro_usd: AGENT_COST,

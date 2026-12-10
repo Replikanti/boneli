@@ -67,12 +67,14 @@ pub use debug_ticket::{
 };
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
+    COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
     EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, NODE_TEST, PLANT_TEMPLATES,
-    PLANT_TOKEN_MARK, PLANT_TOKEN_PREFIX, PlantTemplates, ProposalReport, VITEST, plant_token,
+    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport, VITEST, counted_mark,
+    counted_word, plant_token, test_name_matches, test_name_problem,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};
-pub use git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl};
+pub use git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, TreeFiles};
 pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};

@@ -184,6 +184,9 @@ pub enum BuildCommand {
         attempt: u32,
         /// The configuration.
         config: EvidenceRef,
+        /// The proposal's suite plans, whose counted file the run carries
+        /// (ADR-072, D13); none for the operator's configuration.
+        plans: Vec<SuitePlan>,
     },
     /// Open a fresh pod from the trial's prepared layer and run the
     /// baseline again.
@@ -194,6 +197,8 @@ pub enum BuildCommand {
         config: EvidenceRef,
         /// Which run, 2 or 3.
         run: u32,
+        /// The suite plans, as for `Try`.
+        plans: Vec<SuitePlan>,
     },
     /// Plant the known-answer files and run the judge's selections
     /// (ADR-072, D7). Only an `Agent` source gets it.
