@@ -232,8 +232,8 @@
    "state": "pr-review",
    "owner": "dcfe580b",
    "pr": 276,
-   "note": "PR #276 open",
-   "updated_at": "2026-12-10T21:08:01+00:00",
+   "note": "PRs 1-8/9 merged; part 9 #276 (closes #14) in review; live run Ready",
+   "updated_at": "2026-12-10T21:26:30+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T09:34:56+00:00",
-   "issue": 232,
-   "from": "ready",
-   "to": "claimed",
-   "by": "01df9cee",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-09T09:48:39+00:00",
    "issue": 232,
    "from": "claimed",
@@ -3305,6 +3297,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #276 open"
+  },
+  {
+   "at": "2026-12-10T21:26:30+00:00",
+   "issue": 14,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "dcfe580b",
+   "note": "PRs 1-8/9 merged; part 9 #276 (closes #14) in review; live run Ready"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T21:08:01+00:00",
+ "updated_at": "2026-12-10T21:26:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
