@@ -148,8 +148,8 @@
    "state": "implementing",
    "owner": "6a72f972",
    "pr": 270,
-   "note": "taken over from 7e61838b",
-   "updated_at": "2026-12-10T17:03:20+00:00",
+   "note": "PR 1 #239 + PR 2 #261 + PR 3a #270 merged; next: 3b (the fix gate, closes #17; ADR-065 accepted then)",
+   "updated_at": "2026-12-10T17:03:29+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T01:28:29+00:00",
-   "issue": 221,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "ce449bf7",
-   "note": "M2 gate failed twice; own-time basis does not hold at 24 loops; operator decision on direction"
-  },
-  {
    "at": "2026-12-09T01:37:42+00:00",
    "issue": 257,
    "from": "pr-review",
@@ -3305,6 +3297,14 @@
    "to": "implementing",
    "by": "6a72f972",
    "note": "taken over from 7e61838b"
+  },
+  {
+   "at": "2026-12-10T17:03:29+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "6a72f972",
+   "note": "PR 1 #239 + PR 2 #261 + PR 3a #270 merged; next: 3b (the fix gate, closes #17; ADR-065 accepted then)"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T17:03:20+00:00",
+ "updated_at": "2026-12-10T17:03:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
