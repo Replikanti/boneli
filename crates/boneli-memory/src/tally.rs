@@ -134,6 +134,23 @@ impl MemoryTally {
         }
     }
 
+    /// The connections `session` holds open now.
+    pub fn held(&self, session: &TallySession) -> usize {
+        lock(&self.state)
+            .sessions
+            .get(&session.broker.socket)
+            .map_or(0, |open| open.held.len())
+    }
+
+    /// The connections every session holds open now.
+    pub fn held_connections(&self) -> usize {
+        lock(&self.state)
+            .sessions
+            .values()
+            .map(|open| open.held.len())
+            .sum()
+    }
+
     /// The handles of the sessions open now.
     pub fn open_sessions(&self) -> Vec<TallySessionId> {
         lock(&self.state)

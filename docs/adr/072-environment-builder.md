@@ -809,8 +809,16 @@ runner's descriptors, memory or time (review run 2 of part 4):
   another and a pod's runs run one after another, so sound executions
   hold at most four per planted file running at once; 64 is the shim's
   cap per forward (ADR-050) and leaves room for 16 planted files at
-  once. A connection over it is refused: its case fails, and the record
-  is not complete, so the run is refused.
+  once. The cap is each session's own, so one build's held connections
+  never refuse another's (review run 3 of part 4). A connection over it
+  is refused (the adapter does not keep it open), its bytes are not
+  kept, and the record is not complete, so the run is refused; it is
+  never dropped without that mark. The planted case fails only when the
+  kernel refuses the connect (a full backlog): a broker that accepts and
+  then closes leaves the case passing (measured on Node 22.22, 200 of 200
+  for both `destroy()` and `end()`), so the incomplete record is what
+  refuses the run. The contract pins the record; that the adapter closes
+  the connection instead of keeping it is for #32's own adapter test.
 - **Bytes before `\n`:** an adapter keeps at most 257 bytes of a line it
   has not seen the end of (one more than the line bound, enough to tell
   a line at the bound from one over it) and discards the rest up to the
@@ -837,9 +845,13 @@ never opened; the mutant closes twice) and
 `dropped-lines-make-it-incomplete` (a 257-byte line, a line that is not
 UTF-8, a line of 1 MiB and line 4,097 each make the record incomplete
 and keep the other lines; the mutant reports complete),
-`connections-are-bounded` (64 connections held open refuse a 65th and
-make the record incomplete, 63 leave room and a record whose
-connections all ended is complete; the mutant has no cap) and
+`connections-are-bounded` (64 connections held open refuse a 65th,
+whose line is not kept, and make the record incomplete, while a second
+session open at the same time keeps its line and stays complete; 63
+leave room and a record whose connections all ended is complete; the
+mutant has no cap, and two regression mutants from review run 3 of
+part 4 share one count over every session or drop a connection over the
+cap with no mark) and
 `open-connection-at-close-makes-it-incomplete` (a connection held at
 `close`; the mutant ends it and reports complete). The suite takes a
 `hold` hook besides `send`: a connection that stays open until what it

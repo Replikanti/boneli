@@ -23,13 +23,14 @@ use boneli_app::{
     EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
     EnvironmentRequest, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
     FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PrepareReport,
-    PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
-    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
-    SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TallySessionId, TestCase,
-    TestReport, TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
+    ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits,
+    PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
+    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
+    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -432,6 +433,12 @@ enum TallyBug {
     /// `close` ends the connections still open and reports the record
     /// complete, as a tally that stops waiting and says nothing.
     IgnoresOpenAtClose,
+    /// One cap over every session's held connections, as a broker that
+    /// keeps a single counter (review run 3 of #268).
+    SharedCounter,
+    /// A connection over the cap is accepted and its bytes are thrown
+    /// away with no mark: the record stays complete.
+    SilentDiscard,
 }
 
 struct TallyMutant {
@@ -496,7 +503,17 @@ fn tally_suite(bug: TallyBug) -> Result<(), Violation> {
                     .unwrap_or_else(|| session.clone()),
                 _ => session.clone(),
             };
-            tally.inner.send(&target, bytes)
+            match tally.bug {
+                TallyBug::SharedCounter
+                    if tally.inner.held_connections() >= MAX_TALLY_CONNECTIONS =>
+                {
+                    // Refused by the shared count: a line that cannot be
+                    // kept marks the record incomplete.
+                    tally.inner.send(&target, b"\xff\n");
+                }
+                TallyBug::SilentDiscard if tally.inner.held(&target) >= MAX_TALLY_CONNECTIONS => {}
+                _ => tally.inner.send(&target, bytes),
+            }
         },
         |tally, session| {
             let held = tally.inner.hold(session);
@@ -5644,6 +5661,14 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // QA of #267: a refused host listed once per refused connection.
         mutant("Egress", "close-reports-its-session", || {
             egress_suite(EgressBug::RefusedPerConnection)
+        }),
+        // Review run 3 of #268: one cap over every session, and a
+        // connection over the cap dropped with no mark.
+        mutant("Tally", "connections-are-bounded", || {
+            tally_suite(TallyBug::SharedCounter)
+        }),
+        mutant("Tally", "connections-are-bounded", || {
+            tally_suite(TallyBug::SilentDiscard)
         }),
     ];
     all.extend(isolation_regressions());

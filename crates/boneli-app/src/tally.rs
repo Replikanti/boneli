@@ -39,10 +39,15 @@ pub const MAX_TALLY_LINE_BYTES: usize = 256;
 /// its four cases one after another, so a P1 run of sound executions
 /// holds at most four per planted file running at once; a pod's runs run
 /// one after another. 64, the shim's cap per forward (ADR-050), leaves
-/// room for 16 planted files at once. A connection over it is refused:
-/// its case fails, and the record is not complete, so the run is refused
-/// (fail closed), and the runner never keeps more than 64 descriptors for
-/// a session (ADR-072, D12).
+/// room for 16 planted files at once. The cap is each session's own: one
+/// session's connections never count against another's. A connection
+/// over it is refused (the adapter does not keep it open), its bytes are
+/// not kept, and the record is not complete, so the run is refused (fail
+/// closed); it is never dropped without a mark. The planted case itself
+/// fails only when the kernel refuses the connect (a full backlog): a
+/// broker that accepts and then closes leaves the case's body passing, and
+/// the incomplete record is what refuses the run. The runner keeps at most
+/// 64 descriptors for a session (ADR-072, D12).
 pub const MAX_TALLY_CONNECTIONS: usize = 64;
 
 /// How long `close` waits for the connections made before it to reach

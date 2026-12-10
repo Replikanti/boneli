@@ -7206,9 +7206,12 @@ pub mod tally {
     }
 
     /// [`MAX_TALLY_CONNECTIONS`] connections held open take the session's
-    /// every place: one more is refused and the record is incomplete, the
-    /// lines sent once they ended are kept. One fewer leaves room, and a
-    /// record whose connections all ended before `close` is complete.
+    /// every place: one more is refused, its line is not kept and the
+    /// record is incomplete (never dropped without that mark), the lines
+    /// sent once they ended are kept. The cap is the session's own: a
+    /// second session open at the same time keeps its line and stays
+    /// complete. One fewer leaves room, and a record whose connections all
+    /// ended before `close` is complete.
     fn connections_are_bounded<T: Tally, H>(
         tally: &T,
         send: &impl Fn(&T, &TallySession, &[u8]),
@@ -7223,7 +7226,18 @@ pub mod tally {
             ),
         ] {
             let session = opened(tally, clause)?;
+            let other = opened(tally, clause)?;
             let holds: Vec<H> = (0..held).map(|_| hold(tally, &session)).collect();
+            send(tally, &other, b"u pass\n");
+            let record = closed(tally, clause, &other)?;
+            let got = (record.lines, record.complete);
+            let free = (lines(&["u pass"]), true);
+            ensure(got == free, PORT, clause, || {
+                format!(
+                    "with {held} connections held in another session, (lines, complete) was \
+                     {got:?}, expected {free:?}"
+                )
+            })?;
             send(tally, &session, b"t pass\n");
             drop(holds);
             send(tally, &session, b"t fail\n");
