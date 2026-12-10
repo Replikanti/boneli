@@ -2781,7 +2781,7 @@
    "areas": [
     "env-builder"
    ],
-   "manual": false
+   "manual": true
   },
   {
    "issue": 250,
@@ -3306,7 +3306,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T01:28:23+00:00",
+ "updated_at": "2026-12-10T01:28:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
