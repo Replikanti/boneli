@@ -49,7 +49,7 @@ use boneli_sandbox_linux::SHIM_PATH;
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, accept, build_lines, check_lines,
-    counted_cost_line, print_block, tree_bytes, tree_problems,
+    counted_cost_line, print_block, raw_texts, tree_bytes, tree_problems,
 };
 use crate::support::{
     AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, hex, name, named_binary, node_image,
@@ -411,9 +411,19 @@ fn fixture() {
     ));
     // Nothing printed may hold the token or a fragment of a playbook text.
     let secrets = Fragments::new(&token_text, &texts);
+    // The printed lines, and the raw texts they print escaped.
     let leaked = lines
         .iter()
-        .any(|(k, v)| secrets.held(k) || secrets.held(v));
+        .any(|(k, v)| secrets.held(k) || secrets.held(v))
+        || [&operator, &agent]
+            .into_iter()
+            .flat_map(raw_texts)
+            .chain(
+                [&hand_check, agent_check.as_ref().unwrap_or(&hand_check)]
+                    .into_iter()
+                    .filter_map(|c| c.failure.clone()),
+            )
+            .any(|t| secrets.held(&t));
     if !leaked {
         print_block("live", &lines);
     }
@@ -484,8 +494,22 @@ impl Fragments {
     pub fn new(token: &str, texts: &[String]) -> Fragments {
         let mut windows = std::collections::HashSet::new();
         for text in texts {
-            for window in text.as_bytes().windows(FRAGMENT_BYTES) {
-                windows.insert(window.to_vec());
+            // Each text as a printed line may hold it: raw, as `shown`
+            // escapes a detail (`char::escape_debug`: `'`, `"`, `\` and
+            // line breaks), and as `{:?}` escapes a string in a list or
+            // the failure list (review run 2 of #276, finding 1).
+            let debug = format!("{text:?}");
+            let forms = [
+                text.clone(),
+                text.chars()
+                    .flat_map(char::escape_debug)
+                    .collect::<String>(),
+                debug[1..debug.len() - 1].to_owned(),
+            ];
+            for form in &forms {
+                for window in form.as_bytes().windows(FRAGMENT_BYTES) {
+                    windows.insert(window.to_vec());
+                }
             }
         }
         Fragments {
@@ -835,6 +859,28 @@ mod fragments {
         )));
         assert!(secrets.held("bearer tok-secret-value"));
         assert!(!secrets.held("agent.registry: []"));
+        // Review run 2 of #276, finding 1: a quote with an apostrophe, a
+        // quote, a backslash or a line break at most every 31 bytes is
+        // caught as `shown` and `{:?}` print it, and in the raw detail.
+        let escaped = "Never rerun a repository's failing test.\nDon't add \"--retry\" to a suite's C:\\cmd line.\nKeep it.".to_owned();
+        let secrets = Fragments::new("", std::slice::from_ref(&escaped));
+        let quote = &escaped[4..84];
+        assert!(quote.contains('\'') && quote.contains('"') && quote.contains('\\'));
+        assert!(quote.contains('\n'));
+        let detail = format!("sh: {quote}: not found");
+        assert!(secrets.held(&detail), "raw");
+        assert!(
+            secrets.held(&crate::support::env_builder::shown(&detail)),
+            "shown"
+        );
+        assert!(
+            secrets.held(&format!("{:?}", vec![detail.clone()])),
+            "debug"
+        );
+        assert!(
+            secrets.held(&format!("{:#?}", vec![detail])),
+            "pretty debug"
+        );
         // An empty text or token holds nothing.
         let none = Fragments::new("", &[String::new()]);
         assert!(!none.held("anything at all, of any length whatsoever, here"));
@@ -846,6 +892,7 @@ mod judge_evidence {
     use std::collections::BTreeMap;
 
     use boneli_app::{BuildLog, BuildStart, Onboarded, ReplicaConfig, TallyRecord};
+    use boneli_domain::build_judge::{PlantCase, PlantedOutcome, REQUIRED};
     use boneli_domain::{
         BuildEvent, BuildId, BuildOutcome, EvidenceRef, PlantObservation, PlantPod, PlantRun,
         PlantSelection, TrialResult, Usage,
@@ -859,9 +906,16 @@ mod judge_evidence {
         }
     }
 
-    /// An agent's build that ended `Ready` with `events` after its
-    /// proposal and `sessions` tally sessions.
+    /// An agent's build that ended `Ready` with `events` after its one
+    /// proposal and `sessions` tally sessions in that attempt.
     fn ready(events: Vec<BuildEvent>, sessions: usize) -> BuildRun {
+        ready_in(events, vec![1; sessions], 1)
+    }
+
+    /// [`ready`] with the attempt each tally session closed in, after
+    /// `proposals` proposals.
+    fn ready_in(events: Vec<BuildEvent>, attempts: Vec<u32>, proposals: u32) -> BuildRun {
+        let sessions = attempts.len();
         let evidence = EvidenceRef::parse("evidence-1").expect("a reference");
         BuildRun {
             label: "agent",
@@ -893,6 +947,8 @@ mod judge_evidence {
                 };
                 sessions
             ],
+            tally_attempts: attempts,
+            proposals,
             registry: Vec::new(),
         }
     }
@@ -914,14 +970,49 @@ mod judge_evidence {
         }
     }
 
-    fn plants() -> BuildEvent {
-        BuildEvent::PlantsFinished {
-            observations: vec![PlantObservation {
+    /// The nine plant runs of suite `node` as a sound configuration
+    /// gives them: P1's baseline and file show the pass case passed and
+    /// the three failing cases failed, each single selection runs its case
+    /// alone, and P2 is never green.
+    fn sound_plants() -> Vec<PlantObservation> {
+        let ran = |green: bool, cases: &[(PlantCase, PlantedOutcome)]| PlantRun::Ran {
+            green,
+            suites: vec!["node".to_owned()],
+            cases: cases.to_vec(),
+        };
+        let p1 = [
+            (PlantCase::Pass, PlantedOutcome::Passed),
+            (PlantCase::Fail, PlantedOutcome::Failed),
+            (PlantCase::Flaky, PlantedOutcome::Failed),
+            (PlantCase::Snapshot, PlantedOutcome::Failed),
+        ];
+        REQUIRED
+            .into_iter()
+            .map(|(pod, selection)| PlantObservation {
                 suite: "node".to_owned(),
-                pod: PlantPod::PassFail,
-                selection: PlantSelection::Suite,
-                run: PlantRun::NoReport,
-            }],
+                pod,
+                selection,
+                run: match (pod, selection) {
+                    (PlantPod::PassFail, PlantSelection::Single(PlantCase::Pass)) => {
+                        ran(true, &[(PlantCase::Pass, PlantedOutcome::Passed)])
+                    }
+                    (PlantPod::PassFail, PlantSelection::Single(case)) => {
+                        ran(false, &[(case, PlantedOutcome::Failed)])
+                    }
+                    (PlantPod::PassFail, _) => ran(false, &p1),
+                    (PlantPod::Unhandled, _) => PlantRun::NoReport,
+                },
+            })
+            .collect()
+    }
+
+    fn plants() -> BuildEvent {
+        plants_of(sound_plants())
+    }
+
+    fn plants_of(observations: Vec<PlantObservation>) -> BuildEvent {
+        BuildEvent::PlantsFinished {
+            observations,
             usage: Usage::default(),
         }
     }
@@ -972,11 +1063,31 @@ mod judge_evidence {
         let run = ready(whole.clone(), 4);
         assert!(judged(&run).is_ok(), "{:?}", judged(&run));
         assert!(accept(&operator(), &run, &check(), Some(&check()), 5).is_empty());
+        // Review run 2 of #276, finding 2: the judge's verdict, not the
+        // events' presence. One P1 single run without a report is J5's
+        // refusal, which the build's own judge would have made.
+        let mut unsound = sound_plants();
+        let single = unsound
+            .iter_mut()
+            .find(|o| o.selection == PlantSelection::Single(PlantCase::Pass))
+            .expect("the single pass run");
+        single.run = PlantRun::NoReport;
         let skipped = [
             (
                 vec![trial(), confirmation(1), confirmation(2), adopted()],
                 3,
                 "plant runs",
+            ),
+            (
+                vec![
+                    trial(),
+                    confirmation(1),
+                    confirmation(2),
+                    plants_of(unsound),
+                    adopted(),
+                ],
+                4,
+                "the judge refuses",
             ),
             (
                 vec![trial(), plants(), adopted()],
@@ -1022,7 +1133,37 @@ mod judge_evidence {
             usage: Usage::default(),
         });
         later.extend([trial(), confirmation(1), confirmation(2), adopted()]);
-        assert!(judged(&ready(later, 8)).is_err());
+        assert!(judged(&ready_in(later, vec![1, 1, 1, 1, 2, 2, 2, 2], 2)).is_err());
+        // Tally sessions count for the attempt they ran in: an earlier
+        // refused attempt's sessions do not make up the adopted one's.
+        let mut second = vec![
+            BuildEvent::ProposalWritten {
+                proposal: boneli_domain::Proposal::Question {
+                    text: "q".to_owned(),
+                },
+                transcript: boneli_domain::Transcript::NotProduced,
+                usage: Usage::default(),
+            },
+            trial(),
+            confirmation(1),
+            confirmation(2),
+            plants(),
+            adopted(),
+        ];
+        assert!(judged(&ready_in(second.clone(), vec![1, 1, 1, 2, 2, 2, 2], 2)).is_ok());
+        let failures = accept(
+            &operator(),
+            &ready_in(second.clone(), vec![1, 1, 1, 1, 2, 2, 2], 2),
+            &check(),
+            Some(&check()),
+            5,
+        );
+        assert!(
+            failures.iter().any(|f| f.contains("4 tally sessions")),
+            "{failures:?}"
+        );
+        second.truncate(1);
+        assert!(judged(&ready_in(second, vec![1, 1, 1, 1], 2)).is_err());
     }
 }
 

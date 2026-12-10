@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -27,8 +28,8 @@ use boneli_app::{
     CaseOutcome, CatalogueImage, Clock, EgressRecord, EnvironmentAgent, Git, Ids, ImageOrigin,
     ImageRef, Limits, OnboardRepo, OnboardRequest, Onboarded, PLANT_TEMPLATES, Phase, PodLimits,
     PrepareReport, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, TallyRecord, TestReport, TreeFiles,
-    WorkspaceBytes, replay_build,
+    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord,
+    TallySession, TestReport, TreeFiles, WorkspaceBytes, replay_build,
 };
 use boneli_app::{
     Egress as EgressPort, EnvironmentProposal, EnvironmentRequest, ExcludedFiles, ImageStore,
@@ -37,7 +38,7 @@ use boneli_app::{
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::{
     AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildId, BuildOutcome, CommitSha, JudgeRule,
-    RunId, SuitePlan, Transcript, TrialResult,
+    PlantObservation, RunId, SuitePlan, Transcript, TrialResult, build_judge,
 };
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
@@ -272,6 +273,58 @@ impl Timing {
     }
 }
 
+/// An `EnvironmentAgent` that counts the build's requests: the attempt
+/// a tally session belongs to (review run 2 of #276, finding 2).
+struct Attempts<'a> {
+    inner: &'a dyn EnvironmentAgent,
+    attempt: &'a AtomicU32,
+}
+
+impl EnvironmentAgent for Attempts<'_> {
+    fn propose_environment(
+        &self,
+        request: &EnvironmentRequest,
+    ) -> Result<ProposalReport, JobFailure> {
+        self.attempt.fetch_add(1, Ordering::SeqCst);
+        self.inner.propose_environment(request)
+    }
+}
+
+/// The rig's `SocketTally`, each closed session's record kept with the
+/// attempt it closed in.
+struct AttemptTally<'a> {
+    inner: &'a SocketTally,
+    attempt: &'a AtomicU32,
+    closed: Mutex<Vec<(u32, TallyRecord)>>,
+}
+
+impl AttemptTally<'_> {
+    fn records(&self) -> Vec<TallyRecord> {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        closed.iter().map(|(_, r)| r.clone()).collect()
+    }
+
+    fn attempts(&self) -> Vec<u32> {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        closed.iter().map(|(a, _)| *a).collect()
+    }
+}
+
+impl Tally for AttemptTally<'_> {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        self.inner.open()
+    }
+
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        let record = self.inner.close(session)?;
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.attempt.load(Ordering::SeqCst), record.clone()));
+        Ok(record)
+    }
+}
+
 /// What a build asked of the replica adapter.
 #[derive(Clone, Debug, Default)]
 pub struct Meter {
@@ -498,8 +551,13 @@ pub struct BuildRun {
     pub meter: Meter,
     /// The prepare egress sessions' records.
     pub egress: Vec<EgressRecord>,
-    /// The tally sessions' records.
+    /// The tally sessions' records, in the order closed.
     pub tally: Vec<TallyRecord>,
+    /// The attempt each tally session closed in, beside `tally`: the
+    /// number of proposals the agent had been asked for by then.
+    pub tally_attempts: Vec<u32>,
+    /// How often the build asked the agent to propose.
+    pub proposals: u32,
     /// The host of each registry connection the image store made during
     /// the build (ADR-072, D15: none for a pinned image after its first
     /// pull).
@@ -610,13 +668,22 @@ impl Rig {
         let metered = Metered::new(&self.pods);
         let egress_before = self.egress.closed().len();
         let registry_before = self.registry_connections().len();
-        let tally_before = self.tally.closed().len();
+        let attempt = AtomicU32::new(0);
+        let agent = Attempts {
+            inner: agent,
+            attempt: &attempt,
+        };
+        let tally = AttemptTally {
+            inner: &self.tally,
+            attempt: &attempt,
+            closed: Mutex::new(Vec::new()),
+        };
         let builder = BuildEnvironment {
-            agent,
+            agent: &agent,
             replica: &metered,
             git: &self.git,
             egress: &self.egress as &dyn EgressPort,
-            tally: &self.tally,
+            tally: &tally,
             builds: &self.builds,
             evidence: &self.evidence,
             clock: &self.clock,
@@ -642,7 +709,9 @@ impl Rig {
             log,
             meter: metered.meter(),
             egress: self.egress.closed().split_off(egress_before),
-            tally: self.tally.closed().split_off(tally_before),
+            tally: tally.records(),
+            tally_attempts: tally.attempts(),
+            proposals: attempt.load(Ordering::SeqCst),
             registry: self.registry_connections().split_off(registry_before),
         }
     }
@@ -820,6 +889,36 @@ pub fn outcome_line(outcome: &BuildOutcome) -> String {
         BuildOutcome::Failed { detail } => format!("Failed: {}", shown(detail)),
         BuildOutcome::OverBudget(overrun) => format!("OverBudget {overrun:?}"),
     }
+}
+
+/// Every text of a build that its lines print through `shown`, raw:
+/// the build's error, a `Failed` outcome's detail, and each refused
+/// attempt's step detail, suite and rule detail. A leak guard reads these
+/// before escaping (review run 2 of #276, finding 1).
+pub fn raw_texts(run: &BuildRun) -> Vec<String> {
+    let mut out = Vec::new();
+    match &run.onboarded {
+        Ok(o) => {
+            if let BuildOutcome::Failed { detail } = &o.outcome {
+                out.push(detail.clone());
+            }
+        }
+        Err(e) => out.push(e.to_string()),
+    }
+    if let (Ok(o), Some(log)) = (&run.onboarded, &run.log)
+        && let Ok((build, _)) = replay_build(&o.build, log)
+    {
+        for f in build.feedback() {
+            match &f.refusal {
+                AttemptRefusal::Step { detail, .. } => out.push(detail.clone()),
+                AttemptRefusal::Unsound(u) => {
+                    out.push(u.detail.clone());
+                    out.extend(u.suite.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The measurement lines of one build, under `<label>.`.
@@ -1164,9 +1263,11 @@ pub const JUDGED_TALLY_SESSIONS: usize = 4;
 /// Whether the build's last attempt went through the judge, read from
 /// its events and the tally sessions it opened, not from its outcome:
 /// after its last `ProposalWritten`, a green `TrialFinished`, both
-/// confirmations green, a `PlantsFinished` with observations and an
-/// `Adopted`, and at least [`JUDGED_TALLY_SESSIONS`] tally sessions in
-/// the build. `Ok` holds what was seen, the line the block prints.
+/// confirmations green, a `PlantsFinished` whose observations
+/// `build_judge::judge` finds sound for the trial's suites, and an
+/// `Adopted`; and at least [`JUDGED_TALLY_SESSIONS`] tally sessions
+/// closed in that attempt (review run 2 of #276, finding 2). `Ok` holds
+/// what was seen, the line the block prints.
 pub fn judged(run: &BuildRun) -> Result<String, String> {
     let Some(log) = &run.log else {
         return Err("no build log".to_owned());
@@ -1176,47 +1277,65 @@ pub fn judged(run: &BuildRun) -> Result<String, String> {
         .iter()
         .rposition(|e| matches!(e, BuildEvent::ProposalWritten { .. }))
         .map_or(0, |i| i + 1);
-    let (mut trial, mut confirmations, mut observations, mut adopted) = (false, 0, 0, false);
+    let mut trial: Option<Vec<String>> = None;
+    let mut plants: Option<&[PlantObservation]> = None;
+    let (mut confirmations, mut adopted) = (0, false);
     for event in &log.events[last..] {
         match event {
             BuildEvent::TrialFinished {
-                result: TrialResult::Green { .. },
+                result: TrialResult::Green { passed },
                 ..
-            } => trial = true,
+            } => trial = Some(passed.iter().map(|(name, _)| name.clone()).collect()),
             BuildEvent::ConfirmationFinished {
                 result: TrialResult::Green { .. },
                 ..
             } => confirmations += 1,
-            BuildEvent::PlantsFinished {
-                observations: o, ..
-            } => observations += o.len(),
+            BuildEvent::PlantsFinished { observations, .. } => plants = Some(observations),
             BuildEvent::Adopted { .. } => adopted = true,
             _ => {}
         }
     }
-    let sessions = run.tally.len();
+    let sessions = run
+        .tally_attempts
+        .iter()
+        .filter(|a| **a == run.proposals)
+        .count();
     let mut missing = Vec::new();
-    if !trial {
+    if trial.is_none() {
         missing.push("a green trial".to_owned());
     }
     if confirmations != 2 {
         missing.push(format!("2 green confirmations, saw {confirmations}"));
     }
-    if observations == 0 {
-        missing.push("plant runs with observations".to_owned());
+    match (&trial, plants) {
+        (_, None) => missing.push("plant runs".to_owned()),
+        // The verdict the build's own judge gave (`Build::handle` calls
+        // it on the same observations and the trial's suites).
+        (Some(suites), Some(observations)) => {
+            if let Err(u) = build_judge::judge(suites, observations) {
+                missing.push(format!(
+                    "the judge refuses: {} suite {}: {}",
+                    rule_name(u.rule),
+                    u.suite.as_deref().unwrap_or("-"),
+                    shown(&u.detail)
+                ));
+            }
+        }
+        (None, Some(_)) => {}
     }
     if !adopted {
         missing.push("the adoption".to_owned());
     }
     if sessions < JUDGED_TALLY_SESSIONS {
         missing.push(format!(
-            "{JUDGED_TALLY_SESSIONS} tally sessions, saw {sessions}"
+            "{JUDGED_TALLY_SESSIONS} tally sessions in the attempt, saw {sessions}"
         ));
     }
     if missing.is_empty() {
         Ok(format!(
-            "sound: J1 to J7 hold (trial and 2 confirmations green, {observations} plant \
-             observations, {sessions} tally sessions, adopted)"
+            "sound: J1 to J7 hold (trial and 2 confirmations green, the judge sound on {} \
+             plant observations, {sessions} tally sessions in the attempt, adopted)",
+            plants.map_or(0, <[PlantObservation]>::len)
         ))
     } else {
         Err(format!("missing {}", missing.join(", ")))

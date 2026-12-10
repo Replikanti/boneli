@@ -180,11 +180,13 @@ runs in P1, one baseline and one single run in P2, and two file runs.
 The live acceptance's budget: model `sonnet`, `--max-turns 40`, 2 USD and
 30 min per job, 16 attempts, 32 USD and 30,000,000 ms per build (16 × (30
 min + 1 min of pods) + 3 min of first pulls, rounded up). Measured on the
-fixture (one run on an x86_64 dev host, playbook v0, ADR-072 D14): the
-agent build was `Ready` on its first attempt for 83,814 µUSD (one job of
-5 turns, 15.9 s), 31.4 s in all, of which the judge took 11.4 s; the
-operator build took 38.6 s, most of it `npm ci`; the whole test took
-134 s with the image pull. Real repositories cost more: #15 measures
+fixture (two runs on an x86_64 dev host, playbook v0, ADR-072 D14): the
+agent build was `Ready` on its first attempt both times, for 83,814 and
+36,360 µUSD (one job of 5 turns, 15.9 and 21.1 s), 31.4 and 44.0 s in
+all, of which the judge took 11.4 and 18.6 s; the operator build took
+38.6 and 44.2 s, most of it `npm ci`; the whole test took 134 and 175 s
+with the image pull. The counted cases added 1.0 s to a baseline of the
+fixture's 2 test files against a plain run of the same configuration. Real repositories cost more: #15 measures
 Cal.diy and Documenso by the agent first.
 
 ## The live acceptance
