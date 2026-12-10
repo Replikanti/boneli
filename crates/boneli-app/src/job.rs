@@ -43,9 +43,10 @@ pub fn cap_detail(detail: String) -> String {
 /// prefix that ends on a UTF-8 character boundary and fits with a marker
 /// that gives the original length, ` [truncated, <n> bytes in all]`. A
 /// text within `max` is returned as it is. The marker is not blank, so a
-/// cut text never is either. The marker itself is at most 43 bytes (20
-/// digits); `max` must leave room for it, which every bound of the crate
-/// (at least 259 bytes) does.
+/// cut text never is either. The marker itself is at most 47 bytes (20
+/// digits), so the result is at most `max` bytes for a `max` of at least
+/// 47, and the marker alone below; every bound of the crate is at least
+/// 259 bytes.
 pub fn cap_text(text: String, max: usize) -> String {
     if text.len() <= max {
         return text;

@@ -2231,8 +2231,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rest (`EgressSummary::refused_left_out`, also in the agent's
   feedback), an egress record whose connections are not the session's
   hosts fails the job, as does an evidence reference over 1 KiB; a
-  planted run keeps 6 pairs, 2 suite names and 9 KiB of detail, which
-  leaves the judge's verdict as it was. An event that still does not fit
+  planted run keeps 6 pairs, 2 suite names and 9 KiB of detail, cut in
+  the middle so the end of the output tail and the refused calls stay,
+  which leaves the judge's verdict as it was. A job that fails after the
+  prepare logs the prepare's exempted pulls first in its detail. An event that still does not fit
   is the new `StoreError::Unwritable` (the run log's too) and ends the
   build with `BuildEnvironmentError::Unwritable`, not a store failure;
   a store test appends the largest event of every kind the bounds allow.

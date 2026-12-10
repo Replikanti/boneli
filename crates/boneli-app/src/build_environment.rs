@@ -25,7 +25,7 @@ use boneli_domain::{
 use crate::build_bounds::{
     MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_EGRESS_HOSTS, MAX_EVIDENCE_REF_BYTES,
     MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES, cut_name, logged_plans,
-    logged_plant_run, logged_refused, plan_is_over, plant_detail,
+    logged_plant_run, logged_refused, plan_is_over, plant_detail, voided_detail,
 };
 use crate::build_store::{BuildStart, BuildStore};
 use crate::clock::Clock;
@@ -1262,6 +1262,14 @@ impl BuildEnvironment<'_> {
             })
             .collect();
         let (exemptions, over) = logged_exemptions(exemptions);
+        // An exempted pull ran in the Prepare pod however the trial ends
+        // (ADR-032 S5, D1): a job that fails from here on logs it first in
+        // its detail, ahead of anything `cap_detail` could cut.
+        let pulls = exempted_pulls(&exemptions);
+        let failed = |detail: String| match &pulls {
+            Some(pulls) => format!("{pulls}; {detail}"),
+            None => detail,
+        };
         let egress = match opened.map(|s| self.close_egress(&s, &hosts)).transpose() {
             Ok(egress) => egress,
             Err(detail) => {
@@ -1276,9 +1284,9 @@ impl BuildEnvironment<'_> {
                         prepared.as_str()
                     );
                     session.cleanup.push(note.clone());
-                    return Err(format!("{detail}; {note}"));
+                    return Err(failed(format!("{detail}; {note}")));
                 }
-                return Err(detail);
+                return Err(failed(detail));
             }
         };
         let prepared = match report.result {
@@ -1305,7 +1313,7 @@ impl BuildEnvironment<'_> {
             });
         }
         let counted = (session.origin == ImageOrigin::Agent).then_some((&config, plans));
-        let mut result = self.pod_run(session, attempt, 1, counted)?;
+        let mut result = self.pod_run(session, attempt, 1, counted).map_err(failed)?;
         if matches!(result, TrialResult::Refused { .. }) {
             result = self.release_after(session, result);
         }
@@ -2577,6 +2585,29 @@ fn hosts_problem(hosts: &[String]) -> Option<String> {
     })
 }
 
+/// The exempted pulls of a prepare as a failed job's detail logs them,
+/// each as `<container> <image>@<digest> under <registry> <scope>`; `None`
+/// when there were none. At most [`MAX_EXEMPTIONS`] of five fields of at
+/// most [`MAX_EXEMPTION_FIELD_BYTES`] each, so about 11 KiB escaped at
+/// most, which `cap_detail` never reaches at the head of a detail.
+fn exempted_pulls(records: &[ExemptionRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut out = String::from("the prepare ran exempted pulls (ADR-032 S5): ");
+    for (k, r) in records.iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{:?} {}@{} under {} {:?}",
+            r.container, r.image, r.digest, r.registry, r.scope
+        );
+    }
+    Some(out)
+}
+
 /// The exemptions as a build logs them: the first [`MAX_EXEMPTIONS`],
 /// each field cut to [`MAX_EXEMPTION_FIELD_BYTES`], and why the prepare
 /// is refused when anything was over (D10).
@@ -2646,7 +2677,7 @@ fn void(observations: &mut [PlantObservation], detail: &str) {
             PlantRun::Ran { green, .. } => format!("a report, green {green}"),
         };
         o.run = PlantRun::Refused {
-            detail: plant_detail(format!("{detail}; the run, which gave {was}, is discarded")),
+            detail: voided_detail(detail, &was),
         };
     }
 }

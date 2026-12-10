@@ -868,13 +868,21 @@ whole:
 | A suite or runner name in a plan, a configuration's suite, a request's runner | 63 B (`MAX_BUILD_NAME_BYTES`) | the format's suite name grammar | a plan's cut to 64-66 B (`cut_name`: 63 B at most, then `…` until over 63, so it never equals a name within), `Check` refuses; a configuration's suite: `Check` refuses; a runner: the request is refused |
 | A green run's passed counts | 16 suites, names of 63 B | as above | `Baseline` refuses |
 | Hosts a session allows | 32 (`MAX_EGRESS_HOSTS`), 259 B each (`MAX_HOST_BYTES`) | the format's `MAX_EGRESS`; a DNS name (253) with `:` and a five-digit port | `Check` refuses before the session opens |
-| An egress record's connections | the session's hosts, each once | the `Egress` contract (`EgressRecord`) | the job fails: the adapter broke its contract |
+| An egress record's connections | the session's hosts, each once | the `Egress` contract (`EgressRecord`) | the job fails: the adapter broke its contract; its detail starts with the prepare's exempted pulls, as below |
 | Refused hosts | the first 64 (`MAX_REFUSED_HOSTS`), 259 B each | twice what a session may allow; `refused_left_out` counts the rest, the session's log holds them all | cut with the marker and counted |
 | Exempted pulls | 8 (`MAX_EXEMPTIONS`), 259 B per field (`MAX_EXEMPTION_FIELD_BYTES`) | one per container, the format's `MAX_CONTAINERS`; a registry with a port is the longest field (a repository name is at most 255, a digest 71) | the first 8 logged, cut, `Prepare` refuses and the layer is released |
 | An evidence reference | 1 KiB (`MAX_EVIDENCE_REF_BYTES`) | the file store issues 71 B; 1 KiB leaves room for a longer form at 6 KiB a line | the job fails (before the build: `Evidence`) |
 | A planted run's `(case, outcome)` pairs | 6 (`MAX_PLANTED_PAIRS`) | one more than the 5 planted names, so a longer list keeps a doubled name | the first 6 kept |
 | A planted run's suite names | 2 (`MAX_PLANT_SUITES`), each through `cut_name` | J6 refuses a run that names more than its own suite | the first 2 kept |
-| A refused planted run's detail | 9 KiB (`MAX_PLANT_DETAIL_BYTES`) | the largest whole KiB for which 144 observations fit, below | cut with the marker |
+| A refused planted run's detail | 9 KiB (`MAX_PLANT_DETAIL_BYTES`) | the largest whole KiB for which 144 observations fit, below | cut in the middle (`cap_middle`), so its head and its end are kept; a voided run's failure and the run it discards are cut each on its own (`voided_detail`) |
+
+An exempted pull ran in the Prepare pod however the trial ends
+(ADR-032 S5, D1), so a job that fails after the prepare (the egress
+close fails, its record breaks the contract, its log's reference is
+over the bound, run 1 fails as a job) still logs every pull: its
+`JobFailed` detail starts with them, `<container> <image>@<digest>
+under <registry> <scope>` each, at most 8 of five 259 B fields, so
+`cap_detail` never reaches them (review run 2 of #274).
 
 The planted runs are cut last, after `tallied` and `void`, which read
 whole runs, and the cut keeps the verdict: J6 (`routing`) refuses a run
@@ -895,10 +903,21 @@ cut.
   take about 225 KB. The longest event is `PlantsFinished`: at most 16
   plans × 9 planted runs (`PLANT_RUNS`) = 144 observations, each with a
   63 B suite name and a 9 KiB detail escaped to 6, 8,033,742 B
-  (`capped_details_fit_a_line`); 10 KiB would be over. 9 KiB still holds
-  what a refused planted run carries: the port's error, whose pod adapter
-  output tail is at most 4,096 B (`TAIL_BYTES`) of at most 5 B per byte
-  in JSON once `\xNN`-escaped.
+  (`capped_details_fit_a_line`); 10 KiB would be over. 9 KiB does not
+  always hold what a refused planted run carries: the pod adapter's
+  error has its command's status, then an output tail of 4,096 B
+  (`TAIL_BYTES`) that `escape_ascii` writes as up to 16,384 B of text
+  (`\xNN` for every byte that is not printable ASCII), then up to 16
+  refused-call entries (review run 2 of #274). So the cut is in the
+  middle: at least the first 4,580 B (9,216 less a marker of at most
+  56 B, halved) keep what failed and how it ended, as many of the last
+  the end of the tail and the refused calls (16 entries of a
+  rule, a call and a count, far under that), and only the middle of the
+  tail is lost. `void` puts a later close or release failure in front of
+  the run it discards: the failure gets half of the 9 KiB and the
+  discarded run's detail the rest less the words around them, each cut
+  in the middle, so `void`'s own words and both ends of each part are
+  never cut.
 - **65,536 values.** A `PlantsFinished` with one `Ran` observation costs
   16 values around it, 1 per suite and 3 per planted case
   (`build_value_limit_boundary` pins 3 suites and 21,839 cases at exactly

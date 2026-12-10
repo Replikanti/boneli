@@ -2829,7 +2829,9 @@ fn refused_plant_details_are_cut() {
         let runs = plant_runs_within_bounds(&h, &report);
         assert!(
             runs.iter().any(|r| matches!(r, PlantRun::Refused { detail }
-                if detail.len() > 9_000 && detail.ends_with("bytes in all]"))),
+                if detail.len() > 4_000
+                    && detail.contains("bytes in all]")
+                    && detail.ends_with(", is discarded") == close)),
             "close: {close}"
         );
     }
@@ -3100,4 +3102,59 @@ fn an_unwritable_event_is_its_own_error() {
     };
     assert_eq!(event, boneli_domain::BuildEventKind::TrialFinished);
     assert!(detail.contains("9000000"), "{detail}");
+}
+
+/// Review run 2 of #274, finding 1: an exempted pull ran in the Prepare
+/// pod however the trial ends (ADR-032 S5, ADR-072 D1), so a job that
+/// fails after the prepare (the egress close fails, its record breaks the
+/// contract) still logs it, first in its detail.
+#[test]
+fn exemptions_survive_a_failure_after_the_prepare() {
+    let exemption = PulledExemption {
+        container: ContainerName::parse("app").expect("a name"),
+        image: node().image,
+        digest: node().digest,
+        exemption: ImageExemption {
+            registry: s("docker.io"),
+            scope: s("library/"),
+        },
+    };
+    let egresses: Vec<(&str, Box<dyn Egress>)> = vec![
+        ("close", Box::new(CloseFails(MemoryEgress::new()))),
+        ("contract", Box::new(ExtraConnection(MemoryEgress::new()))),
+    ];
+    for (arm, egress) in egresses {
+        let mut script = sound();
+        script.egress = vec![s("registry.npmjs.org:443")];
+        let mut h = harness(
+            vec![(b"cfg".to_vec(), script)],
+            vec![proposal(b"cfg", unit_plan())],
+        );
+        h.egress = egress;
+        let mut bloated = Bloated::new(&h.replica);
+        bloated.exemptions = vec![exemption.clone()];
+        let report = judged_on(&h, &bloated);
+        let BuildOutcome::Failed { detail, .. } = outcome(&report) else {
+            panic!("{arm}: {:?}", outcome(&report));
+        };
+        let logged = h
+            .events(&report)
+            .into_iter()
+            .find_map(|e| match e {
+                BuildEvent::JobFailed { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .expect("a JobFailed event");
+        assert_eq!(logged, detail, "{arm}");
+        let pull = format!(
+            "\"app\" {}@{} under docker.io \"library/\"",
+            node().image,
+            node().digest
+        );
+        assert!(
+            logged.starts_with("the prepare ran exempted pulls (ADR-032 S5): ")
+                && logged.contains(&pull),
+            "{arm}: {logged}"
+        );
+    }
 }

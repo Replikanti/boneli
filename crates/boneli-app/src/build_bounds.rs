@@ -15,6 +15,7 @@
 //! no judge rule needs whole: the planted cases past the first duplicate,
 //! a planted run's detail, the refused hosts past the first 64.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -47,9 +48,9 @@ pub const MAX_PLANTED_PAIRS: usize = PlantCase::ALL.len() + 1;
 pub const MAX_PLANT_SUITES: usize = 2;
 
 /// The longest detail of a refused planted run, in bytes: 9 KiB. 144
-/// observations of a detail this long, each byte escaped to 6, make a
-/// `PlantsFinished` line of 7,980,372 bytes; 10 KiB would make one over
-/// 8 MiB.
+/// observations of a detail this long and a 63-byte suite name, each
+/// byte escaped to 6, make a `PlantsFinished` line of 8,033,742 bytes;
+/// 10 KiB would make one over 8 MiB.
 pub const MAX_PLANT_DETAIL_BYTES: usize = 9_216;
 
 /// The most hosts an egress session may allow, and so the most entries
@@ -117,9 +118,58 @@ pub fn plan_is_over(plan: &SuitePlan) -> bool {
     plan.suite.len() > MAX_BUILD_NAME_BYTES || plan.runner.len() > MAX_BUILD_NAME_BYTES
 }
 
-/// A refused planted run's detail cut to [`MAX_PLANT_DETAIL_BYTES`].
+/// A refused planted run's detail cut to [`MAX_PLANT_DETAIL_BYTES`] by
+/// [`cap_middle`]: its head (what failed, how it ended) and its end (the
+/// last output lines, the refused-calls list) are kept.
 pub fn plant_detail(detail: String) -> String {
-    cap_text(detail, MAX_PLANT_DETAIL_BYTES)
+    cap_middle(detail, MAX_PLANT_DETAIL_BYTES)
+}
+
+/// `text` cut to at most `max` bytes in the middle: a longer one keeps
+/// its first and its last bytes, about half of the room each, each cut on
+/// a UTF-8 character boundary, with the marker
+/// ` [cut in the middle, <n> bytes in all] ` between them (at most 56
+/// bytes; every caller's `max` is at least 4 KiB). A text within `max` is
+/// returned as it is.
+pub fn cap_middle(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let marker = format!(" [cut in the middle, {} bytes in all] ", text.len());
+    let room = max.saturating_sub(marker.len());
+    let mut head = room / 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut end = text.len() - (room - room / 2);
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    let mut cut = String::with_capacity(max);
+    cut.push_str(&text[..head]);
+    cut.push_str(&marker);
+    cut.push_str(&text[end..]);
+    cut
+}
+
+/// The words `void` puts around the failure and the run it discards.
+const VOID_JOIN: &str = "; the run, which gave ";
+const VOID_END: &str = ", is discarded";
+
+/// The detail of a planted run that a later close or release voids:
+/// `<detail>; the run, which gave <was>, is discarded`, with the failure
+/// cut to half of [`MAX_PLANT_DETAIL_BYTES`] and the discarded run's
+/// detail to the rest less the words, each by [`cap_middle`]. So the
+/// whole is within the bound and neither the words nor either end of a
+/// part is ever cut.
+pub fn voided_detail(detail: &str, was: &str) -> String {
+    let lead = MAX_PLANT_DETAIL_BYTES / 2;
+    let rest = MAX_PLANT_DETAIL_BYTES - lead - VOID_JOIN.len() - VOID_END.len();
+    format!(
+        "{}{VOID_JOIN}{}{VOID_END}",
+        cap_middle(String::from(detail), lead),
+        cap_middle(String::from(was), rest)
+    )
 }
 
 /// A planted run as a build logs it: a report's first
@@ -169,7 +219,6 @@ pub fn logged_refused(refused: Vec<String>) -> (Vec<String>, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::format;
     use alloc::vec;
     use boneli_domain::PlantedOutcome;
 
@@ -248,10 +297,61 @@ mod tests {
         };
         assert!(detail.len() <= MAX_PLANT_DETAIL_BYTES);
         assert!(
-            detail.ends_with(" [truncated, 100000 bytes in all]"),
+            detail.contains(" [cut in the middle, 100000 bytes in all] "),
             "{detail}"
         );
         assert_eq!(logged_plant_run(PlantRun::NoReport), PlantRun::NoReport);
+    }
+
+    /// Review run 2 of #274, finding 2: a pod adapter error whose output
+    /// tail `escape_ascii` grew to 16,384 bytes keeps its head and its end,
+    /// so the last output lines and the refused-calls list survive.
+    #[test]
+    fn plant_details_keep_head_and_end() {
+        let head = "the replica failed: copying the database: Code(1); stderr: ";
+        let refused = "; refused calls (complete): NewUserNamespace unshare x3;";
+        let detail = format!("{head}{}LAST LINE{refused}", "\\xe2".repeat(4_096));
+        let cut = plant_detail(detail.clone());
+        assert!(cut.len() <= MAX_PLANT_DETAIL_BYTES, "{}", cut.len());
+        assert!(cut.starts_with(head), "{cut}");
+        assert!(cut.ends_with(&format!("LAST LINE{refused}")), "{cut}");
+        assert!(
+            cut.contains(&format!("{} bytes in all", detail.len())),
+            "{cut}"
+        );
+        // Wide characters on both cut points stay whole.
+        let wide = "€".repeat(10_000);
+        let cut = plant_detail(wide);
+        assert!(cut.len() <= MAX_PLANT_DETAIL_BYTES);
+        assert!(cut.starts_with('€') && cut.ends_with('€'));
+        assert_eq!(plant_detail(s("short")), "short");
+    }
+
+    /// Review run 2 of #274, finding 2: `void`'s detail caps the failure
+    /// and the run it discards each on its own, so its own suffix and both
+    /// ends of the discarded run's detail are never cut.
+    #[test]
+    fn voided_details_keep_every_part() {
+        let close = format!(
+            "closing the p1 pod failed: {}END OF CLOSE",
+            "\u{1}".repeat(1_048_576)
+        );
+        let was = format!("RUN HEAD{}RUN END", "x".repeat(MAX_PLANT_DETAIL_BYTES));
+        let voided = voided_detail(&close, &was);
+        assert!(voided.len() <= MAX_PLANT_DETAIL_BYTES, "{}", voided.len());
+        assert!(
+            voided.starts_with("closing the p1 pod failed: "),
+            "{voided}"
+        );
+        assert!(
+            voided.contains("END OF CLOSE; the run, which gave RUN HEAD"),
+            "{voided}"
+        );
+        assert!(voided.ends_with("RUN END, is discarded"), "{voided}");
+        assert_eq!(
+            voided_detail("busy", "no report"),
+            "busy; the run, which gave no report, is discarded"
+        );
     }
 
     #[test]
