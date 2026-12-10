@@ -116,9 +116,11 @@ fn in_memory_egress_passes_contract() {
 #[test]
 fn in_memory_tally_passes_contract() {
     assert_eq!(
-        contract::tally::run(MemoryTally::new, |tally, session, bytes| {
-            tally.send(session, bytes)
-        }),
+        contract::tally::run(
+            MemoryTally::new,
+            |tally, session, bytes| tally.send(session, bytes),
+            |tally, session| tally.hold(session),
+        ),
         Ok(())
     );
 }

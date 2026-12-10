@@ -426,6 +426,12 @@ enum TallyBug {
     /// The record is always complete, as a tally that drops what does not
     /// fit and says nothing.
     AlwaysComplete,
+    /// No cap on the connections held open, as a tally that accepts
+    /// every connection.
+    UnboundedConnections,
+    /// `close` ends the connections still open and reports the record
+    /// complete, as a tally that stops waiting and says nothing.
+    IgnoresOpenAtClose,
 }
 
 struct TallyMutant {
@@ -465,6 +471,9 @@ impl Tally for TallyMutant {
                 complete: true,
             });
         }
+        if matches!(self.bug, TallyBug::IgnoresOpenAtClose) {
+            self.inner.end_connections(session);
+        }
         let mut record = self.inner.close(session)?;
         Mutex::lock(&self.closed)
             .expect("not poisoned")
@@ -477,16 +486,27 @@ impl Tally for TallyMutant {
 }
 
 fn tally_suite(bug: TallyBug) -> Result<(), Violation> {
-    contract::tally::run(tally_mutant(bug), |tally, session, bytes| {
-        let target = match tally.bug {
-            TallyBug::SharedSocket => Mutex::lock(&tally.first)
-                .expect("not poisoned")
-                .clone()
-                .unwrap_or_else(|| session.clone()),
-            _ => session.clone(),
-        };
-        tally.inner.send(&target, bytes)
-    })
+    contract::tally::run(
+        tally_mutant(bug),
+        |tally, session, bytes| {
+            let target = match tally.bug {
+                TallyBug::SharedSocket => Mutex::lock(&tally.first)
+                    .expect("not poisoned")
+                    .clone()
+                    .unwrap_or_else(|| session.clone()),
+                _ => session.clone(),
+            };
+            tally.inner.send(&target, bytes)
+        },
+        |tally, session| {
+            let held = tally.inner.hold(session);
+            if matches!(tally.bug, TallyBug::UnboundedConnections) {
+                // The hold is never counted.
+                tally.inner.end_connections(session);
+            }
+            held
+        },
+    )
 }
 
 // --------------------------------------------------------- EnvironmentAgent
@@ -5313,6 +5333,11 @@ pub fn mutants() -> Vec<Mutant> {
         tally("close-reports-its-session", TallyBug::SharedSocket),
         tally("closed-session-is-unknown", TallyBug::CloseTwiceOk),
         tally("dropped-lines-make-it-incomplete", TallyBug::AlwaysComplete),
+        tally("connections-are-bounded", TallyBug::UnboundedConnections),
+        tally(
+            "open-connection-at-close-makes-it-incomplete",
+            TallyBug::IgnoresOpenAtClose,
+        ),
     ]);
     for &operation in contract::environment_agent::OPERATIONS {
         all.push(silent_mutant("EnvironmentAgent", operation, || {

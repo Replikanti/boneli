@@ -27,8 +27,32 @@ pub const MAX_TALLY_LINES: usize = 4_096;
 
 /// The longest line a session keeps, without its `\n`: a token of
 /// [`crate::environment::plant_token`] (`boneli-plant-run-NN-` and an id) and a case
-/// word, with room for an id of 200 bytes.
+/// word, with room for an id of 200 bytes. An adapter keeps at most one
+/// byte more of a line it has not seen the end of, enough to tell a line
+/// at the bound from one over it, and discards the rest up to the next
+/// `\n`, so a connection that never ends its line costs it 257 bytes
+/// (ADR-072, D12).
 pub const MAX_TALLY_LINE_BYTES: usize = 256;
+
+/// The most connections a session holds open at once. Each planted case
+/// makes one connection that carries one line and ends, and a file runs
+/// its four cases one after another, so a P1 run of sound executions
+/// holds at most four per planted file running at once; a pod's runs run
+/// one after another. 64, the shim's cap per forward (ADR-050), leaves
+/// room for 16 planted files at once. A connection over it is refused:
+/// its case fails, and the record is not complete, so the run is refused
+/// (fail closed), and the runner never keeps more than 64 descriptors for
+/// a session (ADR-072, D12).
+pub const MAX_TALLY_CONNECTIONS: usize = 64;
+
+/// How long `close` waits for the connections made before it to reach
+/// their end, in milliseconds. The builder closes a session only after
+/// its pod is gone, so every writer has exited and what it wrote waits in
+/// the socket: reading it needs no wait but the runner's own scheduling.
+/// The bound is for a starved runner, not a target; a connection still
+/// open then is not read further and the record is not complete
+/// (ADR-072, D12).
+pub const TALLY_CLOSE_WAIT_MS: u64 = 5_000;
 
 /// The broker name a plant pod's tally socket has: inside the pod it is
 /// `/run/boneli/tally.sock` ([`crate::sandbox::BrokerName::socket_inside`]), the
@@ -68,9 +92,11 @@ pub struct TallyRecord {
     /// may carry several lines; bytes after its last `\n` are a line too.
     pub lines: Vec<String>,
     /// `false` when the session dropped anything: a line over
-    /// [`MAX_TALLY_LINE_BYTES`], one that is not UTF-8, or any line past
-    /// [`MAX_TALLY_LINES`]. A caller that counts must not trust an
-    /// incomplete record.
+    /// [`MAX_TALLY_LINE_BYTES`], one that is not UTF-8, any line past
+    /// [`MAX_TALLY_LINES`], a connection refused over
+    /// [`MAX_TALLY_CONNECTIONS`], or one still open after
+    /// [`TALLY_CLOSE_WAIT_MS`] at `close`. A caller that counts must not
+    /// trust an incomplete record.
     pub complete: bool,
 }
 
@@ -104,7 +130,8 @@ pub trait Tally {
 
     /// Ends the session and gives every line it received, only its own,
     /// after every connection made before the call has been read to its
-    /// end. A session already closed, or never opened, is
-    /// [`TallyError::UnknownSession`].
+    /// end, waiting at most [`TALLY_CLOSE_WAIT_MS`] for that; a connection
+    /// still open then makes the record incomplete. A session already
+    /// closed, or never opened, is [`TallyError::UnknownSession`].
     fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError>;
 }

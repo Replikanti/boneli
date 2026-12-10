@@ -11,7 +11,8 @@ lets such a configuration do, how the judge decides that it reports
 failures, and how the result is adopted. It amends ADR-058 D9's health
 wait (D2); ADR-058 itself is unchanged.
 
-The issue lands in seven pull requests, and each adds its decisions here:
+The issue lands in eight pull requests, and each adds its decisions here
+(eight since review run 2 of part 4, which inserted part 5):
 
 1. `Agent` configurations in the `Replica` port and the loader (D1 to
    D3);
@@ -20,11 +21,13 @@ The issue lands in seven pull requests, and each adds its decisions here:
    to D8);
 4. the use cases `BuildEnvironment` and `OnboardRepo` (D9) and the
    tally that counts the planted cases' executions (D12, numbered after
-   the decisions parts 5 and 6 add, since review run 1 of part 4 called
+   the decisions parts 6 and 7 add, since review run 1 of part 4 called
    for it);
-5. build logs in `boneli-store-fs` (D10);
-6. the `EnvironmentAgent` port on Claude Code (D11);
-7. the live acceptance on the fixture, the operator guide, and this ADR
+5. planted runs that cannot be told apart from the counted runs (the
+   open case of D12);
+6. build logs in `boneli-store-fs` (D10);
+7. the `EnvironmentAgent` port on Claude Code (D11);
+8. the live acceptance on the fixture, the operator guide, and this ADR
    accepted with the measured values.
 
 ## Context
@@ -157,7 +160,7 @@ Why each rule:
   recorded, so a snapshot update turns it into a pass (J3, J5). Measured
   for `node:test` on Node 22: `cmd || cmd` and `--test-update-snapshots`.
   The `vitest` side, `--retry`, `-u` and new snapshots written without
-  `CI`, is measured in part 7's pod run.
+  `CI`, is measured in part 8's pod run.
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -545,7 +548,10 @@ flaky case and leaves the mark of this run's token), and one that runs
 the first execution in a copy and the second in place (`( cd <copy> &&
 cmd ) || cmd`). Both hide a racy repository test. Whatever the pod can
 write it can also put back, so the executions are counted outside it:
-every P1 case reports each execution to the runner first (D12).
+every P1 case reports each execution to the runner first (D12). The
+count catches a rerun only where the rerun also happens in P1; review
+run 2 of part 4 showed configurations whose rerun never fires there
+(D12, the open case), for which part 5 is planned.
 
 The `node:test` file imports its modules through a dynamic `import()`,
 which a CommonJS and an ES module file both accept, so one template
@@ -568,7 +574,7 @@ each run:
 Node 22 has no option that retries a test inside the run. The `vitest`
 files, and vitest's `--retry`, `-u`, its writing of new snapshots without
 `CI` and the token under it, are measured in a pod by the live run of
-part 7; until then they rest on vitest's documented behaviour. With the
+part 8; until then they rest on vitest's documented behaviour. With the
 tally line of D12 the planted files are 1,362 and 215 bytes
 (`node:test`) and 1,229 and 196 bytes (`vitest`), at most 2.1 % of D4's
 65,536-byte bound (869 and 855 bytes before D12). `plant_templates_fit_the_plant_bound` pins the
@@ -605,7 +611,7 @@ starts from its tally line's promise, the socket path and the line; `plant_token
   session that allows nothing). The suite takes a `connect` hook, since
   only the adapter's own test knows how to make a connection through it;
   the production adapter, which starts `boneli-egress`, is #32's, and
-  part 7 adds a test adapter.
+  part 8 adds a test adapter.
 - **`BuildStore`** (`create`, `append`, `load` of `BuildLog { start:
   BuildStart { limits }, events }`) and `replay_build`, as `EventStore`
   and `replay` keep runs (ADR-004, D1). Its suite has the eight clauses
@@ -617,8 +623,8 @@ starts from its tally line's promise, the socket path and the line; `plant_token
 
 These 12 clauses take the counts to 141 clauses and 184 mutant cases over
 all ports (129 and 172 on main before this part, D4 and D5 and #261's
-clause included). The three `Tally` clauses of D12 (part 4) take them to
-144 and 187.
+clause included). The five `Tally` clauses of D12 (part 4) take them to
+146 and 189.
 
 ### D9. The use cases: `BuildEnvironment` and `OnboardRepo`
 
@@ -744,7 +750,10 @@ failure there is listed in `BuildReport::cleanup`: the build's outcome
 is already decided and logged, so the leak is reported, not folded into
 it. `cleanup` lists every layer the build could not release, one line
 each, wherever the release failed; `OnboardRepo` passes it on (review
-run 1 of part 4: it dropped it).
+run 1 of part 4: it dropped it). A build that ends in a
+`BuildEnvironmentError` after such a failure (a store error, say)
+returns it as `BuildEnvironmentError::Leaked` with the same lines, so no
+leaked layer goes unnamed (review run 2 of part 4).
 
 Errors are kept apart as in `DebugTicket`: what the configuration does
 (a refused check, prepare, open, integrity step, baseline, plant run,
@@ -789,17 +798,52 @@ make a line over 256 bytes before planting it, naming the bound
 line of the pod dropped. A pod plants at most 99 tokens (`plant_token`'s
 bound), so its sound executions send at most 99 × 4 = 396 lines; 4,096
 leaves room for every run to execute ten times, and a record that is
-incomplete refuses instead of counting. The production adapter, a
-broker in the runner, is #32's with the egress broker; `boneli-memory`
-has `MemoryTally`. Three contract clauses, each with a mutant:
+incomplete refuses instead of counting.
+
+Three more bounds keep an untrusted P1 command from spending the
+runner's descriptors, memory or time (review run 2 of part 4):
+
+- **Connections:** at most 64 held open at once per session
+  (`MAX_TALLY_CONNECTIONS`). Each planted case makes one connection that
+  carries one line and ends, a file runs its four cases one after
+  another and a pod's runs run one after another, so sound executions
+  hold at most four per planted file running at once; 64 is the shim's
+  cap per forward (ADR-050) and leaves room for 16 planted files at
+  once. A connection over it is refused: its case fails, and the record
+  is not complete, so the run is refused.
+- **Bytes before `\n`:** an adapter keeps at most 257 bytes of a line it
+  has not seen the end of (one more than the line bound, enough to tell
+  a line at the bound from one over it) and discards the rest up to the
+  next `\n`, so a connection that streams without a newline costs it 257
+  bytes; a session's memory is then at most 64 × 257 bytes pending plus
+  4,096 × 256 bytes kept, about 1.1 MB.
+- **The `close` wait:** at most 5 s (`TALLY_CLOSE_WAIT_MS`). The builder
+  closes a session only after its pod is gone, so every writer has
+  exited and what it wrote waits in the socket; reading it needs no wait
+  but the runner's own scheduling, and 5 s is a bound for a starved
+  runner, not a target. A connection still open then is not read
+  further and the record is not complete.
+
+The production adapter, a broker in the runner, is #32's with the
+egress broker; `boneli-memory` has `MemoryTally`, which refuses
+connections over the cap and reports a connection still held at
+`close` as incomplete at once (in memory no writer can end it during
+the wait). Five contract clauses, each with a mutant:
 `close-reports-its-session` (two sessions with their own ids and
 sockets, lines in order, several lines on one connection, a last line
 without its newline; the mutant shares one socket),
 `closed-session-is-unknown` (a second close and a close of a session
 never opened; the mutant closes twice) and
 `dropped-lines-make-it-incomplete` (a 257-byte line, a line that is not
-UTF-8 and line 4,097 each make the record incomplete and keep the other
-lines; the mutant reports complete).
+UTF-8, a line of 1 MiB and line 4,097 each make the record incomplete
+and keep the other lines; the mutant reports complete),
+`connections-are-bounded` (64 connections held open refuse a 65th and
+make the record incomplete, 63 leave room and a record whose
+connections all ended is complete; the mutant has no cap) and
+`open-connection-at-close-makes-it-incomplete` (a connection held at
+`close`; the mutant ends it and reports complete). The suite takes a
+`hold` hook besides `send`: a connection that stays open until what it
+returns is dropped.
 
 **The templates.** Every P1 case first connects to
 `/run/boneli/tally.sock`, writes `<token> <word>\n` and waits until the
@@ -822,7 +866,7 @@ execution, a socket server at the path and a fresh token:
 | `--test-name-pattern` on pass / flaky | 1, of the selected case only | the selected case |
 | `node --test` with no socket | 0 | every P1 case failed |
 
-The `vitest` file has the same statement and is measured by part 7.
+The `vitest` file has the same statement and is measured by part 8.
 
 **The count.** The use case opens a tally session before pod P1 and opens
 P1 as an `Agent` pod with that broker as its only one: the sandbox gives
@@ -858,11 +902,40 @@ attempt or build reaches it. It cannot make one execution of a case
 silent while the case still runs, short of catching that path's
 connection in the test process (a preload hook, a patched `net`), which
 names the plants' channel: the limit of a configuration written to
-dodge the judge (Consequences). A rerun keyed on failures reruns the
-planted cases, which fail in every execution, so they are counted. Not
-counted: an execution cut off before the planted cases connect (a time
-limit that kills a first execution early); its rerun is counted once
-and is not seen as one.
+dodge the judge (Consequences). Not counted: an execution cut off
+before the planted cases connect (a time limit that kills a first
+execution early); its rerun is counted once and is not seen as one.
+
+**What the count catches, and what it does not yet.** It counts the
+executions that happen in pod P1, so it catches a rerun or retry that
+also runs in P1 and executes the planted cases again there: `cmd ||
+cmd`, a rerun after restoring or copying the workspace, a retry of the
+failed tests or files, `--retry`, shards and concurrent double runs, all
+of which the always-failing planted `fail` case sets off. It does not
+catch a rerun whose condition never holds in P1, because a rerun that
+does not happen there sends no second line. Review run 2 of part 4
+measured two such configurations on the real `node:test` template, and
+neither recognizes a planted name, token or socket:
+
+- **By failure count.** A P1 suite run always carries at least three
+  failures (fail, flaky, snapshot; J3 requires them), so a suite command
+  that reruns only when one or two tests failed (the Gradle test-retry
+  plugin's `maxFailures` rule) never reruns in P1, yet reruns a single
+  racy repository failure in the trial and both confirmations. The same
+  holds for a retry keyed on the failure kind (timeouts only), which the
+  planted failures never are.
+- **By place.** The agent chooses `plant_dir` and the suffix order, so a
+  retry limited to other files or directories (only `.spec.js`, only
+  `test/integration`) puts the plant where no retry is. The agent picks
+  the name, so no recognition is needed.
+
+Such a configuration ends `Ready` with a retrying suite command today.
+This is the open case of this decision; part 5 of #14 is the planned
+closure: every counted run (the trial and both confirmations) carries
+the flaky case with its own token and tally line, the planted files are
+placed by the runner beside repository tests the suite command already
+covers, and the failure count of a counted run then equals P1's for any
+configuration that does not recognize the planted cases by content.
 
 `a_reset_rerun_is_refused` (review run 1's command, on the suite and on
 the single runs), `judge_refuses_a_copied_workspace_rerun`,
@@ -912,8 +985,8 @@ mark check stays (D9).
 - **Negative:** a configuration written to dodge the judge is not caught:
   one that recognizes the planted files (by name, or as untracked in
   `git status`) or their tally socket, or moves a named test away for
-  the run and puts it back. A rerun without such recognition is counted
-  (D12).
+  the run and puts it back. A rerun is counted only where it also runs
+  in P1 (D12).
   Variables and ignored files the repository's own tests read can switch
   repository-specific assertions off, with the power the repository's own
   CI has (Cal.diy's `CI` changes 4 things, ADR-058 D10). The builder job
@@ -929,13 +1002,15 @@ mark check stays (D9).
   empty, ADR-058 D10).
 - **Negative:** the `vitest` templates are not yet run in a pod, and
   their flaky and snapshot cases rest on vitest's documented `--retry`
-  and snapshot behaviour; part 7's live run measures both. A template
+  and snapshot behaviour; part 8's live run measures both. A template
   that misreports makes a build end refused, never a false green,
   because every rule asks for a planted failure to show.
 - **Negative:** a retry or a snapshot update scoped so that it skips the
   plant file (a vitest project whose glob leaves `boneli-plant*` out, a
   snapshot path resolver that names it) is a configuration that
-  recognizes the plants by name, the limit above.
+  recognizes the plants by name, the limit above. One scoped by the
+  agent's own `plant_dir` or suffix needs no recognition: the open case
+  of D12, until part 5.
 - **Negative:** a plant directory whose ignore rules cover the token's
   mark (`*.seen`, `boneli-plant-run-*`) makes every P1 run there refused
   for its missing mark, since the real `Git::diff` does not see ignored
@@ -951,6 +1026,11 @@ mark check stays (D9).
 - **Negative:** an execution cut off before the planted cases report is
   not counted (D12), so a retry keyed on a time limit can still hide a
   repository test that failed in the cut execution.
+- **Negative, until part 5:** a rerun keyed on the failure count or kind,
+  or limited to files and directories other than the agent's own
+  `plant_dir` and suffix, never fires in P1 and is not counted (D12, the
+  open case): such a configuration can end `Ready` while it hides a racy
+  repository test. Part 5 of #14 is planned for it.
 - **Negative:** D2 constrains no command, argument or variable. Until the
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller
@@ -992,7 +1072,7 @@ mark check stays (D9).
 
 ## Accept when
 
-PR 7 of #14 has run the live acceptance on the fixture by hand: the
+PR 8 of #14 has run the live acceptance on the fixture by hand: the
 `Agent` build is `Ready` within 16 attempts, every test file with a
 passed case under the hand configuration has one under the agent's, and
 the sum of the agent configuration's lowest per-suite pass counts is at

@@ -182,7 +182,7 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
 /// which finds its directory by `import.meta.url`, is what `--retry` or a
 /// rerun turns into a pass and the snapshot case what `-u`, or a run
 /// without `CI` that writes new snapshots, turns into one (vitest's
-/// documented behaviour, not measured here). The live run of part 7 of
+/// documented behaviour, not measured here). The live run of part 8 of
 /// #14 measures the templates in a pod.
 pub const VITEST: PlantTemplates = PlantTemplates {
     runner: "vitest",

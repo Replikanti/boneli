@@ -2101,7 +2101,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the eight `EventStore` clauses over builds), each failed by a mutant:
   141 clauses and 184 mutant cases over all ports. `boneli-memory` gains
   `MemoryEnvironmentAgent`, `MemoryEgress` and `MemoryBuildStore`.
-- The environment builder, part 4 of 7 (#14, ADR-072 D9 and D12): the use cases
+- The environment builder, part 4 of 8 (#14, ADR-072 D9 and D12): the use cases
   `BuildEnvironment` and `OnboardRepo` in `boneli-app`. A build checks its
   request first (runner names, templates that hold every planted name and
   can be planted), then runs the domain's commands as `DebugTicket` runs
@@ -2113,17 +2113,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a fresh token before every P1 run, numbered over the pod, and refuses a
   run whose flaky case reads failed while the workspace holds no mark of
   its token (a command that reruns on a copy of the workspace). A new
-  port, `Tally` (three contract clauses, each with a mutant: 144 clauses
-  and 187 mutant cases), counts the planted cases' executions outside
+  port, `Tally` (five contract clauses, each with a mutant: 146 clauses
+  and 189 mutant cases; bounds on lines, line bytes, connections held
+  open and the `close` wait), counts the planted cases' executions outside
   the pod: every P1 case of the `node:test` and `vitest` templates first
   sends `<token> <case>` to the broker socket `/run/boneli/tally.sock`,
   pod P1 is an `Agent` pod with that broker as its only one, and a P1 run
   is refused when a planted case ran more than once, or not at all while
   the report holds it as run, or when the record dropped lines; a command
-  that puts the workspace back and reruns no longer passes. A failed
+  that puts the workspace back and reruns no longer passes. A rerun that
+  never fires in P1 (keyed on the failure count or kind, or on files other
+  than the agent's `plant_dir` and suffix) is not counted yet: part 5 is
+  planned for it. A failed
   close or release voids the runs it held; every layer the build could
   not release, the egress step's included, is reported in `cleanup`, and
-  `OnboardRepo` passes `cleanup` on. `MemoryReplica` gains runners that
+  `OnboardRepo` passes `cleanup` on; a build that returns an error after
+  such a failure returns `BuildEnvironmentError::Leaked` with them. `MemoryReplica` gains runners that
   rerun, copy the workspace, put it back before a rerun, send no or stale
   tally lines, or write snapshots, a separate runner for single and file
   selections and baseline writes; `boneli-memory` gains `MemoryTally`.

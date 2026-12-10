@@ -92,7 +92,7 @@ pub use sandbox::{
 };
 pub use store::{EventStore, RunLog, RunStart, StoreError, replay};
 pub use tally::{
-    MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER, Tally, TallyError, TallyRecord,
-    TallySession, TallySessionId,
+    MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER,
+    TALLY_CLOSE_WAIT_MS, Tally, TallyError, TallyRecord, TallySession, TallySessionId,
 };
 pub use verifier::Verifier;

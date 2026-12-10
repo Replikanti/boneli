@@ -57,7 +57,7 @@ pub use image::MemoryImageStore;
 pub use replica::{MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, ReplicaScript, Surface};
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::{MemoryBuildStore, MemoryEventStore};
-pub use tally::MemoryTally;
+pub use tally::{MemoryTally, MemoryTallyHold};
 pub use verifier::{MemoryVerifier, VerifierRequest, VerifierScript};
 
 /// A scripted job failure: what [`JobFailure::new`] gets.

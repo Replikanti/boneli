@@ -7172,8 +7172,8 @@ pub mod egress {
 pub mod tally {
     use super::*;
     use crate::tally::{
-        MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER, Tally, TallyError, TallyRecord,
-        TallySession, TallySessionId,
+        MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER, Tally,
+        TallyError, TallyRecord, TallySession, TallySessionId,
     };
 
     const PORT: &str = "Tally";
@@ -7183,19 +7183,80 @@ pub mod tally {
         "close-reports-its-session",
         "closed-session-is-unknown",
         "dropped-lines-make-it-incomplete",
+        "connections-are-bounded",
+        "open-connection-at-close-makes-it-incomplete",
     ];
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
     /// `send` makes one connection to the session's broker, writes the
     /// bytes and closes it, as only the adapter's own test knows how (the
     /// in-memory adapter records them; a real one connects to its socket).
-    pub fn run<T: Tally>(
+    /// `hold` makes one connection that writes nothing and stays open
+    /// until what it returns is dropped.
+    pub fn run<T: Tally, H>(
         make: impl Fn() -> T,
         send: impl Fn(&T, &TallySession, &[u8]),
+        hold: impl Fn(&T, &TallySession) -> H,
     ) -> Result<(), Violation> {
         close_reports_its_session(&make(), &send)?;
         closed_session_is_unknown(&make())?;
-        dropped_lines_make_it_incomplete(&make(), &send)
+        dropped_lines_make_it_incomplete(&make(), &send)?;
+        connections_are_bounded(&make(), &send, &hold)?;
+        open_connection_at_close_makes_it_incomplete(&make(), &send, &hold)
+    }
+
+    /// [`MAX_TALLY_CONNECTIONS`] connections held open take the session's
+    /// every place: one more is refused and the record is incomplete, the
+    /// lines sent once they ended are kept. One fewer leaves room, and a
+    /// record whose connections all ended before `close` is complete.
+    fn connections_are_bounded<T: Tally, H>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+        hold: &impl Fn(&T, &TallySession) -> H,
+    ) -> Result<(), Violation> {
+        let clause = "connections-are-bounded";
+        for (held, want) in [
+            (MAX_TALLY_CONNECTIONS, (lines(&["t fail"]), false)),
+            (
+                MAX_TALLY_CONNECTIONS - 1,
+                (lines(&["t pass", "t fail"]), true),
+            ),
+        ] {
+            let session = opened(tally, clause)?;
+            let holds: Vec<H> = (0..held).map(|_| hold(tally, &session)).collect();
+            send(tally, &session, b"t pass\n");
+            drop(holds);
+            send(tally, &session, b"t fail\n");
+            let record = closed(tally, clause, &session)?;
+            let got = (record.lines, record.complete);
+            ensure(got == want, PORT, clause, || {
+                format!(
+                    "with {held} connections held, (lines, complete) was {got:?}, expected {want:?}"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A connection still open at `close` makes the record incomplete;
+    /// `close` returns anyway, within the port's wait, with the lines
+    /// that came before.
+    fn open_connection_at_close_makes_it_incomplete<T: Tally, H>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+        hold: &impl Fn(&T, &TallySession) -> H,
+    ) -> Result<(), Violation> {
+        let clause = "open-connection-at-close-makes-it-incomplete";
+        let session = opened(tally, clause)?;
+        send(tally, &session, b"t pass\n");
+        let open = hold(tally, &session);
+        let record = closed(tally, clause, &session)?;
+        drop(open);
+        let got = (record.lines, record.complete);
+        let want = (lines(&["t pass"]), false);
+        ensure(got == want, PORT, clause, || {
+            format!("(lines, complete) was {got:?}, expected {want:?}")
+        })
     }
 
     fn opened<T: Tally>(tally: &T, clause: &'static str) -> Result<TallySession, Violation> {
@@ -7306,12 +7367,15 @@ pub mod tally {
         let kept = String::from_utf8(longest[..MAX_TALLY_LINE_BYTES].to_vec()).unwrap_or_default();
         // A case: its name, what is sent, the lines the record keeps.
         type Case<'a> = (&'a str, Vec<Vec<u8>>, Vec<String>);
-        let cases: [Case<'_>; 3] = [
+        let mut endless = vec![b'c'; 1 << 20];
+        endless.extend_from_slice(b"\nt pass\n");
+        let cases: [Case<'_>; 4] = [
             (
                 "a line one byte over the bound",
                 vec![b"t pass\n".to_vec(), long, longest],
                 vec![String::from("t pass"), kept],
             ),
+            ("a line of 1 MiB", vec![endless], lines(&["t pass"])),
             (
                 "a line that is not UTF-8",
                 vec![b"t \xff\n".to_vec(), b"t fail\n".to_vec()],

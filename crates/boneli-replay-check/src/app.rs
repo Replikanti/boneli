@@ -821,6 +821,13 @@ pub fn render_app_errors() -> String {
         BuildEnvironmentError::Domain(DomainError::InvalidCommitSha),
         BuildEnvironmentError::Store(StoreError::AlreadyExists),
         BuildEnvironmentError::Stalled(BuildEventKind::PlantsFinished),
+        BuildEnvironmentError::Leaked {
+            error: Box::new(BuildEnvironmentError::Store(StoreError::AlreadyExists)),
+            cleanup: vec![
+                String::from("releasing the prepared layer \"a\" failed: busy"),
+                String::from("releasing the prepared layer \"b\" failed: busy"),
+            ],
+        },
     ];
     for error in build {
         let _ = writeln!(out, "display app: {error}\n{error:?}");

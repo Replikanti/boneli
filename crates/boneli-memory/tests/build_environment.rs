@@ -19,10 +19,11 @@ use boneli_app::{
     ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, RunnerPlants,
     Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase, TreePath,
 };
+use boneli_app::{BuildLog, BuildStart, StoreError};
 use boneli_domain::{
-    AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildOutcome,
-    BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun, PlantSelection, RunId,
-    SuitePlan, TrialStep, UnreadablePath,
+    AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildId,
+    BuildOutcome, BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun,
+    PlantSelection, RunId, SuitePlan, TrialStep, UnreadablePath,
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
@@ -339,13 +340,23 @@ impl Harness {
         replica: &'a dyn Replica,
         ids: &'a dyn Ids,
     ) -> BuildEnvironment<'a> {
+        self.builder_full(replica, ids, &self.builds)
+    }
+
+    /// The builder on another `Replica`, `Ids` and `BuildStore`.
+    fn builder_full<'a>(
+        &'a self,
+        replica: &'a dyn Replica,
+        ids: &'a dyn Ids,
+        builds: &'a dyn BuildStore,
+    ) -> BuildEnvironment<'a> {
         BuildEnvironment {
             agent: &self.agent,
             replica,
             git: self.git.as_ref(),
             egress: self.egress.as_ref(),
             tally: &self.tally,
-            builds: &self.builds,
+            builds,
             evidence: &self.evidence,
             clock: &self.clock,
             ids,
@@ -1651,4 +1662,77 @@ fn every_token_has_its_own_id() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 6, "{lines:?}");
+}
+
+/// A `BuildStore` whose `append` of a `JobFailed` event fails.
+struct JobFailedLost<'a>(&'a MemoryBuildStore);
+
+impl BuildStore for JobFailedLost<'_> {
+    fn create(&self, id: &BuildId, start: &BuildStart) -> Result<(), StoreError> {
+        self.0.create(id, start)
+    }
+    fn append(&self, id: &BuildId, event: &BuildEvent) -> Result<(), StoreError> {
+        if matches!(event, BuildEvent::JobFailed { .. }) {
+            return Err(StoreError::Unavailable {
+                detail: s("the disk is full"),
+            });
+        }
+        self.0.append(id, event)
+    }
+    fn load(&self, id: &BuildId) -> Result<BuildLog, StoreError> {
+        self.0.load(id)
+    }
+}
+
+/// Review run 2 of #268, finding 2: the egress close fails, so does the
+/// release of the prepared layer, and then the store loses the
+/// `JobFailed` event. `run` returns the store's error with the layer it
+/// left, which no report can carry.
+#[test]
+fn a_layer_left_before_a_store_error_is_in_the_error() {
+    let mut script = sound();
+    script.egress = vec![s("registry.npmjs.org:443")];
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan("src"))],
+    );
+    h.egress = Box::new(CloseFails(MemoryEgress::new()));
+    let failing = ReleaseFails(&h.replica);
+    let builds = JobFailedLost(&h.builds);
+    let got = h
+        .builder_full(&failing, &h.ids, &builds)
+        .run(request(Source::Agent, 1));
+    let Err(BuildEnvironmentError::Leaked { error, cleanup }) = got else {
+        panic!("{got:?}");
+    };
+    assert!(
+        matches!(*error, BuildEnvironmentError::Store(_)),
+        "{error:?}"
+    );
+    assert_eq!(cleanup.len(), 1, "{cleanup:?}");
+    assert!(cleanup[0].contains("the layer is busy"), "{cleanup:?}");
+    assert_eq!(h.replica.prepared_layers(), 1);
+}
+
+/// Review run 2 of #268, finding 4: a runner that reports a failing case
+/// errored, whose cases never reach the tally. The single runs of the
+/// fail, flaky and snapshot cases hold only an errored planted case, so
+/// only an errored case counted as run refuses them.
+#[test]
+fn an_errored_case_that_never_reported_is_refused() {
+    let mut script = sound();
+    script.single_pipeline = Some(Pipeline {
+        errors: true,
+        silent: true,
+        ..Pipeline::default()
+    });
+    let (h, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::SingleSurfaces);
+    assert!(detail.contains("never reported"), "{detail}");
+    let refused = refused_runs(&h, &report);
+    assert_eq!(refused.len(), 5, "{refused:?}");
+    for (selection, detail) in &refused {
+        assert!(detail.contains("never reported"), "{selection:?}: {detail}");
+    }
 }

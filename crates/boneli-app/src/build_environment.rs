@@ -1,6 +1,7 @@
 //! The `BuildEnvironment` use case (ADR-072, D9; `docs/ARCHITECTURE.md`,
 //! "Environment and data").
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -137,6 +138,15 @@ pub enum BuildEnvironmentError {
     Store(StoreError),
     /// No command is left, but the build waits for this event kind.
     Stalled(BuildEventKind),
+    /// The build ended in `error` and left layers it could not release,
+    /// one line each, as `BuildReport::cleanup` would list them (review
+    /// run 2 of #268).
+    Leaked {
+        /// Why the build returned without a report.
+        error: Box<BuildEnvironmentError>,
+        /// What it could not clean up.
+        cleanup: Vec<String>,
+    },
 }
 
 impl fmt::Display for BuildEnvironmentError {
@@ -156,6 +166,13 @@ impl fmt::Display for BuildEnvironmentError {
                 write!(
                     f,
                     "the build waits for {kind:?} with no command left to run"
+                )
+            }
+            BuildEnvironmentError::Leaked { error, cleanup } => {
+                write!(
+                    f,
+                    "{error}; and the build left behind: {}",
+                    cleanup.join("; ")
                 )
             }
         }
@@ -482,7 +499,17 @@ impl BuildEnvironment<'_> {
                 layer.as_str()
             ));
         }
-        let build = finished(driven?)?;
+        // A build that returns no report still names what it left.
+        let build = match driven.and_then(finished) {
+            Ok(build) => build,
+            Err(error) if cleanup.is_empty() => return Err(error),
+            Err(error) => {
+                return Err(BuildEnvironmentError::Leaked {
+                    error: Box::new(error),
+                    cleanup,
+                });
+            }
+        };
         let config = match build.stage() {
             BuildStage::Done(BuildOutcome::Ready { agent: true, .. }) => session.adopted,
             BuildStage::Done(BuildOutcome::Ready { agent: false, .. }) => operator,
