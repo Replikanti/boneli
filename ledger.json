@@ -2738,16 +2738,16 @@
    "title": "Cal.diy baseline: handleMarkNoShow flake on x86_64",
    "epic": null,
    "order": 107,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "1a8fea98",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 280,
    "note": "",
-   "updated_at": "2026-12-10T22:44:42+00:00",
+   "updated_at": "2026-12-10T22:48:27+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -2932,14 +2932,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T19:18:18+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "826ce4c2",
-   "note": "PR 1 #239 + PR 2 #261 merged; PR 3 re-plan at STOP 1"
-  },
   {
    "at": "2026-12-09T20:31:13+00:00",
    "issue": 17,
@@ -3331,6 +3323,14 @@
    "to": "implementing",
    "by": "1a8fea98",
    "note": null
+  },
+  {
+   "at": "2026-12-10T22:48:27+00:00",
+   "issue": 248,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "1a8fea98",
+   "note": null
   }
  ],
  "open": [
@@ -3355,7 +3355,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:44:42+00:00",
+ "updated_at": "2026-12-10T22:48:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
