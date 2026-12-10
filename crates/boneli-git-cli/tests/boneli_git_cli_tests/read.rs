@@ -45,9 +45,13 @@ fn read_entries() {
     }
 }
 
-/// `files` (ADR-072, D13) lists the regular and executable files only, in
-/// byte order: a symlink (also one named like a test file, or pointing at
-/// one) and a gitlink are no test file to append to, and a directory is
+/// `files` (ADR-072, D13) lists the regular and executable files at
+/// citable paths, in byte order, and every other entry of the tree apart,
+/// in byte order too: a symlink (also one named like a test file, or
+/// pointing at one), a gitlink, and a file at a path the citation rule
+/// refuses (a backslash, a name that is not UTF-8). No block can be put
+/// into those, and Node runs a symlinked or backslash-named test file by
+/// its default names (review run 3 of #273, finding 3). A directory is
 /// listed through its files (QA of #273, M18).
 #[test]
 fn files_lists_regular_files_only() {
@@ -60,6 +64,8 @@ fn files_lists_regular_files_only() {
     source.link("dir-link", "dir");
     source.gitlink("mod.test.js", "1234567890123456789012345678901234567890");
     source.gitlink("sub/mod", "1234567890123456789012345678901234567890");
+    source.write_bytes(b"src/a\\b.test.js", b"backslash", false);
+    source.write_bytes(b"src/x\xff.test.js", b"not utf-8", false);
     let base = source.commit("base");
     for (entry, mode) in [("link.test.js", "120000"), ("mod.test.js", "160000")] {
         let listed = crate::support::fgit(&source.dir, &["ls-tree", "HEAD", entry]);
@@ -67,13 +73,21 @@ fn files_lists_regular_files_only() {
     }
     let git = cli(&tmp);
     let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
-    let files: Vec<String> = git
-        .files(&c)
-        .expect("files")
-        .iter()
-        .map(|p| p.as_str().to_owned())
-        .collect();
+    let listed = git.files(&c).expect("files");
+    let files: Vec<&str> = listed.files.iter().map(|p| p.as_str()).collect();
     assert_eq!(files, ["a.test.js", "dir/inner.test.js", "run.test.sh"]);
+    let others: Vec<&[u8]> = listed.others.iter().map(|p| p.as_bytes()).collect();
+    assert_eq!(
+        others,
+        [
+            &b"dir-link"[..],
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/a\\b.test.js",
+            b"src/x\xff.test.js",
+            b"sub/mod",
+        ]
+    );
     assert_eq!(
         git.files(&CheckoutId::new("checkout-999".to_owned())),
         Err(GitError::UnknownCheckout)

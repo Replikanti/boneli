@@ -3631,9 +3631,11 @@ pub mod git {
 
     /// `files` lists a checkout's tree: the fixture's file is in the
     /// base's list and its missing path is not, a file an applied diff
-    /// adds is in the new checkout's list and nothing else changed, and
+    /// adds is in the new checkout's list and nothing else changed, the
+    /// other entries are the same in both and name no listed file, and
     /// each list is in strictly ascending byte order (ADR-072, D13: the
-    /// builder plants beside the files of this list).
+    /// builder puts its blocks into the files of this list and refuses a
+    /// test name among the other entries).
     fn files_list_the_tree<G: Git>(
         r: &Repository<G>,
         edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
@@ -3642,9 +3644,13 @@ pub mod git {
         let (base, after) = changed(r, clause, |snapshot| {
             edit(snapshot, &tree(&r.missing), Some(&r.edited))
         })?;
-        let before = call(clause, "files", r.adapter.files(&base))?;
-        let now = call(clause, "files", r.adapter.files(&after))?;
-        for (which, list) in [("the base's", &before), ("the applied checkout's", &now)] {
+        let listed_before = call(clause, "files", r.adapter.files(&base))?;
+        let listed_now = call(clause, "files", r.adapter.files(&after))?;
+        for (which, listed) in [
+            ("the base's", &listed_before),
+            ("the applied checkout's", &listed_now),
+        ] {
+            let list = &listed.files;
             ensure(
                 list.windows(2)
                     .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes()),
@@ -3652,7 +3658,34 @@ pub mod git {
                 clause,
                 || format!("{which} files are not in strictly ascending order: {list:?}"),
             )?;
+            let others = &listed.others;
+            ensure(
+                others.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes())
+                    && !others
+                        .iter()
+                        .any(|o| list.iter().any(|f| f.as_str().as_bytes() == o.as_bytes())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{which} other entries are not strictly ascending or name a listed file: \
+                         {others:?}"
+                    )
+                },
+            )?;
         }
+        ensure(
+            listed_before.others == listed_now.others,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "a diff that adds a file changed the other entries from {:?} to {:?}",
+                    listed_before.others, listed_now.others
+                )
+            },
+        )?;
+        let (before, now) = (listed_before.files, listed_now.files);
         ensure(
             before.contains(&r.path) && !before.contains(&r.missing),
             PORT,

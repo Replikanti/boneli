@@ -3155,7 +3155,7 @@ impl Git for GitMutant {
         })
     }
 
-    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
         let listed = match self.bug {
             GitBug::FilesOfBase => {
                 let origins = Mutex::lock(&self.origins).expect("not poisoned");

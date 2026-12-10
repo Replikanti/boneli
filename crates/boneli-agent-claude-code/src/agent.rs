@@ -872,7 +872,7 @@ mod tests {
         ) -> Result<Option<Vec<u8>>, GitError> {
             self.0.read(checkout, path)
         }
-        fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
             self.0.files(checkout)
         }
         fn with_files(
@@ -2485,7 +2485,7 @@ mod tests {
         ) -> Result<Option<Vec<u8>>, GitError> {
             self.inner.read(checkout, path)
         }
-        fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
             self.inner.files(checkout)
         }
         fn with_files(

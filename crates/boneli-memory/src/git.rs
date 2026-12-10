@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
-    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreePath,
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
 };
 use boneli_domain::{Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -352,14 +352,18 @@ impl Git for MemoryGit {
         Ok(self.tree(checkout)?.get(&TreePath::from(path)).cloned())
     }
 
-    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+    fn files(&self, checkout: &CheckoutId) -> Result<TreeFiles, GitError> {
         // Every entry of a memory tree is a file; the tree's order is the
-        // paths' byte order.
-        Ok(self
-            .tree(checkout)?
-            .keys()
-            .filter_map(|path| path.citable().ok())
-            .collect())
+        // paths' byte order. A path the citation rule refuses is an other
+        // entry.
+        let mut listed = TreeFiles::default();
+        for path in self.tree(checkout)?.keys() {
+            match path.citable() {
+                Ok(file) => listed.files.push(file),
+                Err(_) => listed.others.push(path.clone()),
+            }
+        }
+        Ok(listed)
     }
 
     fn with_files(

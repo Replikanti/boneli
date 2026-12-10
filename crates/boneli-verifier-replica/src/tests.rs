@@ -132,7 +132,7 @@ impl Git for TestGit {
         }
     }
 
-    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
         self.record(String::from("files"));
         self.inner.files(checkout)
     }

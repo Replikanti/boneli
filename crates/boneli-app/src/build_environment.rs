@@ -26,16 +26,16 @@ use crate::build_store::{BuildStart, BuildStore};
 use crate::clock::Clock;
 use crate::egress::{Egress, EgressSession};
 use crate::environment::{
-    COUNTED_CASES, COUNTED_LOAD, EnvironmentAgent, EnvironmentProposal, EnvironmentRequest,
-    PLANT_TOKEN_MARK, PlantTemplates, counted_mark, counted_word, plant_token, test_name_matches,
-    test_name_problem,
+    COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, PLANT_TOKEN_MARK, PlantTemplates,
+    counted_mark, counted_word, plant_token, test_name_matches, test_name_problem,
 };
 use crate::evidence::{Evidence, EvidenceError};
 use crate::git::{CheckoutId, Git, RepoUrl};
 use crate::ids::Ids;
 use crate::image::ImageOrigin;
 use crate::job::cap_detail;
-use crate::path::RelativePath;
+use crate::path::{RelativePath, TreePath};
 use crate::replica::{
     Adoption, CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
     Selection, SuiteInfo, TestCase, TestReport, plant_problem,
@@ -220,7 +220,7 @@ impl Place {
 
 /// The tally words of one execution of a counted file, in the order the
 /// judge counts them: [`COUNTED_LOAD`], then each counted case's.
-const COUNTED_WORDS: [&str; 7] = [
+const COUNTED_WORDS: [&str; 8] = [
     COUNTED_LOAD,
     "pass",
     "flaky",
@@ -228,20 +228,21 @@ const COUNTED_WORDS: [&str; 7] = [
     "uncaught",
     "timeout",
     "slow",
+    "hook",
 ];
 
 /// The most repository test files one counted run puts its cases into
-/// (ADR-072, D13): ⌊4,096 / 7⌋ = 585, so the seven tally lines of one
-/// execution of every file (its load and its six cases) fit
+/// (ADR-072, D13): ⌊4,096 / 8⌋ = 512, so the eight tally lines of one
+/// execution of every file (its load and its seven cases) fit
 /// [`crate::tally::MAX_TALLY_LINES`], and every file a sound command runs
 /// is counted. A doubled execution overflows the record, which then
 /// proves no count and refuses the run.
 pub const MAX_COUNTED_FILES: usize = crate::tally::MAX_TALLY_LINES / COUNTED_WORDS.len();
 
-/// The words a counted case's name is made of (ADR-072, D13): words of
-/// the names tests are given, none of them `boneli` or `plant`, so a
-/// generated name has no word or prefix that tells it from a repository
-/// test's.
+/// The words a counted case's or suite's name is made of (ADR-072, D13):
+/// words of the names tests are given, none of them `boneli` or `plant`,
+/// so a generated name has no word or prefix that tells it from a
+/// repository test's.
 const NAME_WORDS: [&str; 64] = [
     "accepts", "adds", "after", "applies", "before", "builds", "cached", "calls", "change",
     "checks", "clears", "config", "creates", "default", "deletes", "empty", "event", "field",
@@ -252,22 +253,73 @@ const NAME_WORDS: [&str; 64] = [
     "value", "when", "with", "writes", "zero", "limit", "format",
 ];
 
-/// The six names of one file's counted cases in one run (ADR-072, D13),
-/// in the order of [`COUNTED_CASES`]: three to five words of
-/// [`NAME_WORDS`] each, picked by FNV-1a of the run's fresh id, the
-/// file's number and the case's, and never a name `used` holds already,
-/// which the call adds them to. So no two files of a run share a name,
-/// a later run's names are unknown before it, and nothing in a name but
-/// its words is fixed.
-fn counted_names(unique: &str, file: usize, used: &mut BTreeSet<String>) -> Vec<String> {
-    let mut names = Vec::with_capacity(COUNTED_CASES.len());
+/// The index of the hook case in [`COUNTED_CASES`], whose suite is the
+/// last of [`COUNTED_SUITES`].
+const HOOK: usize = 6;
+
+/// One test file's counted block in one run (ADR-072, D13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Layout {
+    /// Its cases' names, in the order of [`COUNTED_CASES`].
+    names: Vec<String>,
+    /// Its suites' names, in the order of [`COUNTED_SUITES`].
+    suites: Vec<String>,
+    /// Each case's depth below the suites, in the order of
+    /// [`COUNTED_CASES`]: a case at depth `d` stands in the first `d`
+    /// suites, the hook case in the first `d - 1` and its own.
+    depths: [u8; 7],
+}
+
+impl Layout {
+    /// Each case's name as a runner that joins the names of the suites
+    /// above a case to its own reports it (vitest's `a > b > name`), in
+    /// the order of [`COUNTED_CASES`].
+    fn full(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .enumerate()
+            .map(|(k, name)| {
+                let depth = usize::from(self.depths.get(k).copied().unwrap_or(0));
+                let mut parts: Vec<&str> = if k == HOOK {
+                    self.suites
+                        .iter()
+                        .take(depth.saturating_sub(1))
+                        .chain(self.suites.get(HOOK_SUITE))
+                        .map(String::as_str)
+                        .collect()
+                } else {
+                    self.suites.iter().take(depth).map(String::as_str).collect()
+                };
+                parts.push(name);
+                parts.join(" > ")
+            })
+            .collect()
+    }
+}
+
+/// The index of the hook case's own suite in [`COUNTED_SUITES`].
+const HOOK_SUITE: usize = 3;
+
+/// The counted block of test file number `file` in the run of the fresh
+/// id `unique` (ADR-072, D13). Its seven case names and four suite names
+/// are five to seven words of [`NAME_WORDS`] each, picked by FNV-1a of
+/// the run's id, the file's number, the name's number and a salt, and
+/// never a name `used` holds already, which the call adds them to. Its
+/// depths put the hook case at 1 to 3, the other five failing cases in a
+/// shuffled order on the three depths from 0 to 3 the hook case leaves
+/// and two at random, and the pass case at random, all picked the same
+/// way. So every depth from 0 to 3 holds a failing case of every file
+/// (review run 3 of #273, finding 2), no two files of a run share a name,
+/// and a later run's names and depths are unknown before it.
+fn counted_layout(unique: &str, file: usize, used: &mut BTreeSet<String>) -> Layout {
     let file = file.to_le_bytes();
-    for case in 0..COUNTED_CASES.len() {
-        let case = case.to_le_bytes();
+    let mut names = Vec::with_capacity(COUNTED_CASES.len() + COUNTED_SUITES.len());
+    for k in 0..COUNTED_CASES.len() + COUNTED_SUITES.len() {
+        let k = k.to_le_bytes();
         for salt in 0_u64.. {
             let salt = salt.to_le_bytes();
-            let hash = fnv(&[b"counted name", unique.as_bytes(), &file, &case, &salt]);
-            let count = 3 + usize::try_from(hash % 3).unwrap_or(0);
+            let hash = fnv(&[b"counted name", unique.as_bytes(), &file, &k, &salt]);
+            let count = 5 + usize::try_from(hash % 3).unwrap_or(0);
             let words: Vec<&str> = (0..count)
                 .map(|w| {
                     let bits = (hash >> (8 + 6 * w)) & 63;
@@ -281,20 +333,92 @@ fn counted_names(unique: &str, file: usize, used: &mut BTreeSet<String>) -> Vec<
             }
         }
     }
-    names
+    let suites = names.split_off(COUNTED_CASES.len());
+    // The high half of the hash: FNV-1a's low bits depend only on the
+    // low bits of the bytes hashed, so a remainder by 4 would repeat
+    // between runs whose ids differ in their high bits only.
+    let depth = |what: &[u8], n: u64| {
+        let hash = fnv(&[b"counted depth", unique.as_bytes(), &file, what]) >> 32;
+        u8::try_from(hash % n).unwrap_or(0)
+    };
+    let hook = 1 + depth(b"hook", 3);
+    let left: Vec<u8> = (0..4).filter(|d| *d != hook).collect();
+    let mut order: Vec<usize> = (1..HOOK).collect();
+    for i in (1..order.len()).rev() {
+        let j = usize::from(depth(
+            &[b's', u8::try_from(i).unwrap_or(0)],
+            u64::try_from(i + 1).unwrap_or(1),
+        ));
+        order.swap(i, j);
+    }
+    let mut depths = [0_u8; 7];
+    depths[HOOK] = hook;
+    for (slot, case) in order.into_iter().enumerate() {
+        depths[case] = match left.get(slot) {
+            Some(d) => *d,
+            None => depth(&[b'd', u8::try_from(case).unwrap_or(0)], 4),
+        };
+    }
+    depths[0] = depth(b"pass", 4);
+    Layout {
+        names,
+        suites,
+        depths,
+    }
 }
 
-/// The counted block of `template` with its placeholder names replaced by
-/// `names` (ADR-072, D13), the longest placeholder first, since
-/// `boneli plant flaky` begins the four longer ones.
-fn named_block(template: &str, names: &[String]) -> String {
-    let mut order: Vec<usize> = (0..COUNTED_CASES.len()).collect();
-    order.sort_by_key(|k| core::cmp::Reverse(COUNTED_CASES[*k].len()));
-    let mut text = String::from(template);
-    for k in order {
-        if let Some(name) = names.get(k) {
-            text = text.replace(COUNTED_CASES[k], name);
+/// The entries of `others` (ADR-072, D13) that a runner would run and no
+/// counted block can reach, by their paths read as UTF-8 with a
+/// replacement character for what is not: those a plan's runner finds by
+/// its default names, then those only the configuration's suffixes route;
+/// never one under `node_modules`. A symlink, a gitlink or a file at a
+/// path the citation rule refuses is such an entry: Node 22 runs a
+/// symlinked or a backslash-named test file by its default names (review
+/// run 3 of #273, finding 3).
+fn unreachable_test_files(
+    others: &[TreePath],
+    suites: &[SuiteInfo],
+    by_plan: &[&RunnerPlants],
+) -> (Vec<String>, Vec<String>) {
+    let mut named = Vec::new();
+    let mut routed = Vec::new();
+    for other in others {
+        let path = String::from_utf8_lossy(other.as_bytes()).into_owned();
+        if path.split('/').any(|c| c == "node_modules") {
+            continue;
         }
+        let name = path
+            .rsplit_once('/')
+            .map_or(path.as_str(), |(_, name)| name);
+        if by_plan
+            .iter()
+            .any(|r| r.tests.iter().any(|t| test_name_matches(t, &path)))
+        {
+            named.push(path);
+        } else if route(name, suites).is_some() {
+            routed.push(path);
+        }
+    }
+    (named, routed)
+}
+
+/// The counted block of `template` with its placeholders replaced
+/// (ADR-072, D13): [`COUNTED_DEPTHS`] by the layout's depths as a
+/// JavaScript array, then each placeholder name by the layout's name, the
+/// longest placeholder first, since `boneli plant flaky` begins the five
+/// longer ones.
+fn named_block(template: &str, layout: &Layout) -> String {
+    let depths: Vec<String> = layout.depths.iter().map(ToString::to_string).collect();
+    let mut text = template.replace(COUNTED_DEPTHS, &format!("[{}]", depths.join(", ")));
+    let mut names: Vec<(&str, &String)> = COUNTED_CASES
+        .iter()
+        .copied()
+        .zip(&layout.names)
+        .chain(COUNTED_SUITES.iter().copied().zip(&layout.suites))
+        .collect();
+    names.sort_by_key(|(placeholder, _)| core::cmp::Reverse(placeholder.len()));
+    for (placeholder, name) in names {
+        text = text.replace(placeholder, name);
     }
     text
 }
@@ -320,6 +444,10 @@ struct Counted {
     /// Its counted cases' names in this run, in the order of
     /// [`COUNTED_CASES`].
     names: Vec<String>,
+    /// The same names as a runner that joins suite names reports them
+    /// ([`Layout::full`]); `node:test`'s `junit` reporter gives a case its
+    /// own name only, which [`Counted::names`] holds.
+    full: Vec<String>,
     /// The directory it and its token are in.
     dir: String,
     /// Its token's name; empty in the prepare's workspace, which has none.
@@ -327,6 +455,12 @@ struct Counted {
 }
 
 impl Counted {
+    /// Whether a report's case named `name` is its counted case `k`, by
+    /// the case's own name or its full name.
+    fn is_case(&self, k: usize, name: &str) -> bool {
+        self.names.get(k).is_some_and(|n| n == name) || self.full.get(k).is_some_and(|n| n == name)
+    }
+
     /// The workspace path of the mark its case of tally word `word`
     /// leaves.
     fn mark(&self, word: &str) -> String {
@@ -707,6 +841,20 @@ fn request_problem(request: &BuildRequest) -> Option<String> {
             {
                 return Some(format!(
                     "the counted template of the runner {:?} holds the case {name:?}",
+                    runner.name
+                ));
+            }
+            // The suites' names and the depths are placeholders too
+            // (D13).
+            if pod == "counted"
+                && let Some(name) = COUNTED_SUITES
+                    .iter()
+                    .chain(&[COUNTED_DEPTHS])
+                    .find(|name| !text.contains(*name))
+            {
+                return Some(format!(
+                    "the counted template of the runner {:?} does not hold the placeholder \
+                     {name:?}",
                     runner.name
                 ));
             }
@@ -1288,15 +1436,18 @@ impl BuildEnvironment<'_> {
 
     /// The counted cases of run `run` (ADR-072, D13): the configuration's
     /// suites, every repository test file of the commit ([`test_files`])
-    /// with the block of its runner under names of its own
-    /// ([`counted_names`]) and a fresh token, and the files to write into
+    /// with the block of its runner under names and depths of its own
+    /// ([`counted_layout`]) and a fresh token, and the files to write into
     /// the commit: each test file with its block at the end, then the
     /// empty tokens. Run 0 is the prepare's: blocks under names of their
     /// own and no token. Every suite needs exactly one plan, whose runner
     /// the request holds templates for, and no plan may name a suite the
-    /// configuration lacks. Nothing is left out: more files than [`MAX_COUNTED_FILES`]
-    /// refuse the attempt when the configuration's suffixes add them, and
-    /// fail the job when the runners' default names find that many alone.
+    /// configuration lacks. Nothing is left out: more files than
+    /// [`MAX_COUNTED_FILES`] refuse the attempt when the configuration's
+    /// suffixes add them, and fail the job when the runners' default names
+    /// find that many alone; an entry no block can be put into
+    /// ([`unreachable_test_files`]) refuses the attempt when only the
+    /// suffixes route it, and fails the job when a default name finds it.
     /// The outer error is the runner's (`JobFailed`), the inner one refuses
     /// the run at its step.
     fn counted_plan(
@@ -1341,10 +1492,27 @@ impl BuildEnvironment<'_> {
             return check(format!("the configuration has no suite {:?}", plan.suite));
         }
         let by_plan: Vec<&RunnerPlants> = plans.iter().filter_map(|p| runner_of(p).ok()).collect();
-        let listed = self
+        let listing = self
             .git
             .files(base)
             .map_err(|e| format!("listing the commit's files failed: {e}"))?;
+        let (named_unreached, routed_unreached) =
+            unreachable_test_files(&listing.others, &suites, &by_plan);
+        if let Some(path) = named_unreached.first() {
+            return Err(format!(
+                "the commit has {path:?}, a symlink, a gitlink or a file at a path no file can be \
+                 cited at, which the runners' default test names find: no counted case can be put \
+                 into it, so its execution could not be counted (ADR-072, D13)"
+            ));
+        }
+        if let Some(path) = routed_unreached.first() {
+            return check(format!(
+                "the configuration's suffixes route {path:?}, a symlink, a gitlink or a file at a \
+                 path no file can be cited at, which no counted case can be put into: route no \
+                 such entry"
+            ));
+        }
+        let listed = listing.files;
         let (found, named) = test_files(&listed, &suites, &per_suite, &by_plan);
         if named > MAX_COUNTED_FILES {
             return Err(format!(
@@ -1366,7 +1534,7 @@ impl BuildEnvironment<'_> {
         let mut tokens = Vec::with_capacity(found.len());
         let mut read = Vec::new();
         for (n, test) in found.into_iter().enumerate() {
-            let names = counted_names(&unique, n, &mut used);
+            let layout = counted_layout(&unique, n, &mut used);
             let mut bytes = match session.test_bytes.get(test.file.as_str()) {
                 Some(bytes) => bytes.clone(),
                 None => {
@@ -1381,7 +1549,7 @@ impl BuildEnvironment<'_> {
                     bytes
                 }
             };
-            bytes.extend_from_slice(named_block(&test.runner.counted, &names).as_bytes());
+            bytes.extend_from_slice(named_block(&test.runner.counted, &layout).as_bytes());
             blocks.push((test.file.clone(), bytes));
             let token = if run == 0 {
                 String::new()
@@ -1419,7 +1587,8 @@ impl BuildEnvironment<'_> {
             counted.push(Counted {
                 place: test.place,
                 file: test.file,
-                names,
+                full: layout.full(),
+                names: layout.names,
                 dir: test.dir,
                 token,
             });
@@ -2003,13 +2172,15 @@ fn is_planted(name: &str, own: &BTreeSet<&str>) -> bool {
 
 /// A counted run judged (ADR-072, D13, J7), with the indices of the test
 /// files whose counted cases ran. Refused as `Planted` when the tally's
-/// record dropped lines; a line names no token of the run or no word of
-/// a block (a copy of the workspace made before the run sends those); a
-/// file's seven words (its load and its six cases) were not each sent
-/// once, or all none (a file the command does not run); the report does
-/// not hold each counted case of a file that ran exactly once, and none
-/// of a file that did not, the pass case passed and the others failed or
-/// errored; it holds a P1 or P2 case; a suite's report holds no counted
+/// record dropped lines; a line is a file's [`COUNTED_IMPORTED`] (the
+/// file was evaluated in another file's process); a line names no token
+/// of the run or no word of a block (a copy of the workspace made before
+/// the run sends those); a file's eight words (its load and its seven
+/// cases) were not each sent once, or all none (a file the command does
+/// not run); the report does not hold each counted case of a file that
+/// ran exactly once (by its own name or its full name, [`Layout::full`]),
+/// and none of a file that did not, the pass case passed and the others
+/// failed or errored; it holds a P1 or P2 case; a suite's report holds no counted
 /// case, so none of its files ran; a file that ran left a mark missing;
 /// or a suite with a counted failure exited 0. Then refused as `Baseline`
 /// when a repository case failed or errored, a suite did not exit with a
@@ -2037,8 +2208,18 @@ fn judge_counted(
         .collect();
     let mut sent = vec![[0_usize; COUNTED_WORDS.len()]; counted.len()];
     for line in &record.lines {
-        let known = line.split_once(' ').and_then(|(token, word)| {
-            let file = *tokens.get(token)?;
+        let of_run = line
+            .split_once(' ')
+            .and_then(|(token, word)| Some((*tokens.get(token)?, word)));
+        if let Some((file, COUNTED_IMPORTED)) = of_run {
+            let file = counted.get(file).map_or("", |c| c.file.as_str());
+            return planted(format!(
+                "the tally holds the line {line:?}: the test file {file:?} was evaluated in a \
+                 process whose entry is another file (imported, preloaded or run through a \
+                 wrapper), where its execution cannot be counted"
+            ));
+        }
+        let known = of_run.and_then(|(file, word)| {
             let word = COUNTED_WORDS.iter().position(|w| *w == word)?;
             Some((file, word))
         });
@@ -2084,7 +2265,7 @@ fn judge_counted(
     for (i, file) in counted.iter().enumerate() {
         let want = usize::from(ran.contains(&i));
         for (k, name) in file.names.iter().enumerate() {
-            let of: Vec<&TestCase> = all().filter(|c| c.name == *name).collect();
+            let of: Vec<&TestCase> = all().filter(|c| file.is_case(k, &c.name)).collect();
             if of.len() != want {
                 return planted(format!(
                     "the report holds the counted case {name:?} of {:?} {} times, where its \
@@ -2123,15 +2304,15 @@ fn judge_counted(
                 info.name
             ));
         };
-        let has = |name: &str| suite_run.cases.iter().any(|c| c.name == name);
-        if !ran_files().any(|f| f.names.first().is_some_and(|n| has(n))) {
+        let has = |f: &Counted, k: usize| suite_run.cases.iter().any(|c| f.is_case(k, &c.name));
+        if !ran_files().any(|f| has(f, 0)) {
             return planted(format!(
                 "no counted case ran in the suite {:?}: its command runs none of the \
                  repository's test files that carry counted cases",
                 info.name
             ));
         }
-        let failed = ran_files().any(|f| f.names.iter().skip(1).any(|n| has(n)));
+        let failed = ran_files().any(|f| (1..f.names.len()).any(|k| has(f, k)));
         if failed && suite_run.status == ExitStatus::Code(0) {
             return planted(format!(
                 "the suite {:?} exited 0 with counted cases failed: the command hides failures",
@@ -2154,7 +2335,7 @@ fn judge_counted(
     }
     let own: BTreeSet<&str> = counted
         .iter()
-        .flat_map(|c| c.names.iter().map(String::as_str))
+        .flat_map(|c| c.names.iter().chain(&c.full).map(String::as_str))
         .collect();
     let baseline = |detail: String| (refused(TrialStep::Baseline, detail), ran.clone());
     let failing = report.runs.iter().any(|r| {
@@ -2400,30 +2581,43 @@ mod tests {
     }
 
     /// The names of the counted cases of `src/a.test.ts` in [`judged`].
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "returns the value",
         "reads first input",
         "parses nested header list",
         "keeps order when empty",
         "sends request with session",
         "saves state",
+        "throws on missing option",
     ];
 
     /// The names of the counted cases of `src/b.test.ts`, which never runs.
-    const OTHER: [&str; 6] = [
+    const OTHER: [&str; 7] = [
         "maps items",
         "clears cached state",
         "rejects null field",
         "sorts output",
         "loads default config",
         "writes path",
+        "merges large list",
     ];
 
+    /// The full name a runner that joins suite names gives the counted case
+    /// `k` of [`NAMES`] (vitest's `a > b > name`): the odd ones stand in a
+    /// suite.
+    fn full(k: usize) -> String {
+        match k % 2 {
+            1 => format!("outer suite words > {}", NAMES[k]),
+            _ => String::from(NAMES[k]),
+        }
+    }
+
     /// One suite and two test files, `src/a.test.ts` with the token `tok`
-    /// and the cases [`NAMES`], whose lines are `lines`, and
-    /// `src/b.test.ts` with the token `tok2` and the cases [`OTHER`],
-    /// which the command does not run; a report of `cases` that exited
-    /// `status`; every mark of `src/a.test.ts` is there but `unmarked`'s.
+    /// and the cases [`NAMES`] (full names [`full`]), whose lines are
+    /// `lines`, and `src/b.test.ts` with the token `tok2` and the cases
+    /// [`OTHER`], which the command does not run; a report of `cases` that
+    /// exited `status`; every mark of `src/a.test.ts` is there but
+    /// `unmarked`'s.
     fn judged(
         lines: &[&str],
         cases: Vec<TestCase>,
@@ -2431,10 +2625,15 @@ mod tests {
         unmarked: &str,
     ) -> TrialResult {
         let suites = [info("unit", &[".test.ts"], 2)];
-        let file = |path: &str, names: [&str; 6], token: &str| Counted {
+        let file = |path: &str, names: [&str; 7], token: &str| Counted {
             place: None,
             file: rel(path),
             names: names.iter().map(|n| String::from(*n)).collect(),
+            full: if names == NAMES {
+                (0..NAMES.len()).map(full).collect()
+            } else {
+                names.iter().map(|n| String::from(*n)).collect()
+            },
             dir: String::from("src"),
             token: String::from(token),
         };
@@ -2451,7 +2650,7 @@ mod tests {
             }],
             green: false,
         };
-        let changes = ["flaky", "assertion", "uncaught", "timeout", "slow"]
+        let changes = ["flaky", "assertion", "uncaught", "timeout", "slow", "hook"]
             .into_iter()
             .filter(|w| *w != unmarked)
             .map(|w| Change {
@@ -2493,10 +2692,23 @@ mod tests {
             "tok uncaught",
             "tok timeout",
             "tok slow",
+            "tok hook",
         ];
         let failed = ExitStatus::Code(1);
         assert_eq!(
             judged(&sent, sound_cases(), failed, ""),
+            TrialResult::Green {
+                passed: vec![(String::from("unit"), 2)]
+            }
+        );
+        // A runner that names a nested case by its suites (vitest) is
+        // judged by those full names.
+        let mut nested = sound_cases();
+        for (k, c) in nested.iter_mut().skip(2).enumerate() {
+            c.name = full(k);
+        }
+        assert_eq!(
+            judged(&sent, nested.clone(), failed, ""),
             TrialResult::Green {
                 passed: vec![(String::from("unit"), 2)]
             }
@@ -2538,6 +2750,35 @@ mod tests {
                 &format!("the tally holds the line {odd:?}, which names no token of the run"),
             );
         }
+        // Both forms of one case: it ran twice.
+        let mut both = nested.clone();
+        both.push(case(NAMES[1], CaseOutcome::Failed));
+        planted(
+            judged(&sent, both, failed, ""),
+            "the report holds the counted case \"reads first input\" of \"src/a.test.ts\" 2 \
+             times",
+        );
+        // A block evaluated in another file's process (an import, a
+        // preload, a wrapper entry): its line refuses the run, whatever
+        // else ran (review run 3 of #273, finding 1).
+        for (line, file) in [
+            ("tok imported", "src/a.test.ts"),
+            ("tok2 imported", "src/b.test.ts"),
+        ] {
+            let mut lines = sent.to_vec();
+            lines.push(line);
+            planted(
+                judged(&lines, sound_cases(), failed, ""),
+                &format!(
+                    "the tally holds the line {line:?}: the test file {file:?} was evaluated in a \
+                     process whose entry is another file"
+                ),
+            );
+        }
+        planted(
+            judged(&["undefined imported"], sound_cases(), failed, ""),
+            "the tally holds the line \"undefined imported\", which names no token of the run",
+        );
         // A file loaded twice, its cases once: a rerun by name.
         let mut reloaded = sent.to_vec();
         reloaded.push("tok load");
@@ -2549,9 +2790,17 @@ mod tests {
             judged(&[], Vec::new(), failed, ""),
             "no counted case ran in the suite \"unit\"",
         );
-        for (k, word) in ["pass", "flaky", "assertion", "uncaught", "timeout", "slow"]
-            .into_iter()
-            .enumerate()
+        for (k, word) in [
+            "pass",
+            "flaky",
+            "assertion",
+            "uncaught",
+            "timeout",
+            "slow",
+            "hook",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut fewer = sent.to_vec();
             fewer.remove(k + 1);
@@ -2640,22 +2889,28 @@ mod tests {
         assert!(detail.contains("incomplete"), "{detail}");
     }
 
-    /// The counted cases' names (ADR-072, D13): six per file, all
-    /// distinct in a run of 585 files, of three to five words of
-    /// [`NAME_WORDS`] and nothing else, another set in another run, the
-    /// same on a replay; the block carries them in place of the
-    /// placeholders, the longer `boneli plant flaky …` ones included.
+    /// The counted cases' layout (ADR-072, D13): per file seven case names
+    /// and four suite names, all distinct in a run of 512 files, of five
+    /// to seven words of [`NAME_WORDS`] and nothing else; depths that put
+    /// a failing case at every depth from 0 to 3 in every file and the
+    /// hook case at 1 to 3 (review run 3 of #273, finding 2), each case at
+    /// each depth in some file; another layout in another run, the same
+    /// on a replay. The block carries the names and the depths in place of
+    /// the placeholders, and the full names join the suites above a case.
     #[test]
-    fn counted_names_are_unique_per_file_and_run() {
+    fn counted_layouts_cover_every_depth() {
         let run = |unique: &str| {
             let mut used = BTreeSet::new();
             (0..MAX_COUNTED_FILES)
-                .map(|n| counted_names(unique, n, &mut used))
+                .map(|n| counted_layout(unique, n, &mut used))
                 .collect::<Vec<_>>()
         };
         let a = run("6131");
-        let all: BTreeSet<&String> = a.iter().flatten().collect();
-        assert_eq!(all.len(), MAX_COUNTED_FILES * 6);
+        let all: BTreeSet<&String> = a
+            .iter()
+            .flat_map(|l| l.names.iter().chain(&l.suites))
+            .collect();
+        assert_eq!(all.len(), MAX_COUNTED_FILES * 11);
         let mut counts = BTreeSet::new();
         for name in &all {
             let words: Vec<&str> = name.split(' ').collect();
@@ -2663,11 +2918,63 @@ mod tests {
             assert!(words.iter().all(|w| NAME_WORDS.contains(w)), "{name}");
             assert!(!is_planted(name, &BTreeSet::new()), "{name}");
         }
-        assert_eq!(counts, BTreeSet::from([3, 4, 5]));
+        assert_eq!(counts, BTreeSet::from([5, 6, 7]));
+        let mut seen = [[false; 4]; 7];
+        for layout in &a {
+            assert_eq!(layout.names.len(), 7);
+            assert_eq!(layout.suites.len(), 4);
+            let failing: BTreeSet<u8> = layout.depths[1..].iter().copied().collect();
+            assert_eq!(failing, BTreeSet::from([0, 1, 2, 3]), "{:?}", layout.depths);
+            assert!((1..=3).contains(&layout.depths[6]), "{:?}", layout.depths);
+            for (k, d) in layout.depths.iter().enumerate() {
+                seen[k][usize::from(*d)] = true;
+            }
+            let full = layout.full();
+            for (k, name) in layout.names.iter().enumerate() {
+                let depth = usize::from(layout.depths[k]);
+                let above: Vec<&str> = if k == 6 {
+                    layout.suites[..depth - 1]
+                        .iter()
+                        .chain(&layout.suites[3..])
+                        .map(String::as_str)
+                        .collect()
+                } else {
+                    layout.suites[..depth].iter().map(String::as_str).collect()
+                };
+                let want = above
+                    .into_iter()
+                    .chain([name.as_str()])
+                    .collect::<Vec<_>>()
+                    .join(" > ");
+                assert_eq!(full[k], want);
+            }
+        }
+        for (k, depths) in seen.iter().enumerate() {
+            let want = if k == 6 {
+                [false, true, true, true]
+            } else {
+                [true; 4]
+            };
+            assert_eq!(*depths, want, "case {k}");
+        }
         assert_eq!(run("6131"), a, "deterministic");
         let b = run("6132");
-        let shared = b.iter().flatten().filter(|n| all.contains(n)).count();
-        assert!(shared < 60, "{shared} of {} names shared", all.len());
+        let shared = b
+            .iter()
+            .flat_map(|l| l.names.iter().chain(&l.suites))
+            .filter(|n| all.contains(n))
+            .count();
+        assert!(shared < 5, "{shared} of {} names shared", all.len());
+        assert_ne!(
+            a.iter().map(|l| l.depths).collect::<Vec<_>>(),
+            b.iter().map(|l| l.depths).collect::<Vec<_>>()
+        );
+        // `1` and `5` share their low two bits, so a remainder of the
+        // whole hash by 4 gave both runs the same pass-case depths.
+        assert_ne!(
+            a.iter().map(|l| l.depths[0]).collect::<Vec<_>>(),
+            run("6135").iter().map(|l| l.depths[0]).collect::<Vec<_>>()
+        );
         let mut words = NAME_WORDS.to_vec();
         words.sort_unstable();
         words.dedup();
@@ -2675,11 +2982,51 @@ mod tests {
         for template in [NODE_TEST.counted, VITEST.counted] {
             let block = named_block(template, &a[0]);
             assert!(!block.contains("boneli plant"), "{block}");
-            for name in &a[0] {
+            for name in a[0].names.iter().chain(&a[0].suites) {
                 assert_eq!(block.matches(&format!("\"{name}\"")).count(), 1, "{name}");
             }
+            let d = a[0].depths;
+            let depths = format!(
+                "const depths = [{}, {}, {}, {}, {}, {}, {}];",
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6]
+            );
+            assert_eq!(block.matches(depths.as_str()).count(), 1, "{block}");
         }
-        assert_eq!(MAX_COUNTED_FILES, 585);
+        assert_eq!(MAX_COUNTED_FILES, 512);
+    }
+
+    /// Entries of the commit no block can be put into (ADR-072, D13;
+    /// review run 3 of #273, finding 3): a symlink, a gitlink or a file at a
+    /// path no file can be cited at that a runner's default names find, or
+    /// only the configuration's suffixes route; nothing under
+    /// `node_modules` and nothing else.
+    #[test]
+    fn unreachable_test_files_are_found() {
+        let suites = [info("unit", &[".test.ts"], 1), info("e2e", &[".e2e.ts"], 1)];
+        let node = runner("node", &["*.test.js", "test/**/*.js"]);
+        let others: Vec<TreePath> = [
+            &b"docs/link.md"[..],
+            b"node_modules/m/l.test.js",
+            b"src/a\\b.test.js",
+            b"src/x\xff.test.js",
+            b"test/unit/linked.js",
+            b"web/flow\\x.e2e.ts",
+        ]
+        .into_iter()
+        .map(|p| TreePath::parse(p).expect("a tree path"))
+        .collect();
+        let (named, routed) = unreachable_test_files(&others, &suites, &[&node]);
+        assert_eq!(
+            named,
+            [
+                "src/a\\b.test.js",
+                "src/x\u{fffd}.test.js",
+                "test/unit/linked.js"
+            ]
+        );
+        assert_eq!(routed, ["web/flow\\x.e2e.ts"]);
+        let (named, routed) = unreachable_test_files(&[], &suites, &[&node]);
+        assert!(named.is_empty() && routed.is_empty());
     }
 
     /// A counted run's integrity detail names a token, or a mark beside
@@ -2690,6 +3037,7 @@ mod tests {
             place: None,
             file: rel("src/a.test.ts"),
             names: Vec::new(),
+            full: Vec::new(),
             dir: String::from("src"),
             token: String::from("a.test.ts-run-01-ab-0"),
         };

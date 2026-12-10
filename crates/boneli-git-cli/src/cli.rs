@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use boneli_app::{
-    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreePath,
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
 };
 use boneli_domain::{BaseLink, Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -1034,7 +1034,7 @@ impl Git for GitCli {
         self.blobs(store, &[entry.oid]).map(|mut blobs| blobs.pop())
     }
 
-    fn files(&self, id: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+    fn files(&self, id: &CheckoutId) -> Result<TreeFiles, GitError> {
         let c = self.checkout(id)?;
         let out = self.git(
             Call::on(&c.store.dir),
@@ -1046,30 +1046,33 @@ impl Git for GitCli {
                 os(&c.tree),
             ],
         )?;
-        let mut files: Vec<RelativePath> = Vec::new();
+        let mut listed = TreeFiles::default();
         for entry in ls_tree(&out)? {
-            // The files `read` gives content for; a symlink or a gitlink is
-            // no test file to plant beside (ADR-072, D13).
-            if entry.mode != "100644" && entry.mode != "100755" {
-                continue;
-            }
-            let Ok(path) = tree_path(&entry.path)?.citable() else {
-                continue;
-            };
+            let path = tree_path(&entry.path)?;
             // `ls-tree -r` lists in the byte order of full paths; a
             // listing out of order is refused, not sorted.
-            if files
+            let last = listed
+                .files
                 .last()
-                .is_some_and(|last| last.as_str().as_bytes() >= path.as_str().as_bytes())
-            {
+                .map(|f| f.as_str().as_bytes())
+                .max(listed.others.last().map(TreePath::as_bytes));
+            if last.is_some_and(|last| last >= path.as_bytes()) {
                 return Err(failed(format!(
                     "git listed {} out of order",
-                    shown(path.as_str().as_bytes())
+                    shown(path.as_bytes())
                 )));
             }
-            files.push(path);
+            // The files `read` gives content for; a symlink, a gitlink or
+            // a path no file can be cited at is an other entry, which no
+            // block can be put into and Node runs all the same (ADR-072,
+            // D13).
+            let regular = entry.mode == "100644" || entry.mode == "100755";
+            match path.citable() {
+                Ok(file) if regular => listed.files.push(file),
+                _ => listed.others.push(path),
+            }
         }
-        Ok(files)
+        Ok(listed)
     }
 
     fn with_files(

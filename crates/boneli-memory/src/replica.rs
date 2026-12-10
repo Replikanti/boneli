@@ -39,14 +39,18 @@ pub enum Surface {
 /// The counted cases the runner puts at the end of repository test files
 /// (ADR-072, D13) are lines too, whatever their names: `cpass <name>`
 /// passes, and `error <name>`, `assertion <name>`, `uncaught <name>`,
-/// `timeout <name>` and `slow <name>` fail as a `flaky` line does, each by
-/// its own mark (`<token>.<word>.seen`, the word `flaky` for `error` and
-/// the kind for the others) and with its own failure type (`Error`,
-/// `AssertionError`, `uncaughtException`, `testTimeoutFailure`,
-/// `AssertionError`). Their tally lines carry the word, and every
-/// execution of a file that holds one sends `<token> load` first, as the
-/// block does when its file loads; a rerun inside the same execution
-/// ([`Pipeline::in_process`]) sends none.
+/// `timeout <name>`, `slow <name>` and `hook <name>` fail as a `flaky`
+/// line does, each by its own mark (`<token>.<word>.seen`, the word
+/// `flaky` for `error` and the kind for the others) and with its own
+/// failure type (`Error`, `AssertionError`, `uncaughtException`,
+/// `testTimeoutFailure`, `AssertionError`, `hookFailed`). Their tally
+/// lines carry the word, and every execution of a file that holds one
+/// sends `<token> load` first, as the block does when its file loads; a
+/// rerun inside the same execution ([`Pipeline::in_process`]) sends none.
+/// A line `depths [d, …]` gives each counted case's depth in its file's
+/// suites in that order (the block's [`boneli_app::COUNTED_DEPTHS`]); a
+/// file without one has its counted cases at the top level. `suite
+/// <name>` lines are no test.
 ///
 /// The runner executes every file of the workspace it runs on that holds
 /// such a line, in path order: the planted files and the repository test
@@ -110,6 +114,12 @@ pub struct Pipeline {
     /// A setup step keeps a copy of the workspace as the pod opened it,
     /// and a rerun runs the files there (review run 2 of #273, finding 1).
     pub setup_copy: Option<SetupCopy>,
+    /// The command edits its own report after the run: every failed or
+    /// errored case that stands in a suite (the racy case when
+    /// [`Racy::nested`], a counted case below the top level) reads as
+    /// passed, its failures gone, and the exit status stays (review run 3
+    /// of #273, finding 2).
+    pub cleared_nested: bool,
 }
 
 /// The copy of the workspace a setup step keeps for a later rerun.
@@ -174,6 +184,8 @@ pub struct Racy {
     /// It fails by a timeout (failure type `testTimeoutFailure`), not an
     /// assertion.
     pub timeout: bool,
+    /// It stands in a suite (a `describe`), not at its file's top level.
+    pub nested: bool,
 }
 
 /// What one configuration does in memory: its rules and its scripted
@@ -826,11 +838,20 @@ fn mark_token(tree: &mut Tree, file: &str, mark: &str) -> bool {
     true
 }
 
-/// The kinds of the counted cases' lines (ADR-072, D13).
-const COUNTED_KINDS: [&str; 6] = ["cpass", "error", "assertion", "uncaught", "timeout", "slow"];
+/// The kinds of the counted cases' lines (ADR-072, D13), in the order of
+/// [`boneli_app::COUNTED_CASES`].
+const COUNTED_KINDS: [&str; 7] = [
+    "cpass",
+    "error",
+    "assertion",
+    "uncaught",
+    "timeout",
+    "slow",
+    "hook",
+];
 
 /// The kinds of every case line a file can hold.
-const CASE_KINDS: [&str; 11] = [
+const CASE_KINDS: [&str; 12] = [
     "pass",
     "fail",
     "flaky",
@@ -842,7 +863,22 @@ const CASE_KINDS: [&str; 11] = [
     "uncaught",
     "timeout",
     "slow",
+    "hook",
 ];
+
+/// The depth of each counted case of a file's `depths [d, …]` line, or
+/// none.
+fn depths_of(text: &str) -> Vec<u8> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("depths ["))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(|list| {
+            list.split(',')
+                .filter_map(|d| d.trim().parse::<u8>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Whether `content` holds a case line of one of `kinds`.
 fn holds(content: &[u8], kinds: &[&str]) -> bool {
@@ -925,6 +961,7 @@ fn planted_cases(
             out.lines.push(format!("{} load", token(tree.as_deref())));
         }
         let text = String::from_utf8_lossy(content);
+        let depths = depths_of(&text);
         for line in text.lines() {
             let Some((kind, name)) = line.split_once(' ') else {
                 continue;
@@ -973,7 +1010,18 @@ fn planted_cases(
                 "error" => "Error",
                 "timeout" => TIMEOUT_FAILURE,
                 "uncaught" => "uncaughtException",
+                "hook" => "hookFailed",
                 _ => "AssertionError",
+            };
+            let nested = COUNTED_KINDS
+                .iter()
+                .position(|k| *k == kind)
+                .and_then(|k| depths.get(k))
+                .is_some_and(|d| *d > 0);
+            let outcome = if nested && pipeline.cleared_nested {
+                CaseOutcome::Passed
+            } else {
+                outcome
             };
             out.cases.push(TestCase {
                 file: String::from(file),
@@ -1157,7 +1205,12 @@ fn run_planted(
                 && !pipeline.fabricated
                 && keep_case(&r.file, &r.name)
         }) {
-            out.cases.push(racy_case(racy, pod));
+            let mut case = racy_case(racy, pod);
+            if racy.nested && pipeline.cleared_nested {
+                case.outcome = CaseOutcome::Passed;
+                case.failures.clear();
+            }
+            out.cases.push(case);
         }
         pod.sent.extend(out.lines.iter().cloned());
         out

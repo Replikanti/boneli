@@ -580,7 +580,7 @@ impl Git for Recording<'_, MemoryGit> {
         self.git(BuildCall::Read, || self.inner.read(checkout, path))
     }
 
-    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+    fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
         self.git(BuildCall::Files, || self.inner.files(checkout))
     }
     fn with_files(
@@ -808,7 +808,10 @@ pub fn memory_runner() -> RunnerPlants {
             "\ncpass boneli plant pass\nerror boneli plant flaky\n\
              assertion boneli plant flaky assertion\nuncaught boneli plant flaky uncaught\n\
              timeout boneli plant flaky timeout\n\
-             slow boneli plant flaky slow\n",
+             slow boneli plant flaky slow\nhook boneli plant flaky hook\n\
+             suite boneli plant suite one\nsuite boneli plant suite two\n\
+             suite boneli plant suite three\nsuite boneli plant suite hook\n\
+             depths \"boneli plant depths\"\n",
         ),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
         tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
