@@ -80,7 +80,7 @@ pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail};
 pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
-    Adoption, AgentPolicy, CaseFailure, CaseOutcome, CatalogueImage, FailureKind,
+    Adoption, AgentPolicy, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles, FailureKind,
     MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, PrepareReport, PreparedId,
     PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection,
     SuiteInfo, SuiteRun, TestCase, TestReport, adopted_values, plant_problem,

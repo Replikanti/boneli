@@ -67,9 +67,9 @@ use std::time::{Duration, Instant};
 
 use boneli_app::{
     Adoption, AgentPolicy, Broker, Command, ContainerName, ContainerSpec, DataSnapshot,
-    DatabaseCopy, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore,
-    LayerRef, Limits, Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef,
+    ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, PulledExemption, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
     SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
     cap_detail, overlapping_paths, plant_problem,
 };
@@ -1667,6 +1667,15 @@ where
             .prepared
             .get(prepared.as_str())
             .map(|p| p.config.tests.runner_paths())
+            .ok_or(ReplicaError::UnknownPrepared)
+    }
+
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        // Every layer of this adapter was prepared for its own platform.
+        self.state()
+            .prepared
+            .get(prepared.as_str())
+            .map(|p| p.config.tests.excluded_files(self.arch))
             .ok_or(ReplicaError::UnknownPrepared)
     }
 

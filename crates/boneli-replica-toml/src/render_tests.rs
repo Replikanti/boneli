@@ -57,7 +57,7 @@ fn round_trips(config: &Config, policy: &LoadPolicy, what: &str) -> String {
 }
 
 /// Every file under `replicas/` and the node fixture: Cal.diy's
-/// exclusions and Documenso's artifact with both architectures' pins and
+/// exclusions and their excluded files (ADR-065 D7), and Documenso's artifact with both architectures' pins and
 /// its redirect host (ADR-070) included.
 #[test]
 fn render_round_trips_every_shipped_replica() {
@@ -75,6 +75,7 @@ fn render_round_trips_every_shipped_replica() {
     ));
     let mut artifacts = 0;
     let mut exclusions = 0;
+    let mut excluded_files = 0;
     for rel in &files {
         let config =
             load(&operator(&read(rel)), &LoadPolicy::default()).unwrap_or_else(|e| panic!("{e}"));
@@ -85,6 +86,13 @@ fn render_round_trips_every_shipped_replica() {
             .iter()
             .filter(|s| s.exclude.iter().any(|e| !e.is_empty()))
             .count();
+        excluded_files += config
+            .tests
+            .suites
+            .iter()
+            .flat_map(|s| &s.excluded_files)
+            .map(Vec::len)
+            .sum::<usize>();
         let text = round_trips(&config, &LoadPolicy::default(), rel);
         assert!(text.len() <= MAX_CONFIG_BYTES, "{rel}");
         println!(
@@ -98,6 +106,7 @@ fn render_round_trips_every_shipped_replica() {
     assert!(files.len() >= 3, "{files:?}");
     assert!(artifacts >= 1, "a shipped artifact is covered");
     assert!(exclusions >= 1, "a shipped exclusion is covered");
+    assert!(excluded_files >= 1, "a shipped excluded file is covered");
 }
 
 /// A configuration that exercises what the shipped ones do not: inline
@@ -146,7 +155,7 @@ junit = "/tmp/junit.xml"
 report_bytes = 1000
 failure_exit = 1
 runner_paths = ["a.config.ts"]
-suite = [{{ name = "unit", suffixes = [".test.ts", ".spec.ts"], baseline = ["/bin/run", "--report={{junit}}"{args}], exclude_amd64 = ["--exclude", "{{{{x}}}}"], single = ["/bin/run", "{{test_file}}", "{{test_name_pattern}}", "--report={{junit}}"], environment = {{}}, wall_ms = 1000, output_bytes = 1000, min_passed = 1 }}]
+suite = [{{ name = "unit", suffixes = [".test.ts", ".spec.ts"], baseline = ["/bin/run", "--report={{junit}}"{args}], exclude_amd64 = ["--exclude", "{{{{x}}}}"], excluded_files_amd64 = ["x.test.ts"], single = ["/bin/run", "{{test_file}}", "{{test_name_pattern}}", "--report={{junit}}"], environment = {{}}, wall_ms = 1000, output_bytes = 1000, min_passed = 1 }}]
 "#,
         one = "1".repeat(64),
         hex = "ab".repeat(32),

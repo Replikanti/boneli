@@ -1352,6 +1352,19 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             .map(|p| p.as_str().to_owned())
             .collect::<Vec<_>>()
     );
+    // The excluded files (ADR-065, D7) through the port: this platform's
+    // lists, which are exactly the files the baseline must not report.
+    let excluded_files = pods.excluded_files(&prepared).expect("the excluded files");
+    assert_eq!(excluded_files, loaded.tests.excluded_files(arch));
+    let listed_files: Vec<&str> = excluded_files
+        .iter()
+        .flat_map(|e| e.files.iter().map(RelativePath::as_str))
+        .collect();
+    assert_eq!(listed_files, checks.unreported, "the excluded files");
+    println!(
+        "replica acceptance: excluded files on {}: {listed_files:?}",
+        platform()
+    );
     let allowed = egress.records("allowed");
     let refused = egress.records("refused");
     let down: u64 = egress
@@ -1661,6 +1674,45 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         .filter(|c| checks.unreported.contains(&c.file.as_str()))
         .collect();
     assert!(leaked.is_empty(), "excluded files reported: {leaked:?}");
+    // Each excluded file alone, as the fix gate runs it (ADR-065, D7):
+    // the time and the report, which holds only that file's cases and
+    // only its suite's run. A `NoReport` is printed as such, not failed:
+    // a file excluded for a late rejection may end that way (ADR-071), and
+    // the acceptance does not turn its flake into its own.
+    for e in &excluded_files {
+        for file in &e.files {
+            let got = timed(&format!("File of the excluded {}", file.as_str()), || {
+                pods.test(&pod, &run("r1"), &Selection::File { file: file.clone() })
+            });
+            match got {
+                Ok(r) => {
+                    println!(
+                        "replica acceptance: File of the excluded {}: {}",
+                        file.as_str(),
+                        summary(&r)
+                    );
+                    assert!(
+                        r.runs.iter().all(|run| run.suite == e.suite),
+                        "{}: {}",
+                        file.as_str(),
+                        summary(&r)
+                    );
+                    let cases: Vec<&TestCase> = r.runs.iter().flat_map(|run| &run.cases).collect();
+                    assert!(!cases.is_empty(), "{}: no case", file.as_str());
+                    assert!(
+                        cases.iter().all(|c| c.file == file.as_str()),
+                        "{}: {cases:?}",
+                        file.as_str()
+                    );
+                }
+                Err(ReplicaError::NoReport { detail }) => println!(
+                    "replica acceptance: File of the excluded {}: NoReport (ADR-071): {detail}",
+                    file.as_str()
+                ),
+                Err(other) => panic!("File of the excluded {}: {other}", file.as_str()),
+            }
+        }
+    }
 
     // vitest's junit layout (ADR-058, D6): the file relative to the root
     // in `classname`, no `file` attribute, describe blocks joined by ` > `.
@@ -1729,8 +1781,14 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                 .as_deref(),
             Some(u1.as_str())
         );
-        let third = pods.run_data(&pod, &run("r3"));
-        assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
+        // Every run up to the bound gets its copy, the next one none.
+        let bound = loaded.data.as_ref().map_or(0, |d| d.max_live_copies);
+        for k in 3..=bound {
+            pods.run_data(&pod, &run(&format!("r{k}")))
+                .unwrap_or_else(|e| panic!("r{k}'s data: {e}"));
+        }
+        let past = pods.run_data(&pod, &run(&format!("r{}", bound + 1)));
+        assert!(matches!(past, Err(ReplicaError::Data { .. })), "{past:?}");
     });
     if let Some(check) = checks.in_pod {
         check(&pods, &pod, &loaded);

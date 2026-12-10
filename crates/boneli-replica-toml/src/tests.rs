@@ -6,7 +6,8 @@ use boneli_app::{
 };
 
 use crate::config::{
-    Arch, Config, GITHUB_DOMAINS, LoadPolicy, MAX_CONTAINERS, MAX_EGRESS, MAX_LIVE_COPIES, load,
+    Arch, Config, GITHUB_DOMAINS, LoadPolicy, MAX_CONTAINERS, MAX_EGRESS, MAX_EXCLUDED_FILES,
+    MAX_LIVE_COPIES, load,
 };
 use crate::junit::write_vitest_shape;
 use crate::template::Placeholder;
@@ -87,7 +88,7 @@ environment = { PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "app_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+max_live_copies = 3
 
 [[data.step]]
 container = "app"
@@ -108,10 +109,15 @@ suffixes = [".test.ts", ".test.tsx"]
 baseline = ["/workspace/node_modules/.bin/vitest", "run", "--reporter=junit", "--outputFile.junit={junit}"]
 single = ["/workspace/node_modules/.bin/vitest", "run", "{test_file}", "-t", "{test_name_pattern}", "--reporter=junit", "--outputFile.junit={junit}"]
 exclude_arm64 = ["--exclude", "src/flaky.test.ts"]
+excluded_files_arm64 = ["src/flaky.test.ts"]
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 100
 environment = { TZ = "UTC", DATABASE_URL = "{database_url}" }"#;
+
+/// [`VALID`]'s exclusion: its arguments on arm64 and the file they keep
+/// out (#17, ADR-065 D7).
+const EXCLUSION: &str = "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\nexcluded_files_arm64 = [\"src/flaky.test.ts\"]\n";
 
 /// A suite inserted before the last one.
 const TIMEZONE_SUITE: &str = r#"[[tests.suite]]
@@ -164,10 +170,7 @@ fn refused_at(text: &str, at: &str) -> String {
 /// [`VALID`] without its `exclude_arm64` line: an agent's configuration
 /// declares no exclusion (ADR-072, D2).
 fn agent_valid() -> String {
-    valid_with(
-        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n",
-        "",
-    )
+    valid_with(EXCLUSION, "")
 }
 
 fn agent(text: &str) -> ReplicaConfig {
@@ -261,7 +264,7 @@ fn valid_fixture_loads() {
     assert_eq!(c.setup.len(), 1);
     assert_eq!(c.services[0].health_ms, 60_000);
     let data = c.data.expect("data");
-    assert_eq!(data.max_live_copies, 2);
+    assert_eq!(data.max_live_copies, 3);
     assert_eq!(data.seed_database, "app_seed");
     assert_eq!(
         c.tests.suites[0].single.program,
@@ -406,11 +409,7 @@ fn missing_keys_refused() {
             ..without_data.find("[tests]").expect("tests")],
         "",
     );
-    let bare = edit(
-        &bare,
-        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n",
-        "",
-    );
+    let bare = edit(&bare, EXCLUSION, "");
     let bare = edit(
         &bare,
         "[repository]\nurl = \"https://example.com/acme/app\"\ncommit = \"0123456789abcdef0123456789abcdef01234567\"\n",
@@ -488,12 +487,19 @@ fn count_bounds() {
     refused_at(&egress(MAX_EGRESS + 1), "prepare.egress: 33 entries");
     assert!(accepted(&egress(0)).prepare.egress.is_empty());
 
-    // Live copies: 1 and 8 accepted, 0 and 9 refused.
-    let copies = |n: u64| valid_with("max_live_copies = 2", &format!("max_live_copies = {n}"));
-    for n in [1, MAX_LIVE_COPIES] {
+    // Live copies, with no excluded file: 2 and 8 accepted, 1 and 9
+    // refused. The fix gate's last pod holds 2 (#17, ADR-065 D8).
+    let copies = |n: u64| {
+        edit(
+            &agent_valid(),
+            "max_live_copies = 3",
+            &format!("max_live_copies = {n}"),
+        )
+    };
+    for n in [2, MAX_LIVE_COPIES] {
         assert_eq!(accepted(&copies(n)).data.expect("data").max_live_copies, n);
     }
-    for n in [0, MAX_LIVE_COPIES + 1] {
+    for n in [0, 1, MAX_LIVE_COPIES + 1] {
         refused_at(&copies(n), "data.max_live_copies");
     }
 }
@@ -1547,10 +1553,16 @@ fn exclusion_arguments_per_architecture() {
             .any(|a| a.literal().as_deref() == Some("--exclude"))
     );
     // Both architectures; a literal brace is written doubled, as anywhere.
-    let both = accepted(&valid_with(
-        "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]",
-        "exclude_amd64 = [\"--exclude\", \"src/{{a,b}}.test.ts\"]\nexclude_arm64 = [\"--exclude\", \"src/c.test.ts\"]",
-    ));
+    let both = accepted(
+        &valid_with(
+            EXCLUSION,
+            "exclude_amd64 = [\"--exclude\", \"src/{{a,b}}.test.ts\"]\n\
+         excluded_files_amd64 = [\"src/a.test.ts\", \"src/b.test.ts\"]\n\
+         exclude_arm64 = [\"--exclude\", \"src/c.test.ts\"]\n\
+         excluded_files_arm64 = [\"src/c.test.ts\"]\n",
+        )
+        .replacen("max_live_copies = 3", "max_live_copies = 4", 1),
+    );
     let s = &both.tests.suites[0];
     let last = |arch| {
         s.baseline_on(arch)
@@ -2980,8 +2992,9 @@ fn agent_rules_default_policy_refuses() {
 #[test]
 fn agent_rules_no_exclusions() {
     let policy = valid_policy();
-    let arm = "exclude_arm64 = [\"--exclude\", \"src/flaky.test.ts\"]\n";
-    let amd = "exclude_amd64 = [\"--exclude\", \"src/flaky.test.ts\"]\n";
+    let arm = EXCLUSION;
+    let amd = "exclude_amd64 = [\"--exclude\", \"src/flaky.test.ts\"]\n\
+               excluded_files_amd64 = [\"src/flaky.test.ts\"]\n";
     for (text, at) in [
         (String::from(VALID), "tests.suite[0].exclude_arm64"),
         (valid_with(arm, amd), "tests.suite[0].exclude_amd64"),
@@ -3172,8 +3185,14 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
         .iter()
         .copied()
         .filter(|l| !l.starts_with("exclude_amd64 = ") && !l.starts_with("exclude_arm64 = "))
+        .filter(|l| !l.starts_with("excluded_files_amd64 = "))
+        .filter(|l| !l.starts_with("excluded_files_arm64 = "))
         .collect();
-    assert_eq!(lines.len() - without.len(), 2, "two exclusion lines");
+    assert_eq!(
+        lines.len() - without.len(),
+        4,
+        "two exclusion lines and two excluded-file lines"
+    );
     let loaded = load(&agent(&without.join("\n")), &policy).expect("Cal.diy as an agent's");
     assert!(
         loaded
@@ -3181,5 +3200,362 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
             .suites
             .iter()
             .all(|s| s.exclude.iter().all(Vec::is_empty))
+    );
+}
+
+// ------------------------------------- excluded files (#17, ADR-065 D7, D8)
+
+/// One architecture's exclusion arguments, whatever files they name: the
+/// loader reads only their shape (ADR-058, D5).
+fn exclude_args(arch: &str) -> String {
+    format!("exclude_{arch} = [\"--exclude\", \"src/excluded.test.ts\"]\n")
+}
+
+/// One architecture's `excluded_files` key with `list`, the inside of the
+/// TOML array as written.
+fn files_key(arch: &str, list: &str) -> String {
+    format!("excluded_files_{arch} = [{list}]\n")
+}
+
+/// Both keys of one architecture.
+fn excludes(arch: &str, list: &str) -> String {
+    exclude_args(arch) + &files_key(arch, list)
+}
+
+/// [`VALID`] without its exclusion, with `max_live_copies = copies`,
+/// `unit` added to the unit suite's keys and, when `timezone` is set, the
+/// timezone suite before it with those keys added.
+fn with_excluded(unit: &str, timezone: Option<&str>, copies: u64) -> String {
+    let text = edit(
+        &agent_valid(),
+        "max_live_copies = 3",
+        &format!("max_live_copies = {copies}"),
+    );
+    let text = edit(
+        &text,
+        "wall_ms = 2400000\n",
+        &format!("{unit}wall_ms = 2400000\n"),
+    );
+    match timezone {
+        None => text,
+        Some(keys) => {
+            let suite = edit(
+                TIMEZONE_SUITE,
+                "wall_ms = 600000\n",
+                &format!("{keys}wall_ms = 600000\n"),
+            );
+            edit(&text, "[[tests.suite]]", &format!("{suite}[[tests.suite]]"))
+        }
+    }
+}
+
+/// `text` without `[data]` and the variable that names its copy.
+fn without_data(text: &str) -> String {
+    let data = &text[text.find("[data]").expect("data")..text.find("[tests]").expect("tests")];
+    edit(
+        &edit(text, data, ""),
+        ", DATABASE_URL = \"{database_url}\"",
+        "",
+    )
+}
+
+/// The files of `arch` as [`crate::config::Tests::excluded_files`] gives
+/// them: (suite, files).
+fn listed(config: &Config, arch: Arch) -> Vec<(String, Vec<String>)> {
+    config
+        .tests
+        .excluded_files(arch)
+        .into_iter()
+        .map(|e| {
+            let files = e.files.iter().map(|p| String::from(p.as_str())).collect();
+            (e.suite, files)
+        })
+        .collect()
+}
+
+/// `excluded_files_*` is set exactly where the same architecture's
+/// `exclude_*` is, never empty, and every entry is a canonical relative
+/// path that does not start with `-`, listed once by one suite; each
+/// refusal is `Config` at the key. A look-alike is taken as written: the
+/// fix gate finds it absent at the base (part 3b).
+#[test]
+fn excluded_files_rules() {
+    let one = "\"src/x.test.ts\"";
+    let at = |arch: &str| format!("tests.suite[0].excluded_files_{arch}");
+    // Each key without the other, on either side.
+    let detail = refused_at(
+        &with_excluded(&exclude_args("amd64"), None, 3),
+        &at("amd64"),
+    );
+    assert!(
+        detail.contains("missing") && detail.contains("exclude_amd64"),
+        "{detail}"
+    );
+    let detail = refused_at(
+        &with_excluded(&files_key("amd64", one), None, 3),
+        &at("amd64"),
+    );
+    assert!(detail.contains("exclude_amd64 is not"), "{detail}");
+    // The arm64 list with only the amd64 exclusion: the amd64 list is
+    // missing first, and with it in place the arm64 list stands alone.
+    let arm_files = files_key("arm64", one);
+    refused_at(
+        &with_excluded(&(exclude_args("amd64") + &arm_files), None, 3),
+        &at("amd64"),
+    );
+    refused_at(
+        &with_excluded(&(excludes("amd64", one) + &arm_files), None, 3),
+        &at("arm64"),
+    );
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", ""), None, 3),
+        &at("amd64"),
+    );
+    assert!(detail.contains("0 entries"), "{detail}");
+    // Entries.
+    for entry in [
+        r#""./a.test.ts""#,
+        r#""/workspace/a.test.ts""#,
+        r#""a//b.test.ts""#,
+        r#""../a.test.ts""#,
+        r#""a\\b.test.ts""#,
+        r#""""#,
+        r#"" ""#,
+        r#""a\u0000.test.ts""#,
+        r#""-a.test.ts""#,
+        "1",
+    ] {
+        refused_at(
+            &with_excluded(&excludes("amd64", entry), None, 3),
+            &format!("{}[0]", at("amd64")),
+        );
+    }
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", "\"-a.test.ts\""), None, 3),
+        &at("amd64"),
+    );
+    assert!(detail.contains("option"), "{detail}");
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", &format!("{one}, {one}")), None, 4),
+        &format!("{}[1]", at("amd64")),
+    );
+    assert!(detail.contains("twice"), "{detail}");
+    // One file in two suites: the timezone suite routes it, the unit
+    // suite lists it too.
+    let tz = "\"src/x.timezone.test.ts\"";
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", tz), Some(&excludes("amd64", tz)), 3),
+        "tests.suite[1].excluded_files_amd64[0]",
+    );
+    assert!(detail.contains("\"timezone\" too"), "{detail}");
+    // Look-alikes: a Cyrillic `а`, a directory name with a trailing
+    // space. Both still end with the suite's suffix.
+    for alike in ["src/flаky.test.ts", "src /x.test.ts"] {
+        let c = accepted(&with_excluded(
+            &excludes("amd64", &format!("\"{alike}\"")),
+            None,
+            3,
+        ));
+        assert_eq!(
+            listed(&c, Arch::Amd64),
+            [(String::from("unit"), vec![String::from(alike)])]
+        );
+    }
+}
+
+/// A file routes to the first suite in file order with a suffix it ends
+/// with, and only the suite it routes to may list it (#17, ADR-065 D7).
+#[test]
+fn excluded_files_route_to_their_suite() {
+    // Listed under unit, routed to the timezone suite before it.
+    let detail = refused_at(
+        &with_excluded(
+            &excludes("amd64", "\"src/x.timezone.test.ts\""),
+            Some(""),
+            3,
+        ),
+        "tests.suite[1].excluded_files_amd64[0]",
+    );
+    assert!(
+        detail.contains("routes to the suite \"timezone\", not to \"unit\""),
+        "{detail}"
+    );
+    // A file no suffix takes.
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", "\"src/a.spec.ts\""), None, 3),
+        "tests.suite[0].excluded_files_amd64[0]",
+    );
+    assert!(detail.contains("routes to no suite"), "{detail}");
+    // Each suite its own, in file order.
+    let c = accepted(&with_excluded(
+        &excludes("amd64", "\"src/y.test.ts\""),
+        Some(&excludes("amd64", "\"src/x.timezone.test.ts\"")),
+        4,
+    ));
+    assert_eq!(
+        listed(&c, Arch::Amd64),
+        [
+            (
+                String::from("timezone"),
+                vec![String::from("src/x.timezone.test.ts")]
+            ),
+            (String::from("unit"), vec![String::from("src/y.test.ts")]),
+        ]
+    );
+    assert!(listed(&c, Arch::Arm64).is_empty());
+}
+
+/// At most [`MAX_EXCLUDED_FILES`] files over all suites of one
+/// architecture; the other architecture counts apart (#17, ADR-065 D8).
+#[test]
+fn excluded_files_bound() {
+    assert_eq!(MAX_EXCLUDED_FILES, 6);
+    let unit = |n: usize, from: usize| {
+        (from..from + n)
+            .map(|k| format!("\"src/f{k}.test.ts\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let tz = |n: usize| {
+        (0..n)
+            .map(|k| format!("\"src/t{k}.timezone.test.ts\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let six = accepted(&with_excluded(&excludes("amd64", &unit(6, 0)), None, 8));
+    assert_eq!(listed(&six, Arch::Amd64)[0].1.len(), 6);
+    let detail = refused_at(
+        &with_excluded(&excludes("amd64", &unit(7, 0)), None, 8),
+        "tests.suite[0].excluded_files_amd64",
+    );
+    assert!(detail.contains("7 entries"), "{detail}");
+    // Seven over two suites.
+    let detail = refused_at(
+        &with_excluded(
+            &excludes("amd64", &unit(4, 0)),
+            Some(&excludes("amd64", &tz(3))),
+            8,
+        ),
+        "tests.suite[1].excluded_files_amd64",
+    );
+    assert!(detail.contains("7 files for amd64"), "{detail}");
+    let split = accepted(&with_excluded(
+        &excludes("amd64", &unit(3, 0)),
+        Some(&excludes("amd64", &tz(3))),
+        8,
+    ));
+    assert_eq!(listed(&split, Arch::Amd64).len(), 2);
+    // Four on amd64 and three on arm64.
+    let both = accepted(&with_excluded(
+        &(excludes("amd64", &unit(4, 0)) + &excludes("arm64", &unit(3, 10))),
+        None,
+        6,
+    ));
+    assert_eq!(listed(&both, Arch::Amd64)[0].1.len(), 4);
+    assert_eq!(listed(&both, Arch::Arm64)[0].1.len(), 3);
+}
+
+/// With `[data]`, `max_live_copies` is at least 2 plus the excluded files
+/// of each architecture: the fix gate's last pod holds the test's run,
+/// the baseline and one copy per excluded file (#17, ADR-065 D8). Without
+/// `[data]` there are no copies to bound.
+#[test]
+fn excluded_files_need_live_copies() {
+    let files = |n: usize| {
+        (0..n)
+            .map(|k| format!("\"src/f{k}.test.ts\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let keys = |n: usize| {
+        if n == 0 {
+            String::new()
+        } else {
+            excludes("amd64", &files(n))
+        }
+    };
+    for (copies, n, loads) in [
+        (1, 0, false),
+        (2, 0, true),
+        (2, 1, false),
+        (3, 1, true),
+        (7, 6, false),
+        (8, 6, true),
+    ] {
+        let text = with_excluded(&keys(n), None, copies);
+        if loads {
+            accepted(&text);
+        } else {
+            refused_at(&text, "data.max_live_copies");
+        }
+    }
+    let detail = refused_at(&with_excluded(&keys(1), None, 2), "data.max_live_copies");
+    assert!(
+        detail.contains("below 3") && detail.contains("amd64"),
+        "{detail}"
+    );
+    // Each architecture apart: one file on each needs 3, not 4.
+    accepted(&with_excluded(
+        &(excludes("amd64", &files(1)) + &excludes("arm64", &files(1))),
+        None,
+        3,
+    ));
+    refused_at(
+        &with_excluded(&excludes("arm64", &files(2)), None, 3),
+        "data.max_live_copies",
+    );
+    // Without data, six files load.
+    let c = accepted(&without_data(&with_excluded(&keys(6), None, 2)));
+    assert!(c.data.is_none());
+    assert_eq!(listed(&c, Arch::Amd64)[0].1.len(), 6);
+}
+
+/// An agent's configuration lists no excluded file: with both keys it is
+/// refused at the exclusion, with the list alone at the list (ADR-072
+/// D2, ADR-065 D7).
+#[test]
+fn agent_config_lists_no_excluded_file() {
+    let policy = valid_policy();
+    let both = with_excluded(&excludes("amd64", "\"src/x.test.ts\""), None, 3);
+    assert!(load(&operator(&both), &policy).is_ok());
+    agent_refused_at(&both, &policy, "tests.suite[0].exclude_amd64");
+    let alone = with_excluded(&files_key("amd64", "\"src/x.test.ts\""), None, 3);
+    agent_refused_at(&alone, &policy, "tests.suite[0].excluded_files_amd64");
+    // VALID's arm64 pair as an agent's: the exclusion first.
+    agent_refused_at(VALID, &policy, "tests.suite[0].exclude_arm64");
+}
+
+/// The canonical form keeps both lists, different per architecture and
+/// per suite, in order (ADR-072 D5, ADR-065 D7).
+#[test]
+fn render_round_trips_excluded_files() {
+    let text = with_excluded(
+        &(excludes("amd64", "\"src/b.test.ts\", \"src/a.test.ts\"")
+            + &excludes("arm64", "\"src/c.test.ts\"")),
+        Some(&excludes("arm64", "\"src/t.timezone.test.ts\"")),
+        4,
+    );
+    let config = accepted(&text);
+    let canonical = crate::render::render(&config);
+    assert!(
+        canonical.contains("excluded_files_amd64 = [\"src/b.test.ts\", \"src/a.test.ts\"]"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("excluded_files_arm64 = [\"src/t.timezone.test.ts\"]"),
+        "{canonical}"
+    );
+    let again = accepted(&canonical);
+    assert_eq!(again, config);
+    assert_eq!(crate::render::render(&again), canonical);
+    assert_eq!(
+        listed(&again, Arch::Arm64),
+        [
+            (
+                String::from("timezone"),
+                vec![String::from("src/t.timezone.test.ts")]
+            ),
+            (String::from("unit"), vec![String::from("src/c.test.ts")]),
+        ]
     );
 }

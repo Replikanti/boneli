@@ -83,7 +83,7 @@ pub trait EnvironmentAgent {
 /// fails on an assertion, one named
 /// [`boneli_domain::build_judge::PLANT_FLAKY`] that fails only the first
 /// time it runs in a judged run (it marks the run's token, see
-/// [`PLANT_TOKEN_PREFIX`], so a retry inside the run or a rerun of the
+/// [`PLANT_TOKEN_RUN`], so a retry inside the run or a rerun of the
 /// command passes it) and one named [`boneli_domain::build_judge::PLANT_SNAPSHOT`] that
 /// asserts a snapshot nobody recorded (so a run that writes or updates
 /// snapshots passes it), and the file planted in pod P2, with a case

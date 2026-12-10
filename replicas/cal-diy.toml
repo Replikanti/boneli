@@ -162,7 +162,12 @@ environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "cal_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+# The fix gate's last pod holds 2 copies plus one per excluded file, and
+# the unit suite excludes 1 file on each leg (ADR-065 D8). Sized by
+# ADR-048 at 3: 3 x 17,973,775 B + 134,217,728 B = 188,139,053 B, against
+# 998,498,304 B free in /tmp/pgdata on both legs (replica-acceptance run
+# 48331731025).
+max_live_copies = 3
 
 [[data.step]]
 container = "app"
@@ -261,6 +266,10 @@ single = ["/bin/sh", "-c", "p=$2 q=; while :; do case $p in *' > '*) q=$q${{p%%'
 # the root: `--exclude` takes a glob, and the glob must match the file.
 exclude_amd64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
 exclude_arm64 = ["--exclude", "packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
+# The file the exclusion keeps out, which the fix gate runs on its own
+# (ADR-065 D7): the loader cannot read a glob, so it is listed.
+excluded_files_amd64 = ["packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
+excluded_files_arm64 = ["packages/features/bookings/lib/handleNewBooking/test/reschedule.test.ts"]
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4086

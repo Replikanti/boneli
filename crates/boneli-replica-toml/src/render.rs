@@ -245,6 +245,16 @@ pub fn render(c: &Config) -> String {
                 line(&mut out, arch.exclude_key(), templates(args));
             }
         }
+        for arch in Arch::ALL {
+            let files = &s.excluded_files[arch.index()];
+            if !files.is_empty() {
+                line(
+                    &mut out,
+                    arch.excluded_files_key(),
+                    strings(files.iter().map(|p| p.as_str())),
+                );
+            }
+        }
         line(&mut out, "single", argv(&s.single));
         line(&mut out, "environment", environment(&s.environment));
         line(&mut out, "wall_ms", s.limits.wall_ms);

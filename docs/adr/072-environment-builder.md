@@ -1194,8 +1194,8 @@ throwaway index (`read-tree`, `update-index -z --index-info`,
 (the base's file grows in its own kind, a new file appears three
 directories down, the base reads as before, `patch_between` gives
 exactly those two changes, and a path beneath a file and repository
-metadata are errors; the mutant writes nothing) is the 148th clause
-with 191 mutant cases. `Replica::append`, its clause
+metadata are errors; the mutant writes nothing) is one of 149 clauses
+with 192 mutant cases (after #270). `Replica::append`, its clause
 `append-extends-the-file` and the pod adapter's `/bin/sh` append script
 of the first rounds are gone.
 
