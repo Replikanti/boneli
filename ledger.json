@@ -684,7 +684,7 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
    "parked": null
   },
@@ -3354,7 +3354,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T23:05:21+00:00",
+ "updated_at": "2026-12-10T23:46:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
