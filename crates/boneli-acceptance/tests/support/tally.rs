@@ -440,3 +440,64 @@ fn serve(listener: UnixListener, woken: UnixStream, accepted: &AtomicU64) -> Tal
         complete: kept.complete,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::AtomicU64;
+
+    use super::{Connection, Kept, serve};
+
+    /// QA survivor T5 of #276: a connection whose read fails delivered
+    /// less than it sent, so the record is not whole. The peer closes with
+    /// bytes of ours unread, so the next read after its line is
+    /// `ECONNRESET`.
+    #[test]
+    fn a_failed_read_marks_the_record() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        (&ours).write_all(b"unread\n").expect("write to the peer");
+        theirs.write_all(b"tok load\n").expect("write a line");
+        drop(theirs);
+        ours.set_nonblocking(true).expect("nonblocking");
+        let mut kept = Kept {
+            lines: Vec::new(),
+            complete: true,
+        };
+        let mut connection = Connection {
+            stream: ours,
+            line: Vec::new(),
+            over: false,
+        };
+        assert!(connection.read(&mut kept), "the connection ended");
+        assert_eq!(kept.lines, ["tok load"]);
+        assert!(!kept.complete, "a reset connection left the record whole");
+    }
+
+    /// QA survivor T6 of #276: connections still in the backlog when
+    /// `close` wakes the loop are accepted and read, not dropped with the
+    /// listener. The backlog is filled and the wake byte sent before the
+    /// loop starts, so its first round sees the wake-up.
+    #[test]
+    fn the_backlog_at_close_is_read() {
+        let dir = std::env::temp_dir().join(format!("bacc-tally-t6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("a directory");
+        let path = dir.join("t.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        for k in 0..10 {
+            let mut writer = UnixStream::connect(&path).expect("connect");
+            writer
+                .write_all(format!("tok line {k}\n").as_bytes())
+                .expect("write");
+        }
+        let (wake, woken) = UnixStream::pair().expect("a pair");
+        (&wake).write_all(b"x").expect("wake");
+        let accepted = AtomicU64::new(0);
+        let record = serve(listener, woken, &accepted);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(record.complete);
+        assert_eq!(record.lines.len(), 10, "{:?}", record.lines);
+    }
+}

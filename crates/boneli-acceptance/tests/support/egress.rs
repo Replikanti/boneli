@@ -40,6 +40,17 @@ impl Egress {
     /// Starts `binary` with `--allow` for each entry of `allow`; `tag`
     /// names the runtime directory a deep scratch path falls back to.
     pub fn start(binary: &Path, scratch: &Scratch, tag: &str, allow: &[String]) -> Egress {
+        Egress::start_logged(binary, scratch, scratch, tag, allow)
+    }
+
+    /// [`Egress::start`] with its log and stderr under `logs`.
+    pub fn start_logged(
+        binary: &Path,
+        scratch: &Scratch,
+        logs: &Scratch,
+        tag: &str,
+        allow: &[String],
+    ) -> Egress {
         // A socket address holds 107 bytes; a deep target directory passes
         // it, so the socket then lies in the runtime directory.
         let mut dir = scratch.path("egress");
@@ -52,7 +63,7 @@ impl Egress {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).expect("the egress directory");
         let socket = dir.join("egress.sock");
-        let log = scratch.path("egress.log");
+        let log = logs.path("egress.log");
         let mut command = std::process::Command::new(binary);
         command.arg("--socket").arg(&socket);
         for entry in allow {
@@ -61,7 +72,7 @@ impl Egress {
         let child = command
             .stdin(Stdio::null())
             .stdout(fs::File::create(&log).expect("the egress log"))
-            .stderr(fs::File::create(scratch.path("egress.err")).expect("the egress stderr"))
+            .stderr(fs::File::create(logs.path("egress.err")).expect("the egress stderr"))
             .spawn()
             .unwrap_or_else(|e| panic!("start {}: {e}", binary.display()));
         let mut egress = Egress {
@@ -75,7 +86,7 @@ impl Egress {
             if let Ok(Some(status)) = egress.child.try_wait() {
                 panic!(
                     "the egress exited with {status}: {}",
-                    fs::read_to_string(scratch.path("egress.err")).unwrap_or_default()
+                    fs::read_to_string(logs.path("egress.err")).unwrap_or_default()
                 );
             }
             assert!(
@@ -148,10 +159,10 @@ pub struct EgressProcess {
 }
 
 impl EgressProcess {
-    /// Sessions of `binary`, their logs under `scratch`; the sockets lie
-    /// in a short directory of their own (`tag` names it), since a socket
-    /// path holds 107 bytes.
-    pub fn new(binary: &Path, scratch: &Scratch, tag: &str) -> EgressProcess {
+    /// Sessions of `binary`, their sockets under `scratch` or in a short
+    /// directory of their own (`tag` names it), since a socket path holds
+    /// 107 bytes; their logs under `logs`.
+    pub fn new(binary: &Path, scratch: &Scratch, logs: &Scratch, tag: &str) -> EgressProcess {
         let mut sockets = scratch.path(&format!("{tag}-sockets"));
         if sockets.as_os_str().len() > 90 {
             let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -161,7 +172,7 @@ impl EgressProcess {
         }
         let _ = fs::remove_dir_all(&sockets);
         fs::create_dir(&sockets).expect("the egress sessions' socket directory");
-        let logs = scratch.path(&format!("{tag}-logs"));
+        let logs = logs.path(&format!("{tag}-logs"));
         fs::create_dir(&logs).expect("the egress sessions' log directory");
         EgressProcess {
             binary: binary.to_path_buf(),

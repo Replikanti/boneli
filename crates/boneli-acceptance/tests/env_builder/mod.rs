@@ -49,7 +49,7 @@ use boneli_sandbox_linux::SHIM_PATH;
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, accept, build_lines, check_lines,
-    print_block, tree_bytes, tree_problems,
+    counted_cost_line, print_block, tree_bytes, tree_problems,
 };
 use crate::support::{
     AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, hex, name, named_binary, node_image,
@@ -293,9 +293,10 @@ fn fixture() {
     )
     .unwrap_or_else(|e| panic!("prepare_binary: {e}"));
     let setup_ms = started.elapsed().as_millis();
-    let api = Egress::start(
+    let api = Egress::start_logged(
         &egress_binary,
         &rig.scratch,
+        &rig.private,
         "env-api",
         &[API_HOST.to_owned()],
     );
@@ -374,6 +375,7 @@ fn fixture() {
     lines.extend(check_lines("operator", &hand_check));
     if let Some(check) = &agent_check {
         lines.extend(check_lines("agent", check));
+        lines.push(counted_cost_line(&agent, check));
     }
     for (k, record) in records.iter().enumerate() {
         lines.push((
@@ -405,17 +407,13 @@ fn fixture() {
     ));
     lines.push((
         "build_logs.bytes".to_owned(),
-        tree_bytes(&rig.scratch.path("builds")).to_string(),
+        tree_bytes(&rig.private.path("builds")).to_string(),
     ));
-    // Nothing printed may hold the token or a playbook text.
-    let leaked = lines.iter().any(|(k, v)| {
-        [k, v].iter().any(|s| {
-            s.contains(&token_text)
-                || texts
-                    .iter()
-                    .any(|t| !t.is_empty() && s.contains(t.as_str()))
-        })
-    });
+    // Nothing printed may hold the token or a fragment of a playbook text.
+    let secrets = Fragments::new(&token_text, &texts);
+    let leaked = lines
+        .iter()
+        .any(|(k, v)| secrets.held(k) || secrets.held(v));
     if !leaked {
         print_block("live", &lines);
     }
@@ -447,10 +445,68 @@ fn fixture() {
         failures.push(format!("agent egress: {} refused", refused.len()));
     }
     let _ = rig.sandbox.release(&binary.layer);
+    // The failure list is printed too: one that holds a fragment is
+    // withheld, counted only.
+    let withheld = failures.iter().filter(|f| secrets.held(f)).count();
+    if withheld > 0 {
+        failures.retain(|f| !secrets.held(f));
+        failures.push(format!(
+            "{withheld} failure(s) withheld: they hold the token or a playbook fragment"
+        ));
+    }
     assert!(
         failures.is_empty(),
         "the env builder's live run: {failures:#?}"
     );
+}
+
+/// The shortest run of a playbook text's bytes that counts as a leak in
+/// a printed line. A quoted instruction is longer, about five English
+/// words or more; the printed lines' own literals that a playbook may
+/// share are shorter (`registry.npmjs.org:443` is 22 bytes, an image name
+/// such as `library/postgres` 16, a rule or step name under 20). A
+/// longer shared literal, a command line written in both, withholds the
+/// block and fails the run, never prints: the operator reads the run's
+/// lines privately then.
+pub const FRAGMENT_BYTES: usize = 32;
+
+/// What no printed line may hold: the token, and any run of
+/// [`FRAGMENT_BYTES`] bytes of a playbook text (review run 1 of #276,
+/// finding 5: a line is at most a few hundred bytes, so the whole texts
+/// alone could never match).
+pub struct Fragments {
+    token: String,
+    windows: std::collections::HashSet<Vec<u8>>,
+    texts: Vec<String>,
+}
+
+impl Fragments {
+    pub fn new(token: &str, texts: &[String]) -> Fragments {
+        let mut windows = std::collections::HashSet::new();
+        for text in texts {
+            for window in text.as_bytes().windows(FRAGMENT_BYTES) {
+                windows.insert(window.to_vec());
+            }
+        }
+        Fragments {
+            token: token.to_owned(),
+            windows,
+            texts: texts.to_vec(),
+        }
+    }
+
+    /// Whether `line` holds the token, a whole text, or a fragment.
+    pub fn held(&self, line: &str) -> bool {
+        (!self.token.is_empty() && line.contains(&self.token))
+            || self
+                .texts
+                .iter()
+                .any(|t| !t.is_empty() && line.contains(t.as_str()))
+            || line
+                .as_bytes()
+                .windows(FRAGMENT_BYTES)
+                .any(|w| self.windows.contains(w))
+    }
 }
 
 #[cfg(test)]
@@ -752,5 +808,258 @@ mod repository {
             others: Vec::new(),
         };
         assert_eq!(tree_problems(&no_tests), ["the tree holds no test file"]);
+    }
+}
+
+#[cfg(test)]
+mod fragments {
+    use super::{FRAGMENT_BYTES, Fragments};
+
+    /// Review run 1 of #276, finding 5: a printed line that holds any
+    /// [`FRAGMENT_BYTES`]-byte run of a playbook text is caught, a shorter
+    /// shared run is not, and the token is caught on its own.
+    #[test]
+    fn a_line_with_a_playbook_fragment_is_caught() {
+        let system =
+            "You build the replica configuration for the repository below and nothing else at all."
+                .to_owned();
+        let task =
+            "Run every suite once before proposing a configuration to the operator.".to_owned();
+        let secrets = Fragments::new("tok-secret-value", &[system.clone(), task.clone()]);
+        let quoted = &system[10..10 + FRAGMENT_BYTES];
+        assert!(secrets.held(&format!("step \"prepare\": {quoted} ...")));
+        assert!(secrets.held(&format!("suite {}", &task[3..3 + FRAGMENT_BYTES + 5])));
+        assert!(!secrets.held(&format!(
+            "detail:|{}|",
+            &system[10..10 + FRAGMENT_BYTES - 1]
+        )));
+        assert!(secrets.held("bearer tok-secret-value"));
+        assert!(!secrets.held("agent.registry: []"));
+        // An empty text or token holds nothing.
+        let none = Fragments::new("", &[String::new()]);
+        assert!(!none.held("anything at all, of any length whatsoever, here"));
+    }
+}
+
+#[cfg(test)]
+mod judge_evidence {
+    use std::collections::BTreeMap;
+
+    use boneli_app::{BuildLog, BuildStart, Onboarded, ReplicaConfig, TallyRecord};
+    use boneli_domain::{
+        BuildEvent, BuildId, BuildOutcome, EvidenceRef, PlantObservation, PlantPod, PlantRun,
+        PlantSelection, TrialResult, Usage,
+    };
+
+    use crate::support::env_builder::{BuildRun, CheckRun, Meter, accept, budget, judged};
+
+    fn green() -> TrialResult {
+        TrialResult::Green {
+            passed: vec![("node".to_owned(), 5)],
+        }
+    }
+
+    /// An agent's build that ended `Ready` with `events` after its
+    /// proposal and `sessions` tally sessions.
+    fn ready(events: Vec<BuildEvent>, sessions: usize) -> BuildRun {
+        let evidence = EvidenceRef::parse("evidence-1").expect("a reference");
+        BuildRun {
+            label: "agent",
+            onboarded: Ok(Onboarded {
+                build: BuildId::new("b1".to_owned()).expect("an id"),
+                outcome: BuildOutcome::Ready {
+                    config: evidence,
+                    agent: true,
+                    passed: vec![("node".to_owned(), 5, 5)],
+                },
+                config: Some(ReplicaConfig {
+                    bytes: b"x".to_vec(),
+                    origin: boneli_app::ImageOrigin::Agent,
+                }),
+                passed: vec![("node".to_owned(), 5, 5)],
+                cleanup: Vec::new(),
+            }),
+            wall_ms: 1,
+            log: Some(BuildLog {
+                start: BuildStart { limits: budget() },
+                events,
+            }),
+            meter: Meter::default(),
+            egress: Vec::new(),
+            tally: vec![
+                TallyRecord {
+                    lines: Vec::new(),
+                    complete: true,
+                };
+                sessions
+            ],
+            registry: Vec::new(),
+        }
+    }
+
+    fn trial() -> BuildEvent {
+        BuildEvent::TrialFinished {
+            exemptions: Vec::new(),
+            egress: None,
+            result: green(),
+            usage: Usage::default(),
+        }
+    }
+
+    fn confirmation(run: u32) -> BuildEvent {
+        BuildEvent::ConfirmationFinished {
+            run,
+            result: green(),
+            usage: Usage::default(),
+        }
+    }
+
+    fn plants() -> BuildEvent {
+        BuildEvent::PlantsFinished {
+            observations: vec![PlantObservation {
+                suite: "node".to_owned(),
+                pod: PlantPod::PassFail,
+                selection: PlantSelection::Suite,
+                run: PlantRun::NoReport,
+            }],
+            usage: Usage::default(),
+        }
+    }
+
+    fn adopted() -> BuildEvent {
+        BuildEvent::Adopted {
+            config: EvidenceRef::parse("evidence-1").expect("a reference"),
+            usage: Usage::default(),
+        }
+    }
+
+    fn check() -> CheckRun {
+        CheckRun {
+            green: true,
+            files: BTreeMap::from([("test/unit.test.js".to_owned(), 5)]),
+            suites: vec![("node".to_owned(), 5)],
+            wall_ms: 1,
+            baseline_ms: 1,
+            failure: None,
+        }
+    }
+
+    fn operator() -> BuildRun {
+        let mut run = ready(Vec::new(), 0);
+        run.label = "operator";
+        if let Ok(o) = &mut run.onboarded {
+            o.outcome = BuildOutcome::Ready {
+                config: EvidenceRef::parse("evidence-2").expect("a reference"),
+                agent: false,
+                passed: vec![("node".to_owned(), 5, 5)],
+            };
+        }
+        run
+    }
+
+    /// Review run 1 of #276, finding 4: a build that adopted a
+    /// configuration without its plant pods, confirmations or counted
+    /// runs fails the acceptance, whatever its outcome says.
+    #[test]
+    fn a_build_that_skipped_the_judge_fails() {
+        let whole = vec![
+            trial(),
+            confirmation(1),
+            confirmation(2),
+            plants(),
+            adopted(),
+        ];
+        let run = ready(whole.clone(), 4);
+        assert!(judged(&run).is_ok(), "{:?}", judged(&run));
+        assert!(accept(&operator(), &run, &check(), Some(&check()), 5).is_empty());
+        let skipped = [
+            (
+                vec![trial(), confirmation(1), confirmation(2), adopted()],
+                3,
+                "plant runs",
+            ),
+            (
+                vec![trial(), plants(), adopted()],
+                2,
+                "2 green confirmations",
+            ),
+            (
+                vec![trial(), confirmation(1), confirmation(2), plants()],
+                4,
+                "the adoption",
+            ),
+            (whole.clone(), 0, "4 tally sessions"),
+            (Vec::new(), 0, "a green trial"),
+        ];
+        for (events, sessions, why) in skipped {
+            let run = ready(events, sessions);
+            let failures = accept(&operator(), &run, &check(), Some(&check()), 5);
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains("adopted without the judge") && f.contains(why)),
+                "{why}: {failures:?}"
+            );
+        }
+        // Only the last proposal's events count: an earlier attempt's
+        // plant runs do not vouch for the adopted one.
+        let mut later = whole;
+        later.insert(
+            0,
+            BuildEvent::ProposalWritten {
+                proposal: boneli_domain::Proposal::Question {
+                    text: "q".to_owned(),
+                },
+                transcript: boneli_domain::Transcript::NotProduced,
+                usage: Usage::default(),
+            },
+        );
+        later.push(BuildEvent::ProposalWritten {
+            proposal: boneli_domain::Proposal::Question {
+                text: "q".to_owned(),
+            },
+            transcript: boneli_domain::Transcript::NotProduced,
+            usage: Usage::default(),
+        });
+        later.extend([trial(), confirmation(1), confirmation(2), adopted()]);
+        assert!(judged(&ready(later, 8)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod private_dir {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::support::Scratch;
+
+    /// Review run 1 of #276, finding 6: the private directory lies outside
+    /// the target directory, is the user's alone, and is gone after a
+    /// panic unwound past it; a killed run's directory goes with the next
+    /// run of the same tag.
+    #[test]
+    fn the_private_directory_goes_with_a_panic() {
+        let target = std::env::current_exe().expect("current_exe");
+        let seen = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(|| {
+            let private = Scratch::private("pd-test");
+            let path = private.path("");
+            *seen.lock().expect("lock") = Some(path.clone());
+            std::fs::write(private.path("log"), b"x").expect("write");
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert!(!path.starts_with(target.parent().expect("dir").parent().expect("dir")));
+            panic!("unwind");
+        });
+        assert!(unwound.is_err());
+        let path = seen.lock().expect("lock").clone().expect("a path");
+        assert!(!path.exists(), "{} left after the panic", path.display());
+
+        // A dead process's directory (pid 0 has no /proc entry) is swept.
+        let base = path.parent().expect("a base").to_path_buf();
+        let stale = base.join("bacc-private-pd-test-0-00");
+        std::fs::create_dir(&stale).expect("a stale directory");
+        let next = Scratch::private("pd-test");
+        assert!(!stale.exists());
+        drop(next);
     }
 }

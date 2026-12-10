@@ -2310,6 +2310,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (x86_64 dev host, playbook v0) was `Ready` on attempt 1 for 83,814
   µUSD with 0 registry connections in the agent build; its values are in
   ADR-072 D14.
+- The judge's counted runs (#14, ADR-072 D13 "A suite reported as a
+  case"): a case a report names after a counted suite, bare or joined
+  with the suites above it, is the block's, never a repository pass or
+  failure. Node 22's `junit` reporter writes the empty innermost suite
+  that 18.7 % of files drew as a passed case, which inflated `passed`,
+  the adopted minimums and the lowest sum (the scripted fixture passed 5
+  to 6 on 5 cases); `scripted_fixture` now requires every counted run to
+  pass what the plain check run passes. The live acceptance derives the
+  adopted attempt's soundness from the build's events and tally sessions
+  and fails an agent's `Ready` without them, guards every printed line
+  and failure against any 32 bytes of a playbook text, keeps the build
+  and egress logs in a private directory removed on drop and on panic,
+  and prints the counted cases' cost like for like
+  (`agent.counted_cost`); `SocketTally` unit tests pin the read-error
+  mark and the backlog read at close.
 
 ### Changed
 

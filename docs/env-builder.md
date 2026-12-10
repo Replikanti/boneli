@@ -235,8 +235,14 @@ systemd-run --user --scope -q -p Delegate=yes \
 It prints one block between `==== boneli env-builder measurements (live)
 begin ====` and its `end` line, then fails naming every criterion that
 did not hold. It never prints a proposal, a question, a transcript, the
-token or a playbook text; the playbook is named by the first 64 bits of
-the SHA-256 of its two texts (`playbook.version`). The lines:
+token or a playbook text: a line or failure that holds the token or any
+32 bytes of a playbook text suppresses the block (or is withheld from
+the failure list) and fails the run (ADR-072 D14). The playbook is named
+by the first 64 bits of the SHA-256 of its two texts
+(`playbook.version`). The build logs, with the agent's proposals, and
+the egress logs lie in a private directory outside the target directory
+(`XDG_RUNTIME_DIR`, else the temporary directory), removed when the test
+ends or panics; a killed run's is removed by the next run. The lines:
 
 - `run.*`, `pin.version`, `playbook.version`: the settings of the run.
 - `setup_ms`: the image pulls and the binary layer.
@@ -253,7 +259,13 @@ the SHA-256 of its two texts (`playbook.version`). The lines:
   connections during the build by host (0 for a pinned image after its
   first pull).
 - `operator.check*` and `agent.check*`: the extra baseline of each
-  `Ready` configuration, by suite and by file.
+  `Ready` configuration, by suite and by file, and its own time
+  (`check.baseline_ms`).
+- `agent.counted_cost`: the counted runs' mean baseline against the
+  plain baseline of the same configuration, what the counted cases add.
+- `agent.attempt.<n>` of the adopted attempt: what the build's events
+  show of the judge (the trial and confirmations green, the plant
+  observations, the tally sessions); without them the run fails.
 - `agent.job.<n>`: each environment job's status, turns, charge,
   permission denials and refused calls.
 - `agent.api_egress`: the API connections of every job.

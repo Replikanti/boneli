@@ -516,6 +516,10 @@ pub struct CheckRun {
     /// Passed cases per suite.
     pub suites: Vec<(String, u64)>,
     pub wall_ms: u64,
+    /// The baseline's `test` call alone, without its pod's open and
+    /// close: the plain run of the same configuration that the counted
+    /// runs' baselines compare with (ADR-072, D14).
+    pub baseline_ms: u64,
     /// Why it did not run, if it did not.
     pub failure: Option<String>,
 }
@@ -535,6 +539,10 @@ pub struct Rig {
     pub tally: SocketTally,
     pub clock: WallClock,
     pub ids: RandomIds,
+    /// The build logs (the agent's proposals in them) and the egress
+    /// logs, outside the target directory ([`Scratch::private`]); last,
+    /// so it goes after the egress sessions that write there.
+    pub private: Scratch,
 }
 
 impl Rig {
@@ -550,8 +558,9 @@ impl Rig {
         let sandbox = Arc::new(sandbox);
         let pods = ReplicaPods::new(parts(&sandbox, &image.store)).expect("the replica parts");
         let (git, repo, commit) = fixture_repo(&scratch);
-        let builds = FsStore::open(&scratch.path("builds")).expect("the build store");
-        let egress = EgressProcess::new(egress_binary, &scratch, &format!("{tag}-prep"));
+        let private = Scratch::private(tag);
+        let builds = FsStore::open(&private.path("builds")).expect("the build store");
+        let egress = EgressProcess::new(egress_binary, &scratch, &private, &format!("{tag}-prep"));
         let tally = SocketTally::new(scratch.path("tally"), &format!("{tag}-tally"));
         Rig {
             scratch,
@@ -567,6 +576,7 @@ impl Rig {
             tally,
             clock: WallClock::new(),
             ids: RandomIds,
+            private,
         }
     }
 
@@ -655,6 +665,7 @@ impl Rig {
             files: BTreeMap::new(),
             suites: Vec::new(),
             wall_ms: 0,
+            baseline_ms: 0,
             failure: None,
         };
         if let Err(e) = self.check_run_into(config, &mut run) {
@@ -721,33 +732,36 @@ impl Rig {
                     .pods
                     .open(&prepared, Phase::Verify, &workspace, Vec::new())
                     .map_err(|e| format!("open: {e}"))?;
+                let started = Instant::now();
                 let out = self
                     .pods
                     .test(&pod, &RunId::new(run.to_owned()), selection)
                     .map_err(|e| format!("test {run}: {e}"));
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let closed = self.pods.close(&pod).map_err(|e| format!("close: {e}"));
                 let out = out?;
                 closed?;
-                Ok::<_, String>(out)
+                Ok::<_, String>((out, ms))
             };
-            let report = in_pod("check", &Selection::Baseline)?;
+            let (report, baseline_ms) = in_pod("check", &Selection::Baseline)?;
             let mut per_file = Vec::new();
             for (k, file) in files.iter().enumerate() {
                 let selection = Selection::File { file: file.clone() };
                 per_file.push((
                     file.as_str().to_owned(),
-                    in_pod(&format!("check-{k}"), &selection)?,
+                    in_pod(&format!("check-{k}"), &selection)?.0,
                 ));
             }
-            Ok((report, per_file))
+            Ok((report, baseline_ms, per_file))
         });
         let released = self
             .pods
             .release(&prepared)
             .map_err(|e| format!("release: {e}"));
-        let (report, per_file) = tested?;
+        let (report, baseline_ms, per_file) = tested?;
         released?;
         run.green = report.green;
+        run.baseline_ms = baseline_ms;
         for suite in &report.runs {
             let passed = suite
                 .cases
@@ -917,7 +931,7 @@ pub fn build_lines(run: &BuildRun) -> Vec<(String, String)> {
                 {
                     put(
                         &format!("attempt.{}", build.feedback().len() + 1),
-                        "sound: J1 to J7 hold".to_owned(),
+                        judged(run).unwrap_or_else(|why| format!("not judged: {why}")),
                     );
                 }
             }
@@ -1014,7 +1028,36 @@ pub fn check_lines(label: &str, run: &CheckRun) -> Vec<(String, String)> {
             ),
         ),
         (format!("{label}.check.files"), format!("{:?}", run.files)),
+        (
+            format!("{label}.check.baseline_ms"),
+            run.baseline_ms.to_string(),
+        ),
     ]
+}
+
+/// What the counted cases add to a baseline, like for like (ADR-072,
+/// D14): the mean baseline of the agent build's counted runs (the trial
+/// and both confirmations, every test file with its block, `Agent` pods
+/// with the tally broker) against the plain baseline of the same adopted
+/// configuration in the check run (no block, a `Verify` pod). The pod
+/// kinds still differ by the broker socket, and each side is one host's
+/// few runs.
+pub fn counted_cost_line(agent: &BuildRun, check: &CheckRun) -> (String, String) {
+    let counted = agent.meter.methods.get("test.baseline");
+    let value = match counted {
+        Some(t) if t.calls > 0 => {
+            let mean = t.total_ms / t.calls;
+            format!(
+                "counted baselines {mean} ms mean of {} run(s), plain baseline of the same \
+                 configuration {} ms: {} ms more",
+                t.calls,
+                check.baseline_ms,
+                i128::from(mean) - i128::from(check.baseline_ms)
+            )
+        }
+        _ => "no counted baseline".to_owned(),
+    };
+    ("agent.counted_cost".to_owned(), value)
 }
 
 /// The bytes of every file under `dir`.
@@ -1083,6 +1126,11 @@ pub fn accept(
                 other.as_ref().map(|c| c.origin)
             )),
         }
+        if let BuildOutcome::Ready { agent: true, .. } = o.outcome
+            && let Err(why) = judged(agent)
+        {
+            failures.push(format!("agent: adopted without the judge: {why}"));
+        }
         let lowest: u64 = o.passed.iter().map(|(_, min, _)| *min).sum();
         if lowest < hand_minimums {
             failures.push(format!(
@@ -1107,6 +1155,72 @@ pub fn accept(
         None => failures.push("no adopted configuration to check".to_owned()),
     }
     failures
+}
+
+/// Counted runs a judged attempt opens a tally session for: the trial,
+/// both confirmations and pod P1 (ADR-072, D12 and D13).
+pub const JUDGED_TALLY_SESSIONS: usize = 4;
+
+/// Whether the build's last attempt went through the judge, read from
+/// its events and the tally sessions it opened, not from its outcome:
+/// after its last `ProposalWritten`, a green `TrialFinished`, both
+/// confirmations green, a `PlantsFinished` with observations and an
+/// `Adopted`, and at least [`JUDGED_TALLY_SESSIONS`] tally sessions in
+/// the build. `Ok` holds what was seen, the line the block prints.
+pub fn judged(run: &BuildRun) -> Result<String, String> {
+    let Some(log) = &run.log else {
+        return Err("no build log".to_owned());
+    };
+    let last = log
+        .events
+        .iter()
+        .rposition(|e| matches!(e, BuildEvent::ProposalWritten { .. }))
+        .map_or(0, |i| i + 1);
+    let (mut trial, mut confirmations, mut observations, mut adopted) = (false, 0, 0, false);
+    for event in &log.events[last..] {
+        match event {
+            BuildEvent::TrialFinished {
+                result: TrialResult::Green { .. },
+                ..
+            } => trial = true,
+            BuildEvent::ConfirmationFinished {
+                result: TrialResult::Green { .. },
+                ..
+            } => confirmations += 1,
+            BuildEvent::PlantsFinished {
+                observations: o, ..
+            } => observations += o.len(),
+            BuildEvent::Adopted { .. } => adopted = true,
+            _ => {}
+        }
+    }
+    let sessions = run.tally.len();
+    let mut missing = Vec::new();
+    if !trial {
+        missing.push("a green trial".to_owned());
+    }
+    if confirmations != 2 {
+        missing.push(format!("2 green confirmations, saw {confirmations}"));
+    }
+    if observations == 0 {
+        missing.push("plant runs with observations".to_owned());
+    }
+    if !adopted {
+        missing.push("the adoption".to_owned());
+    }
+    if sessions < JUDGED_TALLY_SESSIONS {
+        missing.push(format!(
+            "{JUDGED_TALLY_SESSIONS} tally sessions, saw {sessions}"
+        ));
+    }
+    if missing.is_empty() {
+        Ok(format!(
+            "sound: J1 to J7 hold (trial and 2 confirmations green, {observations} plant \
+             observations, {sessions} tally sessions, adopted)"
+        ))
+    } else {
+        Err(format!("missing {}", missing.join(", ")))
+    }
 }
 
 /// Prints the block between its two marker lines.

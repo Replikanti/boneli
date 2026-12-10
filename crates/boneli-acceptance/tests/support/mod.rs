@@ -144,9 +144,72 @@ impl Scratch {
         Scratch(dir)
     }
 
+    /// A directory for what a run must not leave behind (build logs with
+    /// the agent's proposals, egress logs): outside the target directory,
+    /// in the runtime directory (`XDG_RUNTIME_DIR`, the user's own tmpfs)
+    /// or else the temporary directory, mode 0700, under a name no other
+    /// run can guess. Removed on drop, so also when the test panics; a run
+    /// that was killed leaves it behind, and the next one with the same
+    /// `tag` removes it once its process is gone (review run 1 of #276,
+    /// finding 6).
+    pub fn private(tag: &str) -> Scratch {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let prefix = format!("bacc-private-{tag}-");
+        sweep_dead(&base, &prefix);
+        let mut random = [0_u8; 8];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random))
+            .expect("random bytes");
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = base.join(format!("{prefix}{}-{suffix}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("create the private directory: {e}"));
+        Scratch(dir)
+    }
+
     pub fn path(&self, rel: &str) -> PathBuf {
         self.0.join(rel)
     }
+}
+
+/// Removes every directory under `base` named `<prefix><pid>-...` whose
+/// process is gone: what a killed run left.
+fn sweep_dead(base: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let owned = entry
+            .metadata()
+            .is_ok_and(|m| m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) == own_uid());
+        if owned && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The real user id, read from `/proc/self/status`.
+fn own_uid() -> u32 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|l| l.split_whitespace().next())
+                .and_then(|u| u.parse().ok())
+        })
+        .unwrap_or(u32::MAX)
 }
 
 impl Drop for Scratch {

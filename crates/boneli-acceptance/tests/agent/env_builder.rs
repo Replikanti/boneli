@@ -22,8 +22,8 @@ use boneli_domain::SuitePlan;
 
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, EgressProcess};
 use crate::support::env_builder::{
-    Rig, ScriptedAgent, accept, build_lines, check_lines, hand_config, print_block, tree_bytes,
-    tree_problems,
+    Rig, ScriptedAgent, accept, build_lines, check_lines, counted_cost_line, hand_config,
+    print_block, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
 use crate::support::{Scratch, agent_sandbox, named_binary, node_image};
@@ -76,7 +76,7 @@ fn egress_process_passes_contract() {
     let next = std::cell::Cell::new(0u32);
     let make = || {
         next.set(next.get() + 1);
-        EgressProcess::new(&binary, &scratch, &format!("ec{}", next.get()))
+        EgressProcess::new(&binary, &scratch, &scratch, &format!("ec{}", next.get()))
     };
     let connect = |_: &EgressProcess, session: &EgressSession, host: &str| {
         let mut stream = UnixStream::connect(&session.broker.socket).expect("connect");
@@ -150,10 +150,11 @@ fn scripted_fixture() {
     lines.extend(check_lines("operator", &hand_check));
     if let Some(check) = &agent_check {
         lines.extend(check_lines("agent", check));
+        lines.push(counted_cost_line(&built, check));
     }
     lines.push((
         "build_logs.bytes".to_owned(),
-        tree_bytes(&rig.scratch.path("builds")).to_string(),
+        tree_bytes(&rig.private.path("builds")).to_string(),
     ));
     print_block("scripted", &lines);
     let mut failures = accept(
@@ -172,6 +173,21 @@ fn scripted_fixture() {
             built.registry.len(),
             built.registry
         ));
+    }
+    // The agent proposed the hand configuration, so every counted run
+    // passes what the plain check run passes: a counted block's cases and
+    // suites add no repository pass (review run 1 of #276, finding 1: an
+    // empty innermost suite passed as a case, 5 to 6 per run).
+    let plain: u64 = hand_check.files.values().sum();
+    if let Ok(o) = &built.onboarded {
+        for (suite, low, high) in &o.passed {
+            if (*low, *high) != (plain, plain) {
+                failures.push(format!(
+                    "agent: suite {suite} passed {low} to {high} in its counted runs, the \
+                     plain check run {plain}"
+                ));
+            }
+        }
     }
     if agent.calls() != 1 {
         failures.push(format!(

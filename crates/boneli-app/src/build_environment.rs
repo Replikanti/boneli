@@ -317,6 +317,37 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// Its suites' names as a report may give a case named after a suite:
+    /// each bare, then each joined with the suites above it (`a > b`), the
+    /// hook suite under the first `d - 1` suites its case stands in.
+    /// Node 22's `junit` reporter writes an empty suite as a passed case of
+    /// its bare name, and the innermost suite is empty when no case but
+    /// the hook case reaches its depth (review run 1 of #276, finding 1).
+    fn suite_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.suites.clone();
+        let nested = self.suites.len().min(HOOK_SUITE);
+        for k in 1..nested {
+            let chain: Vec<&str> = self.suites[..=k].iter().map(String::as_str).collect();
+            out.push(chain.join(" > "));
+        }
+        let hook = usize::from(self.depths.get(HOOK).copied().unwrap_or(0));
+        if hook > 1
+            && let Some(own) = self.suites.get(HOOK_SUITE)
+        {
+            let mut chain: Vec<&str> = self
+                .suites
+                .iter()
+                .take(hook - 1)
+                .map(String::as_str)
+                .collect();
+            chain.push(own);
+            out.push(chain.join(" > "));
+        }
+        out
+    }
+}
+
 /// The index of the hook case's own suite in [`COUNTED_SUITES`].
 const HOOK_SUITE: usize = 3;
 
@@ -472,6 +503,10 @@ struct Counted {
     dir: String,
     /// Its token's name; empty in the prepare's workspace, which has none.
     token: String,
+    /// Its suites' names, bare and joined ([`Layout::suite_names`]): a
+    /// case a report names after one is the block's, never the
+    /// repository's.
+    suites: Vec<String>,
 }
 
 impl Counted {
@@ -1728,6 +1763,7 @@ impl BuildEnvironment<'_> {
                 place: test.place,
                 file: test.file,
                 full: layout.full(),
+                suites: layout.suite_names(),
                 names: layout.names,
                 dir: test.dir,
                 token,
@@ -2495,9 +2531,18 @@ fn judge_counted(
             }
         }
     }
+    // The block's names: its cases' and its suites' (a runner reports an
+    // empty suite as a passed case, Node 22 does), so neither reaches a
+    // repository count or a repository failure.
     let own: BTreeSet<&str> = counted
         .iter()
-        .flat_map(|c| c.names.iter().chain(&c.full).map(String::as_str))
+        .flat_map(|c| {
+            c.names
+                .iter()
+                .chain(&c.full)
+                .chain(&c.suites)
+                .map(String::as_str)
+        })
         .collect();
     let baseline = |detail: String| (refused(TrialStep::Baseline, detail), ran.clone());
     let failing = report.runs.iter().any(|r| {
@@ -2918,6 +2963,15 @@ mod tests {
             },
             dir: String::from("src"),
             token: String::from(token),
+            suites: if names == NAMES {
+                vec![
+                    String::from("outer suite words"),
+                    String::from("inner suite words"),
+                    String::from("outer suite words > inner suite words"),
+                ]
+            } else {
+                Vec::new()
+            },
         };
         let counted = [
             file("src/a.test.ts", NAMES, "tok"),
@@ -3179,6 +3233,88 @@ mod tests {
     /// each depth in some file; another layout in another run, the same
     /// on a replay. The block carries the names and the depths in place of
     /// the placeholders, and the full names join the suites above a case.
+    /// Node 22's `junit` reporter writes a counted block's empty
+    /// innermost suite as a passed case named after the suite (measured on
+    /// Node 22.22.2 with the real `node:test` block rendered for the
+    /// depths below: `<testcase name="suite words 2" classname="test"/>`,
+    /// next to the seven counted cases; review run 1 of #276, finding 1).
+    /// Such a case is the block's, never a repository pass, by its bare
+    /// name or by the joined name a runner that joins suite names gives
+    /// it; a failed one is the block's too, never a repository failure.
+    #[test]
+    fn counted_suite_cases_are_not_repository_cases() {
+        let sent = [
+            "tok load",
+            "tok pass",
+            "tok flaky",
+            "tok assertion",
+            "tok uncaught",
+            "tok timeout",
+            "tok slow",
+            "tok hook",
+        ];
+        let failed = ExitStatus::Code(1);
+        for (suite, outcome) in [
+            ("inner suite words", CaseOutcome::Passed),
+            ("outer suite words > inner suite words", CaseOutcome::Passed),
+            ("outer suite words", CaseOutcome::Failed),
+        ] {
+            let mut cases = sound_cases();
+            cases.push(case(suite, outcome));
+            assert_eq!(
+                judged(&sent, cases, failed, ""),
+                TrialResult::Green {
+                    passed: vec![(String::from("unit"), 2)]
+                },
+                "{suite:?} {outcome:?}"
+            );
+        }
+        // A repository case that only shares words with a suite still
+        // counts.
+        let mut cases = sound_cases();
+        cases.push(case("inner suite", CaseOutcome::Passed));
+        assert_eq!(
+            judged(&sent, cases, failed, ""),
+            TrialResult::Green {
+                passed: vec![(String::from("unit"), 3)]
+            }
+        );
+    }
+
+    /// Every suite of a layout is in its suite names, bare and joined
+    /// with the suites above it, the hook suite under the suites its case
+    /// stands in; the empty innermost suite of the measured shape (the
+    /// hook case at depth 3, no other case there) included.
+    #[test]
+    fn layout_suite_names_cover_every_suite() {
+        let layout = Layout {
+            names: (0..7).map(|k| format!("case words {k}")).collect(),
+            suites: (0..4).map(|k| format!("suite words {k}")).collect(),
+            depths: [0, 0, 1, 2, 1, 2, 3],
+        };
+        assert_eq!(
+            layout.suite_names(),
+            [
+                "suite words 0",
+                "suite words 1",
+                "suite words 2",
+                "suite words 3",
+                "suite words 0 > suite words 1",
+                "suite words 0 > suite words 1 > suite words 2",
+                "suite words 0 > suite words 1 > suite words 3",
+            ]
+        );
+        let top = Layout {
+            depths: [0, 0, 1, 2, 3, 2, 1],
+            ..layout
+        };
+        assert!(top.suite_names().contains(&String::from("suite words 3")));
+        assert!(
+            !top.suite_names()
+                .contains(&String::from("suite words 0 > suite words 3"))
+        );
+    }
+
     #[test]
     fn counted_layouts_cover_every_depth() {
         let run = |unique: &str| {
@@ -3322,6 +3458,7 @@ mod tests {
             full: Vec::new(),
             dir: String::from("src"),
             token: String::from("a.test.ts-run-01-ab-0"),
+            suites: Vec::new(),
         };
         let shown = shown_paths(
             [

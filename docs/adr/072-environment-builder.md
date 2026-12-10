@@ -1697,6 +1697,36 @@ repository passes only: the minimums the build computes and `adopt`
 writes (D5) count no counted case, and the feedback of a run that is
 not green lists none.
 
+**A suite reported as a case** (part 9, review run 1 of #276, finding
+1). The Node block declares its three nested suites in every file, and
+the innermost is empty when no case but the hook case (in a suite of
+its own) draws depth 3. Node's `junit` reporter writes an empty
+`describe` as a passed case named after the suite (measured on Node
+22.22.2 with the shipped block and depths [0, 0, 1, 2, 1, 2, 3]: a
+passed `<testcase name="<suite three>" classname="test"/>` beside the
+seven counted cases). `counted_layout` leaves the innermost suite empty
+for 14,964 of 80,000 files (18.7 %, 20,000 run ids of 4 files each),
+and such a case counted as a repository pass: the scripted run passed 5
+to 6 per run on the fixture's 5 cases, and a suite of n files gains
+about 0.19 · n passes per counted run (derived), over the 1 % slack of
+`floor(99 × lowest / 100)` once its files are more than about 5 % of its
+cases: Cal.diy's 451 files against 4,322 passed would adopt minimums
+its own plain baselines miss. Every case a report names after a counted
+suite is the block's: `Counted` keeps each file's suite names, each
+bare and joined with the suites above it (` > `, the hook suite under
+the suites its case stands in; `Layout::suite_names`), and
+`judge_counted` counts no such case as a repository pass or failure.
+Chosen over a block that never leaves a suite empty: the rule keys on
+the report, so it would also cover a runner that reports a suite as a
+case in a case not measured here (another reporter or version), and it
+leaves the two shipped templates and the depth draw as measured.
+The suite names are drawn fresh per run from the same words as the
+case names, so a repository case of the same name is as unlikely as for
+a case name; J7 checks counted cases by their case names only, so no
+check is lost. The scripted fixture now requires every counted run to
+pass what the plain check run passes, on both architectures in
+`oci-acceptance` (its arm64 leg had printed `("node", 5, 6)`).
+
 **What the agent sees** (review run 1, finding 3). J7's detail names
 the test file, the counts and the case; the build's record, the
 operator's report and the transcript store keep it whole. The next
@@ -1892,7 +1922,7 @@ file to its first execution (measured above), so a suite of n files on
 w workers takes about 0.9 · n / w s more: about 100 s per run for
 Cal.diy's 451 files on its 4 workers. These are derived from the
 measurements named, not measured on the replicas; on the fixture
-part 9's live run measured 1.1 s more per run for its 2 files (D14).
+part 9's live run measures it for its 2 files like for like (D14).
 
 ### D14. The live acceptance (part 9)
 
@@ -1959,7 +1989,14 @@ the subscription token from a file under #12's rules.
   the agent build `Ready` on attempt 1 in 15.5 s, J1 to J7 holding, of
   which the two confirmations took 6.0 s and the plant pods 5.3 s (9
   observations); 6 pods (1 prepare, 4 `Agent`, 1 `Verify`), passed 5 to
-  6 per run, adopted configuration 2,848 bytes. Registry connections:
+  6 per run (the 6 an empty counted suite reported as a passed case,
+  fixed in this part, D13 "A suite reported as a case"; with the fix
+  every counted run passes 5 = the plain check run's, now asserted;
+  one rerun on the dev host after the fix: `("node", 5, 5)`, 4 tally
+  sessions, the counted runs' baseline 1,476 ms mean of 3 against 228 ms
+  for the same configuration's plain baseline, 1.25 s more for 2 files
+  in parallel, against D13's 0.9 · n / w = 0.9 s), adopted
+  configuration 2,848 bytes. Registry connections:
   34 in the operator build, `postgres:17`'s first pull on a cold store
   (18 to `registry-1.docker.io`, 15 to its CDN, 1 to `auth.docker.io`),
   and 0 in the agent build (D15). Both check runs green with
@@ -1981,8 +2018,30 @@ the subscription token from a file under #12's rules.
   judge's last attempt, the export sizes, the egress and tally records,
   each job's turns and charge, the API connections and the build logs'
   size. Never a proposal, a question's text, a transcript, the token or
-  a playbook text; a line that holds the token or a playbook text
-  suppresses the block and fails the run.
+  a playbook text; a line, key or value (the 160-byte details and the
+  suite names among them) that holds the token or any run of 32 bytes
+  of a playbook text suppresses the block and fails the run, and a
+  failure that holds one is withheld from the failure list, counted
+  only (review run 1 of #276, finding 5: a line is at most a few hundred
+  bytes, so whole texts alone never matched). 32 bytes are about five
+  English words, shorter than a quoted instruction and longer than the
+  printed lines' own literals a playbook may share (an allowed host
+  such as `registry.npmjs.org:443` is 22 bytes, an image name 16, a
+  rule or step name under 20); a longer shared literal fails the run
+  without printing, and the operator reads its lines privately.
+- **Soundness from the build, not a label.** The block's last
+  `attempt.N` line and `accept` read whether the adopted attempt went
+  through the judge from the build's events after its last proposal (a
+  green trial, both confirmations green, plant runs with observations,
+  `Adopted`) and the tally sessions it opened (at least 4: the trial,
+  two confirmations, P1); an agent's `Ready` without them fails the run
+  (review run 1, finding 4).
+- **Where the logs go.** The build logs, which hold the agent's
+  proposals, and the egress logs lie in a private directory outside the
+  target directory (`XDG_RUNTIME_DIR`, else the temporary directory;
+  mode 0700, a random name), removed on drop and so when the test
+  panics; a killed run's directory goes with the next run of the same
+  tag once its process is gone (review run 1, finding 6).
 
 **The budget** (chosen, the plan's): model `sonnet`, `--max-turns 40`,
 2 USD and 30 min per job; 16 attempts (D6) and 32 USD, 16 × 2 USD; a
@@ -2006,7 +2065,8 @@ part 8. The whole test took 134.06 s, of which 49.6 s were setup (the
 `node:22` pull and the binary layer). One run proves the chain on the
 fixture, not a rate: how often the agent reaches `Ready` on real
 repositories is #15's to measure, whose first rows are Cal.diy and
-Documenso by the agent.
+Documenso by the agent. The cells marked TBD-live wait on a second run
+after review run 1's fixes (#276); the other rows are the first run's.
 
 | What | Value |
 |------|-------|
@@ -2018,8 +2078,8 @@ Documenso by the agent.
 | Judge cost of the adopted attempt (2 confirmations + plant pods) | 11.4 s: confirmations 6.2 s, plant pods P1 and P2 5.2 s (9 observations) |
 | Pods opened per phase | agent build 6 (1 prepare, 4 `Agent`: the trial, two confirmations, P1; 1 `Verify`: P2); operator build 4 (1 prepare, 3 `Verify`) |
 | Export sizes and time | agent build 9 exports, 7,201 to 15,470 bytes, 112,162 in all, 6 ms; operator build 6 of 5,601 bytes, 4 ms |
-| Counted cases' cost per test file (D13's 0.9 s estimate) | baseline 1,377 ms per counted run (3 runs, both test files with their blocks) against 271 ms per plain run of the operator build: 1.1 s more per run for 2 files run in parallel, against D13's 0.9 · n / w = 0.9 s for n = 2 on w ≥ 2 workers |
-| Per-suite pass counts, adopted minimums vs the hand minimums (5) | the agent named its one suite `unit`; lowest and highest passed 5 and 5, so the lowest sum 5 meets the hand minimums' 5; the adopted minimum is max(1, floor(99 × 5 / 100)) = 4 (D6, derived, not printed) |
+| Counted cases' cost per test file (D13's 0.9 s estimate) | TBD-live: the block's `agent.counted_cost` line, the mean baseline of the agent build's 3 counted runs (both test files with their blocks, `Agent` pods) against the plain baseline of the same adopted configuration in its check run (`Verify` pod), like for like but for the pod kind (the tally broker's socket) and few runs on one host; against D13's 0.9 · n / w = 0.9 s for n = 2 on w ≥ 2 workers. The first run compared different configurations (1,377 ms against the hand configuration's 271 ms), so its 1.1 s is not the block's alone |
+| Per-suite pass counts, adopted minimums vs the hand minimums (5) | TBD-live: the first run printed 5 and 5 before the fix of D13 "A suite reported as a case", which a counted run could have raised to 6 |
 | Files with a passed case, hand vs agent check run | both green with `test/db.test.js` 2 and `test/unit.test.js` 3 passed, each file run alone |
 | Registry connections per build (D15: 0 after each image's first pull) | operator build 34, the cold first pull of `postgres:17` (18 to `registry-1.docker.io`, 15 to its download host, 1 to `auth.docker.io`); agent build 0 |
 | API connections, refused hosts | 3 connections to `api.anthropic.com:443`, 0 refused |
@@ -2027,7 +2087,9 @@ Documenso by the agent.
 
 Against "Accept when" every criterion holds: the agent build is `Ready`
 within 16 attempts, both test files with a passed case under the hand
-configuration have one under the agent's, and the lowest sum is 5 ≥ 5.
+configuration have one under the agent's, and the lowest sum is TBD-live
+≥ 5 (the rerun after the fix of D13 "A suite reported as a case"; the
+first run's 5 was counted before it).
 The adopted configuration is 2,631 bytes in canonical form against the
 hand file's 3,402.
 
