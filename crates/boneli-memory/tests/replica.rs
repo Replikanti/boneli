@@ -94,6 +94,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
     }
 }
 

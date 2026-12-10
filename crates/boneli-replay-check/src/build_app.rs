@@ -102,6 +102,8 @@ pub enum BuildCall {
     FetchBase,
     /// `Git::read`.
     Read,
+    /// `Git::files`.
+    Files,
     /// `Git::snapshot`.
     Snapshot,
     /// `Git::diff`.
@@ -264,6 +266,7 @@ impl BuildCall {
                 .collect(),
             BuildCall::FetchBase
             | BuildCall::Read
+            | BuildCall::Files
             | BuildCall::Snapshot
             | BuildCall::Diff
             | BuildCall::Apply
@@ -570,6 +573,10 @@ impl Git for Recording<'_, MemoryGit> {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.git(BuildCall::Read, || self.inner.read(checkout, path))
     }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        self.git(BuildCall::Files, || self.inner.files(checkout))
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.git(BuildCall::Snapshot, || self.inner.snapshot(checkout))
     }
@@ -782,6 +789,7 @@ pub fn memory_runner() -> RunnerPlants {
             "pass boneli plant pass\nfail boneli plant fail\nflaky boneli plant flaky\n\
              snapshot boneli plant snapshot\n",
         ),
+        counted: String::from("pass boneli plant pass\nflaky boneli plant flaky\n"),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
     }
 }
@@ -860,6 +868,8 @@ pub fn sound() -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
     }
 }
 
@@ -870,7 +880,6 @@ fn proposal(bytes: &[u8]) -> Response<ProposalReport> {
             suites: vec![SuitePlan {
                 suite: String::from("unit"),
                 runner: String::from("memory"),
-                plant_dir: String::from("src"),
             }],
         },
         cost_micro_usd: AGENT_COST,

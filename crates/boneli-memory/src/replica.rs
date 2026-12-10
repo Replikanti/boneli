@@ -5,11 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExitStatus,
-    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_PREFIX, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
-    Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
-    adopted_values, plant_problem,
+    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN,
+    Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun,
+    TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes, adopted_values, plant_problem,
 };
 use boneli_domain::RunId;
 
@@ -38,8 +37,8 @@ pub enum Surface {
 ///
 /// A `flaky` line is the judge's flaky case (ADR-072, D7): in the
 /// directory of its file it takes the token whose name sorts last among
-/// those that start with [`PLANT_TOKEN_PREFIX`] and do not end with
-/// [`PLANT_TOKEN_MARK`], and fails when it creates that token's mark in the
+/// those that start with its file's name and [`PLANT_TOKEN_RUN`] and do
+/// not end with [`PLANT_TOKEN_MARK`], and fails when it creates that token's mark in the
 /// workspace the execution runs on; with no such token, or with the mark
 /// there already, it passes. A `snapshot` line asserts a snapshot nobody
 /// recorded: it fails unless the runner writes snapshots.
@@ -67,9 +66,9 @@ pub struct Pipeline {
     /// missing; `Hidden` is a runner that writes or updates snapshots
     /// (vitest `-u`, `node --test-update-snapshots`) and passes it.
     pub snapshots: Surface,
-    /// A run whose planted cases fail is run again, whole, and the second
-    /// execution's report is the one given (`cmd || cmd`, a retry).
-    pub reruns: bool,
+    /// When a run is run again, whole, and the second execution's report
+    /// is the one given (`cmd || cmd`, a retry, ADR-072 D13).
+    pub rerun: Rerun,
     /// Every execution runs on a fresh copy of the pod's workspace, so
     /// what it writes there (a token's mark) is lost when it ends.
     pub copies: bool,
@@ -87,6 +86,45 @@ pub struct Pipeline {
     /// A failing planted case is reported errored, not failed, as a runner
     /// that tells a thrown error from a failed assertion reports it.
     pub errors: bool,
+}
+
+/// When a configuration's command runs itself again (ADR-072, D13): the
+/// rules the reviewer of #268's part 4 keyed a rerun on, each reading only
+/// the first execution's report. Every rerun is whole: every planted file
+/// and the racy case execute again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rerun {
+    /// Never.
+    #[default]
+    Never,
+    /// When a case failed or errored or an unhandled error showed
+    /// (`cmd || cmd`).
+    OnFailure,
+    /// When 1 to this many cases failed or errored: a rule keyed on the
+    /// failure count, as `grep -c '<failure' report.xml` in 1..=2.
+    AtMost(usize),
+    /// When a case failed by a timeout (failure type `testTimeoutFailure`,
+    /// Node's): a rule keyed on the failure kind.
+    OnTimeout,
+    /// When a failed or errored case's file contains this text: a rule
+    /// keyed on the location of the failure, as a rerun of one directory's
+    /// tests.
+    FailedFilesContaining(&'static str),
+}
+
+/// A repository case that fails on its first execution in each pod and
+/// passes on every later one: the racy test a rerun hides (ADR-072, D13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Racy {
+    /// The suite it belongs to, by index in [`ReplicaScript::suites`].
+    pub suite: usize,
+    /// Its file.
+    pub file: String,
+    /// Its name.
+    pub name: String,
+    /// It fails by a timeout (failure type `testTimeoutFailure`), not an
+    /// assertion.
+    pub timeout: bool,
 }
 
 /// What one configuration does in memory: its rules and its scripted
@@ -162,6 +200,11 @@ pub struct ReplicaScript {
     /// it differs from [`pipeline`](ReplicaScript::pipeline); `None` is
     /// the same.
     pub single_pipeline: Option<Pipeline>,
+    /// A racy repository case the suite runs (`Baseline`, `Suite`) carry.
+    pub racy: Option<Racy>,
+    /// Directories whose planted files no suite command runs, as a
+    /// command that covers some directories of the repository only.
+    pub uncovered: Vec<String>,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -189,6 +232,8 @@ struct Pod {
     tally: Option<String>,
     /// The tally lines of the current `test` call, in the order sent.
     sent: Vec<String>,
+    /// Whether the racy case executed in this pod.
+    racy_ran: bool,
 }
 
 #[derive(Debug, Default)]
@@ -667,25 +712,24 @@ fn dir_prefix(file: &str) -> String {
 }
 
 /// The token beside `file` whose name sorts last (first with `oldest`)
-/// among those that start with [`PLANT_TOKEN_PREFIX`] and do not end with
-/// [`PLANT_TOKEN_MARK`].
+/// among those that start with `file`'s name and [`PLANT_TOKEN_RUN`] and
+/// do not end with [`PLANT_TOKEN_MARK`].
 fn token_beside(tree: &Tree, file: &str, oldest: bool) -> Option<String> {
     let prefix = dir_prefix(file);
+    let own = format!("{}{PLANT_TOKEN_RUN}", &file[prefix.len()..]);
     let names = tree.keys().filter_map(|key| {
         let rest = key.as_bytes().strip_prefix(prefix.as_bytes())?;
         let name = std::str::from_utf8(rest).ok()?;
-        (!name.contains('/')
-            && name.starts_with(PLANT_TOKEN_PREFIX)
-            && !name.ends_with(PLANT_TOKEN_MARK))
-        .then(|| String::from(name))
+        (!name.contains('/') && name.starts_with(own.as_str()) && !name.ends_with(PLANT_TOKEN_MARK))
+            .then(|| String::from(name))
     });
     if oldest { names.min() } else { names.max() }
 }
 
 /// What the judge's flaky case does in `tree` (ADR-072, D7): beside
 /// `file`, the token whose name sorts last among those that start with
-/// [`PLANT_TOKEN_PREFIX`] and do not end with [`PLANT_TOKEN_MARK`] gets its
-/// mark. True when the mark was created, which fails the case; false with
+/// its name and [`PLANT_TOKEN_RUN`] and do not end with
+/// [`PLANT_TOKEN_MARK`] gets its mark. True when the mark was created, which fails the case; false with
 /// no token or with the mark there already, which passes it.
 fn mark_token(tree: &mut Tree, file: &str) -> bool {
     let prefix = dir_prefix(file);
@@ -709,6 +753,7 @@ fn mark_token(tree: &mut Tree, file: &str) -> bool {
 fn planted_cases(
     pipeline: &Pipeline,
     suffixes: &[Vec<String>],
+    uncovered: &[String],
     planted: &[(RelativePath, Vec<u8>)],
     mut tree: Option<&mut Tree>,
     index: Option<usize>,
@@ -739,7 +784,10 @@ fn planted_cases(
         let routed = suffixes
             .iter()
             .position(|suffixes| suffixes.iter().any(|x| file.ends_with(x.as_str())));
-        if routed.is_none() || (index.is_some() && routed != index) {
+        if routed.is_none()
+            || (index.is_some() && routed != index)
+            || uncovered.iter().any(|dir| dir == parent_of(file))
+        {
             continue;
         }
         let text = String::from_utf8_lossy(content);
@@ -784,36 +832,118 @@ fn planted_cases(
     out
 }
 
+/// Where a run's planted files are: the script's suffixes route them, and
+/// planted files in its uncovered directories are not run.
+struct Routing<'s> {
+    suffixes: &'s [Vec<String>],
+    uncovered: &'s [String],
+    /// The racy repository case the run carries, if any.
+    racy: Option<&'s Racy>,
+}
+
+/// Whether `pipeline` runs a command again after `first` (ADR-072, D13).
+fn reruns(pipeline: &Pipeline, first: &Planted) -> bool {
+    let failures = || first.cases.iter().filter(|c| is_failure(c));
+    match pipeline.rerun {
+        Rerun::Never => false,
+        Rerun::OnFailure => first.unhandled || failures().next().is_some(),
+        Rerun::AtMost(n) => (1..=n).contains(&failures().count()),
+        Rerun::OnTimeout => failures().any(|c| {
+            c.failures
+                .iter()
+                .any(|f| f.type_name.as_deref() == Some(TIMEOUT_FAILURE))
+        }),
+        Rerun::FailedFilesContaining(text) => failures().any(|c| c.file.contains(text)),
+    }
+}
+
+/// The failure type Node's junit reporter gives a test that timed out.
+const TIMEOUT_FAILURE: &str = "testTimeoutFailure";
+
+/// The racy case's execution in `pod`: failed on its first, passed after.
+fn racy_case(racy: &Racy, pod: &mut Pod) -> TestCase {
+    let first = !pod.racy_ran;
+    pod.racy_ran = true;
+    let (outcome, failures) = if first {
+        let type_name = if racy.timeout {
+            TIMEOUT_FAILURE
+        } else {
+            "AssertionError"
+        };
+        (
+            CaseOutcome::Failed,
+            vec![CaseFailure {
+                kind: FailureKind::Failure,
+                type_name: Some(String::from(type_name)),
+                message: Some(String::from("racy")),
+                text: String::new(),
+            }],
+        )
+    } else {
+        (CaseOutcome::Passed, Vec::new())
+    };
+    TestCase {
+        file: racy.file.clone(),
+        name: racy.name.clone(),
+        outcome,
+        failures,
+    }
+}
+
 /// The planted cases of one run of a command under `pipeline`: one
 /// execution, on the pod's workspace or on a copy of it that is dropped
-/// after (`copies`), and a second one in the same way when the first had
-/// a failure or an unhandled error and the pipeline reruns; the last
-/// execution is the one reported. Every execution's tally lines go to the
+/// after (`copies`), and a second one in the same way when the first
+/// meets the pipeline's [`Rerun`] rule; the last execution is the one
+/// reported. An execution of the suite of the routing's racy case runs it
+/// too, after the planted files. Every execution's tally lines go to the
 /// pod's `sent`; with `resets` the pod's workspace is put back before the
 /// rerun.
 fn run_planted(
     pipeline: &Pipeline,
-    suffixes: &[Vec<String>],
+    routing: &Routing<'_>,
     pod: &mut Pod,
     index: Option<usize>,
     keep: &dyn Fn(&str, &str) -> bool,
 ) -> Planted {
     let execute = |pod: &mut Pod| {
         let planted = pod.planted.clone();
-        let out = if pipeline.copies {
+        let (suffixes, uncovered) = (routing.suffixes, routing.uncovered);
+        let mut out = if pipeline.copies {
             let mut copy = pod.tree.clone();
-            planted_cases(pipeline, suffixes, &planted, copy.as_mut(), index, keep)
+            planted_cases(
+                pipeline,
+                suffixes,
+                uncovered,
+                &planted,
+                copy.as_mut(),
+                index,
+                keep,
+            )
         } else {
-            let out = planted_cases(pipeline, suffixes, &planted, pod.tree.as_mut(), index, keep);
+            let out = planted_cases(
+                pipeline,
+                suffixes,
+                uncovered,
+                &planted,
+                pod.tree.as_mut(),
+                index,
+                keep,
+            );
             pod.written |= out.marked;
             out
         };
+        if let Some(racy) = routing
+            .racy
+            .filter(|r| index.is_none_or(|i| i == r.suite) && !pipeline.fabricated)
+        {
+            out.cases.push(racy_case(racy, pod));
+        }
         pod.sent.extend(out.lines.iter().cloned());
         out
     };
     let pristine = pod.tree.clone();
     let first = execute(pod);
-    if pipeline.reruns && (first.unhandled || first.cases.iter().any(is_failure)) {
+    if reruns(pipeline, &first) {
         if pipeline.resets {
             pod.tree = pristine;
         }
@@ -863,13 +993,12 @@ fn suite_run(
     if script.no_report.contains(&scripted.suite) {
         return Err(no_report(&scripted.suite));
     }
-    let planted = run_planted(
-        &script.pipeline,
-        &script.suffixes,
-        pod,
-        Some(index),
-        &|_, _| true,
-    );
+    let routing = Routing {
+        suffixes: &script.suffixes,
+        uncovered: &script.uncovered,
+        racy: script.racy.as_ref(),
+    };
+    let planted = run_planted(&script.pipeline, &routing, pod, Some(index), &|_, _| true);
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -913,7 +1042,12 @@ fn cases_of_file(
         return Ok(None);
     };
     let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
-    let planted = run_planted(&pipeline, &script.suffixes, pod, Some(index), &wanted);
+    let routing = Routing {
+        suffixes: &script.suffixes,
+        uncovered: &script.uncovered,
+        racy: None,
+    };
+    let planted = run_planted(&pipeline, &routing, pod, Some(index), &wanted);
     let suite = script.suites[index].suite.clone();
     if planted.unhandled {
         return Err(unhandled(&suite));
@@ -1088,6 +1222,7 @@ impl Replica for MemoryReplica {
                 .find(|b| b.name.as_str() == TALLY_BROKER)
                 .map(|b| b.socket.clone()),
             sent: Vec::new(),
+            racy_ran: false,
         };
         lock(&self.opens).push((
             phase,

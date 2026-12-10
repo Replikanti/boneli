@@ -2135,6 +2135,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-replay-check` gains the build corpus (`build_app`): the agent's
   and the operator's builds with every fault kind at every port call,
   rendered by the two-process replay.
+- The environment builder, part 5 of 8 (#14, ADR-072 D13): an `Agent`
+  build's trial and both confirmations are counted runs. Each runs in an
+  `Agent` pod with a tally and carries a third template per runner,
+  `counted` (the pass and flaky cases only), planted by the runner beside
+  the repository's tests: one file in every place of every suite in the
+  trial (a place is a directory and the suffix a file of the commit
+  routes through, at most 512 files), one in a place whose file ran in
+  the trial for each confirmation, chosen by a fresh id. A counted run
+  is judged by J7 (`JudgeRule::Counted`, `TrialStep::Planted`): one tally
+  line per case per counted file, the flaky case failed once with its
+  mark, the pass case passed, no exit 0, then every repository case
+  passed; the minimums and `adopt` count repository cases only. A rerun
+  keyed on the failure count, on a timeout, or on a directory is now
+  refused, measured on Node 22. `SuitePlan` loses `plant_dir`; the
+  domain's `Try` and `Confirm` commands carry the suite plans; tokens
+  start with their plant file's name. New `Git::files` (every regular
+  and executable citable file of a checkout) with the contract clause
+  `files-list-the-tree` and its mutant: 147 clauses and 190 mutant
+  cases. `MemoryReplica` gains a racy case and reruns at a failure
+  count, on a timeout and on failed files under a path.
 
 ### Changed
 

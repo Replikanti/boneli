@@ -204,6 +204,14 @@ pub trait Git {
     fn read(&self, checkout: &CheckoutId, path: &RelativePath)
     -> Result<Option<Vec<u8>>, GitError>;
 
+    /// Every file of the checkout's tree that [`Git::read`] gives content
+    /// for (a regular or an executable file) and whose path is a
+    /// [`RelativePath`], in strictly ascending byte order of the paths.
+    /// Symlinks, gitlinks and paths the citation rule refuses are left
+    /// out. The environment builder places its planted files beside the
+    /// repository's tests by this list (ADR-072, D13).
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError>;
+
     /// The checkout as a workspace for the sandbox, without remotes, hooks
     /// or credentials. It carries every path of the tree that is a
     /// [`TreePath`](crate::TreePath), paths the citation rule refuses (a

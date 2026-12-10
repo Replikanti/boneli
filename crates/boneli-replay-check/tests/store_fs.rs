@@ -310,6 +310,9 @@ impl Git for OversizedApply {
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.0.read(checkout, path)
     }
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        self.0.files(checkout)
+    }
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.0.snapshot(checkout)
     }

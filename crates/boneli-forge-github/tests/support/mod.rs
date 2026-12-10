@@ -429,6 +429,9 @@ impl Git for FakeGit {
     fn read(&self, _: &CheckoutId, _: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
         Ok(None)
     }
+    fn files(&self, _: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        Ok(Vec::new())
+    }
 
     fn snapshot(&self, _: &CheckoutId) -> Result<Vec<u8>, GitError> {
         Ok(Vec::new())

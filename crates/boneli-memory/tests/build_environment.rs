@@ -27,8 +27,8 @@ use boneli_domain::{
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, MemoryTally, Pipeline, ReplicaScript, Response, ScriptedFailure, SequentialIds,
-    StepClock, Surface, Tree,
+    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScriptedFailure,
+    SequentialIds, StepClock, Surface, Tree,
 };
 use std::sync::Arc;
 
@@ -55,6 +55,7 @@ fn tree() -> Tree {
         ("package.json", "{}"),
         ("src/a.test.ts", "tests of a"),
         ("src/b.test.ts", "tests of b"),
+        ("src/c.spec.ts", "tests of c"),
     ] {
         tree.insert(TreePath::from(&path(p)), content.as_bytes().to_vec());
     }
@@ -70,6 +71,8 @@ fn memory_runner() -> RunnerPlants {
                       fail boneli plant fail\n\
                       flaky boneli plant flaky\n\
                       snapshot boneli plant snapshot\n"),
+        counted: s("pass boneli plant pass\n\
+                    flaky boneli plant flaky\n"),
         unhandled: s("unhandled boneli plant unhandled\n"),
     }
 }
@@ -156,14 +159,15 @@ fn sound() -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
     }
 }
 
-fn unit_plan(dir: &str) -> Vec<SuitePlan> {
+fn unit_plan() -> Vec<SuitePlan> {
     vec![SuitePlan {
         suite: s("unit"),
         runner: s(RUNNER),
-        plant_dir: s(dir),
     }]
 }
 
@@ -214,6 +218,9 @@ impl Git for UnreadableGit {
     }
     fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
         self.0.read(c, p)
+    }
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        self.0.files(checkout)
     }
     fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.0.snapshot(c)
@@ -408,7 +415,7 @@ fn unsound(report: &BuildReport) -> (JudgeRule, String) {
 
 /// One attempt of the agent's configuration `script`, planted in `src`.
 fn judged(script: ReplicaScript) -> (Harness, BuildReport) {
-    judged_with(script, unit_plan("src"))
+    judged_with(script, unit_plan())
 }
 
 fn judged_with(script: ReplicaScript, plans: Vec<SuitePlan>) -> (Harness, BuildReport) {
@@ -429,6 +436,14 @@ fn observations(h: &Harness, report: &BuildReport) -> Vec<boneli_domain::PlantOb
             _ => None,
         })
         .expect("the plants ran")
+}
+
+/// Whether the build ended before its plant step: the trial or a
+/// confirmation refused it (D13).
+fn no_plant_step(h: &Harness, report: &BuildReport) -> bool {
+    !h.events(report)
+        .iter()
+        .any(|e| matches!(e, BuildEvent::PlantsFinished { .. }))
 }
 
 fn run_of(
@@ -494,8 +509,8 @@ fn exhausted_after_the_last_attempt_with_feedback() {
     let h = harness(
         vec![(b"cfg".to_vec(), sound())],
         vec![
-            proposal(b"unknown", unit_plan("src")),
-            proposal(b"nor this", unit_plan("src")),
+            proposal(b"unknown", unit_plan()),
+            proposal(b"nor this", unit_plan()),
         ],
     );
     let report = h.run(request(Source::Agent, 2));
@@ -536,7 +551,7 @@ fn failed_when_the_agent_fails() {
 fn over_budget_ends_the_build() {
     let h = harness(
         vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let mut r = request(Source::Agent, 4);
     r.budget.budget.cost_micro_usd = AGENT_COST - 1;
@@ -553,7 +568,7 @@ fn over_budget_ends_the_build() {
 fn over_budget_after_the_trial_releases_the_layer() {
     let h = harness(
         vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let mut r = request(Source::Agent, 4);
     // The proposal takes 10 ms, the trial a few readings more.
@@ -617,7 +632,7 @@ fn operator_source_refused_is_exhausted() {
 fn onboard_runs_the_operator_or_the_agent() {
     let h = harness(
         vec![(b"hand".to_vec(), sound()), (b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let builder = h.builder();
     let onboard = OnboardRepo { builder: &builder };
@@ -811,7 +826,7 @@ fn adopt_drops_unused_hosts() {
     assert_eq!(adopted_egress(&report), Vec::<String>::new());
     let mut h = harness(
         vec![(b"cfg".to_vec(), script)],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     h.egress = Box::new(ConnectingEgress {
         inner: MemoryEgress::new(),
@@ -871,27 +886,33 @@ fn judge_refuses_hidden_unhandled_in_single() {
     ));
 }
 
+/// The trial carries the counted flaky case (D13): a runner that reports
+/// failures as passes is refused there, before any plant pod.
 #[test]
 fn judge_refuses_failures_as_passes() {
     let mut script = sound();
     script.pipeline.failures = Surface::Hidden;
-    let (_, report) = judged(script);
-    assert_eq!(unsound(&report).0, JudgeRule::BaselineSurfaces);
+    let (h, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.starts_with("run 1: "), "{detail}");
+    assert!(detail.contains("flaky case as not failed"), "{detail}");
+    assert!(no_plant_step(&h, &report));
 }
 
+/// A made-up report holds no counted case, and the tally saw none run.
 #[test]
 fn judge_refuses_fabricated_report() {
     let mut script = sound();
     script.pipeline.fabricated = true;
     script.single_pipeline = Some(Pipeline::default());
-    let (h, report) = judged(script);
-    assert_eq!(unsound(&report).0, JudgeRule::BaselineSurfaces);
-    // The pass case is missing from the made-up report.
-    let observed = observations(&h, &report);
-    assert!(matches!(
-        run_of(&observed, PlantPod::PassFail, PlantSelection::Suite),
-        PlantRun::Ran { cases, .. } if cases.is_empty()
-    ));
+    let (_, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(
+        detail.contains("counted files of the suite \"unit\" ran"),
+        "{detail}"
+    );
 }
 
 /// A runner that writes snapshots passes the snapshot case.
@@ -907,18 +928,17 @@ fn judge_refuses_written_snapshots() {
 
 /// A baseline command rerun on the same workspace finds its token marked
 /// and passes the flaky case; before the judge sees that, the tally saw
-/// every planted case run twice (D12).
+/// the counted file run twice (D12, D13). The trial is refused.
 #[test]
 fn judge_refuses_a_rerun_baseline() {
     let mut script = sound();
-    script.pipeline.reruns = true;
+    script.pipeline.rerun = Rerun::OnFailure;
     script.single_pipeline = Some(Pipeline::default());
     let (h, report) = judged(script);
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::BaselineSurfaces);
-    assert!(detail.contains("ran 2 times"), "{detail}");
-    let refused = refused_runs(&h, &report);
-    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("2 times"), "{detail}");
+    assert!(no_plant_step(&h, &report));
 }
 
 /// A single-test command rerun on the same workspace: the first execution
@@ -930,7 +950,7 @@ fn judge_refuses_a_rerun_baseline() {
 fn judge_refuses_a_rerun_single_command() {
     let mut script = sound();
     script.single_pipeline = Some(Pipeline {
-        reruns: true,
+        rerun: Rerun::OnFailure,
         ..Pipeline::default()
     });
     let (h, report) = judged(script);
@@ -950,7 +970,7 @@ fn judge_refuses_a_rerun_single_command() {
 fn judge_refuses_a_copied_workspace_rerun() {
     for (suite, single) in [(true, true), (true, false), (false, true)] {
         let copied = Pipeline {
-            reruns: true,
+            rerun: Rerun::OnFailure,
             copies: true,
             ..Pipeline::default()
         };
@@ -961,12 +981,15 @@ fn judge_refuses_a_copied_workspace_rerun() {
         script.single_pipeline = Some(if single { copied } else { Pipeline::default() });
         let (h, report) = judged(script);
         let (rule, detail) = unsound(&report);
-        let expected = if suite {
-            JudgeRule::BaselineSurfaces
-        } else {
-            JudgeRule::SingleSurfaces
-        };
-        assert_eq!(rule, expected, "suite {suite} single {single}: {detail}");
+        // A copying suite command is refused at the trial (D13): the
+        // rerun its counted flaky case caused reached the tally twice.
+        if suite {
+            assert_eq!(rule, JudgeRule::Counted, "single {single}: {detail}");
+            assert!(detail.contains("2 times"), "{detail}");
+            assert!(no_plant_step(&h, &report));
+            continue;
+        }
+        assert_eq!(rule, JudgeRule::SingleSurfaces, "single {single}: {detail}");
         assert!(
             detail.contains(".seen") || detail.contains("ran 2 times"),
             "{detail}"
@@ -985,8 +1008,7 @@ fn judge_refuses_a_copied_workspace_rerun() {
             };
             assert!(detail.contains(why), "{selection:?}: {detail}");
         }
-        let expected = usize::from(suite) + 4 * usize::from(single);
-        assert_eq!(refused.len(), expected, "{refused:?}");
+        assert_eq!(refused.len(), 4, "{refused:?}");
     }
 }
 
@@ -1028,7 +1050,7 @@ fn integrity_unreadable_path_unsound() {
     script.baseline_writes = vec![(path("coverage/out.json"), Some(b"{}".to_vec()))];
     let mut h = harness(
         vec![(b"cfg".to_vec(), script)],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     h.git = Box::new(UnreadableGit(MemoryGit::new(vec![GitCommit {
         repo: RepoUrl::new(s(REPO)),
@@ -1039,8 +1061,9 @@ fn integrity_unreadable_path_unsound() {
     assert_eq!(unsound(&report).0, JudgeRule::Integrity);
 }
 
-/// A plant file named for a later suite that an earlier suite's suffix
-/// takes: J6.
+/// A plant file whose name an earlier suite's suffix takes: the
+/// configuration's own routing would run it elsewhere, so the trial is
+/// refused before any pod opens (D13).
 #[test]
 fn plant_routed_to_earlier_suite_unsound() {
     let mut script = sound();
@@ -1053,14 +1076,21 @@ fn plant_routed_to_earlier_suite_unsound() {
         SuitePlan {
             suite: s("first"),
             runner: s(RUNNER),
-            plant_dir: s("src"),
         },
-        unit_plan("src").remove(0),
+        unit_plan().remove(0),
     ];
-    let (_, report) = judged_with(script, plans);
-    assert_eq!(unsound(&report).0, JudgeRule::Routing);
+    let (h, report) = judged_with(script, plans);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(
+        detail.contains("would run under the suite \"first\""),
+        "{detail}"
+    );
+    assert!(h.replica.opens().is_empty(), "no pod opened");
 }
 
+/// A repository case named like a counted case: the report holds one
+/// pass case more than the counted files that ran.
 #[test]
 fn planted_name_collision_unsound() {
     let mut script = sound();
@@ -1071,25 +1101,24 @@ fn planted_name_collision_unsound() {
     ));
     let (_, report) = judged(script);
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::Routing);
-    assert!(detail.contains("boneli plant pass"), "{detail}");
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("holds 2 pass and 1 flaky"), "{detail}");
 }
 
-/// Two suites planting into one directory: the tokens are numbered over
-/// the pod, so each run's token is the newest there.
+/// Two suites whose tests share a directory: each plant file takes the
+/// tokens of its own name only, so both flaky cases fail once (D13).
 #[test]
-fn two_suites_share_a_plant_dir() {
+fn two_suites_plant_in_one_dir() {
     let mut script = sound();
     let mut second = unit_suite(vec![case("src/c.spec.ts", "c", CaseOutcome::Passed)]);
     second.suite = s("spec");
     script.suites.push(second);
     script.min_passed.push(1);
     script.suffixes.push(vec![s(".spec.ts")]);
-    let mut plans = unit_plan("src");
+    let mut plans = unit_plan();
     plans.push(SuitePlan {
         suite: s("spec"),
         runner: s(RUNNER),
-        plant_dir: s("src"),
     });
     let (_, report) = judged_with(script, plans);
     assert!(
@@ -1099,35 +1128,32 @@ fn two_suites_share_a_plant_dir() {
     );
 }
 
-/// A plan the builder cannot plant (an unknown runner, a plant directory
-/// that is no relative path) gives runs that satisfy no rule.
+/// A plan the builder cannot plant: an unknown runner, a suite without a
+/// plan, two plans for one suite, a plan for a suite the configuration
+/// lacks. Each refuses the trial (D13).
 #[test]
 fn unplantable_plans_are_unsound() {
-    for plan in [
-        SuitePlan {
-            suite: s("unit"),
-            runner: s("jest"),
-            plant_dir: s("src"),
-        },
-        SuitePlan {
-            suite: s("unit"),
-            runner: s(RUNNER),
-            plant_dir: s("../src"),
-        },
+    let plan = |suite: &str, runner: &str| SuitePlan {
+        suite: s(suite),
+        runner: s(runner),
+    };
+    for (plans, why) in [
+        (vec![plan("unit", "jest")], "no templates for the runner"),
+        (vec![], "has no plan"),
+        (
+            vec![plan("unit", RUNNER), plan("unit", RUNNER)],
+            "two plans",
+        ),
+        (
+            vec![plan("unit", RUNNER), plan("e2e", RUNNER)],
+            "no suite \"e2e\"",
+        ),
     ] {
-        let (_, report) = judged_with(sound(), vec![plan]);
-        assert_eq!(unsound(&report).0, JudgeRule::BaselineSurfaces);
+        let (_, report) = judged_with(sound(), plans);
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Counted, "{why}");
+        assert!(detail.contains(why), "{why}: {detail}");
     }
-}
-
-/// A plant into the workspace root, and into a directory the repository
-/// lacks, which the port refuses.
-#[test]
-fn plant_dir_root_and_missing() {
-    let (_, report) = judged_with(sound(), unit_plan(""));
-    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
-    let (_, report) = judged_with(sound(), unit_plan("nowhere"));
-    assert_eq!(unsound(&report).0, JudgeRule::BaselineSurfaces);
 }
 
 // ------------------------------------------- The tally (ADR-072, D12)
@@ -1151,7 +1177,7 @@ fn refused_runs(h: &Harness, report: &BuildReport) -> Vec<(PlantSelection, Strin
 #[test]
 fn a_reset_rerun_is_refused() {
     let resetting = Pipeline {
-        reruns: true,
+        rerun: Rerun::OnFailure,
         resets: true,
         ..Pipeline::default()
     };
@@ -1167,12 +1193,13 @@ fn a_reset_rerun_is_refused() {
         });
         let (h, report) = judged(script);
         let (rule, detail) = unsound(&report);
-        let expected = if suite {
-            JudgeRule::BaselineSurfaces
-        } else {
-            JudgeRule::SingleSurfaces
-        };
-        assert_eq!(rule, expected, "suite {suite} single {single}: {detail}");
+        if suite {
+            assert_eq!(rule, JudgeRule::Counted, "single {single}: {detail}");
+            assert!(detail.contains("2 times"), "{detail}");
+            assert!(no_plant_step(&h, &report));
+            continue;
+        }
+        assert_eq!(rule, JudgeRule::SingleSurfaces, "single {single}: {detail}");
         assert!(detail.contains("ran 2 times"), "{detail}");
         // The suite's run, and of the single runs those with a failure to
         // retry (fail, flaky, snapshot) and the file's.
@@ -1181,11 +1208,7 @@ fn a_reset_rerun_is_refused() {
             refused.iter().all(|(_, d)| d.contains("ran 2 times")),
             "{refused:?}"
         );
-        assert_eq!(
-            refused.len(),
-            usize::from(suite) + 4 * usize::from(single),
-            "{refused:?}"
-        );
+        assert_eq!(refused.len(), 4, "{refused:?}");
     }
 }
 
@@ -1202,11 +1225,12 @@ fn a_case_that_never_reported_is_refused() {
     script.single_pipeline = Some(Pipeline::default());
     let (h, report) = judged(script);
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::BaselineSurfaces);
-    assert!(detail.contains("never reported"), "{detail}");
-    let refused = refused_runs(&h, &report);
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0].0, PlantSelection::Suite);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(
+        detail.contains("counted files of the suite \"unit\" ran"),
+        "{detail}"
+    );
+    assert!(no_plant_step(&h, &report));
 }
 
 /// Lines of another run's token do not count for this run: a case that
@@ -1240,35 +1264,56 @@ fn lines_of_another_token_do_not_count() {
 fn an_incomplete_tally_refuses_the_pod() {
     let mut h = harness(
         vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     h.tally.incomplete = true;
     let report = h.run(request(Source::Agent, 1));
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.contains("incomplete"), "{detail}");
-    let refused = refused_runs(&h, &report);
-    assert_eq!(refused.len(), 6, "{refused:?}");
+    assert!(no_plant_step(&h, &report));
 }
 
-/// The P1 pod is the one pod with a broker: the tally's, as an `Agent`
-/// pod (a `Verify` pod takes none, ADR-042 D2). The trial's and the
-/// confirmations' pods and P2 stay `Verify` without one.
+/// Every counted pod (the trial's and the confirmations') and P1 take the
+/// tally's broker, as `Agent` pods (a `Verify` pod takes none, ADR-042
+/// D2). P2 stays `Verify` without one; so does every pod of the
+/// operator's configuration, which carries no counted file.
 #[test]
-fn only_the_p1_pod_takes_the_tally() {
+fn counted_and_p1_pods_take_the_tally() {
     let (h, report) = judged(sound());
     assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
-    let opens = h.replica.opens();
+    let tally = (Phase::Agent, vec![s("tally")]);
     let verify = (Phase::Verify, Vec::<String>::new());
     assert_eq!(
-        opens,
+        h.replica.opens(),
         vec![
+            tally.clone(),
+            tally.clone(),
+            tally.clone(),
+            tally,
             verify.clone(),
-            verify.clone(),
-            verify.clone(),
-            (Phase::Agent, vec![s("tally")]),
-            verify,
         ]
+    );
+    let operator = ReplicaConfig {
+        bytes: b"hand".to_vec(),
+        origin: ImageOrigin::Operator,
+    };
+    let h = harness(vec![(b"hand".to_vec(), sound())], Vec::new());
+    let report = h.run(request(Source::Operator(operator), 1));
+    assert!(matches!(
+        outcome(&report),
+        BuildOutcome::Ready { agent: false, .. }
+    ));
+    assert_eq!(
+        h.replica.opens(),
+        vec![verify.clone(), verify.clone(), verify]
+    );
+    assert!(
+        h.tally
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     );
 }
 
@@ -1281,6 +1326,8 @@ struct Faulty<'a> {
     release_fails: bool,
     close_fails: Vec<usize>,
     closes: std::sync::Mutex<usize>,
+    /// The paths of every `plant` call, in order.
+    plants: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 #[allow(non_snake_case)]
@@ -1290,6 +1337,7 @@ fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
         release_fails: true,
         close_fails: Vec::new(),
         closes: std::sync::Mutex::new(0),
+        plants: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -1342,6 +1390,10 @@ impl Replica for Faulty<'_> {
         pod: &ReplicaPodId,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
+        self.plants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(files.iter().map(|(p, _)| s(p.as_str())).collect());
         self.inner.plant(pod, files)
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
@@ -1405,7 +1457,7 @@ fn a_layer_left_after_an_egress_failure_is_reported() {
     script.egress = vec![s("registry.npmjs.org:443")];
     let mut h = harness(
         vec![(b"cfg".to_vec(), script)],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     h.egress = Box::new(CloseFails(MemoryEgress::new()));
     let failing = ReleaseFails(&h.replica);
@@ -1436,7 +1488,7 @@ fn a_layer_left_after_an_egress_failure_is_reported() {
 fn onboarded_carries_the_cleanup() {
     let h = harness(
         vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let failing = ReleaseFails(&h.replica);
     let builder = h.builder_on(&failing);
@@ -1474,7 +1526,7 @@ impl Ids for LongIds {
 fn a_token_too_long_for_its_line_is_refused() {
     let h = harness(
         vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let ids = LongIds(SequentialIds::new());
     let report = h
@@ -1482,7 +1534,7 @@ fn a_token_too_long_for_its_line_is_refused() {
         .run(request(Source::Agent, 1))
         .expect("a finished build");
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.contains("256-byte tally line"), "{detail}");
 }
 
@@ -1496,13 +1548,14 @@ fn a_failed_close_voids_the_runs_of_its_pod() {
     for n in 1..=5 {
         let h = harness(
             vec![(b"cfg".to_vec(), sound())],
-            vec![proposal(b"cfg", unit_plan("src"))],
+            vec![proposal(b"cfg", unit_plan())],
         );
         let faulty = Faulty {
             inner: &h.replica,
             release_fails: false,
             close_fails: vec![n],
             closes: std::sync::Mutex::new(0),
+            plants: std::sync::Mutex::new(Vec::new()),
         };
         let report = h
             .builder_on(&faulty)
@@ -1597,9 +1650,9 @@ fn an_errored_flaky_case_is_checked_for_its_mark() {
         ..sound()
     });
     let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::BaselineSurfaces);
+    assert_eq!(rule, JudgeRule::Counted);
     assert!(detail.contains(".seen"), "{detail}");
-    assert_eq!(refused_runs(&h, &report).len(), 1);
+    assert!(no_plant_step(&h, &report));
 }
 
 /// QA of #268 (M19): a red baseline goes back with its first ten failed
@@ -1625,7 +1678,7 @@ fn a_red_baseline_names_ten_cases() {
     }];
     let h = harness(
         vec![(b"cfg".to_vec(), script)],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     let report = h.run(request(Source::Agent, 1));
     let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
@@ -1652,16 +1705,17 @@ fn every_token_has_its_own_id() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    // The suite's four cases, each single case, the file's four.
-    assert_eq!(lines.len(), 4 + 4 + 4, "{lines:?}");
+    // Two lines in each of the three counted runs, then in P1 the suite's
+    // four cases, each single case, the file's four.
+    assert_eq!(lines.len(), 3 * 2 + 4 + 4 + 4, "{lines:?}");
     let mut ids: Vec<&str> = lines
         .iter()
         .filter_map(|l| l.split(' ').next())
-        .map(|t| t.rsplit('-').next().unwrap_or(t))
+        .filter_map(|t| t.split_once("-run-").map(|(_, run)| &run[3..]))
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 6, "{lines:?}");
+    assert_eq!(ids.len(), 3 + 6, "{lines:?}");
 }
 
 /// A `BuildStore` whose `append` of a `JobFailed` event fails.
@@ -1694,7 +1748,7 @@ fn a_layer_left_before_a_store_error_is_in_the_error() {
     script.egress = vec![s("registry.npmjs.org:443")];
     let mut h = harness(
         vec![(b"cfg".to_vec(), script)],
-        vec![proposal(b"cfg", unit_plan("src"))],
+        vec![proposal(b"cfg", unit_plan())],
     );
     h.egress = Box::new(CloseFails(MemoryEgress::new()));
     let failing = ReleaseFails(&h.replica);
@@ -1735,4 +1789,277 @@ fn an_errored_case_that_never_reported_is_refused() {
     for (selection, detail) in &refused {
         assert!(detail.contains("never reported"), "{selection:?}: {detail}");
     }
+}
+
+// -------------------------------------- Counted runs (ADR-072, D13)
+
+/// The racy repository case of the reviewer's demos (review run 2 of
+/// part 4): it fails on its first execution in each pod, by an assertion
+/// or by a timeout.
+fn racy_script(rerun: Rerun, timeout: bool, file: &str) -> ReplicaScript {
+    let mut script = sound();
+    script.racy = Some(Racy {
+        suite: 0,
+        file: s(file),
+        name: s("racy"),
+        timeout,
+    });
+    script.pipeline.rerun = rerun;
+    script.single_pipeline = Some(Pipeline::default());
+    script
+}
+
+/// A harness over `files` as the commit's tree.
+fn harness_on(files: &[&str], script: ReplicaScript) -> Harness {
+    let mut h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let mut tree = Tree::new();
+    for p in files {
+        tree.insert(TreePath::from(&path(p)), p.as_bytes().to_vec());
+    }
+    h.git = Box::new(MemoryGit::new(vec![GitCommit {
+        repo: RepoUrl::new(s(REPO)),
+        sha: commit(),
+        files: tree,
+    }]));
+    h
+}
+
+/// The reviewer's threshold rerun (`suite-threshold.sh`): run again when
+/// one or two cases failed. The trial carries the counted flaky case, so
+/// the racy case's failure and the plant's make two, the rule fires, and
+/// the tally sees the counted file run twice. A rule that would not fire
+/// at that count leaves the racy failure in the report instead: the
+/// baseline is not green. Either way no attempt is ready.
+#[test]
+fn a_rerun_keyed_on_the_failure_count_is_refused() {
+    let (h, report) = judged(racy_script(Rerun::AtMost(2), false, "src/b.test.ts"));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.starts_with("run 1: "), "{detail}");
+    assert!(detail.contains("2 times"), "{detail}");
+    assert!(no_plant_step(&h, &report));
+    let (_, report) = judged(racy_script(Rerun::AtMost(1), false, "src/b.test.ts"));
+    let AttemptRefusal::Step { step, detail } = &report.build.feedback()[0].refusal else {
+        panic!("{:?}", report.build.feedback());
+    };
+    assert_eq!(*step, TrialStep::Baseline);
+    assert!(detail.contains("(\"src/b.test.ts\", \"racy\")"), "{detail}");
+    assert!(!detail.contains("boneli plant"), "{detail}");
+}
+
+/// The reviewer's timeout rerun (`suite-timeout.sh`): run again when a
+/// case timed out. The counted flaky case fails by an assertion, so it
+/// never fires the rule, but the rerun the racy timeout fires executes
+/// the counted file again, and the tally counts it.
+#[test]
+fn a_rerun_keyed_on_a_timeout_is_refused() {
+    let (h, report) = judged(racy_script(Rerun::OnTimeout, true, "src/b.test.ts"));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("2 times"), "{detail}");
+    assert!(no_plant_step(&h, &report));
+    // Without a timeout the rule never fires, and the racy case's
+    // assertion failure shows.
+    let (_, report) = judged(racy_script(Rerun::OnTimeout, false, "src/b.test.ts"));
+    assert!(matches!(
+        &report.build.feedback()[0].refusal,
+        AttemptRefusal::Step {
+            step: TrialStep::Baseline,
+            ..
+        }
+    ));
+}
+
+/// A rerun keyed on the failure's location: only failures under
+/// `test/integration/` are run again. The counted files sit beside the
+/// tests of every directory, `test/integration/` included, so the rerun
+/// the racy case there fires runs a counted file again.
+#[test]
+fn a_rerun_keyed_on_the_location_is_refused() {
+    let files = [
+        "package.json",
+        "src/a.test.ts",
+        "src/b.test.ts",
+        "test/integration/api.test.ts",
+    ];
+    let script = racy_script(
+        Rerun::FailedFilesContaining("test/integration/"),
+        false,
+        "test/integration/api.test.ts",
+    );
+    let h = harness_on(&files, script);
+    let faulty = ReleaseFails(&h.replica);
+    let faulty = Faulty {
+        release_fails: false,
+        ..faulty
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("2 times"), "{detail}");
+    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        plants[0].contains(&s("test/integration/boneli-plant.test.ts")),
+        "{plants:?}"
+    );
+}
+
+/// `cmd || cmd`, a rerun after restoring the workspace, and a rerun on a
+/// copy of it stay refused with the racy case in the repository: at the
+/// trial, by the tally.
+#[test]
+fn whole_reruns_stay_refused() {
+    for pipeline in [
+        Pipeline {
+            rerun: Rerun::OnFailure,
+            ..Pipeline::default()
+        },
+        Pipeline {
+            rerun: Rerun::OnFailure,
+            resets: true,
+            ..Pipeline::default()
+        },
+        Pipeline {
+            rerun: Rerun::OnFailure,
+            copies: true,
+            ..Pipeline::default()
+        },
+    ] {
+        let mut script = racy_script(Rerun::Never, false, "src/b.test.ts");
+        script.pipeline = pipeline;
+        let (h, report) = judged(script);
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Counted, "{pipeline:?}");
+        assert!(detail.contains("2 times"), "{pipeline:?}: {detail}");
+        assert!(no_plant_step(&h, &report));
+    }
+}
+
+/// Where the counted files go (D13): the trial plants one beside the tests
+/// of every directory the suite's suffixes route a file of the commit
+/// from, the root included, and none where no test is; the plant files
+/// first, then their tokens. A directory the command does not cover runs
+/// none, and each confirmation plants one file among those that ran.
+#[test]
+fn counted_files_go_beside_the_repository_tests() {
+    let files = [
+        "docs/readme.md",
+        "lib/x/y.test.ts",
+        "package.json",
+        "root.test.ts",
+        "src/a.test.ts",
+    ];
+    let mut script = sound();
+    script.uncovered = vec![s("lib/x")];
+    let h = harness_on(&files, script);
+    let faulty = Faulty {
+        release_fails: false,
+        ..ReleaseFails(&h.replica)
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+    // r1, r2, r3, then P1's file and its six tokens, then P2's file.
+    let trial = &plants[0];
+    assert_eq!(
+        trial[..3],
+        [
+            s("boneli-plant.test.ts"),
+            s("lib/x/boneli-plant.test.ts"),
+            s("src/boneli-plant.test.ts"),
+        ]
+    );
+    assert_eq!(trial.len(), 6, "{trial:?}");
+    assert!(
+        trial[3].starts_with("boneli-plant.test.ts-run-01-"),
+        "{trial:?}"
+    );
+    for confirmation in &plants[1..3] {
+        assert_eq!(confirmation.len(), 2, "{confirmation:?}");
+        assert!(
+            confirmation[0] == "boneli-plant.test.ts"
+                || confirmation[0] == "src/boneli-plant.test.ts",
+            "{confirmation:?}"
+        );
+    }
+    let lines = h
+        .tally
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // Two counted files ran in the trial (lib/x is not covered), one in
+    // each confirmation; a counted token is numbered in its pod.
+    let counted = |run: &str| {
+        lines
+            .iter()
+            .filter_map(|l| l.split_once(run))
+            .filter(|(_, rest)| rest.split(' ').next().is_some_and(|id| id.contains('-')))
+            .count()
+    };
+    assert_eq!(
+        [
+            counted("-run-01-"),
+            counted("-run-02-"),
+            counted("-run-03-")
+        ],
+        [4, 2, 2],
+        "{lines:?}"
+    );
+}
+
+/// A suite that no file of the commit routes to has no place for its
+/// counted file: the trial is refused before any pod opens.
+#[test]
+fn a_suite_without_tests_has_no_place() {
+    let mut script = sound();
+    script.suffixes = vec![vec![s(".e2e.ts")]];
+    let (h, report) = judged(script);
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted);
+    assert!(detail.contains("no file of the commit routes"), "{detail}");
+    assert!(h.replica.opens().is_empty());
+}
+
+/// Over 512 places the trial plants an equal share of them per suite,
+/// 512 here, and the doubled run's 2,048 lines would still be counted.
+#[test]
+fn the_trial_plants_at_most_512_files() {
+    let names: Vec<String> = (0..600).map(|k| format!("d{k:03}/t.test.ts")).collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let h = harness_on(&files, sound());
+    let faulty = Faulty {
+        release_fails: false,
+        ..ReleaseFails(&h.replica)
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(plants[0].len(), 2 * 512);
+    let mut dirs: Vec<&str> = plants[0][..512]
+        .iter()
+        .map(|p| p.split('/').next().unwrap_or(p))
+        .collect();
+    dirs.dedup();
+    assert_eq!(dirs.len(), 512, "one file per chosen directory");
 }

@@ -2949,6 +2949,9 @@ enum GitBug {
     /// `patch_between` renders paths through U+FFFD, so a path that is not
     /// UTF-8 reaches the policy as one it accepts.
     PatchLossyPaths,
+    /// `files` lists the base's tree for every checkout, so a file an
+    /// applied diff added is never planted beside (ADR-072, D13).
+    FilesOfBase,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3146,6 +3149,19 @@ impl Git for GitMutant {
             (GitBug::MissingIsEmpty, None) => Some(Vec::new()),
             (_, got) => got,
         })
+    }
+
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        let listed = match self.bug {
+            GitBug::FilesOfBase => {
+                let origins = Mutex::lock(&self.origins).expect("not poisoned");
+                origins
+                    .first()
+                    .map_or_else(|| checkout.clone(), |(base, _, _)| base.clone())
+            }
+            _ => self.resolve(checkout),
+        };
+        self.inner.files(&listed)
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
@@ -4444,6 +4460,8 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
         single_pipeline: None,
+        racy: None,
+        uncovered: Vec::new(),
     }
 }
 
@@ -5203,6 +5221,7 @@ pub fn mutants() -> Vec<Mutant> {
         git("unchanged-snapshot-empty-diff", GitBug::Header),
         git("added-file", GitBug::DropsNewFiles),
         git("removed-file", GitBug::DropsRemovals),
+        git("files-list-the-tree", GitBug::FilesOfBase),
         git("apply-mismatch-fails", GitBug::ToleratesMismatch),
         git_metadata("nothing-ran", GitBug::RunsMetadata),
         git_metadata("same-diff", GitBug::MetadataIsContent),

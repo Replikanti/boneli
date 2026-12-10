@@ -352,6 +352,16 @@ impl Git for MemoryGit {
         Ok(self.tree(checkout)?.get(&TreePath::from(path)).cloned())
     }
 
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        // Every entry of a memory tree is a file; the tree's order is the
+        // paths' byte order.
+        Ok(self
+            .tree(checkout)?
+            .keys()
+            .filter_map(|path| path.citable().ok())
+            .collect())
+    }
+
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         Ok(pack_tree(&self.tree(checkout)?))
     }

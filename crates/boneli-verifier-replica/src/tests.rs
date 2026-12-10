@@ -132,6 +132,11 @@ impl Git for TestGit {
         }
     }
 
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        self.record(String::from("files"));
+        self.inner.files(checkout)
+    }
+
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.record(format!("snapshot {}", checkout.as_str()));
         match &self.faults.snapshot {

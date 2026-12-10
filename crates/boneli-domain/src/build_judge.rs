@@ -5,7 +5,8 @@
 //! that setup and the baselines leave as they were (J2), and planted
 //! known-answer test files that must come out passed, failed and not green
 //! through the configuration's own baseline and single-test commands
-//! (J3 to J6). [`crate::Build`] applies J1 and J2 to the trial and the
+//! (J3 to J6), and counted runs that carry the flaky case (J7).
+//! [`crate::Build`] applies J1, J2 and J7 to the trial and the
 //! confirmations; [`judge`] applies J3 to J6 to the planted runs.
 //!
 //! Two pods are planted, so an unhandled error cannot hide a failure in
@@ -67,6 +68,13 @@ pub enum JudgeRule {
     /// J6: the plant file routes to its own suite, and each planted name
     /// occurs at most once in a report.
     Routing,
+    /// J7: every counted run (the trial and both confirmations) of an
+    /// agent's configuration carries the flaky case beside the
+    /// repository's own tests, and shows each planted file executed
+    /// once: the flaky case failed by its own mark, the pass case passed,
+    /// one tally line per planted case, and every repository case passed
+    /// (ADR-072, D13).
+    Counted,
 }
 
 /// Why a configuration is unsound: the rule, the suite it failed on

@@ -108,6 +108,7 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         BuildCall::TallyOpen,
         BuildCall::TallyClose,
         BuildCall::FetchBase,
+        BuildCall::Files,
         BuildCall::Snapshot,
         BuildCall::Diff,
         BuildCall::Apply,

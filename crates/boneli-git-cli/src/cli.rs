@@ -1000,6 +1000,44 @@ impl Git for GitCli {
         self.blobs(store, &[entry.oid]).map(|mut blobs| blobs.pop())
     }
 
+    fn files(&self, id: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        let c = self.checkout(id)?;
+        let out = self.git(
+            Call::on(&c.store.dir),
+            &[
+                os("ls-tree"),
+                os("-r"),
+                os("-z"),
+                os("--full-tree"),
+                os(&c.tree),
+            ],
+        )?;
+        let mut files: Vec<RelativePath> = Vec::new();
+        for entry in ls_tree(&out)? {
+            // The files `read` gives content for; a symlink or a gitlink is
+            // no test file to plant beside (ADR-072, D13).
+            if entry.mode != "100644" && entry.mode != "100755" {
+                continue;
+            }
+            let Ok(path) = tree_path(&entry.path)?.citable() else {
+                continue;
+            };
+            // `ls-tree -r` lists in the byte order of full paths; a
+            // listing out of order is refused, not sorted.
+            if files
+                .last()
+                .is_some_and(|last| last.as_str().as_bytes() >= path.as_str().as_bytes())
+            {
+                return Err(failed(format!(
+                    "git listed {} out of order",
+                    shown(path.as_str().as_bytes())
+                )));
+            }
+            files.push(path);
+        }
+        Ok(files)
+    }
+
     fn snapshot(&self, id: &CheckoutId) -> Result<Vec<u8>, GitError> {
         let c = self.checkout(id)?;
         let store = &c.store.dir;

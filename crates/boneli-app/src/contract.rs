@@ -3324,6 +3324,7 @@ pub mod git {
         "unchanged-snapshot-empty-diff",
         "added-file",
         "removed-file",
+        "files-list-the-tree",
         "apply-mismatch-fails",
         "workspace-metadata-inert",
         "push-reads-back",
@@ -3455,6 +3456,7 @@ pub mod git {
         unchanged_snapshot_empty_diff(&make())?;
         added_file(&make(), &edit)?;
         removed_file(&make(), &edit)?;
+        files_list_the_tree(&make(), &edit)?;
         apply_mismatch_fails(&make(), &edit)?;
         workspace_metadata_inert(&make(), &edit, &retarget, tripwire)?;
         push_reads_back(&make(), &edit, remote)?;
@@ -3622,6 +3624,52 @@ pub mod git {
         let clause = "removed-file";
         let (_, after) = changed(r, clause, |snapshot| edit(snapshot, &tree(&r.path), None))?;
         expect_read(r, clause, &after, &r.path, None)
+    }
+
+    /// `files` lists a checkout's tree: the fixture's file is in the
+    /// base's list and its missing path is not, a file an applied diff
+    /// adds is in the new checkout's list and nothing else changed, and
+    /// each list is in strictly ascending byte order (ADR-072, D13: the
+    /// builder plants beside the files of this list).
+    fn files_list_the_tree<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
+        let clause = "files-list-the-tree";
+        let (base, after) = changed(r, clause, |snapshot| {
+            edit(snapshot, &tree(&r.missing), Some(&r.edited))
+        })?;
+        let before = call(clause, "files", r.adapter.files(&base))?;
+        let now = call(clause, "files", r.adapter.files(&after))?;
+        for (which, list) in [("the base's", &before), ("the applied checkout's", &now)] {
+            ensure(
+                list.windows(2)
+                    .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes()),
+                PORT,
+                clause,
+                || format!("{which} files are not in strictly ascending order: {list:?}"),
+            )?;
+        }
+        ensure(
+            before.contains(&r.path) && !before.contains(&r.missing),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the base's files {before:?} must hold {:?} and not {:?}",
+                    r.path, r.missing
+                )
+            },
+        )?;
+        let mut want = before.clone();
+        want.push(r.missing.clone());
+        want.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+        ensure(now == want, PORT, clause, || {
+            format!(
+                "after a diff that adds {:?} the files are {now:?}, expected {want:?}",
+                r.missing
+            )
+        })
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken
@@ -7624,7 +7672,6 @@ pub mod build_store {
         let plan = SuitePlan {
             suite: text(0),
             runner: text(1),
-            plant_dir: text(2),
         };
         let exemption = ExemptionRecord {
             container: text(3),

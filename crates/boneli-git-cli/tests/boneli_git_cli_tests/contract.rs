@@ -44,6 +44,9 @@ impl Git for Discovering {
     fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
         self.inner.read(c, p)
     }
+    fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+        self.inner.files(checkout)
+    }
     fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.inner.snapshot(c)
     }
@@ -133,6 +136,9 @@ fn nested_metadata_is_dropped() {
         }
         fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
             self.0.read(c, p)
+        }
+        fn files(&self, checkout: &CheckoutId) -> Result<Vec<RelativePath>, GitError> {
+            self.0.files(checkout)
         }
         fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
             self.0.snapshot(c)
