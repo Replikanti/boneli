@@ -623,7 +623,9 @@ where
     /// kept with it (ADR-072, D1); one reported for an operator's
     /// reference breaks the store's contract (ADR-032 S5) and ends the
     /// pulls, kept all the same so the caller records it. On an error
-    /// `pulls` holds every pull before it.
+    /// `pulls` holds every pull before it. A warm pull of an operator's
+    /// reference, or of an agent's that the store pins as the operator's
+    /// catalogue (ADR-072, D15), makes no registry request.
     fn pull_all(&self, config: &Config, pulls: &mut Pulls) -> Result<(), String> {
         for c in &config.containers {
             let image = ImageRef {
@@ -1727,7 +1729,9 @@ where
         };
         // Nothing kept the images in the store since `prepare`, and the
         // port offers no lease: they are pulled again (warm, no request
-        // for an operator's reference), and the store must give the same
+        // for an operator's reference, nor for an agent's the store pins,
+        // ADR-072 D15; one manifest request for any other agent's,
+        // ADR-032 S6), and the store must give the same
         // root filesystems and, per container, the same exemption, none
         // included (ADR-058, D9; ADR-072, D1): the record `prepare` gave
         // stays the record of every pod.

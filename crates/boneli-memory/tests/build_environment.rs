@@ -28,7 +28,7 @@ use boneli_domain::{
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
     MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScriptedFailure,
-    SequentialIds, SetupCopy, StepClock, Surface, Tree,
+    SequentialIds, SetupCopy, StepClock, Surface, Tree, UnhandledShape,
 };
 use std::sync::Arc;
 
@@ -930,6 +930,63 @@ fn judge_refuses_hidden_unhandled_in_single() {
         run_of(&observed, PlantPod::Unhandled, PlantSelection::Suite),
         PlantRun::NoReport
     ));
+}
+
+/// [`sound`] under Node 22's report of an unhandled error (ADR-072, D15):
+/// the `unhandled` case passes and a failed case named after its file is
+/// added, exit 1, under every selection.
+fn node_test_shape() -> ReplicaScript {
+    let mut script = sound();
+    script.pipeline.unhandled_shape = UnhandledShape::FileCase;
+    script
+}
+
+/// The scripted proposal under Node's shape is `Ready` on attempt 1: the
+/// single command on the unhandled case is a report that is not green, as
+/// are the plant file and the suite, so J4 and J5 hold.
+#[test]
+fn node_test_shape_builds_ready() {
+    let (h, report) = judged(node_test_shape());
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { agent: true, .. }),
+        "{:?}",
+        outcome(&report)
+    );
+    assert_eq!(h.agent.requests().len(), 1, "attempt 1");
+    let observed = observations(&h, &report);
+    for selection in [
+        PlantSelection::Suite,
+        PlantSelection::Single(PlantCase::Unhandled),
+        PlantSelection::File,
+    ] {
+        assert!(
+            matches!(
+                run_of(&observed, PlantPod::Unhandled, selection),
+                PlantRun::Ran { green: false, .. }
+            ),
+            "{selection:?}: {:?}",
+            run_of(&observed, PlantPod::Unhandled, selection)
+        );
+    }
+}
+
+/// Node's shape with the unhandled error hidden: in the single-test
+/// command only it is J5, in the baseline's command J4.
+#[test]
+fn node_test_shape_hidden_unhandled_is_refused() {
+    let mut script = node_test_shape();
+    script.single_pipeline = Some(Pipeline {
+        unhandled: Surface::Hidden,
+        ..script.pipeline
+    });
+    let (_, report) = judged(script);
+    assert_eq!(unsound(&report).0, JudgeRule::SingleSurfaces);
+
+    let mut script = node_test_shape();
+    script.single_pipeline = Some(script.pipeline);
+    script.pipeline.unhandled = Surface::Hidden;
+    let (_, report) = judged(script);
+    assert_eq!(unsound(&report).0, JudgeRule::BaselineSeesUnhandled);
 }
 
 /// The trial carries the counted flaky case (D13): a runner that reports

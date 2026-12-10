@@ -280,11 +280,17 @@ pub fn suite(tests: &Tests, name: &str, output: SuiteOutput) -> Result<TestRepor
 /// vitest's name filter marks the cases it does not select as skipped and
 /// its `junit` reporter still writes them (measured on Cal.diy, part 4 of
 /// #13, ADR-058 D6), and a runner's file filter may match more files than
-/// the one asked for. A case of another file or name that is not skipped
-/// ran, and makes the report `Selection`, never green; so does a report
-/// with no case of the selection. Green only when the suite exited 0 and
-/// every selected case passed: a skipped case is no pass, and a failed
-/// one is never tolerated.
+/// the one asked for. One more case is taken beside the selection
+/// (ADR-072, D15, amending ADR-058 D7): a failed or errored case of the
+/// selected file named after it ([`file_level`]), the runner's own
+/// failure of the file. Node 22 writes one for an unhandled error of the
+/// selected file under its name filter, beside the selected case, passed,
+/// and exits 1. A case of another file or name that is not skipped and is
+/// no such failure ran, and makes the report `Selection`, never green; so
+/// does a report with no case of the selection. Green only when the suite
+/// exited 0, every selected case passed and no case of the report failed
+/// or errored: a skipped case is no pass, and a failed one is never
+/// tolerated, the file's own failure included.
 pub fn single(
     tests: &Tests,
     file: &RelativePath,
@@ -310,9 +316,11 @@ pub fn single(
         )));
     }
     let selected = |c: &TestCase| of_selected_file(c, file) && c.name == name;
+    let file_failure =
+        |c: &TestCase| of_selected_file(c, file) && file_level(c, file) && is_failure(c);
     if let Some(other) = cases
         .iter()
-        .find(|c| !selected(c) && c.outcome != CaseOutcome::Skipped)
+        .find(|c| !selected(c) && c.outcome != CaseOutcome::Skipped && !file_failure(c))
     {
         return Err(selection(format!(
             "the report holds the case {:?} in {:?}, which was not selected and not skipped",
@@ -321,8 +329,13 @@ pub fn single(
         )));
     }
     if !cases.iter().any(selected) {
+        let rest = if cases.iter().any(file_failure) {
+            "only skipped ones and the runner's own failure of the file"
+        } else {
+            "only skipped ones"
+        };
         return Err(selection(format!(
-            "the report of {:?} in {:?} holds no case of it, only skipped ones",
+            "the report of {:?} in {:?} holds no case of it, {rest}",
             escape_for_detail(name),
             file.as_str()
         )));
@@ -332,7 +345,8 @@ pub fn single(
         && cases
             .iter()
             .filter(|c| selected(c))
-            .all(|c| c.outcome == CaseOutcome::Passed);
+            .all(|c| c.outcome == CaseOutcome::Passed)
+        && !cases.iter().any(is_failure);
     Ok(TestReport {
         runs: vec![SuiteRun {
             suite: output.suite,

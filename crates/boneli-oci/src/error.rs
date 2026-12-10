@@ -13,8 +13,9 @@ pub enum Error {
     /// D10).
     InvalidRegistry(String),
     /// A signature policy is unusable: two rules with one scope, a prefix
-    /// that is not repository components ending in `/`, or a rule for a
-    /// registry the store does not pull from (ADR-029).
+    /// that is not repository components ending in `/`, a malformed or
+    /// repeated agent pin (ADR-072, D15), or a rule, exemption or pin for
+    /// a registry the store does not pull from (ADR-029).
     InvalidPolicy(String),
     /// Reading the layer stream failed.
     Read(io::Error),

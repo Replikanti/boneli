@@ -626,9 +626,9 @@ mod network {
     use boneli_http::{IdleCheck, Transport};
     use boneli_https::{ConnectOptions, PublicKey, Roots, TlsConfig};
     use boneli_oci::{
-        AgentExemption, CONNECT_TIMEOUT, Dial, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore,
-        PolicyRule, Registry, RepoScope, Repository, Requirement, SignaturePolicy, StoreConfig,
-        Stream, TlsDial,
+        AgentExemption, AgentPin, CONNECT_TIMEOUT, Dial, HANDSHAKE_TIMEOUT, IO_TIMEOUT,
+        OciImageStore, PolicyRule, Registry, RepoScope, Repository, Requirement, SignaturePolicy,
+        StoreConfig, Stream, TlsDial,
     };
     use boneli_sigstore::{
         COSIGN_SIGN_PREDICATE, CertificateClaims, ClaimMatch, Claims, Identity, Material,
@@ -793,7 +793,10 @@ mod network {
     /// throughput, the longest gap between reads and the layer media types
     /// (ADR-009, D5 and D12). Both references are the agent's, pulled
     /// under the documented first-stack exemption `docker.io` + `library/`
-    /// (ADR-032, S4), and each pull reports it.
+    /// (ADR-032, S4), and each pull reports it. The store pins both pairs
+    /// as the operator's catalogue (ADR-072, D15), so a second pull of
+    /// each, warm, opens no connection and gives the same rootfs and
+    /// exemption.
     #[test]
     #[ignore = "network: pulls node:22 and postgres:17 from Docker Hub; host: user namespaces"]
     fn node_and_postgres_run_in_sandbox() {
@@ -807,6 +810,18 @@ mod network {
         let mut config = StoreConfig::new(Box::new(measured.clone())).expect("config");
         config.signatures = SignaturePolicy::off()
             .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
+            .and_then(|p| {
+                p.with_agent_pins(
+                    [("library/node", NODE), ("library/postgres", POSTGRES)]
+                        .into_iter()
+                        .map(|(repository, digest)| AgentPin {
+                            registry: "docker.io".to_owned(),
+                            repository: repository.to_owned(),
+                            digest: digest.to_owned(),
+                        })
+                        .collect(),
+                )
+            })
             .expect("policy");
         let tmp = TempDir::new("network");
         let store = OciImageStore::open(&tmp.path().join("store"), config).expect("open");
@@ -852,6 +867,23 @@ mod network {
                 "oci-acceptance {name}: chosen by the agent, admitted by {:?}",
                 pulled.exemption
             );
+            // The pinned pair warm (ADR-072, D15): no connection at all.
+            let before = std::mem::take(&mut *measured.stats.lock().expect("stats"));
+            let again = store
+                .pull(&ImageRef {
+                    name: name.to_owned(),
+                    digest: digest.to_owned(),
+                    platform: platform().to_owned(),
+                    origin: ImageOrigin::Agent,
+                })
+                .unwrap_or_else(|e| panic!("warm pull {name}: {e}"));
+            let warm = std::mem::replace(&mut *measured.stats.lock().expect("stats"), before);
+            println!(
+                "oci-acceptance {name}: warm pinned pull over {} connections",
+                warm.connections.len()
+            );
+            assert_eq!(warm.connections.len(), 0, "{name}");
+            assert_eq!(again, pulled, "{name}");
             assert_eq!(
                 pulled.exemption,
                 Some(ImageExemption {

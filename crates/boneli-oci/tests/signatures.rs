@@ -16,8 +16,9 @@ use std::time::Duration;
 use boneli_app::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled};
 use boneli_https::{BasicCredentials, PublicKey, RsaSha256Key};
 use boneli_oci::{
-    AgentExemption, Decision, Error, ExemptScope, MAX_SIGNATURES, OciImageStore, PolicyRule,
-    Registry, RepoScope, Repository, Requirement, SignaturePolicy, StoreConfig, Timeouts,
+    AgentExemption, AgentPin, Decision, Error, ExemptScope, MAX_SIGNATURES, OciImageStore,
+    PolicyRule, Registry, RepoScope, Repository, Requirement, SignaturePolicy, StoreConfig,
+    Timeouts,
 };
 use boneli_sigstore::{
     BUNDLE_V03_MEDIA_TYPE, COSIGN_SIGN_PREDICATE, CertificateClaims, ClaimMatch, Claims,
@@ -3605,6 +3606,362 @@ fn agent_required_rule_most_specific_of_its_registry() {
         exempted_scope(policy.decide("docker.io", &repo(REPO), ImageOrigin::Agent)).as_deref(),
         Some("docker.io library/")
     );
+}
+
+// ---------------------------------------------------------------------
+// Agent pins: the operator's catalogue in the store (ADR-072, D15)
+// ---------------------------------------------------------------------
+
+fn pin(registry: &str, repository: &str, digest: &str) -> AgentPin {
+    AgentPin {
+        registry: registry.to_owned(),
+        repository: repository.to_owned(),
+        digest: digest.to_owned(),
+    }
+}
+
+fn pinning(policy: SignaturePolicy, pins: Vec<AgentPin>) -> SignaturePolicy {
+    policy.with_agent_pins(pins).expect("pins")
+}
+
+/// The preset exemption with `library/app` pinned at `digest`.
+fn official_pinned(digest: &str) -> SignaturePolicy {
+    pinning(official(), vec![pin("docker.io", REPO, digest)])
+}
+
+/// The fake saw no request and no dial since `seen` requests and `dials`
+/// dials.
+fn nothing_new(fake: &Fake, seen: usize, dials: usize, what: &str) {
+    assert_eq!(
+        fake.seen().len(),
+        seen,
+        "{what}: {:?}",
+        targets(&fake.seen()[seen..])
+    );
+    assert_eq!(fake.dials().len(), dials, "{what}: {:?}", fake.dials());
+}
+
+/// A pinned agent reference is served from the kept documents as the
+/// operator's is (ADR-009 D8): after the cold pull, a warm pull, a leased
+/// pull and a pull by a store reopened on the same root (the next build)
+/// make no request and no dial, and give the same rootfs and the same
+/// exemption.
+#[test]
+fn pinned_agent_pull_warm_makes_no_request() {
+    let (hub, pushed) = app_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pinned-warm");
+    let root = tmp.path().join("store");
+    let agent = agent_ref(REPO, &pushed.index);
+    let cold = open_with(&root, &fake, official_pinned(&pushed.index))
+        .pull(&agent)
+        .expect("cold");
+    assert_eq!(cold.rootfs.as_str(), pushed.manifest);
+    assert_eq!(cold.exemption, recorded("docker.io", "library/"));
+    let (seen, dials) = (fake.seen().len(), fake.dials().len());
+    let store = open_with(&root, &fake, official_pinned(&pushed.index));
+    let warm = store.pull(&agent).expect("warm");
+    assert_eq!(warm, cold);
+    nothing_new(&fake, seen, dials, "warm pull");
+    let lease = store.pull_leased(&agent).expect("leased");
+    assert_eq!(lease.rootfs().as_str(), pushed.manifest);
+    assert_eq!(
+        lease.exemption().cloned(),
+        recorded("docker.io", "library/")
+    );
+    drop(lease);
+    nothing_new(&fake, seen, dials, "leased pull");
+    drop(store);
+    let next = open_with(&root, &fake, official_pinned(&pushed.index))
+        .pull(&agent)
+        .expect("the next build");
+    assert_eq!(next, cold);
+    nothing_new(&fake, seen, dials, "the next build");
+}
+
+/// A cold pinned pull sends exactly the requests of a cold agent pull
+/// today, which are the operator's of #7, and the warm one none: the log
+/// is the operator's, byte for byte, by index and by manifest.
+#[test]
+fn pinned_agent_pull_cold_requests_unchanged() {
+    let (_, pushed) = app_hub();
+    let pinned = |fake: &Fake| {
+        config_with(
+            fake,
+            pinning(
+                official(),
+                vec![
+                    pin("docker.io", REPO, &pushed.index),
+                    pin("docker.io", REPO, &pushed.manifest),
+                ],
+            ),
+        )
+    };
+    assert_eq!(
+        logged_pulls_as(ImageOrigin::Agent, pinned),
+        POLICY_OFF_REQUESTS
+    );
+}
+
+/// A pin covers its digest in its repository as written and nothing
+/// else: with `library/app` pinned at the index, the agent's warm pull of
+/// the platform manifest, kept in the store, still fetches it from the
+/// named repository (ADR-032 S6, three requests); a pin of `app` is its
+/// own repository (no normalization, ADR-009 D9) and covers no
+/// `library/app` reference.
+#[test]
+fn pin_covers_only_its_digest() {
+    for pins in [
+        vec![pin("docker.io", REPO, "PLACEHOLDER")],
+        vec![pin("docker.io", "app", "PLACEHOLDER")],
+    ] {
+        let (hub, pushed) = app_hub();
+        let fake = hub_fake(hub);
+        let tmp = TempDir::new("pin-digest");
+        let pins: Vec<AgentPin> = pins
+            .into_iter()
+            .map(|p| AgentPin {
+                digest: pushed.index.clone(),
+                ..p
+            })
+            .collect();
+        let bare = pins[0].repository == "app";
+        let store = open_with(&tmp.path().join("store"), &fake, pinning(official(), pins));
+        store
+            .pull(&image_ref(REPO, &pushed.index))
+            .expect("operator");
+        let digest = if bare {
+            &pushed.index
+        } else {
+            &pushed.manifest
+        };
+        let before = fake.seen().len();
+        let got = store.pull(&agent_ref(REPO, digest)).expect("agent");
+        assert_eq!(got.rootfs.as_str(), pushed.manifest);
+        let new = &fake.seen()[before..];
+        assert_eq!(new.len(), 3, "{:?}", targets(new));
+        assert_eq!(
+            targets(new),
+            [format!("/v2/{REPO}/manifests/{digest}")],
+            "one manifest request for the named document"
+        );
+    }
+}
+
+/// A pin never lets another repository be served its digest: with
+/// `library/node@D` pinned and kept, the agent's `evil/node@D` under an
+/// `evil/` exemption is fetched from `evil/node`, which does not hold it:
+/// `NotFound`, as on a cold store.
+#[test]
+fn pin_never_serves_another_repository() {
+    let mut hub = Hub::default();
+    let node = push(
+        &mut hub,
+        "library/node",
+        &[Layer::file("etc/node", b"node\n")],
+        "",
+    );
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pin-other-repo");
+    let policy = pinning(
+        exempting(
+            SignaturePolicy::off(),
+            vec![
+                AgentExemption::docker_official_images(),
+                exemption("docker.io", "evil/"),
+            ],
+        ),
+        vec![pin("docker.io", "library/node", &node.index)],
+    );
+    let store = open_with(&tmp.path().join("store"), &fake, policy);
+    store
+        .pull(&agent_ref("library/node", &node.index))
+        .expect("pinned");
+    let before = fake.seen().len();
+    let got = store.pull(&agent_ref("evil/node", &node.index));
+    assert_eq!(got, Err(ImageError::NotFound));
+    let new: Vec<String> = fake.seen()[before..]
+        .iter()
+        .map(|s| s.target.clone())
+        .collect();
+    assert!(!new.is_empty(), "the warm agent pull asked nothing");
+    for target in &new {
+        assert!(
+            target.starts_with("/v2/evil/node/manifests/") || target.starts_with("/token?"),
+            "{target}"
+        );
+    }
+}
+
+/// A pin admits nothing: with no exemption and no `Required` rule, the
+/// agent's pinned reference is refused before any request, on a cold
+/// store and after the operator pulled the image.
+#[test]
+fn pin_admits_nothing() {
+    let (hub, pushed) = app_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pin-admits-nothing");
+    let pins = || vec![pin("docker.io", REPO, &pushed.index)];
+    let store = open_with(
+        &tmp.path().join("store"),
+        &fake,
+        pinning(SignaturePolicy::off(), pins()),
+    );
+    let got = store.pull(&agent_ref(REPO, &pushed.index));
+    refused_unseen(&fake, got, &agent_refusal("docker.io", REPO));
+    store_empty(&tmp);
+    store
+        .pull(&image_ref(REPO, &pushed.index))
+        .expect("operator");
+    let (seen, dials) = (fake.seen().len(), fake.dials().len());
+    assert_eq!(
+        store.pull(&agent_ref(REPO, &pushed.index)).map(|_| ()),
+        Err(ImageError::Failed {
+            detail: agent_refusal("docker.io", REPO)
+        })
+    );
+    nothing_new(&fake, seen, dials, "the refused warm pull");
+}
+
+/// A pinned agent reference under a `Required` rule is checked as today:
+/// the cold pull verifies the signature, and the warm one verifies the
+/// kept evidence offline (ADR-029 S6) and makes no request; without the
+/// pin the warm pull still asks for the named document.
+#[test]
+fn pinned_required_agent_pull_warm_makes_no_request() {
+    for pinned in [true, false] {
+        let (mut hub, pushed) = app_hub();
+        sign(&mut hub, "legacy", &signer(), &pushed.index, &pushed.index);
+        let fake = hub_fake(hub);
+        let tmp = TempDir::new("pinned-required");
+        let policy = || {
+            if pinned {
+                pinning(trusted(), vec![pin("docker.io", REPO, &pushed.index)])
+            } else {
+                trusted()
+            }
+        };
+        let root = tmp.path().join("store");
+        let agent = agent_ref(REPO, &pushed.index);
+        let cold = open_with(&root, &fake, policy())
+            .pull(&agent)
+            .expect("cold");
+        assert_eq!(cold.exemption, None);
+        let (seen, dials) = (fake.seen().len(), fake.dials().len());
+        let warm = open_with(&root, &fake, policy())
+            .pull(&agent)
+            .expect("warm");
+        assert_eq!(warm, cold);
+        if pinned {
+            nothing_new(&fake, seen, dials, "the pinned warm pull");
+        } else {
+            assert_eq!(
+                targets(&fake.seen()[seen..]),
+                [format!("/v2/{REPO}/manifests/{}", pushed.index)]
+            );
+        }
+    }
+}
+
+/// Pins are refused (`InvalidPolicy`) when a repository or digest breaks
+/// the grammar of ADR-009 D9 (nothing is normalized), the registry is
+/// blank, or a triple repeats; a bare `node`, the same pair in two
+/// registries and an empty list are fine.
+#[test]
+fn agent_pins_refused_when_malformed_or_repeated() {
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let refused = |pins: Vec<AgentPin>| match SignaturePolicy::off().with_agent_pins(pins.clone()) {
+        Err(Error::InvalidPolicy(_)) => {}
+        other => panic!("{pins:?}: {other:?}"),
+    };
+    for repository in [
+        "library/n\u{43e}de",
+        "library/node ",
+        "Library/node",
+        "",
+        "library//node",
+    ] {
+        refused(vec![pin("docker.io", repository, &digest)]);
+    }
+    for bad in [
+        digest.to_uppercase(),
+        format!("sha256:{}", "AB".repeat(32)),
+        digest[..digest.len() - 1].to_owned(),
+        format!("{digest}0"),
+        format!("sha512:{}", "ab".repeat(32)),
+        format!(" {digest}"),
+    ] {
+        refused(vec![pin("docker.io", "library/node", &bad)]);
+    }
+    for registry in ["", " ", "\t"] {
+        refused(vec![pin(registry, "library/node", &digest)]);
+    }
+    refused(vec![
+        pin("docker.io", "library/node", &digest),
+        pin("docker.io", "library/node", &digest),
+    ]);
+    SignaturePolicy::off()
+        .with_agent_pins(vec![
+            pin("docker.io", "node", &digest),
+            pin("docker.io", "library/node", &digest),
+            pin("ghcr.io", "library/node", &digest),
+        ])
+        .expect("three pins");
+    SignaturePolicy::off()
+        .with_agent_pins(Vec::new())
+        .expect("no pins");
+}
+
+/// A pin of a registry the store does not pull from fails `open` before
+/// the root exists, as an exemption's does.
+#[test]
+fn open_refuses_a_pin_of_an_unconfigured_registry() {
+    let fake = hub_fake(Hub::default());
+    let tmp = TempDir::new("pin-unknown-registry");
+    let root = tmp.path().join("store");
+    let policy = pinning(
+        official(),
+        vec![pin(
+            "ghcr.io",
+            "library/node",
+            &format!("sha256:{}", "ab".repeat(32)),
+        )],
+    );
+    match OciImageStore::open(&root, config_with(&fake, policy)) {
+        Err(Error::InvalidPolicy(detail)) => assert!(detail.contains("ghcr.io"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!root.exists(), "open created the root");
+}
+
+/// A kept document of a pinned pair that no longer hashes to its digest
+/// is removed and fetched again from the named repository; the pull
+/// passes and the kept copy is whole again.
+#[test]
+fn pinned_pull_refetches_a_corrupted_document() {
+    let (hub, pushed) = app_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pinned-corrupt");
+    let root = tmp.path().join("store");
+    let store = open_with(&root, &fake, official_pinned(&pushed.index));
+    let agent = agent_ref(REPO, &pushed.index);
+    store.pull(&agent).expect("cold");
+    let kept = root
+        .join("blobs/sha256")
+        .join(pushed.index.trim_start_matches("sha256:"));
+    let whole = std::fs::read(&kept).expect("kept");
+    let mut corrupt = whole.clone();
+    corrupt[0] ^= 1;
+    std::fs::remove_file(&kept).expect("remove");
+    std::fs::write(&kept, &corrupt).expect("corrupt");
+    let before = fake.seen().len();
+    let got = store.pull(&agent).expect("refetched");
+    assert_eq!(got.rootfs.as_str(), pushed.manifest);
+    assert_eq!(
+        targets(&fake.seen()[before..]),
+        [format!("/v2/{REPO}/manifests/{}", pushed.index)]
+    );
+    assert_eq!(std::fs::read(&kept).expect("kept"), whole);
 }
 
 // ---------------------------------------------------------------------
