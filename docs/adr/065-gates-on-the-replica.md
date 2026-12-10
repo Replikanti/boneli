@@ -987,7 +987,15 @@ reports the first failure.
   one pod share its `/tmp` and its database server, so they need not be
   independent; a dependence that makes a later run in a pod pass more
   often (the first-run-only test of the acceptance) is caught by R and
-  C disagreeing. (5) `previously_green_tests` rests on one run per side:
+  C disagreeing. The bound also assumes runs in different pods are
+  independent. A cause that holds over a whole pod and differs between
+  pods (load on the host while pod T runs, a clock window that ends
+  between pod T and pod F) makes R and C fail together and A and A'
+  pass together; for a fix that changes code but not the bug the rate
+  is then q × (1 − q), at most 1/4 = 25 % at q = 1/2, as with one run
+  on each side (review run 2 of part 3b). Another base run after pod F
+  would catch a cause that ended between T and F, for one more pod open
+  per fix gate; not done here. (5) `previously_green_tests` rests on one run per side:
   a fix that makes a previously green case fail with probability p per
   run passes the check when A's baseline (or the excluded file's run)
   happens to be green, with probability 1 − p for that case. Not
@@ -1204,7 +1212,8 @@ and two baselines is #32's.
   version). Rejected at review run 1 of part 3b: an intermittent test
   passed a fix that held the test alone at q² × (1 − q), up to 14.8 %.
   Two runs and an empty-change rule bring it to 0 for an empty change
-  and at most 6.25 % for a no-op one (known limit 4). A third run would
+  and at most 6.25 % for a no-op one when runs are independent
+  (known limit 4). A third run would
   lower that by another factor of 1 − q (at most 108/3125 ≈ 3.5 %, at
   q = 2/5) for
   one more `File` run, copy and live copy per fix gate; two keep the
