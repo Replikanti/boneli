@@ -1,4 +1,4 @@
-//! The live acceptance of the env builder (ADR-072, part 8): `OnboardRepo`
+//! The live acceptance of the env builder (ADR-072, part 9): `OnboardRepo`
 //! on the real adapters (`support::env_builder`), twice on one `file://`
 //! repository made from `fixtures/replica-node` without its
 //! `replica.toml` and `hidden/`: once with the hand configuration
@@ -427,6 +427,16 @@ fn fixture() {
         agent_check.as_ref(),
         hand_minimums,
     );
+    // Each image was pulled before the agent build (the node image at
+    // setup, postgres by the operator build), and the store pins both
+    // (ADR-072, D15): the agent build makes no registry request.
+    if !agent.registry.is_empty() {
+        failures.push(format!(
+            "agent: {} registry connection(s) on a warm store: {:?}",
+            agent.registry.len(),
+            agent.registry
+        ));
+    }
     if leaked {
         failures.push("a measurement holds the token or a playbook text; not printed".to_owned());
     }
@@ -672,7 +682,7 @@ mod repository {
     use crate::support::env_builder::{fixture_repo, left_out, repository_files};
     use boneli_app::{RelativePath, TreeFiles, TreePath};
 
-    /// The plan's edge case of part 8: the agent cannot copy the answer,
+    /// The plan's edge case of part 9: the agent cannot copy the answer,
     /// because the repository it reads holds neither the hand
     /// configuration nor the hidden failure shapes, and the run asserts it
     /// on the tree before anything runs.

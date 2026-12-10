@@ -36,7 +36,7 @@
 //! temporary files with no network.
 //!
 //! The target also holds the env builder's live acceptance,
-//! `env_builder::fixture` (ADR-072, part 8; `docs/env-builder.md`), which
+//! `env_builder::fixture` (ADR-072, part 9; `docs/env-builder.md`), which
 //! costs up to 32 USD: the command above names this test exactly.
 
 mod env_builder;

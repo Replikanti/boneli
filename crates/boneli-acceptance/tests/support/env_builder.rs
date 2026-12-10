@@ -1,4 +1,4 @@
-//! The env builder on real adapters (ADR-072, part 8): `OnboardRepo` over
+//! The env builder on real adapters (ADR-072, part 9): `OnboardRepo` over
 //! `ReplicaPods` (`boneli-oci`, `boneli-sandbox-linux`,
 //! `boneli-data-postgres`), `GitCli` on a `file://` repository made from
 //! `fixtures/replica-node` without its `replica.toml` and `hidden/`, the
@@ -49,12 +49,9 @@ use boneli_workspace::DEFAULT_MAX_NODES;
 use super::egress::EgressProcess;
 use super::tally::SocketTally;
 use super::{
-    MapEvidence, NODE, NodeImage, Scratch, environment, fixture_git, hex, host_git, platform,
+    AGENT_CATALOGUE, MapEvidence, NodeImage, POSTGRES, Scratch, environment, fixture_git, hex,
+    host_git, platform,
 };
-
-/// `library/postgres:17`, the index the fixture and the pod tests pin.
-pub const POSTGRES: &str =
-    "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac";
 
 /// The user of every replica pod: `postgres:17`'s `postgres`, since
 /// `initdb` refuses 0 and a pod has one user (ADR-058, D9).
@@ -176,7 +173,8 @@ pub fn fixture_repo(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
 }
 
 /// The acceptance policy (the plan's "Numbers"): the two images the
-/// fixture and Cal.diy pin, the union of the hand configurations' egress,
+/// fixture and Cal.diy pin, from `AGENT_CATALOGUE`, the list the store
+/// pins too (ADR-072, D15), so the two cannot drift apart; the union of the hand configurations' egress,
 /// and Cal.diy's largest limits and bounds, so both hand configurations
 /// pass the agent rules (`boneli-replica-toml`'s
 /// `cal_diy_and_fixture_pass_agent_rules_as_agent`).
@@ -187,16 +185,13 @@ pub fn acceptance_policy() -> LoadPolicy {
             "binaries.prisma.sh:443",
             "registry.npmjs.org:443",
         ],
-        &[
-            CatalogueImage {
-                image: "library/node".to_owned(),
-                digest: NODE.to_owned(),
-            },
-            CatalogueImage {
-                image: "library/postgres".to_owned(),
-                digest: POSTGRES.to_owned(),
-            },
-        ],
+        &AGENT_CATALOGUE
+            .iter()
+            .map(|(image, digest)| CatalogueImage {
+                image: (*image).to_owned(),
+                digest: (*digest).to_owned(),
+            })
+            .collect::<Vec<_>>(),
         PodLimits {
             memory_bytes: 12_884_901_888,
             processes: 1024,
@@ -505,6 +500,10 @@ pub struct BuildRun {
     pub egress: Vec<EgressRecord>,
     /// The tally sessions' records.
     pub tally: Vec<TallyRecord>,
+    /// The host of each registry connection the image store made during
+    /// the build (ADR-072, D15: none for a pinned image after its first
+    /// pull).
+    pub registry: Vec<String>,
 }
 
 /// One baseline of a configuration outside any build, in a `Verify` pod:
@@ -600,6 +599,7 @@ impl Rig {
     ) -> BuildRun {
         let metered = Metered::new(&self.pods);
         let egress_before = self.egress.closed().len();
+        let registry_before = self.registry_connections().len();
         let tally_before = self.tally.closed().len();
         let builder = BuildEnvironment {
             agent,
@@ -633,7 +633,17 @@ impl Rig {
             meter: metered.meter(),
             egress: self.egress.closed().split_off(egress_before),
             tally: self.tally.closed().split_off(tally_before),
+            registry: self.registry_connections().split_off(registry_before),
         }
+    }
+
+    /// Every registry connection of the rig's image store so far.
+    pub fn registry_connections(&self) -> Vec<String> {
+        self.image
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// One baseline of `config` in a fresh `Verify` pod on the commit, with
@@ -968,6 +978,14 @@ pub fn build_lines(run: &BuildRun) -> Vec<(String, String)> {
             ),
         );
     }
+    let mut by_host: BTreeMap<&str, u64> = BTreeMap::new();
+    for host in &run.registry {
+        *by_host.entry(host.as_str()).or_default() += 1;
+    }
+    put(
+        "registry",
+        format!("{} connection(s) {by_host:?}", run.registry.len()),
+    );
     let lines_kept: usize = run.tally.iter().map(|r| r.lines.len()).sum();
     let incomplete = run.tally.iter().filter(|r| !r.complete).count();
     put(
@@ -1017,7 +1035,7 @@ pub fn tree_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// The assertions of part 8's "Accept when" (ADR-072): the operator's
+/// The assertions of part 9's "Accept when" (ADR-072): the operator's
 /// build is `Ready`; the agent's is `Ready` within [`ATTEMPTS`] with an
 /// `Agent`-origin configuration; every test file with a passed case under
 /// the hand configuration has one under the agent's adopted

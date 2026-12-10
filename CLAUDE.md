@@ -682,7 +682,7 @@ systemd-run --user --scope -q -p Delegate=yes \
 
 `boneli-acceptance`'s `env_builder::fixture` (target
 `boneli_acceptance_claude_code`, `tests/env_builder/`) runs `OnboardRepo`
-on the real adapters (ADR-072, part 8) on a `file://` repository made
+on the real adapters (ADR-072, part 9) on a `file://` repository made
 from `fixtures/replica-node` without its `replica.toml` and `hidden/`,
 asserted on the tree before anything runs: once with the hand
 configuration (`Operator`), once without it, where `ClaudeCodeBuilder`

@@ -2301,7 +2301,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The sandbox target's `agent::env_builder::scripted_fixture` runs the
   same rig with a scripted agent in `oci-acceptance`. Operator guide
   `docs/env-builder.md`; the Claude Code live command now names its test
-  exactly, since the target holds the costlier env builder run too.
+  exactly, since the target holds the costlier env builder run too. The
+  rig's acceptance policy builds its catalogue from
+  `support::AGENT_CATALOGUE`, the list the store pins (D15), and the
+  shared agent store's dial records every registry connection, so the
+  block prints each build's (`<build>.registry`).
 
 ### Changed
 

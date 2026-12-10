@@ -15,7 +15,7 @@
 //!   D12);
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by
 //!   the live test with the real agent and by the sandbox target with a
-//!   scripted one (ADR-072, part 8);
+//!   scripted one (ADR-072, part 9);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -29,6 +29,7 @@ pub mod plants;
 pub mod tally;
 
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use boneli_app::{
 };
 use boneli_domain::{CommitSha, EvidenceRef, Patch, UnreadablePath};
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
-use boneli_https::{ConnectOptions, Roots, Sha256, TlsConfig};
+use boneli_https::{ConnectOptions, Dial, Roots, Sha256, Stream, TlsConfig};
 use boneli_oci::{
     AgentExemption, AgentPin, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore,
     SignaturePolicy, StoreConfig, TlsDial,
@@ -330,6 +331,10 @@ pub struct NodeImage {
     pub rootfs: RootfsRef,
     pub env: Vec<(String, String)>,
     pub store: Arc<OciImageStore>,
+    /// The host of every connection the store's dial made, in order,
+    /// the first pull of `node:22` included: the env builder's rig reports
+    /// a build's share (ADR-072, D14 and D15).
+    pub connections: Arc<Mutex<Vec<String>>>,
     _scratch: Scratch,
 }
 
@@ -339,8 +344,38 @@ pub fn node_image() -> Arc<NodeImage> {
     if let Some(image) = shared.upgrade() {
         return image;
     }
+    let image = Arc::new(pull_node_image());
+    *shared = Arc::downgrade(&image);
+    image
+}
+
+/// A dial that records the host of every connection it makes.
+struct CountedDial {
+    inner: Box<TlsDial>,
+    hosts: Arc<Mutex<Vec<String>>>,
+}
+
+impl Dial for CountedDial {
+    fn dial(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{host}:{port}"));
+        self.inner.dial(host, port, deadline)
+    }
+}
+
+/// A store with the acceptance's signature policy, the agent exemption
+/// and the catalogue's pins (ADR-072, D15), every registry connection
+/// recorded, and `node:22` pulled into it as an agent's reference.
+fn pull_node_image() -> NodeImage {
     let scratch = Scratch::new("agent-image");
-    let mut config = StoreConfig::new(dial()).expect("config");
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let dial = CountedDial {
+        inner: dial(),
+        hosts: Arc::clone(&connections),
+    };
+    let mut config = StoreConfig::new(Box::new(dial)).expect("config");
     config.signatures = SignaturePolicy::off()
         .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
         .and_then(|p| p.with_agent_pins(agent_pins()))
@@ -361,14 +396,13 @@ pub fn node_image() -> Arc<NodeImage> {
         started.elapsed().as_secs_f64()
     );
     let env = environment(&store, &pulled.rootfs);
-    let image = Arc::new(NodeImage {
+    NodeImage {
         rootfs: pulled.rootfs,
         env,
         store,
+        connections,
         _scratch: scratch,
-    });
-    *shared = Arc::downgrade(&image);
-    image
+    }
 }
 
 /// The sandbox of the agent pods: the image store's leases as root

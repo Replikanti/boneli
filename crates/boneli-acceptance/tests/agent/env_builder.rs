@@ -1,4 +1,4 @@
-//! The env builder's rig without the model (ADR-072, part 8): what the
+//! The env builder's rig without the model (ADR-072, part 9): what the
 //! live acceptance `env_builder::fixture` of the Claude Code target runs,
 //! with a scripted agent in place of `ClaudeCodeBuilder`, so the pods,
 //! the tally sockets inside them, the plant templates, the judge and the
@@ -163,6 +163,16 @@ fn scripted_fixture() {
         agent_check.as_ref(),
         hand_minimums,
     );
+    // Each image was pulled before the agent build (the node image at
+    // setup, postgres by the operator build), and the store pins both
+    // (ADR-072, D15): the agent build makes no registry request.
+    if !built.registry.is_empty() {
+        failures.push(format!(
+            "agent: {} registry connection(s) on a warm store: {:?}",
+            built.registry.len(),
+            built.registry
+        ));
+    }
     if agent.calls() != 1 {
         failures.push(format!(
             "the scripted agent proposed {} times, the sound configuration needs one",

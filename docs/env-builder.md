@@ -57,6 +57,21 @@ agent configuration.
   largest `wall_ms`, `health_ms`, `output_bytes` and `report_bytes` a
   configuration may ask for; the maxima are inclusive.
 
+**Pin the catalogue in the image store.** Give `boneli-oci` the same
+pairs as agent pins (`SignaturePolicy::with_agent_pins`, ADR-072 D15 b),
+built from the same list as `images`. An agent's reference to exactly a
+pinned registry, repository and digest is then served from the store's
+kept documents as the operator's own reference is: after each image's
+first pull a build makes no registry request, however many attempts and
+pods it takes. Without the pins every agent pull asks the registry
+(ADR-032 S6), about 12 manifest requests per judged attempt, which
+crosses Docker Hub's anonymous limit within one build. A pin admits
+nothing: the image still needs a `Required` rule or an exemption. It
+does trust the pair as the operator's own reference is trusted, so a
+wrong digest in the catalogue or a takedown goes unnoticed while the
+image is in the store. A catalogue pair without a pin only costs
+requests, and a pin without a catalogue pair is refused by the loader.
+
 An agent's configuration declares no exclusion (`exclude_amd64`,
 `exclude_arm64`) and no artifact (ADR-070, D2); a repository that needs
 one ends as a question that names it.
@@ -112,6 +127,12 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   pod P2 the unhandled case keeps the baseline from being green; the
   single-test command and the file selection surface the same cases; and
   every plant run ran its own suite alone.
+  Under `node:test` an unhandled error of the selected file makes Node's
+  junit reporter add a failed case named after the file beside the
+  selected one. A single-test report takes that case as the file's own
+  failure and is not green (ADR-072 D15 a), so J5 reads the P2 case as
+  surfaced; any other case beside the selection that is not skipped
+  still means the command ignored its selection, and J5 refuses it.
 - **J7 Counted**: in every counted run each repository test file's block
   ran, every case of it as often as the tally says, with the run's
   tokens; a rerun or a retry shows as a second execution.
@@ -223,7 +244,9 @@ the SHA-256 of its two texts (`playbook.version`). The lines:
   opened by phase), each `Replica` call's count and wall time, the export
   sizes, the judge's last attempt (`judge.last_attempt`: the two
   confirmations and the plant pods), each prepare's egress record and
-  the tally sessions.
+  the tally sessions, and `registry`, the image store's registry
+  connections during the build by host (0 for a pinned image after its
+  first pull).
 - `operator.check*` and `agent.check*`: the extra baseline of each
   `Ready` configuration, by suite and by file.
 - `agent.job.<n>`: each environment job's status, turns, charge,

@@ -1911,7 +1911,11 @@ the subscription token from a file under #12's rules.
   API), on the real `Replica` (the pod adapter with the acceptance
   policy), `Git`, `BuildStore` (`FsStore`), and the two test adapters
   below; each `Replica` call is timed through a wrapper, so the block
-  shows the pods per phase and the judge's share.
+  shows the pods per phase and the judge's share. The image store pins
+  `support::AGENT_CATALOGUE`, the list the acceptance policy's catalogue
+  is built from too (D15 b), and its dial records every registry
+  connection, so the block prints each build's: none once each image
+  was pulled (D15).
 - **The per-file criterion by a check run.** A counted run's reports hold
   the planted blocks' cases in every repository test file, so its
   per-file counts say nothing about the repository's own tests, and
@@ -1949,7 +1953,18 @@ the subscription token from a file under #12's rules.
   configuration as its own under `node:test`, in `oci-acceptance` on
   both architectures, so the pods, the tally inside them, the templates,
   the judge and the adoption are checked before a paid run; it must end
-  `Ready` on the first attempt.
+  `Ready` on the first attempt, with no registry connection in the
+  agent build. Measured on the dev host (x86_64, one run, after part 8):
+  the operator build `Ready` in 36.2 s (prepare 30.1 s with `npm ci`),
+  the agent build `Ready` on attempt 1 in 15.5 s, J1 to J7 holding, of
+  which the two confirmations took 6.0 s and the plant pods 5.3 s (9
+  observations); 6 pods (1 prepare, 4 `Agent`, 1 `Verify`), passed 5 to
+  6 per run, adopted configuration 2,848 bytes. Registry connections:
+  34 in the operator build, `postgres:17`'s first pull on a cold store
+  (18 to `registry-1.docker.io`, 15 to its CDN, 1 to `auth.docker.io`),
+  and 0 in the agent build (D15). Both check runs green with
+  `test/db.test.js` 2 and `test/unit.test.js` 3 passed. Build logs 4,519
+  bytes.
 - **The playbook** comes from `BONELI_LIVE_ENV_PLAYBOOK_DIR`, `system.md`
   and `task.md`, each under the token file's rules (absolute, a regular
   file owned by the test's uid, mode 0600 or 0400), at most
@@ -1999,6 +2014,7 @@ they misreport.
 | Counted cases' cost per test file (D13's 0.9 s estimate) | TBD-live |
 | Per-suite pass counts, adopted minimums vs the hand minimums (5) | TBD-live |
 | Files with a passed case, hand vs agent check run | TBD-live |
+| Registry connections per build (D15: 0 after each image's first pull) | TBD-live |
 | API connections, refused hosts | TBD-live |
 | Build logs' size | TBD-live |
 

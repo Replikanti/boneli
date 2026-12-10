@@ -50,7 +50,7 @@ boneli-agent-claude-code.workspace = true
 # An adapter, no new external edge.
 boneli-replica-toml.workspace = true
 # The env builder's build logs on disk (ADR-072, D10), which the live
-# acceptance of part 8 reads back for its measurements. An adapter, no new
+# acceptance of part 9 reads back for its measurements. An adapter, no new
 # external edge.
 boneli-store-fs.workspace = true
 # The delegated cgroup parent of the pod (ADR-007, D8) and the empty
