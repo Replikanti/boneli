@@ -2903,25 +2903,33 @@
     "ci"
    ],
    "manual": false
+  },
+  {
+   "issue": 279,
+   "title": "Fix gate: repeated runs against causes shared by a pod and intermittent regressions",
+   "epic": null,
+   "order": 114,
+   "state": "claimed",
+   "owner": "caacaf2e",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-10T22:19:54+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T09:48:39+00:00",
-   "issue": 232,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "01df9cee",
-   "note": null
-  },
-  {
-   "at": "2026-12-09T10:01:03+00:00",
-   "issue": 14,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "dcfe580b",
-   "note": null
-  },
   {
    "at": "2026-12-09T11:04:11+00:00",
    "issue": 14,
@@ -3305,6 +3313,22 @@
    "to": "pr-review",
    "by": "dcfe580b",
    "note": "PRs 1-8/9 merged; part 9 #276 (closes #14) in review; live run Ready"
+  },
+  {
+   "at": "2026-12-10T22:19:54+00:00",
+   "issue": 279,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-10T22:19:54+00:00",
+   "issue": 279,
+   "from": "ready",
+   "to": "claimed",
+   "by": "caacaf2e",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3326,10 +3350,11 @@
   233,
   248,
   251,
-  266
+  266,
+  279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T21:26:30+00:00",
+ "updated_at": "2026-12-10T22:19:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
