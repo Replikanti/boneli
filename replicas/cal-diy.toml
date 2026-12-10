@@ -162,12 +162,12 @@ environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "cal_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-# The fix gate's last pod holds 2 copies plus one per excluded file, and
-# the unit suite excludes 1 file on each leg (ADR-065 D8). Sized by
-# ADR-048 at 3: 3 x 17,973,775 B + 134,217,728 B = 188,139,053 B, against
-# 998,498,304 B free in /tmp/pgdata on both legs (replica-acceptance run
-# 48331731025).
-max_live_copies = 3
+# The fix gate's last pod holds 3 copies (the test file twice and the
+# baseline) plus one per excluded file, and the unit suite excludes 1 file
+# on each leg (ADR-065 D8). Sized by ADR-048 at 4: 4 x 17,973,775 B +
+# 134,217,728 B = 206,112,828 B, against 998,498,304 B free in
+# /tmp/pgdata on both legs (replica-acceptance run 48331731025).
+max_live_copies = 4
 
 [[data.step]]
 container = "app"

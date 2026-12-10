@@ -756,8 +756,15 @@ fn node_fixture_end_to_end() {
             .as_deref(),
         Some(u1.as_str())
     );
-    let third = pods.run_data(&pod, &run("r3"));
-    assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
+    // The fixture's bound is 3 (ADR-065, D8): a third run gets its copy,
+    // a fourth none.
+    pods.run_data(&pod, &run("r3"))
+        .unwrap_or_else(|e| panic!("r3's data: {e}"));
+    let fourth = pods.run_data(&pod, &run("r4"));
+    assert!(
+        matches!(fourth, Err(ReplicaError::Data { .. })),
+        "{fourth:?}"
+    );
 
     // The baseline: green, every case of both files, the skipped one too.
     let report = timed("baseline", || {

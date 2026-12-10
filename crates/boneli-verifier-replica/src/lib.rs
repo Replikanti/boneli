@@ -20,10 +20,11 @@
 //!   then three `Verify` pods with no broker, one after another, opened
 //!   from the base (the baseline and each excluded file alone), from the
 //!   base with the test (the test file twice, R and C) and from the base
-//!   with the fix (the test file, the baseline and each excluded file the
-//!   fix keeps). The reproduction test passes only when R and C both fail
-//!   on an assertion, agree case by case, and the run on the fix passes
-//!   every case of C ([`outcome::fix_status`]); previously green tests
+//!   with the fix (the test file twice, A and A', the baseline and each
+//!   excluded file the fix keeps). The reproduction test passes only when
+//!   R and C both fail on an assertion, agree case by case, the fix
+//!   changes something outside the test's path, and A and A' both pass
+//!   every case of C and agree ([`outcome::fix_status`]); previously green tests
 //!   stay green when every case B passed is passed as often with the fix,
 //!   over the baseline and the excluded files alike
 //!   ([`previously_green`]). Lint and typecheck are `NotConfigured`.

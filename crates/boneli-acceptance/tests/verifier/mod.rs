@@ -10,7 +10,7 @@
 //! a `/bin/sh -c` form that leaves out the files it gets as arguments
 //! (Node 22 ignores `--test-skip-pattern` after a test file, ADR-058 D5),
 //! `exclude_*` and `excluded_files_*` name the excluded file, and
-//! `max_live_copies` is 3 (ADR-065, D8).
+//! `max_live_copies` is 4 (ADR-065, D8).
 //!
 //! `gates_end_to_end`, in order:
 //!
@@ -186,12 +186,12 @@ fn gate_config() -> String {
          excluded_files_arm64 = [\"{EXCLUDED}\"]"
     );
     assert!(
-        text.contains("max_live_copies = 2\n"),
+        text.contains("max_live_copies = 3\n"),
         "the fixture's bound moved"
     );
     text.replacen(&baseline, &replaced, 1).replacen(
-        "max_live_copies = 2\n",
         "max_live_copies = 3\n",
+        "max_live_copies = 4\n",
         1,
     )
 }

@@ -23,7 +23,7 @@ use boneli_domain::{
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
 
-use crate::outcome::{agree, file_status, file_status_against, fix_status};
+use crate::outcome::{FixRuns, agree, file_status, file_status_against, fix_status};
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
 
@@ -2995,9 +2995,38 @@ fn fix_status_table() {
     use TestStatus::{FailedOnAssertion, Unknown};
     let p = rel(REPRO);
     let r = reproduced();
-    let at = |a: Option<&TestReport>| fix_status(&r, &r, a, &p);
-    // A passes every case of C.
+    let twice = |a: &TestReport| fix_status(&r, &r, FixRuns::Ran(a, a), &p);
+    let at = |a: Option<&TestReport>| match a {
+        Some(a) => twice(a),
+        None => fix_status(&r, &r, FixRuns::NotHeld, &p),
+    };
+    // A and A' pass every case of C.
     assert_eq!(at(Some(&fixed())), TestStatus::Passed);
+    // One of A and A' passes, the other does not: either order.
+    let mixed = |a: &TestReport, again: &TestReport| {
+        (
+            fix_status(&r, &r, FixRuns::Ran(a, again), &p),
+            fix_status(&r, &r, FixRuns::Ran(again, a), &p),
+        )
+    };
+    assert_eq!(mixed(&fixed(), &reproduced()), (Unknown, Unknown));
+    // Both pass against C but do not agree.
+    let mut extra = fixed();
+    extra.runs[0].cases.push(case(REPRO, "new", Passed));
+    assert_eq!(mixed(&fixed(), &extra), (Unknown, Unknown));
+    // Both fail alike, and the same status without agreeing.
+    let swapped_a = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Failed),
+            case(REPRO, "fails on the bug", Passed),
+        ],
+    );
+    assert_eq!(mixed(&reproduced(), &swapped_a), (Unknown, Unknown));
+    // The fix changes nothing but the test: it fixed nothing, whatever
+    // its runs; inconclusive when R and C do not reproduce alike.
+    assert_eq!(fix_status(&r, &r, FixRuns::TestOnly, &p), FailedOnAssertion);
+    assert_eq!(fix_status(&r, &fixed(), FixRuns::TestOnly, &p), Unknown);
     // A case only in A is ignored.
     let mut more = fixed();
     more.runs[0].cases.push(case(REPRO, "new", Passed));
@@ -3031,7 +3060,7 @@ fn fix_status_table() {
         ("both failed to build", &unbuilt),
     ] {
         assert_eq!(
-            fix_status(base, base, Some(&fixed()), &p),
+            fix_status(base, base, FixRuns::Ran(&fixed(), &fixed()), &p),
             Unknown,
             "{what}"
         );
@@ -3043,7 +3072,10 @@ fn fix_status_table() {
             case(REPRO, "fails on the bug", Passed),
         ],
     );
-    assert_eq!(fix_status(&r, &swapped, Some(&fixed()), &p), Unknown);
+    assert_eq!(
+        fix_status(&r, &swapped, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
     let twice = report(
         ExitStatus::Code(1),
         vec![
@@ -3052,8 +3084,14 @@ fn fix_status_table() {
             case(REPRO, "fails on the bug", Failed),
         ],
     );
-    assert_eq!(fix_status(&r, &twice, Some(&fixed()), &p), Unknown);
-    assert_eq!(fix_status(&twice, &r, Some(&fixed()), &p), Unknown);
+    assert_eq!(
+        fix_status(&r, &twice, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
+    assert_eq!(
+        fix_status(&twice, &r, FixRuns::Ran(&fixed(), &fixed()), &p),
+        Unknown
+    );
     // Same cases, but a run whose exit contradicts its report (row 7) or
     // ran out of time is no reproduction, on either side.
     let mut contradicted = reproduced();
@@ -3062,8 +3100,14 @@ fn fix_status_table() {
     timed_out.runs[0].status = ExitStatus::TimedOut;
     for odd in [&contradicted, &timed_out] {
         assert!(agree(odd, &r));
-        assert_eq!(fix_status(odd, &r, Some(&fixed()), &p), Unknown);
-        assert_eq!(fix_status(&r, odd, Some(&fixed()), &p), Unknown);
+        assert_eq!(
+            fix_status(odd, &r, FixRuns::Ran(&fixed(), &fixed()), &p),
+            Unknown
+        );
+        assert_eq!(
+            fix_status(&r, odd, FixRuns::Ran(&fixed(), &fixed()), &p),
+            Unknown
+        );
     }
 }
 
@@ -3173,7 +3217,7 @@ fn node_hook_failure_is_no_reproduction() {
     );
 }
 
-/// F holds no regular file at the test's path: A does not run, the test is
+/// F holds no regular file at the test's path: A and A' do not run, the test is
 /// `Unknown` and changed, and the other fields are still measured.
 #[test]
 fn fix_without_the_test_file() {
@@ -3226,6 +3270,230 @@ fn fix_without_the_test_file() {
             "{what}: A is not run"
         );
     }
+}
+
+// ------------------------------------- An intermittent reproduction ---
+
+/// The reproduction gate's case of review run 1 of part 3b: the test
+/// fails on two runs of T and passes on the third by chance, and the fix
+/// diff holds the test alone, so F is T. Fixed nothing, it must not pass
+/// (ADR-065, D7).
+#[test]
+fn test_alone_with_a_lucky_run_does_not_pass() {
+    let gate = Gate::new().without_change_at("lib/sum.js");
+    assert_eq!(gate.f(), gate.t(), "F is T");
+    policy_passes(&gate);
+    let replica = TreeReplica::new(&["setup/vitest.ts"])
+        .on(&gate.b(), Selection::Baseline, vec![Ok(base_baseline())])
+        .on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+        )
+        .on(&gate.t(), Selection::Baseline, vec![Ok(fix_baseline())]);
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_ne!(fix_gate(&checks), GateOutcome::Pass);
+    assert_eq!(checks.reproduction_test, TestStatus::FailedOnAssertion);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest))
+    );
+    // The test file does not run in pod F at all.
+    assert_eq!(
+        runs_by_pod(&v.replica.calls())[2],
+        vec![(String::from("verify-baseline"), Selection::Baseline)]
+    );
+}
+
+/// A fix with no change outside the test's path never passes, however its
+/// runs would go: no run of the file on F, `FailedOnAssertion` when R and
+/// C reproduce alike, `Unknown` when they do not (ADR-065, D7).
+#[test]
+fn fix_with_no_change_but_the_test() {
+    let edited = || {
+        Gate::new()
+            .without_change_at("lib/sum.js")
+            .fixing(REPRO, Some(b"test('x', () => {});\n"))
+    };
+    let removed = || {
+        Gate::new()
+            .without_change_at("lib/sum.js")
+            .without_change_at(REPRO)
+    };
+    for (what, gate, unchanged) in [
+        (
+            "the test alone",
+            Gate::new().without_change_at("lib/sum.js"),
+            CheckStatus::Passed,
+        ),
+        ("the test edited", edited(), CheckStatus::Failed),
+        ("no change at all", removed(), CheckStatus::Failed),
+    ] {
+        // Every run of the file anywhere but T would pass.
+        let replica = gate
+            .replica()
+            .on(&gate.f(), file_of(REPRO), vec![Ok(fixed())])
+            .on(
+                &gate.t(),
+                file_of(REPRO),
+                vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+            );
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(checks.reproduction_test_unchanged, unchanged, "{what}");
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+            "{what}"
+        );
+        let pods = runs_by_pod(&v.replica.calls());
+        assert!(
+            pods[2].iter().all(|(_, s)| *s != file_of(REPRO)),
+            "{what}: the file runs on F: {:?}",
+            pods[2]
+        );
+        // R and C disagree: inconclusive, as for any fix.
+        let replica = gate.replica().on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(fixed())],
+        );
+        let checks = gate.verify(replica).0.expect("observed");
+        assert_eq!(checks.reproduction_test, TestStatus::Unknown, "{what}");
+    }
+    // An excluded file the test-only fix leaves alone still runs on F.
+    let gate = Gate::excluding().without_change_at("lib/sum.js");
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(
+        got.expect("observed").previously_green_tests,
+        CheckStatus::Passed
+    );
+    assert_eq!(v.replica.copies(), vec![2, 2, 2]);
+}
+
+/// The file runs twice on F (A, then A'), as R and C on T; it passes only
+/// when both pass alike, and any mix is `Unknown`, as a mix of R and C is
+/// (ADR-065, D7).
+#[test]
+fn fix_runs_twice_table() {
+    use TestStatus::{FailedOnAssertion, Passed, Unknown};
+    let vanished = || green(&[(REPRO, "passes first")]);
+    let more = || {
+        let mut more = fixed();
+        more.runs[0]
+            .cases
+            .push(case(REPRO, "new", CaseOutcome::Passed));
+        more
+    };
+    let swapped = || {
+        report(
+            ExitStatus::Code(1),
+            vec![
+                case(REPRO, "passes first", CaseOutcome::Failed),
+                case(REPRO, "fails on the bug", CaseOutcome::Passed),
+            ],
+        )
+    };
+    let errored = || {
+        report(
+            ExitStatus::Code(1),
+            vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+        )
+    };
+    let exit_one = || {
+        let mut red = fixed();
+        red.runs[0].status = ExitStatus::Code(1);
+        red.green = false;
+        red
+    };
+    assert!(agree(&fixed(), &exit_one()));
+    let rows: Vec<(&str, TestReport, TestReport, TestStatus)> = vec![
+        ("both pass", fixed(), fixed(), Passed),
+        ("both pass, one with a new case", fixed(), more(), Unknown),
+        ("pass, then fail", fixed(), reproduced(), Unknown),
+        ("fail, then pass", reproduced(), fixed(), Unknown),
+        ("pass, then a vanished case", fixed(), vanished(), Unknown),
+        ("a vanished case, then pass", vanished(), fixed(), Unknown),
+        ("pass, then errored", fixed(), errored(), Unknown),
+        // The same cases passed, but the exit says otherwise (row 12):
+        // the two agree case by case and still differ.
+        ("pass, then exit 1", fixed(), exit_one(), Unknown),
+        ("exit 1, then pass", exit_one(), fixed(), Unknown),
+        (
+            "both fail alike",
+            reproduced(),
+            reproduced(),
+            FailedOnAssertion,
+        ),
+        ("both fail, other cases", reproduced(), swapped(), Unknown),
+        ("both errored", errored(), errored(), TestStatus::Errored),
+    ];
+    for (what, a, again, want) in rows {
+        let gate = Gate::excluding();
+        let replica = gate
+            .replica()
+            .on(&gate.f(), file_of(REPRO), vec![Ok(a), Ok(again)]);
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(checks.reproduction_test, want, "{what}");
+        let gated = fix_gate(&checks);
+        match want {
+            Passed => assert_eq!(gated, GateOutcome::Pass, "{what}"),
+            Unknown => assert_eq!(
+                gated,
+                GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+                    FixCheck::ReproductionTest
+                )),
+                "{what}"
+            ),
+            _ => assert_eq!(
+                gated,
+                GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+                "{what}"
+            ),
+        }
+        let pods = runs_by_pod(&v.replica.calls());
+        assert_eq!(
+            pods[2][..2],
+            [
+                (String::from("verify-file"), file_of(REPRO)),
+                (String::from("verify-file-again"), file_of(REPRO)),
+            ],
+            "{what}"
+        );
+    }
+}
+
+/// A fix whose change outside the test does nothing (a comment) and an
+/// intermittent test: R and C fail, A passes by chance, A' fails. One
+/// lucky run no longer passes; the residual is two (ADR-065, D7, known
+/// limit 4).
+#[test]
+fn no_op_change_with_one_lucky_run_is_unknown() {
+    let gate = Gate::new().fixing(
+        "lib/sum.js",
+        Some(b"// looked at\nmodule.exports = (a, b) => a + b + 1;\n"),
+    );
+    policy_passes(&gate);
+    let replica = gate.replica().on(
+        &gate.f(),
+        file_of(REPRO),
+        vec![Ok(fixed()), Ok(reproduced())],
+    );
+    let checks = gate.verify(replica).0.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
 }
 
 // --------------------------------------------------------- Unchanged ---
@@ -3726,6 +3994,7 @@ fn fix_operation_order() {
             Call::Close(pod(2)),
             open(gate.f()),
             test(3, "verify-file", file_of(REPRO)),
+            test(3, "verify-file-again", file_of(REPRO)),
             test(3, "verify-baseline", Selection::Baseline),
             test(3, "verify-excluded-0", file_of(EXCLUDED)),
             Call::Close(pod(3)),
@@ -3893,34 +4162,35 @@ fn fix_pod_closed_on_every_path() {
     assert_eq!(closes(&v.replica.calls()), 0);
 }
 
-/// Copies per pod with n excluded files: B 1 + n, T 2, F 2 + n.
+/// Copies per pod with n excluded files: B 1 + n, T 2, F 3 + n.
 #[test]
 fn fix_copy_counts() {
     let none = Gate::new();
     let (got, v) = none.verify(none.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![1, 2, 2]);
+    assert_eq!(v.replica.copies(), vec![1, 2, 3]);
     assert_eq!(runs_by_pod(&v.replica.calls())[0].len(), 1, "no file runs");
     let one = Gate::excluding();
     let (got, v) = one.verify(one.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![2, 2, 3]);
+    assert_eq!(v.replica.copies(), vec![2, 2, 4]);
     let two = Gate::excluding().with_excluded("test/second.test.js");
     let (got, v) = two.verify(two.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![3, 2, 4]);
+    assert_eq!(v.replica.copies(), vec![3, 2, 5]);
 }
 
-/// A bound one short: the first run past it is `Data`, a `JobFailure`
-/// that names the bound.
+/// A bound short of a pod's copies: the first run past it is `Data`, a
+/// `JobFailure` that names the bound.
 #[test]
 fn fix_copy_bound_is_job_failure() {
     for (gate, bound, at) in [
         (Gate::new(), 1, "test verify-file-again (pod T): "),
-        (Gate::excluding(), 2, "test verify-excluded-0 (pod F): "),
+        (Gate::new(), 2, "test verify-baseline (pod F): "),
+        (Gate::excluding(), 3, "test verify-excluded-0 (pod F): "),
         (
             Gate::excluding().with_excluded("test/second.test.js"),
-            3,
+            4,
             "test verify-excluded-1 (pod F): ",
         ),
     ] {
@@ -3934,9 +4204,9 @@ fn fix_copy_bound_is_job_failure() {
             "{detail}"
         );
         assert_eq!(closes(&v.replica.calls()), v.replica.opens());
-        // One more is enough.
+        // F's 3 + n is enough.
         let mut replica = gate.replica();
-        replica.max_copies = Some(bound + 1);
+        replica.max_copies = Some(3 + gate.excluded.len());
         assert_eq!(gate.verify(replica).0, Ok(passing()));
     }
 }

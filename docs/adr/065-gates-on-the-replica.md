@@ -819,9 +819,9 @@ is `Failed`). For that it must know the files.
   - an entry routes to another suite: the first suite in file order with
     a suffix the file ends with must be the one that lists it, or no
     suite takes it at all. This is checked once every suite is read;
-  - an architecture lists more than `MAX_EXCLUDED_FILES` = 6 files over
+  - an architecture lists more than `MAX_EXCLUDED_FILES` = 5 files over
     all its suites (D8);
-  - with `[data]`, `max_live_copies` is below 2 plus that architecture's
+  - with `[data]`, `max_live_copies` is below 3 plus that architecture's
     count (D8).
 
   A look-alike (a Cyrillic `а`, a directory name with a trailing space)
@@ -882,7 +882,7 @@ against the base, so F holds the test).
 |---|---|---|
 | B | `Baseline` (`verify-baseline`), then `File(e)` for each excluded file `e` (`verify-excluded-<i>`) | 1 + n |
 | T | `File(p)` twice: R (`verify-file`), then C (`verify-file-again`) | 2 |
-| F | `File(p)` (A, `verify-file`) when F holds a regular file at `p`, then `Baseline`, then `File(e)` for each excluded file F still holds | 2 + n |
+| F | `File(p)` twice, A (`verify-file`) then A' (`verify-file-again`), when the fix changes a path other than `p` and F holds a regular file at `p`; then `Baseline`, then `File(e)` for each excluded file F still holds | 3 + n (1 + n without A and A') |
 
 Before any pod, in this order: the test applied and its shape (D4)
 giving its path `p`; the fix applied and its patch (a path that is not
@@ -898,8 +898,25 @@ another, so `FixChecks` stays truthful in field order and `fix_gate`
 reports the first failure.
 
 - **`reproduction_test`** (`outcome::fix_status`) is `Unknown` unless R
-  and C both map to `FailedOnAssertion` and agree, and A ran; then it is
-  D1's comparison `file_status_against(A, C, p)`. Two reports agree
+  and C both map to `FailedOnAssertion` and agree. Then:
+  - a fix whose patch changes no path but `p` (the test alone, the test
+    edited, or nothing at all) is `FailedOnAssertion`, and the file does
+    not run on F: the code R and C failed on is unchanged, so nothing
+    was fixed, and a run on F could only pass by chance. `fix_gate`
+    gives `FixCheckFailed(ReproductionTest)`, the outcome the plan
+    already named for "the test alone is the fix"; no new variant;
+  - a fix that holds no regular file at `p` is `Unknown`, A and A' not
+    run;
+  - otherwise A and A' run one after the other in pod F, each is judged
+    by D1's comparison `file_status_against(·, C, p)`, and the status is
+    their common one when both statuses are equal and the two reports
+    agree, else `Unknown`. So the fix passes only when both pass alike;
+    one pass and one failure, in either order, is `Unknown`, the same
+    outcome as R and C that disagree, and so are two failures that do
+    not agree. Two runs, as on the base: the rule on F mirrors the rule
+    on T.
+
+  Two reports agree
   (`outcome::agree`) when they hold equal multisets of (suite, file,
   name, class), the class being passed, skipped, errored, or failed with
   how it ended (`failure_ended`); counts are kept, order is ignored and
@@ -956,6 +973,25 @@ reports the first failure.
   replica acceptance checks the list at the pinned commit only. Test
   files that no baseline reaches and no exclusion names (outside a
   suite's glob) were never previously green and are not compared.
+  (4) An intermittent reproduction test can still pass a fix that
+  changes nothing that matters but is not empty (a comment, a renamed
+  local). Say the test fails on a run with probability q, the same on T
+  and on such an F because the code is the same, and runs are
+  independent. The fix passes when R and C fail and A and A' pass:
+  q² × (1 − q)² = (q(1 − q))². q(1 − q) is largest at q = 1/2, so the
+  bound is 1/16 = 6.25 %; at q = 2/3 it is 4/81 ≈ 4.9 %. With one run
+  on F, as part 3b first had it (review run 1 of part 3b), the rate was
+  q² × (1 − q), at most 4/27 ≈ 14.8 % at q = 2/3, and a fix that held
+  the test alone passed at that rate too; an empty change outside `p`
+  now never passes. The agreement rules only lower the bound. Runs in
+  one pod share its `/tmp` and its database server, so they need not be
+  independent; a dependence that makes a later run in a pod pass more
+  often (the first-run-only test of the acceptance) is caught by R and
+  C disagreeing. (5) `previously_green_tests` rests on one run per side:
+  a fix that makes a previously green case fail with probability p per
+  run passes the check when A's baseline (or the excluded file's run)
+  happens to be green, with probability 1 − p for that case. Not
+  changed here.
 - **The acceptance** (`verifier::gates_end_to_end`) runs both gates on
   the real git adapter over a `file://` repository and the pod adapter
   over the fixture project with one excluded file: a reproduction, three
@@ -964,7 +1000,7 @@ reports the first failure.
   only the excluded file (the gap ADR-071 recorded), one whose second
   case ends the process after a timer (`Unknown`) and after a microtask
   (a `JobFailure`), and a test that fails on its first run in a pod
-  only, whose fix is `Unknown`. A recording `Sandbox` checks that
+  only, whose fix is `Unknown` (on F too, A fails and A' passes). A recording `Sandbox` checks that
   every pod the verifier caused is `Verify`, has no broker and was
   created from exactly the snapshot of B, T or F (#49's requirement).
 
@@ -972,38 +1008,44 @@ reports the first failure.
 
 A data copy lives until its pod closes (ADR-058, ADR-048 D5). The fix
 gate (part 3b) opens three `Verify` pods one after another, and the last
-one, base plus the fix, makes one copy for the run of the reproduction
-test, one for the baseline and one for each excluded file of the
-platform: 2 + n. A replica whose `max_live_copies` is below that fails
-every fix gate with `Data` in that pod, after the paid agent jobs ran.
-The loader refuses it instead:
+one, base plus the fix, makes one copy for each of the two runs of the
+reproduction test (A and A', D7), one for the baseline and one for each
+excluded file of the platform: 3 + n. A replica whose `max_live_copies`
+is below that fails every fix gate with `Data` in that pod, after the
+paid agent jobs ran. The loader refuses it instead:
 
-- **`max_live_copies` ≥ 2 + n** with `[data]`, per architecture, where
+- **`max_live_copies` ≥ 3 + n** with `[data]`, per architecture, where
   n is that architecture's count of excluded files. With no exclusion
-  this means at least 2, so the lower bound of the key moves from 1 to 2
+  this means at least 3, so the lower bound of the key moves from 1 to 3
   (`MIN_LIVE_COPIES`). This amends ADR-058 D8's range of 1 to 8. ADR-058
   is accepted and stays as written (docs/adr/README, lifecycle); this
   decision is the record that replaces its lower bound, as ADR-071 is
-  for its D10. No shipped replica used 1, so none is refused by it.
-- **At most 6 excluded files per architecture** (`MAX_EXCLUDED_FILES`):
-  ADR-058 D8 caps `max_live_copies` at 8, so 2 + n ≤ 8 gives n ≤ 6. At 7,
+  for its D10. Part 3a set 2 + n; A' (review run 1 of part 3b) added
+  one. Documenso used 2 and moves to 3 below.
+- **At most 5 excluded files per architecture** (`MAX_EXCLUDED_FILES`):
+  ADR-058 D8 caps `max_live_copies` at 8, so 3 + n ≤ 8 gives n ≤ 5. At 6,
   every fix on a replica with data would fail in the last pod. The cap
   applies without `[data]` too, so the bound does not depend on whether
   the replica has a database, and a replica that gains one later does
-  not become unloadable by its list.
-- **Cal.diy** (n = 1 on both legs): `max_live_copies` 2 → 3. Sizing by
-  ADR-048 (F ≥ c × S + W) at 3: 3 × 17,973,775 B + 134,217,728 B =
-  188,139,053 B, against 998,498,304 B free in `/tmp/pgdata` on both
+  not become unloadable by its list. The shipped replicas list at most
+  1 file.
+- **Cal.diy** (n = 1 on both legs): `max_live_copies` 2 → 4. Sizing by
+  ADR-048 (F ≥ c × S + W) at 4: 4 × 17,973,775 B + 134,217,728 B =
+  206,112,828 B, against 998,498,304 B free in `/tmp/pgdata` on both
   legs (replica-acceptance run 48331731025): the template could grow
-  about 16-fold, to (998,498,304 − 134,217,728) / 3 = 288,093,525 B,
+  about 12-fold, to (998,498,304 − 134,217,728) / 4 = 216,070,144 B,
   before the sizing fails. The acceptance
   checks the rule at its own configured value and now requires every
   run up to the bound to get its copy and the next one to get `Data`.
-  Documenso and the fixture keep 2.
+- **Documenso** (n = 0): 2 → 3. At 3: 3 × 137,658,883 B (its largest
+  measured template) + 134,217,728 B = 547,194,377 B, against at least
+  778.2 MB free (ADR-070 D7's measurements), computed, not measured at 3.
+  The fixture moves to 3, and to 4 in `verifier::gates_end_to_end` with
+  its excluded file.
 
 **The gate's time** (part 3b). Pods and copies per call: citations
 none; the reproduction gate 1 pod, 1 copy; the fix gate 3 pods opened
-one at a time, with 1 + n, 2 and 2 + n copies, so 5 + 2n in all. One
+one at a time, with 1 + n, 2 and 3 + n copies, so 6 + 2n in all. One
 run pod is live at a time, so memory is one pod's limit (Cal.diy 8 GiB,
 its unit pod peaked at 2.15-2.41 GB, ADR-058 D10).
 
@@ -1023,11 +1065,20 @@ call, its copy included:
 | the fix gate (8, n = 1) | 5.97-6.74 s | 5.12-6.04 s |
 | the whole test, prepare and pulls included | 99.2 s | 123.0 s |
 
+The table is from part 3b's first version, which ran the file once on
+F. A' adds one `File(p)` run with its copy to every fix gate that runs
+the file on F; from the `File(p)` row that is 0.22-0.38 s on x86_64 and
+0.19-0.26 s on arm64, so the fix gate is estimated at 6.19-7.12 s and
+5.31-6.30 s (n = 1), not yet measured on CI.
+
 By hand on the dev host (x86_64, Linux 7.3, Yama scope 0 under the host
 tests' override), the same test passed with `open` 1.55-1.71 s,
 `Baseline` 0.22-0.35 s, a `File` run 0.21-0.33 s, `close` 0.08-0.29 s,
 the reproduction gate 1.94-1.95 s, the fix gate 6.40-7.34 s and the
-whole test 138.2 s.
+whole test 138.2 s. With A' (the same host, one run): `open` 1.57-2.21
+s, a `File` run 0.22-0.48 s (48 runs), `close` 0.08-0.41 s, the
+reproduction gate 2.05-2.61 s, the fix gate 6.73-9.12 s over its eight
+fixes and the whole test 154.6 s.
 
 The plan's estimate for the fixture's fix gate with one excluded file
 was 4.4-11.0 s, from the step times of the replica acceptance; the
@@ -1040,9 +1091,11 @@ Cal.diy is estimated, not measured as a gate: `open` 39.2-60.8 s,
 excluded `reschedule.test.ts` as a `File` run 6.4-8.8 s (7 legs of
 replica-acceptance runs 48403765957, 48481004285, 48509477225 and
 48606052291, the port call with its copy). The fix gate with n = 1 is
-then 3 opens + 2 baselines + 3 `File(p)` + 2 `File(e)` + 5 copies more
-+ 3 closes = 117.6-182.4 + 244.2-572.8 + 2.1-4.5 + 12.8-17.6 +
-0.25-0.75 + 0.3-0.9 = 377.3-779.0 s, 6.3-13.0 minutes. Of that, pod T
+then 3 opens + 2 baselines + 4 `File(p)` (R, C, A, A') + 2 `File(e)` +
+6 copies more + 3 closes = 117.6-182.4 + 244.2-572.8 + 2.8-6.0 +
+12.8-17.6 + 0.30-0.90 + 0.3-0.9 = 378.0-780.6 s, 6.3-13.0 minutes; A'
+is 0.75-1.65 s of it (one `File` run and one copy), against 377.3-779.0
+s with one run on F. Of that, pod T
 (its open, two runs, two copies and its close: the price of the third
 run) is 40.8-64.4 s and the excluded file 12.8-17.6 s. On a host like the dev host's 3-CPU pod,
 where the unit suite took 573-655 s (ADR-058 D10), the two baselines
@@ -1062,8 +1115,9 @@ and two baselines is #32's.
   budget.
 - Part 3a: the `Replica` port gains `excluded_files`, and the format
   two optional keys that are required next to `exclude_*` (D7). A
-  configuration with `[data]` and `max_live_copies = 1` is refused at
-  load, and one that excludes needs a copy more per excluded file (D8).
+  configuration with `[data]` and `max_live_copies` below 3 is refused
+  at load, and one that excludes needs a copy more per excluded file
+  (D8).
 - **Negative:** the operator keeps `excluded_files_*` in step with the
   exclusion arguments by hand; the loader cannot read a glob, and the
   replica acceptance checks the list at the pinned commit only. At a
@@ -1141,6 +1195,15 @@ and two baselines is #32's.
   alone** (D7). Rejected: that brings back the failure the exclusion
   exists for, 1 in 41 full unit runs on x86_64 for Cal.diy, while the
   file alone passed every measured run (ADR-071).
+- **One run of the file on base plus the fix** (D7, part 3b's first
+  version). Rejected at review run 1 of part 3b: an intermittent test
+  passed a fix that held the test alone at q² × (1 − q), up to 14.8 %.
+  Two runs and an empty-change rule bring it to 0 for an empty change
+  and at most 6.25 % for a no-op one (known limit 4). A third run would
+  lower that by another factor of 1 − q (at most 108/3125 ≈ 3.5 %, at
+  q = 2/5) for
+  one more `File` run, copy and live copy per fix gate; two keep the
+  rule on F the rule on T.
 - **No loader rule on `max_live_copies`; the gate fails with `Data`**
   (D8). Rejected: the failure would come in the last pod of every fix
   gate, after the agent jobs were paid for, where the loader can refuse

@@ -72,7 +72,7 @@ environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "fixture_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+max_live_copies = 3
 
 [[data.step]]
 container = "db"

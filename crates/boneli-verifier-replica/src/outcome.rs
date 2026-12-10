@@ -43,12 +43,15 @@
 //! it, never alone.
 //!
 //! [`fix_status`] is the fix gate's `reproduction_test` (ADR-065, D7): the
-//! file runs twice on base plus the test (R, then C) and once on base plus
-//! the fix (A). Only when R and C both map to `FailedOnAssertion` and
-//! [`agree`] case by case is A judged, against C; otherwise it is
-//! `Unknown`, so an environment fault on one base run (a refused
-//! connection that reads as a plain `Error`) is never read as a fixed
-//! bug.
+//! file runs twice on base plus the test (R, then C) and twice on base
+//! plus the fix (A, then A'). Only when R and C both map to
+//! `FailedOnAssertion` and [`agree`] case by case is the fix judged;
+//! otherwise it is `Unknown`, so an environment fault on one base run (a
+//! refused connection that reads as a plain `Error`) is never read as a
+//! fixed bug. A fix with no change outside the test's path fixed nothing
+//! and is `FailedOnAssertion` without a run; otherwise A and A' are each
+//! judged against C and must give the same status and agree, else
+//! `Unknown`, so one lucky run of an intermittent test is no fix.
 
 use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
@@ -351,23 +354,50 @@ pub fn agree(r: &TestReport, c: &TestReport) -> bool {
     classified(r) == classified(c)
 }
 
-/// The fix gate's `reproduction_test` (ADR-065, D7) from three runs of the
+/// What the fix gate ran of the reproduction file on base plus the fix
+/// (ADR-065, D7).
+#[derive(Clone, Copy, Debug)]
+pub enum FixRuns<'a> {
+    /// The fix changes no path but the test's: nothing it holds can fix
+    /// the bug R and C showed, so the file is not run.
+    TestOnly,
+    /// The fix holds no regular file at the test's path: the file is not
+    /// run.
+    NotHeld,
+    /// A, then A', one after the other in one pod.
+    Ran(&'a TestReport, &'a TestReport),
+}
+
+/// The fix gate's `reproduction_test` (ADR-065, D7) from the runs of the
 /// reproduction file `file`: `r` and `c` on base plus the test, one after
-/// the other in one pod, and `a` on base plus the fix, `None` when the fix
-/// holds no regular file at `file` and it did not run. `Unknown` unless
-/// both base runs map to `FailedOnAssertion` and [`agree`]; then `a`
-/// against `c` by [`file_status_against`], so a case that vanishes with
-/// the fix is never a pass, and neither is a fault that showed on one base
-/// run only.
+/// the other in one pod, and what ran on base plus the fix. `Unknown`
+/// unless both base runs map to `FailedOnAssertion` and [`agree`]; then
+/// `FailedOnAssertion` for a fix that changes nothing but the test,
+/// `Unknown` when the fix holds no test file, and for A and A' their
+/// common status against `c` by [`file_status_against`] when they agree,
+/// else `Unknown`. So a case that vanishes with the fix is never a pass,
+/// and neither is a fault that showed on one base run only, nor a pass on
+/// one of the two runs on the fix.
 pub fn fix_status(
     r: &TestReport,
     c: &TestReport,
-    a: Option<&TestReport>,
+    fix: FixRuns<'_>,
     file: &RelativePath,
 ) -> TestStatus {
     let reproduced = |report| file_status(report, file) == TestStatus::FailedOnAssertion;
-    match a {
-        Some(a) if reproduced(r) && reproduced(c) && agree(r, c) => file_status_against(a, c, file),
-        _ => TestStatus::Unknown,
+    if !(reproduced(r) && reproduced(c) && agree(r, c)) {
+        return TestStatus::Unknown;
+    }
+    match fix {
+        FixRuns::TestOnly => TestStatus::FailedOnAssertion,
+        FixRuns::NotHeld => TestStatus::Unknown,
+        FixRuns::Ran(a, again) => {
+            let first = file_status_against(a, c, file);
+            if first == file_status_against(again, c, file) && agree(a, again) {
+                first
+            } else {
+                TestStatus::Unknown
+            }
+        }
     }
 }

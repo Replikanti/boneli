@@ -255,7 +255,7 @@ Arrows show the direction of dependencies between crates. The domain and the app
 | `EnvironmentAgent` | the job that proposes a replica configuration, or asks the operator a question, from the agent policy, the runners with plant templates and every earlier attempt's feedback; a port of its own beside `Agent` (ADR-072, D8); `boneli-agent-claude-code` (#14) | |
 | `Forge` | `boneli-forge-github` | GitLab |
 | `Git` | `boneli-git-cli` | native implementation |
-| `Verifier` | `boneli-verifier-replica` on `Git` and `Replica`: one new test file run whole, citations against the base tree, the fix gate in three pods (base; base plus test, run twice; base plus fix), each excluded test file run on its own (ADR-065) | |
+| `Verifier` | `boneli-verifier-replica` on `Git` and `Replica`: one new test file run whole, citations against the base tree, the fix gate in three pods (base; base plus test, run twice; base plus fix, run twice), each excluded test file run on its own (ADR-065) | |
 | `EventStore`, `Evidence` | `boneli-store-fs`, append-only log and content-addressed storage (ADR-012) | Postgres in the control plane |
 | `BuildStore` | the append-only log of an environment build, replayed through the domain's `Build` (ADR-072, D8); `boneli-store-fs` (#14) | Postgres in the control plane |
 | `Egress` | one session of the egress proxy per prepare: the allowed hosts in, the broker out, and on close its log, the connections per allowed host and every refused host (ADR-072, D8); the adapter that starts `boneli-egress` belongs to the runner (#32) | |

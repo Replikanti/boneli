@@ -12,7 +12,7 @@
 //! |---|---|
 //! | B | the baseline, then each excluded file alone |
 //! | T | the test file twice: R (`verify-file`), then C (`verify-file-again`) |
-//! | F | the test file (A, `verify-file`) unless F holds no regular file there, the baseline, then each excluded file F still holds |
+//! | F | the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds |
 //!
 //! Before any pod: the test's shape (D4) on T's patch, the fix's patch
 //! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
@@ -20,7 +20,9 @@
 //! per excluded file (`Replica::excluded_files`): no regular file there is
 //! a [`JobFailure`] that names the suite and the file, both the operator's.
 //!
-//! - `reproduction_test`: [`outcome::fix_status`] of R, C and A.
+//! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
+//!   F: nothing for a fix with no change outside the test's path (it fixed
+//!   nothing), else A and A' when F holds the test file.
 //! - `reproduction_test_unchanged`: `Passed` when F's patch has a change at
 //!   the test's path equal to T's change there (kind and bytes), else
 //!   `Failed`.
@@ -33,8 +35,8 @@
 //! that names its step. Each pod is closed on every path once it is open,
 //! and a close that fails discards that pod's observations: no status is
 //! returned past a pod that may still hold a run. Data copies live until
-//! the pod closes (ADR-058), so the pods take 1 + n, 2 and 2 + n copies
-//! for n excluded files (D8).
+//! the pod closes (ADR-058), so the pods take 1 + n, 2 and 3 + n copies
+//! for n excluded files, F 1 + n when the file does not run there (D8).
 
 use boneli_app::{
     CheckoutId, Git, JobFailure, Phase, PreparedId, RelativePath, Replica, ReplicaPodId, Selection,
@@ -42,6 +44,7 @@ use boneli_app::{
 };
 use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId};
 
+use crate::outcome::FixRuns;
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
 use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape};
@@ -49,7 +52,8 @@ use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape}
 /// The run of each baseline.
 pub(crate) const BASELINE_RUN: &str = "verify-baseline";
 
-/// The second run of the test file on base plus the test (C).
+/// The second run of the test file on base plus the test (C) and on base
+/// plus the fix (A').
 pub(crate) const AGAIN_RUN: &str = "verify-file-again";
 
 /// The run of the excluded file at `index` of the flattened list.
@@ -200,7 +204,10 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             ));
         }
     }
-    let fix_holds_test = holds(&fix_patch, &file, false);
+    // A fix that changes nothing outside the test's path cannot have
+    // fixed anything: the file is not run on F (ADR-065, D7).
+    let test_only = fix_patch.changes.iter().all(|c| c.path == file.as_str());
+    let fix_runs_test = !test_only && holds(&fix_patch, &file, false);
     let fix_holds: Vec<bool> = excluded
         .iter()
         .map(|(_, e)| holds(&fix_patch, e, true))
@@ -245,8 +252,10 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         .snapshot(&with_fix)
         .map_err(|e| git_failure("snapshot (the fix)", &e))?;
     let (a, a_baseline, a_files) = in_pod(replica, prepared, "F", workspace, |pod| {
-        let a = if fix_holds_test {
-            Some(run(replica, pod, "F", FILE_RUN, &selection)?)
+        let a = if fix_runs_test {
+            let a = run(replica, pod, "F", FILE_RUN, &selection)?;
+            let again = run(replica, pod, "F", AGAIN_RUN, &selection)?;
+            Some((a, again))
         } else {
             None
         };
@@ -254,8 +263,13 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         Ok((a, baseline, excluded_runs(replica, pod, "F", &fix_holds)?))
     })?;
 
+    let fix_runs = match &a {
+        _ if test_only => FixRuns::TestOnly,
+        Some((a, again)) => FixRuns::Ran(a, again),
+        None => FixRuns::NotHeld,
+    };
     Ok(FixChecks {
-        reproduction_test: outcome::fix_status(&r, &c, a.as_ref(), &file),
+        reproduction_test: outcome::fix_status(&r, &c, fix_runs, &file),
         reproduction_test_unchanged: unchanged,
         previously_green_tests: previously_green(
             &Side {

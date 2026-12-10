@@ -2036,8 +2036,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `FixChecks` in three `Verify` pods with no broker, opened one after
   another from the base (the baseline, then each excluded file alone),
   from the base with the test (the test file twice, R and C) and from the
-  base with the fix (the test file, the baseline, then each excluded file
-  the fix keeps). Before any pod: the test's shape, the fix's patch (a
+  base with the fix (the test file twice, A and A', the baseline, then
+  each excluded file the fix keeps). Before any pod: the test's shape, the fix's patch (a
   path that is not UTF-8 fails the job), `reproduction_test_unchanged`
   (the fix's change at the test's path equals the test's change, kind
   and bytes), the runner-path and babel-plugin-macros rules on both
@@ -2045,10 +2045,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   there fails the job, naming the suite and the file). The reproduction
   test passes only when R and C both map to `FailedOnAssertion`, agree
   case by case (`outcome::agree`: equal multisets of suite, file, name
-  and how each case ended, messages not compared) and the run on the fix
-  passes every case of C as often (`outcome::fix_status`); a vanished
-  case, a fault on one base run and a hook precondition that still fails
-  with the fix never pass. "Previously green" compares passed cases per
+  and how each case ended, messages not compared), the fix changes a path
+  other than the test's, and A and A' both pass every case of C as often
+  and agree (`outcome::fix_status`); a vanished case, a fault on one base
+  run, a hook precondition that still fails with the fix and one lucky
+  run on the fix never pass. A fix with no change outside the test fails
+  `ReproductionTest` without a run on the fix; one pass and one failure
+  of A and A' is inconclusive, as R and C that disagree. ADR-065 D7
+  records what remains for an intermittent test and a no-op change,
+  q²(1 − q)², at most 6.25 %, and the one run per side that "previously
+  green" rests on. "Previously green" compares passed cases per
   (suite, file, name) over each side's baseline and excluded-file runs:
   `Unknown` when the base baseline is not green, the suites differ or an
   excluded file is not clean alone on the base; `Failed` when the fix's
@@ -2066,8 +2072,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own passed case and the gate fails as a job; `oci-acceptance` also
   runs on pull requests that touch `crates/boneli-verifier-replica/**`.
   ADR-065 D8 records the times: on the fixture a fix gate took 5.1-6.7 s
-  and an `open` 1.1-1.7 s; on Cal.diy a fix gate is estimated at
-  6.3-13.0 minutes from measured step times.
+  with one run on the fix and an `open` 1.1-1.7 s; on Cal.diy a fix gate
+  is estimated at 6.3-13.0 minutes (378.0-780.6 s) from measured step
+  times. The fix gate's last pod now holds 3 + n data copies, so the
+  loader's bound on `max_live_copies` with `[data]` moves from 2 + n to
+  3 + n and `MAX_EXCLUDED_FILES` from 6 to 5; Cal.diy goes to 4 live
+  copies, Documenso and the Node fixture to 3.
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`
