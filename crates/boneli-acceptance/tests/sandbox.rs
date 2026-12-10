@@ -32,12 +32,14 @@
 //! with the real egress proxy named by `BONELI_EGRESS_BINARY`.
 //!
 //! CI runs the target in the `oci-acceptance` workflow on x86_64 and
-//! arm64, `postgres_data_registered_dump_at_size` alone in a job of its own
-//! (#271) and `replica::cal_diy` only in `replica-acceptance`: weekly, and
-//! on every pull request that touches the workflow,
+//! arm64, weekly and on every pull request that touches the workflow,
 //! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
 //! `crates/boneli-replica-toml/**`, `crates/boneli-shim/**` or
-//! `crates/boneli-acceptance/**`.
+//! `crates/boneli-acceptance/**`; `postgres_data_registered_dump_at_size`
+//! runs alone there, in a job of its own (#271). `replica::cal_diy` runs
+//! only in the `replica-acceptance` workflow, weekly and on every pull
+//! request that touches that workflow, `replicas/**`,
+//! `crates/boneli-replica-toml/**`, `tests/replica/` or this file.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;

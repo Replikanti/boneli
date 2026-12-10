@@ -109,10 +109,11 @@ name: oci-acceptance
 # finished last in the step in all 82 of those jobs. Measured on one
 # commit with 12 runs per leg (run 48454700095): alone, the transport
 # took 58.8-90.4 s on x86_64 and 74.9-135.2 s on arm64, at most 37.6 % of
-# the bound, so 2 x the slowest stays under it; beside the target on the
-# same runners it took 171.6-319.6 s and 185.7-353.8 s, and 2 of 24 such
-# runs on arm64 expired the 360 s and passed only through the scaled
-# repeat of #221. The main job loses about 2 minutes, and this job takes
+# the bound, so 2 x the slowest stays under it. Beside the target on the
+# same runners (24 runs per leg, with and without the witness), the first
+# attempt's transport took 171.6-319.6 s on x86_64; on arm64 it took
+# 188.3-353.8 s in 22 runs and expired the 360 s in the other 2, which
+# passed only through the scaled repeat of #221. The main job loses about 2 minutes, and this job takes
 # about 4, so the run's wall time does not grow.
 # The job pulls postgres:17 into a store of its own (index and
 # manifest), 2 more Docker Hub requests, so at most 35 per architecture
@@ -265,7 +266,9 @@ jobs:
       # part 4) is skipped: it needs about 14 GB and 10 minutes, which
       # replica-acceptance.yml has. The 1 GiB at-size test
       # (`postgres_data_registered_dump_at_size`) is skipped too: it runs
-      # alone in the job `at-size` below (#271).
+      # alone in the job `at-size` below (#271). `--exact` makes both
+      # skips match whole test names, so a new test whose name contains
+      # one of them still runs here.
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
@@ -275,7 +278,7 @@ jobs:
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            --skip replica::cal_diy --skip postgres_data_registered_dump_at_size
+            --exact --skip replica::cal_diy --skip postgres_data_registered_dump_at_size
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
@@ -398,10 +401,11 @@ jobs:
           lscpu | sed -n 's/^Model name: *//p'
           nproc
           free -b
-      # It fails closed: libtest exits 0 when the filter matches no test
-      # (a rename, which the step above then runs), and a later test whose
-      # name contains this one's would be skipped above and run here, so
-      # the step is green only when exactly one test ran and passed.
+      # It fails closed: the filter matches the whole test name
+      # (`--exact`, as the step above skips it), and libtest exits 0 when
+      # it matches no test, so after a rename (which the step above then
+      # runs) the step is green only when exactly one test ran and passed.
+      # A new test whose name merely contains this one's runs above.
       # `pipefail`, because the default shell of a step has none and `tee`
       # exits 0.
       - name: The 1 GiB at-size test alone
@@ -410,7 +414,7 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            postgres_data_registered_dump_at_size 2>&1 | tee "$RUNNER_TEMP/at-size.log"
+            --exact postgres_data_registered_dump_at_size 2>&1 | tee "$RUNNER_TEMP/at-size.log"
           if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/at-size.log"; then
             echo "postgres_data_registered_dump_at_size: not exactly one test ran and passed"
             exit 1
