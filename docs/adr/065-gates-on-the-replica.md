@@ -1023,6 +1023,12 @@ call, its copy included:
 | the fix gate (8, n = 1) | 5.97-6.74 s | 5.12-6.04 s |
 | the whole test, prepare and pulls included | 99.2 s | 123.0 s |
 
+By hand on the dev host (x86_64, Linux 7.3, Yama scope 0 under the host
+tests' override), the same test passed with `open` 1.55-1.71 s,
+`Baseline` 0.22-0.35 s, a `File` run 0.21-0.33 s, `close` 0.08-0.29 s,
+the reproduction gate 1.94-1.95 s, the fix gate 6.40-7.34 s and the
+whole test 138.2 s.
+
 The plan's estimate for the fixture's fix gate with one excluded file
 was 4.4-11.0 s, from the step times of the replica acceptance; the
 `open` is two thirds of it.
