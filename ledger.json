@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "6a72f972",
-   "pr": 270,
-   "note": "PR 1 #239 + PR 2 #261 + PR 3a #270 merged; next: 3b (the fix gate, closes #17; ADR-065 accepted then)",
-   "updated_at": "2026-12-10T17:03:29+00:00",
+   "pr": 277,
+   "note": "PR #277 open",
+   "updated_at": "2026-12-10T17:43:11+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2907,14 +2907,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-09T03:27:48+00:00",
-   "issue": 243,
-   "from": "pr-review",
-   "to": "done",
-   "by": "c7a9e1ca",
-   "note": null
-  },
-  {
    "at": "2026-12-09T07:47:15+00:00",
    "issue": 259,
    "from": "plan-review",
@@ -3305,6 +3297,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #276 open"
+  },
+  {
+   "at": "2026-12-10T17:43:11+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #277 open"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T17:33:05+00:00",
+ "updated_at": "2026-12-10T17:43:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
