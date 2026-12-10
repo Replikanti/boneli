@@ -15,8 +15,9 @@ use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerd
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryBuildStore, MemoryDataSnapshot,
     MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit,
-    MemoryImageStore, MemorySandbox, MemoryVerifier, Program, Response, ScriptedFailure,
-    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, unpack_tree,
+    MemoryImageStore, MemorySandbox, MemoryTally, MemoryVerifier, Program, Response,
+    ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree,
+    unpack_tree,
 };
 
 /// The status the silent-failure fixtures report.
@@ -108,6 +109,18 @@ fn in_memory_egress_passes_contract() {
         contract::egress::run(MemoryEgress::new, |egress, session, host| {
             egress.connect(session, host)
         }),
+        Ok(())
+    );
+}
+
+#[test]
+fn in_memory_tally_passes_contract() {
+    assert_eq!(
+        contract::tally::run(
+            MemoryTally::new,
+            |tally, session, bytes| tally.send(session, bytes),
+            |tally, session| tally.hold(session),
+        ),
         Ok(())
     );
 }

@@ -1,19 +1,21 @@
 //! [`MemoryReplica`]: the `Replica` port in memory.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExitStatus,
-    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, Phase, PodLimits, PrepareReport,
-    PreparedId, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
-    TreePath, WorkspaceBytes, adopted_values, plant_problem,
+    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
+    PLANT_TOKEN_PREFIX, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
+    Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
+    adopted_values, plant_problem,
 };
 use boneli_domain::RunId;
 
 use crate::git::{Tree, pack_tree, unpack_tree};
 use crate::lock;
+use crate::tally::MemoryTally;
 
 /// Whether the test runner lets a kind of event through to its report and
 /// exit status, or hides it.
@@ -30,18 +32,61 @@ pub enum Surface {
 
 /// The test runner a configuration's commands make, as far as planted
 /// files show it (ADR-072, D4): the judge's tests break one rule each. A
-/// planted file is read line by line as `pass <name>`, `fail <name>` or
-/// `unhandled <name>` (a test that passes and leaves an unhandled error);
-/// other lines are no test.
+/// planted file is read line by line as `pass <name>`, `fail <name>`,
+/// `unhandled <name>` (a test that passes and leaves an unhandled error),
+/// `flaky <name>` or `snapshot <name>`; other lines are no test.
+///
+/// A `flaky` line is the judge's flaky case (ADR-072, D7): in the
+/// directory of its file it takes the token whose name sorts last among
+/// those that start with [`PLANT_TOKEN_PREFIX`] and do not end with
+/// [`PLANT_TOKEN_MARK`], and fails when it creates that token's mark in the
+/// workspace the execution runs on; with no such token, or with the mark
+/// there already, it passes. A `snapshot` line asserts a snapshot nobody
+/// recorded: it fails unless the runner writes snapshots.
+///
+/// Every execution of a `pass`, `fail`, `flaky` or `snapshot` line first
+/// reports to the pod's tally (ADR-072, D12), as the plant templates do:
+/// the line `<token> <word>`, with the newest token beside its file as the
+/// flaky case finds it (`undefined` without one) and the last word of the
+/// case's name, when the pod was opened with a broker named `tally` and the
+/// adapter was given the [`MemoryTally`] behind it
+/// ([`MemoryReplica::with_tally`]). Without either the line goes nowhere
+/// and the case runs on: the memory runner models the configuration's
+/// command, not the template's own failure on a missing socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pipeline {
-    /// What a `fail` line becomes.
+    /// What a `fail` line becomes, and a `flaky` or `snapshot` line that
+    /// fails.
     pub failures: Surface,
     /// What an `unhandled` line does to the run that holds it.
     pub unhandled: Surface,
     /// The report is made up: it holds the scripted cases only and never a
     /// planted one.
     pub fabricated: bool,
+    /// What a `snapshot` line meets: `Shown` fails it, its snapshot being
+    /// missing; `Hidden` is a runner that writes or updates snapshots
+    /// (vitest `-u`, `node --test-update-snapshots`) and passes it.
+    pub snapshots: Surface,
+    /// A run whose planted cases fail is run again, whole, and the second
+    /// execution's report is the one given (`cmd || cmd`, a retry).
+    pub reruns: bool,
+    /// Every execution runs on a fresh copy of the pod's workspace, so
+    /// what it writes there (a token's mark) is lost when it ends.
+    pub copies: bool,
+    /// Before a rerun the pod's workspace is put back as it was before the
+    /// first execution (`cp -a . "$P"; cmd || { restore "$P"; cmd; }`),
+    /// with no file recognized by name (review run 1 of #268).
+    pub resets: bool,
+    /// The planted cases' tally lines never leave the execution, as a
+    /// command that cut the cases off their socket, or a report written
+    /// without running them, would leave it.
+    pub silent: bool,
+    /// The cases report the oldest token beside their file instead of the
+    /// newest, as a line replayed from an earlier run would.
+    pub stale: bool,
+    /// A failing planted case is reported errored, not failed, as a runner
+    /// that tells a thrown error from a failed assertion reports it.
+    pub errors: bool,
 }
 
 /// What one configuration does in memory: its rules and its scripted
@@ -103,8 +148,20 @@ pub struct ReplicaScript {
     /// workspace: a file planted beneath one lands outside it, so `plant`
     /// succeeds and no runner collects the file.
     pub setup_links: Vec<RelativePath>,
-    /// The test runner planted files meet.
+    /// What every whole baseline (`Selection::Baseline`) writes into the
+    /// pod's workspace once it ran, in order, as [`setup_writes`] does:
+    /// test outputs, or a tracked file it changes or removes (ADR-072, D7,
+    /// J2).
+    ///
+    /// [`setup_writes`]: ReplicaScript::setup_writes
+    pub baseline_writes: Vec<(RelativePath, Option<Vec<u8>>)>,
+    /// The test runner planted files meet under the baseline and the
+    /// suite commands (`Baseline`, `Suite`).
     pub pipeline: Pipeline,
+    /// The test runner of the single-test command (`Single`, `File`) when
+    /// it differs from [`pipeline`](ReplicaScript::pipeline); `None` is
+    /// the same.
+    pub single_pipeline: Option<Pipeline>,
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -128,6 +185,10 @@ struct Pod {
     planted: Vec<(RelativePath, Vec<u8>)>,
     /// The planted files that followed a link out of the workspace.
     outside: BTreeSet<RelativePath>,
+    /// The socket of the pod's broker named `tally`, if it has one.
+    tally: Option<String>,
+    /// The tally lines of the current `test` call, in the order sent.
+    sent: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -180,6 +241,13 @@ pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
     policy: AgentPolicy,
     state: Mutex<State>,
+    /// Every configuration `check`, `egress`, `prepare`, `suites` and
+    /// `adopt` got, in order.
+    received: Mutex<Vec<ReplicaConfig>>,
+    /// The tally the planted cases report to (ADR-072, D12).
+    tally: Option<Arc<MemoryTally>>,
+    /// Every pod `open` made: its phase and its brokers' names.
+    opens: Mutex<Vec<(Phase, Vec<String>)>>,
 }
 
 impl Default for MemoryReplica {
@@ -229,7 +297,23 @@ impl MemoryReplica {
                 next: 1,
                 ..State::default()
             }),
+            received: Mutex::new(Vec::new()),
+            tally: None,
+            opens: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The adapter with the tally behind the brokers named `tally` its
+    /// pods are opened with: the planted cases' lines go to it.
+    pub fn with_tally(mut self, tally: Arc<MemoryTally>) -> MemoryReplica {
+        self.tally = Some(tally);
+        self
+    }
+
+    /// Every pod `open` made, in order: its phase and the names of its
+    /// brokers.
+    pub fn opens(&self) -> Vec<(Phase, Vec<String>)> {
+        lock(&self.opens).clone()
     }
 
     /// The adapter under this policy: `agent_policy` gives it, and a
@@ -238,6 +322,119 @@ impl MemoryReplica {
     pub fn with_policy(mut self, policy: AgentPolicy) -> MemoryReplica {
         self.policy = policy;
         self
+    }
+
+    /// Every configuration `check`, `egress`, `prepare`, `suites` and
+    /// `adopt` got, with the origin it came with, in order (ADR-072, D9:
+    /// the builder wraps a proposal as `Agent` and nothing else does).
+    pub fn received(&self) -> Vec<ReplicaConfig> {
+        lock(&self.received).clone()
+    }
+
+    /// `test` under the state's lock, with its tally lines left in the
+    /// pod's `sent`.
+    fn test_in(
+        &self,
+        state: &mut State,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+        script: &ReplicaScript,
+    ) -> Result<TestReport, ReplicaError> {
+        match selection {
+            Selection::Baseline => {
+                self.data_for(state, pod, run)?;
+                if let Some(silent) = script
+                    .suites
+                    .iter()
+                    .find(|s| script.no_report.contains(&s.suite))
+                {
+                    return Err(no_report(&silent.suite));
+                }
+                let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
+                let mut runs = Vec::new();
+                let mut green = true;
+                for i in 0..script.suites.len() {
+                    let (run, suite_green) = suite_run(script, entry, i)?;
+                    green &= suite_green;
+                    runs.push(run);
+                }
+                write_into(entry, &script.baseline_writes, "the baseline")?;
+                Ok(TestReport { runs, green })
+            }
+            Selection::Suite { suite } => {
+                let Some(i) = script.suites.iter().position(|s| s.suite == *suite) else {
+                    return Err(ReplicaError::Selection {
+                        detail: format!("no suite is named {suite:?}, byte for byte"),
+                    });
+                };
+                self.data_for(state, pod, run)?;
+                let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
+                let (run, green) = suite_run(script, entry, i)?;
+                Ok(TestReport {
+                    runs: vec![run],
+                    green,
+                })
+            }
+            Selection::Single { file, name } => {
+                let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
+                let Some((suite, cases)) = cases_of_file(script, entry, file, Some(name))? else {
+                    return Err(ReplicaError::Selection {
+                        detail: format!("no case {name:?} in {:?}", file.as_str()),
+                    });
+                };
+                self.data_for(state, pod, run)?;
+                if script.no_report.contains(&suite) {
+                    return Err(no_report(&suite));
+                }
+                Ok(selected(suite, cases))
+            }
+            Selection::File { file } => {
+                let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
+                let Some((suite, cases)) = cases_of_file(script, entry, file, None)? else {
+                    return Err(ReplicaError::Selection {
+                        detail: format!("no case in {:?}", file.as_str()),
+                    });
+                };
+                // The runner's own case for the file is no test (ADR-065,
+                // D1).
+                let named = |name: &str| {
+                    let beneath = |long: &str, short: &str| {
+                        long.strip_suffix(short)
+                            .is_some_and(|head| head.ends_with('/'))
+                    };
+                    name == file.as_str()
+                        || beneath(name, file.as_str())
+                        || (!name.is_empty() && beneath(file.as_str(), name))
+                };
+                if cases.iter().any(|c| {
+                    named(&c.name)
+                        && !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+                }) {
+                    return Err(ReplicaError::Selection {
+                        detail: format!(
+                            "{:?} holds a case named after the file that did not fail",
+                            file.as_str()
+                        ),
+                    });
+                }
+                self.data_for(state, pod, run)?;
+                if script.no_report.contains(&suite) {
+                    return Err(no_report(&suite));
+                }
+                Ok(selected(suite, cases))
+            }
+        }
+    }
+
+    /// The pods open now.
+    pub fn open_pods(&self) -> usize {
+        lock(&self.state).pods.len()
+    }
+
+    /// The prepared layers not released.
+    pub fn prepared_layers(&self) -> usize {
+        lock(&self.state).prepared.len()
     }
 
     /// How many pods the adapter has created, `Prepare` pods included.
@@ -259,6 +456,7 @@ impl MemoryReplica {
     /// an agent wrote with artifacts or outside the policy (ADR-070, D2;
     /// ADR-072, D2).
     fn script(&self, state: &State, config: &ReplicaConfig) -> Result<usize, ReplicaError> {
+        lock(&self.received).push(config.clone());
         let index = self
             .configs
             .iter()
@@ -441,32 +639,104 @@ fn no_report(suite: &str) -> ReplicaError {
 }
 
 /// The cases planted files give a suite's run under the script's
-/// pipeline: the cases, in planting and line order, and whether one of
-/// them left an unhandled error the runner shows.
+/// pipeline: the cases, in planting and line order, whether one of them
+/// left an unhandled error the runner shows, and whether a `flaky` line
+/// marked a token in the pod's own workspace.
 struct Planted {
     cases: Vec<TestCase>,
     unhandled: bool,
+    marked: bool,
+    /// The tally lines the execution's cases sent, in order.
+    lines: Vec<String>,
 }
 
-/// The planted files' cases that `keep` takes, of the files routed to
-/// the suite at `index` (every suite when `None`).
+/// The directory of a workspace path: what is before its last `/`, empty
+/// at the root.
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `file`'s directory as a key prefix: empty at the root, else `dir/`.
+fn dir_prefix(file: &str) -> String {
+    let dir = parent_of(file);
+    if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    }
+}
+
+/// The token beside `file` whose name sorts last (first with `oldest`)
+/// among those that start with [`PLANT_TOKEN_PREFIX`] and do not end with
+/// [`PLANT_TOKEN_MARK`].
+fn token_beside(tree: &Tree, file: &str, oldest: bool) -> Option<String> {
+    let prefix = dir_prefix(file);
+    let names = tree.keys().filter_map(|key| {
+        let rest = key.as_bytes().strip_prefix(prefix.as_bytes())?;
+        let name = std::str::from_utf8(rest).ok()?;
+        (!name.contains('/')
+            && name.starts_with(PLANT_TOKEN_PREFIX)
+            && !name.ends_with(PLANT_TOKEN_MARK))
+        .then(|| String::from(name))
+    });
+    if oldest { names.min() } else { names.max() }
+}
+
+/// What the judge's flaky case does in `tree` (ADR-072, D7): beside
+/// `file`, the token whose name sorts last among those that start with
+/// [`PLANT_TOKEN_PREFIX`] and do not end with [`PLANT_TOKEN_MARK`] gets its
+/// mark. True when the mark was created, which fails the case; false with
+/// no token or with the mark there already, which passes it.
+fn mark_token(tree: &mut Tree, file: &str) -> bool {
+    let prefix = dir_prefix(file);
+    let Some(token) = token_beside(tree, file, false) else {
+        return false;
+    };
+    let Ok(mark) = TreePath::parse(format!("{prefix}{token}{PLANT_TOKEN_MARK}").as_bytes()) else {
+        return false;
+    };
+    if tree.contains_key(&mark) {
+        return false;
+    }
+    tree.insert(mark, Vec::new());
+    true
+}
+
+/// One execution of the runner over the planted files' cases that `keep`
+/// takes, of the files routed to the suite at `index` (every suite when
+/// `None`). A `flaky` line marks its token in `tree`, the workspace the
+/// execution runs on, when there is one.
 fn planted_cases(
-    script: &ReplicaScript,
-    pod: &Pod,
+    pipeline: &Pipeline,
+    suffixes: &[Vec<String>],
+    planted: &[(RelativePath, Vec<u8>)],
+    mut tree: Option<&mut Tree>,
     index: Option<usize>,
-    keep: impl Fn(&str, &str) -> bool,
+    keep: &dyn Fn(&str, &str) -> bool,
 ) -> Planted {
     let mut out = Planted {
         cases: Vec::new(),
         unhandled: false,
+        marked: false,
+        lines: Vec::new(),
     };
-    if script.pipeline.fabricated {
+    if pipeline.fabricated {
         return out;
     }
-    for (path, content) in &pod.planted {
+    let failed = |shown: bool| {
+        if shown && pipeline.failures == Surface::Shown {
+            if pipeline.errors {
+                CaseOutcome::Errored
+            } else {
+                CaseOutcome::Failed
+            }
+        } else {
+            CaseOutcome::Passed
+        }
+    };
+    for (path, content) in planted {
         let file = path.as_str();
-        let routed = script
-            .suffixes
+        let routed = suffixes
             .iter()
             .position(|suffixes| suffixes.iter().any(|x| file.ends_with(x.as_str())));
         if routed.is_none() || (index.is_some() && routed != index) {
@@ -480,11 +750,25 @@ fn planted_cases(
             if !keep(file, name) {
                 continue;
             }
-            let outcome = match (kind, script.pipeline.failures) {
-                ("pass", _) | ("fail", Surface::Hidden) => CaseOutcome::Passed,
-                ("fail", Surface::Shown) => CaseOutcome::Failed,
-                ("unhandled", _) => {
-                    out.unhandled |= script.pipeline.unhandled == Surface::Shown;
+            if !pipeline.silent && matches!(kind, "pass" | "fail" | "flaky" | "snapshot") {
+                let token = tree
+                    .as_deref()
+                    .and_then(|t| token_beside(t, file, pipeline.stale))
+                    .unwrap_or_else(|| String::from("undefined"));
+                let word = name.rsplit(' ').next().unwrap_or(name);
+                out.lines.push(format!("{token} {word}"));
+            }
+            let outcome = match kind {
+                "pass" => CaseOutcome::Passed,
+                "fail" => failed(true),
+                "flaky" => {
+                    let marked = tree.as_deref_mut().is_some_and(|t| mark_token(t, file));
+                    out.marked |= marked;
+                    failed(marked)
+                }
+                "snapshot" => failed(pipeline.snapshots == Surface::Shown),
+                "unhandled" => {
+                    out.unhandled |= pipeline.unhandled == Surface::Shown;
                     CaseOutcome::Passed
                 }
                 _ => continue,
@@ -498,6 +782,45 @@ fn planted_cases(
         }
     }
     out
+}
+
+/// The planted cases of one run of a command under `pipeline`: one
+/// execution, on the pod's workspace or on a copy of it that is dropped
+/// after (`copies`), and a second one in the same way when the first had
+/// a failure or an unhandled error and the pipeline reruns; the last
+/// execution is the one reported. Every execution's tally lines go to the
+/// pod's `sent`; with `resets` the pod's workspace is put back before the
+/// rerun.
+fn run_planted(
+    pipeline: &Pipeline,
+    suffixes: &[Vec<String>],
+    pod: &mut Pod,
+    index: Option<usize>,
+    keep: &dyn Fn(&str, &str) -> bool,
+) -> Planted {
+    let execute = |pod: &mut Pod| {
+        let planted = pod.planted.clone();
+        let out = if pipeline.copies {
+            let mut copy = pod.tree.clone();
+            planted_cases(pipeline, suffixes, &planted, copy.as_mut(), index, keep)
+        } else {
+            let out = planted_cases(pipeline, suffixes, &planted, pod.tree.as_mut(), index, keep);
+            pod.written |= out.marked;
+            out
+        };
+        pod.sent.extend(out.lines.iter().cloned());
+        out
+    };
+    let pristine = pod.tree.clone();
+    let first = execute(pod);
+    if pipeline.reruns && (first.unhandled || first.cases.iter().any(is_failure)) {
+        if pipeline.resets {
+            pod.tree = pristine;
+        }
+        execute(pod)
+    } else {
+        first
+    }
 }
 
 /// The failure a planted case carries: one for a failed case, as a report
@@ -533,14 +856,20 @@ fn unhandled(suite: &str) -> ReplicaError {
 /// is green.
 fn suite_run(
     script: &ReplicaScript,
-    pod: &Pod,
+    pod: &mut Pod,
     index: usize,
 ) -> Result<(SuiteRun, bool), ReplicaError> {
     let scripted = &script.suites[index];
     if script.no_report.contains(&scripted.suite) {
         return Err(no_report(&scripted.suite));
     }
-    let planted = planted_cases(script, pod, Some(index), |_, _| true);
+    let planted = run_planted(
+        &script.pipeline,
+        &script.suffixes,
+        pod,
+        Some(index),
+        &|_, _| true,
+    );
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -568,7 +897,7 @@ fn suite_run(
 /// first suite that has one, else the planted ones.
 fn cases_of_file(
     script: &ReplicaScript,
-    pod: &Pod,
+    pod: &mut Pod,
     file: &RelativePath,
     name: Option<&str>,
 ) -> Result<Option<(String, Vec<TestCase>)>, ReplicaError> {
@@ -583,12 +912,42 @@ fn cases_of_file(
     else {
         return Ok(None);
     };
-    let planted = planted_cases(script, pod, Some(index), wanted);
+    let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
+    let planted = run_planted(&pipeline, &script.suffixes, pod, Some(index), &wanted);
     let suite = script.suites[index].suite.clone();
     if planted.unhandled {
         return Err(unhandled(&suite));
     }
     Ok((!planted.cases.is_empty()).then_some((suite, planted.cases)))
+}
+
+/// Writes `writes` into the pod's tree, in order: a file's new content,
+/// or its removal. A workspace that is not a packed tree takes none.
+fn write_into(
+    pod: &mut Pod,
+    writes: &[(RelativePath, Option<Vec<u8>>)],
+    who: &str,
+) -> Result<(), ReplicaError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let Some(tree) = pod.tree.as_mut() else {
+        return Err(failed(format!(
+            "{who} writes into the workspace, which is not a packed tree"
+        )));
+    };
+    for (path, content) in writes {
+        match content {
+            Some(bytes) => {
+                tree.insert(TreePath::from(path), bytes.clone());
+            }
+            None => {
+                tree.remove(&TreePath::from(path));
+            }
+        }
+    }
+    pod.written = true;
+    Ok(())
 }
 
 /// `bytes` beneath `dir`: `dir` and `/` start it.
@@ -724,7 +1083,19 @@ impl Replica for MemoryReplica {
             written,
             planted: Vec::new(),
             outside: BTreeSet::new(),
+            tally: brokers
+                .iter()
+                .find(|b| b.name.as_str() == TALLY_BROKER)
+                .map(|b| b.socket.clone()),
+            sent: Vec::new(),
         };
+        lock(&self.opens).push((
+            phase,
+            brokers
+                .iter()
+                .map(|b| String::from(b.name.as_str()))
+                .collect(),
+        ));
         state.pods.insert(id.clone(), pod);
         Ok(id)
     }
@@ -743,90 +1114,18 @@ impl Replica for MemoryReplica {
         let mut state = lock(&self.state);
         let index = self.pod_script(&state, pod)?;
         let script = self.entry(&state, index).clone();
-        let script = &script;
-        match selection {
-            Selection::Baseline => {
-                self.data_for(&mut state, pod, run)?;
-                if let Some(silent) = script
-                    .suites
-                    .iter()
-                    .find(|s| script.no_report.contains(&s.suite))
-                {
-                    return Err(no_report(&silent.suite));
+        let result = self.test_in(&mut state, pod, run, selection, &script);
+        // Every line the executions sent reached the tally, whatever the
+        // report came to: a socket is written before the run ends.
+        if let Some(entry) = state.pods.get_mut(pod) {
+            let sent = std::mem::take(&mut entry.sent);
+            if let (Some(tally), Some(socket)) = (&self.tally, &entry.tally) {
+                for line in sent {
+                    tally.send_to(socket, format!("{line}\n").as_bytes());
                 }
-                let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
-                let mut runs = Vec::new();
-                let mut green = true;
-                for i in 0..script.suites.len() {
-                    let (run, suite_green) = suite_run(script, entry, i)?;
-                    green &= suite_green;
-                    runs.push(run);
-                }
-                Ok(TestReport { runs, green })
-            }
-            Selection::Suite { suite } => {
-                let Some(i) = script.suites.iter().position(|s| s.suite == *suite) else {
-                    return Err(ReplicaError::Selection {
-                        detail: format!("no suite is named {suite:?}, byte for byte"),
-                    });
-                };
-                self.data_for(&mut state, pod, run)?;
-                let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
-                let (run, green) = suite_run(script, entry, i)?;
-                Ok(TestReport {
-                    runs: vec![run],
-                    green,
-                })
-            }
-            Selection::Single { file, name } => {
-                let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
-                let Some((suite, cases)) = cases_of_file(script, entry, file, Some(name))? else {
-                    return Err(ReplicaError::Selection {
-                        detail: format!("no case {name:?} in {:?}", file.as_str()),
-                    });
-                };
-                self.data_for(&mut state, pod, run)?;
-                if script.no_report.contains(&suite) {
-                    return Err(no_report(&suite));
-                }
-                Ok(selected(suite, cases))
-            }
-            Selection::File { file } => {
-                let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
-                let Some((suite, cases)) = cases_of_file(script, entry, file, None)? else {
-                    return Err(ReplicaError::Selection {
-                        detail: format!("no case in {:?}", file.as_str()),
-                    });
-                };
-                // The runner's own case for the file is no test (ADR-065,
-                // D1).
-                let named = |name: &str| {
-                    let beneath = |long: &str, short: &str| {
-                        long.strip_suffix(short)
-                            .is_some_and(|head| head.ends_with('/'))
-                    };
-                    name == file.as_str()
-                        || beneath(name, file.as_str())
-                        || (!name.is_empty() && beneath(file.as_str(), name))
-                };
-                if cases.iter().any(|c| {
-                    named(&c.name)
-                        && !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
-                }) {
-                    return Err(ReplicaError::Selection {
-                        detail: format!(
-                            "{:?} holds a case named after the file that did not fail",
-                            file.as_str()
-                        ),
-                    });
-                }
-                self.data_for(&mut state, pod, run)?;
-                if script.no_report.contains(&suite) {
-                    return Err(no_report(&suite));
-                }
-                Ok(selected(suite, cases))
             }
         }
+        result
     }
 
     fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {

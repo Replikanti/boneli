@@ -23,12 +23,13 @@ use boneli_app::{
     EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
     EnvironmentRequest, EventStore, Evidence, EvidenceError, ExecResult, ExitStatus, FailureKind,
     FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, JobFailure, LayerRef, Limits, Phase, PodLimits, PrepareReport,
-    PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
-    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError,
-    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits,
+    PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
+    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
+    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
     WorkspaceBytes, Written,
 };
 use boneli_domain::{
@@ -39,9 +40,9 @@ use boneli_domain::{
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
-    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryVerifier,
-    Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds, StepClock, Tree,
-    VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
+    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
+    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds,
+    StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -411,6 +412,118 @@ fn egress_suite(bug: EgressBug) -> Result<(), Violation> {
     contract::egress::run(egress_mutant(bug), |egress, session, host| {
         egress.inner.connect(session, host)
     })
+}
+
+// --------------------------------------------------------------------- Tally
+
+/// Which `Tally` clause the mutant breaks.
+#[derive(Clone, Copy, Debug)]
+enum TallyBug {
+    /// One socket for every session: each session's lines land in the
+    /// session opened first, as a tally that listens once.
+    SharedSocket,
+    /// A second `close` gives an empty record.
+    CloseTwiceOk,
+    /// The record is always complete, as a tally that drops what does not
+    /// fit and says nothing.
+    AlwaysComplete,
+    /// No cap on the connections held open, as a tally that accepts
+    /// every connection.
+    UnboundedConnections,
+    /// `close` ends the connections still open and reports the record
+    /// complete, as a tally that stops waiting and says nothing.
+    IgnoresOpenAtClose,
+    /// One cap over every session's held connections, as a broker that
+    /// keeps a single counter (review run 3 of #268).
+    SharedCounter,
+    /// A connection over the cap is accepted and its bytes are thrown
+    /// away with no mark: the record stays complete.
+    SilentDiscard,
+}
+
+struct TallyMutant {
+    bug: TallyBug,
+    inner: MemoryTally,
+    /// The first session opened, for `SharedSocket`, and every one closed.
+    first: Mutex<Option<TallySession>>,
+    closed: Mutex<Vec<TallySessionId>>,
+}
+
+fn tally_mutant(bug: TallyBug) -> impl Fn() -> TallyMutant {
+    move || TallyMutant {
+        bug,
+        inner: MemoryTally::new(),
+        first: Mutex::new(None),
+        closed: Mutex::new(Vec::new()),
+    }
+}
+
+impl Tally for TallyMutant {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        let session = self.inner.open()?;
+        let mut first = Mutex::lock(&self.first).expect("not poisoned");
+        if first.is_none() {
+            *first = Some(session.clone());
+        }
+        Ok(session)
+    }
+
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        let closed_before = Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .contains(&session.id);
+        if closed_before && matches!(self.bug, TallyBug::CloseTwiceOk) {
+            return Ok(TallyRecord {
+                lines: Vec::new(),
+                complete: true,
+            });
+        }
+        if matches!(self.bug, TallyBug::IgnoresOpenAtClose) {
+            self.inner.end_connections(session);
+        }
+        let mut record = self.inner.close(session)?;
+        Mutex::lock(&self.closed)
+            .expect("not poisoned")
+            .push(session.id.clone());
+        if matches!(self.bug, TallyBug::AlwaysComplete) {
+            record.complete = true;
+        }
+        Ok(record)
+    }
+}
+
+fn tally_suite(bug: TallyBug) -> Result<(), Violation> {
+    contract::tally::run(
+        tally_mutant(bug),
+        |tally, session, bytes| {
+            let target = match tally.bug {
+                TallyBug::SharedSocket => Mutex::lock(&tally.first)
+                    .expect("not poisoned")
+                    .clone()
+                    .unwrap_or_else(|| session.clone()),
+                _ => session.clone(),
+            };
+            match tally.bug {
+                TallyBug::SharedCounter
+                    if tally.inner.held_connections() >= MAX_TALLY_CONNECTIONS =>
+                {
+                    // Refused by the shared count: a line that cannot be
+                    // kept marks the record incomplete.
+                    tally.inner.send(&target, b"\xff\n");
+                }
+                TallyBug::SilentDiscard if tally.inner.held(&target) >= MAX_TALLY_CONNECTIONS => {}
+                _ => tally.inner.send(&target, bytes),
+            }
+        },
+        |tally, session| {
+            let held = tally.inner.hold(session);
+            if matches!(tally.bug, TallyBug::UnboundedConnections) {
+                // The hold is never counted.
+                tally.inner.end_connections(session);
+            }
+            held
+        },
+    )
 }
 
 // --------------------------------------------------------- EnvironmentAgent
@@ -4328,7 +4441,9 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         prepare_fails: false,
         setup_writes: Vec::new(),
         setup_links: Vec::new(),
+        baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
+        single_pipeline: None,
     }
 }
 
@@ -5219,6 +5334,7 @@ pub fn mutants() -> Vec<Mutant> {
         })
     };
     let egress = |clause, bug| mutant("Egress", clause, move || egress_suite(bug));
+    let tally = |clause, bug| mutant("Tally", clause, move || tally_suite(bug));
     all.extend([
         build_store("create-then-load", StoreBug::LazyCreate),
         build_store("append-order", StoreBug::Reversed),
@@ -5231,6 +5347,14 @@ pub fn mutants() -> Vec<Mutant> {
         egress("close-reports-its-session", EgressBug::MergedRecords),
         egress("closed-session-is-unknown", EgressBug::CloseTwiceOk),
         egress("open-of-no-host-is-refused", EgressBug::OpensNothing),
+        tally("close-reports-its-session", TallyBug::SharedSocket),
+        tally("closed-session-is-unknown", TallyBug::CloseTwiceOk),
+        tally("dropped-lines-make-it-incomplete", TallyBug::AlwaysComplete),
+        tally("connections-are-bounded", TallyBug::UnboundedConnections),
+        tally(
+            "open-connection-at-close-makes-it-incomplete",
+            TallyBug::IgnoresOpenAtClose,
+        ),
     ]);
     for &operation in contract::environment_agent::OPERATIONS {
         all.push(silent_mutant("EnvironmentAgent", operation, || {
@@ -5537,6 +5661,14 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // QA of #267: a refused host listed once per refused connection.
         mutant("Egress", "close-reports-its-session", || {
             egress_suite(EgressBug::RefusedPerConnection)
+        }),
+        // Review run 3 of #268: one cap over every session, and a
+        // connection over the cap dropped with no mark.
+        mutant("Tally", "connections-are-bounded", || {
+            tally_suite(TallyBug::SharedCounter)
+        }),
+        mutant("Tally", "connections-are-bounded", || {
+            tally_suite(TallyBug::SilentDiscard)
         }),
     ];
     all.extend(isolation_regressions());

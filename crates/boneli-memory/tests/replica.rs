@@ -91,7 +91,9 @@ fn script(min_passed: u64) -> ReplicaScript {
         suffixes: vec![vec![String::from(".test.ts")]],
         setup_writes: Vec::new(),
         setup_links: Vec::new(),
+        baseline_writes: Vec::new(),
         pipeline: Pipeline::default(),
+        single_pipeline: None,
     }
 }
 

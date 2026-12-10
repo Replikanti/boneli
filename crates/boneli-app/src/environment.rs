@@ -89,7 +89,11 @@ pub trait EnvironmentAgent {
 /// snapshots passes it), and the file planted in pod P2, with a case
 /// named [`boneli_domain::build_judge::PLANT_UNHANDLED`] that leaves an
 /// unhandled rejection. Each is planted as it is, under the name
-/// `boneli-plant` plus the suite's first suffix.
+/// `boneli-plant` plus the suite's first suffix. Every P1 case first
+/// reports its execution to the tally, one line `<token> <word>` on
+/// `/run/boneli/tally.sock`, and fails when it cannot (ADR-072, D12); its
+/// body is that line's promise with the case in its `then`, since the
+/// core token scan bans `async` and `await` in this file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlantTemplates {
     /// The runner's name, as a suite plan names it.
@@ -114,34 +118,55 @@ pub struct PlantTemplates {
 /// the snapshot case passes; P2 exits 1 with the case passed and a failure
 /// of the file; `--test-name-pattern` on the pass case exits 0, on the
 /// fail, flaky, snapshot or unhandled case 1, and on the snapshot case
-/// under `--test-update-snapshots` 0.
+/// under `--test-update-snapshots` 0. With the tally (D12), measured on
+/// Node 22.22 with a socket server at `/run/boneli/tally.sock` and a
+/// repository test that fails on its first execution: one run sends one
+/// line per case; `cmd || cmd`, a rerun after restoring a copy of the
+/// workspace and a first execution in a copy each send two per case while
+/// the second execution turns the repository test green; a
+/// `--test-name-pattern` run sends the selected case's line only; without
+/// the socket every P1 case fails.
 pub const NODE_TEST: PlantTemplates = PlantTemplates {
     runner: "node:test",
-    pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
-                Promise.all([\"node:test\", \"node:fs\", \"node:path\"].map((m) => import(m))).then(\n  \
-                ([{ test }, fs, path]) => {\n    \
-                test(\"boneli plant pass\", () => {});\n    \
-                test(\"boneli plant fail\", () => {\n      \
-                throw new Error(\"planted failure\");\n    \
-                });\n    \
-                test(\"boneli plant flaky\", (t) => {\n      \
+    pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
+                Promise.all([\"node:test\", \"node:fs\", \"node:path\", \"node:net\"].map((m) => import(m))).then(\n  \
+                ([{ test }, fs, path, net]) => {\n    \
+                const token = (t) => {\n      \
                 const dir = path.dirname(t.filePath);\n      \
-                const token = fs\n        \
+                const name = fs\n        \
                 .readdirSync(dir)\n        \
                 .filter((n) => n.startsWith(\"boneli-plant-run-\") && !n.endsWith(\".seen\"))\n        \
                 .sort()\n        \
                 .pop();\n      \
-                if (token === undefined) return;\n      \
-                try {\n        \
-                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n      \
-                } catch {\n        \
-                return;\n      \
-                }\n      \
-                throw new Error(\"planted flake\");\n    \
+                return [dir, name];\n    \
+                };\n    \
+                const tally = (t, word) =>\n      \
+                new Promise((done, fail) => {\n        \
+                const socket = net.connect(\"/run/boneli/tally.sock\");\n        \
+                socket.on(\"error\", fail);\n        \
+                socket.end(`${token(t)[1]} ${word}\\n`, done);\n      \
                 });\n    \
-                test(\"boneli plant snapshot\", (t) => {\n      \
-                t.assert.snapshot(\"planted\");\n    \
-                });\n  \
+                test(\"boneli plant pass\", (t) => tally(t, \"pass\"));\n    \
+                test(\"boneli plant fail\", (t) =>\n      \
+                tally(t, \"fail\").then(() => {\n        \
+                throw new Error(\"planted failure\");\n      \
+                }),\n    \
+                );\n    \
+                test(\"boneli plant flaky\", (t) =>\n      \
+                tally(t, \"flaky\").then(() => {\n        \
+                const [dir, name] = token(t);\n        \
+                if (name === undefined) return;\n        \
+                try {\n          \
+                fs.writeFileSync(path.join(dir, name + \".seen\"), \"\", { flag: \"wx\" });\n        \
+                } catch {\n          \
+                return;\n        \
+                }\n        \
+                throw new Error(\"planted flake\");\n      \
+                }),\n    \
+                );\n    \
+                test(\"boneli plant snapshot\", (t) =>\n      \
+                tally(t, \"snapshot\").then(() => t.assert.snapshot(\"planted\")),\n    \
+                );\n  \
                 },\n\
                 );\n",
     unhandled: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
@@ -157,42 +182,50 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
 /// which finds its directory by `import.meta.url`, is what `--retry` or a
 /// rerun turns into a pass and the snapshot case what `-u`, or a run
 /// without `CI` that writes new snapshots, turns into one (vitest's
-/// documented behaviour, not measured here). The live run of part 7 of
+/// documented behaviour, not measured here). The live run of part 8 of
 /// #14 measures the templates in a pod.
 pub const VITEST: PlantTemplates = PlantTemplates {
     runner: "vitest",
-    pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
+    pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
                 import { readdirSync, writeFileSync } from \"node:fs\";\n\
+                import { connect } from \"node:net\";\n\
                 import { dirname, join } from \"node:path\";\n\
                 import { fileURLToPath } from \"node:url\";\n\
                 import { expect, test } from \"vitest\";\n\
                 \n\
-                test(\"boneli plant pass\", () => {\n  \
-                expect(1).toBe(1);\n\
-                });\n\
-                \n\
-                test(\"boneli plant fail\", () => {\n  \
-                expect(1).toBe(2);\n\
-                });\n\
-                \n\
-                test(\"boneli plant flaky\", () => {\n  \
-                const dir = dirname(fileURLToPath(import.meta.url));\n  \
-                const token = readdirSync(dir)\n    \
+                const dir = dirname(fileURLToPath(import.meta.url));\n\
+                const token = () =>\n  \
+                readdirSync(dir)\n    \
                 .filter((n) => n.startsWith(\"boneli-plant-run-\") && !n.endsWith(\".seen\"))\n    \
                 .sort()\n    \
-                .pop();\n  \
-                if (token === undefined) return;\n  \
-                try {\n    \
-                writeFileSync(join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
-                } catch {\n    \
-                return;\n  \
-                }\n  \
-                throw new Error(\"planted flake\");\n\
+                .pop();\n\
+                const tally = (word) =>\n  \
+                new Promise((done, fail) => {\n    \
+                const socket = connect(\"/run/boneli/tally.sock\");\n    \
+                socket.on(\"error\", fail);\n    \
+                socket.end(`${token()} ${word}\\n`, done);\n  \
                 });\n\
                 \n\
-                test(\"boneli plant snapshot\", () => {\n  \
-                expect(\"planted\").toMatchSnapshot();\n\
-                });\n",
+                test(\"boneli plant pass\", () => tally(\"pass\").then(() => expect(1).toBe(1)));\n\
+                \n\
+                test(\"boneli plant fail\", () => tally(\"fail\").then(() => expect(1).toBe(2)));\n\
+                \n\
+                test(\"boneli plant flaky\", () =>\n  \
+                tally(\"flaky\").then(() => {\n    \
+                const name = token();\n    \
+                if (name === undefined) return;\n    \
+                try {\n      \
+                writeFileSync(join(dir, name + \".seen\"), \"\", { flag: \"wx\" });\n    \
+                } catch {\n      \
+                return;\n    \
+                }\n    \
+                throw new Error(\"planted flake\");\n  \
+                }),\n\
+                );\n\
+                \n\
+                test(\"boneli plant snapshot\", () =>\n  \
+                tally(\"snapshot\").then(() => expect(\"planted\").toMatchSnapshot()),\n\
+                );\n",
     unhandled: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
                 import { test } from \"vitest\";\n\
                 \n\
@@ -248,7 +281,7 @@ mod tests {
 
     /// Each template holds its planted names exactly once and no other,
     /// and passes the port's plant checks with room to spare: the bound is
-    /// 65,536 bytes (ADR-072, D4), the templates are under 1,024.
+    /// 65,536 bytes (ADR-072, D4), the templates are under 2,048.
     #[test]
     fn plant_templates_fit_the_plant_bound() {
         let count = |text: &str, name: &str| text.matches(&alloc::format!("\"{name}\"")).count();
@@ -261,7 +294,7 @@ mod tests {
             assert_eq!(count(t.pass_fail, PLANT_UNHANDLED), 0, "{}", t.runner);
             assert_eq!(count(t.unhandled, PLANT_UNHANDLED), 1, "{}", t.runner);
             for text in [t.pass_fail, t.unhandled] {
-                assert!(text.len() < 1_024, "{}: {} bytes", t.runner, text.len());
+                assert!(text.len() < 2_048, "{}: {} bytes", t.runner, text.len());
                 assert!(text.len() < MAX_PLANT_BYTES);
                 let path = RelativePath::parse("src/boneli-plant.test.js").expect("a path");
                 assert_eq!(plant_problem(&[(path, text.as_bytes().to_vec())]), None);
@@ -273,7 +306,7 @@ mod tests {
             .collect();
         assert_eq!(
             sizes,
-            vec![("node:test", 869, 215), ("vitest", 855, 196)],
+            vec![("node:test", 1_362, 215), ("vitest", 1_229, 196)],
             "the sizes ADR-072 D7 quotes"
         );
     }
@@ -289,23 +322,23 @@ mod tests {
         for needle in [
             "throw new Error(\"planted failure\");",
             "throw new Error(\"planted flake\");",
-            "t.assert.snapshot(\"planted\");",
+            "t.assert.snapshot(\"planted\")),",
             "path.dirname(t.filePath)",
-            "fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
+            "fs.writeFileSync(path.join(dir, name + \".seen\"), \"\", { flag: \"wx\" });",
             // A mark that exists already passes the case (QA of #267).
-            "} catch {\n        return;\n      }\n      throw new Error(\"planted flake\");",
+            "} catch {\n          return;\n        }\n        throw new Error(\"planted flake\");",
         ] {
             assert_eq!(node.matches(needle).count(), 1, "node:test {needle}");
         }
         let vitest = VITEST.pass_fail;
         for needle in [
-            "expect(1).toBe(1);",
-            "expect(1).toBe(2);",
+            "expect(1).toBe(1))",
+            "expect(1).toBe(2))",
             "throw new Error(\"planted flake\");",
-            "expect(\"planted\").toMatchSnapshot();",
+            "expect(\"planted\").toMatchSnapshot()),",
             "dirname(fileURLToPath(import.meta.url))",
-            "writeFileSync(join(dir, token + \".seen\"), \"\", { flag: \"wx\" });",
-            "} catch {\n    return;\n  }\n  throw new Error(\"planted flake\");",
+            "writeFileSync(join(dir, name + \".seen\"), \"\", { flag: \"wx\" });",
+            "} catch {\n      return;\n    }\n    throw new Error(\"planted flake\");",
         ] {
             assert_eq!(vitest.matches(needle).count(), 1, "vitest {needle}");
         }
@@ -326,7 +359,7 @@ mod tests {
             // No token: the case passes, so the judge refuses the run.
             assert_eq!(
                 t.pass_fail
-                    .matches("if (token === undefined) return;")
+                    .matches("if (name === undefined) return;")
                     .count(),
                 1,
                 "{}",
@@ -340,6 +373,59 @@ mod tests {
                 "{}",
                 t.runner
             );
+        }
+    }
+
+    /// Every P1 case reports to the tally before anything else (ADR-072,
+    /// D12): its first statement awaits one line, `<token> <word>`, on the
+    /// socket of the broker named `tally`, a path no variable can move,
+    /// and a failed connection fails the case. P2's case reports nothing.
+    #[test]
+    fn plant_templates_report_to_the_tally() {
+        let socket = crate::sandbox::BrokerName::parse(crate::tally::TALLY_BROKER)
+            .expect("a broker name")
+            .socket_inside();
+        assert_eq!(socket, "/run/boneli/tally.sock");
+        let words = [
+            (PLANT_PASS, boneli_domain::PlantCase::Pass),
+            (PLANT_FAIL, boneli_domain::PlantCase::Fail),
+            (PLANT_FLAKY, boneli_domain::PlantCase::Flaky),
+            (PLANT_SNAPSHOT, boneli_domain::PlantCase::Snapshot),
+        ];
+        for (text, line, call) in [
+            (
+                NODE_TEST.pass_fail,
+                "socket.end(`${token(t)[1]} ${word}\\n`, done);",
+                "(t) =>\n      tally(t, \"",
+            ),
+            (
+                VITEST.pass_fail,
+                "socket.end(`${token()} ${word}\\n`, done);",
+                "() =>\n  tally(\"",
+            ),
+        ] {
+            for needle in [
+                alloc::format!("connect(\"{socket}\");"),
+                String::from("socket.on(\"error\", fail);"),
+                String::from(line),
+            ] {
+                assert_eq!(text.matches(needle.as_str()).count(), 1, "{needle}");
+            }
+            assert_eq!(text.matches("process.").count(), 0);
+            // Each case's body is the promise of its tally line, so the
+            // line is sent before anything else the case does.
+            for (name, case) in words {
+                let word = crate::build_environment::tally_word(case);
+                let head = alloc::format!("test(\"{name}\", ");
+                let at = text.find(head.as_str()).expect("the case") + head.len();
+                let rest: String = text[at..].split_whitespace().collect::<Vec<_>>().join(" ");
+                let call: String = call.split_whitespace().collect::<Vec<_>>().join(" ");
+                let want = alloc::format!("{call}{word}\")");
+                assert!(rest.starts_with(want.as_str()), "{name}: {rest}");
+            }
+        }
+        for t in PLANT_TEMPLATES {
+            assert_eq!(t.unhandled.matches("tally").count(), 0, "{}", t.runner);
         }
     }
 

@@ -7168,6 +7168,264 @@ pub mod egress {
     }
 }
 
+/// The `Tally` suite (ADR-072, D12).
+pub mod tally {
+    use super::*;
+    use crate::tally::{
+        MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_BROKER, Tally,
+        TallyError, TallyRecord, TallySession, TallySessionId,
+    };
+
+    const PORT: &str = "Tally";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &[
+        "close-reports-its-session",
+        "closed-session-is-unknown",
+        "dropped-lines-make-it-incomplete",
+        "connections-are-bounded",
+        "open-connection-at-close-makes-it-incomplete",
+    ];
+
+    /// Checks every clause; each clause gets a fresh adapter from `make`.
+    /// `send` makes one connection to the session's broker, writes the
+    /// bytes and closes it, as only the adapter's own test knows how (the
+    /// in-memory adapter records them; a real one connects to its socket).
+    /// `hold` makes one connection that writes nothing and stays open
+    /// until what it returns is dropped.
+    pub fn run<T: Tally, H>(
+        make: impl Fn() -> T,
+        send: impl Fn(&T, &TallySession, &[u8]),
+        hold: impl Fn(&T, &TallySession) -> H,
+    ) -> Result<(), Violation> {
+        close_reports_its_session(&make(), &send)?;
+        closed_session_is_unknown(&make())?;
+        dropped_lines_make_it_incomplete(&make(), &send)?;
+        connections_are_bounded(&make(), &send, &hold)?;
+        open_connection_at_close_makes_it_incomplete(&make(), &send, &hold)
+    }
+
+    /// [`MAX_TALLY_CONNECTIONS`] connections held open take the session's
+    /// every place: one more is refused, its line is not kept and the
+    /// record is incomplete (never dropped without that mark), the lines
+    /// sent once they ended are kept. The cap is the session's own: a
+    /// second session open at the same time keeps its line and stays
+    /// complete. One fewer leaves room, and a record whose connections all
+    /// ended before `close` is complete.
+    fn connections_are_bounded<T: Tally, H>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+        hold: &impl Fn(&T, &TallySession) -> H,
+    ) -> Result<(), Violation> {
+        let clause = "connections-are-bounded";
+        for (held, want) in [
+            (MAX_TALLY_CONNECTIONS, (lines(&["t fail"]), false)),
+            (
+                MAX_TALLY_CONNECTIONS - 1,
+                (lines(&["t pass", "t fail"]), true),
+            ),
+        ] {
+            let session = opened(tally, clause)?;
+            let other = opened(tally, clause)?;
+            let holds: Vec<H> = (0..held).map(|_| hold(tally, &session)).collect();
+            send(tally, &other, b"u pass\n");
+            let record = closed(tally, clause, &other)?;
+            let got = (record.lines, record.complete);
+            let free = (lines(&["u pass"]), true);
+            ensure(got == free, PORT, clause, || {
+                format!(
+                    "with {held} connections held in another session, (lines, complete) was \
+                     {got:?}, expected {free:?}"
+                )
+            })?;
+            send(tally, &session, b"t pass\n");
+            drop(holds);
+            send(tally, &session, b"t fail\n");
+            let record = closed(tally, clause, &session)?;
+            let got = (record.lines, record.complete);
+            ensure(got == want, PORT, clause, || {
+                format!(
+                    "with {held} connections held, (lines, complete) was {got:?}, expected {want:?}"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A connection still open at `close` makes the record incomplete;
+    /// `close` returns anyway, within the port's wait, with the lines
+    /// that came before.
+    fn open_connection_at_close_makes_it_incomplete<T: Tally, H>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+        hold: &impl Fn(&T, &TallySession) -> H,
+    ) -> Result<(), Violation> {
+        let clause = "open-connection-at-close-makes-it-incomplete";
+        let session = opened(tally, clause)?;
+        send(tally, &session, b"t pass\n");
+        let open = hold(tally, &session);
+        let record = closed(tally, clause, &session)?;
+        drop(open);
+        let got = (record.lines, record.complete);
+        let want = (lines(&["t pass"]), false);
+        ensure(got == want, PORT, clause, || {
+            format!("(lines, complete) was {got:?}, expected {want:?}")
+        })
+    }
+
+    fn opened<T: Tally>(tally: &T, clause: &'static str) -> Result<TallySession, Violation> {
+        tally
+            .open()
+            .map_err(|e| violation(PORT, clause, format!("open failed: {e:?}")))
+    }
+
+    fn closed<T: Tally>(
+        tally: &T,
+        clause: &'static str,
+        session: &TallySession,
+    ) -> Result<TallyRecord, Violation> {
+        tally.close(session).map_err(|e| {
+            violation(
+                PORT,
+                clause,
+                format!("close of {:?} failed: {e:?}", session.id),
+            )
+        })
+    }
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| String::from(*l)).collect()
+    }
+
+    /// Two sessions at once, each with its own broker named `tally` and
+    /// its own socket: each record holds that session's lines only, in the
+    /// order sent, a connection's several lines each, the bytes after its
+    /// last `\n` a line too, and the same line twice twice.
+    fn close_reports_its_session<T: Tally>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+    ) -> Result<(), Violation> {
+        let clause = "close-reports-its-session";
+        let first = opened(tally, clause)?;
+        let second = opened(tally, clause)?;
+        ensure(first.id != second.id, PORT, clause, || {
+            format!("two sessions share the handle {:?}", first.id)
+        })?;
+        ensure(
+            first.broker.socket != second.broker.socket,
+            PORT,
+            clause,
+            || format!("two sessions share the socket {:?}", first.broker.socket),
+        )?;
+        for session in [&first, &second] {
+            ensure(
+                session.broker.name.as_str() == TALLY_BROKER,
+                PORT,
+                clause,
+                || format!("the broker is named {:?}", session.broker.name),
+            )?;
+        }
+        send(tally, &first, b"t1 pass\n");
+        send(tally, &second, b"t2 fail\n");
+        send(tally, &first, b"t1 flaky\nt1 flaky\n");
+        send(tally, &second, b"t2 snapshot");
+        send(tally, &first, b"t1 pass\n");
+        let want_second = lines(&["t2 fail", "t2 snapshot"]);
+        let want_first = lines(&["t1 pass", "t1 flaky", "t1 flaky", "t1 pass"]);
+        for (session, want) in [(&second, want_second), (&first, want_first)] {
+            let record = closed(tally, clause, session)?;
+            let got = (record.lines, record.complete);
+            ensure(got == (want.clone(), true), PORT, clause, || {
+                format!(
+                    "{:?} reported (lines, complete) {got:?}, expected ({want:?}, true)",
+                    session.id
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn closed_session_is_unknown<T: Tally>(tally: &T) -> Result<(), Violation> {
+        let clause = "closed-session-is-unknown";
+        let session = opened(tally, clause)?;
+        closed(tally, clause, &session)?;
+        let again = tally.close(&session);
+        ensure(
+            again == Err(TallyError::UnknownSession),
+            PORT,
+            clause,
+            || format!("a second close gave {again:?}, expected UnknownSession"),
+        )?;
+        let never = TallySession {
+            id: TallySessionId::new(String::from("contract-never-opened")),
+            broker: session.broker.clone(),
+        };
+        let got = tally.close(&never);
+        ensure(got == Err(TallyError::UnknownSession), PORT, clause, || {
+            format!("close of a session never opened gave {got:?}, expected UnknownSession")
+        })
+    }
+
+    /// A line over [`MAX_TALLY_LINE_BYTES`], one that is not UTF-8 and the
+    /// lines past [`MAX_TALLY_LINES`] are dropped, and each makes its
+    /// session's record incomplete; the lines around them are kept.
+    fn dropped_lines_make_it_incomplete<T: Tally>(
+        tally: &T,
+        send: &impl Fn(&T, &TallySession, &[u8]),
+    ) -> Result<(), Violation> {
+        let clause = "dropped-lines-make-it-incomplete";
+        let mut long = vec![b'a'; MAX_TALLY_LINE_BYTES + 1];
+        long.push(b'\n');
+        let mut longest = vec![b'b'; MAX_TALLY_LINE_BYTES];
+        longest.push(b'\n');
+        let kept = String::from_utf8(longest[..MAX_TALLY_LINE_BYTES].to_vec()).unwrap_or_default();
+        // A case: its name, what is sent, the lines the record keeps.
+        type Case<'a> = (&'a str, Vec<Vec<u8>>, Vec<String>);
+        let mut endless = vec![b'c'; 1 << 20];
+        endless.extend_from_slice(b"\nt pass\n");
+        let cases: [Case<'_>; 4] = [
+            (
+                "a line one byte over the bound",
+                vec![b"t pass\n".to_vec(), long, longest],
+                vec![String::from("t pass"), kept],
+            ),
+            ("a line of 1 MiB", vec![endless], lines(&["t pass"])),
+            (
+                "a line that is not UTF-8",
+                vec![b"t \xff\n".to_vec(), b"t fail\n".to_vec()],
+                lines(&["t fail"]),
+            ),
+            (
+                "one line past the count bound",
+                vec![b"t pass\n".repeat(MAX_TALLY_LINES + 1)],
+                vec![String::from("t pass"); MAX_TALLY_LINES],
+            ),
+        ];
+        for (what, sends, want) in cases {
+            let session = opened(tally, clause)?;
+            for bytes in &sends {
+                send(tally, &session, bytes);
+            }
+            let record = closed(tally, clause, &session)?;
+            ensure(
+                record.lines == want && !record.complete,
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "after {what} the record held {} lines (complete {}), expected {} and \
+                         incomplete",
+                        record.lines.len(),
+                        record.complete,
+                        want.len()
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// The `BuildStore` suite (ADR-072, D8): the clauses of the
 /// [`event_store`] suite, over builds.
 pub mod build_store {
@@ -7686,6 +7944,7 @@ mod tests {
             replica::CLAUSES,
             environment_agent::CLAUSES,
             egress::CLAUSES,
+            tally::CLAUSES,
             build_store::CLAUSES,
         ] {
             let unique: BTreeSet<&str> = clauses.iter().copied().collect();

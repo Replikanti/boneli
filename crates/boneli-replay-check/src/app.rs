@@ -27,21 +27,21 @@ use std::sync::{Mutex, PoisonError};
 use std::num::NonZeroU32;
 
 use boneli_app::{
-    Agent, BranchName, CheckoutId, Clock, CommitInfo, DataError, DebugReport, DebugRequest,
-    DebugTicket, DebugTicketError, EgressError, EventStore, Evidence, EvidenceError, FixRequest,
-    Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure, PreviousRunError, PullRequest,
-    RelativePath, ReplicaError, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest,
-    RunLog, RunStart, SandboxError, StoreError, TreePath, TriageReport, TriageRequest, Verifier,
-    Written,
+    Agent, BranchName, BuildEnvironmentError, CheckoutId, Clock, CommitInfo, DataError,
+    DebugReport, DebugRequest, DebugTicket, DebugTicketError, EgressError, EventStore, Evidence,
+    EvidenceError, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure,
+    PreviousRunError, PullRequest, RelativePath, ReplicaError, RepoUrl, ReproductionRequest,
+    RootCauseReport, RootCauseRequest, RunLog, RunStart, SandboxError, StoreError, TallyError,
+    TreePath, TriageReport, TriageRequest, Verifier, Written,
 };
 use boneli_app::{
     BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
     Refusal, Refusals, ServiceRefusals, SpecProblem, WorkspaceBytes,
 };
 use boneli_domain::{
-    Budget, CheckStatus, Citation, CitationStatus, CommitSha, DomainError, EventKind, EvidenceRef,
-    FixChecks, Patch, PatchLimits, RunEvent, RunId, Stage, TestStatus, Ticket, TicketSource,
-    Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CommitSha, DomainError,
+    EventKind, EvidenceRef, FixChecks, Patch, PatchLimits, RunEvent, RunId, Stage, TestStatus,
+    Ticket, TicketSource, Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentRequest, AgentScript, ForgeRequest, ForgeScript, GitCommit, MemoryAgent, MemoryEventStore,
@@ -812,6 +812,26 @@ pub fn render_app_errors() -> String {
     for error in debug_ticket {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
+    // The build's errors (ADR-072, D9), every variant.
+    let build = [
+        BuildEnvironmentError::Request {
+            detail: String::from("runner 0 has a blank name"),
+        },
+        BuildEnvironmentError::Evidence(EvidenceError::Corrupted),
+        BuildEnvironmentError::Domain(DomainError::InvalidCommitSha),
+        BuildEnvironmentError::Store(StoreError::AlreadyExists),
+        BuildEnvironmentError::Stalled(BuildEventKind::PlantsFinished),
+        BuildEnvironmentError::Leaked {
+            error: Box::new(BuildEnvironmentError::Store(StoreError::AlreadyExists)),
+            cleanup: vec![
+                String::from("releasing the prepared layer \"a\" failed: busy"),
+                String::from("releasing the prepared layer \"b\" failed: busy"),
+            ],
+        },
+    ];
+    for error in build {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
     for error in sandbox {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
@@ -835,6 +855,15 @@ pub fn render_app_errors() -> String {
         },
     ];
     for error in egress {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    let tally = [
+        TallyError::UnknownSession,
+        TallyError::Failed {
+            detail: unavailable(),
+        },
+    ];
+    for error in tally {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     // The pod spec problems of ADR-042 (D2), every variant.
