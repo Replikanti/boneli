@@ -212,8 +212,13 @@ reading the request file and answering with a fixed placeholder
 proposal); their texts are placeholders, not playbooks. The environment
 job is the first request with `ENVIRONMENT_SCHEMA` on the real Messages
 API: if the API refuses it, `environment.api_refused_schema` is `true`,
-`environment.api_refusal` holds claude's `API Error: 400 ...` text, and the test fails
-with `environment: the API refused ENVIRONMENT_SCHEMA`.
+`environment.api_refusal` holds the text around claude's `API Error: 400
+...` or `invalid_request_error`, from the job's detail, the transcript or,
+prefixed `debug log: `, claude's debug log, whichever shows it first,
+and the test fails with `environment: the API refused
+ENVIRONMENT_SCHEMA` and the same text. An excerpt that holds the token
+is never printed: the line then reads `withheld: the excerpt from <its
+source> holds the token`.
 
 **Variables.** A missing one fails the test, naming every one missing;
 the test never skips.

@@ -647,6 +647,7 @@ impl Sandbox for Observed<'_> {
 }
 
 /// One job of a live run.
+#[derive(Clone)]
 pub struct LiveJob {
     /// `triage` or `fix`.
     pub name: &'static str,
@@ -1228,26 +1229,30 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         .map(String::from_utf8_lossy)
         .unwrap_or_default();
     let debug = job.pod.as_ref().map_or("", |v| v.debug.as_str());
+    // Where the refusal shows first: the job's detail, the transcript,
+    // then claude's debug log, which the report prints nothing else of.
     let refusal = job
         .result
         .as_ref()
         .err()
-        .and_then(|d| api_refusal_line(d))
-        .or_else(|| api_refusal_line(&transcript));
-    let refused_in_debug = api_refusal_line(debug).is_some();
-    r.put(
-        format!("{j}.api_refused_schema"),
-        refusal.is_some() || refused_in_debug,
-    );
-    if let Some(line) = &refusal {
-        r.put(format!("{j}.api_refusal"), line);
-    }
-    if refusal.is_some() || refused_in_debug {
+        .and_then(|d| api_refusal_line(d).map(|l| ("the detail", l)))
+        .or_else(|| api_refusal_line(&transcript).map(|l| ("the transcript", l)))
+        .or_else(|| api_refusal_line(debug).map(|l| ("the debug log", l)));
+    r.put(format!("{j}.api_refused_schema"), refusal.is_some());
+    if let Some((source, excerpt)) = refusal {
+        // The token is checked before any excerpt is printed: the debug
+        // log may hold it (`debug_log_holds_token` is measured, not
+        // required false), and so may a transcript that fails its check.
+        let shown = if excerpt.contains(token) {
+            format!("withheld: the excerpt from {source} holds the token")
+        } else if source == "the debug log" {
+            format!("debug log: {excerpt}")
+        } else {
+            excerpt
+        };
+        r.put(format!("{j}.api_refusal"), &shown);
         r.failures.push(format!(
-            "{j}: the API refused ENVIRONMENT_SCHEMA (or another part of the request): {}",
-            refusal
-                .as_deref()
-                .unwrap_or("in the debug log only, see environment.api_refusal")
+            "{j}: the API refused ENVIRONMENT_SCHEMA (or another part of the request): {shown}"
         ));
     }
     r.require(job.result.is_ok(), format!("{j}: the job failed"));

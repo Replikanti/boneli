@@ -2661,7 +2661,12 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         live::environment(&builder, &observed, &rig.evidence, &rig.git)
     };
     let (main, side, statuses) = fake_counts(&refusing);
-    let report = live::report(&[refused], &texts, rig.token(), Vec::new());
+    let report = live::report(
+        std::slice::from_ref(&refused),
+        &texts,
+        rig.token(),
+        Vec::new(),
+    );
     let line = |label: &str| {
         report
             .lines
@@ -2684,6 +2689,83 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         report.failures.iter().any(|f| f
             .starts_with("environment: the API refused ENVIRONMENT_SCHEMA")
             && f.contains("API Error: 400 tools.0.custom.input_schema: placeholder")),
+        "T11: {:#?}",
+        report.failures
+    );
+    // Review run 3: the same refusal seen only in the debug log (the
+    // detail and the transcript rid of the refusal's words), and an
+    // excerpt that holds the token, from the refused job's own outputs.
+    let refusal_words = |text: &str| {
+        text.replace("API Error: 400", "API Note")
+            .replace("invalid_request_error", "placeholder_kind")
+    };
+    let mut debug_only = refused.clone();
+    debug_only.result = Err("a placeholder detail".to_owned());
+    debug_only.transcript = debug_only
+        .transcript
+        .as_deref()
+        .map(|t| refusal_words(&String::from_utf8_lossy(t)).into_bytes());
+    // claude's debug log of the refused job names the API's error
+    // (`API error (attempt 1/11): 400 ... invalid_request_error ...`).
+    let report = live::report(&[debug_only], &texts, rig.token(), Vec::new());
+    let line = |label: &str| {
+        report
+            .lines
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, v)| v.clone())
+    };
+    println!(
+        "real claude: T11 schema refused, debug only: api_refusal {:?}",
+        line("environment.api_refusal")
+    );
+    assert!(
+        line("environment.api_refusal").is_some_and(|l| l.starts_with("debug log: ")
+            && l.contains("invalid_request_error")
+            && l.contains("tools.0.custom.input_schema: placeholder refusal of a test")),
+        "T11: {:?}",
+        report.lines
+    );
+    assert!(
+        report.failures.iter().any(|f| f
+            .starts_with("environment: the API refused ENVIRONMENT_SCHEMA")
+            && f.contains("debug log: ")),
+        "T11: {:#?}",
+        report.failures
+    );
+    let mut with_token = refused.clone();
+    with_token.transcript = with_token.transcript.as_deref().map(|t| {
+        String::from_utf8_lossy(t)
+            .replace(
+                "placeholder refusal of a test",
+                &format!("placeholder refusal of a test {}", rig.token()),
+            )
+            .into_bytes()
+    });
+    let report = live::report(&[with_token], &texts, rig.token(), Vec::new());
+    let shown = report
+        .lines
+        .iter()
+        .map(|(l, v)| format!("{l}: {v}"))
+        .chain(report.failures.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!shown.contains(rig.token()), "T11: the token in the report");
+    let refusal = report
+        .lines
+        .iter()
+        .find(|(l, _)| l == "environment.api_refusal")
+        .map(|(_, v)| v.clone());
+    println!("real claude: T11 schema refused, token in the excerpt: api_refusal {refusal:?}");
+    assert_eq!(
+        refusal.as_deref(),
+        Some("withheld: the excerpt from the transcript holds the token"),
+        "T11"
+    );
+    assert!(
+        report.failures.iter().any(|f| f
+            .starts_with("environment: the API refused ENVIRONMENT_SCHEMA")
+            && f.ends_with("withheld: the excerpt from the transcript holds the token")),
         "T11: {:#?}",
         report.failures
     );
