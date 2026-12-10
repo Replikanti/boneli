@@ -2170,6 +2170,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `oci-acceptance` (#271): the 1 GiB at-size test
+  (`postgres_data_registered_dump_at_size`) runs alone, in a job of its
+  own per architecture (`at-size`), and the target's step skips it.
+  Beside the rest of the target, once the Documenso replica had joined
+  it, its transport reached 353.8 s of the 360 s `transfer_ms` on arm64
+  and expired it in 2 of 24 runs there, past the 180 s under which
+  ADR-056 D3's rule (2 x the slowest transport) keeps that value. Alone
+  it took 58.8-90.4 s on x86_64 and 74.9-135.2 s on arm64 (12 runs per
+  leg).
 - The replica driver (#259): the run of a suite without its
   exclusions (Cal.diy's unit suite), printed and not judged, now also
   prints vitest's unhandled-error block (at most 40 lines, under the line
