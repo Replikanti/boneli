@@ -1068,8 +1068,13 @@ call, its copy included:
 The table is from part 3b's first version, which ran the file once on
 F. A' adds one `File(p)` run with its copy to every fix gate that runs
 the file on F; from the `File(p)` row that is 0.22-0.38 s on x86_64 and
-0.19-0.26 s on arm64, so the fix gate is estimated at 6.19-7.12 s and
-5.31-6.30 s (n = 1), not yet measured on CI.
+0.19-0.26 s on arm64, an estimated 6.19-7.12 s and 5.31-6.30 s per fix
+gate (n = 1). Measured with A' in `oci-acceptance` run 48624450798,
+x86_64 / arm64: the fix gate 5.49-6.53 s / 4.94-7.16 s (8), `open`
+1.03-1.35 s / 1.07-1.41 s (26), a `File` run 0.18-0.34 s / 0.19-0.33 s
+(48), `Baseline` 0.21-0.34 s / 0.21-0.33 s (15), `close` 0.07-0.28 s /
+0.07-0.33 s (26). The second run is within the spread between runs of
+the same gate; `open` stays most of it.
 
 By hand on the dev host (x86_64, Linux 7.3, Yama scope 0 under the host
 tests' override), the same test passed with `open` 1.55-1.71 s,
