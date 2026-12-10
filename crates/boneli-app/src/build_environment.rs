@@ -1077,7 +1077,8 @@ impl BuildEnvironment<'_> {
     /// (ADR-004, D5): its cost and the difference of the readings are its
     /// usage. A first reading below the build's previous one ends the
     /// build as `JobFailed` before the step runs; a second one below the
-    /// first ends it with duration 0 and the step's cost.
+    /// first ends it with duration 0 and the step's cost, its detail
+    /// keeping a trial's exempted pulls or the step's own failure first.
     fn measured(
         &self,
         session: &mut Session,
@@ -1094,8 +1095,21 @@ impl BuildEnvironment<'_> {
         let after = self.clock.now_ms();
         session.last = Some(after);
         let Some(duration_ms) = after.checked_sub(before) else {
+            let clock = format!("the clock went backwards: {before} ms, then {after} ms");
+            // The step's result is dropped, but not what a prepare ran
+            // under an exemption (ADR-032 S5, D1): a trial's pulls lead
+            // the detail, and a failed step's detail, which leads with
+            // them already, comes first.
+            let detail = match &result {
+                Ok(Produced::Trial { exemptions, .. }) => match exempted_pulls(exemptions) {
+                    Some(pulls) => format!("{pulls}; {clock}"),
+                    None => clock,
+                },
+                Ok(_) => clock,
+                Err(failed) => format!("{failed}; then {clock}"),
+            };
             return BuildEvent::JobFailed {
-                detail: format!("the clock went backwards: {before} ms, then {after} ms"),
+                detail: cap_detail(detail),
                 usage: Usage {
                     cost_micro_usd,
                     duration_ms: 0,
@@ -2587,9 +2601,14 @@ fn hosts_problem(hosts: &[String]) -> Option<String> {
 
 /// The exempted pulls of a prepare as a failed job's detail logs them,
 /// each as `<container> <image>@<digest> under <registry> <scope>`; `None`
-/// when there were none. At most [`MAX_EXEMPTIONS`] of five fields of at
-/// most [`MAX_EXEMPTION_FIELD_BYTES`] each, so about 11 KiB escaped at
-/// most, which `cap_detail` never reaches at the head of a detail.
+/// when there were none. At most 19,323 bytes, which `cap_detail` (1 MiB)
+/// never reaches at the head of a detail: the 45-byte lead, then
+/// [`MAX_EXEMPTIONS`] (8) pulls of at most 2,408 bytes and 7 separators of
+/// 2. A pull is a container name of at most 63 bytes in quotes (65, its
+/// grammar needs no escape), the image, digest and registry of at most
+/// [`MAX_EXEMPTION_FIELD_BYTES`] (259) each, the scope's `{:?}` (its 259
+/// bytes at most 6 each when every one is a control character, `\u{1}`,
+/// and 2 quotes: 1,556) and 10 bytes of words between them.
 fn exempted_pulls(records: &[ExemptionRecord]) -> Option<String> {
     if records.is_empty() {
         return None;

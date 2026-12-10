@@ -2608,6 +2608,8 @@ struct Bloated<'a> {
     plant_pods: std::sync::Mutex<Vec<ReplicaPodId>>,
     /// Exemptions the prepare reports besides the script's.
     exemptions: Vec<PulledExemption>,
+    /// `release` fails, the layer kept.
+    release_fails: bool,
 }
 
 impl<'a> Bloated<'a> {
@@ -2619,6 +2621,7 @@ impl<'a> Bloated<'a> {
             close: None,
             plant_pods: std::sync::Mutex::new(Vec::new()),
             exemptions: Vec::new(),
+            release_fails: false,
         }
     }
 }
@@ -2734,6 +2737,11 @@ impl Replica for Bloated<'_> {
         }
     }
     fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        if self.release_fails {
+            return Err(ReplicaError::Failed {
+                detail: s("the layer is busy"),
+            });
+        }
         self.inner.release(prepared)
     }
 }
@@ -3104,10 +3112,53 @@ fn an_unwritable_event_is_its_own_error() {
     assert!(detail.contains("9000000"), "{detail}");
 }
 
-/// Review run 2 of #274, finding 1: an exempted pull ran in the Prepare
-/// pod however the trial ends (ADR-032 S5, ADR-072 D1), so a job that
-/// fails after the prepare (the egress close fails, its record breaks the
-/// contract) still logs it, first in its detail.
+/// A `Tally` whose `open` fails: run 1's `pod_run` fails as a job.
+struct TallyDown;
+
+impl Tally for TallyDown {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        Err(TallyError::Failed {
+            detail: s("the tally is gone"),
+        })
+    }
+    fn close(&self, _: &TallySession) -> Result<TallyRecord, TallyError> {
+        Err(TallyError::UnknownSession)
+    }
+}
+
+/// A `Clock` of steps of 10 ms from 1,000 whose readings from the `at`-th
+/// on (from 1) are 0.
+struct BackwardsAt {
+    at: u64,
+    reads: std::sync::Mutex<u64>,
+}
+
+impl boneli_app::Clock for BackwardsAt {
+    fn now_ms(&self) -> u64 {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        *reads += 1;
+        if *reads >= self.at {
+            0
+        } else {
+            1_000 + 10 * *reads
+        }
+    }
+}
+
+/// How a build of [`exemptions_survive_a_failure_after_the_prepare`] fails
+/// after its prepare.
+struct AfterPrepare {
+    egress: Box<dyn Egress>,
+    release_fails: bool,
+    tally_down: bool,
+    clock: Option<BackwardsAt>,
+}
+
+/// Review runs 2 and 3 of #274: an exempted pull ran in the Prepare pod
+/// however the trial ends (ADR-032 S5, ADR-072 D1), so a job that fails
+/// after the prepare logs it first in its detail: the egress close fails
+/// (and the release of the layer too), its record breaks the contract,
+/// run 1 fails as a job, or the clock goes backwards across the trial.
 #[test]
 fn exemptions_survive_a_failure_after_the_prepare() {
     let exemption = PulledExemption {
@@ -3119,42 +3170,122 @@ fn exemptions_survive_a_failure_after_the_prepare() {
             scope: s("library/"),
         },
     };
-    let egresses: Vec<(&str, Box<dyn Egress>)> = vec![
-        ("close", Box::new(CloseFails(MemoryEgress::new()))),
-        ("contract", Box::new(ExtraConnection(MemoryEgress::new()))),
+    let pull = format!(
+        "the prepare ran exempted pulls (ADR-032 S5): \"app\" {}@{} under docker.io \"library/\"; ",
+        node().image,
+        node().digest
+    );
+    let plain = || AfterPrepare {
+        egress: Box::new(MemoryEgress::new()),
+        release_fails: false,
+        tally_down: false,
+        clock: None,
+    };
+    let mut arms: Vec<(String, AfterPrepare, &str)> = vec![
+        (
+            s("close"),
+            AfterPrepare {
+                egress: Box::new(CloseFails(MemoryEgress::new())),
+                ..plain()
+            },
+            "the proxy is gone",
+        ),
+        (
+            s("close and release"),
+            AfterPrepare {
+                egress: Box::new(CloseFails(MemoryEgress::new())),
+                release_fails: true,
+                ..plain()
+            },
+            "the layer is busy",
+        ),
+        (
+            s("contract"),
+            AfterPrepare {
+                egress: Box::new(ExtraConnection(MemoryEgress::new())),
+                ..plain()
+            },
+            "which the session did not allow",
+        ),
+        (
+            s("run 1"),
+            AfterPrepare {
+                tally_down: true,
+                ..plain()
+            },
+            "the tally is gone",
+        ),
     ];
-    for (arm, egress) in egresses {
+    for at in 1..=12 {
+        arms.push((
+            format!("clock {at}"),
+            AfterPrepare {
+                clock: Some(BackwardsAt {
+                    at,
+                    reads: std::sync::Mutex::new(0),
+                }),
+                ..plain()
+            },
+            "the clock went backwards",
+        ));
+    }
+    let mut clock_hits = 0;
+    for (arm, after, says) in arms {
         let mut script = sound();
         script.egress = vec![s("registry.npmjs.org:443")];
-        let mut h = harness(
+        let h = harness(
             vec![(b"cfg".to_vec(), script)],
             vec![proposal(b"cfg", unit_plan())],
         );
-        h.egress = egress;
         let mut bloated = Bloated::new(&h.replica);
         bloated.exemptions = vec![exemption.clone()];
-        let report = judged_on(&h, &bloated);
-        let BuildOutcome::Failed { detail, .. } = outcome(&report) else {
-            panic!("{arm}: {:?}", outcome(&report));
+        bloated.release_fails = after.release_fails;
+        let tally: &dyn Tally = if after.tally_down {
+            &TallyDown
+        } else {
+            &h.tally
         };
-        let logged = h
-            .events(&report)
-            .into_iter()
-            .find_map(|e| match e {
-                BuildEvent::JobFailed { detail, .. } => Some(detail),
-                _ => None,
-            })
-            .expect("a JobFailed event");
-        assert_eq!(logged, detail, "{arm}");
-        let pull = format!(
-            "\"app\" {}@{} under docker.io \"library/\"",
-            node().image,
-            node().digest
+        let clock: &dyn boneli_app::Clock = match &after.clock {
+            Some(clock) => clock,
+            None => &h.clock,
+        };
+        let got = BuildEnvironment {
+            agent: &h.agent,
+            replica: &bloated,
+            git: h.git.as_ref(),
+            egress: after.egress.as_ref(),
+            tally,
+            builds: &h.builds,
+            evidence: &h.evidence,
+            clock,
+            ids: &h.ids,
+        }
+        .run(request(Source::Agent, 1));
+        let build = match got {
+            Ok(report) => report.build,
+            Err(BuildEnvironmentError::Leaked { .. }) => panic!("{arm}: {got:?}"),
+            Err(error) => panic!("{arm}: {error}"),
+        };
+        let events = h.builds.load(build.id()).expect("a stored log").events;
+        let recorded = events.iter().any(
+            |e| matches!(e, BuildEvent::TrialFinished { exemptions, .. } if exemptions.len() == 1),
         );
-        assert!(
-            logged.starts_with("the prepare ran exempted pulls (ADR-032 S5): ")
-                && logged.contains(&pull),
-            "{arm}: {logged}"
-        );
+        let failed = events.iter().find_map(|e| match e {
+            BuildEvent::JobFailed { detail, .. } => Some(detail.clone()),
+            _ => None,
+        });
+        let prepared = h.replica.pods_created() > 0;
+        match (arm.starts_with("clock"), failed) {
+            // The clock broke before the prepare, or the trial's event was
+            // kept: nothing to lose.
+            (true, _) if !prepared || recorded => {}
+            (_, Some(detail)) => {
+                assert!(detail.starts_with(&pull), "{arm}: {detail}");
+                assert!(detail.contains(says), "{arm}: {detail}");
+                clock_hits += usize::from(arm.starts_with("clock"));
+            }
+            (_, None) => panic!("{arm}: no JobFailed in {events:?}"),
+        }
     }
+    assert!(clock_hits >= 1, "no clock arm broke across the trial");
 }

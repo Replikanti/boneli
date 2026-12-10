@@ -878,11 +878,14 @@ whole:
 
 An exempted pull ran in the Prepare pod however the trial ends
 (ADR-032 S5, D1), so a job that fails after the prepare (the egress
-close fails, its record breaks the contract, its log's reference is
-over the bound, run 1 fails as a job) still logs every pull: its
-`JobFailed` detail starts with them, `<container> <image>@<digest>
-under <registry> <scope>` each, at most 8 of five 259 B fields, so
-`cap_detail` never reaches them (review run 2 of #274).
+close fails, the release of its layer too, its record breaks the
+contract, its log's reference is over the bound, run 1 fails as a job,
+or the clock goes backwards across the trial and its result is dropped)
+still logs every pull: its `JobFailed` detail starts with them,
+`<container> <image>@<digest> under <registry> <scope>` each. At most 8
+of them are at most 19,323 B (a scope of control characters written by
+`{:?}` at 6 B per byte is the widest field), so `cap_detail` never
+reaches them (review runs 2 and 3 of #274).
 
 The planted runs are cut last, after `tallied` and `void`, which read
 whole runs, and the cut keeps the verdict: J6 (`routing`) refuses a run
@@ -910,10 +913,10 @@ cut.
   (`\xNN` for every byte that is not printable ASCII), then up to 16
   refused-call entries (review run 2 of #274). So the cut is in the
   middle: at least the first 4,580 B (9,216 less a marker of at most
-  56 B, halved) keep what failed and how it ended, as many of the last
-  the end of the tail and the refused calls (16 entries of a
-  rule, a call and a count, far under that), and only the middle of the
-  tail is lost. `void` puts a later close or release failure in front of
+  56 B, halved) keep what failed and how it ended, and at least the last
+  4,580 B keep the end of the tail and the refused calls (16 entries of
+  a rule, a call and a count, far under 4,580 B), so only the middle of
+  the tail is lost. `void` puts a later close or release failure in front of
   the run it discards: the failure gets half of the 9 KiB and the
   discarded run's detail the rest less the words around them, each cut
   in the middle, so `void`'s own words and both ends of each part are
