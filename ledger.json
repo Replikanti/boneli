@@ -2909,7 +2909,7 @@
    "title": "Fix gate: repeated runs against causes shared by a pod and intermittent regressions",
    "epic": null,
    "order": 114,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2918,10 +2918,12 @@
    "parked": null,
    "pr": null,
    "note": "released",
-   "updated_at": "2026-12-10T22:21:14+00:00",
+   "updated_at": "2026-12-10T22:21:22+00:00",
    "priority": "P2",
    "size": "medium",
-   "deps": [],
+   "deps": [
+    17
+   ],
    "xdeps": [],
    "areas": [
     "debugger"
@@ -2930,14 +2932,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T11:22:45+00:00",
-   "issue": 232,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "01df9cee",
-   "note": null
-  },
   {
    "at": "2026-12-09T11:46:27+00:00",
    "issue": 14,
@@ -3329,6 +3323,14 @@
    "to": "ready",
    "by": "caacaf2e",
    "note": "released"
+  },
+  {
+   "at": "2026-12-10T22:21:22+00:00",
+   "issue": 279,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3354,7 +3356,7 @@
   279
  ],
  "xopen": [],
- "updated_at": "2026-12-10T22:21:14+00:00",
+ "updated_at": "2026-12-10T22:21:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
