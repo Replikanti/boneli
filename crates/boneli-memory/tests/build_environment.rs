@@ -144,6 +144,7 @@ fn sound() -> ReplicaScript {
         suffixes: vec![vec![s(".test.ts")]],
         no_report: Vec::new(),
         runner_paths: Vec::new(),
+        excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
         images: vec![node()],

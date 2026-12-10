@@ -2025,7 +2025,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `replicas/cal-diy.toml` lists `reschedule.test.ts` on both legs and
   raises `max_live_copies` from 2 to 3. New contract clause
   `excluded-files-are-declared`, failed by a mutant that drops the last
-  file: 142 clauses and 185 mutant cases over all ports.
+  file and by a regression mutant that answers from the last `prepare`
+  instead of the handle: 147 clauses and 190 mutant cases over all ports.
   `MemoryReplica`'s scripts gain `excluded`, cases the baseline never
   reports and a file run serves. The replica acceptance checks the port's
   list against the files the baseline must not report and runs each

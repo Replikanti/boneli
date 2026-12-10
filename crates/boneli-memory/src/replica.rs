@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles, ExitStatus,
-    FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
+    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
+    ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
     PLANT_TOKEN_PREFIX, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
     RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
     Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
@@ -116,9 +116,9 @@ pub struct ReplicaScript {
     /// The cases of the test files the baseline leaves out, by suite
     /// (#17, ADR-065 D7): a baseline and a suite run never report them,
     /// a single test or a file is served from them, and `excluded_files`
-    /// lists their files per suite, in this order. A script with any is
-    /// refused as a configuration an agent wrote, as with
-    /// [`ReplicaScript::exclusions`].
+    /// lists their files per suite, in this order, leaving out a suite
+    /// with no case. A script with any is refused as a configuration an
+    /// agent wrote, as with [`ReplicaScript::exclusions`].
     pub excluded: Vec<SuiteRun>,
     /// It declares operator artifacts, so it is refused as a
     /// configuration an agent wrote (ADR-070, D2).
@@ -1071,6 +1071,9 @@ impl Replica for MemoryReplica {
                 }
             }
         }
+        // A suite scripted with no case excludes no file and is not
+        // listed: the port's `files` is never empty.
+        out.retain(|e| !e.files.is_empty());
         Ok(out)
     }
 

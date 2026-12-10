@@ -769,7 +769,27 @@ fn memory_excluded_files() {
     assert_eq!(adapter.check(&operator), Ok(()));
 }
 
-/// One pass among many skipped cases does not carry a suite whose/// One pass among many skipped cases does not carry a suite whose
+/// A scripted excluded suite with no cases excludes no file, so
+/// `excluded_files` does not list it: the port's `files` is never empty
+/// (review run 1 of #270).
+#[test]
+fn memory_excluded_suite_without_cases_is_not_listed() {
+    let mut runs = excluded();
+    runs.insert(0, suite("empty", ExitStatus::Code(0), Vec::new()));
+    let s = ReplicaScript {
+        excluded: runs,
+        ..exclusion_script()
+    };
+    let a = MemoryReplica::new(vec![(b"replica".to_vec(), s)]);
+    let ws = WorkspaceBytes::new(b"workspace".to_vec());
+    let prepared = a
+        .prepare(&config(b"replica"), &ws, Some(broker("egress")))
+        .result
+        .expect("prepared");
+    assert_eq!(a.excluded_files(&prepared), Ok(excluded_files()));
+}
+
+/// One pass among many skipped cases does not carry a suite whose
 /// minimum is higher, though the other suites pass (ADR-058, D7).
 #[test]
 fn one_pass_among_skips_is_below_the_minimum() {

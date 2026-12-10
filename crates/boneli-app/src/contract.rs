@@ -5983,7 +5983,10 @@ pub mod replica {
     /// by suite, no file more and none dropped: the fix gate runs each of
     /// them alone (ADR-065, D7), so a dropped one is a file whose tests a
     /// fix can break unseen. A configuration that excludes nothing lists
-    /// nothing, and a released handle is `UnknownPrepared`.
+    /// nothing, and a released handle is `UnknownPrepared`. Both layers
+    /// are prepared before either is asked, so an adapter that answers
+    /// from its last `prepare` instead of the handle fails one of them
+    /// (review run 1 of #270).
     fn excluded_files_are_declared<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "excluded-files-are-declared";
         ensure(
@@ -5992,7 +5995,12 @@ pub mod replica {
             clause,
             || String::from("fixture: the configuration excludes no file; the clause needs one"),
         )?;
+        let plain = prepare(r, clause, &r.config)?;
         let prepared = prepare(r, clause, &r.with_exclusion)?;
+        let none = r.adapter.excluded_files(&plain);
+        ensure(none == Ok(Vec::new()), PORT, clause, || {
+            format!("excluded_files of a configuration that excludes nothing gave {none:?}")
+        })?;
         let got = r.adapter.excluded_files(&prepared);
         ensure(got.as_ref() == Ok(&r.excluded_files), PORT, clause, || {
             format!(
@@ -6011,12 +6019,7 @@ pub mod replica {
                     "excluded_files of a released layer gave {gone:?}, expected UnknownPrepared"
                 )
             },
-        )?;
-        let plain = prepare(r, clause, &r.config)?;
-        let none = r.adapter.excluded_files(&plain);
-        ensure(none == Ok(Vec::new()), PORT, clause, || {
-            format!("excluded_files of a configuration that excludes nothing gave {none:?}")
-        })
+        )
     }
 
     /// Every run has its own data, and the same run gets the same data

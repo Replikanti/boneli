@@ -2266,7 +2266,7 @@ fn runner_paths_of_a_prepared_layer() {
 /// `excluded_files` of a prepared layer: the lists of the platform the
 /// adapter prepared it for, by suite; none for a configuration that
 /// excludes nothing; unknown for a handle never issued and once released
-/// (#17, ADR-065 D7).
+/// (#17, ADR-065 D7). Both are prepared before either is asked.
 #[test]
 fn excluded_files_of_this_platform() {
     let unit = |files: &[&str]| {
@@ -2280,13 +2280,16 @@ fn excluded_files_of_this_platform() {
         ("linux/arm64", unit(&["z.test.js"])),
     ] {
         let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        // Both layers before either is asked: an answer from the last
+        // prepare instead of the handle fails one of them (review run 1
+        // of #270).
         let prepared = rig.prepare(&excluding()).expect("prepare");
+        let plain = rig.prepare(&green()).expect("prepare");
         assert_eq!(
             rig.pods.excluded_files(&prepared),
             Ok(expected),
             "{platform}"
         );
-        let plain = rig.prepare(&green()).expect("prepare");
         assert_eq!(
             rig.pods.excluded_files(&plain),
             Ok(Vec::new()),

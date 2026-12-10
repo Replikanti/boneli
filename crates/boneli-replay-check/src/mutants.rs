@@ -21,11 +21,11 @@ use boneli_app::{
     CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, Command as SandboxCommand,
     CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress,
     EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
-    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind,
-    FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin,
-    ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits,
-    PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus,
+    FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption,
+    ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase,
+    PodLimits, PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption,
+    Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
     ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
     Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
     SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
@@ -3887,6 +3887,9 @@ enum ReplicaBug {
     RunnerPathsDropLast,
     /// `excluded_files` drops the last file of the last suite.
     ExcludedFilesDropLast,
+    /// `excluded_files` answers from the last prepared layer, not from the
+    /// handle it is given (review run 1 of #270).
+    ExcludedFilesOfLastPrepared,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -3959,6 +3962,9 @@ struct ReplicaMutant {
     extra_pods: Mutex<u64>,
     /// The first data any run got (`SharedRunData`).
     first: Mutex<Option<RunData>>,
+    /// The layer the last successful `prepare` gave
+    /// (`ExcludedFilesOfLastPrepared`).
+    last_prepared: Mutex<Option<PreparedId>>,
 }
 
 impl ReplicaMutant {
@@ -4022,6 +4028,14 @@ impl Replica for ReplicaMutant {
                 report.exemptions.push(replica_exemption());
                 report
             }
+            ReplicaBug::ExcludedFilesOfLastPrepared => {
+                let report = self.inner.prepare(config, workspace, egress);
+                if let Ok(prepared) = &report.result {
+                    *Mutex::lock(&self.last_prepared).expect("not poisoned") =
+                        Some(prepared.clone());
+                }
+                report
+            }
             _ => self.inner.prepare(config, workspace, egress),
         }
     }
@@ -4048,6 +4062,12 @@ impl Replica for ReplicaMutant {
     }
 
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        if let ReplicaBug::ExcludedFilesOfLastPrepared = self.bug {
+            let last = Mutex::lock(&self.last_prepared)
+                .expect("not poisoned")
+                .clone();
+            return self.inner.excluded_files(last.as_ref().unwrap_or(prepared));
+        }
         match (self.bug, self.inner.excluded_files(prepared)) {
             (ReplicaBug::ExcludedFilesDropLast, Ok(mut suites)) => {
                 if let Some(last) = suites.last_mut() {
@@ -4756,6 +4776,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             .with_policy(policy),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
+            last_prepared: Mutex::new(None),
         },
         config: replica_config(b"replica"),
         refused: replica_config(b"format = 2"),
@@ -5707,6 +5728,14 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // that creates its pod before it checks, then refuses.
         mutant("Replica", "check-agrees-with-prepare", || {
             contract::replica::run(|| replicas(ReplicaBug::PodBeforeCheck), &ReplicaPods)
+        }),
+        // Review run 1 of #270: `excluded_files` answers from the last
+        // prepared layer, whatever handle it is given.
+        mutant("Replica", "excluded-files-are-declared", || {
+            contract::replica::run(
+                || replicas(ReplicaBug::ExcludedFilesOfLastPrepared),
+                &ReplicaPods,
+            )
         }),
         // QA of #267: a refused host listed once per refused connection.
         mutant("Egress", "close-reports-its-session", || {

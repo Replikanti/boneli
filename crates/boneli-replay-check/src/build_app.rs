@@ -840,6 +840,7 @@ pub fn sound() -> ReplicaScript {
         suffixes: vec![vec![String::from(".test.ts")]],
         no_report: Vec::new(),
         runner_paths: Vec::new(),
+        excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
         images: vec![node()],

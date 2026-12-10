@@ -855,9 +855,12 @@ is `Failed`). For that it must know the files.
   nothing. `excluded-files-are-declared` is a new clause: the fixture's
   excluding configuration gives exactly its declared list, a
   configuration without an exclusion gives none, and a released handle
-  is `UnknownPrepared`. Its mutant drops the last file. The contract
-  then counts 142 clauses and 185 mutant cases over all ports (141 and
-  184 before; `mutant_table_covers_every_clause` prints them).
+  is `UnknownPrepared`. Both configurations are prepared before either
+  handle is asked, so an adapter that answers from its last `prepare`
+  instead of the handle it is given fails (review of #270; a regression
+  mutant does exactly that). Its mutant drops the last file. The
+  contract then counts 147 clauses and 190 mutant cases over all ports
+  (146 and 189 before; `mutant_table_covers_every_clause` prints them).
 - **The acceptance** (`tests/replica/driver.rs`) requires
   `excluded_files` of the prepared layer to equal the replica's own list
   of files the baseline must not report (Cal.diy: the reschedule file;
