@@ -3947,6 +3947,12 @@ enum ReplicaBug {
     ToleratesFailedSingle,
     /// A single test counts a skipped case as a pass.
     SkippedSinglePasses,
+    /// A single test refuses the runner's failed case named after its
+    /// file as `Selection`, as before ADR-072 D15.
+    FileFailureRefused,
+    /// A single test is judged on its selected cases only, the runner's
+    /// failure of the file left out.
+    FileFailureIgnored,
     /// A file is judged by its first case only.
     FileFirstCaseOnly,
     /// A file's report drops what its cases' failures were.
@@ -4261,6 +4267,28 @@ impl Replica for ReplicaMutant {
                     green: true,
                     ..report
                 })
+            }
+            (ReplicaBug::FileFailureRefused, Ok(report))
+                if matches!(selection, Selection::Single { name, .. }
+                    if report.runs.iter().any(|run| run.cases.iter().any(|c| c.name != *name))) =>
+            {
+                Err(ReplicaError::Selection {
+                    detail: String::from("a case beside the selection was not skipped"),
+                })
+            }
+            (ReplicaBug::FileFailureIgnored, Ok(report))
+                if matches!(selection, Selection::Single { .. }) =>
+            {
+                let Selection::Single { name, .. } = selection else {
+                    return Ok(report);
+                };
+                let green = report.runs.iter().all(|run| {
+                    run.cases
+                        .iter()
+                        .filter(|c| c.name == *name)
+                        .all(|c| c.outcome == CaseOutcome::Passed)
+                });
+                Ok(TestReport { green, ..report })
             }
             (ReplicaBug::ToleratesFailedSingle, Ok(report))
                 if matches!(selection, Selection::Single { .. }) =>
@@ -4696,6 +4724,24 @@ fn replica_nonzero_script() -> ReplicaScript {
     s
 }
 
+/// The unit suite with a file whose one test passed beside the runner's
+/// failed case named after the file (ADR-072, D15).
+fn replica_file_failure_script() -> ReplicaScript {
+    let mut s = replica_script(3);
+    s.suites[0].status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+    s.suites[0].cases.push(replica_case(
+        "src/u.test.ts",
+        "rejects",
+        CaseOutcome::Passed,
+    ));
+    s.suites[0].cases.push(replica_case(
+        "src/u.test.ts",
+        "src/u.test.ts",
+        CaseOutcome::Failed,
+    ));
+    s
+}
+
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -4765,6 +4811,10 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 ),
                 (b"replica-failing".to_vec(), replica_failing_script()),
                 (b"replica-nonzero".to_vec(), replica_nonzero_script()),
+                (
+                    b"replica-file-failure".to_vec(),
+                    replica_file_failure_script(),
+                ),
                 (
                     b"replica-artifact".to_vec(),
                     ReplicaScript {
@@ -4848,6 +4898,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         skipped_single: Selection::Single {
             file: path("src/t.timezone.test.ts"),
             name: String::from("dst"),
+        },
+        file_failure: replica_config(b"replica-file-failure"),
+        file_failure_single: Selection::Single {
+            file: path("src/u.test.ts"),
+            name: String::from("rejects"),
         },
         min_passed: 3,
         max_live_copies: 2,
@@ -5257,6 +5312,14 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_file_failure = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "single-file-failure-is-not-green",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -5403,6 +5466,8 @@ pub fn mutants() -> Vec<Mutant> {
             "skipped-single-is-never-green",
             ReplicaBug::SkippedSinglePasses,
         ),
+        replica_file_failure("reported", ReplicaBug::FileFailureRefused),
+        replica_file_failure("not-green", ReplicaBug::FileFailureIgnored),
         replica("failed-file-is-never-green", ReplicaBug::FileFirstCaseOnly),
         replica("case-failures-are-carried", ReplicaBug::DropsFailures),
         replica("skipped-file-is-never-green", ReplicaBug::SkippedFilePasses),

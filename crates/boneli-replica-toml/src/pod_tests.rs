@@ -527,6 +527,12 @@ fn replicas() -> contract::replica::Replicas<Pods> {
                 + &integration(r#", "--pass=1""#, "", 1, true)),
         ),
         skipped_single: single("b.int.js", "s"),
+        file_failure: with_suites(&unit(
+            r#", "--pass=2""#,
+            r#", "--node", "--outcome=unhandled""#,
+            2,
+        )),
+        file_failure_single: single("u.test.js", "rejects"),
         min_passed: 3,
         max_live_copies: 2,
         workspace: workspace(),
@@ -1349,6 +1355,73 @@ fn file_less_cases_need_a_file_without_glob_characters() {
     let got = judge(tests, &file("t/a.test.js"), "ok", output("other"));
     assert!(
         matches!(got, Err(ReplicaError::Selection { .. })),
+        "{got:?}"
+    );
+}
+
+/// Node 22's report of an unhandled error of the selected file under its
+/// name filter (ADR-072, D15), on fake pods in Node's layout (no file on
+/// any case): the single test of the unhandled case is a report that is
+/// not green, its case passed beside a failed case named after the file,
+/// and so is the plant file. The same plant under vitest's shape (no file
+/// case, exit 1) is `NoReport`.
+#[test]
+fn single_node_unhandled_shape_is_not_green() {
+    let plant = || {
+        let config = |single: &str| {
+            with_suites(&suite(
+                "unit",
+                ".test.js",
+                r#", "--pass=2""#,
+                single,
+                2,
+                true,
+            ))
+        };
+        move |single: &str| {
+            let rig = Rig::new();
+            let pod = rig.open(&config(single)).expect("open");
+            rig.pods
+                .plant(
+                    &pod,
+                    &[(
+                        path("boneli-plant.test.js"),
+                        b"unhandled boneli plant unhandled\n".to_vec(),
+                    )],
+                )
+                .expect("planted");
+            (rig, pod)
+        }
+    };
+    let (rig, pod) = plant()(r#", "--node""#);
+    let selected = single("boneli-plant.test.js", "boneli plant unhandled");
+    let report = rig
+        .pods
+        .test(&pod, &run("r1"), &selected)
+        .expect("a report");
+    assert!(!report.green, "{report:?}");
+    assert_eq!(report.runs[0].status, ExitStatus::Code(1));
+    let cases: Vec<(&str, &str, CaseOutcome)> = report.runs[0]
+        .cases
+        .iter()
+        .map(|c| (c.file.as_str(), c.name.as_str(), c.outcome))
+        .collect();
+    assert_eq!(
+        cases,
+        [
+            ("", "boneli plant unhandled", CaseOutcome::Passed),
+            ("", "boneli-plant.test.js", CaseOutcome::Failed),
+        ]
+    );
+    let whole = rig
+        .pods
+        .test(&pod, &run("r1"), &file("boneli-plant.test.js"))
+        .expect("a report");
+    assert!(!whole.green, "{whole:?}");
+    let (rig, pod) = plant()("");
+    let got = rig.pods.test(&pod, &run("r1"), &selected);
+    assert!(
+        matches!(&got, Err(ReplicaError::NoReport { .. })),
         "{got:?}"
     );
 }

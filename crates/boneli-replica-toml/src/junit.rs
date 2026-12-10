@@ -914,6 +914,31 @@ pub(crate) fn write_vitest_shape(cases: &[TestCase]) -> String {
     out
 }
 
+/// A report in the layout of Node 22's built-in `junit` reporter, written
+/// by our own code for tests: every case directly under the root with
+/// `classname="test"` and no `file` (ADR-058, D6), so every file reads as
+/// [`NO_FILE`]; a failed case carries Node's `testCodeFailure`.
+#[cfg(test)]
+pub(crate) fn write_node_shape(cases: &[TestCase]) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>\n");
+    for c in cases {
+        let body = match c.outcome {
+            CaseOutcome::Passed => "",
+            CaseOutcome::Failed => {
+                "<failure type=\"testCodeFailure\" message=\"test failed\">test failed</failure>"
+            }
+            CaseOutcome::Errored => "<error message=\"boom\">boom</error>",
+            CaseOutcome::Skipped => "<skipped type=\"skipped\" message=\"true\"/>",
+        };
+        out.push_str(&format!(
+            "\t<testcase name=\"{}\" time=\"0.1\" classname=\"{NODE_CLASSNAME}\">{body}</testcase>\n",
+            escape(&c.name)
+        ));
+    }
+    out.push_str("</testsuites>\n");
+    out
+}
+
 /// Text content escaped: `<` and `&`, and `>` so that no `]]>` stands in
 /// it; line breaks and tabs stay raw.
 #[cfg(test)]

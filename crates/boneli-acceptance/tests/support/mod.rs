@@ -38,8 +38,8 @@ use boneli_domain::{CommitSha, EvidenceRef, Patch, UnreadablePath};
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_https::{ConnectOptions, Roots, Sha256, TlsConfig};
 use boneli_oci::{
-    AgentExemption, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore, SignaturePolicy,
-    StoreConfig, TlsDial,
+    AgentExemption, AgentPin, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore,
+    SignaturePolicy, StoreConfig, TlsDial,
 };
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs,
@@ -51,6 +51,30 @@ use boneli_workspace::{DEFAULT_MAX_NODES, Kind, PathRule, Workspace};
 /// `library/node:22`, the index boneli-oci's acceptance pins (measured
 /// 2026-11-16, ADR-009).
 pub const NODE: &str = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb";
+
+/// `library/postgres:17`, the index boneli-oci's acceptance pins (measured
+/// 2026-11-16, ADR-009).
+pub const POSTGRES: &str =
+    "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac";
+
+/// The operator's catalogue of the acceptance (ADR-072, D2): the images an
+/// agent's configuration may name, as repository and digest on
+/// `docker.io`. The store pins the same pairs (ADR-072, D15), so the
+/// loader's catalogue and the store's pins come from this one list.
+pub const AGENT_CATALOGUE: [(&str, &str); 2] =
+    [("library/node", NODE), ("library/postgres", POSTGRES)];
+
+/// [`AGENT_CATALOGUE`] as the store's agent pins (ADR-072, D15).
+pub fn agent_pins() -> Vec<AgentPin> {
+    AGENT_CATALOGUE
+        .iter()
+        .map(|(repository, digest)| AgentPin {
+            registry: String::from("docker.io"),
+            repository: String::from(*repository),
+            digest: String::from(*digest),
+        })
+        .collect()
+}
 
 /// The variable that names the shim binary, as in the shim's own host
 /// tests (ADR-050, D8).
@@ -311,6 +335,7 @@ pub fn node_image() -> Arc<NodeImage> {
     let mut config = StoreConfig::new(dial()).expect("config");
     config.signatures = SignaturePolicy::off()
         .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
+        .and_then(|p| p.with_agent_pins(agent_pins()))
         .expect("policy");
     let store = Arc::new(OciImageStore::open(&scratch.path("store"), config).expect("open"));
     let started = Instant::now();

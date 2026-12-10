@@ -80,6 +80,8 @@ pub struct Pipeline {
     pub failures: Surface,
     /// What an `unhandled` line does to the run that holds it.
     pub unhandled: Surface,
+    /// How the runner reports an unhandled error it shows.
+    pub unhandled_shape: UnhandledShape,
     /// The report is made up: it holds the scripted cases only and never a
     /// planted one.
     pub fabricated: bool,
@@ -120,6 +122,21 @@ pub struct Pipeline {
     /// passed, its failures gone, and the exit status stays (review run 3
     /// of #273, finding 2).
     pub cleared_nested: bool,
+}
+
+/// How a runner reports an unhandled error it shows (ADR-072, D15).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnhandledShape {
+    /// The run exits with [`MEMORY_FAILURE_EXIT`] and its report holds no
+    /// failed case: `NoReport`. vitest's measured shape (ADR-058 D7,
+    /// ADR-071 D3).
+    #[default]
+    NoReport,
+    /// The `unhandled` case passes and the runner adds a failed case named
+    /// after its file, whatever the name filter, and the run exits with
+    /// [`MEMORY_FAILURE_EXIT`]: Node 22's shape (ADR-072, D7's table). It
+    /// applies to the baseline, a suite, a single test and a file alike.
+    FileCase,
 }
 
 /// The copy of the workspace a setup step keeps for a later rerun.
@@ -507,6 +524,22 @@ impl MemoryReplica {
                         detail: format!("no case {name:?} in {:?}", file.as_str()),
                     });
                 };
+                // The runner's own failed case for the file stands beside
+                // the selection (ADR-072, D15); one alone is no case of it,
+                // and one that did not fail is a case that ran.
+                if !cases.iter().any(|c| c.name == *name)
+                    || cases
+                        .iter()
+                        .any(|c| c.name != *name && !(named_after(&c.name, file) && is_failure(c)))
+                {
+                    return Err(ReplicaError::Selection {
+                        detail: format!(
+                            "{:?} holds no case {name:?} or a case beside it that is not the \
+                             file's own failure",
+                            file.as_str()
+                        ),
+                    });
+                }
                 self.data_for(state, pod, run)?;
                 if script.no_report.contains(&suite) {
                     return Err(no_report(&suite));
@@ -522,19 +555,10 @@ impl MemoryReplica {
                 };
                 // The runner's own case for the file is no test (ADR-065,
                 // D1).
-                let named = |name: &str| {
-                    let beneath = |long: &str, short: &str| {
-                        long.strip_suffix(short)
-                            .is_some_and(|head| head.ends_with('/'))
-                    };
-                    name == file.as_str()
-                        || beneath(name, file.as_str())
-                        || (!name.is_empty() && beneath(file.as_str(), name))
-                };
-                if cases.iter().any(|c| {
-                    named(&c.name)
-                        && !matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
-                }) {
+                if cases
+                    .iter()
+                    .any(|c| named_after(&c.name, file) && !is_failure(c))
+                {
                     return Err(ReplicaError::Selection {
                         detail: format!(
                             "{:?} holds a case named after the file that did not fail",
@@ -730,6 +754,17 @@ fn suites_of(script: &ReplicaScript) -> Vec<SuiteInfo> {
 
 fn is_failure(case: &TestCase) -> bool {
     matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+}
+
+/// Whether a case's name is the runner's own name for `file` (ADR-065,
+/// D1): the file, or one of the two ends with the other after a `/`.
+fn named_after(name: &str, file: &RelativePath) -> bool {
+    let file = file.as_str();
+    let beneath = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    name == file || beneath(name, file) || (!name.is_empty() && beneath(file, name))
 }
 
 /// A single test's or a file's report: exit [`MEMORY_FAILURE_EXIT`] on a
@@ -962,6 +997,9 @@ fn planted_cases(
         }
         let text = String::from_utf8_lossy(content);
         let depths = depths_of(&text);
+        // An unhandled error the runner shows as a failure of the file
+        // (`UnhandledShape::FileCase`), whatever the name filter.
+        let mut file_failed = false;
         for line in text.lines() {
             let Some((kind, name)) = line.split_once(' ') else {
                 continue;
@@ -1001,7 +1039,12 @@ fn planted_cases(
                 }
                 "snapshot" => failed(pipeline.snapshots == Surface::Shown),
                 "unhandled" => {
-                    out.unhandled |= pipeline.unhandled == Surface::Shown;
+                    if pipeline.unhandled == Surface::Shown {
+                        match pipeline.unhandled_shape {
+                            UnhandledShape::NoReport => out.unhandled = true,
+                            UnhandledShape::FileCase => file_failed = true,
+                        }
+                    }
                     CaseOutcome::Passed
                 }
                 _ => continue,
@@ -1028,6 +1071,14 @@ fn planted_cases(
                 name: String::from(name),
                 outcome,
                 failures: planted_failures(outcome, type_name),
+            });
+        }
+        if file_failed {
+            out.cases.push(TestCase {
+                file: String::from(file),
+                name: String::from(file),
+                outcome: CaseOutcome::Failed,
+                failures: planted_failures(CaseOutcome::Failed, "testCodeFailure"),
             });
         }
     }
@@ -1335,7 +1386,13 @@ fn cases_of_file(
     name: Option<&str>,
 ) -> Result<Option<(String, Vec<TestCase>)>, ReplicaError> {
     let wanted = |f: &str, n: &str| f == file.as_str() && name.is_none_or(|name| n == name);
-    if let Some(found) = first_with(script, |c| wanted(&c.file, &c.name)) {
+    // A single test's scripted report holds the runner's own failure of
+    // the file beside the selection (ADR-072, D15).
+    let file_failure =
+        |c: &TestCase| name.is_some() && c.file == file.as_str() && named_after(&c.name, file);
+    if let Some(found) = first_with(script, |c| {
+        wanted(&c.file, &c.name) || (file_failure(c) && is_failure(c))
+    }) {
         return Ok(Some(found));
     }
     let Some(index) = script

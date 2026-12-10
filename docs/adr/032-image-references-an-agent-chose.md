@@ -320,7 +320,9 @@ depend on the default (S2).
     vulnerabilities included. Digest pinning still pins, but it pins
     whatever the agent chose. Narrowing it is the operator's choice (exact
     exemptions); which images the agent may use (a digest allowlist) is
-    outside #105 by its scope, recorded here only.
+    outside #105 by its scope, recorded here only. ADR-072 D2 adds that
+    list for replica configurations, and its D15 lets the store serve
+    the list's pairs warm with no request.
   - Nothing in the type system stops a future use case from marking agent
     data `Operator`. The rule "set where the reference enters" is fixed
     here and in #14's body, and the reviewer runs on every `boneli-oci`

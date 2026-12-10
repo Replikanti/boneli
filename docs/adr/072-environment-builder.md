@@ -11,8 +11,9 @@ lets such a configuration do, how the judge decides that it reports
 failures, and how the result is adopted. It amends ADR-058 D9's health
 wait (D2); ADR-058 itself is unchanged.
 
-The issue lands in eight pull requests, and each adds its decisions here
-(eight since review run 2 of part 4, which inserted part 5):
+The issue lands in nine pull requests, and each adds its decisions here
+(eight since review run 2 of part 4, which inserted part 5; nine since
+the first live runs of the acceptance, which inserted part 8):
 
 1. `Agent` configurations in the `Replica` port and the loader (D1 to
    D3);
@@ -28,8 +29,12 @@ The issue lands in eight pull requests, and each adds its decisions here
    the open case of D12);
 6. build logs in `boneli-store-fs` (D10);
 7. the `EnvironmentAgent` port on Claude Code (D11);
-8. the live acceptance on the fixture, the operator guide, and this ADR
-   accepted with the measured values.
+8. the two blockers the first live runs of part 9 measured: Node's
+   failure of the selected file in a single test, and the operator's
+   catalogue pinned in the image store (D15, numbered after D14, which
+   stays with part 9, as D12 landed before D10 and D11);
+9. the live acceptance on the fixture (D14), the operator guide, and
+   this ADR accepted with the measured values.
 
 ## Context
 
@@ -161,7 +166,7 @@ Why each rule:
   recorded, so a snapshot update turns it into a pass (J3, J5). Measured
   for `node:test` on Node 22: `cmd || cmd` and `--test-update-snapshots`.
   The `vitest` side, `--retry`, `-u` and new snapshots written without
-  `CI`, is measured in part 8's pod run.
+  `CI`, is measured in part 9's pod run.
 - **Limits as maxima.** The pod limits are the runner's resources and the
   command bounds what one run may cost; the agent picks values within
   what the operator gives the runner.
@@ -575,11 +580,12 @@ each run:
 | `node --test` on P1 with no token | 1 | flaky passed: J3 refuses |
 | `--test-name-pattern` on snapshot with `--test-update-snapshots` | 0 | snapshot passed: J5 refuses |
 | `node --test` on P2 | 1 | the case passed and a failure of the file |
+| `--test-name-pattern` on the unhandled case (P2) | 1 | the case passed and a failed case named after the file, both without a file: a report that is not green under D15 (before it, `Selection`, so J5 was unsound) |
 
 Node 22 has no option that retries a test inside the run. The `vitest`
 files, and vitest's `--retry`, `-u`, its writing of new snapshots without
 `CI` and the token under it, are measured in a pod by the live run of
-part 8; until then they rest on vitest's documented behaviour. With the
+part 9; until then they rest on vitest's documented behaviour. With the
 tally line of D12 and the own-name token filter of D13 the planted files
 are 1,401 (P1), 2,224 (the counted block, D13) and 215 bytes (P2) for
 `node:test` and 1,287, 2,077 and 196 bytes for `vitest`, at most 3.4 % of D4's
@@ -619,7 +625,7 @@ file is pinned by the same four tests.
   session that allows nothing). The suite takes a `connect` hook, since
   only the adapter's own test knows how to make a connection through it;
   the production adapter, which starts `boneli-egress`, is #32's, and
-  part 8 adds a test adapter.
+  part 9 adds a test adapter.
 - **`BuildStore`** (`create`, `append`, `load` of `BuildLog { start:
   BuildStart { limits }, events }`) and `replay_build`, as `EventStore`
   and `replay` keep runs (ADR-004, D1). Its suite has the eight clauses
@@ -1146,7 +1152,7 @@ proposal), whose check is that the API takes the schema and the adapter
 the output; T11 runs the same three jobs on the fake first, and an
 environment job the fake answers with `400` `invalid_request_error`,
 which the report must name as the API's refusal of the schema. The live
-run of a real build is part 8's (`env_builder::fixture`).
+run of a real build is part 9's (`env_builder::fixture`).
 
 **Changes against the plan.** The plan's output schema had a
 `plant_dir` per suite and the edge case `environment_output_plant_dir`;
@@ -1271,7 +1277,7 @@ execution, a socket server at the path and a fresh token:
 | `--test-name-pattern` on pass / flaky | 1, of the selected case only | the selected case |
 | `node --test` with no socket | 0 | every P1 case failed |
 
-The `vitest` file has the same statement and is measured by part 8.
+The `vitest` file has the same statement and is measured by part 9.
 
 **The count.** The use case opens a tally session before pod P1 and opens
 P1 as an `Agent` pod with that broker as its only one: the sandbox gives
@@ -1884,8 +1890,171 @@ file, 902 for Cal.diy). The cases themselves add about 0.9 s per test
 file to its first execution (measured above), so a suite of n files on
 w workers takes about 0.9 · n / w s more: about 100 s per run for
 Cal.diy's 451 files on its 4 workers. These are derived from the
-measurements named, not measured on the replicas; part 8's live run
+measurements named, not measured on the replicas; part 9's live run
 measures them.
+
+### D15. The file's own failure in a single test, and the catalogue pinned in the store (part 8)
+
+The first local runs of part 9's live acceptance (#276) ended every one
+of 16 scripted attempts refused at J5, though the fixture's own hand
+configuration, proposed as an agent's, is sound; and its third run hit
+Docker Hub's rate limit (`429`). Part 8 removes both causes. J1 to J7
+and every rule of `build_judge` are unchanged.
+
+**(a) Node's failure of the selected file in a single test.** Under
+`node:test`, the P2 template's rejection makes Node's `junit` reporter
+write the selected case `boneli plant unhandled` passed and, beside it,
+a failed case named after the file (`test/boneli-plant.test.js`, no file
+attribute), and exit 1: the shape of D7's table for `node --test` on P2,
+also under the name filter (the table's new row). ADR-058 D7's
+single-test rule took every unselected case only when skipped, so
+`verdict::single` refused the report as `Selection`; `plant_run` made
+that `PlantRun::Refused`, and J5 reads a refused run as unsound, which
+is right, since a refused run shows nothing. P2's baseline (J4) and its
+`File` run passed, because `verdict::file` already admits a failed case
+named after the file (ADR-065, D1).
+
+This decision amends ADR-058 D7's single-test rule: an unselected case
+is also taken when it is of the selected file (Node's no-file rule
+included), named after the file (`file_level`, ADR-065 D1, unchanged)
+and failed or errored: the runner's own failure of the selected file.
+Every other unselected case is still taken only when skipped, at least
+one selected case is still required (a file case alone is `Selection`,
+"holds no case of it"), and a case with no file under a selected file
+with a glob character is still `Selection`. Green is exit 0 and every
+selected case passed **and no case of the report failed or errored**.
+That last term changes no verdict that existed before, since every
+unselected case used to be skipped; it keeps the newly taken reports not
+green, also under exit 0. So no report goes from not green to green or
+back: the only reports whose result changes were `Selection` and are now
+reports that are not green, which J5's P2 rule reads as surfaced.
+`single_green_set_unchanged` pins it over 4 selected outcomes (passed,
+failed, errored, skipped) × 9 neighbours (none; a skipped, passed or
+failed neighbour; a file case passed, failed, errored or skipped;
+another file's failed case) × 3 exits (0, the failure code 1, 2) = 108
+Node reports against the old rule kept in the test: green is equal in
+all 108, the result changes in exactly the 4 × 2 × 3 = 24 whose file
+case failed or errored, and the other 84 are identical. `verdict::file`,
+the only selection #17's reproduction and fix gates use, is untouched,
+and a single command that ignores its name pattern still runs the
+file's other cases and stays `Selection`, so J5 still refuses it. The
+contract clause `single-file-failure-is-not-green` (sub-checks
+`reported` and `not-green`, one mutant each) holds both adapters to it:
+150 clauses and 194 mutant cases after this part (149 and 192 before,
+D13).
+
+vitest is not touched: vitest 3.2.7 passes the case and adds no failed
+case for it (ADR-058 D7's table), and vitest 4.1.8 in pods on both legs
+exits 1 with every case passed (ADR-071 D3's probe), which `agree`
+already makes `NoReport`; vitest writes a failed case named after the
+file only for a file that does not load, and that report holds no
+selected case, so it stays `Selection`. The vitest P2 template under
+`-t` in a pod is unmeasured until #15's first rows (D14).
+
+Rejected:
+- **Any extra failed case makes a single test not green.** It also turns
+  a whole-file or other-file run whose neighbour failed into a single
+  test that looks failed, which loses D7's statement that a case run
+  outside the selection means the selection is broken, and nothing
+  measured needs it.
+- **J5 reads the refusal.** The port's `Selection` carries only a
+  string, so J5 would parse a detail or the port error would carry a
+  report; and it breaks D7's rule that a refused run satisfies no rule.
+
+Risk: the admitted case can come from another file whose name ends in
+`/` and the selected path, the forms `file_level` shares with `File`
+(narrowing them would change the fix gate). Its only effect is "not
+green", so J5's P1 rules refuse it; for J5's P2 rule a configuration
+would have to hide unhandled errors in `single` only, ignore its file
+argument and have such a file fail only there, a form of the residual D7
+already names, the recognition of planted cases.
+
+**(b) The operator's catalogue pinned in the image store.** Every
+attempt that reaches the plants makes 6 `pull_all` calls: `prepare`,
+`open` for the trial, for runs 2 and 3, and for P1 and P2, which matches
+#276's 96 pods over 16 attempts. With two images that is 12 agent
+pulls, and ADR-032 S6 fetches the named document from the named
+repository on every agent pull, warm or cold. The counts on Docker Hub,
+derived from ADR-032 S6 (a warm agent pull is 3 requests, 1 of them a
+manifest request), ADR-009 D13 (a cold pull of one image is 2 manifest
+requests, index and platform manifest) and its anonymous limit of 100
+manifest requests per hour:
+
+| | before | after |
+| --- | --- | --- |
+| attempt that reaches the plants (12 agent pulls), warm store | 12 manifest requests (36 requests) | 0 |
+| attempt refused at the trial (2 `pull_all`, 4 pulls) | 4 | 0 |
+| 16-attempt agent build, warm store | 12 × 16 = 192 manifest requests (576 requests) | 0 |
+| the same, cold store | 192 + 2 = 194 (the first pull of each image is cold: 2 instead of 1) | 2 × 2 = 4, then 0 |
+| operator build (4 `pull_all` × 2 = 8 operator pulls) | 0 | 0 |
+| image trimmed since its last pull (ADR-025) | + 1 cold pull = 2 | 2 |
+
+A build crossed the limit during attempt 9 (12 × 8 = 96 < 100 ≤ 12 × 9 =
+108); a scripted build needs no model time, so its attempts fall within
+one hour. That these counts caused #276's `429` is inferred, not
+measured. After this part a build's count no longer depends on its
+number of attempts or pods.
+
+The operator's catalogue pairs (D2) become store pins:
+`SignaturePolicy::with_agent_pins` takes `AgentPin { registry,
+repository, digest }`; the repository and digest are read by ADR-009
+D9's grammar with nothing normalized (`node` is not `library/node`), and
+a blank registry, a malformed repository or digest and a repeated triple
+are `InvalidPolicy`; `OciImageStore::open` refuses a pin of a registry it
+does not pull from, as it refuses an exemption. An agent's reference to
+exactly a pinned registry, repository and digest resolves through the
+kept documents the way the operator's does, so its warm pull makes no
+request (`pinned_agent_pull_warm_makes_no_request`), and a cold one sends
+today's requests byte for byte (`pinned_agent_pull_cold_requests_unchanged`).
+`decide` does not read pins: S2 and S3 decide admission exactly as
+before, the exemption is still reported (S5, D1) and the origin stays
+`Agent` (S1). `open` still pulls every image again and requires
+`prepare`'s root filesystems and exemptions (ADR-058, D9, unchanged).
+
+Why it is sound: S6 exists because the store keeps documents by digest,
+so a warm store could serve `library/node@D` from a `D` that came from
+another repository. A catalogue pair is the operator's own statement
+that repository R holds digest D, and the operator's own reference to
+R@D is served warm with no request on exactly that statement (ADR-009,
+D8). A pin extends that trust to the agent's identical pair and nothing
+more: a pinned pull still needs S2's `Required` rule or an exemption and
+is checked as before (`pin_admits_nothing`,
+`pinned_required_agent_pull_warm_makes_no_request`); a cold pinned pull
+still fetches D from R; a kept document that no longer hashes to its
+digest is removed and fetched from R
+(`pinned_pull_refetches_a_corrupted_document`); and any other
+repository, digest or registry keeps S6 (`pin_covers_only_its_digest`,
+`pin_never_serves_another_repository`). It holds across builds for the
+same reason it holds within one: pins are configuration, not state, so
+unlike S6's rejected provenance record next to each document there is
+no file on disk, no sweep, no eviction or lock rule and no cap.
+
+**The main risk: a pinned agent image is trusted like the operator's
+own reference.** A wrong digest in the catalogue is served warm, a
+takedown of the image goes unnoticed while it is warm, and during a
+registry outage a pinned agent image still pulls warm, as an operator's
+does. For pinned pairs only, this replaces ADR-032's "fails closed"
+behaviour of a warm agent pull. Mitigations: a pin never admits, a cold
+pull still asks the named repository, and an unpinned agent reference
+keeps S6's request.
+
+The two images are 1,156,002,816 + 478,661,120 = 1,634,663,936 bytes
+uncompressed (ADR-009 Context, amd64), 7.6 % of the default cache
+budget of 21,488,017,408 bytes (ADR-025), so an eviction between
+attempts needs other images to fill the store first; an image trimmed
+since its last pull costs one cold pull, as before.
+
+The store's pins and the loader's catalogue come from one operator list.
+In the acceptance both are built from `support::AGENT_CATALOGUE`; in
+production #32's root builds both from the operator's configuration. A
+drift is fail-safe: a catalogue pair without a pin costs S6's manifest
+request per pull, and a pin without a catalogue pair is refused by the
+loader before any agent configuration names it.
+
+Rejected: **`ReplicaPods` reuses `prepare`'s pulls without pulling
+again.** It drops ADR-058 D9's pull at `open`, and each attempt's
+`prepare` would still cost one manifest request per image: 2 × 16 = 32
+per build.
 
 ## Consequences
 
@@ -1954,7 +2123,7 @@ measures them.
   empty, ADR-058 D10).
 - **Negative:** the `vitest` templates are not yet run in a pod, and
   their flaky and snapshot cases rest on vitest's documented `--retry`
-  and snapshot behaviour; part 8's live run measures both. A template
+  and snapshot behaviour; part 9's live run measures both. A template
   that misreports makes a build end refused, never a false green,
   because every rule asks for a planted failure to show.
 - **Negative:** a retry or a snapshot update scoped so that it skips the
@@ -2002,6 +2171,17 @@ measures them.
   judge (D7) runs, an agent configuration whose flags hide a failure
   passes the loader; the use case that runs the judge is the only caller
   that wraps agent bytes as `Agent` (D9), and no code does so before it.
+- A single test under `node:test` whose file leaves an unhandled error is
+  a report that is not green, so J5 holds for Node's shape; no green
+  verdict of `verdict::single` changed, over the 108 reports of D15 (a).
+- A build's registry requests no longer grow with its attempts and pods:
+  0 on a warm store, 4 manifest requests on a cold one for the two
+  images (D15 b).
+- **Negative:** a pinned agent image is trusted like the operator's own
+  reference: a wrong catalogue digest is served warm, a takedown goes
+  unnoticed while the image is warm, and a pinned image pulls warm
+  during a registry outage. ADR-032's fail-closed warm agent pull holds
+  for unpinned references only (D15 b).
 
 ## Alternatives considered
 
@@ -2036,12 +2216,24 @@ measures them.
 - **The judge's minimum from the trial alone.** Rejected: the lowest of
   three runs is what every later baseline has to reach; the trial's
   count alone sets a minimum a slower run misses.
+- **Any extra failed case makes a single test not green, or J5 reads the
+  port's refusal.** Rejected in D15 (a): the first blurs D7's "a case run
+  outside the selection means the selection is broken", the second
+  parses a detail string and lets a refused run satisfy a rule.
+- **`open` reuses `prepare`'s pulls.** Rejected in D15 (b): it drops
+  ADR-058 D9's pull at `open` and still costs one manifest request per
+  image per attempt.
 
 ## Accept when
 
-PR 8 of #14 has run the live acceptance on the fixture by hand: the
+PR 9 of #14 has run the live acceptance on the fixture by hand: the
 `Agent` build is `Ready` within 16 attempts, every test file with a
 passed case under the hand configuration has one under the agent's, and
 the sum of the agent configuration's lowest per-suite pass counts is at
 least the hand configuration's sum of minimums, 5. Each later part adds
-its decisions here before then.
+its decisions here before then. Part 8's two checks are green in
+`oci-acceptance` on x86_64 and arm64: the single command on the P2 case
+in `node_fixture_end_to_end` gives a report that is not green with the
+case passed and one failed case named after the file (D15 a), and the
+second pull of each pinned image in `node_and_postgres_run_in_sandbox`
+opens no connection (D15 b).
