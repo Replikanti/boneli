@@ -39,8 +39,8 @@ use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::{
     Access, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeBuilder, DEFAULT_PROXY_PORT,
-    ENV_INDIRECTION, ENV_INDIRECTION_PATH, HOME_DIR, JobKind, JobRecord, Playbook, Playbooks,
-    TOKEN_VARIABLE, VERSION, binary_tree, environment_request_json,
+    ENV_INDIRECTION, ENV_INDIRECTION_PATH, ENVIRONMENT_SCHEMA, HOME_DIR, JobKind, JobRecord,
+    Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree, environment_request_json,
 };
 use boneli_app::{
     Agent, AgentPolicy, CatalogueImage, Command, EnvironmentAgent, EnvironmentProposal,
@@ -2777,11 +2777,16 @@ fn check_env_session(what: &str, rig: &Rig, fake: &FakeApi, turns: usize) {
 /// T13 (ADR-072, D11): the environment job of `ClaudeCodeBuilder` on the
 /// pinned binary, on the fake: a proposal (after a turn that reads the
 /// request file, which must be the request `environment_request_json`
-/// gives, with neither the token nor a playbook text in it), a question,
-/// and two outputs the schema admits and the adapter refuses (a runner
-/// the request does not offer, a question that carries a
-/// configuration), which fail the job after claude ran with the
-/// transcript named and the cost charged.
+/// gives, with neither the token nor a playbook text in it), with the
+/// report naming its transcript and the schema sent as the
+/// `StructuredOutput` tool's input schema; a question; three outputs the
+/// schema refuses, each handed back to the model by claude's own check
+/// and followed by a valid one; a plan with a runner the request does not
+/// offer, passed to the build as written; and two outputs the schema
+/// admits and the adapter refuses (a configuration within 262,144
+/// characters but over 262,144 bytes, a zero-width question), which fail
+/// the job after claude ran with the transcript named and the cost
+/// charged.
 fn real_claude_runs_the_environment_job(rig: &Rig) {
     let request = env_request(rig);
     let (answer, fake, playbook, record) = env_session(
@@ -2819,6 +2824,43 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         "T13"
     );
     assert_eq!(record.job, JobKind::Environment, "T13");
+    // The report names the stored transcript (ADR-069; ADR-072, D11).
+    assert_eq!(
+        Some(&report.transcript),
+        record.transcript.clone().map(Transcript::Stored).as_ref(),
+        "T13"
+    );
+    // claude hands the schema to the API as its StructuredOutput tool's
+    // input schema, unchanged.
+    let schema = boneli_json::parse(
+        ENVIRONMENT_SCHEMA.as_bytes(),
+        &boneli_json::Limits::new(1 << 16, 16, 1 << 12).expect("limits"),
+    )
+    .expect("the schema");
+    let sent: Vec<boneli_json::Value> = fake
+        .main_requests()
+        .iter()
+        .filter_map(|(_, body)| {
+            body.get("tools")
+                .and_then(boneli_json::Value::as_array)?
+                .iter()
+                .find(|t| {
+                    t.get("name").and_then(boneli_json::Value::as_str) == Some("StructuredOutput")
+                })
+                .and_then(|t| t.get("input_schema"))
+                .cloned()
+        })
+        .collect();
+    println!(
+        "real claude: T13 StructuredOutput tool in {} of {} main-loop requests, schema as sent: {}",
+        sent.len(),
+        fake.main_requests().len(),
+        sent.first()
+            .map(|v| boneli_json::to_string(v).unwrap_or_default())
+            .unwrap_or_default()
+    );
+    assert!(!sent.is_empty(), "T13: no StructuredOutput tool");
+    assert!(sent.iter().all(|v| *v == schema), "T13: the schema as sent");
     let results = fake.tool_results();
     assert_eq!(results.len(), 1, "T13: {results:?}");
     let expected = environment_request_json(&rig.repo, &request).expect("request");
@@ -2854,16 +2896,100 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
     );
     drop(fake);
 
-    for (tag, output, named) in [
+    // Review run 1 of PR #275, finding 2: outputs the schema refuses
+    // (a proposal that also asks, a proposal without plans, a question of
+    // 1,025 characters, over its 1,024 but within the adapter's 4,096
+    // bytes) are handed back to the model by claude's own check, and the
+    // job ends with the next, valid output.
+    let valid = env_output(
+        "proposal",
+        "name = \"app\"\n",
+        vec![("unit", "node:test")],
+        "",
+    );
+    let long = "q".repeat(1_025);
+    for (tag, wrong) in [
         (
-            "runner",
-            env_output("proposal", "x = 1\n", vec![("unit", "jest")], ""),
-            "suites[0].runner",
+            "variant",
+            env_output(
+                "proposal",
+                "name = \"app\"\n",
+                vec![("unit", "node:test")],
+                "none",
+            ),
         ),
         (
-            "exclusive",
-            env_output("question", "x = 1\n", Vec::new(), "Why?"),
-            "config is not empty",
+            "empty-plans",
+            env_output("proposal", "name = \"app\"\n", Vec::new(), ""),
+        ),
+        (
+            "long-question",
+            env_output("question", "", Vec::new(), &long),
+        ),
+    ] {
+        let (answer, fake, _, _) = env_session(rig, tag, vec![wrong, valid.clone()], &request);
+        let results = fake.tool_results();
+        println!("real claude: T13 schema {tag}: tool results {results:?}");
+        check_env_session(tag, rig, &fake, 2);
+        assert_eq!(results.len(), 1, "T13 {tag}: {results:?}");
+        assert!(results[0].1, "T13 {tag}: not an error: {results:?}");
+        assert!(
+            results[0]
+                .2
+                .contains("Output does not match required schema"),
+            "T13 {tag}: {results:?}"
+        );
+        let proposal = answer
+            .map(|r| r.proposal)
+            .map_err(|f| f.detail().to_owned());
+        println!("real claude: T13 schema {tag}: outcome {proposal:?}");
+        assert!(
+            matches!(proposal, Ok(EnvironmentProposal::Config { .. })),
+            "T13 {tag}: {proposal:?}"
+        );
+        drop(fake);
+    }
+
+    // Plans the build cannot plant reach it as written: its `Check`
+    // refuses them with feedback for another attempt (D11).
+    let (answer, fake, _, _) = env_session(
+        rig,
+        "unplantable",
+        vec![env_output(
+            "proposal",
+            "x = 1\n",
+            vec![("unit", "jest")],
+            "",
+        )],
+        &request,
+    );
+    check_env_session("unplantable", rig, &fake, 1);
+    assert_eq!(
+        answer
+            .map(|r| r.proposal)
+            .map_err(|f| f.detail().to_owned()),
+        Ok(EnvironmentProposal::Config {
+            bytes: b"x = 1\n".to_vec(),
+            suites: vec![SuitePlan {
+                suite: "unit".to_owned(),
+                runner: "jest".to_owned(),
+            }],
+        }),
+        "T13 unplantable"
+    );
+    drop(fake);
+
+    let wide = "é".repeat(131_073);
+    for (tag, output, named) in [
+        (
+            "config-bytes",
+            env_output("proposal", &wide, vec![("unit", "node:test")], ""),
+            "config is 262146 bytes, over 262144",
+        ),
+        (
+            "zero-width",
+            env_output("question", "", Vec::new(), "\u{200b}"),
+            "question is blank",
         ),
     ] {
         let (answer, fake, _, record) = env_session(rig, tag, vec![output], &request);

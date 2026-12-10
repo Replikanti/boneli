@@ -23,7 +23,7 @@ use boneli_app::{BuildLog, BuildStart, ExcludedFiles, StoreError};
 use boneli_domain::{
     AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildId,
     BuildOutcome, BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun,
-    PlantSelection, RunId, SuitePlan, TrialStep, UnreadablePath,
+    PlantSelection, RunId, SuitePlan, Transcript, TrialStep, UnreadablePath,
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
@@ -184,12 +184,18 @@ fn unit_plan() -> Vec<SuitePlan> {
     }]
 }
 
+/// The transcript reference every scripted job of these tests names.
+fn job_transcript() -> Transcript {
+    Transcript::Stored(boneli_domain::EvidenceRef::parse("sha256:job-transcript").expect("ref"))
+}
+
 fn proposal(bytes: &[u8], plans: Vec<SuitePlan>) -> Response<ProposalReport> {
     Response::Answer(ProposalReport {
         proposal: EnvironmentProposal::Config {
             bytes: bytes.to_vec(),
             suites: plans,
         },
+        transcript: job_transcript(),
         cost_micro_usd: AGENT_COST,
     })
 }
@@ -197,6 +203,7 @@ fn proposal(bytes: &[u8], plans: Vec<SuitePlan>) -> Response<ProposalReport> {
 fn question(text: &str) -> Response<ProposalReport> {
     Response::Answer(ProposalReport {
         proposal: EnvironmentProposal::Question { text: s(text) },
+        transcript: job_transcript(),
         cost_micro_usd: AGENT_COST,
     })
 }
@@ -2514,6 +2521,61 @@ fn logged_plans(h: &Harness, report: &BuildReport) -> Vec<SuitePlan> {
             _ => None,
         })
         .expect("a proposal")
+}
+
+/// Review run 1 of PR #275, finding 3: the build log names the
+/// transcript of the job that wrote each proposal, a configuration and a
+/// question alike (ADR-069; ADR-072, D11).
+#[test]
+fn the_proposal_names_its_transcript() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let report = h.run(request(Source::Agent, 1));
+    let named: Vec<Transcript> = h
+        .events(&report)
+        .into_iter()
+        .filter_map(|e| match e {
+            BuildEvent::ProposalWritten { transcript, .. } => Some(transcript),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, vec![job_transcript()]);
+    let h = harness(Vec::new(), vec![question("Which image?")]);
+    let report = h.run(request(Source::Agent, 1));
+    assert!(h.events(&report).iter().any(|e| matches!(
+        e,
+        BuildEvent::ProposalWritten { transcript, .. } if *transcript == job_transcript()
+    )));
+}
+
+/// A transcript reference over `MAX_EVIDENCE_REF_BYTES` fails the job, as
+/// every other reference does (D10): the cost is charged and no
+/// proposal is logged.
+#[test]
+fn a_transcript_reference_over_the_bound_fails_the_job() {
+    let long = format!("sha256:{}", "a".repeat(boneli_app::MAX_EVIDENCE_REF_BYTES));
+    let over = Response::Answer(ProposalReport {
+        proposal: EnvironmentProposal::Question {
+            text: s("Which image?"),
+        },
+        transcript: Transcript::Stored(boneli_domain::EvidenceRef::parse(&long).expect("ref")),
+        cost_micro_usd: AGENT_COST,
+    });
+    let h = harness(Vec::new(), vec![over]);
+    let report = h.run(request(Source::Agent, 1));
+    let BuildOutcome::Failed { detail, .. } = outcome(&report) else {
+        panic!("{:?}", outcome(&report));
+    };
+    assert!(detail.contains("transcript"), "{detail}");
+    assert!(detail.contains("over the 1024"), "{detail}");
+    assert!(
+        !h.events(&report)
+            .iter()
+            .any(|e| matches!(e, BuildEvent::ProposalWritten { .. }))
+    );
+    assert_eq!(report.build.spent().cost_micro_usd, AGENT_COST);
 }
 
 /// Review run 1 of #274, finding 1: a question of any length ends the

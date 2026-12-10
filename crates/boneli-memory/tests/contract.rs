@@ -146,6 +146,7 @@ fn environment_agent_answers_in_order() {
         proposal: EnvironmentProposal::Question {
             text: String::from("which image?"),
         },
+        transcript: boneli_domain::Transcript::NotProduced,
         cost_micro_usd: 7,
     };
     let agent = MemoryEnvironmentAgent::new(vec![Response::Answer(question.clone())]);

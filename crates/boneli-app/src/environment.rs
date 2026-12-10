@@ -13,7 +13,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use boneli_domain::{AttemptFeedback, CommitSha, SuitePlan};
+use boneli_domain::{AttemptFeedback, CommitSha, SuitePlan, Transcript};
 
 use crate::job::JobFailure;
 use crate::replica::AgentPolicy;
@@ -61,6 +61,10 @@ pub enum EnvironmentProposal {
 pub struct ProposalReport {
     /// The proposal.
     pub proposal: EnvironmentProposal,
+    /// The job's transcript in `Evidence`, or why there is none: the build
+    /// log names it in `ProposalWritten` (ADR-069; ADR-072, D11). A
+    /// reference over `MAX_EVIDENCE_REF_BYTES` fails the job (D10).
+    pub transcript: Transcript,
     /// What the job cost, in micro-USD.
     pub cost_micro_usd: u64,
 }

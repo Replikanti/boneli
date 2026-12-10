@@ -480,6 +480,7 @@ fn oversized_answers_end_builds_on_disk() {
         let store = FsStore::open(&root).expect("open");
         let agent = MemoryEnvironmentAgent::new(vec![Response::Answer(ProposalReport {
             proposal,
+            transcript: boneli_domain::Transcript::NotRun,
             cost_micro_usd: 1,
         })]);
         let tally = std::sync::Arc::new(MemoryTally::new());

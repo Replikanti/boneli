@@ -153,21 +153,27 @@ holds `job` (`propose_environment`), `repository`, `commit`, `attempt`,
 `policy` (`platform`, `egress`, `images` with their digests, `max_pod`,
 `max_command`), `runners`, `previous` and `last_config` (the previous
 proposal's text, `null` on the first attempt). Each `previous` entry has
-`attempt`, `step` or `rule` and `suite`, `detail` (at most 8,192 bytes),
+`attempt`, `step` or `rule` and `suite`, `detail` (at most 8,192 bytes,
+cut in the middle so both ends stay),
 `passed` per suite, `refused_hosts` and `refused_hosts_left_out`: only
 what the build hands over, never the counted cases' names or files.
-The largest request the build's bounds allow is 6,406,782 bytes, so the
+The largest request the build's bounds allow is 6,405,387 bytes, so the
 environment's `tmp_bytes` must hold that besides claude's own files.
 
 The answer is the structured output of `ENVIRONMENT_SCHEMA`: `kind`
 (`proposal` or `question`), `config`, `suites` (`name`, `runner`) and
-`question`, every member present. A proposal: a configuration of at most
-262,144 bytes, 1 to 16 plans, each naming a suite (`[a-z0-9-]`, 1 to 63
-bytes) once and one of the request's runners, and an empty question. A
-question: at most 4,096 bytes, an empty configuration and no plans. An
-answer outside these rules, or one that holds the token or a playbook
-text, fails the job, which ends the build. The job's transcript is in
-`ClaudeCodeBuilder::records()`.
+`question`, every member present, one closed variant per kind. A
+proposal: a configuration of at most 262,144 bytes that is not blank, its
+plans, and an empty question. A question: at most 1,024 characters (and
+4,096 bytes), not blank, with an empty configuration and no plans.
+claude checks each answer against the schema in the pod and lets the
+model correct one that does not match. The plans go to the build as
+written; the build refuses one it cannot plant (more than 16, a suite
+with no plan or two, a suite the configuration lacks, a runner it has no
+templates for) and gives the agent another attempt. An answer the
+adapter refuses, or one that holds the token or a playbook text, fails
+the job, which ends the build. The report names the job's transcript,
+and the build log keeps that reference with the proposal.
 
 ## The token
 

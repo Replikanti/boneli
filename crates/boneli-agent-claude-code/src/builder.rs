@@ -21,6 +21,8 @@
 
 use std::fmt;
 
+use boneli_domain::Transcript;
+
 use boneli_app::{
     EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, Evidence, Git, JobFailure, Limits,
     ProposalReport, RepoUrl, Sandbox,
@@ -140,9 +142,8 @@ impl EnvironmentAgent for ClaudeCodeBuilder<'_> {
             test: None,
             request: &request_file,
         })?;
-        let proposal =
-            environment_proposal(done.result.structured_output.as_ref(), &request.runners)
-                .map_err(|e| self.jobs.after(&done, &e.to_string()))?;
+        let proposal = environment_proposal(done.result.structured_output.as_ref())
+            .map_err(|e| self.jobs.after(&done, &e.to_string()))?;
         // Every text the proposal hands to the build: the configuration
         // and its plans, or the question (ADR-053, D3 and D10).
         let texts: Vec<&[u8]> = match &proposal {
@@ -164,6 +165,7 @@ impl EnvironmentAgent for ClaudeCodeBuilder<'_> {
         }
         Ok(ProposalReport {
             proposal,
+            transcript: Transcript::Stored(done.transcript.clone()),
             cost_micro_usd: done.charged,
         })
     }
@@ -466,7 +468,11 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].job, JobKind::Environment);
         assert_eq!(records[0].playbook_id, "env");
-        assert!(records[0].transcript.is_some());
+        // Review run 1 of PR #275, finding 3: the report names the stored
+        // transcript, which the build log keeps (ADR-069; ADR-072, D11).
+        let stored = records[0].transcript.clone().expect("a stored transcript");
+        assert_eq!(report.transcript, Transcript::Stored(stored.clone()));
+        assert!(world.evidence.inner.get(&stored).is_ok());
         assert!(world.all_destroyed());
         // The pod: an agent pod of the commit's tree, the binary layer
         // added, the egress broker.
@@ -550,21 +556,17 @@ mod tests {
     /// member, never its text.
     #[test]
     fn refused_outputs_fail_the_job() {
-        let seventeen: Vec<String> = (0..17)
-            .map(|i| format!(r#"{{"name":"s{i}","runner":"vitest"}}"#))
-            .collect();
+        let wide = "é".repeat(131_073);
         let cases = [
             (
                 format!(
-                    r#"{{"kind":"proposal","config":"x = 1\n","suites":[{}],"question":""}}"#,
-                    seventeen.join(",")
+                    r#"{{"kind":"proposal","config":"{wide}","suites":[{{"name":"unit","runner":"vitest"}}],"question":""}}"#
                 ),
-                "17 suite plans",
+                "config is 262146 bytes, over 262144",
             ),
             (
-                r#"{"kind":"proposal","config":"x = 1\n","suites":[{"name":"unit","runner":"jest"}],"question":""}"#
-                    .to_owned(),
-                "suites[0].runner",
+                r#"{"kind":"question","config":"","suites":[],"question":"\u200b"}"#.to_owned(),
+                "question is blank",
             ),
             (
                 r#"{"kind":"proposal","config":"x = 1\n","suites":[{"name":"unit","runner":"vitest","plant_dir":"src"}],"question":""}"#
@@ -616,6 +618,40 @@ mod tests {
                 .contains("the result has no structured_output"),
             "{failure:?}"
         );
+    }
+
+    /// Review run 1 of PR #275, finding 2: plans the build cannot plant
+    /// (17 of them, two for one suite, a runner the request does not
+    /// offer) reach the build as written, whose `Check` refuses them with
+    /// feedback for another attempt; failing the job here would end the
+    /// build (ADR-072, D9 and D11).
+    #[test]
+    fn plans_go_to_the_build_as_written() {
+        let seventeen: Vec<String> = (0..17)
+            .map(|i| format!(r#"{{"name":"s{i}","runner":"vitest"}}"#))
+            .collect();
+        for (suites, count) in [
+            (seventeen.join(","), 17),
+            (
+                r#"{"name":"unit","runner":"vitest"},{"name":"unit","runner":"node:test"}"#
+                    .to_owned(),
+                2,
+            ),
+            (r#"{"name":"unit","runner":"jest"}"#.to_owned(), 1),
+        ] {
+            let output = format!(
+                r#"{{"kind":"proposal","config":"x = 1\n","suites":[{suites}],"question":""}}"#
+            );
+            let world = world_with(answering(&output), |_| {}, &first());
+            let report = world
+                .builder()
+                .propose_environment(&first())
+                .expect("passed on");
+            let EnvironmentProposal::Config { suites: plans, .. } = report.proposal else {
+                panic!("{report:?}");
+            };
+            assert_eq!(plans.len(), count, "{suites}");
+        }
     }
 
     /// Edge case (ADR-053 D10): a playbook text in the proposal, made

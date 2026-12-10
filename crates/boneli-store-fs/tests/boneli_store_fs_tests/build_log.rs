@@ -456,8 +456,8 @@ fn largest_bounded_events_fit() {
     };
     use boneli_domain::build_judge::PLANT_RUNS;
     use boneli_domain::{
-        BuildSource, CommitSha, EgressSummary, ExemptionRecord, Proposal, SuitePlan, TrialResult,
-        TrialStep,
+        BuildSource, CommitSha, EgressSummary, ExemptionRecord, Proposal, SuitePlan, Transcript,
+        TrialResult, TrialStep,
     };
     let refused = |detail: usize| TrialResult::Refused {
         step: TrialStep::Planted,
@@ -509,12 +509,14 @@ fn largest_bounded_events_fit() {
                     MAX_BUILD_SUITES + 1
                 ],
             },
+            transcript: Transcript::Stored(longest_ref()),
             usage: most_usage(),
         },
         BuildEvent::ProposalWritten {
             proposal: Proposal::Question {
                 text: escaped(MAX_DETAIL_BYTES),
             },
+            transcript: Transcript::Stored(longest_ref()),
             usage: most_usage(),
         },
         BuildEvent::TrialFinished {

@@ -40,8 +40,8 @@
 //!   `rule` is `null`, or `step` is `null` and `rule` the judge's rule
 //!   (`repeat`, `integrity`, `baseline_surfaces`,
 //!   `baseline_sees_unhandled`, `single_surfaces`, `routing`, `counted`),
-//!   with `suite` the suite it failed on or `null`; `detail` is cut to
-//!   [`MAX_FEEDBACK_DETAIL_BYTES`];
+//!   with `suite` the suite it failed on or `null`; `detail` is cut in
+//!   the middle to [`MAX_FEEDBACK_DETAIL_BYTES`];
 //! - `last_config`: the previous attempt's configuration as it was
 //!   proposed, `null` on attempt 1.
 //!
@@ -50,7 +50,8 @@
 
 use std::fmt;
 
-use boneli_app::{EnvironmentRequest, RepoUrl, cap_text};
+use boneli_app::build_bounds::cap_middle;
+use boneli_app::{EnvironmentRequest, RepoUrl};
 use boneli_domain::{
     AttemptFeedback, AttemptRefusal, CommitSha, JudgeRule, Ticket, TicketSource, TrialStep,
 };
@@ -64,10 +65,12 @@ pub const REQUEST_FORMAT: &str = "boneli-agent-request 1";
 /// The environment job's request format tag (ADR-072, D11).
 pub const ENVIRONMENT_REQUEST_FORMAT: &str = "boneli-environment-request 1";
 
-/// The longest feedback detail a request carries, in bytes: twice the
-/// 4,096-byte output tail ADR-058 D9 gives a command in a detail, room for
-/// that tail and the step's own words (ADR-072, D6 and D11). A longer one
-/// is cut by `boneli_app::cap_text` with its marker.
+/// The longest feedback detail a request carries, in bytes (ADR-072, D6
+/// and D11). A longer one is cut in the middle by
+/// `boneli_app::build_bounds::cap_middle`, so its head (the step and how
+/// it ended) and its end (the last output lines, the refused calls) stay:
+/// a step's detail holds the last 4,096 bytes of its output escaped, up to
+/// four times that, and what the agent needs is at both ends.
 pub const MAX_FEEDBACK_DETAIL_BYTES: usize = 8_192;
 
 /// What one job is asked.
@@ -220,8 +223,8 @@ pub fn environment_request_json(
 }
 
 /// One earlier attempt as the request gives it: the members the build
-/// handed over, in the order of the module docs, the detail cut to
-/// [`MAX_FEEDBACK_DETAIL_BYTES`]. The attempt's evidence reference is left
+/// handed over, in the order of the module docs, the detail cut in the
+/// middle to [`MAX_FEEDBACK_DETAIL_BYTES`]. The attempt's evidence reference is left
 /// out.
 fn feedback_value(feedback: &AttemptFeedback) -> Value {
     let (step, rule, suite, detail) = match &feedback.refusal {
@@ -255,7 +258,7 @@ fn feedback_value(feedback: &AttemptFeedback) -> Value {
     object.insert("suite", suite);
     object.insert(
         "detail",
-        cap_text(detail.clone(), MAX_FEEDBACK_DETAIL_BYTES),
+        cap_middle(detail.clone(), MAX_FEEDBACK_DETAIL_BYTES),
     );
     object.insert("passed", Value::Array(passed));
     object.insert(
@@ -646,37 +649,93 @@ mod tests {
         }
     }
 
+    /// The detail of the request's one earlier attempt, a `Baseline`
+    /// refusal with `detail`.
+    fn detail_of(detail: String) -> String {
+        let request = EnvironmentRequest {
+            attempt: 2,
+            previous: vec![step(1, TrialStep::Baseline, &detail)],
+            last_config: Some(b"x".to_vec()),
+            ..first()
+        };
+        let text = environment_request_json(&repo(), &request).expect("json");
+        parsed(&text)
+            .get("previous")
+            .and_then(Value::as_array)
+            .and_then(|p| p.first())
+            .and_then(|e| e.get("detail"))
+            .and_then(Value::as_str)
+            .expect("detail")
+            .to_owned()
+    }
+
     /// Edge case: a feedback detail of 8,192 bytes is kept and one of
-    /// 8,193 is cut, with the marker of `cap_text`, to at most 8,192.
+    /// 8,193 is cut in the middle, with the marker of
+    /// `boneli_app::build_bounds::cap_middle`, to at most 8,192; both ends
+    /// stay.
     #[test]
     fn environment_request_cuts_each_detail() {
-        let detail_of = |detail: String| {
-            let request = EnvironmentRequest {
-                attempt: 2,
-                previous: vec![step(1, TrialStep::Baseline, &detail)],
-                last_config: Some(b"x".to_vec()),
-                ..first()
-            };
-            let text = environment_request_json(&repo(), &request).expect("json");
-            parsed(&text)
-                .get("previous")
-                .and_then(Value::as_array)
-                .and_then(|p| p.first())
-                .and_then(|e| e.get("detail"))
-                .and_then(Value::as_str)
-                .expect("detail")
-                .to_owned()
-        };
         let at = "d".repeat(MAX_FEEDBACK_DETAIL_BYTES);
         assert_eq!(detail_of(at.clone()), at);
-        let over = detail_of(format!("{at}e"));
+        let over = detail_of(format!("a{}e", "d".repeat(MAX_FEEDBACK_DETAIL_BYTES - 1)));
         assert!(over.len() <= MAX_FEEDBACK_DETAIL_BYTES, "{}", over.len());
-        assert!(over.ends_with(" [truncated, 8193 bytes in all]"), "{over}");
-        assert!(over.starts_with("ddd"));
+        assert!(over.contains(" [cut in the middle, 8193 bytes in all] "));
+        assert!(over.starts_with("addd") && over.ends_with("ddde"));
         // A cut never splits a character.
         let wide = detail_of("€".repeat(MAX_FEEDBACK_DETAIL_BYTES));
         assert!(wide.len() <= MAX_FEEDBACK_DETAIL_BYTES);
-        assert!(wide.ends_with("bytes in all]"));
+        assert!(wide.starts_with('€') && wide.ends_with('€'));
+    }
+
+    /// Review run 1 of PR #275: a failing prepare step as
+    /// `boneli-replica-toml` writes it (`prepare.step[k]: <status>;
+    /// stderr: <the last 4,096 bytes, escape_ascii>; refused calls ...`),
+    /// whose stderr is a progress bar and then the error. Escaped, each
+    /// `█` is 12 bytes, so the detail is 13,065 bytes; the request keeps
+    /// the step's words, the error line and the refused calls.
+    #[test]
+    fn environment_request_keeps_both_ends_of_a_step_detail() {
+        let mut stderr: Vec<u8> = Vec::new();
+        for _ in 0..60 {
+            stderr.extend_from_slice("Downloading Chromium ".as_bytes());
+            stderr.extend_from_slice("█".repeat(20).as_bytes());
+            stderr.push(b'\r');
+        }
+        stderr.extend_from_slice(
+            b"\nError: EACCES: permission denied, mkdir '/home/node/.cache/ms-playwright'\n",
+        );
+        let start = stderr.len() - 4_096;
+        let detail = format!(
+            "prepare.step[2]: Code(1); stderr: ...{}; refused calls (complete): mount mount_setattr x12;",
+            stderr[start..].escape_ascii()
+        );
+        assert_eq!(detail.len(), 13_065);
+        let request = EnvironmentRequest {
+            attempt: 2,
+            previous: vec![step(1, TrialStep::Prepare, &detail)],
+            last_config: Some(b"x".to_vec()),
+            ..first()
+        };
+        let text = environment_request_json(&repo(), &request).expect("json");
+        let kept = parsed(&text)
+            .get("previous")
+            .and_then(Value::as_array)
+            .and_then(|p| p.first())
+            .and_then(|e| e.get("detail"))
+            .and_then(Value::as_str)
+            .expect("detail")
+            .to_owned();
+        assert!(kept.len() <= MAX_FEEDBACK_DETAIL_BYTES, "{}", kept.len());
+        assert!(
+            kept.starts_with("prepare.step[2]: Code(1); stderr: ..."),
+            "{kept}"
+        );
+        assert!(kept.contains("Error: EACCES: permission denied"), "{kept}");
+        assert!(
+            kept.ends_with("; refused calls (complete): mount mount_setattr x12;"),
+            "{kept}"
+        );
+        assert!(kept.contains(" [cut in the middle, 13065 bytes in all] "));
     }
 
     #[test]
@@ -727,7 +786,7 @@ mod tests {
     /// past the cut, 64 refused hosts of 259 bytes and 16 suites of
     /// 63-byte names, and a last configuration of 262,144 bytes; every
     /// text a control character, which JSON escapes to 6 bytes. Its size,
-    /// 6,406,782 bytes, is what D11 asks the pod's `/tmp` to hold for the
+    /// 6,405,387 bytes, is what D11 asks the pod's `/tmp` to hold for the
     /// request; a change of a bound changes it here first.
     #[test]
     fn environment_request_at_the_bounds() {
@@ -752,7 +811,7 @@ mod tests {
         };
         let text = environment_request_json(&repo(), &request).expect("json");
         println!("the largest environment request: {} bytes", text.len());
-        assert_eq!(text.len(), 6_406_782);
+        assert_eq!(text.len(), 6_405_387);
         assert_eq!(
             parsed(&text)
                 .get("previous")
