@@ -199,15 +199,21 @@ secrets" (`docs/ARCHITECTURE.md`, "Isolation"):
 
 `crates/boneli-acceptance/tests/claude_code.rs` (target
 `boneli_acceptance_claude_code`, test
-`live_jobs_edit_and_store_transcripts`) runs two jobs, triage and then
-the fix, of the real adapter on the pinned binary in `node:22` pods,
+`live_jobs_edit_and_store_transcripts`) runs three jobs, triage, the fix
+and then the environment job (ADR-072, D11), of the real adapter on the
+pinned binary in `node:22` pods,
 through the static shim and the real `boneli-egress` with
 `api.anthropic.com:443` as its only allowed host, against the real API
 with the operator's token. It is `#[ignore = "network: ..."]`, runs in
 no workflow, and runs by hand: it calls the model and costs money. The
 jobs ask for mechanical steps on a small `file://` repository (probe
-scripts, a `cd`, one line appended to a file); their texts are
-placeholders, not playbooks.
+scripts, a `cd`, one line appended to a file; for the environment job,
+reading the request file and answering with a fixed placeholder
+proposal); their texts are placeholders, not playbooks. The environment
+job is the first request with `ENVIRONMENT_SCHEMA` on the real Messages
+API: if the API refuses it, `environment.api_refused_schema` is `true`,
+`environment.api_refusal` holds claude's `API Error: 400 ...` text, and the test fails
+with `environment: the API refused ENVIRONMENT_SCHEMA`.
 
 **Variables.** A missing one fails the test, naming every one missing;
 the test never skips.
@@ -253,12 +259,15 @@ systemd-run --user --scope -q -p Delegate=yes \
 
 **What bounds it.** Each job runs with the model `haiku`,
 `--max-turns 10`, a cost cap of 1 USD (`--max-budget-usd 1`), a wall
-limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is two
-jobs, so it costs at most 2 USD and its jobs take at most 20 minutes,
-besides pulling `node:22` and sealing the binary.
+limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is three
+jobs, so it costs at most 3 USD and its jobs take at most 30 minutes,
+besides pulling `node:22` and sealing the binary. The environment job
+added the third USD and the third 10 minutes; it takes 3 turns like the
+triage job (670 to 1,149 µUSD measured, ADR-053), so about 1,000 µUSD is
+expected, an estimate until it runs.
 
 **Requests.** Counted two ways. *Answered:* at most 10 main-loop
-requests per job, one per turn, so 20 per pass: at `--max-turns 10` a
+requests per job, one per turn, so 30 per pass: at `--max-turns 10` a
 session that never ends makes 10 and ends with the result
 `error_max_turns`, and claude makes no side request (T5 and T11, on the
 fake). *Sent:* claude re-sends a request the API answers `529`
@@ -266,7 +275,7 @@ fake). *Sent:* claude re-sends a request the API answers `529`
 adapter sets no `CLAUDE_CODE_MAX_RETRIES` (T11: about 3 minutes of
 backoff on the fake), and a refused `system`-role message adds one
 request to a conversation (ADR-053 D5, "The fake and the role"); so at
-most 10 × 11 + 1 = 111 requests per job and 222 per pass. Three hard
+most 10 × 11 + 1 = 111 requests per job and 333 per pass. Three hard
 stops end a job before either bound when they come first: the turn
 limit, the cost cap (claude stops once its reported cost passes
 `--max-budget-usd 1`) and the 600 s wall limit (the pod is killed).

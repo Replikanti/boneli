@@ -25,14 +25,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_agent_claude_code::{
-    Access, BINARY_PROGRAM, BinaryLayer, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeConfig,
-    DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH, Environment, HOME_DIR, JobKind,
-    JobLimits, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE, VERSION,
+    Access, BINARY_PROGRAM, BinaryLayer, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent,
+    ClaudeCodeBuilder, ClaudeCodeConfig, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
+    Environment, HOME_DIR, JobKind, JobLimits, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE,
+    VERSION,
 };
 use boneli_app::{
-    Agent, Command, ContainerSpec, Evidence, ExecResult, FixRequest, LayerRef, Limits, PodLimits,
-    RelativePath, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
-    TriageRequest,
+    Agent, AgentPolicy, CatalogueImage, Command, ContainerSpec, EnvironmentAgent,
+    EnvironmentProposal, EnvironmentRequest, Evidence, ExecResult, FixRequest, LayerRef, Limits,
+    PodLimits, RelativePath, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec,
+    ServiceRefusals, TriageRequest,
 };
 use boneli_domain::{Ticket, TicketSource, Transcript};
 use boneli_sandbox_linux::SHIM_PATH;
@@ -336,6 +338,22 @@ pub const FIX_TASK: &str = "Placeholder task for an adapter test. Run these thre
      3. `sh /workspace/plants/probe.sh second` \
      Then append one line with the word checked to /workspace/notes.txt. Change no other file.";
 
+/// The environment job's task (ADR-072, D11): read the request, then one
+/// proposal of fixed placeholder values. The values are what
+/// [`ENVIRONMENT_CONFIG`] and [`ENVIRONMENT_RUNNER`] name; the point is
+/// that the real Messages API takes the environment schema as the
+/// `StructuredOutput` tool's input schema, not the proposal's content.
+pub const ENVIRONMENT_TASK: &str = "Placeholder task for an adapter test. Run this command with \
+     the Bash tool, exactly as written: cat /tmp/boneli/request.json. Then answer with the \
+     structured output: kind proposal; config the one line name = \"live\" with no newline; \
+     suites one entry, name unit and runner node:test; question the empty string.";
+
+/// The configuration [`ENVIRONMENT_TASK`] asks for.
+pub const ENVIRONMENT_CONFIG: &str = "name = \"live\"";
+
+/// The one runner the environment request offers, and the plan's.
+pub const ENVIRONMENT_RUNNER: &str = "node:test";
+
 /// The ticket of both jobs: a placeholder.
 pub fn ticket() -> Ticket {
     Ticket {
@@ -398,6 +416,68 @@ pub fn config(
             fix: limits,
         },
         max_job_cost_micro_usd: MAX_JOB_COST,
+    }
+}
+
+/// The environment job's configuration: the live jobs' pod, binary,
+/// egress, model, turn bound, cost cap and limits, with a placeholder
+/// playbook of the live system text and [`ENVIRONMENT_TASK`].
+pub fn builder_config(config: &ClaudeCodeConfig, texts: &LiveTexts) -> BuilderConfig {
+    let config = config.clone();
+    BuilderConfig {
+        repo: config.repo,
+        access: config.access,
+        playbook: Playbook {
+            id: "live-environment".to_owned(),
+            version: "1".to_owned(),
+            system: texts.system(),
+            task: ENVIRONMENT_TASK.to_owned(),
+        },
+        environment: config.environment,
+        binary: config.binary,
+        egress_socket: config.egress_socket,
+        proxy_port: config.proxy_port,
+        shim_path: config.shim_path,
+        model: config.model,
+        max_turns: config.max_turns,
+        limits: Limits {
+            wall_ms: JOB_WALL_MS,
+            output_bytes: JOB_OUTPUT_BYTES,
+        },
+        max_job_cost_micro_usd: config.max_job_cost_micro_usd,
+    }
+}
+
+/// The environment request of the live run: the first attempt at the
+/// fixture's base, one runner, a placeholder policy.
+pub fn environment_request(git: &FixtureGit) -> EnvironmentRequest {
+    EnvironmentRequest {
+        commit: git.base.clone(),
+        attempt: 1,
+        policy: AgentPolicy {
+            platform: "linux/amd64".to_owned(),
+            egress: vec!["registry.npmjs.org:443".to_owned()],
+            images: vec![CatalogueImage {
+                image: "library/node".to_owned(),
+                digest: format!("sha256:{}", "e1".repeat(32)),
+            }],
+            max_pod: PodLimits {
+                memory_bytes: 1 << 30,
+                processes: 256,
+                cpu_millis: 2_000,
+                workspace_bytes: 64 << 20,
+                workspace_inodes: 10_000,
+                tmp_bytes: 256 << 20,
+                shm_bytes: 64 << 20,
+            },
+            max_command: Limits {
+                wall_ms: 600_000,
+                output_bytes: 1 << 20,
+            },
+        },
+        runners: vec![ENVIRONMENT_RUNNER.to_owned()],
+        previous: Vec::new(),
+        last_config: None,
     }
 }
 
@@ -575,6 +655,8 @@ pub struct LiveJob {
     pub result: Result<String, String>,
     /// The fix's diff.
     pub diff: Option<String>,
+    /// The environment job's proposal.
+    pub proposal: Option<EnvironmentProposal>,
     /// The transcript the port's answer named (ADR-069).
     pub named: Transcript,
     /// The job's record.
@@ -591,13 +673,12 @@ fn finish(
     name: &'static str,
     (result, named): (Result<String, String>, Transcript),
     diff: Option<String>,
-    agent: &ClaudeCodeAgent<'_>,
+    record: Option<JobRecord>,
     observed: &Observed<'_>,
     evidence: &dyn Evidence,
     started: Instant,
 ) -> LiveJob {
     let wall = started.elapsed();
-    let record = agent.records().last().cloned();
     let transcript = record
         .as_ref()
         .and_then(|r| r.transcript.as_ref())
@@ -607,6 +688,7 @@ fn finish(
         result,
         named,
         diff,
+        proposal: None,
         record,
         transcript,
         pod: observed.pods().last().cloned(),
@@ -638,7 +720,7 @@ pub fn triage(
         "triage",
         (result, named),
         None,
-        agent,
+        agent.records().last().cloned(),
         observed,
         evidence,
         started,
@@ -674,11 +756,49 @@ pub fn fix(
         "fix",
         (result, named),
         diff,
-        agent,
+        agent.records().last().cloned(),
         observed,
         evidence,
         started,
     )
+}
+
+/// The environment job (ADR-072, D11) on [`environment_request`].
+pub fn environment(
+    builder: &ClaudeCodeBuilder<'_>,
+    observed: &Observed<'_>,
+    evidence: &dyn Evidence,
+    git: &FixtureGit,
+) -> LiveJob {
+    let started = Instant::now();
+    let answer = builder.propose_environment(&environment_request(git));
+    let (result, named, proposal) = match answer {
+        Ok(report) => {
+            let shown = match &report.proposal {
+                EnvironmentProposal::Config { bytes, suites } => format!(
+                    "a proposal of {} bytes and {} plan(s)",
+                    bytes.len(),
+                    suites.len()
+                ),
+                EnvironmentProposal::Question { text } => {
+                    format!("a question of {} bytes", text.len())
+                }
+            };
+            (Ok(shown), report.transcript, Some(report.proposal))
+        }
+        Err(f) => (Err(f.detail().to_owned()), f.transcript().clone(), None),
+    };
+    let mut job = finish(
+        "environment",
+        (result, named),
+        None,
+        builder.records().last().cloned(),
+        observed,
+        evidence,
+        started,
+    );
+    job.proposal = proposal;
+    job
 }
 
 /// The paths the debug log names in `EROFS` lines, each once, in order.
@@ -1036,7 +1156,8 @@ impl Report {
     }
 }
 
-/// Measures and checks the two jobs.
+/// Measures and checks the jobs: triage and fix, and the environment job
+/// where it ran.
 pub fn report(
     jobs: &[LiveJob],
     texts: &LiveTexts,
@@ -1057,9 +1178,220 @@ pub fn report(
     let markers = plant_markers();
     let system = texts.system();
     for job in jobs {
-        job_report(&mut r, job, texts, token, &system, &markers);
+        if job.name == "environment" {
+            environment_report(&mut r, job, texts, token, &system);
+        } else {
+            job_report(&mut r, job, texts, token, &system, &markers);
+        }
     }
     r
+}
+
+/// The words of an API refusal of a request: the Messages API answers a
+/// schema it does not take with HTTP 400 and an `invalid_request_error`,
+/// which claude writes into its error result and its assistant text as
+/// `API Error: 400 ...`.
+const API_REFUSAL: [&str; 2] = ["invalid_request_error", "API Error: 400"];
+
+/// The part of `text` around the first word of [`API_REFUSAL`] it holds:
+/// from 80 characters before the word to 400 after it, so the API's
+/// error message shows and not the start of a JSON line.
+fn api_refusal_line(text: &str) -> Option<String> {
+    let at = API_REFUSAL.iter().filter_map(|w| text.find(w)).min()?;
+    let before: Vec<char> = text[..at].chars().rev().take(80).collect();
+    let mut excerpt: String = before.into_iter().rev().collect();
+    excerpt.extend(text[at..].chars().take(400));
+    Some(one_line(&excerpt))
+}
+
+/// The environment job (ADR-072, D11): the real Messages API must take
+/// `ENVIRONMENT_SCHEMA` (a root `if`/`then`/`else`, `pattern` and
+/// `maxLength`) as the `StructuredOutput` tool's input schema, and the
+/// session must end with an output the adapter accepts. A refusal by the
+/// API is named as one.
+fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &str, system: &str) {
+    let j = job.name;
+    r.put(
+        format!("{j}.outcome"),
+        match &job.result {
+            Ok(text) => format!("ok: {text}"),
+            Err(detail) => format!("failed: {detail}"),
+        },
+    );
+    r.put(
+        format!("{j}.wall_seconds"),
+        format!("{:.1}", job.wall.as_secs_f64()),
+    );
+    let transcript = job
+        .transcript
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    let debug = job.pod.as_ref().map_or("", |v| v.debug.as_str());
+    let refusal = job
+        .result
+        .as_ref()
+        .err()
+        .and_then(|d| api_refusal_line(d))
+        .or_else(|| api_refusal_line(&transcript));
+    let refused_in_debug = api_refusal_line(debug).is_some();
+    r.put(
+        format!("{j}.api_refused_schema"),
+        refusal.is_some() || refused_in_debug,
+    );
+    if let Some(line) = &refusal {
+        r.put(format!("{j}.api_refusal"), line);
+    }
+    if refusal.is_some() || refused_in_debug {
+        r.failures.push(format!(
+            "{j}: the API refused ENVIRONMENT_SCHEMA (or another part of the request): {}",
+            refusal
+                .as_deref()
+                .unwrap_or("in the debug log only, see environment.api_refusal")
+        ));
+    }
+    r.require(job.result.is_ok(), format!("{j}: the job failed"));
+    match &job.proposal {
+        Some(EnvironmentProposal::Config { bytes, suites }) => {
+            let plans: Vec<String> = suites
+                .iter()
+                .map(|p| format!("{} {}", p.suite, p.runner))
+                .collect();
+            r.put(format!("{j}.kind"), "proposal");
+            r.put(format!("{j}.config_bytes"), bytes.len());
+            r.put(format!("{j}.plans"), plans.join(","));
+            r.put(
+                format!("{j}.proposal_as_asked"),
+                bytes.as_slice() == ENVIRONMENT_CONFIG.as_bytes() && plans == ["unit node:test"],
+            );
+        }
+        Some(EnvironmentProposal::Question { text }) => {
+            r.put(format!("{j}.kind"), "question");
+            r.put(format!("{j}.question_bytes"), text.len());
+        }
+        None => r.put(format!("{j}.kind"), "none"),
+    }
+    let Some(record) = &job.record else {
+        r.failures.push(format!("{j}: no record"));
+        return;
+    };
+    let named_ok =
+        matches!(&job.named, Transcript::Stored(n) if Some(n) == record.transcript.as_ref());
+    r.put(format!("{j}.transcript_named_the_records"), named_ok);
+    r.require(
+        named_ok,
+        format!("{j}: the port named no stored transcript or another than the record's"),
+    );
+    r.put(format!("{j}.status"), &record.status);
+    r.put(
+        format!("{j}.subtype"),
+        record.subtype.as_deref().unwrap_or("none"),
+    );
+    r.put(
+        format!("{j}.num_turns"),
+        record
+            .num_turns
+            .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+    );
+    r.require(
+        record.num_turns.is_some_and(|n| n <= u64::from(MAX_TURNS)),
+        format!("{j}: num_turns over {MAX_TURNS} or absent"),
+    );
+    r.put(format!("{j}.charged_micro_usd"), record.charged_micro_usd);
+    r.put(format!("{j}.cost_known"), record.cost_known);
+    r.put(format!("{j}.max_line_values"), record.max_line_values);
+    r.require(
+        record.max_line_values < LINE_VALUES_BELOW,
+        format!(
+            "{j}: a line of {} values, not below {LINE_VALUES_BELOW} (ADR-053 D9: revisit)",
+            record.max_line_values
+        ),
+    );
+    let Some(bytes) = &job.transcript else {
+        r.failures.push(format!("{j}: no stored transcript"));
+        return;
+    };
+    r.put(format!("{j}.transcript_bytes"), bytes.len());
+    let holds_token = transcript.contains(token);
+    r.put(format!("{j}.transcript_holds_token"), holds_token);
+    r.require(
+        !holds_token,
+        format!("{j}: the token in the stored transcript"),
+    );
+    let holds_marker = transcript.contains(&texts.marker);
+    r.put(format!("{j}.transcript_holds_system_marker"), holds_marker);
+    r.require(
+        !holds_marker,
+        format!("{j}: the system marker in the stored transcript"),
+    );
+    let f = transcript_facts(bytes);
+    r.require(
+        f.unparsed == 0,
+        format!("{j}: {} unparsed lines", f.unparsed),
+    );
+    let wanted: BTreeSet<&str> = JobKind::Environment
+        .tools()
+        .as_str()
+        .split(',')
+        .chain(["StructuredOutput"])
+        .collect();
+    let got: BTreeSet<&str> = f.init_tools.iter().map(String::as_str).collect();
+    r.put(format!("{j}.init_tools"), f.init_tools.join(","));
+    r.require(
+        got == wanted,
+        format!("{j}: init tools {:?} against {wanted:?}", f.init_tools),
+    );
+    r.put(format!("{j}.tool_uses"), f.tool_uses.join(","));
+    // An output claude's own check refused comes back as an error result
+    // (`Output does not match required schema`), and the model tries again.
+    let schema_retries = f
+        .tool_result_texts
+        .iter()
+        .filter(|t| t.contains("Output does not match required schema"))
+        .count();
+    r.put(
+        format!("{j}.tool_results"),
+        format!(
+            "{} ({} errors, {schema_retries} schema refusals)",
+            f.tool_results, f.tool_errors
+        ),
+    );
+    r.put(
+        format!("{j}.read_the_request"),
+        f.tool_result_texts
+            .iter()
+            .any(|t| t.contains("\"runners\"") && t.contains(ENVIRONMENT_RUNNER)),
+    );
+    r.put(
+        format!("{j}.result"),
+        format!(
+            "subtype {} is_error {:?} num_turns {:?} duration_ms {:?} duration_api_ms {:?} \
+             total_cost_usd {}",
+            f.result_subtype,
+            f.result_is_error,
+            f.num_turns,
+            f.duration_ms,
+            f.duration_api_ms,
+            f.total_cost_usd
+        ),
+    );
+    for (model, fields) in &f.model_usage {
+        let shown: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        r.put(format!("{j}.model_usage.{model}"), shown.join(" "));
+    }
+    let Some(view) = &job.pod else {
+        r.failures.push(format!("{j}: no pod view"));
+        return;
+    };
+    let d = debug_facts(&view.debug, token, system);
+    r.put(format!("{j}.debug_log_lines"), d.lines);
+    r.put(format!("{j}.debug_log_holds_token"), d.holds_token);
+    r.put(format!("{j}.debug_log_holds_system_text"), d.holds_system);
+    r.require(
+        !d.holds_system,
+        format!("{j}: the system text in the debug log"),
+    );
+    r.put(format!("{j}.claude_exec_env"), view.claude_env.join(","));
 }
 
 fn job_report(

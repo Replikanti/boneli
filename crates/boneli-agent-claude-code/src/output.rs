@@ -41,7 +41,14 @@ pub const ROOT_CAUSE_SCHEMA: &str = r#"{"type":"object","properties":{"analysis"
 /// bound); claude checks an output against the schema in the pod and
 /// hands a mismatch back to the model, and [`environment_proposal`]
 /// checks every rule again, in bytes.
-pub const ENVIRONMENT_SCHEMA: &str = r#"{"type":"object","properties":{"kind":{"type":"string","enum":["proposal","question"]},"config":{"type":"string","maxLength":262144},"suites":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z0-9-]{1,63}$"},"runner":{"type":"string","minLength":1,"maxLength":63}},"required":["name","runner"],"additionalProperties":false}},"question":{"type":"string","maxLength":1024}},"required":["kind","config","suites","question"],"additionalProperties":false,"if":{"properties":{"kind":{"const":"proposal"}}},"then":{"properties":{"config":{"minLength":1,"pattern":"\\S"},"suites":{"minItems":1},"question":{"maxLength":0}}},"else":{"properties":{"config":{"maxLength":0},"suites":{"maxItems":0},"question":{"minLength":1,"pattern":"\\S"}}}}"#;
+pub const ENVIRONMENT_SCHEMA: &str = r#"{"type":"object","properties":{"kind":{"type":"string","enum":["proposal","question"]},"config":{"type":"string","maxLength":262144},"suites":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z0-9-]{1,63}$"},"runner":{"type":"string","minLength":1,"maxLength":63}},"required":["name","runner"],"additionalProperties":false}},"question":{"type":"string","maxLength":1024}},"required":["kind","config","suites","question"],"additionalProperties":false,"if":{"properties":{"kind":{"const":"proposal"}}},"then":{"properties":{"config":{"minLength":1,"pattern":"[^\\p{White_Space}\\p{Default_Ignorable_Code_Point}]"},"suites":{"minItems":1},"question":{"maxLength":0}}},"else":{"properties":{"config":{"maxLength":0},"suites":{"maxItems":0},"question":{"minLength":1,"pattern":"[^\\p{White_Space}\\p{Default_Ignorable_Code_Point}]"}}}}"#;
+
+/// The pattern [`ENVIRONMENT_SCHEMA`] gives a text that must not be blank:
+/// one character that is neither `White_Space` nor a
+/// `Default_Ignorable_Code_Point`, the domain's `is_blank` in a regular
+/// expression with the `u` flag, as Ajv 8 in the pinned claude compiles a
+/// `pattern` (review run 2 of PR #275; ADR-072, D11).
+pub const NOT_BLANK_PATTERN: &str = r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]";
 
 /// The longest configuration a proposal may carry, in bytes: the replica
 /// format's whole file (ADR-058, D8), which is also the most `adopt`
@@ -577,7 +584,7 @@ mod tests {
         };
         let one = Some(Value::from(1u64));
         let zero = Some(Value::from(0u64));
-        let not_blank = Some(Value::from("\\S"));
+        let not_blank = Some(Value::from(NOT_BLANK_PATTERN));
         assert_eq!(branch("then", "config", "minLength"), one);
         assert_eq!(branch("then", "config", "pattern"), not_blank);
         assert_eq!(branch("then", "suites", "minItems"), one);
@@ -615,6 +622,88 @@ mod tests {
         // The schema's own name for the plan member, never `plant_dir`:
         // the runner places the planted files (ADR-072, D13).
         assert!(!ENVIRONMENT_SCHEMA.contains("plant_dir"));
+    }
+
+    /// The code points JavaScript's `\p{White_Space}` and
+    /// `\p{Default_Ignorable_Code_Point}` hold, as ranges, measured with
+    /// Node 22.22.2 (Unicode 17.0) for review run 2 of PR #275: every code
+    /// point outside the surrogates tested against
+    /// [`NOT_BLANK_PATTERN`] compiled with the `u` flag, as Ajv 8 compiles
+    /// a `pattern`. T13 checks the pinned claude's engine on the cases of
+    /// the review.
+    const JS_BLANK: [(u32, u32); 23] = [
+        (0x9, 0xD),
+        (0x20, 0x20),
+        (0x85, 0x85),
+        (0xA0, 0xA0),
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x61C, 0x61C),
+        (0x115F, 0x1160),
+        (0x1680, 0x1680),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x2000, 0x200F),
+        (0x2028, 0x202F),
+        (0x205F, 0x206F),
+        (0x3000, 0x3000),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    ];
+
+    /// What [`NOT_BLANK_PATTERN`] says of `text` in JavaScript: it matches
+    /// when one character is outside both properties.
+    fn js_not_blank(text: &str) -> bool {
+        text.chars().any(|c| {
+            let code = u32::from(c);
+            !JS_BLANK.iter().any(|&(a, b)| a <= code && code <= b)
+        })
+    }
+
+    /// Review run 2 of PR #275: the schema's rule for a text that is not
+    /// blank is the domain's `is_blank`, for every code point and on a
+    /// table of strings, so claude's own check refuses every text the
+    /// adapter would.
+    #[test]
+    fn environment_schema_blank_rule_is_is_blank() {
+        assert_eq!(
+            NOT_BLANK_PATTERN,
+            r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]"
+        );
+        // The code points the two tell apart: none.
+        let disagreeing: Vec<u32> = (0..=0x10_FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                let text = c.to_string();
+                js_not_blank(&text) != !is_blank(&text)
+            })
+            .map(u32::from)
+            .collect();
+        assert_eq!(disagreeing, Vec::<u32>::new());
+        for (text, blank) in [
+            ("", true),
+            (" \t\n", true),
+            ("\u{85}", true),
+            ("\u{200B}", true),
+            ("\u{AD}", true),
+            ("\u{3164}", true),
+            ("\u{E0041}", true),
+            ("\u{FEFF}\u{2060}\u{180E}", true),
+            ("a", false),
+            ("é", false),
+            ("\u{200B}x", false),
+            (" ?", false),
+            ("\u{1}", false),
+        ] {
+            assert_eq!(is_blank(text), blank, "{text:?}");
+            assert_eq!(js_not_blank(text), !blank, "{text:?}");
+        }
     }
 
     /// The adapter's bounds are the build's, or stricter where the build

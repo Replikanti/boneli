@@ -1039,11 +1039,21 @@ member list of the request and of every entry.
 "question", "config", "suites": [{"name", "runner"}], "question"}`, every
 member required, no other member at either level, and one closed
 variant per kind through `if`/`then`/`else` on `kind`: a proposal has a
-configuration that is not blank (`minLength` 1, `pattern` `\S`), 1 to 16
-plans and an empty question; a question has an empty configuration, no
-plans and a text that is not blank, of at most 1,024 characters. The
-question's bound is in characters, 4 bytes each at most, so the schema
-never admits a question over the adapter's 4,096 bytes.
+configuration that is not blank, 1 to 16 plans and an empty question; a
+question has an empty configuration, no plans and a text that is not
+blank, of at most 1,024 characters. The question's bound is in
+characters, 4 bytes each at most, so the schema never admits a question
+over the adapter's 4,096 bytes. Not blank is the domain's `is_blank`
+(whitespace and `Default_Ignorable_Code_Point` only): `minLength` 1 and
+the `pattern` `[^\p{White_Space}\p{Default_Ignorable_Code_Point}]`, one
+character outside both properties, which Ajv 8 compiles with the `u`
+flag as the pinned build does. `\S`, the first version's pattern,
+matched 4,174 code points `is_blank` calls blank (measured with Node)
+(U+0085 and U+3164 among them, which are not zero-width), so such a
+text passed claude's check and failed the job in the adapter.
+`environment_schema_blank_rule_is_is_blank` holds the two equal for
+every code point, against the properties as Node 22.22.2 (Unicode 17.0)
+reads them; the pinned build's engine is checked by T13 on five of them.
 
 claude checks every `StructuredOutput` call against the schema in the
 pod: the pinned build compiles it with Ajv (draft-07, every error),
@@ -1057,12 +1067,12 @@ ends the job. `if`/`then`/`else` rather than `oneOf`: the schema is the
 root of a tool's input schema, and a `oneOf`, `anyOf` or `allOf` at the
 root is a form the Messages API has refused in tool schemas, which
 would fail every job; the live API has not been run with this schema
-(part 8's live run is the first), so its acceptance of a root
-`if`/`then`/`else` is not measured. What the schema cannot say: the
-request's runners (argv holds only constant schemas, ADR-053 D2), one
-plan per suite, a configuration's bytes (its bound is 262,144
-characters), and texts of zero-width characters only (`\S` matches
-them).
+before review run 2, so the live test `boneli_acceptance_claude_code`
+runs one environment job too: its request is the first with this schema
+on the real Messages API, and a refusal fails the test as `the API
+refused ENVIRONMENT_SCHEMA`. What the schema cannot say: the request's
+runners (argv holds only constant schemas, ADR-053 D2), one plan per
+suite, and a configuration's bytes (its bound is 262,144 characters).
 
 The adapter's `environment_proposal` then checks the shape (exactly the
 four members, each plan exactly `name` and `runner`, all strings), the
@@ -1090,8 +1100,8 @@ cost charged and the transcript named; the detail names the member,
 never its text. Under D9 a failed job ends the build `Failed`, not with
 feedback for another attempt. With the schema's variants and claude's
 check, what still reaches that is narrow: a configuration within
-262,144 characters but over 262,144 bytes, a text of zero-width
-characters only, an output whose kind contradicts its members when
+262,144 characters but over 262,144 bytes, an output whose kind
+contradicts its members or a blank text when
 claude's check did not run, and the token or a playbook text (ADR-053
 D3, D10), which must end the job. Turning those into feedback too needs
 a port answer the build can refuse at a step (an output it cannot read
@@ -1104,8 +1114,9 @@ files, D13).
 (`environment_output_bounds`, in bytes with two- and three-byte
 characters), the exclusive members, plans passed on as written whatever
 their count, names and runners but refused when not an object of the two
-strings, blank texts, `plant_dir`, and the schema's numbers and
-variants against the adapter's and the build's constants.
+strings, blank texts, `plant_dir`, the schema's numbers and variants
+against the adapter's and the build's constants, and its not-blank
+pattern against `is_blank` on every code point.
 `request.rs`: the exact request, the names of every step and rule, the
 detail cut in the middle at 8,192 and 8,193 bytes, the 13,065-byte
 prepare detail whose ends survive, escaping, a configuration that is not
@@ -1121,14 +1132,21 @@ fake Messages API (T13 of `agent::real::real_claude_in_the_pod`): a
 proposal after a turn that reads the request file back, which must be
 the request byte for byte and hold neither the token nor a playbook
 text, with the schema sent unchanged as the tool's input schema and the
-report naming the stored transcript; a question; three outputs the
-schema refuses, each answered by claude's tool error and followed by a
-valid one; a plan with an unoffered runner, passed on; and two outputs
-the schema admits and the adapter refuses, each failing after claude ran
-with its transcript stored. No request body holds the token. The live
-run of the environment job is part 8's (`env_builder::fixture`); the
-debugging jobs' live test (`boneli_acceptance_claude_code`) runs before
-this part merges, since it touches the crate.
+report naming the stored transcript; a question; eight outputs the
+schema refuses (from review run 2, a question of U+0085, U+200B or
+U+E0041 and a configuration of U+00AD or U+3164), each answered by
+claude's tool error and followed by a valid one; a plan with an
+unoffered runner, passed on; and a configuration the schema admits and
+the adapter refuses, failing after claude ran with its transcript
+stored. No request body holds the token. The live test
+`boneli_acceptance_claude_code` runs before this part merges, since it
+touches the crate: triage, the fix and one environment job on the
+fixture repository (read the request, then a fixed placeholder
+proposal), whose check is that the API takes the schema and the adapter
+the output; T11 runs the same three jobs on the fake first, and an
+environment job the fake answers with `400` `invalid_request_error`,
+which the report must name as the API's refusal of the schema. The live
+run of a real build is part 8's (`env_builder::fixture`).
 
 **Changes against the plan.** The plan's output schema had a
 `plant_dir` per suite and the edge case `environment_output_plant_dir`;
@@ -1143,7 +1161,9 @@ things: the detail cut keeps both ends, the schema closes each kind's
 variant and bounds the question in characters, and the plans go to the
 build's `Check` instead of failing the job in the adapter, which the
 first version of this section had accepted as the price of a slip; the
-transcript reference joined the port's report and the build log.
+transcript reference joined the port's report and the build log. Review
+run 2 made the schema's not-blank rule the domain's and added the
+environment job to the live test.
 
 ### D12. The tally: executions counted outside the pod (part 4)
 

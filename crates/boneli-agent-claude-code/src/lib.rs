@@ -137,8 +137,8 @@ pub use layer::{
 };
 pub use output::{
     ENVIRONMENT_SCHEMA, MAX_PROPOSAL_CONFIG_BYTES, MAX_QUESTION_BYTES, MAX_QUESTION_CHARS,
-    OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, environment_proposal, root_cause,
-    triage_verdict,
+    NOT_BLANK_PATTERN, OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, environment_proposal,
+    root_cause, triage_verdict,
 };
 pub use pin::{
     DOWNLOAD_BASE, LINUX_ARM64, LINUX_ARM64_MUSL, LINUX_X64, LINUX_X64_MUSL, MANIFEST_SHA256, PINS,

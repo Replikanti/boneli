@@ -2548,9 +2548,29 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         bash("printf 'checked\\n' >> /workspace/notes.txt"),
         Turn::Text(format!("Done. {end}")),
     ];
-    let (triage_len, fix_len) = (triage_script.len(), fix_script.len());
+    let mut proposal = boneli_json::Object::new();
+    proposal.insert("kind", "proposal");
+    proposal.insert("config", live::ENVIRONMENT_CONFIG);
+    let mut plan = boneli_json::Object::new();
+    plan.insert("name", "unit");
+    plan.insert("runner", live::ENVIRONMENT_RUNNER);
+    proposal.insert(
+        "suites",
+        boneli_json::Value::Array(vec![boneli_json::Value::Object(plan)]),
+    );
+    proposal.insert("question", "");
+    let environment_script = vec![
+        bash("cat /tmp/boneli/request.json"),
+        Turn::Tool("StructuredOutput", boneli_json::Value::Object(proposal)),
+    ];
+    let (triage_len, fix_len, environment_len) = (
+        triage_script.len(),
+        fix_script.len(),
+        environment_script.len(),
+    );
     let triage_fake = live_fake("triage", &texts, triage_script);
     let fix_fake = live_fake("fix", &texts, fix_script);
+    let environment_fake = live_fake("environment", &texts, environment_script);
     let triage: LiveJob = {
         let agent = live_agent(rig, &observed, &texts, &triage_fake);
         live::triage(&agent, &observed, &rig.evidence, &rig.git)
@@ -2559,24 +2579,115 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         let agent = live_agent(rig, &observed, &texts, &fix_fake);
         live::fix(&agent, &observed, &rig.evidence, &rig.git)
     };
+    // The live run's environment job (ADR-072, D11), as the live test
+    // builds it from the live configuration.
+    let environment: LiveJob = {
+        let config = live::config(
+            &rig.repo,
+            Access::Subscription(rig.token.clone()),
+            &texts,
+            &rig.image,
+            &rig.binary,
+            &environment_fake.path,
+        );
+        let builder = ClaudeCodeBuilder::new(
+            live::builder_config(&config, &texts),
+            &rig.git,
+            &observed,
+            &rig.evidence,
+        )
+        .unwrap_or_else(|e| panic!("builder: {e}"));
+        live::environment(&builder, &observed, &rig.evidence, &rig.git)
+    };
     let mut extra = Vec::new();
-    for (name, fake) in [("triage", &triage_fake), ("fix", &fix_fake)] {
+    for (name, fake) in [
+        ("triage", &triage_fake),
+        ("fix", &fix_fake),
+        ("environment", &environment_fake),
+    ] {
         let (main, side, statuses) = fake_counts(fake);
         extra.push((format!("fake.{name}.main_requests"), main.to_string()));
         extra.push((format!("fake.{name}.other_requests"), side.to_string()));
         extra.push((format!("fake.{name}.statuses"), format!("{statuses:?}")));
         extra.push((format!("fake.{name}.connects"), fake.connects().join(",")));
     }
-    let report = live::report(&[triage, fix], &texts, rig.token(), extra);
+    let report = live::report(&[triage, fix, environment], &texts, rig.token(), extra);
     report.print("fake");
     assert!(report.failures.is_empty(), "T11: {:#?}", report.failures);
+    for (label, want) in [
+        ("environment.kind", "proposal"),
+        ("environment.proposal_as_asked", "true"),
+        ("environment.read_the_request", "true"),
+        ("environment.api_refused_schema", "false"),
+    ] {
+        let got = report
+            .lines
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, v)| v.as_str());
+        assert_eq!(got, Some(want), "T11: {label}");
+    }
     // One request per turn and nothing else, as T5 found.
-    for (fake, len) in [(&triage_fake, triage_len), (&fix_fake, fix_len)] {
+    for (fake, len) in [
+        (&triage_fake, triage_len),
+        (&fix_fake, fix_len),
+        (&environment_fake, environment_len),
+    ] {
         let (main, side, statuses) = fake_counts(fake);
         assert_eq!((main, side), (len, 0), "T11: {statuses:?}");
         assert!(fake.connects().is_empty(), "T11: {:?}", fake.connects());
     }
-    drop((triage_fake, fix_fake));
+    drop((triage_fake, fix_fake, environment_fake));
+
+    // A refusal of the environment schema by the API: the live report
+    // names it as one.
+    let refusing = live_fake("environment-refused", &texts, vec![Turn::Invalid]);
+    let refused = {
+        let config = live::config(
+            &rig.repo,
+            Access::Subscription(rig.token.clone()),
+            &texts,
+            &rig.image,
+            &rig.binary,
+            &refusing.path,
+        );
+        let builder = ClaudeCodeBuilder::new(
+            live::builder_config(&config, &texts),
+            &rig.git,
+            &observed,
+            &rig.evidence,
+        )
+        .unwrap_or_else(|e| panic!("builder: {e}"));
+        live::environment(&builder, &observed, &rig.evidence, &rig.git)
+    };
+    let (main, side, statuses) = fake_counts(&refusing);
+    let report = live::report(&[refused], &texts, rig.token(), Vec::new());
+    let line = |label: &str| {
+        report
+            .lines
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, v)| v.clone())
+    };
+    println!(
+        "real claude: T11 schema refused: {main} main-loop requests, {side} others, statuses \
+         {statuses:?}, api_refusal {:?}, failures {:?}",
+        line("environment.api_refusal"),
+        report.failures
+    );
+    assert_eq!(
+        line("environment.api_refused_schema").as_deref(),
+        Some("true"),
+        "T11"
+    );
+    assert!(
+        report.failures.iter().any(|f| f
+            .starts_with("environment: the API refused ENVIRONMENT_SCHEMA")
+            && f.contains("API Error: 400 tools.0.custom.input_schema: placeholder")),
+        "T11: {:#?}",
+        report.failures
+    );
+    drop(refusing);
 
     // The turn bound: a script that never ends, at the live run's
     // `--max-turns`.
@@ -2779,14 +2890,14 @@ fn check_env_session(what: &str, rig: &Rig, fake: &FakeApi, turns: usize) {
 /// request file, which must be the request `environment_request_json`
 /// gives, with neither the token nor a playbook text in it), with the
 /// report naming its transcript and the schema sent as the
-/// `StructuredOutput` tool's input schema; a question; three outputs the
-/// schema refuses, each handed back to the model by claude's own check
-/// and followed by a valid one; a plan with a runner the request does not
-/// offer, passed to the build as written; and two outputs the schema
-/// admits and the adapter refuses (a configuration within 262,144
-/// characters but over 262,144 bytes, a zero-width question), which fail
-/// the job after claude ran with the transcript named and the cost
-/// charged.
+/// `StructuredOutput` tool's input schema; a question; eight outputs the
+/// schema refuses (three from review run 1, five blank texts from run 2),
+/// each handed back to the model by claude's own check and followed by a
+/// valid one; a plan with a runner the request does not offer, passed to
+/// the build as written; and an output the schema admits and the adapter
+/// refuses (a configuration within 262,144 characters but over 262,144
+/// bytes), which fails the job after claude ran with the transcript named
+/// and the cost charged.
 fn real_claude_runs_the_environment_job(rig: &Rig) {
     let request = env_request(rig);
     let (answer, fake, playbook, record) = env_session(
@@ -2899,8 +3010,9 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
     // Review run 1 of PR #275, finding 2: outputs the schema refuses
     // (a proposal that also asks, a proposal without plans, a question of
     // 1,025 characters, over its 1,024 but within the adapter's 4,096
-    // bytes) are handed back to the model by claude's own check, and the
-    // job ends with the next, valid output.
+    // bytes, and from review run 2 blank texts in the domain's sense) are
+    // handed back to the model by claude's own check, and the job ends
+    // with the next, valid output.
     let valid = env_output(
         "proposal",
         "name = \"app\"\n",
@@ -2925,6 +3037,28 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         (
             "long-question",
             env_output("question", "", Vec::new(), &long),
+        ),
+        // Review run 2: texts the domain calls blank, whitespace or
+        // default ignorable only, as the question and as the configuration.
+        (
+            "blank-question-nel",
+            env_output("question", "", Vec::new(), "\u{85}"),
+        ),
+        (
+            "blank-question-zwsp",
+            env_output("question", "", Vec::new(), "\u{200B}"),
+        ),
+        (
+            "blank-question-tag",
+            env_output("question", "", Vec::new(), "\u{E0041}"),
+        ),
+        (
+            "blank-config-shy",
+            env_output("proposal", "\u{AD}", vec![("unit", "node:test")], ""),
+        ),
+        (
+            "blank-config-filler",
+            env_output("proposal", "\u{3164}", vec![("unit", "node:test")], ""),
         ),
     ] {
         let (answer, fake, _, _) = env_session(rig, tag, vec![wrong, valid.clone()], &request);
@@ -2979,34 +3113,38 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
     );
     drop(fake);
 
+    // A configuration within the schema's 262,144 characters but over the
+    // adapter's 262,144 bytes fails the job after claude ran.
     let wide = "é".repeat(131_073);
-    for (tag, output, named) in [
-        (
-            "config-bytes",
-            env_output("proposal", &wide, vec![("unit", "node:test")], ""),
-            "config is 262146 bytes, over 262144",
-        ),
-        (
-            "zero-width",
-            env_output("question", "", Vec::new(), "\u{200b}"),
-            "question is blank",
-        ),
-    ] {
-        let (answer, fake, _, record) = env_session(rig, tag, vec![output], &request);
-        check_env_session(tag, rig, &fake, 1);
-        let failure = answer.expect_err("T13: refused");
-        println!("real claude: T13 {tag}: {}", failure.detail());
-        assert!(failure.detail().contains(named), "T13 {tag}: {failure:?}");
-        assert!(
-            matches!(failure.transcript(), Transcript::Stored(_)),
-            "T13 {tag}"
-        );
-        assert_eq!(
-            Some(failure.cost_micro_usd()),
-            record.map(|r| r.charged_micro_usd),
-            "T13 {tag}"
-        );
-    }
+    let (answer, fake, _, record) = env_session(
+        rig,
+        "config-bytes",
+        vec![env_output(
+            "proposal",
+            &wide,
+            vec![("unit", "node:test")],
+            "",
+        )],
+        &request,
+    );
+    check_env_session("config-bytes", rig, &fake, 1);
+    let failure = answer.expect_err("T13: refused");
+    println!("real claude: T13 config-bytes: {}", failure.detail());
+    assert!(
+        failure
+            .detail()
+            .contains("config is 262146 bytes, over 262144"),
+        "T13 config-bytes: {failure:?}"
+    );
+    assert!(
+        matches!(failure.transcript(), Transcript::Stored(_)),
+        "T13 config-bytes"
+    );
+    assert_eq!(
+        Some(failure.cost_micro_usd()),
+        record.map(|r| r.charged_micro_usd),
+        "T13 config-bytes"
+    );
 }
 
 /// How often the pinned build retries a request the API answers `529`:

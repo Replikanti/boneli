@@ -2222,7 +2222,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   262,144 bytes with its suite plans,
   or a question of at most 4,096 bytes (1,024 characters in the schema,
   whose `if`/`then`/`else` closes each kind's variant, so claude's own
-  check makes the model correct a mismatch). Plans go to the build as
+  check makes the model correct a mismatch; its not-blank pattern is
+  the domain's `is_blank`, `NOT_BLANK_PATTERN`). Plans go to the build as
   written, whose `Check` refuses one it cannot plant with feedback; any
   other answer outside the rules, or one holding the token or a playbook
   text, fails the job after claude ran. Feedback details are cut in the
@@ -2231,7 +2232,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reference over 1 KiB fails the job. `Playbooks::get` and
   `JobLimits::get` return an `Option`. The sandbox target's
   `agent::real` check T13 runs the job on the pinned binary against the
-  fake Messages API.
+  fake Messages API. The live test `boneli_acceptance_claude_code` runs
+  an environment job after triage and the fix (3 USD per pass at most).
 - The environment builder, part 6 of 8 (#14, ADR-072 D10): build logs in
   `boneli-store-fs`. `FsStore` implements `BuildStore` in
   `builds/<SHA-256 of the build id>.log`, under the run logs' rules
