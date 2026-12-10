@@ -2885,16 +2885,16 @@
    "title": "oci-acceptance: at-size transport headroom against transfer_ms and the witness's CI cost",
    "epic": null,
    "order": 113,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "3f4d1b20",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-10T02:10:39+00:00",
+   "pr": 272,
+   "note": "PR #272 open",
+   "updated_at": "2026-12-10T02:52:54+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -2906,14 +2906,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-09T00:03:34+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "6aa4b29a",
-   "note": "PR 1 merged (#239); next PR 2: boneli-verifier-replica, citations + reproduction gate"
-  },
   {
    "at": "2026-12-09T00:03:55+00:00",
    "issue": 17,
@@ -3305,6 +3297,14 @@
    "to": "implementing",
    "by": "3f4d1b20",
    "note": null
+  },
+  {
+   "at": "2026-12-10T02:52:54+00:00",
+   "issue": 271,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #272 open"
   }
  ],
  "open": [
@@ -3330,7 +3330,7 @@
   271
  ],
  "xopen": [],
- "updated_at": "2026-12-10T02:10:39+00:00",
+ "updated_at": "2026-12-10T02:52:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
