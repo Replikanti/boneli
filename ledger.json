@@ -145,11 +145,11 @@
    "title": "Gates: reproduction, citation verification and fix verification in a clean sandbox",
    "epic": 25,
    "order": 24,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "7e61838b",
-   "pr": 261,
-   "note": "taken over from 826ce4c2",
-   "updated_at": "2026-12-10T05:04:57+00:00",
+   "pr": 270,
+   "note": "PR 1 #239 + PR 2 #261 merged; PR 3a #270 in QA + review; 3b (gate) follows",
+   "updated_at": "2026-12-10T05:05:01+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -2909,14 +2909,6 @@
   {
    "at": "2026-12-09T00:11:49+00:00",
    "issue": 259,
-   "from": "claimed",
-   "to": "ready",
-   "by": "e3846740",
-   "note": "waits on #250 (PR #253): same exclusion list and ADR-071"
-  },
-  {
-   "at": "2026-12-09T00:11:49+00:00",
-   "issue": 259,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -3305,6 +3297,14 @@
    "to": "implementing",
    "by": "7e61838b",
    "note": "taken over from 826ce4c2"
+  },
+  {
+   "at": "2026-12-10T05:05:01+00:00",
+   "issue": 17,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "7e61838b",
+   "note": "PR 1 #239 + PR 2 #261 merged; PR 3a #270 in QA + review; 3b (gate) follows"
   }
  ],
  "open": [
@@ -3329,7 +3329,7 @@
   266
  ],
  "xopen": [],
- "updated_at": "2026-12-10T05:04:57+00:00",
+ "updated_at": "2026-12-10T05:05:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
