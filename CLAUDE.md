@@ -607,15 +607,18 @@ of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
-then the reproduction gate, three citations and the fix gate on ten
+then the reproduction gate, three citations and the fix gate on thirteen
 fixes (it passes; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
-the job; a test that fails only on its first run in a pod; and a fix
+the job; a test that fails only on its first run in a pod; with lint and
+typecheck stand-ins (`node --check`, ADR-075), a fix that adds a file
+that is no valid JavaScript and, on a second commit whose base fails
+both checks, a fix that keeps it and one that repairs it; and a fix
 that adds a comment, under a cause shared by a whole pod, a flag file
 planted after the pod's create, once in pod T only and once in T, T2
 and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
-inconclusive, ADR-074), 45 `Verify`
+inconclusive, ADR-074), 60 `Verify`
 pods in all (a fix that passes on the fix's pod also opens T2 and F2,
 ADR-074), each checked to be `Verify`, without a
 broker and from the base, the base with the test or the base with the

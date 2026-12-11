@@ -2351,6 +2351,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `oci-acceptance` skips the four tests by name. The setup of
   `replica::driver::end_to_end` is now `shipped()`, which the Cal.diy
   chain shares, and its recorder can be quiet.
+- Lint and typecheck in the fix gate, part 1 of 2 (#233, ADR-075
+  proposed): the replica format's optional `[checks.lint]` and
+  `[checks.typecheck]` (`run`, `failure_exit` 1 to 255, `after_setup`,
+  `wall_ms`, `output_bytes`, `environment`, `config_paths`, all required,
+  no placeholder), refused in a configuration an agent wrote and written
+  by the canonical renderer after the suites. Each check's `config_paths`
+  and the workspace paths its command names join `runner_paths`. The
+  `Replica` port gains `code_checks` and `open_checked`, which opens a
+  `Verify` pod and runs every declared check at its time: before any
+  service, setup or data step, or with `after_setup = true` right after
+  setup and before the data steps (one exec in the first container, no
+  data copy; `Clean` on exit 0, `Findings` on the failure exit, `Broken`
+  otherwise, with a 4,096-byte escaped tail), with seven contract clauses
+  and their mutants: 157 clauses and 201 mutant cases over all ports.
+  `MemoryReplica` scripts gain `checks` (`ScriptCheck`). The fix gate
+  opens the base's pod and the fix's with `open_checked`: a clean fix
+  passes, findings on a clean base are `Failed`, anything else `Unknown`;
+  an undeclared check stays `NotConfigured`. With a declared check, a fix
+  that changes a Biome, TypeScript or ESLint configuration name, an ignore
+  file, a `.tsbuildinfo` or `.eslintcache` file or a `node_modules` path in
+  any folder, or whose base holds a link there, is refused before any pod.
+  `verifier::gates_end_to_end` declares two `node --check` stand-ins (lint
+  before setup, typecheck after it) and adds a fix with a file that is no
+  valid JavaScript and two fixes on a red base (60 `Verify` pods, 45 before).
 
 ### Changed
 

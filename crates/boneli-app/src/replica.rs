@@ -464,6 +464,81 @@ impl TestReport {
     }
 }
 
+/// A check of the code a configuration may declare besides its tests
+/// (ADR-075, D1): the repository's linter or its type checker, one
+/// command each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheck {
+    /// The linter (`[checks.lint]` in the TOML format).
+    Lint,
+    /// The type checker (`[checks.typecheck]`).
+    Typecheck,
+}
+
+impl CodeCheck {
+    /// Both, in the order the fix gate runs them and `FixChecks` holds
+    /// them: lint first.
+    pub const ALL: [CodeCheck; 2] = [CodeCheck::Lint, CodeCheck::Typecheck];
+}
+
+impl fmt::Display for CodeCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CodeCheck::Lint => "lint",
+            CodeCheck::Typecheck => "typecheck",
+        })
+    }
+}
+
+/// How a code check's command ended, by its exit alone (ADR-075, D2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheckOutcome {
+    /// It exited 0: no finding.
+    Clean,
+    /// It exited with the check's own failure exit: findings.
+    Findings,
+    /// Anything else: another code, a signal or its wall limit. The tool
+    /// broke, so it says nothing about the code.
+    Broken,
+}
+
+impl CodeCheckOutcome {
+    /// The outcome of an exit under a check whose failure exit is
+    /// `failure_exit` (1 to 255 in the TOML format): `Clean` for
+    /// `Code(0)`, `Findings` for `Code(failure_exit)`, `Broken` for any
+    /// other code, any signal and `TimedOut`.
+    pub fn of(status: ExitStatus, failure_exit: i32) -> CodeCheckOutcome {
+        match status {
+            ExitStatus::Code(0) => CodeCheckOutcome::Clean,
+            ExitStatus::Code(code) if code == failure_exit => CodeCheckOutcome::Findings,
+            _ => CodeCheckOutcome::Broken,
+        }
+    }
+}
+
+/// The most bytes of a code check's output [`CodeCheckRun::tail`] keeps,
+/// from its end: 4 KiB, where both tools of the first replica write
+/// their summary and the files it names (ADR-075, D5).
+pub const CODE_CHECK_TAIL_BYTES: usize = 4_096;
+
+/// One run of a code check, as [`Replica::open_checked`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeCheckRun {
+    /// The check that ran.
+    pub check: CodeCheck,
+    /// How its command ended.
+    pub status: ExitStatus,
+    /// What that exit means under the check's failure exit.
+    pub outcome: CodeCheckOutcome,
+    /// The last [`CODE_CHECK_TAIL_BYTES`] of its standard error followed
+    /// by its standard output, every byte that is not printable ASCII
+    /// escaped, `...` in front when it was cut: hostile text, for a log,
+    /// never parsed.
+    pub tail: String,
+    /// The calls the sandbox refused the command (ADR-042, D10).
+    pub refusals: Refusals,
+}
+
 /// Why the replica did not do what was asked. Every detail is not blank.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicaError {
@@ -590,13 +665,21 @@ pub trait Replica {
     /// this, so the two never disagree.
     fn agent_policy(&self) -> AgentPolicy;
 
-    /// The workspace paths the test runner loads besides the tests, from
-    /// the configuration the layer was prepared from: the paths it
-    /// declares and those its suite commands name (#17, ADR-065 D2). The
-    /// gates refuse a diff that changes one of them, a path above one or
-    /// one beneath one, because the code there writes the report they
-    /// judge. An unknown handle is `UnknownPrepared`.
+    /// The workspace paths the test runner and the code checks load
+    /// besides the code they judge, from the configuration the layer was
+    /// prepared from: the paths it declares and those its suite commands
+    /// name (#17, ADR-065 D2), then each declared code check's
+    /// configuration paths and the paths its command names (ADR-075, D1).
+    /// The gates refuse a diff that changes one of them, a path above one
+    /// or one beneath one, because the code there writes the report they
+    /// judge or decides what the checks find. An unknown handle is
+    /// `UnknownPrepared`.
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError>;
+
+    /// The code checks the configuration the layer was prepared from
+    /// declares, each once, lint before typecheck; empty when it declares
+    /// none (ADR-075, D2). An unknown handle is `UnknownPrepared`.
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError>;
 
     /// The test files the baseline leaves out on the platform the layer
     /// was prepared for, from its configuration (#17, ADR-065 D7): for
@@ -623,6 +706,29 @@ pub trait Replica {
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError>;
+
+    /// Opens a `Verify` pod with no broker as [`Replica::open`] does, and
+    /// runs every declared code check in it at the time its configuration
+    /// gives (ADR-075, D3), each one exec in the first container with its
+    /// arguments, variables and limits, its exit classified by
+    /// [`CodeCheckOutcome::of`]:
+    ///
+    /// - a check that needs no setup output runs on `workspace` as given,
+    ///   before any service starts and before any setup or data step, so
+    ///   no code of the workspace has run when it reads the tree;
+    /// - a check that reads what setup writes runs right after the setup
+    ///   steps and before any data step.
+    ///
+    /// Returns the pod and one run per declared check, lint before
+    /// typecheck; none when the configuration declares none. A check takes
+    /// no data copy and touches no report (D2). An exec that fails (its
+    /// output past its bound) is `Failed` naming the check, and no pod
+    /// stays open; the errors of `open` are its errors.
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError>;
 
     /// The run's own data: made on the run's first use, the same on every
     /// later one, and never another run's (ADR-048, D5). A run past the
@@ -936,6 +1042,30 @@ mod tests {
                 "{why}: {got:?}"
             );
         }
+    }
+
+    /// A check's exit by the failure exit: 0 is clean, the failure exit
+    /// findings, and any other code, a signal or the wall limit broken.
+    #[test]
+    fn code_check_outcome_follows_the_exit() {
+        use CodeCheckOutcome::{Broken, Clean, Findings};
+        for (status, want) in [
+            (ExitStatus::Code(0), Clean),
+            (ExitStatus::Code(2), Findings),
+            (ExitStatus::Code(1), Broken),
+            (ExitStatus::Code(255), Broken),
+            (ExitStatus::Code(-2), Broken),
+            (ExitStatus::Signal(2), Broken),
+            (ExitStatus::Signal(9), Broken),
+            (ExitStatus::TimedOut, Broken),
+        ] {
+            assert_eq!(CodeCheckOutcome::of(status, 2), want, "{status:?}");
+        }
+        assert_eq!(CodeCheck::ALL, [CodeCheck::Lint, CodeCheck::Typecheck]);
+        assert_eq!(
+            format!("{} {}", CodeCheck::Lint, CodeCheck::Typecheck),
+            "lint typecheck"
+        );
     }
 
     /// Every error has a text that is not blank (ADR-004, D4).

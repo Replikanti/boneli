@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use boneli_app::{
-    CatalogueImage, ContainerName, ExcludedFiles, ImageOrigin, Limits, PodLimits, RelativePath,
-    ReplicaConfig, ReplicaError, overlapping_paths,
+    CatalogueImage, CodeCheck, ContainerName, ExcludedFiles, ImageOrigin, Limits, PodLimits,
+    RelativePath, ReplicaConfig, ReplicaError, overlapping_paths,
 };
 use boneli_http::Target;
 use boneli_toml::{Table, Value};
@@ -498,27 +498,49 @@ impl Tests {
     /// (`--x=/workspace/a`), an argument with a placeholder and a path that
     /// is not canonical are not taken: the operator lists such files.
     pub fn runner_paths(&self) -> Vec<RelativePath> {
-        let mut out = self.listed_runner_paths.clone();
-        let mut seen: BTreeSet<String> = out.iter().map(|p| String::from(p.as_str())).collect();
-        let mut named_paths = Vec::new();
-        for suite in &self.suites {
-            for argv in [&suite.baseline, &suite.single] {
-                let named = std::iter::once(argv.program.clone())
-                    .chain(argv.args.iter().filter_map(Template::literal));
-                for text in named {
-                    let path = text
-                        .strip_prefix(WORKSPACE_PREFIX)
-                        .and_then(|rest| RelativePath::parse(rest).ok());
-                    named_paths.extend(path);
-                }
-            }
-        }
-        for path in named_paths {
-            if seen.insert(String::from(path.as_str())) {
-                out.push(path);
-            }
-        }
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let named = self
+            .suites
+            .iter()
+            .flat_map(|suite| [&suite.baseline, &suite.single])
+            .flat_map(Argv::workspace_paths);
+        push_new(
+            &mut out,
+            &mut seen,
+            self.listed_runner_paths.iter().cloned(),
+        );
+        push_new(&mut out, &mut seen, named);
         out
+    }
+}
+
+/// Appends each of `paths` that `seen` does not hold yet, in order.
+fn push_new(
+    out: &mut Vec<RelativePath>,
+    seen: &mut BTreeSet<String>,
+    paths: impl IntoIterator<Item = RelativePath>,
+) {
+    for path in paths {
+        if seen.insert(String::from(path.as_str())) {
+            out.push(path);
+        }
+    }
+}
+
+impl Argv {
+    /// The paths the command names in the workspace (ADR-065, D2): the
+    /// program and every whole literal argument that lies under
+    /// `/workspace/`, the prefix removed, when the rest is a canonical
+    /// relative path, in order.
+    pub fn workspace_paths(&self) -> Vec<RelativePath> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().filter_map(Template::literal))
+            .filter_map(|text| {
+                text.strip_prefix(WORKSPACE_PREFIX)
+                    .and_then(|rest| RelativePath::parse(rest).ok())
+            })
+            .collect()
     }
 }
 
@@ -535,6 +557,61 @@ impl Tests {
                 files: s.excluded_files[arch.index()].clone(),
             })
             .collect()
+    }
+}
+
+/// One `[checks.lint]` or `[checks.typecheck]` (ADR-075, D1): one command
+/// that checks the code, run in a `Verify` pod's first container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeCheckSpec {
+    /// What it runs; no placeholder anywhere.
+    pub run: Argv,
+    /// The exit code the tool uses for findings, 1 to 255; 0 is clean and
+    /// any other exit a broken tool.
+    pub failure_exit: i32,
+    /// Whether it reads what the setup steps write (generated types, built
+    /// packages): then it runs right after them and before any data step;
+    /// else before any service, setup or data step, on the workspace as
+    /// given, so no code of the workspace has run when it reads the tree
+    /// (ADR-075, D3).
+    pub after_setup: bool,
+    /// Its wall time and output.
+    pub limits: Limits,
+    /// Its variables; no placeholder.
+    pub environment: Environment,
+    /// The workspace files the tool reads its rules from that its command
+    /// does not name (`biome.json`, `tsconfig.json` and what they
+    /// extend), as declared; possibly empty.
+    pub config_paths: Vec<RelativePath>,
+}
+
+/// `[checks]` (ADR-075, D1): the code checks, at least one when the table
+/// is there; both `None` when it is not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    /// `[checks.lint]`.
+    pub lint: Option<CodeCheckSpec>,
+    /// `[checks.typecheck]`.
+    pub typecheck: Option<CodeCheckSpec>,
+}
+
+impl Checks {
+    /// The declared checks, lint first.
+    pub fn declared(&self) -> impl Iterator<Item = (CodeCheck, &CodeCheckSpec)> {
+        [
+            (CodeCheck::Lint, self.lint.as_ref()),
+            (CodeCheck::Typecheck, self.typecheck.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(check, spec)| spec.map(|spec| (check, spec)))
+    }
+
+    /// The spec of `check`, if it is declared.
+    pub fn get(&self, check: CodeCheck) -> Option<&CodeCheckSpec> {
+        match check {
+            CodeCheck::Lint => self.lint.as_ref(),
+            CodeCheck::Typecheck => self.typecheck.as_ref(),
+        }
     }
 }
 
@@ -563,6 +640,24 @@ pub struct Config {
     pub data: Option<Data>,
     /// The tests.
     pub tests: Tests,
+    /// The code checks; none when `[checks]` is absent.
+    pub checks: Checks,
+}
+
+impl Config {
+    /// The workspace paths the gates protect (ADR-065 D2, ADR-075 D1):
+    /// [`Tests::runner_paths`], then, for lint and then for typecheck, the
+    /// check's `config_paths` and the paths its command names
+    /// ([`Argv::workspace_paths`]); each path once, at its first place.
+    pub fn runner_paths(&self) -> Vec<RelativePath> {
+        let mut out = self.tests.runner_paths();
+        let mut seen: BTreeSet<String> = out.iter().map(|p| String::from(p.as_str())).collect();
+        for (_, spec) in self.checks.declared() {
+            push_new(&mut out, &mut seen, spec.config_paths.iter().cloned());
+            push_new(&mut out, &mut seen, spec.run.workspace_paths());
+        }
+        out
+    }
 }
 
 type Res<T> = Result<T, ReplicaError>;
@@ -1824,12 +1919,20 @@ fn tests(value: &Value) -> Res<Tests> {
 /// count bound of its own: the configuration's size bounds it (ADR-065,
 /// D2).
 fn runner_paths(k: &Keys<'_>) -> Res<Vec<RelativePath>> {
-    let key = k.path("runner_paths");
+    path_list(k, "runner_paths")
+}
+
+/// A list of workspace paths under `key`: required, possibly empty, every
+/// entry a canonical relative path by the `RelativePath` rule and listed
+/// once (`tests.runner_paths`, ADR-065 D2; a check's `config_paths`,
+/// ADR-075 D1).
+fn path_list(k: &Keys<'_>, key_name: &str) -> Res<Vec<RelativePath>> {
+    let key = k.path(key_name);
     let mut paths: Vec<RelativePath> = Vec::new();
     // A set, not a scan of the list: an agent's configuration may hold
     // 65,536 entries (D2), and a scan would compare each with every one.
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for (n, item) in k.array("runner_paths")?.iter().enumerate() {
+    for (n, item) in k.array(key_name)?.iter().enumerate() {
         let at = format!("{key}[{n}]");
         let text = as_string(&at, item)?;
         let path = RelativePath::parse(text).map_err(|why| {
@@ -1910,7 +2013,70 @@ const TOP_KEYS: &[&str] = &[
     "setup",
     "data",
     "tests",
+    "checks",
 ];
+
+/// The keys of one code check, every one required (ADR-075, D1).
+const CHECK_KEYS: &[&str] = &[
+    "run",
+    "failure_exit",
+    "after_setup",
+    "wall_ms",
+    "output_bytes",
+    "environment",
+    "config_paths",
+];
+
+/// `[checks]`: `lint`, `typecheck` or both; a table that declares neither
+/// is refused, as an empty `[prepare.seal]` is.
+fn checks(value: &Value) -> Res<Checks> {
+    let k = Keys::new(as_table("checks", value)?, "checks", &["lint", "typecheck"])?;
+    let lint = k
+        .optional("lint")
+        .map(|v| code_check(&k.path("lint"), v))
+        .transpose()?;
+    let typecheck = k
+        .optional("typecheck")
+        .map(|v| code_check(&k.path("typecheck"), v))
+        .transpose()?;
+    if lint.is_none() && typecheck.is_none() {
+        return Err(refuse(
+            "checks",
+            "declares no check: a [checks] table holds [checks.lint], [checks.typecheck] or both",
+        ));
+    }
+    Ok(Checks { lint, typecheck })
+}
+
+/// One code check: its command and variables without placeholders (a
+/// check takes no data and writes no report), its failure exit, its
+/// limits, when it runs and its configuration paths.
+fn code_check(at: &str, value: &Value) -> Res<CodeCheckSpec> {
+    let k = Keys::new(as_table(at, value)?, at, CHECK_KEYS)?;
+    let run = argv(&k.path("run"), k.required("run")?, Place::None)?;
+    let failure_exit = k.integer("failure_exit", 1, 255)?;
+    let failure_exit =
+        i32::try_from(failure_exit).map_err(|_| refuse(&k.path("failure_exit"), "too large"))?;
+    let after_setup = k
+        .required("after_setup")?
+        .as_bool()
+        .ok_or_else(|| refuse(&k.path("after_setup"), "must be true or false"))?;
+    let limits = limits(&k)?;
+    let environment = environment(
+        &k.path("environment"),
+        k.required("environment")?,
+        Place::None,
+    )?;
+    let config_paths = path_list(&k, "config_paths")?;
+    Ok(CodeCheckSpec {
+        run,
+        failure_exit,
+        after_setup,
+        limits,
+        environment,
+        config_paths,
+    })
+}
 
 /// Loads a configuration: parses it and checks every rule of the format.
 pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
@@ -1997,6 +2163,11 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
     {
         return Err(refuse(&at, "{database_url} needs a [data] table"));
     }
+    let checks = k
+        .optional("checks")
+        .map(checks)
+        .transpose()?
+        .unwrap_or_default();
     let loaded = Config {
         origin: config.origin,
         name,
@@ -2009,6 +2180,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         setup,
         data,
         tests,
+        checks,
     };
     if loaded.origin == ImageOrigin::Agent {
         agent_rules(&loaded, policy)?;
@@ -2020,7 +2192,8 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 }
 
 /// The rules an `Agent`-origin configuration meets beyond the format's
-/// (ADR-072, D2), each `Config` at the key that breaks it: every
+/// (ADR-072, D2), each `Config` at the key that breaks it: no `[checks]`
+/// (ADR-075, D4); every
 /// container's image and digest in the operator's catalogue, byte for
 /// byte; no exclusion arguments; no pod limit above `max_pod`'s; no
 /// command's wall time or health wait above `max_command.wall_ms`; no
@@ -2028,6 +2201,16 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 /// egress and the artifacts are checked where they are read (ADR-058 D3,
 /// ADR-070 D2).
 fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
+    // The table alone refuses it, before the images: the loader checks a
+    // check's shape, not what it checks, so an agent's `/bin/true` would
+    // report a lint that never ran as passed (ADR-075, D4).
+    if config.checks.declared().next().is_some() {
+        return Err(refuse(
+            "checks",
+            "a configuration an agent wrote declares no code check; only the operator does \
+             (ADR-075, D4)",
+        ));
+    }
     let why = "for configurations an agent wrote (ADR-072, D2)";
     for (n, c) in config.containers.iter().enumerate() {
         let named = CatalogueImage {

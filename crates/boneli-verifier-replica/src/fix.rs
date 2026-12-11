@@ -10,17 +10,27 @@
 //!
 //! | Pod | Opens | Runs, in order | Copies |
 //! |---|---|---|---|
-//! | B | always | the baseline, then each excluded file alone | 1 + n |
+//! | B | always | each declared code check (in `open_checked`), then the baseline, then each excluded file alone | 1 + n |
 //! | T | always | the test file twice: R (`verify-file`), then C (`verify-file-again`) | 2 |
-//! | F | always | the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
+//! | F | always | each declared code check as in B, then the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
 //! | T2, T's tree | when R, C, A and A' give `Passed` | the test file once: R2 (`verify-file-later`) | 1 |
 //! | F2, F's tree | when R2 reproduces alike R | the test file once: A2 (`verify-file-later`) | 1 |
 //!
 //! Before any pod: the test's shape (D4) on T's patch, the fix's patch
 //! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
-//! runner-path rule (D5) on both patches, and one `Git::read` at the base
+//! runner-path rule (D5) on both patches, one `Git::read` at the base
 //! per excluded file (`Replica::excluded_files`): no regular file there is
-//! a [`JobFailure`] that names the suite and the file, both the operator's.
+//! a [`JobFailure`] that names the suite and the file, both the operator's,
+//! and the declared code checks (`Replica::code_checks`): an error or a
+//! check listed twice is a [`JobFailure`], and when any is declared, the
+//! code-check name rule on the fix's patch (`runner_paths`, ADR-075 D1).
+//!
+//! With a declared check, B and F come from `Replica::open_checked`, which
+//! runs every declared check at its time: one that needs no setup output
+//! before any service, setup or data step, so no code of the tree has run
+//! when it reads it; one that reads setup's output right after setup and
+//! before the data steps (ADR-075, D3). Every check has run before any
+//! test. T comes from `Replica::open`.
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
 //!   F: nothing for a fix with no change outside the test's path (it fixed
@@ -34,8 +44,9 @@
 //!   the test's path equal to T's change there (kind and bytes), else
 //!   `Failed`.
 //! - `previously_green_tests`: [`previously_green`] of B's side and F's.
-//! - `lint`, `typecheck`: `NotConfigured`, the replica format has no such
-//!   commands yet (#17 STOP 1, decision 2).
+//! - `lint`, `typecheck`: [`code_checks::status`] of the check's outcome
+//!   in B and in F ([`code_checks::outcome`]); `NotConfigured` when the
+//!   configuration does not declare it (ADR-075, D3).
 //!
 //! No field short-circuits another, so the gate reports the first field
 //! that does not pass in field order. Every port error is a [`JobFailure`]
@@ -44,20 +55,21 @@
 //! returned past a pod that may still hold a run. Data copies live until
 //! the pod closes (ADR-058), so the pods take 1 + n, 2, 3 + n, 1 and 1
 //! copies for n excluded files, F 1 + n when the file does not run there
-//! (D8); T2 and F2 leave the bound 3 + n as it was. T2 and F2 are opened
-//! from a second `Git::snapshot` of T's and F's checkouts, so no snapshot
-//! is held across pods.
+//! (D8); T2 and F2 leave the bound 3 + n as it was, and a code check
+//! takes none (ADR-075, D2). T2 and F2 are opened from a second
+//! `Git::snapshot` of T's and F's checkouts, so no snapshot is held
+//! across pods.
 
 use boneli_app::{
-    CheckoutId, Git, JobFailure, Phase, PreparedId, RelativePath, Replica, ReplicaPodId, Selection,
-    TestReport, WorkspaceBytes,
+    CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase, PreparedId,
+    RelativePath, Replica, ReplicaPodId, Selection, TestReport, WorkspaceBytes,
 };
 use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId, TestStatus};
 
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
-use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape};
+use crate::{code_checks, failure, git_failure, outcome, replica_failure, runner_paths, shape};
 
 /// The run of each baseline.
 pub(crate) const BASELINE_RUN: &str = "verify-baseline";
@@ -102,25 +114,90 @@ fn run<R: Replica + ?Sized>(
         .map_err(|e| replica_failure(&format!("test {run} (pod {name})"), &e))
 }
 
+/// The outcome of each of `checks`, in order, from the runs
+/// `open_checked` gave in pod `name`: exactly one run per check. A run of
+/// a check `checks` lacks, a second run of one, or none of a declared
+/// check is a [`JobFailure`] naming the pod.
+fn check_outcomes(
+    name: &str,
+    checks: &[CodeCheck],
+    runs: &[CodeCheckRun],
+) -> Result<Vec<CodeCheckOutcome>, JobFailure> {
+    let fail = |why: String| failure(&format!("open_checked (pod {name})"), &why);
+    for (index, run) in runs.iter().enumerate() {
+        let check = run.check;
+        if !checks.contains(&check) {
+            return Err(fail(format!(
+                "the adapter ran the {check} check, which code_checks does not list ({checks:?})"
+            )));
+        }
+        if runs[..index].iter().any(|r| r.check == check) {
+            return Err(fail(format!("the adapter ran the {check} check twice")));
+        }
+    }
+    checks
+        .iter()
+        .map(|check| {
+            runs.iter()
+                .find(|r| r.check == *check)
+                .map(code_checks::outcome)
+                .ok_or_else(|| {
+                    fail(format!(
+                        "the adapter gave no run of the declared {check} check"
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// The declared checks in the gate's order, lint first, whatever order the
+/// adapter gave; a check listed twice is a [`JobFailure`].
+fn declared<R: Replica + ?Sized>(
+    replica: &R,
+    prepared: &PreparedId,
+) -> Result<Vec<CodeCheck>, JobFailure> {
+    let listed = replica
+        .code_checks(prepared)
+        .map_err(|e| replica_failure("code_checks", &e))?;
+    for (index, check) in listed.iter().enumerate() {
+        if listed[..index].contains(check) {
+            return Err(failure(
+                "code_checks",
+                &format!("the adapter listed the {check} check twice ({listed:?})"),
+            ));
+        }
+    }
+    Ok(CodeCheck::ALL
+        .into_iter()
+        .filter(|check| listed.contains(check))
+        .collect())
+}
+
 /// Opens a `Verify` pod with no broker from `workspace`, runs `observe` in
-/// it and closes it on every path. A close that fails discards what
-/// `observe` gave and names both errors.
+/// it and closes it on every path. With `checks_first` the pod comes from
+/// `open_checked`, and `observe` gets the runs of the code checks it ran
+/// (ADR-075, D3); else from `open`, with none. A close that fails discards
+/// what `observe` gave and names both errors.
 fn in_pod<R: Replica + ?Sized, T>(
     replica: &R,
     prepared: &PreparedId,
     name: &str,
     workspace: Vec<u8>,
-    observe: impl FnOnce(&ReplicaPodId) -> Result<T, JobFailure>,
+    checks_first: bool,
+    observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
 ) -> Result<T, JobFailure> {
-    let pod = replica
-        .open(
-            prepared,
-            Phase::Verify,
-            &WorkspaceBytes::new(workspace),
-            Vec::new(),
-        )
-        .map_err(|e| replica_failure(&format!("open (pod {name})"), &e))?;
-    let observed = observe(&pod);
+    let workspace = WorkspaceBytes::new(workspace);
+    let (pod, first) = if checks_first {
+        replica
+            .open_checked(prepared, &workspace)
+            .map_err(|e| replica_failure(&format!("open_checked (pod {name})"), &e))?
+    } else {
+        let pod = replica
+            .open(prepared, Phase::Verify, &workspace, Vec::new())
+            .map_err(|e| replica_failure(&format!("open (pod {name})"), &e))?;
+        (pod, Vec::new())
+    };
+    let observed = observe(&pod, &first);
     let closed = replica.close(&pod);
     match (observed, closed) {
         (Ok(observed), Ok(())) => Ok(observed),
@@ -218,6 +295,11 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             ));
         }
     }
+    // The code checks the configuration declares (ADR-075, D2).
+    let checks = declared(replica, prepared)?;
+    if !checks.is_empty() {
+        runner_paths::check_config_names("the fix", &fix_patch)?;
+    }
     // A fix that changes nothing outside the test's path cannot have
     // fixed anything: the file is not run on F (ADR-065, D7).
     let test_only = fix_patch.changes.iter().all(|c| c.path == file.as_str());
@@ -247,16 +329,25 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
     let workspace = git
         .snapshot(base)
         .map_err(|e| git_failure("snapshot (the base)", &e))?;
-    let (b_baseline, b_files) = in_pod(replica, prepared, "B", workspace, |pod| {
-        let baseline = run(replica, pod, "B", BASELINE_RUN, &Selection::Baseline)?;
-        Ok((baseline, excluded_runs(replica, pod, "B", &all)?))
-    })?;
+    let checks_first = !checks.is_empty();
+    let (b_checks, b_baseline, b_files) = in_pod(
+        replica,
+        prepared,
+        "B",
+        workspace,
+        checks_first,
+        |pod, first| {
+            let checked = check_outcomes("B", &checks, first)?;
+            let baseline = run(replica, pod, "B", BASELINE_RUN, &Selection::Baseline)?;
+            Ok((checked, baseline, excluded_runs(replica, pod, "B", &all)?))
+        },
+    )?;
     // Pod T: the base with the test, the file twice.
     let workspace = git
         .snapshot(&with_test)
         .map_err(|e| git_failure("snapshot (the test)", &e))?;
     let selection = Selection::File { file: file.clone() };
-    let (r, c) = in_pod(replica, prepared, "T", workspace, |pod| {
+    let (r, c) = in_pod(replica, prepared, "T", workspace, false, |pod, _| {
         let r = run(replica, pod, "T", FILE_RUN, &selection)?;
         let c = run(replica, pod, "T", AGAIN_RUN, &selection)?;
         Ok((r, c))
@@ -265,17 +356,39 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
     let workspace = git
         .snapshot(&with_fix)
         .map_err(|e| git_failure("snapshot (the fix)", &e))?;
-    let (a, a_baseline, a_files) = in_pod(replica, prepared, "F", workspace, |pod| {
-        let a = if fix_runs_test {
-            let a = run(replica, pod, "F", FILE_RUN, &selection)?;
-            let again = run(replica, pod, "F", AGAIN_RUN, &selection)?;
-            Some((a, again))
-        } else {
-            None
-        };
-        let baseline = run(replica, pod, "F", BASELINE_RUN, &Selection::Baseline)?;
-        Ok((a, baseline, excluded_runs(replica, pod, "F", &fix_holds)?))
-    })?;
+    let (f_checks, a, a_baseline, a_files) = in_pod(
+        replica,
+        prepared,
+        "F",
+        workspace,
+        checks_first,
+        |pod, first| {
+            let checked = check_outcomes("F", &checks, first)?;
+            let a = if fix_runs_test {
+                let a = run(replica, pod, "F", FILE_RUN, &selection)?;
+                let again = run(replica, pod, "F", AGAIN_RUN, &selection)?;
+                Some((a, again))
+            } else {
+                None
+            };
+            let baseline = run(replica, pod, "F", BASELINE_RUN, &Selection::Baseline)?;
+            Ok((
+                checked,
+                a,
+                baseline,
+                excluded_runs(replica, pod, "F", &fix_holds)?,
+            ))
+        },
+    )?;
+    let check_status = |wanted: CodeCheck| {
+        checks
+            .iter()
+            .zip(b_checks.iter().zip(&f_checks))
+            .find(|(check, _)| **check == wanted)
+            .map_or(CheckStatus::NotConfigured, |(_, (b, f))| {
+                code_checks::status(*b, *f)
+            })
+    };
 
     let fix_runs = match &a {
         _ if test_only => FixRuns::TestOnly,
@@ -289,14 +402,14 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             let workspace = git
                 .snapshot(&with_test)
                 .map_err(|e| git_failure("snapshot (the test, again)", &e))?;
-            let r2 = in_pod(replica, prepared, "T2", workspace, |pod| {
+            let r2 = in_pod(replica, prepared, "T2", workspace, false, |pod, _| {
                 run(replica, pod, "T2", LATER_RUN, &selection)
             })?;
             let later = if outcome::reproduces_alike(&r, &r2, &file) {
                 let workspace = git
                     .snapshot(&with_fix)
                     .map_err(|e| git_failure("snapshot (the fix, again)", &e))?;
-                let a2 = in_pod(replica, prepared, "F2", workspace, |pod| {
+                let a2 = in_pod(replica, prepared, "F2", workspace, false, |pod, _| {
                     run(replica, pod, "F2", LATER_RUN, &selection)
                 })?;
                 Some(a2)
@@ -324,7 +437,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
                 files: a_files.iter().collect(),
             },
         ),
-        lint: CheckStatus::NotConfigured,
-        typecheck: CheckStatus::NotConfigured,
+        lint: check_status(CodeCheck::Lint),
+        typecheck: check_status(CodeCheck::Typecheck),
     })
 }

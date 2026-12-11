@@ -32,7 +32,11 @@
 //!   step with the pods to pass a fix; previously green tests
 //!   stay green when every case B passed is passed as often with the fix,
 //!   over the baseline and the excluded files alike
-//!   ([`previously_green`]). Lint and typecheck are `NotConfigured`.
+//!   ([`previously_green`]). Each code check the replica declares
+//!   (ADR-075) runs first in the base's pod and first in the fix's, lint
+//!   before typecheck: a clean fix passes, findings on a clean base fail,
+//!   anything else is `Unknown` ([`code_checks`]); a check not declared is
+//!   `NotConfigured`.
 //!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
@@ -40,6 +44,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod citations;
+mod code_checks;
 mod fix;
 pub mod outcome;
 mod previously_green;
