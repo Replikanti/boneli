@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "accepting",
+   "state": "implementing",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 289,
-   "note": "PR 2 merged (#289, 777b3143); pod-order full/probes 2 running on main (run 48816601857, ~5.5 h); then PR 3 docs: record result under ADR-076 D3/D5, ADR-075 accepted, Closes #233",
-   "updated_at": "2026-12-11T15:42:40+00:00",
+   "note": "pod-order full run 48816601857 green; PR 3 docs (record, ADR-075 accepted, Closes #233) in progress",
+   "updated_at": "2026-12-11T20:49:00+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3036,14 +3036,6 @@
  "log": [
   {
    "at": "2026-12-10T22:34:23+00:00",
-   "issue": 233,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-10T22:34:23+00:00",
    "issue": 248,
    "from": "blocked",
    "to": "ready",
@@ -3433,6 +3425,14 @@
    "to": "plan-review",
    "by": "b171e29d",
    "note": null
+  },
+  {
+   "at": "2026-12-11T20:49:00+00:00",
+   "issue": 233,
+   "from": "accepting",
+   "to": "implementing",
+   "by": "681d6050",
+   "note": "pod-order full run 48816601857 green; PR 3 docs (record, ADR-075 accepted, Closes #233) in progress"
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T20:19:08+00:00",
+ "updated_at": "2026-12-11T20:49:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
