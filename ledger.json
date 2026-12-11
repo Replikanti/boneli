@@ -2616,16 +2616,16 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 284,
+   "pr": 289,
    "note": "Part 2 plan addendum approved (prisma .env: option A guard step). PR 2 = code + pod-order harness, PR 3 = docs/Closes",
-   "updated_at": "2026-12-11T12:17:25+00:00",
+   "updated_at": "2026-12-11T14:29:40+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3035,14 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T20:18:29+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "dcfe580b",
-   "note": "PRs 1-7/9 merged; part 8 #278 in review; part 9 draft #276"
-  },
-  {
    "at": "2026-12-10T21:00:38+00:00",
    "issue": 14,
    "from": "pr-review",
@@ -3433,6 +3425,14 @@
    "to": "implementing",
    "by": "681d6050",
    "note": "Part 2 plan addendum approved (prisma .env: option A guard step). PR 2 = code + pod-order harness, PR 3 = docs/Closes"
+  },
+  {
+   "at": "2026-12-11T14:29:40+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "681d6050",
+   "note": null
   }
  ],
  "open": [
@@ -3458,7 +3458,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T12:17:25+00:00",
+ "updated_at": "2026-12-11T14:29:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
