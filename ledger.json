@@ -3004,25 +3004,36 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 288,
+   "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
+   "epic": null,
+   "order": 118,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-11T09:52:06+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    233,
+    284
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T11:30:36+00:00",
-   "issue": 14,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "dcfe580b",
-   "note": "PRs 1-6/8 merged; PR 7 #275 in review"
-  },
-  {
-   "at": "2026-12-10T13:39:16+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "dcfe580b",
-   "note": "PRs 1-7/8 merged (#263, #264, #267, #268, #273, #274, #275); PR 8 (acceptance) in progress"
-  },
   {
    "at": "2026-12-10T17:03:20+00:00",
    "issue": 17,
@@ -3406,6 +3417,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #287 open"
+  },
+  {
+   "at": "2026-12-11T09:52:06+00:00",
+   "issue": 288,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-11T09:52:06+00:00",
+   "issue": 288,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3428,10 +3455,11 @@
   266,
   281,
   282,
-  285
+  285,
+  288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T09:41:44+00:00",
+ "updated_at": "2026-12-11T09:52:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
