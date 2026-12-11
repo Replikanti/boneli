@@ -50,6 +50,10 @@ boneli-agent-claude-code.workspace = true
 # with the fixture project under `fixtures/replica-node/` (ADR-058, D9).
 # An adapter, no new external edge.
 boneli-replica-toml.workspace = true
+# The env builder's build logs on disk (ADR-072, D10), which the live
+# acceptance of part 9 reads back for its measurements. An adapter, no new
+# external edge.
+boneli-store-fs.workspace = true
 # The `Verifier` adapter over `boneli-git-cli` and the replica pods, its
 # gates run end to end on the fixture project (#17, ADR-065). An adapter,
 # no new external edge.

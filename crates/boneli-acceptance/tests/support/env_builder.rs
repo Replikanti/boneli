@@ -1,0 +1,1418 @@
+//! The env builder on real adapters (ADR-072, part 9): `OnboardRepo` over
+//! `ReplicaPods` (`boneli-oci`, `boneli-sandbox-linux`,
+//! `boneli-data-postgres`), `GitCli` on a `file://` repository made from
+//! `fixtures/replica-node` without its `replica.toml` and `hidden/`, the
+//! real `boneli-egress` per prepare ([`EgressProcess`]), the tally on
+//! Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
+//!
+//! `claude_code.rs`'s `env_builder::fixture` runs it with the real
+//! `ClaudeCodeBuilder` on the real API, by hand; the sandbox target's
+//! `env_builder::scripted_fixture` runs the same rig with a scripted
+//! agent that proposes the hand configuration, so everything but the
+//! model (the pods, the tally in them, the plant templates, the judge, the
+//! adoption) runs in `oci-acceptance` first.
+//!
+//! What it prints is counts, times, sizes, steps and rules, and refusal
+//! details of the runner cut to [`DETAIL_SHOWN`] bytes; never a proposal,
+//! a question, a transcript or a playbook text.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use boneli_app::{
+    Adoption, AgentPolicy, BuildEnvironment, BuildEnvironmentError, BuildLog, BuildStore,
+    CaseOutcome, CatalogueImage, Clock, EgressRecord, EnvironmentAgent, Git, Ids, ImageOrigin,
+    ImageRef, Limits, OnboardRepo, OnboardRequest, Onboarded, PLANT_TEMPLATES, Phase, PodLimits,
+    PrepareReport, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord,
+    TallySession, TestReport, TreeFiles, WorkspaceBytes, replay_build,
+};
+use boneli_app::{
+    Egress as EgressPort, EnvironmentProposal, EnvironmentRequest, ExcludedFiles, ImageStore,
+    JobFailure, ProposalReport, RelativePath,
+};
+use boneli_data_postgres::{PostgresConfig, PostgresData};
+use boneli_domain::{
+    AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildId, BuildOutcome, CommitSha, JudgeRule,
+    PlantObservation, RunId, SuitePlan, Transcript, TrialResult, build_judge,
+};
+use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+use boneli_oci::OciImageStore;
+use boneli_replica_toml::{DataAdapter, DataPlan, LoadPolicy, Parts, ReplicaPods};
+use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
+use boneli_store_fs::FsStore;
+use boneli_workspace::DEFAULT_MAX_NODES;
+
+use super::egress::EgressProcess;
+use super::tally::SocketTally;
+use super::{
+    AGENT_CATALOGUE, MapEvidence, NodeImage, POSTGRES, Scratch, environment, fixture_git, hex,
+    host_git, platform,
+};
+
+/// The user of every replica pod: `postgres:17`'s `postgres`, since
+/// `initdb` refuses 0 and a pod has one user (ADR-058, D9).
+pub const REPLICA_USER: u32 = 999;
+
+/// Attempts of the acceptance's agent build (the plan's "Numbers"):
+/// ADR-058 D10's 12 adjustments that Cal.diy needed in a pod, each found in
+/// a pod run, plus 4 for judge refusals.
+pub const ATTEMPTS: u32 = 16;
+
+/// The build's cost limit in micro-USD: 16 attempts × the 2 USD job cap.
+pub const BUILD_COST_MICRO_USD: u64 = 32_000_000;
+
+/// The build's duration limit: 16 attempts × (the 30 min job limit +
+/// 1 min for the attempt's pods) + 3 min for the first pulls = 499 min,
+/// rounded up to 500 min.
+pub const BUILD_DURATION_MS: u64 = 30_000_000;
+
+/// The prefix of the data adapters' databases in these pods.
+const DATA_PREFIX: &str = "envb";
+
+/// How much of a runner refusal's detail the block shows: one line, enough
+/// to name the step's command or the judge's finding.
+pub const DETAIL_SHOWN: usize = 160;
+
+/// The fixture project's directory.
+pub fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replica-node")
+}
+
+/// The hand configuration, the fixture's `replica.toml`.
+pub fn hand_config() -> String {
+    fs::read_to_string(fixture_dir().join("replica.toml")).expect("the fixture's replica.toml")
+}
+
+/// Whether a fixture path stays out of the repository: the configuration
+/// the agent must not copy, and the hidden failure shapes of the replica
+/// test, which no configuration of the project runs.
+pub fn left_out(path: &str) -> bool {
+    path == "replica.toml" || path == "hidden" || path.starts_with("hidden/")
+}
+
+/// Every fixture file the repository holds, by path, in byte order.
+pub fn repository_files() -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).expect("read the fixture") {
+            let path = entry.expect("an entry").path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("beneath the fixture")
+                .to_str()
+                .expect("a UTF-8 name")
+                .to_owned();
+            if left_out(&rel) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push((rel, fs::read(&path).expect("read a fixture file")));
+            }
+        }
+    }
+    let root = fixture_dir();
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    files
+}
+
+/// What is wrong with the repository's tree before a build: a file the
+/// agent could copy the answer from, or no test file at all.
+pub fn tree_problems(tree: &TreeFiles) -> Vec<String> {
+    let mut problems = Vec::new();
+    let paths = tree.files.iter().map(|p| p.as_str().to_owned()).chain(
+        tree.others
+            .iter()
+            .map(|p| String::from_utf8_lossy(p.as_bytes()).into_owned()),
+    );
+    let mut tests = 0;
+    for path in paths {
+        if left_out(&path) {
+            problems.push(format!("the tree holds {path}"));
+        }
+        if path.ends_with(".test.js") {
+            tests += 1;
+        }
+    }
+    if tests == 0 {
+        problems.push("the tree holds no test file".to_owned());
+    }
+    problems
+}
+
+/// The repository in `scratch`: [`repository_files`] in one commit on
+/// `main`, its `GitCli` over a `file://` URL, the URL and the commit.
+pub fn fixture_repo(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    for (path, bytes) in repository_files() {
+        let at = source.join(&path);
+        fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
+        fs::write(&at, bytes).expect("a repository file");
+    }
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let commit = CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha");
+    let repo = RepoUrl::new(format!("file://{}", source.display()));
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .unwrap_or_else(|e| panic!("open git: {e}"));
+    (git, repo, commit)
+}
+
+/// The acceptance policy (the plan's "Numbers"): the two images the
+/// fixture and Cal.diy pin, from `AGENT_CATALOGUE`, the list the store
+/// pins too (ADR-072, D15), so the two cannot drift apart; the union of the hand configurations' egress,
+/// and Cal.diy's largest limits and bounds, so both hand configurations
+/// pass the agent rules (`boneli-replica-toml`'s
+/// `cal_diy_and_fixture_pass_agent_rules_as_agent`).
+pub fn acceptance_policy() -> LoadPolicy {
+    LoadPolicy::new(
+        &[
+            "registry.yarnpkg.com:443",
+            "binaries.prisma.sh:443",
+            "registry.npmjs.org:443",
+        ],
+        &AGENT_CATALOGUE
+            .iter()
+            .map(|(image, digest)| CatalogueImage {
+                image: (*image).to_owned(),
+                digest: (*digest).to_owned(),
+            })
+            .collect::<Vec<_>>(),
+        PodLimits {
+            memory_bytes: 12_884_901_888,
+            processes: 1024,
+            cpu_millis: 4000,
+            workspace_bytes: 6_442_450_944,
+            workspace_inodes: 1_000_000,
+            tmp_bytes: 5_368_709_120,
+            shm_bytes: 67_108_864,
+        },
+        Limits {
+            wall_ms: 2_400_000,
+            output_bytes: 33_554_432,
+        },
+    )
+    .expect("the acceptance policy")
+}
+
+/// Every runner the repository ships plant templates for.
+pub fn runners() -> Vec<RunnerPlants> {
+    PLANT_TEMPLATES
+        .iter()
+        .copied()
+        .map(RunnerPlants::from)
+        .collect()
+}
+
+/// The budget of every build here.
+pub fn budget() -> BuildBudget {
+    BuildBudget {
+        attempts: ATTEMPTS,
+        budget: Budget {
+            cost_micro_usd: BUILD_COST_MICRO_USD,
+            duration_ms: BUILD_DURATION_MS,
+        },
+    }
+}
+
+/// A `Clock` on the monotonic clock.
+pub struct WallClock(Instant);
+
+impl WallClock {
+    pub fn new() -> WallClock {
+        WallClock(Instant::now())
+    }
+}
+
+impl Clock for WallClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// `Ids` of 48 random bits each, so no plant token is known before its
+/// run.
+pub struct RandomIds;
+
+impl Ids for RandomIds {
+    fn run_id(&self) -> RunId {
+        let mut raw = [0u8; 6];
+        boneli_https::fill_random(&mut raw).expect("random");
+        RunId::new(format!("b{}", hex(&raw)))
+    }
+}
+
+/// The calls of one port method: how many and how long.
+#[derive(Clone, Debug, Default)]
+pub struct Timing {
+    pub calls: u64,
+    pub total_ms: u64,
+    pub max_ms: u64,
+}
+
+impl Timing {
+    fn add(&mut self, ms: u64) {
+        self.calls += 1;
+        self.total_ms += ms;
+        self.max_ms = self.max_ms.max(ms);
+    }
+}
+
+/// An `EnvironmentAgent` that counts the build's requests: the attempt
+/// a tally session belongs to (review run 2 of #276, finding 2).
+struct Attempts<'a> {
+    inner: &'a dyn EnvironmentAgent,
+    attempt: &'a AtomicU32,
+}
+
+impl EnvironmentAgent for Attempts<'_> {
+    fn propose_environment(
+        &self,
+        request: &EnvironmentRequest,
+    ) -> Result<ProposalReport, JobFailure> {
+        self.attempt.fetch_add(1, Ordering::SeqCst);
+        self.inner.propose_environment(request)
+    }
+}
+
+/// The rig's `SocketTally`, each closed session's record kept with the
+/// attempt it closed in.
+struct AttemptTally<'a> {
+    inner: &'a SocketTally,
+    attempt: &'a AtomicU32,
+    closed: Mutex<Vec<(u32, TallyRecord)>>,
+}
+
+impl AttemptTally<'_> {
+    fn records(&self) -> Vec<TallyRecord> {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        closed.iter().map(|(_, r)| r.clone()).collect()
+    }
+
+    fn attempts(&self) -> Vec<u32> {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        closed.iter().map(|(a, _)| *a).collect()
+    }
+}
+
+impl Tally for AttemptTally<'_> {
+    fn open(&self) -> Result<TallySession, TallyError> {
+        self.inner.open()
+    }
+
+    fn close(&self, session: &TallySession) -> Result<TallyRecord, TallyError> {
+        let record = self.inner.close(session)?;
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.attempt.load(Ordering::SeqCst), record.clone()));
+        Ok(record)
+    }
+}
+
+/// What a build asked of the replica adapter.
+#[derive(Clone, Debug, Default)]
+pub struct Meter {
+    /// Per method.
+    pub methods: BTreeMap<&'static str, Timing>,
+    /// Pods opened, per phase.
+    pub opened: BTreeMap<String, u64>,
+    /// Each export's bytes.
+    pub export_bytes: Vec<u64>,
+}
+
+/// A `Replica` that times every call of the adapter it wraps.
+pub struct Metered<'r> {
+    inner: &'r dyn Replica,
+    meter: Mutex<Meter>,
+}
+
+impl<'r> Metered<'r> {
+    pub fn new(inner: &'r dyn Replica) -> Metered<'r> {
+        Metered {
+            inner,
+            meter: Mutex::new(Meter::default()),
+        }
+    }
+
+    pub fn meter(&self) -> Meter {
+        self.meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn timed<T>(&self, method: &'static str, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = f();
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.meter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .methods
+            .entry(method)
+            .or_default()
+            .add(ms);
+        out
+    }
+}
+
+impl Replica for Metered<'_> {
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.timed("check", || self.inner.check(config))
+    }
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.timed("egress", || self.inner.egress(config))
+    }
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<boneli_app::Broker>,
+    ) -> PrepareReport {
+        self.timed("prepare", || self.inner.prepare(config, workspace, egress))
+    }
+    fn agent_policy(&self) -> AgentPolicy {
+        self.inner.agent_policy()
+    }
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.timed("runner_paths", || self.inner.runner_paths(prepared))
+    }
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.timed("excluded_files", || self.inner.excluded_files(prepared))
+    }
+    fn code_checks(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::CodeCheck>, ReplicaError> {
+        self.timed("code_checks", || self.inner.code_checks(prepared))
+    }
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<boneli_app::Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        let out = self.timed("open", || {
+            self.inner.open(prepared, phase, workspace, brokers)
+        });
+        if out.is_ok() {
+            *self
+                .meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .opened
+                .entry(format!("{phase:?}"))
+                .or_default() += 1;
+        }
+        out
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<boneli_app::CodeCheckRun>), ReplicaError> {
+        let out = self.timed("open_checked", || {
+            self.inner.open_checked(prepared, workspace)
+        });
+        if out.is_ok() {
+            *self
+                .meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .opened
+                .entry(format!("{:?}", Phase::Verify))
+                .or_default() += 1;
+        }
+        out
+    }
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        self.timed("run_data", || self.inner.run_data(pod, run))
+    }
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        let method = match selection {
+            Selection::Baseline => "test.baseline",
+            Selection::Single { .. } => "test.single",
+            Selection::File { .. } => "test.file",
+            Selection::Suite { .. } => "test.suite",
+        };
+        self.timed(method, || self.inner.test(pod, run, selection))
+    }
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.timed("suites", || self.inner.suites(config))
+    }
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.timed("plant", || self.inner.plant(pod, files))
+    }
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        let out = self.timed("export", || self.inner.export(pod));
+        if let Ok(bytes) = &out {
+            self.meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .export_bytes
+                .push(bytes.len() as u64);
+        }
+        out
+    }
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        self.timed("adopt", || self.inner.adopt(config, adoption))
+    }
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        self.timed("close", || self.inner.close(pod))
+    }
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        self.timed("release", || self.inner.release(prepared))
+    }
+}
+
+/// The replica adapter of the rig.
+pub type Pods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
+
+/// The parts of the replica adapter: the shared store and sandbox, a data
+/// adapter per pod on `postgres:17`'s environment, the acceptance policy,
+/// no artifacts (an agent's configuration declares none, ADR-070 D2, and
+/// the fixture's hand configuration none either).
+fn parts(
+    sandbox: &Arc<LinuxSandbox>,
+    store: &Arc<OciImageStore>,
+) -> Parts<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>> {
+    let db = ImageRef {
+        name: "library/postgres".to_owned(),
+        digest: POSTGRES.to_owned(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
+    let data = {
+        let sandbox = Arc::clone(sandbox);
+        let store = Arc::clone(store);
+        Box::new(move |plan: &DataPlan| {
+            let pulled = store
+                .pull(&db)
+                .map_err(|e| format!("the database image: {e}"))?;
+            let mut env = environment(&store, &pulled.rootfs);
+            env.retain(|(k, _)| !plan.environment.iter().any(|(p, _)| p == k));
+            env.extend(plan.environment.iter().cloned());
+            let limits = Limits {
+                wall_ms: 120_000,
+                output_bytes: 1 << 20,
+            };
+            let snapshots = PostgresData::new(
+                Arc::clone(&sandbox),
+                PostgresConfig {
+                    container: plan.container.clone(),
+                    shell: String::from("/bin/sh"),
+                    environment: env.clone(),
+                    maintenance_database: plan.maintenance_database.clone(),
+                    prefix: plan.prefix.clone(),
+                    limits,
+                    dumps: vec![],
+                    allow_dump_in_argv: false,
+                },
+            )
+            .map_err(|e| format!("the data adapter: {e}"))?;
+            Ok(DataAdapter {
+                snapshots,
+                shell: String::from("/bin/sh"),
+                environment: env,
+                limits,
+            })
+        })
+    };
+    Parts {
+        images: Arc::clone(store),
+        sandbox: Arc::clone(sandbox),
+        data,
+        data_prefix: DATA_PREFIX.to_owned(),
+        shim_path: SHIM_PATH.to_owned(),
+        platform: platform().to_owned(),
+        user: REPLICA_USER,
+        policy: acceptance_policy(),
+        artifacts: None,
+    }
+}
+
+/// One build and what it left.
+pub struct BuildRun {
+    /// `operator` or `agent`.
+    pub label: &'static str,
+    pub onboarded: Result<Onboarded, BuildEnvironmentError>,
+    /// The `OnboardRepo` call's wall time.
+    pub wall_ms: u64,
+    /// The stored log, when the build got an id.
+    pub log: Option<BuildLog>,
+    pub meter: Meter,
+    /// The prepare egress sessions' records.
+    pub egress: Vec<EgressRecord>,
+    /// The tally sessions' records, in the order closed.
+    pub tally: Vec<TallyRecord>,
+    /// The attempt each tally session closed in, beside `tally`: the
+    /// number of proposals the agent had been asked for by then.
+    pub tally_attempts: Vec<u32>,
+    /// How often the build asked the agent to propose.
+    pub proposals: u32,
+    /// The host of each registry connection the image store made during
+    /// the build (ADR-072, D15: none for a pinned image after its first
+    /// pull).
+    pub registry: Vec<String>,
+}
+
+/// One baseline of a configuration outside any build, in a `Verify` pod:
+/// what each test file passed.
+pub struct CheckRun {
+    pub green: bool,
+    /// Passed cases per test file, each file run alone
+    /// (`Selection::File`) after the baseline.
+    pub files: BTreeMap<String, u64>,
+    /// Passed cases per suite.
+    pub suites: Vec<(String, u64)>,
+    pub wall_ms: u64,
+    /// The baseline's `test` call alone, without its pod's open and
+    /// close: the plain run of the same configuration that the counted
+    /// runs' baselines compare with (ADR-072, D14).
+    pub baseline_ms: u64,
+    /// Why it did not run, if it did not.
+    pub failure: Option<String>,
+}
+
+/// Everything a build runs on.
+pub struct Rig {
+    pub scratch: Scratch,
+    pub image: Arc<NodeImage>,
+    pub sandbox: Arc<LinuxSandbox>,
+    pub pods: Pods,
+    pub git: GitCli,
+    pub repo: RepoUrl,
+    pub commit: CommitSha,
+    pub evidence: MapEvidence,
+    pub builds: FsStore,
+    pub egress: EgressProcess,
+    pub tally: SocketTally,
+    pub clock: WallClock,
+    pub ids: RandomIds,
+    /// The build logs (the agent's proposals in them) and the egress
+    /// logs, outside the target directory ([`Scratch::private`]); last,
+    /// so it goes after the egress sessions that write there.
+    pub private: Scratch,
+}
+
+impl Rig {
+    /// The rig on `node:22` (pulled once per process), the sandbox of the
+    /// agent pods, the fixture repository and the egress binary named.
+    pub fn new(
+        tag: &str,
+        image: Arc<NodeImage>,
+        sandbox: LinuxSandbox,
+        scratch: Scratch,
+        egress_binary: &Path,
+    ) -> Rig {
+        let sandbox = Arc::new(sandbox);
+        let pods = ReplicaPods::new(parts(&sandbox, &image.store)).expect("the replica parts");
+        let (git, repo, commit) = fixture_repo(&scratch);
+        let private = Scratch::private(tag);
+        let builds = FsStore::open(&private.path("builds")).expect("the build store");
+        let egress = EgressProcess::new(egress_binary, &scratch, &private, &format!("{tag}-prep"));
+        let tally = SocketTally::new(scratch.path("tally"), &format!("{tag}-tally"));
+        Rig {
+            scratch,
+            image,
+            sandbox,
+            pods,
+            git,
+            repo,
+            commit,
+            evidence: MapEvidence::default(),
+            builds,
+            egress,
+            tally,
+            clock: WallClock::new(),
+            ids: RandomIds,
+            private,
+        }
+    }
+
+    /// The commit's tree, checked before any build.
+    pub fn tree(&self) -> TreeFiles {
+        let checkout = self
+            .git
+            .fetch_base(&self.repo, &self.commit)
+            .unwrap_or_else(|e| panic!("fetch the commit: {e}"));
+        self.git
+            .files(&checkout)
+            .unwrap_or_else(|e| panic!("the commit's files: {e}"))
+    }
+
+    /// The hand configuration with the operator's origin.
+    pub fn hand(&self) -> ReplicaConfig {
+        ReplicaConfig {
+            bytes: hand_config().into_bytes(),
+            origin: ImageOrigin::Operator,
+        }
+    }
+
+    /// Runs `OnboardRepo` once: with `operator`, the hand configuration;
+    /// without, `agent` proposes.
+    pub fn onboard(
+        &self,
+        label: &'static str,
+        agent: &dyn EnvironmentAgent,
+        operator: Option<ReplicaConfig>,
+    ) -> BuildRun {
+        let metered = Metered::new(&self.pods);
+        let egress_before = self.egress.closed().len();
+        let registry_before = self.registry_connections().len();
+        let attempt = AtomicU32::new(0);
+        let agent = Attempts {
+            inner: agent,
+            attempt: &attempt,
+        };
+        let tally = AttemptTally {
+            inner: &self.tally,
+            attempt: &attempt,
+            closed: Mutex::new(Vec::new()),
+        };
+        let builder = BuildEnvironment {
+            agent: &agent,
+            replica: &metered,
+            git: &self.git,
+            egress: &self.egress as &dyn EgressPort,
+            tally: &tally,
+            builds: &self.builds,
+            evidence: &self.evidence,
+            clock: &self.clock,
+            ids: &self.ids,
+        };
+        let started = Instant::now();
+        let onboarded = OnboardRepo { builder: &builder }.run(OnboardRequest {
+            repo: self.repo.clone(),
+            commit: self.commit.clone(),
+            operator,
+            budget: budget(),
+            runners: runners(),
+        });
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let log = onboarded
+            .as_ref()
+            .ok()
+            .and_then(|o| self.builds.load(&o.build).ok());
+        BuildRun {
+            label,
+            onboarded,
+            wall_ms,
+            log,
+            meter: metered.meter(),
+            egress: self.egress.closed().split_off(egress_before),
+            tally: tally.records(),
+            tally_attempts: tally.attempts(),
+            proposals: attempt.load(Ordering::SeqCst),
+            registry: self.registry_connections().split_off(registry_before),
+        }
+    }
+
+    /// Every registry connection of the rig's image store so far.
+    pub fn registry_connections(&self) -> Vec<String> {
+        self.image
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// One baseline of `config` in a fresh `Verify` pod on the commit, with
+    /// its prepare through an egress session of its own hosts.
+    pub fn check_run(&self, config: &ReplicaConfig) -> CheckRun {
+        let started = Instant::now();
+        let mut run = CheckRun {
+            green: false,
+            files: BTreeMap::new(),
+            suites: Vec::new(),
+            wall_ms: 0,
+            baseline_ms: 0,
+            failure: None,
+        };
+        if let Err(e) = self.check_run_into(config, &mut run) {
+            run.failure = Some(e);
+        }
+        run.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        run
+    }
+
+    fn check_run_into(&self, config: &ReplicaConfig, run: &mut CheckRun) -> Result<(), String> {
+        let checkout = self
+            .git
+            .fetch_base(&self.repo, &self.commit)
+            .map_err(|e| format!("fetch: {e}"))?;
+        let workspace = WorkspaceBytes::new(
+            self.git
+                .snapshot(&checkout)
+                .map_err(|e| format!("snapshot: {e}"))?,
+        );
+        let hosts = self
+            .pods
+            .egress(config)
+            .map_err(|e| format!("egress: {e}"))?;
+        let session = if hosts.is_empty() {
+            None
+        } else {
+            Some(
+                self.egress
+                    .open(&hosts)
+                    .map_err(|e| format!("egress: {e}"))?,
+            )
+        };
+        let report = self.pods.prepare(
+            config,
+            &workspace,
+            session.as_ref().map(|s| s.broker.clone()),
+        );
+        if let Some(session) = &session {
+            self.egress
+                .close(session)
+                .map_err(|e| format!("egress close: {e}"))?;
+        }
+        let prepared = report.result.map_err(|e| format!("prepare: {e}"))?;
+        let suites = self.pods.suites(config).map_err(|e| format!("suites: {e}"));
+        let tree = self.git.files(&checkout).map_err(|e| format!("files: {e}"));
+        let tested = suites.and_then(|suites| {
+            // Node's junit reporter writes no file for a case, so the
+            // baseline's report cannot say which file a pass is of: each
+            // test file runs once more alone (`Selection::File`), and its
+            // passes are that file's.
+            let files: Vec<RelativePath> = tree?
+                .files
+                .into_iter()
+                .filter(|f| {
+                    suites
+                        .iter()
+                        .any(|s| s.suffixes.iter().any(|x| f.as_str().ends_with(x.as_str())))
+                })
+                .collect();
+            // A pod in its own: a pod holds at most `max_live_copies`
+            // data copies and the port drops none before `close`.
+            let in_pod = |run: &str, selection: &Selection| {
+                let pod = self
+                    .pods
+                    .open(&prepared, Phase::Verify, &workspace, Vec::new())
+                    .map_err(|e| format!("open: {e}"))?;
+                let started = Instant::now();
+                let out = self
+                    .pods
+                    .test(&pod, &RunId::new(run.to_owned()), selection)
+                    .map_err(|e| format!("test {run}: {e}"));
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let closed = self.pods.close(&pod).map_err(|e| format!("close: {e}"));
+                let out = out?;
+                closed?;
+                Ok::<_, String>((out, ms))
+            };
+            let (report, baseline_ms) = in_pod("check", &Selection::Baseline)?;
+            let mut per_file = Vec::new();
+            for (k, file) in files.iter().enumerate() {
+                let selection = Selection::File { file: file.clone() };
+                per_file.push((
+                    file.as_str().to_owned(),
+                    in_pod(&format!("check-{k}"), &selection)?.0,
+                ));
+            }
+            Ok((report, baseline_ms, per_file))
+        });
+        let released = self
+            .pods
+            .release(&prepared)
+            .map_err(|e| format!("release: {e}"));
+        let (report, baseline_ms, per_file) = tested?;
+        released?;
+        run.green = report.green;
+        run.baseline_ms = baseline_ms;
+        for suite in &report.runs {
+            let passed = suite
+                .cases
+                .iter()
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+                .count() as u64;
+            run.suites.push((suite.suite.clone(), passed));
+        }
+        for (file, report) in per_file {
+            let passed = report
+                .runs
+                .iter()
+                .flat_map(|r| &r.cases)
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+                .count() as u64;
+            run.files.insert(file, passed);
+        }
+        Ok(())
+    }
+}
+
+/// The detail as one line of at most [`DETAIL_SHOWN`] bytes.
+pub fn shown(detail: &str) -> String {
+    let mut out = String::new();
+    for c in detail.chars().flat_map(char::escape_debug) {
+        if out.len() + c.len_utf8() > DETAIL_SHOWN {
+            out.push_str("...");
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// J1 to J7 by their numbers in ADR-072 D7.
+pub fn rule_name(rule: JudgeRule) -> &'static str {
+    match rule {
+        JudgeRule::Repeat => "J1",
+        JudgeRule::Integrity => "J2",
+        JudgeRule::BaselineSurfaces => "J3",
+        JudgeRule::BaselineSeesUnhandled => "J4",
+        JudgeRule::SingleSurfaces => "J5",
+        JudgeRule::Routing => "J6",
+        JudgeRule::Counted => "J7",
+    }
+}
+
+/// The outcome in one line; a question's text is not shown.
+pub fn outcome_line(outcome: &BuildOutcome) -> String {
+    match outcome {
+        BuildOutcome::Ready { agent, passed, .. } => {
+            format!("Ready (agent {agent}, passed min/max {passed:?})")
+        }
+        BuildOutcome::Question { text } => format!("Question ({} bytes, not shown)", text.len()),
+        BuildOutcome::Exhausted { attempts } => format!("Exhausted after {attempts} attempt(s)"),
+        BuildOutcome::Failed { detail } => format!("Failed: {}", shown(detail)),
+        BuildOutcome::OverBudget(overrun) => format!("OverBudget {overrun:?}"),
+    }
+}
+
+/// Every text of a build that its lines print through `shown`, raw:
+/// the build's error, a `Failed` outcome's detail, and each refused
+/// attempt's step detail, suite and rule detail. A leak guard reads these
+/// before escaping (review run 2 of #276, finding 1).
+pub fn raw_texts(run: &BuildRun) -> Vec<String> {
+    let mut out = Vec::new();
+    match &run.onboarded {
+        Ok(o) => {
+            if let BuildOutcome::Failed { detail } = &o.outcome {
+                out.push(detail.clone());
+            }
+        }
+        Err(e) => out.push(e.to_string()),
+    }
+    if let (Ok(o), Some(log)) = (&run.onboarded, &run.log)
+        && let Ok((build, _)) = replay_build(&o.build, log)
+    {
+        for f in build.feedback() {
+            match &f.refusal {
+                AttemptRefusal::Step { detail, .. } => out.push(detail.clone()),
+                AttemptRefusal::Unsound(u) => {
+                    out.push(u.detail.clone());
+                    out.extend(u.suite.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The measurement lines of one build, under `<label>.`.
+pub fn build_lines(run: &BuildRun) -> Vec<(String, String)> {
+    let l = run.label;
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: String| lines.push((format!("{l}.{k}"), v));
+    put("wall_ms", run.wall_ms.to_string());
+    match &run.onboarded {
+        Ok(o) => {
+            put("build", o.build.as_str().to_owned());
+            put("outcome", outcome_line(&o.outcome));
+            put(
+                "config_origin",
+                o.config
+                    .as_ref()
+                    .map_or("none".to_owned(), |c| format!("{:?}", c.origin)),
+            );
+            put(
+                "config_bytes",
+                o.config
+                    .as_ref()
+                    .map_or("0".to_owned(), |c| c.bytes.len().to_string()),
+            );
+            put("cleanup", o.cleanup.len().to_string());
+        }
+        Err(e) => put("error", shown(&e.to_string())),
+    }
+    if let Some(log) = &run.log {
+        let id = run
+            .onboarded
+            .as_ref()
+            .map(|o| o.build.clone())
+            .unwrap_or_else(|_| BuildId::new("x".to_owned()).expect("an id"));
+        let mut by_kind: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        let mut trials = 0;
+        let mut exemptions = 0;
+        let mut confirm_ms = Vec::new();
+        let mut plants_ms = Vec::new();
+        let mut observations = 0;
+        for event in &log.events {
+            let kind = format!("{:?}", event.kind());
+            let usage = event.usage().unwrap_or_default();
+            let entry = by_kind.entry(kind).or_default();
+            entry.0 += 1;
+            entry.1 += usage.duration_ms;
+            entry.2 += usage.cost_micro_usd;
+            match event {
+                BuildEvent::TrialFinished {
+                    exemptions: e,
+                    result,
+                    ..
+                } => {
+                    trials += 1;
+                    exemptions += e.len();
+                    if let TrialResult::Refused { step, .. } = result {
+                        put(&format!("trial.{trials}"), format!("refused at {step:?}"));
+                    } else {
+                        put(&format!("trial.{trials}"), "green".to_owned());
+                    }
+                }
+                BuildEvent::ConfirmationFinished { usage, .. } => {
+                    confirm_ms.push(usage.duration_ms);
+                }
+                BuildEvent::PlantsFinished {
+                    observations: o,
+                    usage,
+                } => {
+                    plants_ms.push(usage.duration_ms);
+                    observations = o.len();
+                }
+                _ => {}
+            }
+        }
+        for (kind, (n, ms, cost)) in &by_kind {
+            put(
+                &format!("events.{kind}"),
+                format!("{n} event(s), {ms} ms, {cost} micro-USD"),
+            );
+        }
+        let cost: u64 = by_kind.values().map(|v| v.2).sum();
+        let duration: u64 = by_kind.values().map(|v| v.1).sum();
+        put("cost_micro_usd", cost.to_string());
+        put("duration_ms", duration.to_string());
+        put("attempts", trials.to_string());
+        put("exemptions", exemptions.to_string());
+        put("log.events", log.events.len().to_string());
+        match replay_build(&id, log) {
+            Ok((build, _)) => {
+                for f in build.feedback() {
+                    let why = match &f.refusal {
+                        AttemptRefusal::Step { step, detail } => {
+                            format!("step {step:?}: {}", shown(detail))
+                        }
+                        AttemptRefusal::Unsound(u) => format!(
+                            "{} {:?} suite {}: {}",
+                            rule_name(u.rule),
+                            u.rule,
+                            u.suite.as_deref().unwrap_or("-"),
+                            shown(&u.detail)
+                        ),
+                    };
+                    put(&format!("attempt.{}", f.attempt), why);
+                }
+                if let Ok(Onboarded {
+                    outcome: BuildOutcome::Ready { agent: true, .. },
+                    ..
+                }) = &run.onboarded
+                {
+                    put(
+                        &format!("attempt.{}", build.feedback().len() + 1),
+                        judged(run).unwrap_or_else(|why| format!("not judged: {why}")),
+                    );
+                }
+            }
+            Err(e) => put("replay", format!("failed: {e}")),
+        }
+        // The judge's cost of the last attempt: its two confirmations and,
+        // for an agent's configuration, its two plant pods.
+        let last_confirms: u64 = confirm_ms.iter().rev().take(2).sum();
+        let last_plants: u64 = plants_ms.last().copied().unwrap_or(0);
+        put(
+            "judge.last_attempt",
+            format!(
+                "confirmations {last_confirms} ms, plants {last_plants} ms ({observations} \
+                 observations), {} ms in all",
+                last_confirms + last_plants
+            ),
+        );
+    }
+    let m = &run.meter;
+    let prepares = m.methods.get("prepare").map_or(0, |t| t.calls);
+    let opened: u64 = m.opened.values().sum();
+    put(
+        "pods",
+        format!(
+            "{} ({prepares} prepare, opened {:?})",
+            prepares + opened,
+            m.opened
+        ),
+    );
+    for (method, t) in &m.methods {
+        put(
+            &format!("replica.{method}"),
+            format!(
+                "{} call(s), {} ms, max {} ms",
+                t.calls, t.total_ms, t.max_ms
+            ),
+        );
+    }
+    let bytes = &m.export_bytes;
+    put(
+        "export",
+        format!(
+            "{} export(s), bytes min {} max {} sum {}",
+            bytes.len(),
+            bytes.iter().min().copied().unwrap_or(0),
+            bytes.iter().max().copied().unwrap_or(0),
+            bytes.iter().sum::<u64>()
+        ),
+    );
+    for (k, record) in run.egress.iter().enumerate() {
+        put(
+            &format!("egress.prepare.{}", k + 1),
+            format!(
+                "connections {:?}, refused {:?}, log {} bytes",
+                record.connections,
+                record.refused,
+                record.log.len()
+            ),
+        );
+    }
+    let mut by_host: BTreeMap<&str, u64> = BTreeMap::new();
+    for host in &run.registry {
+        *by_host.entry(host.as_str()).or_default() += 1;
+    }
+    put(
+        "registry",
+        format!("{} connection(s) {by_host:?}", run.registry.len()),
+    );
+    let lines_kept: usize = run.tally.iter().map(|r| r.lines.len()).sum();
+    let incomplete = run.tally.iter().filter(|r| !r.complete).count();
+    put(
+        "tally",
+        format!(
+            "{} session(s), {lines_kept} line(s), {incomplete} incomplete",
+            run.tally.len()
+        ),
+    );
+    lines
+}
+
+/// The check run's lines, under `<label>.check.`.
+pub fn check_lines(label: &str, run: &CheckRun) -> Vec<(String, String)> {
+    vec![
+        (
+            format!("{label}.check"),
+            format!(
+                "green {}, {} ms, suites {:?}{}",
+                run.green,
+                run.wall_ms,
+                run.suites,
+                run.failure
+                    .as_ref()
+                    .map_or(String::new(), |f| format!(", failed: {}", shown(f)))
+            ),
+        ),
+        (format!("{label}.check.files"), format!("{:?}", run.files)),
+        (
+            format!("{label}.check.baseline_ms"),
+            run.baseline_ms.to_string(),
+        ),
+    ]
+}
+
+/// What the counted cases add to a baseline, like for like (ADR-072,
+/// D14): the mean baseline of the agent build's counted runs (the trial
+/// and both confirmations, every test file with its block, `Agent` pods
+/// with the tally broker) against the plain baseline of the same adopted
+/// configuration in the check run (no block, a `Verify` pod). The pod
+/// kinds still differ by the broker socket, and each side is one host's
+/// few runs.
+pub fn counted_cost_line(agent: &BuildRun, check: &CheckRun) -> (String, String) {
+    let counted = agent.meter.methods.get("test.baseline");
+    let value = match counted {
+        Some(t) if t.calls > 0 => {
+            let mean = t.total_ms / t.calls;
+            format!(
+                "counted baselines {mean} ms mean of {} run(s), plain baseline of the same \
+                 configuration {} ms: {} ms more",
+                t.calls,
+                check.baseline_ms,
+                i128::from(mean) - i128::from(check.baseline_ms)
+            )
+        }
+        _ => "no counted baseline".to_owned(),
+    };
+    ("agent.counted_cost".to_owned(), value)
+}
+
+/// The bytes of every file under `dir`.
+pub fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| {
+            let path = e.path();
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => tree_bytes(&path),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            }
+        })
+        .sum()
+}
+
+/// The assertions of part 9's "Accept when" (ADR-072): the operator's
+/// build is `Ready`; the agent's is `Ready` within [`ATTEMPTS`] with an
+/// `Agent`-origin configuration; every test file with a passed case under
+/// the hand configuration has one under the agent's adopted
+/// configuration, each in a check run of its own; the sum of the agent's
+/// lowest per-suite pass counts is at least the hand configuration's sum
+/// of minimums; and no build left a layer behind.
+pub fn accept(
+    operator: &BuildRun,
+    agent: &BuildRun,
+    hand_check: &CheckRun,
+    agent_check: Option<&CheckRun>,
+    hand_minimums: u64,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for run in [operator, agent] {
+        match &run.onboarded {
+            Ok(o) => {
+                if !matches!(o.outcome, BuildOutcome::Ready { .. }) {
+                    failures.push(format!("{}: {}", run.label, outcome_line(&o.outcome)));
+                }
+                if !o.cleanup.is_empty() {
+                    failures.push(format!("{}: {} layer(s) left", run.label, o.cleanup.len()));
+                }
+            }
+            Err(e) => failures.push(format!("{}: {}", run.label, shown(&e.to_string()))),
+        }
+        if run.tally.iter().any(|r| !r.complete) {
+            failures.push(format!("{}: an incomplete tally record", run.label));
+        }
+    }
+    if let Ok(o) = &agent.onboarded {
+        let attempts = agent.log.as_ref().map_or(0, |l| {
+            l.events
+                .iter()
+                .filter(|e| matches!(e, BuildEvent::TrialFinished { .. }))
+                .count()
+        });
+        if attempts > ATTEMPTS as usize {
+            failures.push(format!("agent: {attempts} attempts"));
+        }
+        match &o.config {
+            Some(c) if c.origin == ImageOrigin::Agent => {}
+            other => failures.push(format!(
+                "agent: the configuration's origin is {:?}",
+                other.as_ref().map(|c| c.origin)
+            )),
+        }
+        if let BuildOutcome::Ready { agent: true, .. } = o.outcome
+            && let Err(why) = judged(agent)
+        {
+            failures.push(format!("agent: adopted without the judge: {why}"));
+        }
+        let lowest: u64 = o.passed.iter().map(|(_, min, _)| *min).sum();
+        if lowest < hand_minimums {
+            failures.push(format!(
+                "agent: the lowest pass counts sum to {lowest}, under the hand minimums' {hand_minimums}"
+            ));
+        }
+    }
+    if !hand_check.green || hand_check.failure.is_some() {
+        failures.push("the hand configuration's check run is not green".to_owned());
+    }
+    match agent_check {
+        Some(check) => {
+            if !check.green || check.failure.is_some() {
+                failures.push("the adopted configuration's check run is not green".to_owned());
+            }
+            for (file, passed) in &hand_check.files {
+                if *passed > 0 && check.files.get(file).copied().unwrap_or(0) == 0 {
+                    failures.push(format!("{file}: passed under the hand configuration only"));
+                }
+            }
+        }
+        None => failures.push("no adopted configuration to check".to_owned()),
+    }
+    failures
+}
+
+/// Counted runs a judged attempt opens a tally session for: the trial,
+/// both confirmations and pod P1 (ADR-072, D12 and D13).
+pub const JUDGED_TALLY_SESSIONS: usize = 4;
+
+/// Whether the build's last attempt went through the judge, read from
+/// its events and the tally sessions it opened, not from its outcome:
+/// after its last `ProposalWritten`, a green `TrialFinished`, both
+/// confirmations green, a `PlantsFinished` whose observations
+/// `build_judge::judge` finds sound for the trial's suites, and an
+/// `Adopted`; and at least [`JUDGED_TALLY_SESSIONS`] tally sessions
+/// closed in that attempt (review run 2 of #276, finding 2). `Ok` holds
+/// what was seen, the line the block prints.
+pub fn judged(run: &BuildRun) -> Result<String, String> {
+    let Some(log) = &run.log else {
+        return Err("no build log".to_owned());
+    };
+    let last = log
+        .events
+        .iter()
+        .rposition(|e| matches!(e, BuildEvent::ProposalWritten { .. }))
+        .map_or(0, |i| i + 1);
+    let mut trial: Option<Vec<String>> = None;
+    let mut plants: Option<&[PlantObservation]> = None;
+    let (mut confirmations, mut adopted) = (0, false);
+    for event in &log.events[last..] {
+        match event {
+            BuildEvent::TrialFinished {
+                result: TrialResult::Green { passed },
+                ..
+            } => trial = Some(passed.iter().map(|(name, _)| name.clone()).collect()),
+            BuildEvent::ConfirmationFinished {
+                result: TrialResult::Green { .. },
+                ..
+            } => confirmations += 1,
+            BuildEvent::PlantsFinished { observations, .. } => plants = Some(observations),
+            BuildEvent::Adopted { .. } => adopted = true,
+            _ => {}
+        }
+    }
+    let sessions = run
+        .tally_attempts
+        .iter()
+        .filter(|a| **a == run.proposals)
+        .count();
+    let mut missing = Vec::new();
+    if trial.is_none() {
+        missing.push("a green trial".to_owned());
+    }
+    if confirmations != 2 {
+        missing.push(format!("2 green confirmations, saw {confirmations}"));
+    }
+    match (&trial, plants) {
+        (_, None) => missing.push("plant runs".to_owned()),
+        // The verdict the build's own judge gave (`Build::handle` calls
+        // it on the same observations and the trial's suites).
+        (Some(suites), Some(observations)) => {
+            if let Err(u) = build_judge::judge(suites, observations) {
+                missing.push(format!(
+                    "the judge refuses: {} suite {}: {}",
+                    rule_name(u.rule),
+                    u.suite.as_deref().unwrap_or("-"),
+                    shown(&u.detail)
+                ));
+            }
+        }
+        (None, Some(_)) => {}
+    }
+    if !adopted {
+        missing.push("the adoption".to_owned());
+    }
+    if sessions < JUDGED_TALLY_SESSIONS {
+        missing.push(format!(
+            "{JUDGED_TALLY_SESSIONS} tally sessions in the attempt, saw {sessions}"
+        ));
+    }
+    if missing.is_empty() {
+        Ok(format!(
+            "sound: J1 to J7 hold (trial and 2 confirmations green, the judge sound on {} \
+             plant observations, {sessions} tally sessions in the attempt, adopted)",
+            plants.map_or(0, <[PlantObservation]>::len)
+        ))
+    } else {
+        Err(format!("missing {}", missing.join(", ")))
+    }
+}
+
+/// Prints the block between its two marker lines.
+pub fn print_block(source: &str, lines: &[(String, String)]) {
+    println!("==== boneli env-builder measurements ({source}) begin ====");
+    for (label, value) in lines {
+        println!("{label}: {value}");
+    }
+    println!("==== boneli env-builder measurements ({source}) end ====");
+}
+
+/// An `EnvironmentAgent` that proposes one configuration every time,
+/// with one plan per suite: the sandbox target's stand-in for the model,
+/// so the rig, the pods, the tally and the judge run without the API.
+pub struct ScriptedAgent {
+    pub config: Vec<u8>,
+    pub suites: Vec<SuitePlan>,
+    calls: Mutex<u32>,
+}
+
+impl ScriptedAgent {
+    pub fn new(config: Vec<u8>, suites: Vec<SuitePlan>) -> ScriptedAgent {
+        ScriptedAgent {
+            config,
+            suites,
+            calls: Mutex::new(0),
+        }
+    }
+
+    /// How many proposals it made.
+    pub fn calls(&self) -> u32 {
+        *self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl EnvironmentAgent for ScriptedAgent {
+    fn propose_environment(
+        &self,
+        _request: &EnvironmentRequest,
+    ) -> Result<ProposalReport, JobFailure> {
+        *self.calls.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Ok(ProposalReport {
+            proposal: EnvironmentProposal::Config {
+                bytes: self.config.clone(),
+                suites: self.suites.clone(),
+            },
+            transcript: Transcript::NotProduced,
+            cost_micro_usd: 0,
+        })
+    }
+}

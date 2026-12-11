@@ -2328,6 +2328,54 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   acceptance's store pins `support::AGENT_CATALOGUE`, which also holds
   `POSTGRES` now, and `oci-acceptance` checks that a second pull of each
   pinned image opens no connection.
+- The environment builder, part 9 of 9 (#14, ADR-072 D14, ADR-072
+  accepted): the live
+  acceptance `env_builder::fixture` in `boneli_acceptance_claude_code`
+  runs `OnboardRepo` on the real adapters on a `file://` repository made
+  from `fixtures/replica-node` without `replica.toml` and `hidden/`
+  (asserted on the tree first), with the hand configuration and with
+  `ClaudeCodeBuilder` on the real API (`sonnet`, `--max-turns 40`, 2 USD
+  and 30 min per job, 16 attempts, 32 USD), then one `Verify` baseline of
+  each `Ready` configuration and of each test file alone for the per-file
+  check, and prints one block
+  of measurements, never a proposal, question, transcript, token or
+  playbook text. The playbook comes from `BONELI_LIVE_ENV_PLAYBOOK_DIR`
+  (`system.md`, `task.md`) under the token file's rules, which, with the
+  fixture tree's, run in every `cargo test`. Test adapters:
+  `EgressProcess` (the `Egress` port over `boneli-egress`, its contract
+  suite in `oci-acceptance`) and `SocketTally` (the `Tally` port on Unix
+  sockets, one poll loop accepting one connection per round, its
+  contract suite in every `cargo test`); the build logs go to `FsStore`.
+  The sandbox target's `agent::env_builder::scripted_fixture` runs the
+  same rig with a scripted agent in `oci-acceptance`. Operator guide
+  `docs/env-builder.md`; the Claude Code live command now names its test
+  exactly, since the target holds the costlier env builder run too. The
+  rig's acceptance policy builds its catalogue from
+  `support::AGENT_CATALOGUE`, the list the store pins (D15), and the
+  shared agent store's dial records every registry connection, so the
+  block prints each build's (`<build>.registry`). All three live
+  runs (x86_64 dev host, playbook v0, on 599d9ee3, a0b1ca00 and
+  0ec273e6, the last two after review fixes) were `Ready` on attempt 1,
+  for 83,814, 36,360 and 35,320 µUSD, with 0 registry connections in the
+  agent build; their values are in ADR-072 D14.
+- The judge's counted runs (#14, ADR-072 D13 "A suite reported as a
+  case"): a case a report names after a counted suite, bare or joined with
+  the suites above it, is the block's, never a repository pass or failure.
+  Node 22's `junit` reporter writes the empty innermost suite that 18.7 %
+  of files drew as a passed case, which inflated `passed`, the adopted
+  minimums and the lowest sum (the scripted fixture passed 5 to 6 on 5
+  cases), and vitest 3.2.4 to 5.1.2 write it as a failed case, which the
+  same rule keeps out of the repository failures; `scripted_fixture` now
+  requires every counted run to pass what the plain check run passes. The
+  live acceptance derives the adopted attempt's soundness from the build's
+  events and tally sessions and fails an agent's `Ready` without them (the
+  domain judge rerun on the logged plant observations, tally sessions
+  counted per attempt), guards every printed line and failure, raw, in a
+  pod step's `escape_ascii` form and as printed escaped once or twice,
+  against any 32 bytes of a playbook text, keeps the build and egress logs
+  in a private directory removed on drop and on panic, and prints the
+  counted cases' cost like for like (`agent.counted_cost`); `SocketTally`
+  unit tests pin the read-error mark and the backlog read at close.
 - The pod-order measurement, part 1 of #285 (ADR-076, proposed):
   whether a pod's outcome depends on the pod before it, the known limit
   of ADR-074 D2. `pod_order::fixture`, `pod_order::fixture_control` and

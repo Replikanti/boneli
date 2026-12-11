@@ -259,7 +259,7 @@ systemd-run --user --scope -q -p Delegate=yes \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
-  -- --ignored --nocapture
+  -- --ignored --nocapture --exact live_jobs_edit_and_store_transcripts
 ```
 
 **What bounds it.** Each job runs with the model `haiku`,

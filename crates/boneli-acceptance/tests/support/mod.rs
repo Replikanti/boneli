@@ -9,7 +9,13 @@
 //!   delegated cgroup parent, scratch directories, `node:22`, the sandbox
 //!   with the static shim, the `file://` fixture repository and its
 //!   `GitCli`, an evidence store in memory and the pinned binary;
-//! - [`egress`]: the real `boneli-egress` on a socket of its own;
+//! - [`egress`]: the real `boneli-egress` on a socket of its own, and
+//!   `EgressProcess`, the `Egress` port over it (ADR-072, D8);
+//! - [`tally`]: `SocketTally`, the `Tally` port on Unix sockets (ADR-072,
+//!   D12);
+//! - [`env_builder`]: the env builder's rig on the real adapters, run by
+//!   the live test with the real agent and by the sandbox target with a
+//!   scripted one (ADR-072, part 9);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -17,10 +23,13 @@
 #![allow(dead_code)]
 
 pub mod egress;
+pub mod env_builder;
 pub mod live;
 pub mod plants;
+pub mod tally;
 
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +45,7 @@ use boneli_app::{
 };
 use boneli_domain::{CommitSha, EvidenceRef, Patch, UnreadablePath};
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
-use boneli_https::{ConnectOptions, Roots, Sha256, TlsConfig};
+use boneli_https::{ConnectOptions, Dial, Roots, Sha256, Stream, TlsConfig};
 use boneli_oci::{
     AgentExemption, AgentPin, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, IO_TIMEOUT, OciImageStore,
     SignaturePolicy, StoreConfig, TlsDial,
@@ -135,9 +144,72 @@ impl Scratch {
         Scratch(dir)
     }
 
+    /// A directory for what a run must not leave behind (build logs with
+    /// the agent's proposals, egress logs): outside the target directory,
+    /// in the runtime directory (`XDG_RUNTIME_DIR`, the user's own tmpfs)
+    /// or else the temporary directory, mode 0700, under a name no other
+    /// run can guess. Removed on drop, so also when the test panics; a run
+    /// that was killed leaves it behind, and the next one with the same
+    /// `tag` removes it once its process is gone (review run 1 of #276,
+    /// finding 6).
+    pub fn private(tag: &str) -> Scratch {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let prefix = format!("bacc-private-{tag}-");
+        sweep_dead(&base, &prefix);
+        let mut random = [0_u8; 8];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random))
+            .expect("random bytes");
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = base.join(format!("{prefix}{}-{suffix}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("create the private directory: {e}"));
+        Scratch(dir)
+    }
+
     pub fn path(&self, rel: &str) -> PathBuf {
         self.0.join(rel)
     }
+}
+
+/// Removes every directory under `base` named `<prefix><pid>-...` whose
+/// process is gone: what a killed run left.
+fn sweep_dead(base: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let owned = entry
+            .metadata()
+            .is_ok_and(|m| m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) == own_uid());
+        if owned && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The real user id, read from `/proc/self/status`.
+fn own_uid() -> u32 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|l| l.split_whitespace().next())
+                .and_then(|u| u.parse().ok())
+        })
+        .unwrap_or(u32::MAX)
 }
 
 impl Drop for Scratch {
@@ -322,6 +394,10 @@ pub struct NodeImage {
     pub rootfs: RootfsRef,
     pub env: Vec<(String, String)>,
     pub store: Arc<OciImageStore>,
+    /// The host of every connection the store's dial made, in order,
+    /// the first pull of `node:22` included: the env builder's rig reports
+    /// a build's share (ADR-072, D14 and D15).
+    pub connections: Arc<Mutex<Vec<String>>>,
     _scratch: Scratch,
 }
 
@@ -331,8 +407,38 @@ pub fn node_image() -> Arc<NodeImage> {
     if let Some(image) = shared.upgrade() {
         return image;
     }
+    let image = Arc::new(pull_node_image());
+    *shared = Arc::downgrade(&image);
+    image
+}
+
+/// A dial that records the host of every connection it makes.
+struct CountedDial {
+    inner: Box<TlsDial>,
+    hosts: Arc<Mutex<Vec<String>>>,
+}
+
+impl Dial for CountedDial {
+    fn dial(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Box<dyn Stream>> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{host}:{port}"));
+        self.inner.dial(host, port, deadline)
+    }
+}
+
+/// A store with the acceptance's signature policy, the agent exemption
+/// and the catalogue's pins (ADR-072, D15), every registry connection
+/// recorded, and `node:22` pulled into it as an agent's reference.
+fn pull_node_image() -> NodeImage {
     let scratch = Scratch::new("agent-image");
-    let mut config = StoreConfig::new(dial()).expect("config");
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let dial = CountedDial {
+        inner: dial(),
+        hosts: Arc::clone(&connections),
+    };
+    let mut config = StoreConfig::new(Box::new(dial)).expect("config");
     config.signatures = SignaturePolicy::off()
         .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
         .and_then(|p| p.with_agent_pins(agent_pins()))
@@ -353,14 +459,13 @@ pub fn node_image() -> Arc<NodeImage> {
         started.elapsed().as_secs_f64()
     );
     let env = environment(&store, &pulled.rootfs);
-    let image = Arc::new(NodeImage {
+    NodeImage {
         rootfs: pulled.rootfs,
         env,
         store,
+        connections,
         _scratch: scratch,
-    });
-    *shared = Arc::downgrade(&image);
-    image
+    }
 }
 
 /// The sandbox of the agent pods: the image store's leases as root

@@ -38,6 +38,7 @@ use crate::support::{
     node_image, sha256,
 };
 
+mod env_builder;
 mod fake_api;
 mod real;
 

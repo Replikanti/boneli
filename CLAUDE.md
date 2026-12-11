@@ -723,7 +723,8 @@ retry bound. The fix job's first probe also tries to attach to claude
 (ADR-060 D7 item 5): the measurement is T11 on the `oci-acceptance`
 legs, which read Yama scope 1; a host at scope 0 under the override
 records the positive control instead (`fix.ptrace.arm`). Setup, the token file and what each line means:
-`docs/agent-claude-code.md`.
+`docs/agent-claude-code.md`. The command names the test exactly: the
+target also holds the env builder's live run below, which costs more.
 
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
@@ -734,7 +735,56 @@ systemd-run --user --scope -q -p Delegate=yes \
   BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
-  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code -- --ignored --nocapture
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact live_jobs_edit_and_store_transcripts
+```
+
+### Live test (env builder)
+
+`boneli-acceptance`'s `env_builder::fixture` (target
+`boneli_acceptance_claude_code`, `tests/env_builder/`) runs `OnboardRepo`
+on the real adapters (ADR-072, part 9) on a `file://` repository made
+from `fixtures/replica-node` without its `replica.toml` and `hidden/`,
+asserted on the tree before anything runs: once with the hand
+configuration (`Operator`), once without it, where `ClaudeCodeBuilder`
+proposes on the real API (`Agent`); then one baseline of each `Ready`
+configuration in a `Verify` pod for the per-file check. Budget: model
+`sonnet`, `--max-turns 40`, 2 USD and 30 min per job, 16 attempts, at
+most 32 USD per run; the three measured runs (ADR-072 D14, x86_64 dev
+host, playbook v0) were `Ready` on attempt 1 for 35,320 to 83,814 µUSD in
+134 to 175 s. It is `#[ignore = "network: ..."]`, in no workflow,
+never in CI, and runs by hand on a prepared host as the host tests above.
+It fails, naming every missing one, when a variable of the Claude Code
+live test or `BONELI_LIVE_ENV_PLAYBOOK_DIR` is unset. The token comes
+from its file as there; the playbook from the directory the variable
+names, `system.md` and `task.md`, each under the token file's rules
+(absolute; a regular file owned by the test's uid, mode 0600 or 0400),
+at most 131,071 bytes, UTF-8 and under `check_playbook`; these rules
+(`env_builder::playbook_dir::`) and the fixture repository's
+(`env_builder::repository::`) run in every `cargo test`. No playbook text
+is part of this repository. It prints one block of measurements between
+two marker lines and never a proposal, a question, a transcript, the
+token or a playbook text, then fails naming every criterion of ADR-072's
+"Accept when" that did not hold. The same rig with a scripted agent in
+place of the model runs in the sandbox target as
+`agent::env_builder::scripted_fixture` (in `oci-acceptance`), next to the
+test ports' contract suites `socket_tally_passes_contract` (every `cargo
+test`) and `egress_process_passes_contract` (needs
+`BONELI_EGRESS_BINARY`). Setup and what each line means:
+`docs/env-builder.md`.
+
+```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+cargo build --release --locked -p boneli-egress
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<absolute path, mode 0600> \
+  BONELI_LIVE_ENV_PLAYBOOK_DIR=<absolute path of system.md and task.md> \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact env_builder::fixture
 ```
 
 ### Interop and live test (boneli-https)

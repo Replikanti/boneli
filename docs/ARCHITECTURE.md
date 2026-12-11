@@ -357,7 +357,7 @@ First one demo of the whole chain, then automation. We do not build a case facto
 
 1. **Core:** `boneli-domain`, `boneli-app`, `boneli-sys`, the sandbox runtime, the shim and the egress proxy. Demo: Claude Code on a subscription in a sandbox on a TypeScript repository with Postgres in the pod; tests pass and `curl` to the outside fails.
 2. **Env builder by hand:** environment configuration for three repositories and a green baseline.
-3. **Env builder as an agent:** it proposes the configuration itself. Metric: how many of 20 open-source TypeScript repositories reach a green baseline on their own.
+3. **Env builder as an agent:** it proposes the configuration itself. Metric: how many of 20 open-source TypeScript repositories reach a green baseline on their own. The builder is ADR-072: the agent proposes within the operator's policy (digest catalogue, egress list, maxima), the runner tries each proposal in pods and a judge plants known-answer tests that must surface through the proposal's own commands, and the runner writes the minimums and the egress of the configuration it adopts. Its live acceptance onboards the node fixture without its configuration (`docs/env-builder.md`); the 20-repository metric is #15's.
 4. **Five to ten hand-injected bugs**, half in code, half in data.
 5. **Debugger v0** through Claude Code and the gates. Demo: an injected data bug; the line finds it and opens a pull request with evidence.
 6. **Automated case builder and benchmark**, calibrated against real bugs.
