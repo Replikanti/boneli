@@ -261,12 +261,11 @@ pub(crate) fn gate_config() -> String {
         text.contains("max_live_copies = 3\n"),
         "the fixture's bound moved"
     );
-    let changed = text.replacen(&baseline, &replaced, 1).replacen(
+    text.replacen(&baseline, &replaced, 1).replacen(
         "max_live_copies = 3\n",
         "max_live_copies = 4\n",
         1,
-    );
-    changed
+    )
 }
 
 /// The configuration loads, with the excluded file on both platforms: a
