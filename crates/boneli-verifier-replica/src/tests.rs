@@ -23,7 +23,10 @@ use boneli_domain::{
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
 
-use crate::outcome::{FixRuns, agree, file_status, file_status_against, fix_status};
+use crate::outcome::{
+    FixRuns, Later, agree, file_status, file_status_against, fix_status, later_status,
+    passes_alike, reproduces_alike,
+};
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
 
@@ -244,6 +247,8 @@ struct TreeReplica {
     reports: BTreeMap<Vec<u8>, Result<TestReport, ReplicaError>>,
     fallback: Option<Result<TestReport, ReplicaError>>,
     open_fault: Option<ReplicaError>,
+    /// An open fault of the n-th open only, counted from 1.
+    open_fault_at: Option<(usize, ReplicaError)>,
     close_fault: Option<ReplicaError>,
     /// A close fault of the pod with this id only.
     close_fault_of: BTreeMap<String, ReplicaError>,
@@ -266,6 +271,7 @@ impl TreeReplica {
             reports: BTreeMap::new(),
             fallback: None,
             open_fault: None,
+            open_fault_at: None,
             close_fault: None,
             close_fault_of: BTreeMap::new(),
             max_copies: None,
@@ -399,6 +405,11 @@ impl Replica for TreeReplica {
             workspace: workspace.as_bytes().to_vec(),
         });
         if let Some(e) = &self.open_fault {
+            return Err(e.clone());
+        }
+        if let Some((n, e)) = &self.open_fault_at
+            && self.opens() == *n
+        {
             return Err(e.clone());
         }
         let mut opened = lock(&self.opened);
@@ -3496,6 +3507,669 @@ fn no_op_change_with_one_lucky_run_is_unknown() {
     );
 }
 
+// ------------------------------------------ Later pods (ADR-074, D1) ---
+
+/// A fix whose change outside the test does nothing that matters: a
+/// comment above the off-by-one.
+fn no_op() -> Gate {
+    Gate::new().fixing(
+        "lib/sum.js",
+        Some(b"// looked at\nmodule.exports = (a, b) => a + b + 1;\n"),
+    )
+}
+
+/// One run of the reproduction file: failed alike R, or every case passed.
+fn run_of(fails: bool) -> TestReport {
+    if fails { reproduced() } else { fixed() }
+}
+
+/// The no-op fix's gate with T serving `t` (R, C, R2) and F serving `f`
+/// (A, A', A2), in order: the reproduction field and the pods opened.
+fn no_op_gate(t: [bool; 3], f: [bool; 3]) -> (TestStatus, usize) {
+    let gate = no_op();
+    let replica = gate
+        .replica()
+        .on(&gate.t(), file_of(REPRO), t.map(run_of).map(Ok).to_vec())
+        .on(&gate.f(), file_of(REPRO), f.map(run_of).map(Ok).to_vec());
+    let (got, v) = gate.verify(replica);
+    (got.expect("observed").reproduction_test, v.replica.opens())
+}
+
+/// The probability of a set of outcome vectors when each entry is a
+/// failure with probability `a / b`, as a numerator over `b` to the
+/// vector's length: exact, with integers.
+fn rate<const N: usize>(set: &[[bool; N]], a: u64, b: u64) -> u64 {
+    set.iter()
+        .map(|v| {
+            v.iter()
+                .map(|&fails| if fails { a } else { b - a })
+                .product::<u64>()
+        })
+        .sum()
+}
+
+/// Every vector of `N` outcomes, `true` a failure.
+fn vectors<const N: usize>() -> Vec<[bool; N]> {
+    (0..1u32 << N)
+        .map(|bits| std::array::from_fn(|i| bits >> (N - 1 - i) & 1 == 1))
+        .collect()
+}
+
+#[test]
+fn reproduces_alike_table() {
+    let p = rel(REPRO);
+    let r = reproduced();
+    let swapped = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Failed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    let once_more = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+        ],
+    );
+    let timed_out = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            failed_with("fails on the bug", vec![vitest_timeout()]),
+        ],
+    );
+    let errored = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Errored),
+        ],
+    );
+    let mut contradicted = reproduced();
+    contradicted.runs[0].status = ExitStatus::Code(0);
+    let rows: Vec<(&str, &TestReport, TestReport, bool)> = vec![
+        ("alike", &r, reproduced(), true),
+        ("passed", &r, fixed(), false),
+        ("errored", &r, errored, false),
+        ("failed on a timeout", &r, timed_out, false),
+        ("another failing case", &r, swapped.clone(), false),
+        ("a case counted once more", &r, once_more, false),
+        ("exit 0 with a failed case", &r, contradicted, false),
+        (
+            "alike, but R is the other case set",
+            &swapped,
+            swapped.clone(),
+            true,
+        ),
+        ("R the other case set", &swapped, reproduced(), false),
+    ];
+    for (what, r, again, want) in rows {
+        assert_eq!(reproduces_alike(r, &again, &p), want, "{what}");
+    }
+}
+
+#[test]
+fn passes_alike_table() {
+    let p = rel(REPRO);
+    let c = reproduced();
+    let more = || {
+        let mut more = fixed();
+        more.runs[0]
+            .cases
+            .push(case(REPRO, "new", CaseOutcome::Passed));
+        more
+    };
+    let exit_one = {
+        let mut red = fixed();
+        red.runs[0].status = ExitStatus::Code(1);
+        red.green = false;
+        red
+    };
+    let errored = report(
+        ExitStatus::Code(1),
+        vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+    );
+    let file_named = green(&[(REPRO, REPRO)]);
+    let rows: Vec<(&str, TestReport, TestReport, bool)> = vec![
+        ("alike", fixed(), fixed(), true),
+        ("a case only in A and A2", more(), more(), true),
+        ("an extra case in A2", fixed(), more(), false),
+        ("a case of A missing in A2", more(), fixed(), false),
+        (
+            "a vanished case",
+            fixed(),
+            green(&[(REPRO, "passes first")]),
+            false,
+        ),
+        (
+            "the passed case named after the file",
+            fixed(),
+            file_named,
+            false,
+        ),
+        ("exit 1, every case passed", fixed(), exit_one, false),
+        ("errored", fixed(), errored, false),
+        ("fails alike C", fixed(), reproduced(), false),
+    ];
+    for (what, a, again, want) in rows {
+        assert_eq!(passes_alike(&c, &a, &again, &p), want, "{what}");
+    }
+    // A2 is judged against C, not alone: the vanished case passes alone.
+    let vanished = green(&[(REPRO, "passes first")]);
+    assert_eq!(file_status(&vanished, &p), TestStatus::Passed);
+    assert!(!passes_alike(&c, &vanished, &vanished, &p));
+}
+
+#[test]
+fn later_status_table() {
+    use TestStatus::{Passed, Unknown};
+    let p = rel(REPRO);
+    let (r, c, a) = (reproduced(), reproduced(), fixed());
+    let at = |later: Later<'_>| later_status(&r, &c, &a, later, &p);
+    assert_eq!(at(Later::Both(&reproduced(), &fixed())), Passed);
+    assert_eq!(at(Later::Base(&reproduced())), Unknown, "F2 not run");
+    assert_eq!(at(Later::Base(&fixed())), Unknown, "R2 refutes");
+    assert_eq!(at(Later::Both(&fixed(), &fixed())), Unknown);
+    assert_eq!(at(Later::Both(&reproduced(), &reproduced())), Unknown);
+}
+
+/// The fix's runs pass on F: T2 and F2 open after F, from T's and F's
+/// trees, each with one run of the file and one copy.
+#[test]
+fn later_pods_open_after_a_pass() {
+    let gate = Gate::excluding();
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got, Ok(passing()));
+    let workspaces: Vec<Vec<u8>> = v
+        .replica
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Open { workspace, .. } => Some(workspace),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        workspaces,
+        vec![gate.b(), gate.t(), gate.f(), gate.t(), gate.f()]
+    );
+    assert_eq!(v.replica.copies(), vec![2, 2, 4, 1, 1]);
+    let pods = runs_by_pod(&v.replica.calls());
+    let later = vec![(String::from("verify-file-later"), file_of(REPRO))];
+    assert_eq!(pods[3], later, "T2");
+    assert_eq!(pods[4], later, "F2");
+    assert_eq!(closes(&v.replica.calls()), 5);
+}
+
+/// A cause shared by pod T that ended before F (review run 2 of #17 part
+/// 3b): R and C fail, A and A' pass, and ADR-065's two-pod rule passes the
+/// no-op fix. R2 in T2 passes, so the fix is `Unknown` and F2 never opens.
+#[test]
+fn pod_cause_that_ended_is_unknown() {
+    let gate = no_op();
+    policy_passes(&gate);
+    let replica = gate.replica().on(
+        &gate.t(),
+        file_of(REPRO),
+        vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+    );
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
+    assert_eq!(v.replica.opens(), 4, "B, T, F, T2");
+    // Before: ADR-065's rule on the same R, C, A and A'.
+    assert_eq!(
+        fix_status(
+            &reproduced(),
+            &reproduced(),
+            FixRuns::Ran(&fixed(), &fixed()),
+            &rel(REPRO)
+        ),
+        TestStatus::Passed
+    );
+}
+
+/// A cause shared by pod T that ended for F and came back: R2 fails alike
+/// R, and A2 in F2 fails, so the fix is `Unknown`.
+#[test]
+fn pod_cause_that_returned_is_unknown() {
+    let gate = no_op();
+    let replica = gate.replica().on(
+        &gate.f(),
+        file_of(REPRO),
+        vec![Ok(fixed()), Ok(fixed()), Ok(reproduced())],
+    );
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
+    assert_eq!(v.replica.opens(), 5);
+}
+
+/// The residual (ADR-074, D2): a cause that fails every T-tree pod and
+/// passes every F-tree pod, three changes in step with the pods, passes
+/// the no-op fix.
+#[test]
+fn pod_cause_flipping_three_times_passes() {
+    assert_eq!(
+        no_op_gate([true, true, true], [false, false, false]),
+        (TestStatus::Passed, 5)
+    );
+}
+
+#[test]
+fn later_runs_table() {
+    use TestStatus::{Passed, Unknown};
+    let swapped = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Failed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    let once_more = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+            case(REPRO, "fails on the bug", CaseOutcome::Failed),
+        ],
+    );
+    let timed_out = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            failed_with("fails on the bug", vec![vitest_timeout()]),
+        ],
+    );
+    let errored = || {
+        report(
+            ExitStatus::Code(1),
+            vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+        )
+    };
+    let more = {
+        let mut more = fixed();
+        more.runs[0]
+            .cases
+            .push(case(REPRO, "new", CaseOutcome::Passed));
+        more
+    };
+    let exit_one = {
+        let mut red = fixed();
+        red.runs[0].status = ExitStatus::Code(1);
+        red.green = false;
+        red
+    };
+    // R2: T's third answer, after R and C reproduced.
+    let r2_rows: Vec<(&str, TestReport, TestStatus, usize)> = vec![
+        ("alike", reproduced(), Passed, 5),
+        ("passed", fixed(), Unknown, 4),
+        ("errored", errored(), Unknown, 4),
+        ("failed on a timeout", timed_out, Unknown, 4),
+        ("failed on an assertion, other cases", swapped, Unknown, 4),
+        ("a case counted once more", once_more, Unknown, 4),
+    ];
+    for (what, r2, want, opens) in r2_rows {
+        let gate = Gate::excluding();
+        let replica = gate.replica().on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(reproduced()), Ok(r2)],
+        );
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("R2 {what}: {e}"));
+        assert_eq!(checks.reproduction_test, want, "R2 {what}");
+        assert_eq!(v.replica.opens(), opens, "R2 {what}");
+        assert_eq!(closes(&v.replica.calls()), opens, "R2 {what}");
+    }
+    // A2: F's third answer, after A and A' passed.
+    let a2_rows: Vec<(&str, TestReport, TestStatus)> = vec![
+        ("alike", fixed(), Passed),
+        (
+            "a vanished case",
+            green(&[(REPRO, "passes first")]),
+            Unknown,
+        ),
+        ("an extra case", more, Unknown),
+        ("exit 1, every case passed", exit_one, Unknown),
+        ("errored", errored(), Unknown),
+        ("fails alike R", reproduced(), Unknown),
+    ];
+    for (what, a2, want) in a2_rows {
+        let gate = Gate::excluding();
+        let replica = gate.replica().on(
+            &gate.f(),
+            file_of(REPRO),
+            vec![Ok(fixed()), Ok(fixed()), Ok(a2)],
+        );
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("A2 {what}: {e}"));
+        assert_eq!(checks.reproduction_test, want, "A2 {what}");
+        assert_eq!(v.replica.opens(), 5, "A2 {what}");
+    }
+}
+
+/// A port error of R2 or A2 fails the job, naming its run and pod; the pod
+/// is closed and F2 never opens after T2's.
+#[test]
+fn later_run_errors_fail_the_job() {
+    let gate = Gate::excluding();
+    let replica = gate.replica().on(
+        &gate.t(),
+        file_of(REPRO),
+        vec![
+            Ok(reproduced()),
+            Ok(reproduced()),
+            Err(ReplicaError::NoReport {
+                detail: String::from("an unhandled rejection"),
+            }),
+        ],
+    );
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("R2 has no report");
+    assert!(
+        detail.starts_with("test verify-file-later (pod T2): "),
+        "{detail}"
+    );
+    assert_eq!(v.replica.opens(), 4);
+    assert_eq!(closes(&v.replica.calls()), 4);
+    let replica = gate.replica().on(
+        &gate.f(),
+        file_of(REPRO),
+        vec![
+            Ok(fixed()),
+            Ok(fixed()),
+            Err(ReplicaError::Selection {
+                detail: String::from("a case is named after the file"),
+            }),
+        ],
+    );
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("A2 refused");
+    assert!(
+        detail.starts_with("test verify-file-later (pod F2): "),
+        "{detail}"
+    );
+    assert_eq!(closes(&v.replica.calls()), 5);
+}
+
+/// Every status that is not `Passed` stays ADR-065's, with no later pod.
+#[test]
+fn later_pods_only_after_a_pass() {
+    use TestStatus::{Errored, FailedOnAssertion, Unknown};
+    let errored = || {
+        Ok(report(
+            ExitStatus::Code(1),
+            vec![case(REPRO, "fails on the bug", CaseOutcome::Errored)],
+        ))
+    };
+    let test_only = Gate::new().without_change_at("lib/sum.js");
+    let not_held = Gate::new().without_change_at(REPRO);
+    let rows: Vec<(&str, Gate, TreeReplica, TestStatus)> = vec![
+        (
+            // F is T, so T's runs are scripted again on top of F's.
+            "the test alone",
+            test_only.clone(),
+            test_only
+                .replica()
+                .on(&test_only.t(), file_of(REPRO), vec![Ok(reproduced())]),
+            FailedOnAssertion,
+        ),
+        (
+            "A and A' fail alike",
+            Gate::new(),
+            Gate::new()
+                .replica()
+                .on(&Gate::new().f(), file_of(REPRO), vec![Ok(reproduced())]),
+            FailedOnAssertion,
+        ),
+        (
+            "no test file on F",
+            not_held.clone(),
+            not_held.replica().on(
+                &not_held.f(),
+                Selection::Baseline,
+                vec![Ok(green(&[(UNIT, "top level")]))],
+            ),
+            Unknown,
+        ),
+        (
+            "R and C disagree",
+            Gate::new(),
+            Gate::new().replica().on(
+                &Gate::new().t(),
+                file_of(REPRO),
+                vec![Ok(reproduced()), Ok(fixed())],
+            ),
+            Unknown,
+        ),
+        (
+            "A and A' mixed",
+            Gate::new(),
+            Gate::new().replica().on(
+                &Gate::new().f(),
+                file_of(REPRO),
+                vec![Ok(fixed()), Ok(reproduced())],
+            ),
+            Unknown,
+        ),
+        (
+            "A and A' errored",
+            Gate::new(),
+            Gate::new()
+                .replica()
+                .on(&Gate::new().f(), file_of(REPRO), vec![errored()]),
+            Errored,
+        ),
+    ];
+    for (what, gate, replica, want) in rows {
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(checks.reproduction_test, want, "{what}");
+        assert_eq!(v.replica.opens(), 3, "{what}: no later pod");
+    }
+}
+
+/// T2 and F2 depend on the reproduction's own runs only: a failing
+/// `reproduction_test_unchanged` or `previously_green_tests` does not skip
+/// them, every field is as measured and the gate names the first failure.
+#[test]
+fn later_pods_run_whatever_other_fields_say() {
+    // The fix edits the test.
+    let gate = Gate::new().fixing(REPRO, Some(b"test('x', () => {});\n"));
+    let (got, v) = gate.verify(gate.replica());
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Passed);
+    assert_eq!(checks.reproduction_test_unchanged, CheckStatus::Failed);
+    assert_eq!(checks.previously_green_tests, CheckStatus::Passed);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(
+            FixCheck::ReproductionTestUnchanged
+        ))
+    );
+    assert_eq!(v.replica.opens(), 5);
+    // A previously green case fails with the fix.
+    let gate = Gate::new();
+    let replica = gate.replica().on(
+        &gate.f(),
+        Selection::Baseline,
+        vec![Ok(green(&[
+            (REPRO, "passes first"),
+            (REPRO, "fails on the bug"),
+        ]))],
+    );
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Passed);
+    assert_eq!(checks.reproduction_test_unchanged, CheckStatus::Passed);
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
+    );
+    assert_eq!(v.replica.opens(), 5);
+    // And the later pods still decide the reproduction there.
+    let replica = gate
+        .replica()
+        .on(
+            &gate.f(),
+            Selection::Baseline,
+            vec![Ok(green(&[
+                (REPRO, "passes first"),
+                (REPRO, "fails on the bug"),
+            ]))],
+        )
+        .on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+        );
+    let checks = gate.verify(replica).0.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::Unknown);
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        ))
+    );
+}
+
+/// The model of independent runs (ADR-074, D2): of all 2⁶ outcomes of R,
+/// C, A, A', R2 and A2 on the no-op fix, exactly one passes, (fail, fail,
+/// pass, pass, fail, pass), so the rate is (q(1 − q))³. Before, ADR-065's
+/// rule passed (fail, fail, pass, pass) of R, C, A and A' alone.
+#[test]
+fn reproduction_pass_set_by_run() {
+    let mut passing: Vec<[bool; 6]> = Vec::new();
+    for v in vectors::<6>() {
+        let (status, opens) = no_op_gate([v[0], v[1], v[4]], [v[2], v[3], v[5]]);
+        let first = fix_status(
+            &run_of(v[0]),
+            &run_of(v[1]),
+            FixRuns::Ran(&run_of(v[2]), &run_of(v[3])),
+            &rel(REPRO),
+        );
+        let want_opens = match first {
+            TestStatus::Passed if v[4] => 5,
+            TestStatus::Passed => 4,
+            _ => 3,
+        };
+        assert_eq!(opens, want_opens, "{v:?}");
+        if status == TestStatus::Passed {
+            passing.push(v);
+        }
+    }
+    assert_eq!(passing, vec![[true, true, false, false, true, false]]);
+    // Exact rates: numerators over b⁶.
+    assert_eq!(rate(&passing, 1, 2), 1, "q = 1/2: 1/64");
+    assert_eq!(rate(&passing, 2, 3), 8, "q = 2/3: 8/729");
+    assert_eq!(rate(&passing, 1, 3), 8, "q = 1/3: 8/729");
+    assert_eq!(rate(&passing, 3, 5), 216, "q = 3/5: 216/15625");
+    // Before: ADR-065's rule over R, C, A and A'.
+    let before: Vec<[bool; 4]> = vectors::<4>()
+        .into_iter()
+        .filter(|v| {
+            fix_status(
+                &run_of(v[0]),
+                &run_of(v[1]),
+                FixRuns::Ran(&run_of(v[2]), &run_of(v[3])),
+                &rel(REPRO),
+            ) == TestStatus::Passed
+        })
+        .collect();
+    assert_eq!(before, vec![[true, true, false, false]]);
+    assert_eq!(rate(&before, 1, 2), 1, "q = 1/2: 1/16");
+}
+
+/// The model of a cause shared by a pod (ADR-074, D2): every run of a pod
+/// alike. Of the 2⁴ states of T, F, T2 and F2 only (fail, pass, fail,
+/// pass) passes, three changes of state, so the rate is (q(1 − q))². Before,
+/// (fail, pass) of T and F passed: q(1 − q), 1/4 at q = 1/2.
+#[test]
+fn reproduction_pass_set_by_pod() {
+    let mut passing: Vec<[bool; 4]> = Vec::new();
+    for s in vectors::<4>() {
+        let (status, _) = no_op_gate([s[0], s[0], s[2]], [s[1], s[1], s[3]]);
+        if status == TestStatus::Passed {
+            passing.push(s);
+        }
+    }
+    assert_eq!(passing, vec![[true, false, true, false]]);
+    let changes = passing[0].windows(2).filter(|w| w[0] != w[1]).count();
+    assert_eq!(changes, 3, "a cause with at most two changes never passes");
+    assert_eq!(rate(&passing, 1, 2), 1, "q = 1/2: 1/16");
+    assert_eq!(rate(&passing, 2, 3), 4, "q = 2/3: 4/81");
+    let before: Vec<[bool; 2]> = vectors::<2>()
+        .into_iter()
+        .filter(|s| {
+            fix_status(
+                &run_of(s[0]),
+                &run_of(s[0]),
+                FixRuns::Ran(&run_of(s[1]), &run_of(s[1])),
+                &rel(REPRO),
+            ) == TestStatus::Passed
+        })
+        .collect();
+    assert_eq!(before, vec![[true, false]]);
+    assert_eq!(rate(&before, 1, 2), 1, "q = 1/2: 1/4");
+}
+
+/// Known limit 5 as ADR-074 D3 states it: pod F runs `Baseline` once and
+/// no later pod runs it, so a previously green case that the fix makes fail
+/// with probability p per run slips exactly when that one run passes, 1 − p.
+#[test]
+fn previously_green_rests_on_one_fix_baseline() {
+    let gate = Gate::new();
+    let regressed = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(UNIT, "top level", CaseOutcome::Failed),
+        ],
+    );
+    for (what, baseline, want) in [
+        ("the case fails", regressed, CheckStatus::Failed),
+        ("the case passes", fix_baseline(), CheckStatus::Passed),
+    ] {
+        let replica = gate
+            .replica()
+            .on(&gate.f(), Selection::Baseline, vec![Ok(baseline)]);
+        let (got, v) = gate.verify(replica);
+        assert_eq!(
+            got.expect("observed").previously_green_tests,
+            want,
+            "{what}"
+        );
+        let baselines: Vec<usize> = runs_by_pod(&v.replica.calls())
+            .iter()
+            .map(|pod| {
+                pod.iter()
+                    .filter(|(_, s)| *s == Selection::Baseline)
+                    .count()
+            })
+            .collect();
+        assert_eq!(baselines, vec![1, 0, 1, 0, 0], "{what}");
+    }
+}
+
 // --------------------------------------------------------- Unchanged ---
 
 #[test]
@@ -3964,6 +4638,8 @@ fn fix_operation_order() {
             "snapshot checkout-1",
             "snapshot checkout-2",
             "snapshot checkout-3",
+            "snapshot checkout-2",
+            "snapshot checkout-3",
         ]
     );
     let prepared = PreparedId::new(String::from("prepared-1"));
@@ -3998,6 +4674,12 @@ fn fix_operation_order() {
             test(3, "verify-baseline", Selection::Baseline),
             test(3, "verify-excluded-0", file_of(EXCLUDED)),
             Call::Close(pod(3)),
+            open(gate.t()),
+            test(4, "verify-file-later", file_of(REPRO)),
+            Call::Close(pod(4)),
+            open(gate.f()),
+            test(5, "verify-file-later", file_of(REPRO)),
+            Call::Close(pod(5)),
         ]
     );
 }
@@ -4029,7 +4711,11 @@ fn fix_measures_every_field() {
             FixCheck::ReproductionTestUnchanged
         ))
     );
-    assert_eq!(v.replica.opens(), 3);
+    assert_eq!(
+        v.replica.opens(),
+        5,
+        "T2 and F2 open whatever the other fields"
+    );
     // A failed reproduction does not stop the rest either.
     let gate = Gate::excluding();
     let replica = gate
@@ -4057,7 +4743,7 @@ fn fix_pods_are_verify_without_brokers() {
         .into_iter()
         .filter(|c| matches!(c, Call::Open { .. }))
         .collect();
-    assert_eq!(opens.len(), 3);
+    assert_eq!(opens.len(), 5);
     for open in opens {
         let Call::Open {
             prepared,
@@ -4075,9 +4761,10 @@ fn fix_pods_are_verify_without_brokers() {
 }
 
 /// Each pod is opened from exactly one tree: the base, the base with the
-/// test, the base with the fix, and no other bytes.
+/// test, the base with the fix, then T's and F's trees again for T2 and
+/// F2 (ADR-074, D1), and no other bytes.
 #[test]
-fn fix_workspaces_are_the_three_trees() {
+fn fix_workspaces_are_the_trees() {
     let gate = Gate::excluding();
     let (_, v) = gate.verify(gate.replica());
     let workspaces: Vec<Vec<u8>> = v
@@ -4089,12 +4776,18 @@ fn fix_workspaces_are_the_three_trees() {
             _ => None,
         })
         .collect();
-    assert_eq!(workspaces, vec![gate.b(), gate.t(), gate.f()]);
+    assert_eq!(
+        workspaces,
+        vec![gate.b(), gate.t(), gate.f(), gate.t(), gate.f()]
+    );
     // T holds the test as the test diff wrote it; F as the fix did.
     let mut with_test = gate.base_tree();
     with_test.insert(tree_path(REPRO), repro_bytes());
     assert_eq!(workspaces[1], pack_tree(&with_test));
     assert_ne!(workspaces[2], workspaces[1]);
+    // T2's bytes are T's, F2's are F's.
+    assert_eq!(workspaces[3], workspaces[1]);
+    assert_eq!(workspaces[4], workspaces[2]);
 }
 
 #[test]
@@ -4108,17 +4801,31 @@ fn fix_pod_closed_on_every_path() {
     let destroy = || ReplicaError::Failed {
         detail: String::from("destroy failed"),
     };
+    // Each pod, with the reports its selection gives before the run that
+    // fails: T2 and F2 run the test file a third time (ADR-074, D1).
     let pods = [
-        ("B", 1, gate.b(), Selection::Baseline),
-        ("T", 2, gate.t(), file_of(REPRO)),
-        ("F", 3, gate.f(), Selection::Baseline),
+        ("B", 1, gate.b(), Selection::Baseline, vec![]),
+        ("T", 2, gate.t(), file_of(REPRO), vec![]),
+        ("F", 3, gate.f(), Selection::Baseline, vec![]),
+        (
+            "T2",
+            4,
+            gate.t(),
+            file_of(REPRO),
+            vec![reproduced(), reproduced()],
+        ),
+        ("F2", 5, gate.f(), file_of(REPRO), vec![fixed(), fixed()]),
     ];
-    for (name, n, workspace, selection) in pods {
+    for (name, n, workspace, selection, before) in pods {
         let pod = format!("pod-{n}");
+        let failing = || {
+            let mut answers: Vec<Result<TestReport, ReplicaError>> =
+                before.iter().cloned().map(Ok).collect();
+            answers.push(broken());
+            answers
+        };
         // The test fails.
-        let replica = gate
-            .replica()
-            .on(&workspace, selection.clone(), vec![broken()]);
+        let replica = gate.replica().on(&workspace, selection.clone(), failing());
         let (got, v) = gate.verify(replica);
         let detail = got.expect_err(name);
         assert!(detail.contains(&format!("(pod {name}): ")), "{detail}");
@@ -4139,7 +4846,7 @@ fn fix_pod_closed_on_every_path() {
         assert!(detail.contains("discarded"), "{detail}");
         assert_eq!(v.replica.opens(), n);
         // Both fail: both are named, the pod closed once.
-        let mut replica = gate.replica().on(&workspace, selection, vec![broken()]);
+        let mut replica = gate.replica().on(&workspace, selection, failing());
         replica.close_fault_of.insert(pod, destroy());
         let (got, v) = gate.verify(replica);
         let detail = got.expect_err(name);
@@ -4160,24 +4867,49 @@ fn fix_pod_closed_on_every_path() {
     let detail = got.expect_err("open");
     assert!(detail.starts_with("open (pod B): "), "{detail}");
     assert_eq!(closes(&v.replica.calls()), 0);
+    // An open of T2 that fails names T2, and F2 never opens.
+    let mut replica = gate.replica();
+    replica.open_fault_at = Some((
+        4,
+        ReplicaError::Setup {
+            detail: String::from("seed failed"),
+        },
+    ));
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("open T2");
+    assert!(detail.starts_with("open (pod T2): "), "{detail}");
+    assert!(detail.contains("seed failed"), "{detail}");
+    assert_eq!(v.replica.opens(), 4, "F2 never opens");
+    assert_eq!(closes(&v.replica.calls()), 3, "B, T and F closed");
+    // And one of F2 names F2.
+    let mut replica = gate.replica();
+    replica.open_fault_at = Some((
+        5,
+        ReplicaError::Setup {
+            detail: String::from("seed failed"),
+        },
+    ));
+    let detail = gate.verify(replica).0.expect_err("open F2");
+    assert!(detail.starts_with("open (pod F2): "), "{detail}");
 }
 
-/// Copies per pod with n excluded files: B 1 + n, T 2, F 3 + n.
+/// Copies per pod with n excluded files: B 1 + n, T 2, F 3 + n, T2 1 and
+/// F2 1 (ADR-074, D1).
 #[test]
 fn fix_copy_counts() {
     let none = Gate::new();
     let (got, v) = none.verify(none.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![1, 2, 3]);
+    assert_eq!(v.replica.copies(), vec![1, 2, 3, 1, 1]);
     assert_eq!(runs_by_pod(&v.replica.calls())[0].len(), 1, "no file runs");
     let one = Gate::excluding();
     let (got, v) = one.verify(one.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![2, 2, 4]);
+    assert_eq!(v.replica.copies(), vec![2, 2, 4, 1, 1]);
     let two = Gate::excluding().with_excluded("test/second.test.js");
     let (got, v) = two.verify(two.replica());
     assert_eq!(got, Ok(passing()));
-    assert_eq!(v.replica.copies(), vec![3, 2, 5]);
+    assert_eq!(v.replica.copies(), vec![3, 2, 5, 1, 1]);
 }
 
 /// A bound short of a pod's copies: the first run past it is `Data`, a

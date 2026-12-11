@@ -52,6 +52,13 @@
 //! and is `FailedOnAssertion` without a run; otherwise A and A' are each
 //! judged against C and must give the same status and agree, else
 //! `Unknown`, so one lucky run of an intermittent test is no fix.
+//!
+//! [`later_status`] is what a `Passed` from [`fix_status`] becomes once
+//! the base and the fix are observed again in two later pods (ADR-074,
+//! D1): R2 on base plus the test must reproduce alike R
+//! ([`reproduces_alike`]) and A2 on base plus the fix must pass alike A
+//! against C ([`passes_alike`]), else `Unknown`. [`fix_status`] itself
+//! stays ADR-065's two-pod rule.
 
 use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
@@ -399,5 +406,55 @@ pub fn fix_status(
                 TestStatus::Unknown
             }
         }
+    }
+}
+
+/// Whether R2, the run of `file` in pod T2 (ADR-074, D1), reproduces alike
+/// R: it maps to `FailedOnAssertion` and [`agree`]s with R case by case.
+pub fn reproduces_alike(r: &TestReport, again: &TestReport, file: &RelativePath) -> bool {
+    file_status(again, file) == TestStatus::FailedOnAssertion && agree(r, again)
+}
+
+/// Whether A2, the run of `file` in pod F2 (ADR-074, D1), passes alike A:
+/// `Passed` against C by [`file_status_against`] (never alone, D1), and
+/// [`agree`]ing with A case by case.
+pub fn passes_alike(
+    c: &TestReport,
+    a: &TestReport,
+    again: &TestReport,
+    file: &RelativePath,
+) -> bool {
+    file_status_against(again, c, file) == TestStatus::Passed && agree(a, again)
+}
+
+/// What the later pods ran of the reproduction file (ADR-074, D1): T2
+/// opens only after [`fix_status`] gave `Passed`, F2 only after R2
+/// reproduced alike R.
+#[derive(Clone, Copy, Debug)]
+pub enum Later<'a> {
+    /// R2 in T2; F2 did not open.
+    Base(&'a TestReport),
+    /// R2 in T2, then A2 in F2.
+    Both(&'a TestReport, &'a TestReport),
+}
+
+/// The fix gate's `reproduction_test` once [`fix_status`] of R, C, A and
+/// A' gave `Passed` (ADR-074, D1): `Passed` only when R2 reproduces alike
+/// R ([`reproduces_alike`]) and A2 passes alike A against C
+/// ([`passes_alike`]), else `Unknown`. A cause that holds over a whole pod
+/// must then fail T, pass F, fail T2 and pass F2 to pass a fix that fixed
+/// nothing: three changes of state in step with the pods.
+pub fn later_status(
+    r: &TestReport,
+    c: &TestReport,
+    a: &TestReport,
+    later: Later<'_>,
+    file: &RelativePath,
+) -> TestStatus {
+    match later {
+        Later::Both(r2, a2) if reproduces_alike(r, r2, file) && passes_alike(c, a, a2, file) => {
+            TestStatus::Passed
+        }
+        Later::Base(_) | Later::Both(..) => TestStatus::Unknown,
     }
 }

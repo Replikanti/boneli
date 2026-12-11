@@ -32,10 +32,20 @@
 //! 8. a test that fails on an assertion only on its first run in a pod (a
 //!    marker file under `/tmp`) passes the reproduction gate, and its fix
 //!    gives `FixCheckInconclusive(ReproductionTest)`: R and C disagree;
-//! 9. every pod the verifier caused is `Verify`, has no broker and was
-//!    created from exactly the snapshot of the base, of the base with the
-//!    test or of the base with the fix (#49's requirement);
-//! 10. every step's wall time is printed (ADR-065, D8).
+//! 9. a cause shared by a whole pod that ended (ADR-074): a flag file
+//!    planted in pod T only makes the test fail there, and a fix that
+//!    adds a comment gives `FixCheckInconclusive(ReproductionTest)` in
+//!    pods B, T, F and T2, where ADR-065's rule on the same R, C, A and A'
+//!    gives `Passed`;
+//! 10. the same cause that came back: the flag in T, T2 and F2, the fix
+//!     `FixCheckInconclusive(ReproductionTest)` in five pods, ADR-065's
+//!     rule `Passed` as in 9;
+//! 11. every pod the verifier caused is `Verify`, has no broker and was
+//!     created from exactly the snapshot of the base, of the base with the
+//!     test or of the base with the fix (#49's requirement), 45 in all;
+//!     a fix whose runs on F pass also opens T2 and F2 from the base with
+//!     the test and with the fix again (ADR-074, D1);
+//! 12. every step's wall time is printed (ADR-065, D8; ADR-074, D4).
 
 use std::fs;
 use std::path::Path;
@@ -59,6 +69,7 @@ use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 use boneli_sandbox_linux::LinuxSandbox;
+use boneli_verifier_replica::outcome::{FixRuns, fix_status};
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 use boneli_workspace::{Kind, Workspace};
 
@@ -143,6 +154,30 @@ fs.writeFileSync(marker, '');\n  \
 assert.strictEqual(first, false);\n});\n";
 
 const FLAKY_TEST: &str = "test/first-run.test.js";
+
+/// A test that fails on an assertion while the flag file beside it exists:
+/// a cause that holds over a whole pod and not over the next (ADR-074),
+/// as host load or a clock window would, planted after the pod's `create`
+/// so its tree stays the one the verifier gave.
+const POD_CAUSE: &str = "const fs = require('node:fs');\n\
+const path = require('node:path');\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+\n\
+test('no pod-wide cause', () => {\n  \
+assert.strictEqual(fs.existsSync(path.join(__dirname, 'pod-cause.flag')), false);\n});\n";
+
+const POD_CAUSE_TEST: &str = "test/pod-cause.test.js";
+
+/// The flag [`POD_CAUSE`] looks for.
+const POD_CAUSE_FLAG: &str = "test/pod-cause.flag";
+
+/// A fix that changes code but not the bug: a comment added, the
+/// off-by-one kept.
+const SUM_NO_OP: &str = "// The planted bug: sum is off by one. double is right.\n\
+// Looked at.\n\
+exports.sum = (a, b) => a + b + 1;\n\
+exports.double = (n) => n * 2;\n";
 
 /// The fixture's `test('top level', ...)`, as it is at the base.
 const TOP_LEVEL: &str = "test('top level', () => {\n  assert.strictEqual(ms('1s'), 1000);\n});\n";
@@ -352,31 +387,80 @@ impl Sandbox for Recording {
 
 type Pods = ReplicaPods<OciImageStore, Recording, PostgresData<LinuxSandbox>>;
 
-/// One port call the verifier made, timed.
+/// One port call the verifier made, timed, with the pod it was about.
 #[derive(Clone, Debug)]
 struct Step {
     what: String,
+    pod: Option<ReplicaPodId>,
     seconds: f64,
 }
 
+/// One run: its pod, its run id and its report.
+#[derive(Clone, Debug)]
+struct Ran {
+    pod: ReplicaPodId,
+    run: String,
+    report: Option<TestReport>,
+}
+
 /// The replica as the verifier sees it, every call timed and printed: the
-/// open, each run (its copy included) and the close of every pod.
+/// open, each run (its copy included) and the close of every pod. Each
+/// run's report is kept, and after the opens a gate call schedules the
+/// pod-cause flag is planted in the new pod.
 struct Timing {
     inner: Pods,
     steps: Mutex<Vec<Step>>,
+    runs: Mutex<Vec<Ran>>,
+    /// The pods opened in the current gate call, in order.
+    opened: Mutex<Vec<ReplicaPodId>>,
+    /// The indexes, within the current gate call, of the opens after which
+    /// [`POD_CAUSE_FLAG`] is planted.
+    plant_at: Mutex<Vec<usize>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Timing {
-    fn time<T>(&self, what: String, f: impl FnOnce() -> T) -> T {
+    fn new(inner: Pods) -> Timing {
+        Timing {
+            inner,
+            steps: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
+            opened: Mutex::new(Vec::new()),
+            plant_at: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn time<T>(&self, what: String, pod: Option<&ReplicaPodId>, f: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let out = f();
         let seconds = started.elapsed().as_secs_f64();
         println!("verifier acceptance: {what}: {seconds:.2} s");
-        self.steps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Step { what, seconds });
+        lock(&self.steps).push(Step {
+            what,
+            pod: pod.cloned(),
+            seconds,
+        });
         out
+    }
+
+    /// Starts a gate call that plants the flag after the opens at `plants`.
+    fn begin_call(&self, plants: Vec<usize>) {
+        lock(&self.opened).clear();
+        *lock(&self.plant_at) = plants;
+    }
+
+    /// The report of `run` in the pod opened `index`-th in the current
+    /// gate call.
+    fn ran(&self, index: usize, run: &str) -> TestReport {
+        let pod = lock(&self.opened)[index].clone();
+        lock(&self.runs)
+            .iter()
+            .find(|r| r.pod == pod && r.run == run)
+            .and_then(|r| r.report.clone())
+            .unwrap_or_else(|| panic!("no report of {run} in pod {index}"))
     }
 
     /// The steps from entry `from` on.
@@ -431,9 +515,27 @@ impl Replica for Timing {
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
-        self.time(String::from("open"), || {
+        let out = self.time(String::from("open"), None, || {
             self.inner.open(prepared, phase, workspace, brokers)
-        })
+        });
+        if let Ok(pod) = &out {
+            if let Some(last) = lock(&self.steps).last_mut() {
+                last.pod = Some(pod.clone());
+            }
+            let index = {
+                let mut opened = lock(&self.opened);
+                opened.push(pod.clone());
+                opened.len() - 1
+            };
+            if lock(&self.plant_at).contains(&index) {
+                let flag = RelativePath::parse(POD_CAUSE_FLAG).expect("a path");
+                self.inner
+                    .plant(pod, &[(flag, b"a pod-wide cause\n".to_vec())])
+                    .unwrap_or_else(|e| panic!("plant the flag: {e}"));
+                println!("verifier acceptance:   planted {POD_CAUSE_FLAG} after open {index}");
+            }
+        }
+        out
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
@@ -445,11 +547,16 @@ impl Replica for Timing {
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError> {
         let what = format!("test {} {}", run.as_str(), selection_text(selection));
-        let out = self.time(what, || self.inner.test(pod, run, selection));
+        let out = self.time(what, Some(pod), || self.inner.test(pod, run, selection));
         match &out {
             Ok(report) => println!("verifier acceptance:   {}", shown(report)),
             Err(e) => println!("verifier acceptance:   {e}"),
         }
+        lock(&self.runs).push(Ran {
+            pod: pod.clone(),
+            run: run.as_str().to_owned(),
+            report: out.as_ref().ok().cloned(),
+        });
         out
     }
     fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
@@ -476,7 +583,7 @@ impl Replica for Timing {
         self.inner.sandbox(pod)
     }
     fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
-        self.time(String::from("close"), || self.inner.close(pod))
+        self.time(String::from("close"), Some(pod), || self.inner.close(pod))
     }
     fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
         self.inner.release(prepared)
@@ -514,8 +621,11 @@ struct Gates<'a> {
     base: &'a CommitSha,
     /// The tree of every pod the verifier is expected to open, in order.
     expected: Vec<Vec<u8>>,
-    /// Each gate call's wall time.
-    timings: Vec<(String, f64)>,
+    /// Each gate call's wall time and pods.
+    timings: Vec<(String, f64, usize)>,
+    /// The opens of the next gate call after which the pod-cause flag is
+    /// planted, by index within the call.
+    plants: Vec<usize>,
 }
 
 impl Gates<'_> {
@@ -525,6 +635,7 @@ impl Gates<'_> {
         what: &str,
         f: impl FnOnce(&ReplicaVerifier<GitCli, Timing>) -> (T, String),
     ) -> T {
+        self.replica.begin_call(std::mem::take(&mut self.plants));
         let started = Instant::now();
         let from = self.replica.count();
         let (out, shown) = f(&self.verifier);
@@ -536,8 +647,35 @@ impl Gates<'_> {
             .filter(|s| s.what == "open")
             .count();
         println!("verifier acceptance: gate {what}: {shown}, {pods} pod(s), {seconds:.2} s");
-        self.timings.push((what.to_owned(), seconds));
+        self.timings.push((what.to_owned(), seconds, pods));
         out
+    }
+
+    /// The trees of a fix gate call: B, T and F, then T and F again for
+    /// each of the `later` pods T2 and F2 (ADR-074, D1).
+    fn fix_trees(&mut self, diff: &[u8], test: &[u8], later: usize) {
+        let trees = snapshots(
+            self.git,
+            self.repo,
+            self.base,
+            &[None, Some(test), Some(diff), Some(test), Some(diff)][..3 + later],
+        );
+        self.expected.extend(trees);
+    }
+
+    /// ADR-065's two-pod rule (`fix_status`) on the last fix gate call's
+    /// R and C (pod T) and A and A' (pod F) of `file`: the status before
+    /// ADR-074.
+    fn before(&self, file: &str) -> TestStatus {
+        let ran = |pod, run| self.replica.ran(pod, run);
+        let (r, c) = (ran(1, "verify-file"), ran(1, "verify-file-again"));
+        let (a, again) = (ran(2, "verify-file"), ran(2, "verify-file-again"));
+        fix_status(
+            &r,
+            &c,
+            FixRuns::Ran(&a, &again),
+            &RelativePath::parse(file).expect("a path"),
+        )
     }
 
     /// The reproduction gate on `test`, which must pass it.
@@ -556,8 +694,8 @@ impl Gates<'_> {
     }
 
     /// The fix gate on `diff` and `test`, which must fail the job with a
-    /// detail that holds `want`.
-    fn fix_fails_job(&mut self, what: &str, diff: &[u8], test: &[u8], want: &str) {
+    /// detail that holds `want` after `later` pods past F.
+    fn fix_fails_job(&mut self, what: &str, diff: &[u8], test: &[u8], want: &str, later: usize) {
         let base = self.base.clone();
         self.call(what, |v| {
             let failure = v
@@ -568,17 +706,19 @@ impl Gates<'_> {
             assert!(detail.contains(want), "{what}: {detail}");
             ((), format!("JobFailure: {detail}"))
         });
-        let trees = snapshots(
-            self.git,
-            self.repo,
-            self.base,
-            &[None, Some(test), Some(diff)],
-        );
-        self.expected.extend(trees);
+        self.fix_trees(diff, test, later);
     }
 
-    /// The fix gate on `diff` and `test`, which must end as `want`.
-    fn fix(&mut self, what: &str, diff: &[u8], test: &[u8], want: GateOutcome) -> FixChecks {
+    /// The fix gate on `diff` and `test`, which must end as `want` after
+    /// `later` pods past F (0, T2, or T2 and F2).
+    fn fix(
+        &mut self,
+        what: &str,
+        diff: &[u8],
+        test: &[u8],
+        want: GateOutcome,
+        later: usize,
+    ) -> FixChecks {
         let base = self.base.clone();
         let checks = self.call(what, |v| {
             let checks = v
@@ -589,13 +729,7 @@ impl Gates<'_> {
             let shown = format!("{got:?} from {checks:?}");
             (checks, shown)
         });
-        let trees = snapshots(
-            self.git,
-            self.repo,
-            self.base,
-            &[None, Some(test), Some(diff)],
-        );
-        self.expected.extend(trees);
+        self.fix_trees(diff, test, later);
         checks
     }
 }
@@ -628,10 +762,7 @@ fn gates_end_to_end() {
     // the pod adapter is not `Sync` (its data factory is a boxed closure);
     // this test runs on one thread.
     #[allow(clippy::arc_with_non_send_sync)]
-    let replica = Arc::new(Timing {
-        inner: pods,
-        steps: Mutex::new(Vec::new()),
-    });
+    let replica = Arc::new(Timing::new(pods));
     let pods = &replica.inner;
     let mut held = Held {
         pods,
@@ -683,6 +814,7 @@ fn gates_end_to_end() {
         base: &base,
         expected: Vec::new(),
         timings: Vec::new(),
+        plants: Vec::new(),
     };
 
     // 1. The reproduction.
@@ -726,7 +858,7 @@ fn gates_end_to_end() {
         ],
     );
     let from = replica.count();
-    let checks = gates.fix("the fix", &good, &test, GateOutcome::Pass);
+    let checks = gates.fix("the fix", &good, &test, GateOutcome::Pass, 2);
     assert_eq!(checks.lint, CheckStatus::NotConfigured);
     assert_eq!(checks.typecheck, CheckStatus::NotConfigured);
     let excluded_runs = replica
@@ -750,6 +882,7 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckFailed(
             FixCheck::ReproductionTestUnchanged,
         )),
+        2,
     );
 
     // 5. The backstop forms, each passed by the patch policy first.
@@ -785,6 +918,7 @@ fn gates_end_to_end() {
             &diff,
             &test,
             GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests)),
+            2,
         );
     }
 
@@ -802,6 +936,7 @@ fn gates_end_to_end() {
         &breaks,
         &test,
         GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests)),
+        2,
     );
 
     // 7. The vanished case.
@@ -820,6 +955,7 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckInconclusive(
             FixCheck::ReproductionTest,
         )),
+        0,
     );
 
     // 7b. The same exit after a microtask: the run on the fix is refused
@@ -838,6 +974,7 @@ fn gates_end_to_end() {
         &micro_exits,
         &micro,
         "test verify-file (pod F): the test selection is refused",
+        0,
     );
 
     // 8. A reproduction that fails on its first run in a pod only.
@@ -858,9 +995,53 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckInconclusive(
             FixCheck::ReproductionTest,
         )),
+        0,
     );
 
-    // 9. Every pod the verifier caused: Verify, no broker, from exactly
+    // 9. A cause shared by pod T that ended before F (ADR-074): the flag in
+    // T only. R and C fail, A and A' pass, so ADR-065's rule passes the
+    // no-op fix; R2 in T2 passes, so the gate is inconclusive.
+    let inconclusive = GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+        FixCheck::ReproductionTest,
+    ));
+    let cause = diff_of(&git, &checkout, &[(POD_CAUSE_TEST, Some(POD_CAUSE))]);
+    let no_op = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_NO_OP)),
+            (POD_CAUSE_TEST, Some(POD_CAUSE)),
+        ],
+    );
+    gates.plants = vec![1];
+    gates.fix(
+        "a pod-wide cause that ended",
+        &no_op,
+        &cause,
+        inconclusive.clone(),
+        1,
+    );
+    let two_pods = gates.before(POD_CAUSE_TEST);
+    println!("verifier acceptance: a pod-wide cause that ended: ADR-065's rule gives {two_pods:?}");
+    assert_eq!(two_pods, TestStatus::Passed, "before ADR-074, it passed");
+
+    // 10. The same cause that came back: the flag in T, T2 and F2. R2
+    // reproduces alike R, A2 fails: inconclusive in five pods.
+    gates.plants = vec![1, 3, 4];
+    gates.fix(
+        "a pod-wide cause that came back",
+        &no_op,
+        &cause,
+        inconclusive,
+        2,
+    );
+    let two_pods = gates.before(POD_CAUSE_TEST);
+    println!(
+        "verifier acceptance: a pod-wide cause that came back: ADR-065's rule gives {two_pods:?}"
+    );
+    assert_eq!(two_pods, TestStatus::Passed, "before ADR-074, it passed");
+
+    // 11. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
     let created = recording.created();
     let caused = &created[before..];
@@ -869,6 +1050,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
+    assert_eq!(caused.len(), 45, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
@@ -882,7 +1064,7 @@ fn gates_end_to_end() {
         caused.len()
     );
 
-    // 10. Every step's time, by kind, for ADR-065 D8.
+    // 12. Every step's time, by kind, for ADR-065 D8 and ADR-074 D4.
     let steps = replica.steps(0);
     let range = |pick: &dyn Fn(&Step) -> bool| {
         let times: Vec<f64> = steps
@@ -910,8 +1092,47 @@ fn gates_end_to_end() {
         "verifier acceptance: close: {}",
         range(&|s| s.what == "close")
     );
-    for (what, seconds) in &gates.timings {
-        println!("verifier acceptance: total of {what}: {seconds:.2} s");
+    println!(
+        "verifier acceptance: File, verify-file-later: {}",
+        range(&|s| s.what.starts_with("test verify-file-later "))
+    );
+    // A later pod (T2 or F2): its open, its one run and its close.
+    let later: Vec<f64> = steps
+        .iter()
+        .filter(|s| s.what.starts_with("test verify-file-later "))
+        .filter_map(|run| run.pod.as_ref())
+        .map(|pod| {
+            steps
+                .iter()
+                .filter(|s| s.pod.as_ref() == Some(pod))
+                .map(|s| s.seconds)
+                .sum()
+        })
+        .collect();
+    let spread = |times: &[f64]| {
+        let min = times.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = times.iter().copied().fold(0.0, f64::max);
+        format!("{} of them, {min:.2}-{max:.2} s", times.len())
+    };
+    println!(
+        "verifier acceptance: a later pod, open + File + close: {}",
+        spread(&later)
+    );
+    for pods in [3, 4, 5] {
+        let gates_of: Vec<f64> = gates
+            .timings
+            .iter()
+            .filter(|(what, _, n)| *n == pods && what != "citations")
+            .filter(|(what, _, _)| !what.starts_with("reproduction"))
+            .map(|(_, seconds, _)| *seconds)
+            .collect();
+        println!(
+            "verifier acceptance: the fix gate with {pods} pods: {}",
+            spread(&gates_of)
+        );
+    }
+    for (what, seconds, pods) in &gates.timings {
+        println!("verifier acceptance: total of {what}: {seconds:.2} s, {pods} pod(s)");
     }
     drop(gates);
     drop(held);
