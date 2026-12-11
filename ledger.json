@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 284,
-   "note": "taken over from da66793e",
-   "updated_at": "2026-12-11T11:51:25+00:00",
+   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64; blocks #281, #282, #288",
+   "updated_at": "2026-12-11T11:51:30+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3035,14 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T17:33:05+00:00",
-   "issue": 14,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #276 open"
-  },
-  {
    "at": "2026-12-10T17:43:11+00:00",
    "issue": 17,
    "from": "implementing",
@@ -3433,6 +3425,14 @@
    "to": "implementing",
    "by": "681d6050",
    "note": "taken over from da66793e"
+  },
+  {
+   "at": "2026-12-11T11:51:30+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "681d6050",
+   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64; blocks #281, #282, #288"
   }
  ],
  "open": [
@@ -3459,7 +3459,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T11:51:25+00:00",
+ "updated_at": "2026-12-11T11:51:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
