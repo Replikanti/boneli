@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "implementing",
+   "state": "plan-review",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 284,
-   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64; blocks #281, #282, #288",
-   "updated_at": "2026-12-11T11:51:30+00:00",
+   "note": "Part 2 addendum posted (PR 2 code + pod-order harness, PR 3 docs/Closes); 1 decision: packages/prisma/.env base symlink (guard step A recommended)",
+   "updated_at": "2026-12-11T12:12:12+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3035,14 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T18:03:50+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "dcfe580b",
-   "note": "PRs 1-7/9 merged (#263-#275); new part 8 (J5 node:test + image reuse) planning; part 9 acceptance draft #276"
-  },
-  {
    "at": "2026-12-10T18:13:59+00:00",
    "issue": 14,
    "from": "implementing",
@@ -3433,6 +3425,14 @@
    "to": "done",
    "by": "4769d0bc",
    "note": null
+  },
+  {
+   "at": "2026-12-11T12:12:12+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "plan-review",
+   "by": "681d6050",
+   "note": "Part 2 addendum posted (PR 2 code + pod-order harness, PR 3 docs/Closes); 1 decision: packages/prisma/.env base symlink (guard step A recommended)"
   }
  ],
  "open": [
@@ -3458,7 +3458,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T12:06:02+00:00",
+ "updated_at": "2026-12-11T12:12:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
